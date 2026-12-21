@@ -41,6 +41,8 @@ async fn target_scoped_session_lookup_does_not_use_same_virtual_id_from_other_ta
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let _ = manager
@@ -55,6 +57,8 @@ async fn target_scoped_session_lookup_does_not_use_same_virtual_id_from_other_ta
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -159,6 +163,8 @@ async fn create_user_session_normalizes_expired_lifecycle() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -233,6 +239,8 @@ async fn create_user_session_does_not_normalize_pending_provider_lifecycle() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -270,6 +278,8 @@ async fn terminate_session_expires_and_removes_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -321,6 +331,8 @@ async fn terminate_session_promotes_soft_stream_after_releasing_capacity() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let soft_token = manager
@@ -335,6 +347,8 @@ async fn terminate_session_promotes_soft_stream_after_releasing_capacity() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Soft),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let soft_token_two = manager
@@ -349,6 +363,8 @@ async fn terminate_session_promotes_soft_stream_after_releasing_capacity() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Soft),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -456,6 +472,8 @@ async fn mark_pending_provider_tracks_metadata_on_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -498,6 +516,8 @@ async fn activate_pending_provider_clears_pending_metadata() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let _ = manager
@@ -575,6 +595,8 @@ async fn activate_pending_provider_ignores_stale_version_after_replacement() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -636,6 +658,8 @@ async fn pending_version_stays_monotonic_across_activation() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let (first_version, first_transition) = manager
@@ -711,6 +735,8 @@ async fn expire_pending_provider_marks_session_exhausted() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -768,6 +794,8 @@ async fn resolve_grace_at_timeout_activates_only_one_of_two_pending_sessions() {
                 connection_permission: UserConnectionPermission::GracePeriod,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let version = manager
@@ -900,6 +928,8 @@ async fn grace_pending_session(
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(kind),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let version = manager
@@ -929,6 +959,8 @@ async fn grace_holder(manager: &ActiveUserManager, user: &ProxyUserCredentials) 
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager.mark_grace_active(&user.username, &token).await;
@@ -1112,6 +1144,8 @@ async fn resolve_grace_at_timeout_pending_fence_ignores_same_token_adoption() {
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -1175,6 +1209,8 @@ async fn test_kicked_release_invalidates_removed_session_tokens() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1189,6 +1225,8 @@ async fn test_kicked_release_invalidates_removed_session_tokens() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -1535,6 +1573,8 @@ async fn update_session_provider_binding_updates_session_and_streams() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -1597,6 +1637,8 @@ async fn session_activation_keeps_first_hls_slot_uncommitted_before_stream_regis
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1611,6 +1653,8 @@ async fn session_activation_keeps_first_hls_slot_uncommitted_before_stream_regis
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -1674,6 +1718,8 @@ async fn binding_reserved_sessions_keeps_hard_and_soft_counts_stable() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager
@@ -1688,6 +1734,8 @@ async fn binding_reserved_sessions_keeps_hard_and_soft_counts_stable() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -1973,6 +2021,8 @@ async fn guarded_resource_registration_rechecks_user_capacity_at_commit() -> Res
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let second = PlaybackSessionRegistration {
@@ -2067,6 +2117,8 @@ async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             None,
             false,
@@ -2144,6 +2196,8 @@ async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             None,
             false,
@@ -2201,6 +2255,8 @@ async fn instant_grace_session_stays_registrable_after_refresh_at_the_limit() ->
         connection_permission: permission,
         connection_kind: Some(ConnectionKind::Normal),
         socket_bound: false,
+        tp_session_id: None,
+        classic_fallback_token: None,
     };
 
     // The running playback holds the only slot.
@@ -2269,6 +2325,8 @@ async fn stale_identity_termination_keeps_pending_binding_and_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let stale_identity =
@@ -2336,6 +2394,8 @@ async fn stale_version_release_keeps_pending_binding() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let binding = crate::MemberBinding {
@@ -2422,6 +2482,8 @@ async fn release_unbound_reservation_removes_binding_without_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     insert_pending_binding(&manager, "tok-absent-release").await;
@@ -2465,6 +2527,8 @@ async fn terminate_session_removes_binding_without_session() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     insert_pending_binding(&manager, "tok-absent-terminate").await;
@@ -2689,6 +2753,8 @@ async fn ensure_placeholder_reports_created_only_for_the_inserting_call() {
         connection_permission: UserConnectionPermission::Allowed,
         connection_kind: Some(ConnectionKind::Normal),
         socket_bound: false,
+        tp_session_id: None,
+        classic_fallback_token: None,
     };
 
     let (first_version, first_identity, first_created) =
@@ -2706,6 +2772,8 @@ async fn ensure_placeholder_reports_created_only_for_the_inserting_call() {
         connection_permission: UserConnectionPermission::Allowed,
         connection_kind: Some(ConnectionKind::Normal),
         socket_bound: false,
+        tp_session_id: None,
+        classic_fallback_token: None,
     };
     let (second_version, second_identity, second_created) =
         manager.ensure_user_session_placeholder_with_identity(params, None, false).await;

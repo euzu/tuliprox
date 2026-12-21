@@ -14,7 +14,7 @@
 
 use super::{
     activate_session_before_stream_open_with_playback_id, effective_playback_id_for_user, get_hls_session_ttl_secs,
-    mark_response_as_uncompressed, SessionActivationRequest,
+    mark_response_as_uncompressed, tp_link_for_session_token, SessionActivationRequest,
 };
 use crate::{
     api::{
@@ -648,6 +648,7 @@ async fn activate_tv_viewer_session(
         }
         return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
     }
+    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(fingerprint, session_token, socket_bound);
     let params = crate::api::model::CreateUserSessionParams {
         user,
         session_token,
@@ -659,6 +660,8 @@ async fn activate_tv_viewer_session(
         connection_permission: activation.admission.permission(),
         connection_kind: activation.admission.kind().or(Some(connection_kind)),
         socket_bound,
+        tp_session_id,
+        classic_fallback_token,
     };
     let placeholder_created = activation.placeholder_created;
     let has_placeholder = activation.placeholder_identity.is_some();
@@ -2104,6 +2107,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, &other_token).await;
@@ -2203,6 +2208,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, &token).await;
@@ -2324,6 +2331,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let replayed =
@@ -2452,6 +2461,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, &token).await;
@@ -2493,6 +2504,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         assert!(state.active_users.get_user_session(&user.username, token).await.is_some(), "retry session exists");
@@ -3007,6 +3020,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::GracePeriod,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 })
                 .await;
             state.active_users.mark_grace_active(&user.username, token).await;
@@ -3167,6 +3182,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
@@ -3203,6 +3220,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
@@ -3237,6 +3256,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
@@ -3269,6 +3290,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let retry_identity = state.active_users.session_identity(&user.username, &token).await.expect("retry session");
@@ -3303,6 +3326,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
@@ -3360,6 +3385,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, &token).await;

@@ -326,6 +326,8 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             Some("pb-catchup"),
             false,
@@ -348,6 +350,8 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             Some("pb-catchup"),
         )

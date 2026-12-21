@@ -145,6 +145,8 @@ async fn low_priority_preempted_cleanup_blocks_same_user_stream_reentry() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager
@@ -213,6 +215,8 @@ async fn low_priority_preempted_cleanup_blocks_same_user_hls_reentry() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager
@@ -668,6 +672,8 @@ async fn shared_cleanup_registration_with_stale_identity_is_rejected_with_regist
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             None,
             false,

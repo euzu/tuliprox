@@ -14,9 +14,9 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            connection_priority_for_kind, create_playback_session_fingerprint, force_hls_resource_response,
-            get_hls_session_ttl_secs, get_stream_alternative_url, resolve_playback_request_admission,
-            select_provider_stream_url, EvictionReentryGuard,
+            connection_priority_for_kind, force_hls_resource_response, get_hls_session_ttl_secs,
+            get_stream_alternative_url, resolve_playback_request_admission, select_provider_stream_url,
+            EvictionReentryGuard,
         },
         model::{
             AppState, CustomVideoStreamType, GraceMode, PlaybackLeaseRef, ProviderAllocation,

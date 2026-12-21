@@ -18,15 +18,10 @@ use std::{net::SocketAddr, sync::Arc};
 
 pub(crate) const HEADER_TULIPROX_PLAYBACK_ID: &str = "X-Tuliprox-Playback-Id";
 pub(crate) const HEADER_PLAYBACK_SESSION_ID: &str = "X-Playback-Session-Id";
-const MAX_PLAYBACK_ID_LEN: usize = 128;
 
 fn parse_valid_playback_id_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let value = headers.get(name)?;
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_PLAYBACK_ID_LEN || !bytes.iter().all(u8::is_ascii_graphic) {
-        return None;
-    }
-    std::str::from_utf8(bytes).ok()
+    let value = headers.get(name)?.to_str().ok()?;
+    tuliprox_core::model::validate_client_id(value)
 }
 
 /// Extracts a client-generated playback identifier from `X-Tuliprox-Playback-Id`,
@@ -75,7 +70,15 @@ pub(crate) async fn resolve_guarded_admission(
     virtual_id: u32,
     req_headers: &HeaderMap,
 ) -> GuardedAdmission {
-    let playback_session_token = create_session_fingerprint(fingerprint, &user.username, virtual_id, false);
+    let desired_token = create_session_fingerprint(fingerprint, &user.username, virtual_id, false);
+    let classic_token = create_classic_session_fingerprint(fingerprint, &user.username, virtual_id, false);
+    // Resolve before the transition gate so a header request and a header-less
+    // request for one client start share one gate and one session. Creation
+    // re-resolves under the connections write lock.
+    let playback_session_token = app_state
+        .active_users
+        .resolve_session_token(&user.username, &desired_token, fingerprint.tp_session_id.as_deref(), &classic_token)
+        .await;
     let transition_guard =
         app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
     let user_session =
@@ -149,11 +152,66 @@ pub fn create_session_fingerprint_u64(
     virtual_id: u64,
     socket_bound: bool,
 ) -> String {
-    if socket_bound {
-        concat_string!(&fingerprint.addr.to_string(), "|", username, "|", &virtual_id.to_string())
+    concat_string!(&fingerprint.master_component(socket_bound), "|", username, "|", &virtual_id.to_string())
+}
+
+/// The classic fingerprint token for the same identity, ignoring any header session id.
+/// A request without the header derives this token and resolves it to the header session.
+pub fn create_classic_session_fingerprint(
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u32,
+    socket_bound: bool,
+) -> String {
+    create_classic_session_fingerprint_u64(fingerprint, username, u64::from(virtual_id), socket_bound)
+}
+
+pub fn create_classic_session_fingerprint_u64(
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u64,
+    socket_bound: bool,
+) -> String {
+    concat_string!(&fingerprint.classic_component(socket_bound), "|", username, "|", &virtual_id.to_string())
+}
+
+/// Returns the classic counterpart of a master token built from `fingerprint`, when
+/// the token carries a header component. Classic and sealed tokens return `None`.
+pub(crate) fn classic_counterpart_token(fingerprint: &Fingerprint, token: &str, socket_bound: bool) -> Option<String> {
+    let classic = fingerprint.classic_component(socket_bound);
+    if let Some(rest) = token.strip_prefix("tp:") {
+        let (_, tail) = rest.split_once('|')?;
+        Some(concat_string!(&classic, "|", tail))
+    } else if let Some(rest) = token.strip_prefix("catchup|tp:") {
+        let (_, tail) = rest.split_once('|')?;
+        Some(concat_string!("catchup|", &classic, "|", tail))
+    } else if let Some(rest) = token.strip_prefix("m3u-catchup|tp:") {
+        let (_, tail) = rest.split_once('|')?;
+        Some(concat_string!("m3u-catchup|", &classic, "|", tail))
     } else {
-        concat_string!(&fingerprint.key, "|", username, "|", &virtual_id.to_string())
+        None
     }
+}
+
+/// The header link to store on a newly created session: the fingerprint header id
+/// and the classic fallback token derived from the session token itself.
+pub(crate) fn tp_link_for_session_token(
+    fingerprint: &Fingerprint,
+    token: &str,
+    socket_bound: bool,
+) -> (Option<Arc<str>>, Option<String>) {
+    // A token that carries another header id never links this fingerprint.
+    let token_tp_id = token
+        .strip_prefix("m3u-catchup|tp:")
+        .or_else(|| token.strip_prefix("catchup|tp:"))
+        .or_else(|| token.strip_prefix("tp:"))
+        .map(|rest| rest.split(['|', '@']).next().unwrap_or_default().to_string());
+    if let (Some(own), Some(token_id)) = (&fingerprint.tp_session_id, &token_tp_id) {
+        if own.as_ref() != token_id {
+            return (None, None);
+        }
+    }
+    (fingerprint.tp_session_id.clone(), classic_counterpart_token(fingerprint, token, socket_bound))
 }
 
 pub(crate) fn create_playback_session_fingerprint(

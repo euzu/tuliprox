@@ -1676,6 +1676,18 @@ pub(super) async fn prepare_hls_cache_user_session(
                 connection_permission,
                 connection_kind,
                 socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                tp_session_id: crate::api::api_utils::tp_link_for_session_token(
+                    fingerprint,
+                    session_token,
+                    PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                )
+                .0,
+                classic_fallback_token: crate::api::api_utils::tp_link_for_session_token(
+                    fingerprint,
+                    session_token,
+                    PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                )
+                .1,
             },
             playback_id,
         )

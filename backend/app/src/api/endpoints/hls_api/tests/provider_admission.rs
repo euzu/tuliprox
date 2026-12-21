@@ -49,6 +49,8 @@ pub(in crate::api::endpoints::hls_api::tests) async fn register_test_hls_stream_
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let mut stream_channel = super::super::fallback_hls_cache_stream_channel(

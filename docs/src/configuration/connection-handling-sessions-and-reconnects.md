@@ -47,6 +47,21 @@ It helps Tuliprox decide:
 - may this reconnect continue the same logical connection?
 - or should this be treated as a completely new start?
 
+## Client session header
+
+A client app can send an `X-TP-Session-Id` header with a random id that it generates once per app start and keeps
+stable until the app exits. Values must be 1 to 128 visible ASCII characters. Invalid values are ignored.
+
+When the header is present, it is the master session identity: requests with the same id resolve to the same
+session even when the client IP or user agent changes. The classic IP and user-agent fingerprint stays as the
+fallback. A request without the header adopts the unique live session whose classic fingerprint matches. A header
+request that arrives before any session with its id adopts the unique live classic session for the same
+fingerprint and binds the id to it. If the fallback match is ambiguous, no adoption happens.
+
+The header id only keys sessions. It is not a credential, it never triggers playback replacement, and the
+same-device rules (such as Same-IP eviction and socket reentry guards) keep using the client IP and fingerprint as
+before. Session tokens and logs hash the id before it is shown anywhere.
+
 ## HLS and why it is especially noticeable
 
 HLS is not "one file, one connection".

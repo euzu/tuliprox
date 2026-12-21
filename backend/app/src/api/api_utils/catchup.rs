@@ -1,4 +1,4 @@
-use super::{get_stream_config_u64, mark_response_as_uncompressed, try_unwrap_body};
+use super::{get_stream_config_u64, mark_response_as_uncompressed, tp_link_for_session_token, try_unwrap_body};
 use crate::{
     api::{
         endpoints::hls_api::{hls_media_playlist_wrap_enabled, wrap_media_playlist, HlsMediaPlaylistWrap},
@@ -113,6 +113,7 @@ pub(super) async fn detected_catchup_hls_response(
     );
 
     let request_url = stream_details.request_url.as_deref().unwrap_or(fallback_stream_url);
+    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(fingerprint, session_token, false);
     let session_params = crate::api::model::CreateUserSessionParams {
         user,
         session_token,
@@ -124,6 +125,8 @@ pub(super) async fn detected_catchup_hls_response(
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound: false,
+        tp_session_id,
+        classic_fallback_token,
     };
     let created_session_token = if let Some(identity) = placeholder_identity {
         let Some((token, _)) = app_state
@@ -277,7 +280,7 @@ pub fn create_catchup_session_key(
 ) -> String {
     concat_string!(
         "catchup|",
-        &fingerprint.key,
+        &fingerprint.master_component(false),
         "|",
         username,
         "|",
@@ -295,7 +298,7 @@ pub fn create_m3u_catchup_session_key(
 ) -> String {
     concat_string!(
         "m3u-catchup|",
-        &fingerprint.key,
+        &fingerprint.master_component(false),
         "|",
         username,
         "|",

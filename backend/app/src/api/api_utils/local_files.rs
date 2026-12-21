@@ -2,7 +2,7 @@ use super::{
     activate_session_before_stream_open_with_playback_id, effective_playback_id_for_user, get_stream_throttle,
     is_socket_bound_playback_session, is_throttled_stream, mark_response_as_uncompressed, prepare_stream_metering,
     record_connect_failed_attempt, release_reservation_and_exhausted_response, stream_admission_rejected_response,
-    try_unwrap_body, ConnectFailedAttempt, PlaybackRequestClass, SessionActivationRequest,
+    tp_link_for_session_token, try_unwrap_body, ConnectFailedAttempt, PlaybackRequestClass, SessionActivationRequest,
 };
 use crate::{
     api::{
@@ -198,6 +198,8 @@ pub(crate) async fn activate_local_file_stream(
     )
     .await;
     if let Some(session_token) = playback_session_token {
+        let (tp_session_id, classic_fallback_token) =
+            tp_link_for_session_token(fingerprint, session_token, socket_bound);
         let session_params = crate::api::model::CreateUserSessionParams {
             user,
             session_token,
@@ -209,6 +211,8 @@ pub(crate) async fn activate_local_file_stream(
             connection_permission,
             connection_kind: Some(resolved_connection_kind),
             socket_bound,
+            tp_session_id,
+            classic_fallback_token,
         };
         placeholder_identity =
             register_local_file_session(app_state, session_params, placeholder_identity, playback_id)

@@ -1819,6 +1819,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 
@@ -3034,6 +3036,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 
@@ -3187,6 +3191,8 @@ mod tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(tuliprox_session::active_provider_manager::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let _ = register_stream(
@@ -3417,6 +3423,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 

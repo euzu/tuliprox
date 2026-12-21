@@ -248,6 +248,8 @@ async fn resolve_playback_request_admission_terminate_returns_terminate_class() 
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 

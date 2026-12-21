@@ -152,6 +152,16 @@ impl UserSession {
         self.change_signal.signal();
     }
 
+    /// Binds the header session id to a session that has none yet. An id that is
+    /// already bound never changes: a different header id never adopts this session.
+    pub(super) fn bind_tp_session_id(&mut self, tp_session_id: Option<&Arc<str>>) {
+        if self.tp_session_id.is_none() {
+            if let Some(id) = tp_session_id {
+                self.tp_session_id = Some(Arc::clone(id));
+            }
+        }
+    }
+
     /// Whether the session may still serve requests: neither expired nor exhausted.
     pub(super) fn is_live(&self) -> bool {
         !matches!(self.lifecycle, PlaybackLifecycle::Expired) && self.permission != UserConnectionPermission::Exhausted
@@ -362,6 +372,45 @@ impl UserConnections {
         for key in socket_guard_keys {
             self.recent_socket_reentry_guards.insert(key, protection);
         }
+    }
+
+    /// Resolves the effective session token for one request. An exact token match wins.
+    /// A header request without its own session adopts the unique live classic session
+    /// (no header id bound yet) whose fallback token matches. A header-less request
+    /// adopts the unique live session whose fallback token matches. Ambiguous or ended
+    /// or expired candidates never adopt; the desired token stands.
+    pub(super) fn resolve_effective_token(
+        &self,
+        username: &str,
+        desired_token: &str,
+        tp_session_id: Option<&str>,
+        classic_fallback_token: &str,
+    ) -> String {
+        let Some(data) = self.by_key.get(username) else {
+            return desired_token.to_string();
+        };
+        if data.sessions.iter().any(|session| session.token == desired_token) {
+            return desired_token.to_string();
+        }
+        let mut candidate: Option<&str> = None;
+        for session in &data.sessions {
+            if !session.is_live() || self.is_token_ended(&session.token) {
+                continue;
+            }
+            if session.classic_fallback_token != classic_fallback_token {
+                continue;
+            }
+            // A header request only adopts a session without a bound header id,
+            // and never one bound to a different id.
+            if tp_session_id.is_some() && session.tp_session_id.is_some() {
+                continue;
+            }
+            match candidate {
+                None => candidate = Some(session.token.as_str()),
+                Some(_) => return desired_token.to_string(),
+            }
+        }
+        candidate.map_or_else(|| desired_token.to_string(), str::to_string)
     }
 
     pub(super) fn is_token_ended(&self, token: &str) -> bool {

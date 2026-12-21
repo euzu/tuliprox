@@ -13,9 +13,9 @@ use super::{
     probe_catchup_payload, record_connect_failed_attempt, reentry_suppressed_response, resolve_request_url_for_logging,
     resolve_stalker_stream_for_account, resolve_xtream_vod_provider_url, select_provider_stream_url,
     should_pin_provider_for_session, stalker_stream_kind, stream_admission_rejected_response,
-    try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload, ConnectFailedAttempt,
-    DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass, SessionActivationRequest,
-    StreamResponseMode, StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
+    tp_link_for_session_token, try_shared_stream_response_if_any, try_unwrap_body, CatchupPayload,
+    ConnectFailedAttempt, DetectedCatchupHlsResponseParams, ExactProviderAcquire, PlaybackRequestClass,
+    SessionActivationRequest, StreamResponseMode, StreamingAcquireOptions, LEASE_EXPIRY_RECHECK_FLOOR,
 };
 use crate::{
     api::model::{
@@ -1192,6 +1192,9 @@ pub(crate) async fn stream_response_with_provider_handle(
                             connection_permission,
                             connection_kind: Some(connection_kind),
                             socket_bound,
+                            tp_session_id: tp_link_for_session_token(fingerprint, session_token, socket_bound).0,
+                            classic_fallback_token: tp_link_for_session_token(fingerprint, session_token, socket_bound)
+                                .1,
                         },
                         playback_id,
                         false,
@@ -1410,6 +1413,8 @@ pub(crate) async fn stream_response_with_provider_handle(
                         | PlaylistItemType::LocalSeriesInfo
                         | PlaylistItemType::Catchup
                 ) {
+                    let (tp_session_id, classic_fallback_token) =
+                        tp_link_for_session_token(fingerprint, session_token, socket_bound);
                     if let Err(error) = finalize_direct_playback_session(DirectPlaybackSessionCommit {
                         app_state,
                         user,
@@ -1422,6 +1427,8 @@ pub(crate) async fn stream_response_with_provider_handle(
                         connection_permission,
                         connection_kind,
                         socket_bound,
+                        tp_session_id,
+                        classic_fallback_token,
                         placeholder_identity,
                         bound_member: bound_member.as_ref(),
                         playback_id,
@@ -1533,6 +1540,8 @@ struct DirectPlaybackSessionCommit<'a> {
     connection_permission: UserConnectionPermission,
     connection_kind: crate::api::model::ConnectionKind,
     socket_bound: bool,
+    tp_session_id: Option<Arc<str>>,
+    classic_fallback_token: Option<String>,
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     bound_member: Option<&'a tuliprox_session::MemberBinding>,
     playback_id: Option<&'a str>,
@@ -1555,6 +1564,8 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
         connection_permission,
         connection_kind,
         socket_bound,
+        tp_session_id,
+        classic_fallback_token,
         placeholder_identity,
         bound_member,
         playback_id,
@@ -1574,6 +1585,8 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound,
+        tp_session_id,
+        classic_fallback_token,
     };
     if let Some(identity) = placeholder_identity {
         if app_state
@@ -1833,6 +1846,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some("pb-vod"),
                 false,
@@ -1853,6 +1868,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some("pb-vod"),
             )
@@ -1870,6 +1887,8 @@ mod tests {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: crate::api::model::ConnectionKind::Normal,
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
             placeholder_identity: Some(stale_identity),
             bound_member: None,
             playback_id: Some("pb-vod"),
@@ -1918,6 +1937,8 @@ mod tests {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: crate::api::model::ConnectionKind::Normal,
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
             placeholder_identity: None,
             bound_member: None,
             playback_id: None,
@@ -1958,6 +1979,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some("pb-media"),
                 false,
@@ -1978,6 +2001,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some("pb-media"),
                 false,
@@ -2055,6 +2080,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some("pb-media-unfenced"),
                 false,

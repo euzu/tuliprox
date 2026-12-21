@@ -10,7 +10,8 @@ use crate::{
         api_utils::{
             connection_priority_for_kind, create_m3u_catchup_session_key, create_playback_session_fingerprint,
             failover_group::SelectionMode, get_hls_session_ttl_secs, resolve_playback_request_admission,
-            resolve_stalker_stream_for_account, select_provider_stream_url, EvictionReentryGuard,
+            resolve_stalker_stream_for_account, select_provider_stream_url, tp_link_for_session_token,
+            EvictionReentryGuard,
         },
         model::{
             hls_custom_video_manifest_response_with_virtual_id, hls_provisioning_discontinuity_sequence,
@@ -109,6 +110,18 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_entry_origin_acc
                     connection_permission,
                     connection_kind: Some(connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    tp_session_id: tp_link_for_session_token(
+                        fingerprint,
+                        user_session_token,
+                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    )
+                    .0,
+                    classic_fallback_token: tp_link_for_session_token(
+                        fingerprint,
+                        user_session_token,
+                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    )
+                    .1,
                 },
                 playback_id,
             )

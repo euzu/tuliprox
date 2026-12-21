@@ -63,6 +63,8 @@ async fn activate_session_before_stream_open_skips_placeholder_for_follow_up_ses
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -156,6 +158,8 @@ async fn activate_session_before_stream_open_revalidates_precomputed_follow_up_r
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 
@@ -554,6 +558,8 @@ async fn grace_context_is_populated_when_grace_strategy_is_actually_granted() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 

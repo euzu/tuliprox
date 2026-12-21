@@ -15,7 +15,7 @@ use crate::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
             failover_group::record_member_failure, get_hls_playback_ttl_secs, group_playback_settings,
             is_running_playback, resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind,
-            GroupSelectionRequest,
+            tp_link_for_session_token, GroupSelectionRequest,
         },
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
@@ -608,7 +608,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
         if session_headers == tuliprox_session::SessionProviderHeaders::NoSession {
             debug_if_enabled!(
                 "HLS session {} changed while resolving pinned provider {}",
-                sanitize_sensitive_info(&session.token),
+                tuliprox_core::model::short_hash_for_log(&session.token),
                 sanitize_sensitive_info(&pinned_provider)
             );
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -637,6 +637,18 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     connection_permission,
                     connection_kind: session.connection_kind.or(connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    tp_session_id: tp_link_for_session_token(
+                        fingerprint,
+                        &session.token,
+                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    )
+                    .0,
+                    classic_fallback_token: tp_link_for_session_token(
+                        fingerprint,
+                        &session.token,
+                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    )
+                    .1,
                 },
                 Some((session.identity(), session.member_binding.as_ref())),
             )
@@ -644,7 +656,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
         let Some((session_token, post_refresh_identity)) = session_refresh else {
             debug_if_enabled!(
                 "HLS session {} changed while resolving pinned provider {}; retrying",
-                sanitize_sensitive_info(&session.token),
+                tuliprox_core::model::short_hash_for_log(&session.token),
                 sanitize_sensitive_info(&pinned_provider)
             );
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -779,6 +791,18 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     connection_permission,
                     connection_kind: Some(fallback_connection_kind),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    tp_session_id: tp_link_for_session_token(
+                        fingerprint,
+                        &user_session_token,
+                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    )
+                    .0,
+                    classic_fallback_token: tp_link_for_session_token(
+                        fingerprint,
+                        &user_session_token,
+                        PlaylistItemType::LiveHls.uses_socket_bound_session(),
+                    )
+                    .1,
                 },
                 playback_id,
             )
@@ -2338,6 +2362,8 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         env.app_state
@@ -2503,6 +2529,8 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         env.app_state
@@ -2627,6 +2655,8 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         env.app_state
@@ -2740,6 +2770,8 @@ mod playback_provider_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let non_group_session =
@@ -3406,6 +3438,8 @@ mod legacy_rebase_tests {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         env.app_state

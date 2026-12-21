@@ -21,6 +21,11 @@ impl ActiveUserManager {
         UserSession {
             token: params.session_token.to_string(),
             playback_id: params.playback_id.map(Arc::from),
+            tp_session_id: params.tp_session_id.clone(),
+            classic_fallback_token: params
+                .classic_fallback_token
+                .clone()
+                .unwrap_or_else(|| params.session_token.to_string()),
             transition_version: 1,
             virtual_id: params.virtual_id,
             provider: params.provider.intern(),
@@ -113,6 +118,8 @@ impl ActiveUserManager {
             connection_permission,
             connection_kind,
             socket_bound,
+            tp_session_id,
+            classic_fallback_token,
         } = request;
         self.gc();
 
@@ -122,13 +129,21 @@ impl ActiveUserManager {
         if fence.is_some() && user_connections.is_token_ended(session_token) {
             return Err(session_token.to_string());
         }
+        // Re-resolve under the write lock: a concurrent request may have committed
+        // the session this token adopts or binds since the caller resolved it.
+        let classic_token = classic_fallback_token.as_deref().unwrap_or(session_token);
+        let effective_token = if fence.is_some() {
+            session_token.to_string()
+        } else {
+            user_connections.resolve_effective_token(&username, session_token, tp_session_id.as_deref(), classic_token)
+        };
         let entry_created = !user_connections.by_key.contains_key(&username);
         let connection_data = user_connections.by_key.entry(username.clone()).or_insert_with(|| {
             debug_if_enabled!("Creating first session for user {username} {}", stream_log_value());
             let mut data = UserConnectionData::new(0, user.max_connections, user.soft_connections);
             let session = Self::new_user_session(&UserSessionParams {
                 change_wakes: &self.deferred_wakes,
-                session_token,
+                session_token: &effective_token,
                 playback_id,
                 virtual_id,
                 provider,
@@ -138,6 +153,8 @@ impl ActiveUserManager {
                 connection_permission,
                 connection_kind,
                 socket_bound,
+                tp_session_id: tp_session_id.clone(),
+                classic_fallback_token: classic_fallback_token.clone(),
             });
             data.add_session(session);
             data
@@ -146,7 +163,7 @@ impl ActiveUserManager {
         // If a session exists, update it
         let mut rejected_token = None;
         for session in &mut connection_data.sessions {
-            if session.token == session_token {
+            if session.token == effective_token {
                 // The fence runs before any refresh bookkeeping: a request that lost the race owns
                 // no part of the session it no longer matches.
                 if fence.is_some_and(|(identity, binding)| {
@@ -154,7 +171,7 @@ impl ActiveUserManager {
                 }) {
                     debug_if_enabled!(
                         "Refusing to refresh stale HLS session {} for user {} (url: {})",
-                        sanitize_sensitive_info(&session.token),
+                        tuliprox_core::model::short_hash_for_log(&session.token),
                         user.username,
                         stream_log_value()
                     );
@@ -170,6 +187,8 @@ impl ActiveUserManager {
                 if let Some(playback_id) = playback_id {
                     session.playback_id = Some(Arc::from(playback_id));
                 }
+                // Binding an adopted classic session happens in this same write.
+                session.bind_tp_session_id(tp_session_id.as_ref());
                 Self::bump_session_transition_version(session);
                 session.set_stream_url(stream_url);
                 if &*session.provider != provider {
@@ -222,7 +241,7 @@ impl ActiveUserManager {
         if fence.is_some() {
             debug_if_enabled!(
                 "Refusing to recreate missing HLS session {} for user {} (url: {})",
-                sanitize_sensitive_info(session_token),
+                tuliprox_core::model::short_hash_for_log(session_token),
                 user.username,
                 stream_log_value()
             );
@@ -236,7 +255,7 @@ impl ActiveUserManager {
         debug_if_enabled!("Creating session for user {} with url: {}", user.username, stream_log_value());
         let session = Self::new_user_session(&UserSessionParams {
             change_wakes: &self.deferred_wakes,
-            session_token,
+            session_token: &effective_token,
             playback_id,
             virtual_id,
             provider,
@@ -246,6 +265,8 @@ impl ActiveUserManager {
             connection_permission,
             connection_kind,
             socket_bound,
+            tp_session_id: tp_session_id.clone(),
+            classic_fallback_token: classic_fallback_token.clone(),
         });
         let token = session.token.clone();
         let identity = session.identity();
@@ -301,6 +322,24 @@ impl ActiveUserManager {
     /// True while a session token is blocked from recreation after an eviction, kick or terminate.
     pub async fn is_session_ended(&self, token: &str) -> bool {
         self.connections.read().await.ended_sessions.get(token).is_some_and(|expires_at| *expires_at > Instant::now())
+    }
+
+    /// Resolves the effective session token for one request before any transition
+    /// gate is taken. Creation re-resolves under the write lock, so this read only
+    /// needs to steer gate and lookup choices.
+    pub async fn resolve_session_token(
+        &self,
+        username: &str,
+        desired_token: &str,
+        tp_session_id: Option<&str>,
+        classic_fallback_token: &str,
+    ) -> String {
+        self.connections.read().await.resolve_effective_token(
+            username,
+            desired_token,
+            tp_session_id,
+            classic_fallback_token,
+        )
     }
 
     pub async fn get_and_update_user_session(&self, username: &str, token: &str) -> Option<UserSession> {
@@ -690,6 +729,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 
@@ -774,6 +815,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 
@@ -857,6 +900,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 
@@ -939,6 +984,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let member = |member_vid: u32, name: &str| MemberBinding {
@@ -1017,6 +1064,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding_a = MemberBinding {
@@ -1089,6 +1138,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding = MemberBinding {
@@ -1158,6 +1209,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding = MemberBinding {
@@ -1227,6 +1280,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding_a = bound_member(600, 601, "prov-a");
@@ -1264,6 +1319,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: None,
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some((snapshot.identity(), snapshot.member_binding.as_ref())),
             )
@@ -1290,6 +1347,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: None,
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some((current, Some(&binding_b))),
             )
@@ -1313,6 +1372,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: None,
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some((current, Some(&binding_b))),
             )
@@ -1346,6 +1407,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: None,
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some(vanished),
             )
@@ -1375,6 +1438,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let identity = manager.session_identity(&user.username, &token).await.expect("identity");
@@ -1402,6 +1467,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: None,
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some((identity, None)),
             )
@@ -1429,6 +1496,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         assert_eq!(recreated, token);
@@ -1452,6 +1521,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         // Cache and TS paths carry their own token and bind the member only: the binding names
@@ -1496,6 +1567,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding_a = bound_member(800, 801, "prov-a");
@@ -1571,6 +1644,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding = bound_member(900, 901, "prov-1");
@@ -1605,6 +1680,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         // Both members run on the same provider, so no provider switch bumps the generation: only
@@ -1680,6 +1757,8 @@ mod tests {
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: None,
                     socket_bound: false,
+                    tp_session_id: None,
+                    classic_fallback_token: None,
                 },
                 Some((stale_identity, snapshot.member_binding.as_ref())),
             )
@@ -1716,6 +1795,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let binding_a = bound_member(700, 701, "prov-1");
@@ -1737,6 +1818,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         assert_eq!(recreated, token, "the same token names the recreated session");

@@ -1,7 +1,7 @@
 use super::{
     classify_playback_request, resolve_admission_with_strategies_with_placeholder,
-    resolve_playback_request_admission_with_placeholder, AdmissionRequest, EvictionReentryGuard, PlaybackRequestClass,
-    PlaybackRequestFacts,
+    resolve_playback_request_admission_with_placeholder, tp_link_for_session_token, AdmissionRequest,
+    EvictionReentryGuard, PlaybackRequestClass, PlaybackRequestFacts,
 };
 use crate::{
     api::model::{AppState, PendingProviderReason},
@@ -123,6 +123,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
     // GracePeriod permission is already resolved — skip admission strategies (re-run
     // would evict the same session again). But we must still materialize the grace
     // lifecycle (PendingProvider / GraceActive) so the session state is consistent.
+    let (tp_session_id, classic_fallback_token) = tp_link_for_session_token(fingerprint, session_token, socket_bound);
     let placeholder_params = crate::api::model::CreateUserSessionParams {
         user,
         session_token,
@@ -134,6 +135,8 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound,
+        tp_session_id,
+        classic_fallback_token,
     };
 
     if connection_permission == UserConnectionPermission::GracePeriod {

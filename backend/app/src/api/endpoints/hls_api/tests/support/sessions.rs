@@ -145,6 +145,8 @@ pub(in crate::api::endpoints::hls_api::tests) async fn create_active_hls_user_se
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 }
@@ -165,6 +167,8 @@ pub(in crate::api::endpoints::hls_api::tests) async fn mark_hls_user_session_exh
             connection_permission: UserConnectionPermission::Exhausted,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 }

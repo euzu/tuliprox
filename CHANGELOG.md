@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Client session header.** Clients can send `X-TP-Session-Id` with an id generated once per app start. The id is
+  the master session identity and stays stable across IP and user-agent changes, while the classic fingerprint
+  remains the fallback for header-less requests. See
+  [Sessions, HLS, Catchup and Reconnects](docs/src/configuration/connection-handling-sessions-and-reconnects.md).
+
 - **Metadata queue view.** The web UI shows the live metadata queue with statistics,
   filters, and delete, ignore, and pause actions. Pause controls are reachable without a
   selection, and unchecked rows in select-all mode are excluded from bulk actions. See

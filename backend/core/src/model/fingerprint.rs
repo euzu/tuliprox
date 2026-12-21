@@ -3,11 +3,13 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{request::Parts, HeaderMap},
 };
-use std::net::SocketAddr;
+use std::{fmt, net::SocketAddr, sync::Arc};
 
 type Rejection = AuthRejection;
 
 const MAX_HEADER_LENGTH: usize = 512;
+pub const HEADER_TP_SESSION_ID: &str = "X-TP-Session-Id";
+const MAX_CLIENT_ID_LEN: usize = 128;
 
 fn validate_header(value: &str) -> Option<String> {
     // TODO i think this is unnecessary because axum validates the headers ?
@@ -18,24 +20,100 @@ fn validate_header(value: &str) -> Option<String> {
     }
 }
 
+/// Validates a client-generated identifier value: 1 to 128 visible ASCII characters.
+pub fn validate_client_id(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CLIENT_ID_LEN || !bytes.iter().all(u8::is_ascii_graphic) {
+        return None;
+    }
+    Some(value)
+}
+
+/// Returns a short hash of a value for log output, so raw identifiers never reach logs.
+pub fn short_hash_for_log(value: &str) -> String {
+    let digest = blake3::hash(value.as_bytes());
+    let bytes = digest.as_bytes();
+    format!("{:02x}{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
 /// The client identity a request is attributed to.
 ///
 /// Derived from the request's headers and peer address. Both the auth layer and
 /// the connection layer key on it, so it lives here rather than with either.
-#[derive(Debug, PartialEq, Eq, Clone)]
+/// The header session id is an app-start identifier only: it does not take part
+/// in equality, which keeps device semantics on `key`, `client_ip` and `addr`.
+#[derive(Clone)]
 pub struct Fingerprint {
     pub key: String,
     pub client_ip: String,
     pub addr: SocketAddr,
+    pub tp_session_id: Option<Arc<str>>,
+}
+
+// Equality covers device identity only: the header session id never changes device comparisons.
+impl PartialEq for Fingerprint {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.client_ip == other.client_ip && self.addr == other.addr
+    }
+}
+
+impl Eq for Fingerprint {}
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Fingerprint")
+            .field("key", &self.key)
+            .field("client_ip", &self.client_ip)
+            .field("addr", &self.addr)
+            .field("tp_session_id", &self.tp_session_id.as_ref().map(|id| short_hash_for_log(id)))
+            .finish()
+    }
 }
 
 impl Fingerprint {
-    pub fn new(key: String, client_ip: String, addr: SocketAddr) -> Self { Self { key, client_ip, addr } }
+    pub fn new(key: String, client_ip: String, addr: SocketAddr) -> Self {
+        Self { key, client_ip, addr, tp_session_id: None }
+    }
+
+    pub fn new_with_tp_session_id(
+        key: String,
+        client_ip: String,
+        addr: SocketAddr,
+        tp_session_id: Option<Arc<str>>,
+    ) -> Self {
+        Self { key, client_ip, addr, tp_session_id }
+    }
+
+    pub fn with_tp_session_id(mut self, tp_session_id: Option<Arc<str>>) -> Self {
+        self.tp_session_id = tp_session_id;
+        self
+    }
+
+    /// The classic identity component: the fingerprint key, or the peer address for socket-bound tokens.
+    pub fn classic_component(&self, socket_bound: bool) -> String {
+        if socket_bound {
+            self.addr.to_string()
+        } else {
+            self.key.clone()
+        }
+    }
+
+    /// The master identity component: the header session id when present, else the classic component.
+    /// Socket-bound tokens keep the peer address next to the header id.
+    pub fn master_component(&self, socket_bound: bool) -> String {
+        match &self.tp_session_id {
+            Some(id) if socket_bound => format!("tp:{id}@{}", self.addr),
+            Some(id) => format!("tp:{id}"),
+            None => self.classic_component(socket_bound),
+        }
+    }
 
     pub fn from_headers_and_addr(headers: &HeaderMap, addr: SocketAddr) -> Self {
         let mut user_agent = None;
         let mut forwarded_for = None;
         let mut real_ip = None;
+        let mut tp_session_id = None;
         for header in headers {
             if header.0.as_str().eq_ignore_ascii_case(axum::http::header::USER_AGENT.as_str()) {
                 if let Ok(val) = header.1.to_str() {
@@ -49,6 +127,10 @@ impl Fingerprint {
                 if let Ok(val) = header.1.to_str() {
                     real_ip = validate_header(val);
                 }
+            } else if header.0.as_str().eq_ignore_ascii_case(HEADER_TP_SESSION_ID) {
+                if let Ok(val) = header.1.to_str() {
+                    tp_session_id = validate_client_id(val).map(Arc::from);
+                }
             }
         }
 
@@ -60,7 +142,7 @@ impl Fingerprint {
         let ua = user_agent.unwrap_or_else(String::new);
         let key = format!("{client_ip}|{ua}");
 
-        Self::new(key, client_ip, addr)
+        Self::new_with_tp_session_id(key, client_ip, addr, tp_session_id)
     }
 }
 
@@ -89,5 +171,81 @@ impl Fingerprint {
             .map_err(|_| AuthRejection::MissingPeerAddress)?;
 
         Ok(Self::from_headers_and_addr(&req.headers, addr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{short_hash_for_log, validate_client_id, Fingerprint, HEADER_TP_SESSION_ID};
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::{net::SocketAddr, sync::Arc};
+
+    fn addr() -> SocketAddr { "203.0.113.7:5000".parse().unwrap() }
+
+    fn headers_with(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("test-agent"));
+        headers.insert(HEADER_TP_SESSION_ID, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn valid_header_id_is_parsed() {
+        let fp = Fingerprint::from_headers_and_addr(&headers_with("client-start-1"), addr());
+        assert_eq!(fp.tp_session_id.as_deref(), Some("client-start-1"));
+        assert_eq!(fp.key, "203.0.113.7|test-agent");
+    }
+
+    #[test]
+    fn invalid_header_ids_fall_back_to_none() {
+        let long = "x".repeat(129);
+        for value in [long.as_str(), "", "has space"] {
+            let fp = Fingerprint::from_headers_and_addr(&headers_with(value), addr());
+            assert_eq!(fp.tp_session_id, None, "value: {value:?}");
+        }
+        assert_eq!(validate_client_id("has space"), None);
+        assert_eq!(validate_client_id(""), None);
+        assert_eq!(validate_client_id(&"x".repeat(129)), None);
+        assert_eq!(validate_client_id(&"x".repeat(128)), Some("x".repeat(128).as_str()));
+        assert_eq!(validate_client_id("non-ascii-\u{00e9}"), None);
+    }
+
+    #[test]
+    fn missing_header_id_is_none() {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("test-agent"));
+        let fp = Fingerprint::from_headers_and_addr(&headers, addr());
+        assert_eq!(fp.tp_session_id, None);
+    }
+
+    #[test]
+    fn tp_session_id_does_not_change_equality() {
+        let plain = Fingerprint::new("203.0.113.7|agent".to_string(), "203.0.113.7".to_string(), addr());
+        let with_id = plain.clone().with_tp_session_id(Some(Arc::from("client-start-1")));
+        assert_eq!(plain, with_id);
+        let other = plain.clone().with_tp_session_id(Some(Arc::from("client-start-2")));
+        assert_eq!(plain, other);
+    }
+
+    #[test]
+    fn debug_never_shows_raw_tp_session_id() {
+        let fp = Fingerprint::new("203.0.113.7|agent".to_string(), "203.0.113.7".to_string(), addr())
+            .with_tp_session_id(Some(Arc::from("secret-client-start")));
+        let rendered = format!("{fp:?}");
+        assert!(!rendered.contains("secret-client-start"), "debug output: {rendered}");
+        assert!(rendered.contains(&short_hash_for_log("secret-client-start")), "debug output: {rendered}");
+    }
+
+    #[test]
+    fn master_and_classic_components() {
+        let plain = Fingerprint::new("203.0.113.7|agent".to_string(), "203.0.113.7".to_string(), addr());
+        assert_eq!(plain.classic_component(false), "203.0.113.7|agent");
+        assert_eq!(plain.master_component(false), "203.0.113.7|agent");
+        assert_eq!(plain.classic_component(true), "203.0.113.7:5000");
+        assert_eq!(plain.master_component(true), "203.0.113.7:5000");
+        let with_id = plain.clone().with_tp_session_id(Some(Arc::from("client-start-1")));
+        assert_eq!(with_id.classic_component(false), "203.0.113.7|agent");
+        assert_eq!(with_id.master_component(false), "tp:client-start-1");
+        assert_eq!(with_id.master_component(true), "tp:client-start-1@203.0.113.7:5000");
     }
 }

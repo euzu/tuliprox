@@ -173,6 +173,8 @@ async fn seed_playback_session(
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             playback_id,
         )
@@ -715,6 +717,7 @@ async fn playback_id_admission_ignores_user_limits_when_user_access_control_disa
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn replaced_placeholder_cannot_register_stream_afterwards() {
     let manager = create_test_connection_manager();
     let addr1: SocketAddr = "127.0.0.1:56351".parse().expect("addr1");
@@ -743,6 +746,8 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             },
             Some("same-playback-id"),
             true,
@@ -770,6 +775,8 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             }),
         )
         .await;

@@ -1227,6 +1227,8 @@ async fn activate_session_before_stream_open_stale_follow_up_reclassified_on_cou
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: true,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 

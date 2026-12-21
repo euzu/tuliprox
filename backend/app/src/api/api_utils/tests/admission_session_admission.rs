@@ -313,6 +313,8 @@ async fn resolve_admission_with_strategies_allows_existing_session_even_when_use
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -393,6 +395,8 @@ async fn activated_session_admission_keeps_hls_placeholders_uncounted_via_api_ut
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     app_state
@@ -408,6 +412,8 @@ async fn activated_session_admission_keeps_hls_placeholders_uncounted_via_api_ut
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
 

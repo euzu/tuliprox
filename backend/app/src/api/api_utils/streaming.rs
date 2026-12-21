@@ -6,10 +6,10 @@ use super::{
     open_media_server_stream_for_input, prepare_stream_metering, re_resolve_stalker_url_singleflight,
     resolve_streaming_strategy_with_provider_handle, session_reacquire_cleanup_addrs,
     should_defer_provider_open_for_grace_hold, should_refresh_stalker_playback, split_provider_stream_open,
-    stalker_stream_kind, stream_admission_rejected_response, stream_response_with_provider_handle, try_unwrap_body,
-    ConnectFailedAttempt, CurrentSessionGuard, ForceStreamRequestContext, PlaybackRequestClass, PlaybackSource,
-    RedirectParams, ResourceFetchPolicy, StreamMeteringConfig, StreamOptions, StreamPlaybackOutcome,
-    StreamResponseMode, HLS_MEDIA_CAPACITY_WAIT,
+    stalker_stream_kind, stream_admission_rejected_response, stream_response_with_provider_handle,
+    tp_link_for_session_token, try_unwrap_body, ConnectFailedAttempt, CurrentSessionGuard, ForceStreamRequestContext,
+    PlaybackRequestClass, PlaybackSource, RedirectParams, ResourceFetchPolicy, StreamMeteringConfig, StreamOptions,
+    StreamPlaybackOutcome, StreamResponseMode, HLS_MEDIA_CAPACITY_WAIT,
 };
 use crate::{
     api::{
@@ -868,14 +868,14 @@ pub(super) async fn force_stream_response(
     if cleanup_addrs.is_empty() {
         debug_if_enabled!(
             "Forced reopen cleanup had no stale targets for item_type={item_type:?} session={} current_addr={}",
-            sanitize_sensitive_info(&user_session.token),
+            tuliprox_core::model::short_hash_for_log(&user_session.token),
             sanitize_sensitive_info(&fingerprint.addr.to_string())
         );
     } else {
         debug_if_enabled!(
             "Forced reopen cleanup releasing {} stale target(s) for item_type={item_type:?} session={} current_addr={}",
             cleanup_addrs.len(),
-            sanitize_sensitive_info(&user_session.token),
+            tuliprox_core::model::short_hash_for_log(&user_session.token),
             sanitize_sensitive_info(&fingerprint.addr.to_string())
         );
         cleanup_forced_reopen_addrs(app_state, &user_session.token, &cleanup_addrs).await;
@@ -1115,6 +1115,18 @@ pub(super) async fn force_stream_response(
                     connection_permission,
                     connection_kind: user_session.connection_kind,
                     socket_bound: user_session.socket_bound,
+                    tp_session_id: tp_link_for_session_token(
+                        fingerprint,
+                        &user_session.token,
+                        user_session.socket_bound,
+                    )
+                    .0,
+                    classic_fallback_token: tp_link_for_session_token(
+                        fingerprint,
+                        &user_session.token,
+                        user_session.socket_bound,
+                    )
+                    .1,
                 })
                 .await;
             if !selected_provider_headers.is_empty() {
@@ -1336,6 +1348,8 @@ pub(super) async fn try_shared_stream_response_if_any(
         // creation; `is_over_limit` on an unknown provider is a no-op.
         let provider_name = stream_details.provider_name.as_deref().unwrap_or("shared");
         let effective_permission = if is_free_join { UserConnectionPermission::Allowed } else { connect_permission };
+        let (tp_session_id, classic_fallback_token) =
+            tp_link_for_session_token(fingerprint, session_token, socket_bound);
         let session_params = crate::api::model::CreateUserSessionParams {
             user,
             session_token,
@@ -1347,6 +1361,8 @@ pub(super) async fn try_shared_stream_response_if_any(
             connection_permission: effective_permission,
             connection_kind: Some(connection_kind),
             socket_bound,
+            tp_session_id,
+            classic_fallback_token,
         };
         if let Some(identity) = placeholder_identity {
             let refreshed = if let Some(expected_binding) =
@@ -1572,6 +1588,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 
@@ -1645,6 +1663,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: None,
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
 

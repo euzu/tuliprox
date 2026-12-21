@@ -545,6 +545,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -720,6 +722,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -878,6 +882,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -1006,6 +1012,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-token").await;
@@ -1079,6 +1087,8 @@ mod tests {
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Soft),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         state.active_users.mark_grace_active(&user.username, "victim-soft-token").await;

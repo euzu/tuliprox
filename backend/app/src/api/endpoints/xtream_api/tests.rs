@@ -1918,6 +1918,8 @@ async fn occupy_the_only_connection(app_state: &Arc<AppState>, user: &ProxyUserC
             connection_permission: shared::model::UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let channel = shared::model::StreamChannel {
@@ -2641,6 +2643,8 @@ mod recording_vod {
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
+                tp_session_id: None,
+                classic_fallback_token: None,
             })
             .await;
         let channel = shared::model::StreamChannel {

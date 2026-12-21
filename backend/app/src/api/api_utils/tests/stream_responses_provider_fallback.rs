@@ -130,6 +130,8 @@ async fn create_stream_response_details_preserves_stored_headers_when_fallback_o
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     assert_ne!(created.len(), 0);
@@ -237,6 +239,8 @@ async fn force_provider_stream_response_clears_stored_headers_after_fallback_ope
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::api::model::ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     assert_ne!(created.len(), 0);

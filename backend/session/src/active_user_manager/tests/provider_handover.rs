@@ -28,6 +28,8 @@ async fn viewer(manager: &ActiveUserManager, uid: u32, username: &str, shared_id
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager.add_connection(&addr).await;

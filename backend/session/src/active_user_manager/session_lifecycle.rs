@@ -69,6 +69,8 @@ impl Default for UserSession {
         Self {
             token: String::new(),
             playback_id: None,
+            tp_session_id: None,
+            classic_fallback_token: String::new(),
             transition_version: 1,
             virtual_id: 0,
             provider: Arc::from(""),
@@ -208,6 +210,8 @@ pub(super) struct UserSessionParams<'a> {
     pub(super) connection_permission: UserConnectionPermission,
     pub(super) connection_kind: Option<ConnectionKind>,
     pub(super) socket_bound: bool,
+    pub(super) tp_session_id: Option<Arc<str>>,
+    pub(super) classic_fallback_token: Option<String>,
 }
 
 /// How a terminate may remove a pending member binding when
@@ -483,6 +487,8 @@ impl ActiveUserManager {
         playback_id: Option<&str>,
         clear_ended: bool,
     ) -> (u64, SessionIdentity, Option<DivergenceSnapshot>, bool, Option<u64>) {
+        let tp_session_id = request.tp_session_id.clone();
+        let classic_fallback_token = request.classic_fallback_token.clone();
         let CreateUserSessionParams {
             user,
             session_token,
@@ -494,17 +500,23 @@ impl ActiveUserManager {
             connection_permission,
             connection_kind,
             socket_bound,
+            tp_session_id: _,
+            classic_fallback_token: _,
         } = *request;
         if clear_ended {
             user_connections.ended_sessions.remove(session_token);
         }
         let username = &user.username;
+        // Re-resolve under the write lock held by the caller of this data helper.
+        let classic_token = classic_fallback_token.as_deref().unwrap_or(session_token);
+        let effective_token =
+            user_connections.resolve_effective_token(username, session_token, tp_session_id.as_deref(), classic_token);
         let connection_data = user_connections
             .by_key
             .entry(username.clone())
             .or_insert_with(|| UserConnectionData::new(0, user.max_connections, user.soft_connections));
 
-        if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == session_token) {
+        if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == effective_token) {
             session.ts = current_time_secs();
             session.socket_bound = socket_bound;
             if !client_ip.is_empty() {
@@ -517,20 +529,24 @@ impl ActiveUserManager {
             if let Some(playback_id) = playback_id {
                 session.playback_id = Some(Arc::from(playback_id));
             }
+            // Binding an adopted classic session happens in this same write.
+            session.bind_tp_session_id(tp_session_id.as_ref());
             if session.permission == UserConnectionPermission::Exhausted {
                 Self::update_session_admission(session, connection_permission, None);
             }
             let version = Self::bump_session_transition_version(session);
             let identity = session.identity();
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            let pending_generation =
-                user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+            let pending_generation = user_connections
+                .pending_member_bindings
+                .get(effective_token.as_str())
+                .map(|(_, _, generation)| *generation);
             return (version, identity, divergence_snapshot, false, pending_generation);
         }
 
         let session = Self::new_user_session(&UserSessionParams {
             change_wakes: &self.deferred_wakes,
-            session_token,
+            session_token: &effective_token,
             playback_id,
             virtual_id,
             provider,
@@ -540,13 +556,17 @@ impl ActiveUserManager {
             connection_permission,
             connection_kind,
             socket_bound,
+            tp_session_id: tp_session_id.clone(),
+            classic_fallback_token: classic_fallback_token.clone(),
         });
         let version = session.transition_version;
         let identity = session.identity();
         connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-        let pending_generation =
-            user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
+        let pending_generation = user_connections
+            .pending_member_bindings
+            .get(effective_token.as_str())
+            .map(|(_, _, generation)| *generation);
         (version, identity, divergence_snapshot, true, pending_generation)
     }
 
@@ -972,7 +992,11 @@ impl ActiveUserManager {
         if connection_changed {
             self.log_active_user().await;
         }
-        debug!("GraceActive expired for session {token} in {username}, released {} streams", removed_streams.len());
+        debug!(
+            "GraceActive expired for session {} in {username}, released {} streams",
+            tuliprox_core::model::short_hash_for_log(token),
+            removed_streams.len()
+        );
     }
 
     /// Terminates the session and all associated streams for a playback.
@@ -1130,7 +1154,11 @@ impl ActiveUserManager {
         for action in promotions {
             self.emit_promotion_update(username, action).await;
         }
-        debug!("Terminated session {session_token} for user {username}, released {} streams", removed_streams.len());
+        debug!(
+            "Terminated session {} for user {username}, released {} streams",
+            tuliprox_core::model::short_hash_for_log(session_token),
+            removed_streams.len()
+        );
         true
     }
 
