@@ -2747,7 +2747,9 @@ impl SubsonicUserState {
         result
     }
 
-    /// A clone of the state of one key, empty when nothing is stored.
+    /// Test only clone of the state of one key, empty when nothing
+    /// is stored. Production reads project only the answer they need.
+    #[cfg(test)]
     pub async fn snapshot(&self, key: &str) -> Result<UserStateData, UserStateError> {
         self.read(key, Clone::clone).await
     }

@@ -8,8 +8,9 @@
 
 use super::{
     model::{
-        album_child, album_id3, artist_entry, artist_id3, dir_child, track_child_view, AlbumInfo, ArtistInfo,
-        ArtistInfo2, ArtistsId3, Child, Directory, Genre, Index, IndexId3, Indexes, MusicFolder, ScanStatus, User,
+        album_child, album_id3, artist_entry, artist_id3, dir_child, track_child_view, AlbumInfo, Annotations,
+        ArtistInfo, ArtistInfo2, ArtistsId3, Child, Directory, Genre, Index, IndexId3, Indexes, MusicFolder,
+        ScanStatus, User,
     },
     response::{SubsonicError, SubsonicResult},
     user::{album_annotations, artist_annotations, id_annotations, track_annotations},
@@ -18,7 +19,9 @@ use super::{
 use crate::api::model::{UserStateData, UserStateError};
 use serde::Serialize;
 use serde_json::Value;
-use tuliprox_library::library::music_index::{AlbumListQuery, AlbumListType, SearchQuery};
+use tuliprox_library::library::music_index::{
+    AlbumListQuery, AlbumListType, MusicAlbum, MusicArtist, MusicTrack, SearchQuery,
+};
 
 const PAGE_CAP: usize = 500;
 
@@ -72,23 +75,27 @@ pub(super) fn folder_filter(req: &SubsonicRequest) -> SubsonicResult<Option<u32>
 
 fn seed() -> u64 { fastrand::u64(..) }
 
-/// The requesting user state, empty for a request without a user.
-/// Only the incarnation that authenticated reads its state, so a
-/// recreated account under the same name answers not authorized.
-/// A state file that cannot load answers with a fixed generic
-/// message, so a browsing call never treats an unreadable file as
-/// an empty state and never leaks the server file path.
-async fn user_data(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
-    match &req.user {
-        Some(user) => match req.state.subsonic_users.read_if_epoch(&user.key, user.epoch, Clone::clone).await {
-            Ok(Some(data)) => Ok(data),
+/// Projects one answer out of the requesting user state inside
+/// the epoch read, so only the answer clones out. A request
+/// without a user projects over the empty state. Only the
+/// incarnation that authenticated reads its state, so a recreated
+/// account under the same name answers not authorized. A state
+/// file that cannot load answers with a fixed generic message, so
+/// a browsing call never treats an unreadable file as an empty
+/// state and never leaks the server file path.
+async fn own_read<T>(req: &SubsonicRequest, project: impl FnOnce(&UserStateData) -> T) -> SubsonicResult<T> {
+    if let Some(user) = &req.user {
+        match req.state.subsonic_users.read_if_epoch(&user.key, user.epoch, project).await {
+            Ok(Some(value)) => Ok(value),
             Ok(None) | Err(UserStateError::Stale | UserStateError::Retired) => Err(SubsonicError::not_authorized()),
             Err(err) => {
                 log::warn!("Subsonic user state load failed for '{}': {err}", user.username);
                 Err(SubsonicError::generic("Internal server error"))
             }
-        },
-        None => Ok(UserStateData::default()),
+        }
+    } else {
+        let empty = UserStateData::default();
+        Ok(project(&empty))
     }
 }
 
@@ -126,20 +133,15 @@ pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
     let modified = req.view.last_modified_ms();
     let since = opt_i64(&req, "ifModifiedSince", 0);
     let (index, child) = if modified > since {
-        let data = user_data(&req).await?;
-        let index = req
-            .view
-            .top_level_artists(folder_id)
-            .into_iter()
-            .map(|group| Index {
-                name: group.letter.to_string(),
-                artist: group
-                    .artist_ids
-                    .iter()
-                    .filter_map(|id| req.view.artist_by_index(*id))
-                    .map(|a| artist_entry(a, Some(&artist_annotations(&data, a))))
-                    .collect(),
-            })
+        let groups = req.view.top_level_artists(folder_id);
+        let kept: Vec<usize> = groups
+            .iter()
+            .map(|group| group.artist_ids.iter().filter(|id| req.view.artist_by_index(**id).is_some()).count())
+            .collect();
+        let artists: Vec<&MusicArtist> = groups
+            .iter()
+            .flat_map(|group| group.artist_ids.iter())
+            .filter_map(|id| req.view.artist_by_index(*id))
             .collect();
         // Tracks sitting directly in a folder root have no artist
         // group; list them as top-level children.
@@ -147,14 +149,34 @@ pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
             Some(id) => vec![id],
             None => req.view.folders().into_iter().map(|folder| folder.id).collect(),
         };
-        let mut child: Vec<Child> = Vec::new();
-        for id in folders {
-            for track_id in req.view.top_level_index(id).track_ids {
-                if let Some(track) = req.index.tracks().get(track_id) {
-                    child.push(track_child_view(&req.view, track, Some(&track_annotations(&data, track))));
-                }
-            }
-        }
+        let tracks: Vec<&MusicTrack> = folders
+            .iter()
+            .flat_map(|id| req.view.top_level_index(*id).track_ids)
+            .filter_map(|track_id| req.index.tracks().get(track_id))
+            .collect();
+        let (artist_ann, track_ann) = own_read(&req, |data| {
+            (
+                artists.iter().map(|a| artist_annotations(data, a)).collect::<Vec<_>>(),
+                tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>(),
+            )
+        })
+        .await?;
+        let mut flat = artists
+            .iter()
+            .zip(artist_ann.iter())
+            .map(|(a, ann)| artist_entry(a, Some(ann)))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let index = groups
+            .into_iter()
+            .zip(kept)
+            .map(|(group, kept)| Index { name: group.letter.to_string(), artist: flat.by_ref().take(kept).collect() })
+            .collect();
+        let child = tracks
+            .iter()
+            .zip(track_ann.iter())
+            .map(|(track, ann)| track_child_view(&req.view, track, Some(ann)))
+            .collect();
         (index, child)
     } else {
         (Vec::new(), Vec::new())
@@ -176,20 +198,23 @@ struct ArtistsPayload {
 
 pub async fn get_artists(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
-    let data = user_data(&req).await?;
-    let index = req
-        .view
-        .top_level_artists(folder_id)
+    let groups = req.view.top_level_artists(folder_id);
+    let kept: Vec<usize> = groups
+        .iter()
+        .map(|group| group.artist_ids.iter().filter(|id| req.view.artist_by_index(**id).is_some()).count())
+        .collect();
+    let artists: Vec<&MusicArtist> = groups
+        .iter()
+        .flat_map(|group| group.artist_ids.iter())
+        .filter_map(|id| req.view.artist_by_index(*id))
+        .collect();
+    let ann = own_read(&req, |data| artists.iter().map(|a| artist_annotations(data, a)).collect::<Vec<_>>()).await?;
+    let mut flat =
+        artists.iter().zip(ann.iter()).map(|(a, ann)| artist_id3(a, Some(ann))).collect::<Vec<_>>().into_iter();
+    let index = groups
         .into_iter()
-        .map(|group| IndexId3 {
-            name: group.letter.to_string(),
-            artist: group
-                .artist_ids
-                .iter()
-                .filter_map(|id| req.view.artist_by_index(*id))
-                .map(|a| artist_id3(a, Some(&artist_annotations(&data, a))))
-                .collect(),
-        })
+        .zip(kept)
+        .map(|(group, kept)| IndexId3 { name: group.letter.to_string(), artist: flat.by_ref().take(kept).collect() })
         .collect();
     payload(ArtistsPayload {
         artists: ArtistsId3 {
@@ -239,56 +264,58 @@ fn dir_directory(
 
 pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    let data = user_data(&req).await?;
-    let directory = if let Ok(dir) = req.require_visible_dir(id) {
-        dir_directory(&req, dir, &data)
-    } else if let Ok(folder_id) = id.parse::<u32>() {
-        match req.index.root_dir(folder_id).and_then(|root| req.view.dir_by_id(root.id.as_ref())) {
-            Some(root) => dir_directory(&req, root, &data),
-            None => return Err(not_found()),
+    let directory = own_read(&req, |data| {
+        if let Ok(dir) = req.require_visible_dir(id) {
+            Ok(dir_directory(&req, dir, data))
+        } else if let Ok(folder_id) = id.parse::<u32>() {
+            match req.index.root_dir(folder_id).and_then(|root| req.view.dir_by_id(root.id.as_ref())) {
+                Some(root) => Ok(dir_directory(&req, root, data)),
+                None => Err(not_found()),
+            }
+        } else if let Some(artist) = req.view.artist_by_id(id) {
+            let ann = artist_annotations(data, artist);
+            let mut directory = Directory {
+                id: artist.id.to_string(),
+                parent: None,
+                name: artist.name.to_string(),
+                starred: None,
+                user_rating: None,
+                average_rating: None,
+                play_count: None,
+                child: artist
+                    .album_ids
+                    .iter()
+                    .filter_map(|album_id| req.view.album_by_index(*album_id))
+                    .map(|album| album_child(&req.index, album, Some(&album_annotations(data, &req.index, album))))
+                    .collect(),
+            };
+            ann.apply_directory(&mut directory);
+            Ok(directory)
+        } else if let Some(album) = req.view.album_by_id(id) {
+            let artist_id = req.index.artists().get(album.album_artist_id).map(|artist| artist.id.to_string());
+            let ann = album_annotations(data, &req.index, album);
+            let mut directory = Directory {
+                id: album.id.to_string(),
+                parent: artist_id,
+                name: album.name.to_string(),
+                starred: None,
+                user_rating: None,
+                average_rating: None,
+                play_count: None,
+                child: album
+                    .track_ids
+                    .iter()
+                    .filter_map(|track_id| req.index.tracks().get(*track_id))
+                    .map(|track| track_child_view(&req.view, track, Some(&track_annotations(data, track))))
+                    .collect(),
+            };
+            ann.apply_directory(&mut directory);
+            Ok(directory)
+        } else {
+            Err(not_found())
         }
-    } else if let Some(artist) = req.view.artist_by_id(id) {
-        let ann = artist_annotations(&data, artist);
-        let mut directory = Directory {
-            id: artist.id.to_string(),
-            parent: None,
-            name: artist.name.to_string(),
-            starred: None,
-            user_rating: None,
-            average_rating: None,
-            play_count: None,
-            child: artist
-                .album_ids
-                .iter()
-                .filter_map(|album_id| req.view.album_by_index(*album_id))
-                .map(|album| album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
-                .collect(),
-        };
-        ann.apply_directory(&mut directory);
-        directory
-    } else if let Some(album) = req.view.album_by_id(id) {
-        let artist_id = req.index.artists().get(album.album_artist_id).map(|artist| artist.id.to_string());
-        let ann = album_annotations(&data, &req.index, album);
-        let mut directory = Directory {
-            id: album.id.to_string(),
-            parent: artist_id,
-            name: album.name.to_string(),
-            starred: None,
-            user_rating: None,
-            average_rating: None,
-            play_count: None,
-            child: album
-                .track_ids
-                .iter()
-                .filter_map(|track_id| req.index.tracks().get(*track_id))
-                .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
-                .collect(),
-        };
-        ann.apply_directory(&mut directory);
-        directory
-    } else {
-        return Err(not_found());
-    };
+    })
+    .await??;
     payload(DirectoryPayload { directory })
 }
 
@@ -300,14 +327,17 @@ struct ArtistPayload {
 pub async fn get_artist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
     let artist = req.require_visible_artist(id)?;
-    let data = user_data(&req).await?;
-    let ann = artist_annotations(&data, artist);
-    let albums = artist
-        .album_ids
-        .iter()
-        .filter_map(|album_id| req.view.album_by_index(*album_id))
-        .map(|album| album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
-        .collect();
+    let albums: Vec<&MusicAlbum> =
+        artist.album_ids.iter().filter_map(|album_id| req.view.album_by_index(*album_id)).collect();
+    let (ann, album_ann) = own_read(&req, |data| {
+        (
+            artist_annotations(data, artist),
+            albums.iter().map(|album| album_annotations(data, &req.index, album)).collect::<Vec<_>>(),
+        )
+    })
+    .await?;
+    let albums =
+        albums.iter().zip(album_ann.iter()).map(|(album, ann)| album_id3(&req.index, album, Some(ann))).collect();
     payload(ArtistPayload {
         artist: super::model::ArtistWithAlbumsId3 { artist: artist_id3(artist, Some(&ann)), album: albums },
     })
@@ -321,14 +351,17 @@ struct AlbumPayload {
 pub async fn get_album(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
     let album = req.require_visible_album(id)?;
-    let data = user_data(&req).await?;
-    let ann = album_annotations(&data, &req.index, album);
-    let songs = album
-        .track_ids
-        .iter()
-        .filter_map(|track_id| req.index.tracks().get(*track_id))
-        .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
-        .collect();
+    let tracks: Vec<&MusicTrack> =
+        album.track_ids.iter().filter_map(|track_id| req.index.tracks().get(*track_id)).collect();
+    let (ann, track_ann) = own_read(&req, |data| {
+        (
+            album_annotations(data, &req.index, album),
+            tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>(),
+        )
+    })
+    .await?;
+    let songs =
+        tracks.iter().zip(track_ann.iter()).map(|(track, ann)| track_child_view(&req.view, track, Some(ann))).collect();
     payload(AlbumPayload {
         album: super::model::AlbumId3WithSongs { album: album_id3(&req.index, album, Some(&ann)), song: songs },
     })
@@ -342,8 +375,8 @@ struct SongPayload {
 pub async fn get_song(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
     let track = req.require_visible_track(id)?;
-    let data = user_data(&req).await?;
-    payload(SongPayload { song: track_child_view(&req.view, track, Some(&track_annotations(&data, track))) })
+    let ann = own_read(&req, |data| track_annotations(data, track)).await?;
+    payload(SongPayload { song: track_child_view(&req.view, track, Some(&ann)) })
 }
 
 #[derive(Serialize)]
@@ -555,31 +588,41 @@ pub(crate) fn user_album_list_page(
     (total, page)
 }
 
-fn album_list_indices(req: &SubsonicRequest, data: &UserStateData) -> SubsonicResult<Vec<usize>> {
-    Ok(match album_list_request(req)? {
+/// The returned page of one album list with the annotations of
+/// the page albums. A per-user kind ranks inside its read; an
+/// index kind reads only the page annotations. The first empty
+/// read keeps the old error order: state load errors precede
+/// list parsing.
+async fn album_list_items(req: &SubsonicRequest) -> SubsonicResult<Vec<(&MusicAlbum, Annotations)>> {
+    own_read(req, |_| ()).await?;
+    let indices = match album_list_request(req)? {
         AlbumListRequest::Index(query) => req.view.album_list(query),
         AlbumListRequest::User(kind, folder_id, offset, size) => {
-            user_album_list_page(&req.view, &req.index, data, kind, folder_id, offset, size).1
+            own_read(req, |data| user_album_list_page(&req.view, &req.index, data, kind, folder_id, offset, size).1)
+                .await?
         }
-    })
+    };
+    let albums: Vec<&MusicAlbum> = indices.iter().filter_map(|id| req.view.album_by_index(*id)).collect();
+    let ann =
+        own_read(req, |data| albums.iter().map(|album| album_annotations(data, &req.index, album)).collect::<Vec<_>>())
+            .await?;
+    Ok(albums.into_iter().zip(ann).collect())
 }
 
 pub async fn get_album_list(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let data = user_data(&req).await?;
-    let albums = album_list_indices(&req, &data)?
-        .iter()
-        .filter_map(|id| req.view.album_by_index(*id))
-        .map(|album| album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
+    let albums = album_list_items(&req)
+        .await?
+        .into_iter()
+        .map(|(album, ann)| album_child(&req.index, album, Some(&ann)))
         .collect();
     payload(AlbumListPayload { album_list: AlbumListBody { albums } })
 }
 
 pub async fn get_album_list2(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let data = user_data(&req).await?;
-    let albums = album_list_indices(&req, &data)?
-        .iter()
-        .filter_map(|id| req.view.album_by_index(*id))
-        .map(|album| album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
+    let albums = album_list_items(&req)
+        .await?
+        .into_iter()
+        .map(|(album, ann)| album_id3(&req.index, album, Some(&ann)))
         .collect();
     payload(AlbumList2Payload { album_list: AlbumList2Body { albums } })
 }
@@ -598,22 +641,20 @@ struct RandomSongsPayload {
 
 pub async fn get_random_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
-    let data = user_data(&req).await?;
     let size = opt_count(&req, "size", 10).min(PAGE_CAP);
-    let songs = req
-        .view
-        .random_songs(
-            size,
-            req.params.get("genre"),
-            opt_year(&req, "fromYear"),
-            opt_year(&req, "toYear"),
-            folder_id,
-            seed(),
-        )
-        .iter()
-        .filter_map(|id| req.index.tracks().get(*id))
-        .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
-        .collect();
+    let indices = req.view.random_songs(
+        size,
+        req.params.get("genre"),
+        opt_year(&req, "fromYear"),
+        opt_year(&req, "toYear"),
+        folder_id,
+        seed(),
+    );
+    let tracks: Vec<&MusicTrack> = indices.iter().filter_map(|id| req.index.tracks().get(*id)).collect();
+    let ann =
+        own_read(&req, |data| tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>()).await?;
+    let songs =
+        tracks.iter().zip(ann.iter()).map(|(track, ann)| track_child_view(&req.view, track, Some(ann))).collect();
     payload(RandomSongsPayload { random_songs: SongsPayload { songs } })
 }
 
@@ -626,14 +667,12 @@ struct SongsByGenrePayload {
 pub async fn get_songs_by_genre(req: SubsonicRequest) -> SubsonicResult<Value> {
     let genre = required_param(&req, "genre")?;
     let folder_id = folder_filter(&req)?;
-    let data = user_data(&req).await?;
-    let songs = req
-        .view
-        .songs_by_genre(genre, opt_count(&req, "count", 10), opt_count(&req, "offset", 0), folder_id)
-        .iter()
-        .filter_map(|id| req.index.tracks().get(*id))
-        .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
-        .collect();
+    let indices = req.view.songs_by_genre(genre, opt_count(&req, "count", 10), opt_count(&req, "offset", 0), folder_id);
+    let tracks: Vec<&MusicTrack> = indices.iter().filter_map(|id| req.index.tracks().get(*id)).collect();
+    let ann =
+        own_read(&req, |data| tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>()).await?;
+    let songs =
+        tracks.iter().zip(ann.iter()).map(|(track, ann)| track_child_view(&req.view, track, Some(ann))).collect();
     payload(SongsByGenrePayload { songs_by_genre: SongsPayload { songs } })
 }
 
@@ -675,29 +714,42 @@ struct SearchResult2Body {
     song: Vec<Child>,
 }
 
+/// The returned search hits with the annotations of the page
+/// items. One read covers all three hit lists.
+async fn search_annotations<'a>(
+    req: &'a SubsonicRequest,
+    hits: &SearchHits,
+) -> SubsonicResult<(
+    Vec<(&'a MusicArtist, Annotations)>,
+    Vec<(&'a MusicAlbum, Annotations)>,
+    Vec<(&'a MusicTrack, Annotations)>,
+)> {
+    let artists: Vec<&MusicArtist> = hits.artists.iter().filter_map(|id| req.view.artist_by_index(*id)).collect();
+    let albums: Vec<&MusicAlbum> = hits.albums.iter().filter_map(|id| req.view.album_by_index(*id)).collect();
+    let tracks: Vec<&MusicTrack> = hits.songs.iter().filter_map(|id| req.index.tracks().get(*id)).collect();
+    let (artist_ann, album_ann, track_ann) = own_read(req, |data| {
+        (
+            artists.iter().map(|a| artist_annotations(data, a)).collect::<Vec<_>>(),
+            albums.iter().map(|a| album_annotations(data, &req.index, a)).collect::<Vec<_>>(),
+            tracks.iter().map(|t| track_annotations(data, t)).collect::<Vec<_>>(),
+        )
+    })
+    .await?;
+    Ok((
+        artists.into_iter().zip(artist_ann).collect(),
+        albums.into_iter().zip(album_ann).collect(),
+        tracks.into_iter().zip(track_ann).collect(),
+    ))
+}
+
 pub async fn search2(req: SubsonicRequest) -> SubsonicResult<Value> {
     let hits = search_hits(&req)?;
-    let data = user_data(&req).await?;
+    let (artists, albums, tracks) = search_annotations(&req, &hits).await?;
     payload(SearchResult2Payload {
         result: SearchResult2Body {
-            artist: hits
-                .artists
-                .iter()
-                .filter_map(|id| req.view.artist_by_index(*id))
-                .map(|a| artist_entry(a, Some(&artist_annotations(&data, a))))
-                .collect(),
-            album: hits
-                .albums
-                .iter()
-                .filter_map(|id| req.view.album_by_index(*id))
-                .map(|a| album_child(&req.index, a, Some(&album_annotations(&data, &req.index, a))))
-                .collect(),
-            song: hits
-                .songs
-                .iter()
-                .filter_map(|id| req.index.tracks().get(*id))
-                .map(|t| track_child_view(&req.view, t, Some(&track_annotations(&data, t))))
-                .collect(),
+            artist: artists.into_iter().map(|(a, ann)| artist_entry(a, Some(&ann))).collect(),
+            album: albums.into_iter().map(|(a, ann)| album_child(&req.index, a, Some(&ann))).collect(),
+            song: tracks.into_iter().map(|(t, ann)| track_child_view(&req.view, t, Some(&ann))).collect(),
         },
     })
 }
@@ -720,27 +772,12 @@ struct SearchResult3Body {
 
 pub async fn search3(req: SubsonicRequest) -> SubsonicResult<Value> {
     let hits = search_hits(&req)?;
-    let data = user_data(&req).await?;
+    let (artists, albums, tracks) = search_annotations(&req, &hits).await?;
     payload(SearchResult3Payload {
         result: SearchResult3Body {
-            artist: hits
-                .artists
-                .iter()
-                .filter_map(|id| req.view.artist_by_index(*id))
-                .map(|a| artist_id3(a, Some(&artist_annotations(&data, a))))
-                .collect(),
-            album: hits
-                .albums
-                .iter()
-                .filter_map(|id| req.view.album_by_index(*id))
-                .map(|a| album_id3(&req.index, a, Some(&album_annotations(&data, &req.index, a))))
-                .collect(),
-            song: hits
-                .songs
-                .iter()
-                .filter_map(|id| req.index.tracks().get(*id))
-                .map(|t| track_child_view(&req.view, t, Some(&track_annotations(&data, t))))
-                .collect(),
+            artist: artists.into_iter().map(|(a, ann)| artist_id3(a, Some(&ann))).collect(),
+            album: albums.into_iter().map(|(a, ann)| album_id3(&req.index, a, Some(&ann))).collect(),
+            song: tracks.into_iter().map(|(t, ann)| track_child_view(&req.view, t, Some(&ann))).collect(),
         },
     })
 }
