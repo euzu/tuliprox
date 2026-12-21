@@ -22,6 +22,7 @@ async fn flush_dirty_retry_states_retries_persist_after_transient_failure() {
             cooldown_until_ts: None,
             last_error: Some("temporary failure".to_string()),
             source_last_modified: None,
+            ignored_until_ts: None,
         }),
         probe: None,
         tmdb: None,
@@ -62,6 +63,7 @@ fn metadata_retry_state_disk_roundtrip() {
             cooldown_until_ts: Some(1_700_043_200),
             last_error: Some("resolve exhausted".to_string()),
             source_last_modified: None,
+            ignored_until_ts: None,
         }),
         probe: Some(RetryState {
             attempts: 3,
@@ -69,6 +71,7 @@ fn metadata_retry_state_disk_roundtrip() {
             cooldown_until_ts: Some(1_700_086_400),
             last_error: Some("probe timeout".to_string()),
             source_last_modified: None,
+            ignored_until_ts: None,
         }),
         tmdb: Some(RetryState {
             attempts: 0,
@@ -76,6 +79,7 @@ fn metadata_retry_state_disk_roundtrip() {
             cooldown_until_ts: Some(1_700_172_800),
             last_error: Some("tmdb no match".to_string()),
             source_last_modified: Some(999),
+            ignored_until_ts: None,
         }),
         updated_at_ts: 1_700_000_000,
     };
@@ -122,11 +126,41 @@ fn msgpack_backward_compat_old_4field_retry_state() {
 
     let bytes = rmp_serde::to_vec(&old).expect("old format should serialize");
     let result = rmp_serde::from_slice::<RetryStateDbValue>(&bytes);
-    assert!(result.is_ok(), "deserializing old 4-field format into new 5-field struct should succeed, got: {result:?}");
+    assert!(result.is_ok(), "deserializing old 4-field format into new struct should succeed, got: {result:?}");
     let loaded = result.unwrap();
     assert_eq!(loaded.attempts, 3);
     assert_eq!(loaded.cooldown_until_ts, Some(1_700_043_200));
     assert_eq!(loaded.source_last_modified, None);
+    assert_eq!(loaded.ignored_until_ts, None);
+}
+
+#[test]
+fn msgpack_backward_compat_5field_retry_state_without_ignore() {
+    // Simulate the pre-ignore 5-field format (before ignored_until_ts was added last).
+    #[derive(Debug, serde::Serialize)]
+    struct OldRetryStateDbValue {
+        attempts: u8,
+        next_allowed_at_ts: i64,
+        cooldown_until_ts: Option<i64>,
+        last_error: Option<String>,
+        #[serde(default)]
+        source_last_modified: Option<u64>,
+    }
+
+    let old = OldRetryStateDbValue {
+        attempts: 2,
+        next_allowed_at_ts: 1_700_000_000,
+        cooldown_until_ts: Some(1_700_043_200),
+        last_error: Some("HTTP 500".to_string()),
+        source_last_modified: Some(42),
+    };
+
+    let bytes = rmp_serde::to_vec(&old).expect("old format should serialize");
+    let loaded = rmp_serde::from_slice::<RetryStateDbValue>(&bytes).expect("old 5-field record should decode");
+    assert_eq!(loaded.attempts, 2);
+    assert_eq!(loaded.cooldown_until_ts, Some(1_700_043_200));
+    assert_eq!(loaded.source_last_modified, Some(42));
+    assert_eq!(loaded.ignored_until_ts, None);
 }
 
 #[test]

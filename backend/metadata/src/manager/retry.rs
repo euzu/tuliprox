@@ -21,6 +21,7 @@ pub(super) struct RetryState {
     pub(super) cooldown_until_ts: Option<i64>,
     pub(super) last_error: Option<String>,
     pub(super) source_last_modified: Option<u64>,
+    pub(super) ignored_until_ts: Option<i64>,
 }
 
 impl RetryState {
@@ -31,6 +32,7 @@ impl RetryState {
             cooldown_until_ts: None,
             last_error: None,
             source_last_modified: None,
+            ignored_until_ts: None,
         }
     }
 }
@@ -56,7 +58,9 @@ impl TaskRetryState {
     pub(super) fn touch(&mut self, now_ts: i64) { self.updated_at_ts = now_ts.max(1); }
 
     pub(super) fn max_domain_timestamp(&self) -> i64 {
-        let domain_max = |state: &RetryState| state.next_allowed_at_ts.max(state.cooldown_until_ts.unwrap_or(0));
+        let domain_max = |state: &RetryState| {
+            state.next_allowed_at_ts.max(state.cooldown_until_ts.unwrap_or(0)).max(state.ignored_until_ts.unwrap_or(0))
+        };
         self.resolve
             .as_ref()
             .map_or(0, domain_max)
@@ -198,54 +202,17 @@ impl InputWorker {
         }
     }
 
-    /// Re-applies manager-recorded suppressions for one key to the bundle
-    /// about to persist. The resolve map lands in the resolve slot and each
-    /// generalized ignore lands in its own domain slot, mirroring the
-    /// reload rebuild. A worker snapshot taken before an ignore therefore
-    /// cannot overwrite that ignore. Deadline rule matches the resolve
-    /// sync: the cooldown end when set, else the next-allowed time, active
-    /// only while it sits in the future.
+    /// Re-applies recorded ignores to the bundle about to persist. Only the
+    /// ignore deadline is set; normal cooldowns keep the snapshot values, so
+    /// a stale snapshot cannot overwrite an ignore and a cleared domain
+    /// regains only its ignore, never a resurrected backoff.
     fn reapply_recorded_suppressions(&self, key: &TaskKey, bundle: &mut TaskRetryState, now_ts: i64) {
         let scoped_key = ScopedTaskKey::new(self.input_name.clone(), key.clone());
-        let resolve_until_ts = self.resolve_enqueue_suppressions.get(&scoped_key).map(|entry| *entry);
-        if let Some(until_ts) = resolve_until_ts {
-            Self::merge_suppression_deadline(&mut bundle.resolve, until_ts, now_ts);
-        }
         for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
             let suppression_key = (scoped_key.clone(), domain);
-            if let Some(until_ts) = self.enqueue_suppressions.get(&suppression_key).map(|entry| *entry) {
-                let slot = match domain {
-                    RetryDomain::Resolve => &mut bundle.resolve,
-                    RetryDomain::Probe => &mut bundle.probe,
-                    RetryDomain::Tmdb => &mut bundle.tmdb,
-                };
-                Self::merge_suppression_deadline(slot, until_ts, now_ts);
-            }
-        }
-    }
-
-    fn merge_suppression_deadline(slot: &mut Option<RetryState>, until_ts: i64, now_ts: i64) {
-        if until_ts <= now_ts {
-            return;
-        }
-        let existing_deadline_ts =
-            slot.as_ref().map_or(i64::MIN, |state| state.cooldown_until_ts.unwrap_or(state.next_allowed_at_ts));
-        if until_ts <= existing_deadline_ts {
-            return;
-        }
-        match slot {
-            Some(state) => {
-                state.next_allowed_at_ts = until_ts;
-                state.cooldown_until_ts = Some(until_ts);
-            }
-            None => {
-                *slot = Some(RetryState {
-                    attempts: 1,
-                    next_allowed_at_ts: until_ts,
-                    cooldown_until_ts: Some(until_ts),
-                    last_error: Some("ignored from queue view".to_string()),
-                    source_last_modified: None,
-                });
+            let until_ts = self.enqueue_suppressions.get(&suppression_key).map(|entry| *entry);
+            if let Some(until_ts) = until_ts.filter(|until_ts| *until_ts > now_ts) {
+                bundle.get_mut_or_insert(domain).ignored_until_ts = Some(until_ts);
             }
         }
     }

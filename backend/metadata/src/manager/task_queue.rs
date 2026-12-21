@@ -10,7 +10,7 @@ use log::{debug, error, warn};
 use parking_lot::Mutex as ParkingMutex;
 use std::{
     cmp::min,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -337,7 +337,8 @@ impl MetadataUpdateManager {
                                 queue_pause: Arc::clone(&self.queue_pause),
                                 queue_stats: Arc::clone(&self.queue_stats),
                                 queue_changed: Arc::clone(&self.queue_changed),
-                                overflow_key: None,
+                                parked: VecDeque::new(),
+                                parked_set: HashSet::new(),
                             },
                         ));
 

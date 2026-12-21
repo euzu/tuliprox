@@ -278,22 +278,13 @@ impl QueuePauseState {
         }
     }
 
-    /// Waits for one resume signal or the bounded poll tick. Returns false
-    /// on cancel. Callers re-check their own pause condition after waking.
-    pub(super) async fn wait_for_resume_signal(&self, cancel_token: &CancellationToken) -> bool {
-        if cancel_token.is_cancelled() {
-            return false;
-        }
-        let notified = self.resume_notify.notified();
-        tokio::pin!(notified);
-        if notified.as_mut().enable() {
-            return true;
-        }
-        tokio::select! {
-            () = cancel_token.cancelled() => false,
-            () = notified => true,
-            () = tokio::time::sleep(Duration::from_millis(250)) => true,
-        }
+    /// One pending resume notification, registered eagerly. Callers create
+    /// it before re-checking their pause condition, so a resume landing
+    /// between the check and the wait still wakes them.
+    pub(super) fn resume_notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+        let mut notified = Box::pin(self.resume_notify.notified());
+        let _ = notified.as_mut().enable();
+        notified
     }
 }
 
@@ -885,38 +876,51 @@ impl MetadataUpdateManager {
         removed_domain
     }
 
-    /// Resolves a stream digest against the pending keys of one input.
-    /// The scan reads keys only; no task payload is cloned or locked.
-    fn resolve_stream_digest(&self, input_name: &Arc<str>, digest: &str) -> Option<TaskKey> {
-        let worker_ref = self.workers.get(input_name.as_ref())?;
-        for entry in worker_ref.pending_tasks.iter() {
-            if let TaskKey::Stream { scope, id } = entry.key() {
-                if stream_key_digest(scope, id) == digest {
-                    return Some(entry.key().clone());
+    /// Builds the digest-to-key map for one input. The scan reads keys
+    /// only; no task payload is cloned or locked.
+    fn stream_digest_map(&self, input_name: &Arc<str>) -> HashMap<String, TaskKey> {
+        let mut map = HashMap::new();
+        if let Some(worker_ref) = self.workers.get(input_name.as_ref()) {
+            for entry in worker_ref.pending_tasks.iter() {
+                if let TaskKey::Stream { scope, id } = entry.key() {
+                    map.insert(stream_key_digest(scope, id), entry.key().clone());
                 }
             }
         }
-        None
+        map
     }
 
     /// Candidate identities a filter action must skip: the excluded ids
-    /// resolved to concrete keys with their generations.
-    fn excluded_candidate_keys(&self, exclude_ids: &[QueueEntryId]) -> HashSet<(Arc<str>, TaskKey, u64)> {
+    /// resolved to concrete keys, matched by input and key only. A reason
+    /// merge bumps the generation of an unchecked row, so the generation
+    /// never takes part in the exclude match.
+    fn excluded_candidate_keys(&self, exclude_ids: &[QueueEntryId]) -> HashSet<(Arc<str>, TaskKey)> {
         let mut excluded = HashSet::new();
+        let mut digest_maps: HashMap<Arc<str>, HashMap<String, TaskKey>> = HashMap::new();
         for id in exclude_ids {
-            if let Some(task_key) = self.resolve_entry_key(id) {
-                excluded.insert((Arc::clone(&id.input_name), task_key, id.generation));
+            if let Some(task_key) = self.resolve_entry_key(id, &mut digest_maps) {
+                excluded.insert((Arc::clone(&id.input_name), task_key));
             }
         }
         excluded
     }
 
     /// Concrete key of one entry id, or none when a stream digest matches
-    /// no pending stream key of its input.
-    fn resolve_entry_key(&self, id: &QueueEntryId) -> Option<TaskKey> {
+    /// no pending stream key of its input. Stream digests resolve through
+    /// a per-input map built once per request, not once per id.
+    fn resolve_entry_key(
+        &self,
+        id: &QueueEntryId,
+        digest_maps: &mut HashMap<Arc<str>, HashMap<String, TaskKey>>,
+    ) -> Option<TaskKey> {
         match &id.key {
             QueueEntryKey::Key(task_key) => Some(task_key.clone()),
-            QueueEntryKey::StreamDigest(digest) => self.resolve_stream_digest(&id.input_name, digest),
+            QueueEntryKey::StreamDigest(digest) => {
+                let input_name = Arc::clone(&id.input_name);
+                let map =
+                    digest_maps.entry(Arc::clone(&input_name)).or_insert_with(|| self.stream_digest_map(&input_name));
+                map.get(digest).cloned()
+            }
         }
     }
 
@@ -924,8 +928,9 @@ impl MetadataUpdateManager {
     /// count as skipped.
     pub fn delete_queue_entries(&self, ids: &[QueueEntryId]) -> QueueActionResult {
         let mut result = QueueActionResult::default();
+        let mut digest_maps: HashMap<Arc<str>, HashMap<String, TaskKey>> = HashMap::new();
         for id in ids {
-            let Some(task_key) = self.resolve_entry_key(id) else {
+            let Some(task_key) = self.resolve_entry_key(id, &mut digest_maps) else {
                 result.skipped += 1;
                 continue;
             };
@@ -953,8 +958,7 @@ impl MetadataUpdateManager {
         let excluded = self.excluded_candidate_keys(exclude_ids);
         let mut result = QueueActionResult::default();
         for candidate in &candidates {
-            if excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone(), candidate.generation))
-            {
+            if excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone())) {
                 continue;
             }
             if self.remove_queue_entry(&candidate.input_name, &candidate.task_key, Some(candidate.generation)).is_some()
@@ -1007,8 +1011,9 @@ pub(super) fn persist_queue_ignore_to_disk(
 
 impl MetadataUpdateManager {
     /// Rebuilds the producer-side enqueue suppressions from loaded retry
-    /// states. Resolve cooldowns land in the resolve map; probe and TMDB
-    /// cooldowns land in the generalized map under their own domain key.
+    /// states. Explicit ignores land in the generalized domain-keyed map;
+    /// normal resolve backoffs keep the resolve map; probe and TMDB
+    /// backoffs load into no suppression map.
     pub(super) fn rebuild_queue_suppressions_for_input(
         &self,
         input_name: &Arc<str>,
@@ -1017,18 +1022,16 @@ impl MetadataUpdateManager {
     ) {
         for (task_key, state) in states {
             let scoped_key = ScopedTaskKey::new(Arc::clone(input_name), task_key.clone());
+            for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
+                let ignore_until_ts = state.get(domain).and_then(|domain_state| domain_state.ignored_until_ts);
+                if let Some(ignore_until_ts) = ignore_until_ts.filter(|until_ts| *until_ts > now_ts) {
+                    self.enqueue_suppressions.insert((scoped_key.clone(), domain), ignore_until_ts);
+                }
+            }
             if let Some(resolve_state) = state.resolve.as_ref() {
                 let suppressed_until_ts = resolve_state.cooldown_until_ts.unwrap_or(resolve_state.next_allowed_at_ts);
                 if suppressed_until_ts > now_ts {
                     self.resolve_enqueue_suppressions.insert(scoped_key.clone(), suppressed_until_ts);
-                }
-            }
-            for domain in [RetryDomain::Probe, RetryDomain::Tmdb] {
-                if let Some(domain_state) = state.get(domain) {
-                    let suppressed_until_ts = domain_state.cooldown_until_ts.unwrap_or(domain_state.next_allowed_at_ts);
-                    if suppressed_until_ts > now_ts {
-                        self.enqueue_suppressions.insert((scoped_key.clone(), domain), suppressed_until_ts);
-                    }
                 }
             }
             if let Some(source_last_modified) =
@@ -1100,8 +1103,9 @@ impl MetadataUpdateManager {
         let settings = self.queue_ignore_settings().await;
         let mut result = QueueActionResult::default();
         let mut grouped: GroupedIgnores = Vec::new();
+        let mut digest_maps: HashMap<Arc<str>, HashMap<String, TaskKey>> = HashMap::new();
         for id in ids {
-            let Some(task_key) = self.resolve_entry_key(id) else {
+            let Some(task_key) = self.resolve_entry_key(id, &mut digest_maps) else {
                 result.skipped += 1;
                 continue;
             };
@@ -1135,8 +1139,7 @@ impl MetadataUpdateManager {
         let mut result = QueueActionResult::default();
         let mut grouped: GroupedIgnores = Vec::new();
         for candidate in &candidates {
-            if excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone(), candidate.generation))
-            {
+            if excluded.contains(&(Arc::clone(&candidate.input_name), candidate.task_key.clone())) {
                 continue;
             }
             match self.remove_queue_entry(&candidate.input_name, &candidate.task_key, Some(candidate.generation)) {
@@ -1171,83 +1174,81 @@ impl MetadataUpdateManager {
 pub(super) enum QueuePauseGate {
     /// The task may run now.
     Run,
-    /// The task stays queued; its key went back to the channel end.
-    Defer,
-    /// The picked entry no longer exists under its generation.
+    /// The task stays queued; its key waits in the worker-local parked deque.
+    Parked,
+    /// The picked entry no longer exists.
     Gone,
-    /// The worker was cancelled while waiting.
+    /// The worker was cancelled.
     Cancelled,
 }
 
 impl super::InputWorker {
-    /// Gates one picked task on the runtime pauses. A paused head task
-    /// releases the cached db handles, goes back to the channel end and
-    /// lets unpaused work run; the gate waits on the resume signal only
-    /// when every pending task is paused. The pending entry is re-checked
-    /// by key and generation after every wait, so a task deleted or
-    /// ignored while parked never runs.
-    pub(super) async fn wait_while_queue_paused(
-        &mut self,
-        key: &TaskKey,
-        generation: u64,
-        task: &UpdateTask,
-    ) -> QueuePauseGate {
+    /// Gates one picked task on the runtime pauses. A paused task releases
+    /// the cached db handles and parks its key worker-locally, never back
+    /// into the channel, so unpaused work keeps running and no key depends
+    /// on channel space. A generation mismatch also parks: promotion then
+    /// reloads the current snapshot. A deleted entry never runs.
+    pub(super) fn gate_parked_task(&mut self, key: &TaskKey, generation: u64, task: &UpdateTask) -> QueuePauseGate {
+        if self.cancel_token.is_cancelled() {
+            return QueuePauseGate::Cancelled;
+        }
+        let generation_mismatch = match self.pending_tasks.get(key) {
+            None => return QueuePauseGate::Gone,
+            Some(entry) => entry.generation.load(Ordering::Relaxed) != generation,
+        };
         let kind = QueueTaskKind::for_task(task);
-        loop {
-            if self.cancel_token.is_cancelled() {
-                return QueuePauseGate::Cancelled;
-            }
-            let generation_mismatch = match self.pending_tasks.get(key) {
-                None => return QueuePauseGate::Gone,
-                Some(entry) if entry.generation.load(Ordering::Relaxed) != generation => true,
-                Some(_) => {
-                    if !self.queue_pause.is_paused_for(self.input_name.as_ref(), kind) {
-                        return QueuePauseGate::Run;
+        if !generation_mismatch && !self.queue_pause.is_paused_for(self.input_name.as_ref(), kind) {
+            return QueuePauseGate::Run;
+        }
+        // Release cached read handles before parking, so a parked worker
+        // never holds a file read lock.
+        self.release_db_handles();
+        self.park_key(key.clone());
+        QueuePauseGate::Parked
+    }
+
+    /// Parks one key at the deque end unless it already waits there.
+    fn park_key(&mut self, key: TaskKey) {
+        if self.parked_set.insert(key.clone()) {
+            self.parked.push_back(key);
+        }
+    }
+
+    /// Drops one key from the parked deque and its mirror set.
+    pub(super) fn unpark_key(&mut self, key: &TaskKey) {
+        if self.parked_set.remove(key) {
+            self.parked.retain(|parked_key| parked_key != key);
+        }
+    }
+
+    fn remove_parked_at(&mut self, index: usize) {
+        if let Some(key) = self.parked.remove(index) {
+            self.parked_set.remove(&key);
+        }
+    }
+
+    /// Returns the first parked task that is no longer paused, in dequeue
+    /// order. Keys without a pending entry drop out silently, so a task
+    /// deleted or ignored while parked never runs.
+    pub(super) fn take_runnable_parked_task(&mut self) -> Option<(TaskKey, UpdateTask, u64)> {
+        let mut index = 0;
+        while index < self.parked.len() {
+            let key = self.parked[index].clone();
+            match self.load_task_snapshot(key) {
+                None => {
+                    self.remove_parked_at(index);
+                }
+                Some(snapshot) => {
+                    let kind = QueueTaskKind::for_task(&snapshot.1);
+                    if self.queue_pause.is_paused_for(self.input_name.as_ref(), kind) {
+                        index += 1;
+                    } else {
+                        self.remove_parked_at(index);
+                        return Some(snapshot);
                     }
-                    false
                 }
-            };
-            // Release cached read handles before any wait, so a parked
-            // worker never holds a file read lock.
-            self.release_db_handles();
-            if (generation_mismatch || self.has_unpaused_pending_task(key, kind)) && self.park_key_at_channel_end(key) {
-                return QueuePauseGate::Defer;
-            }
-            if !self.queue_pause.wait_for_resume_signal(&self.cancel_token).await {
-                return QueuePauseGate::Cancelled;
             }
         }
-    }
-
-    /// True when a pending task other than `head_key` is paused by neither
-    /// its kind nor this input.
-    fn has_unpaused_pending_task(&self, head_key: &TaskKey, _head_kind: QueueTaskKind) -> bool {
-        for entry in self.pending_tasks.iter() {
-            if entry.key() == head_key {
-                continue;
-            }
-            let task = entry.task.lock();
-            if !self.queue_pause.is_paused_for(self.input_name.as_ref(), QueueTaskKind::for_task(&task)) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Sends the head key back to the channel end. On a full channel one
-    /// key moves to the overflow slot the loop replays first.
-    fn park_key_at_channel_end(&mut self, key: &TaskKey) -> bool {
-        use tokio::sync::mpsc::error::TrySendError;
-        match self.sender.try_send(key.clone()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => match self.receiver.try_recv() {
-                Ok(other) => {
-                    self.overflow_key = Some(other);
-                    self.sender.try_send(key.clone()).is_ok()
-                }
-                Err(_) => false,
-            },
-            Err(TrySendError::Closed(_)) => false,
-        }
+        None
     }
 }

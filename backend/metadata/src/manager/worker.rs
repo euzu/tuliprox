@@ -14,7 +14,7 @@ use shared::{
     utils::{generate_provider_playlist_uuid, sanitize_sensitive_info},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -143,9 +143,11 @@ pub(super) struct InputWorker {
     pub(super) queue_pause: Arc<super::queue_view::QueuePauseState>,
     pub(super) queue_stats: Arc<super::queue_view::QueueStatsState>,
     pub(super) queue_changed: Arc<super::queue_view::QueueChangeSignal>,
-    /// Channel key parked aside while a paused head key goes back to the
-    /// channel end; the loop replays it before the next channel receive.
-    pub(super) overflow_key: Option<TaskKey>,
+    /// Keys of pending tasks held back by a pause, in dequeue order. RAM
+    /// bound: at most one entry per pending task of this input. The set
+    /// mirrors the deque so a key parks only once.
+    pub(super) parked: VecDeque<TaskKey>,
+    pub(super) parked_set: HashSet<TaskKey>,
 }
 
 impl InputWorker {
@@ -184,11 +186,6 @@ impl InputWorker {
                 runtime_settings = self.runtime_settings();
                 last_runtime_settings_refresh_at = Instant::now();
             }
-            if next_task.is_none() {
-                if let Some(overflow_key) = self.overflow_key.take() {
-                    next_task = self.load_task_snapshot(overflow_key);
-                }
-            }
             let prefer_probe = consecutive_resolve_tasks >= runtime_settings.probe_fairness_resolve_burst;
             let task_data = if let Some(prefetched) = next_task.take() {
                 if prefer_probe && Self::retry_domain_for_task(&prefetched.1) == RetryDomain::Resolve {
@@ -205,21 +202,23 @@ impl InputWorker {
                 if let Some(probe_task) = self.take_pending_probe_task_snapshot() {
                     Some(probe_task)
                 } else {
-                    self.recv_task_fast_or_wait(&runtime_settings).await
+                    self.wait_for_runnable_task(&runtime_settings).await
                 }
             } else {
-                self.recv_task_fast_or_wait(&runtime_settings).await
+                self.wait_for_runnable_task(&runtime_settings).await
             };
 
             let Some((current_key, current_task, current_generation)) = task_data else { break };
             if self.cancel_token.is_cancelled() {
                 break;
             }
-            // Pause gate: a paused head goes back to the channel end so
-            // unpaused kinds keep running; a deleted entry never runs.
-            match self.wait_while_queue_paused(&current_key, current_generation, &current_task).await {
-                super::queue_view::QueuePauseGate::Run => {}
-                super::queue_view::QueuePauseGate::Defer | super::queue_view::QueuePauseGate::Gone => continue,
+            // Pause gate: a paused task parks worker-locally so unpaused
+            // kinds keep running; a deleted entry never runs.
+            match self.gate_parked_task(&current_key, current_generation, &current_task) {
+                super::queue_view::QueuePauseGate::Run => {
+                    self.unpark_key(&current_key);
+                }
+                super::queue_view::QueuePauseGate::Parked | super::queue_view::QueuePauseGate::Gone => continue,
                 super::queue_view::QueuePauseGate::Cancelled => break,
             }
             if !self.metadata_retry_loaded {
@@ -508,6 +507,7 @@ impl InputWorker {
                                     cooldown_until_ts: Some(cooldown_until_ts),
                                     last_error: Some("TMDB lookup completed without matching result".to_string()),
                                     source_last_modified: task_source_last_modified,
+                                    ignored_until_ts: None,
                                 }),
                                 updated_at_ts: now_ts.max(1),
                             };
@@ -913,47 +913,80 @@ impl InputWorker {
         debug!("Metadata worker stopped for input {input_name}");
     }
 
-    async fn recv_task_fast_or_wait(
+    /// Waits for the next runnable task. Parked keys promote before new
+    /// channel keys. With nothing runnable the worker parks on a select
+    /// over the channel, the resume signal, the next scheduled requeue
+    /// deadline and shutdown; the idle timeout only ends a fully empty
+    /// queue.
+    pub(super) async fn wait_for_runnable_task(
         &mut self,
         runtime_settings: &MetadataUpdateRuntimeSettings,
     ) -> Option<(TaskKey, UpdateTask, u64)> {
-        if self.cancel_token.is_cancelled() {
-            return None;
-        }
-
-        // Fast path: drain immediate signals until we find a real pending task.
+        let mut waited_deadline_ts: Option<i64> = None;
         loop {
             if self.cancel_token.is_cancelled() {
                 return None;
             }
-            match self.receiver.try_recv() {
-                Ok(key) => {
-                    if self.cancel_token.is_cancelled() {
-                        return None;
+            // Register the resume signal before re-checking conditions, so
+            // a resume landing between the checks and the select still wakes.
+            let queue_pause = Arc::clone(&self.queue_pause);
+            let mut notified = queue_pause.resume_notified();
+            if self.cancel_token.is_cancelled() {
+                return None;
+            }
+            if let Some(snapshot) = self.take_runnable_parked_task() {
+                return Some(snapshot);
+            }
+
+            // Fast path: drain immediate signals until we find a real pending task.
+            let mut channel_open = true;
+            loop {
+                match self.receiver.try_recv() {
+                    Ok(key) => {
+                        if self.cancel_token.is_cancelled() {
+                            return None;
+                        }
+                        if let Some(snapshot) = self.load_task_snapshot(key) {
+                            return Some(snapshot);
+                        }
                     }
-                    if let Some(snapshot) = self.load_task_snapshot(key) {
-                        return Some(snapshot);
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        channel_open = false;
+                        break;
                     }
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    return None;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    break;
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        break;
+                    }
                 }
             }
-        }
+            if self.cancel_token.is_cancelled() {
+                return None;
+            }
 
-        // When idle, release read handles to avoid writer starvation.
-        self.release_db_handles();
+            // When idle, release read handles to avoid writer starvation.
+            self.release_db_handles();
 
-        loop {
+            let now_ts = chrono::Utc::now().timestamp();
+            let next_deadline_ts = self.scheduled_requeues.iter().map(|entry| *entry.value()).min();
+            // A deadline already waited for stays pending: its sender task
+            // delivers the key through the channel arm instead of spinning.
+            let mut deadline_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                match next_deadline_ts {
+                    Some(deadline_ts) if deadline_ts > now_ts && waited_deadline_ts != Some(deadline_ts) => {
+                        let delay_secs = u64::try_from(deadline_ts.saturating_sub(now_ts)).unwrap_or(u64::MAX);
+                        Box::pin(tokio::time::sleep(Duration::from_secs(delay_secs)))
+                    }
+                    _ => Box::pin(std::future::pending()),
+                };
+            let idle_secs = runtime_settings.worker_idle_timeout_secs.max(1);
+
             tokio::select! {
                 biased;
                 () = self.cancel_token.cancelled() => return None,
-                res = tokio::time::timeout(Duration::from_secs(runtime_settings.worker_idle_timeout_secs), self.receiver.recv()) => {
+                () = &mut notified => {},
+                res = self.receiver.recv(), if channel_open => {
                     match res {
-                        Ok(Some(key)) => {
+                        Some(key) => {
                             if self.cancel_token.is_cancelled() {
                                 return None;
                             }
@@ -961,32 +994,18 @@ impl InputWorker {
                                 return Some(snapshot);
                             }
                         }
-                        Ok(None) => return None,
-                        Err(_) => {
-                            loop {
-                                if self.cancel_token.is_cancelled() {
-                                    return None;
-                                }
-                                match self.receiver.try_recv() {
-                                    Ok(key) => {
-                                        if self.cancel_token.is_cancelled() {
-                                            return None;
-                                        }
-                                        if let Some(snapshot) = self.load_task_snapshot(key) {
-                                            return Some(snapshot);
-                                        }
-                                    }
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return None,
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                                }
-                            }
-                            if self.pending_tasks.is_empty()
-                                && self.receiver.is_empty()
-                                && self.scheduled_requeues.is_empty()
-                            {
-                                return None;
-                            }
-                        }
+                        None => return None,
+                    }
+                }
+                () = deadline_fut.as_mut() => {
+                    waited_deadline_ts = next_deadline_ts;
+                }
+                () = tokio::time::sleep(Duration::from_secs(idle_secs)) => {
+                    if self.pending_tasks.is_empty()
+                        && self.receiver.is_empty()
+                        && self.scheduled_requeues.is_empty()
+                    {
+                        return None;
                     }
                 }
             }

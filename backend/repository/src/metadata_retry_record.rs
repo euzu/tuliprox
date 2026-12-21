@@ -31,6 +31,8 @@ pub struct RetryStateDbValue {
     pub last_error: Option<String>,
     #[serde(default)]
     pub source_last_modified: Option<u64>,
+    #[serde(default)]
+    pub ignored_until_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

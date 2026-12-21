@@ -37,6 +37,7 @@ fn retry_state_db_from_retry_state(state: &RetryState) -> RetryStateDbValue {
         cooldown_until_ts: state.cooldown_until_ts,
         last_error: state.last_error.clone(),
         source_last_modified: state.source_last_modified,
+        ignored_until_ts: state.ignored_until_ts,
     }
 }
 
@@ -45,6 +46,7 @@ fn retry_state_db_into_retry_state(value: RetryStateDbValue) -> Option<RetryStat
         && value.next_allowed_at_ts <= 0
         && value.cooldown_until_ts.is_none()
         && value.source_last_modified.is_none()
+        && value.ignored_until_ts.is_none()
     {
         return None;
     }
@@ -54,6 +56,7 @@ fn retry_state_db_into_retry_state(value: RetryStateDbValue) -> Option<RetryStat
         cooldown_until_ts: value.cooldown_until_ts,
         last_error: value.last_error,
         source_last_modified: value.source_last_modified,
+        ignored_until_ts: value.ignored_until_ts,
     })
 }
 
@@ -166,19 +169,7 @@ pub(super) fn persist_queue_ignores_to_disk(path: &Path, ignores: &[(TaskKey, Re
     let now_ts = chrono::Utc::now().timestamp();
     for (task_key, domain, until_ts) in ignores {
         let bundle = bundles.entry(task_key.clone()).or_default();
-        let preserved_source = bundle.get(*domain).and_then(|state| state.source_last_modified);
-        let state = RetryState {
-            attempts: 1,
-            next_allowed_at_ts: *until_ts,
-            cooldown_until_ts: Some(*until_ts),
-            last_error: Some("ignored from queue view".to_string()),
-            source_last_modified: preserved_source,
-        };
-        match domain {
-            RetryDomain::Resolve => bundle.resolve = Some(state),
-            RetryDomain::Probe => bundle.probe = Some(state),
-            RetryDomain::Tmdb => bundle.tmdb = Some(state),
-        }
+        bundle.get_mut_or_insert(*domain).ignored_until_ts = Some(*until_ts);
         bundle.touch(now_ts);
     }
 

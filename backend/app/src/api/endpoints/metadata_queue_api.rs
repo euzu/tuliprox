@@ -124,6 +124,9 @@ fn counts_dto(manager: &MetadataUpdateManager) -> MetadataQueueCountsDto {
 
 const ENTRY_ID_PREFIX: &str = "mq1";
 
+/// Most ids one selector request may carry, in either list.
+const MAX_SELECTOR_IDS: usize = 10_000;
+
 fn percent_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -282,6 +285,20 @@ fn decode_selector_ids(ids: &[String]) -> (Vec<QueueEntryId>, usize) {
     (decoded, skipped)
 }
 
+/// Decodes an exclude list. Unlike `ids`, a malformed exclude id rejects
+/// the whole request: silently dropping it would act on rows the caller
+/// meant to keep. Lists above the cap reject as well.
+fn decode_exclude_ids(exclude: &[String]) -> Result<Vec<QueueEntryId>, &'static str> {
+    if exclude.len() > MAX_SELECTOR_IDS {
+        return Err("exclude list exceeds the maximum length");
+    }
+    let (decoded, skipped) = decode_selector_ids(exclude);
+    if skipped > 0 {
+        return Err("malformed exclude entry id");
+    }
+    Ok(decoded)
+}
+
 async fn delete_metadata_queue(
     State(app_state): State<Arc<AppState>>,
     Json(selector): Json<MetadataQueueSelectorDto>,
@@ -289,16 +306,20 @@ async fn delete_metadata_queue(
     let manager = &app_state.metadata_manager;
     match &selector {
         MetadataQueueSelectorDto::Ids { ids } => {
+            if ids.len() > MAX_SELECTOR_IDS {
+                return error_response(StatusCode::BAD_REQUEST, "ids list exceeds the maximum length");
+            }
             let (decoded, skipped) = decode_selector_ids(ids);
             let result = manager.delete_queue_entries(&decoded);
             json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + skipped))
         }
         MetadataQueueSelectorDto::Filter { filter, exclude } => {
-            let (excluded, decode_skipped) = decode_selector_ids(exclude);
+            let excluded = match decode_exclude_ids(exclude) {
+                Ok(excluded) => excluded,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
             match manager.delete_queue_by_filter(&filter_from_dto(filter), &excluded).await {
-                Ok(result) => {
-                    json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + decode_skipped))
-                }
+                Ok(result) => json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped)),
                 Err(error) => queue_error_response(&error),
             }
         }
@@ -312,16 +333,20 @@ async fn ignore_metadata_queue(
     let manager = &app_state.metadata_manager;
     match &selector {
         MetadataQueueSelectorDto::Ids { ids } => {
+            if ids.len() > MAX_SELECTOR_IDS {
+                return error_response(StatusCode::BAD_REQUEST, "ids list exceeds the maximum length");
+            }
             let (decoded, skipped) = decode_selector_ids(ids);
             let result = manager.ignore_queue_entries(&decoded).await;
             json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + skipped))
         }
         MetadataQueueSelectorDto::Filter { filter, exclude } => {
-            let (excluded, decode_skipped) = decode_selector_ids(exclude);
+            let excluded = match decode_exclude_ids(exclude) {
+                Ok(excluded) => excluded,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
             match manager.ignore_queue_by_filter(&filter_from_dto(filter), &excluded).await {
-                Ok(result) => {
-                    json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped + decode_skipped))
-                }
+                Ok(result) => json_response(StatusCode::OK, &action_result_dto(result.matched, result.skipped)),
                 Err(error) => queue_error_response(&error),
             }
         }
@@ -1052,5 +1077,44 @@ mod tests {
         let remaining = list_of(&bytes);
         assert_eq!(remaining.page.total_items, 1);
         assert_eq!(remaining.page.items[0].id, excluded_id, "the excluded row stays queued");
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_malformed_exclude_id_is_a_bad_request() {
+        let state = create_test_app_state(Config::default());
+        let router = metadata_queue_api_register_unprotected().with_state(Arc::clone(&state));
+        state.metadata_manager.pause_queue_global();
+        queue_vod(&state, 42, true).await;
+
+        let body = r#"{"filter":{"input":"input_a"},"exclude":["not-an-id"]}"#;
+        let (status, _, _) = call(&router, "POST", "/metadata-queue/delete", None, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(&router, "POST", "/metadata-queue/ignore", None, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, bytes) = call(&router, "GET", "/metadata-queue?input=input_a", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list_of(&bytes).page.total_items, 1, "a rejected exclude deletes nothing");
+    }
+
+    #[tokio::test]
+    async fn metadata_queue_selector_caps_ids_and_exclude_at_10000() {
+        let state = create_test_app_state(Config::default());
+        let router = metadata_queue_api_register_unprotected().with_state(Arc::clone(&state));
+        let many_ids: Vec<String> = (0..10_001).map(|index| format!("x{index}")).collect();
+
+        let body = serde_json::json!({ "ids": many_ids }).to_string();
+        let (status, _, _) = call(&router, "POST", "/metadata-queue/delete", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "ids above the cap are rejected");
+
+        let body = serde_json::json!({ "filter": { "input": "input_a" }, "exclude": many_ids }).to_string();
+        let (status, _, _) = call(&router, "POST", "/metadata-queue/ignore", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "exclude above the cap is rejected");
+
+        let body = serde_json::json!({ "ids": ["not-an-id"] }).to_string();
+        let (status, _, bytes) = call(&router, "POST", "/metadata-queue/delete", None, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "malformed ids still count as skipped under the cap");
+        let result: MetadataQueueActionResultDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result, MetadataQueueActionResultDto { matched: 0, skipped: 1 });
     }
 }
