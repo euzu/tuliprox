@@ -1791,6 +1791,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
             join_shared,
             false,
             false,
+            is_head,
         )
         .await;
 

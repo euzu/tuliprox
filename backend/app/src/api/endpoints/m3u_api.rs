@@ -881,6 +881,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         join_shared,
         may_free_join,
         dedicated,
+        is_head,
     )
     .await
 }

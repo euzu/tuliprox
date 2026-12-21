@@ -1949,11 +1949,13 @@ async fn xtream_internal_head_maintenance_failure_keeps_live_session() {
     .await
     .into_response();
 
+    // No maintenance video is configured, so the maintenance rejection answers with the
+    // default custom stream error status.
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
     assert_eq!(
         app_state.active_users.get_user_session("api_user", &session_key).await.map(|session| session.token),
         Some(session_key),
-        "a failed HEAD probe must not terminate the live session; status was {}",
-        response.status()
+        "a failed HEAD probe must not terminate the live session"
     );
 }
 

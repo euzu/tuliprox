@@ -433,6 +433,30 @@ pub(crate) async fn resolve_target_shared_lookup_key(
 /// Admits the user session, allocates a provider connection and builds the client stream response.
 ///
 /// # Panics
+/// Releases the unbound reservation of a failed open. A HEAD probe without its
+/// own placeholder version would release an existing session unfenced, so it
+/// leaves the reservation alone: the probe opened nothing.
+async fn release_unbound_unless_head_probe(
+    app_state: &Arc<AppState>,
+    username: &str,
+    session_token: &str,
+    placeholder_transition_version: Option<u64>,
+    is_head: bool,
+) {
+    if is_head && placeholder_transition_version.is_none() {
+        return;
+    }
+    app_state
+        .active_users
+        .release_unbound_session_reservation(
+            username,
+            session_token,
+            placeholder_transition_version,
+            placeholder_transition_version.is_some(),
+        )
+        .await;
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 pub(crate) async fn stream_response_with_provider_handle(
     fingerprint: &Fingerprint,
@@ -453,6 +477,7 @@ pub(crate) async fn stream_response_with_provider_handle(
     join_shared: bool,
     is_free_join: bool,
     dedicated: bool,
+    is_head: bool,
 ) -> StreamPlaybackOutcome {
     if let PlaybackSource::Single { input, .. } = &source {
         if blocks_new_playback(app_state, input, user, preacquired_provider_handle.is_some()) {
@@ -605,15 +630,14 @@ pub(crate) async fn stream_response_with_provider_handle(
     };
 
     if join_shared {
-        app_state
-            .active_users
-            .release_unbound_session_reservation(
-                &user.username,
-                session_token,
-                activation.placeholder_transition_version,
-                activation.placeholder_transition_version.is_some(),
-            )
-            .await;
+        release_unbound_unless_head_probe(
+            app_state,
+            &user.username,
+            session_token,
+            activation.placeholder_transition_version,
+            is_head,
+        )
+        .await;
         let response = crate::api::model::fallback_status_response(
             StatusCode::SERVICE_UNAVAILABLE,
             CustomVideoStreamType::ChannelUnavailable,
@@ -692,15 +716,14 @@ pub(crate) async fn stream_response_with_provider_handle(
         }
 
         if !passed {
-            app_state
-                .active_users
-                .release_unbound_session_reservation(
-                    &user.username,
-                    session_token,
-                    activation.placeholder_transition_version,
-                    activation.placeholder_transition_version.is_some(),
-                )
-                .await;
+            release_unbound_unless_head_probe(
+                app_state,
+                &user.username,
+                session_token,
+                activation.placeholder_transition_version,
+                is_head,
+            )
+            .await;
             record_connect_failed_attempt(ConnectFailedAttempt {
                 app_state,
                 fingerprint,
@@ -807,15 +830,14 @@ pub(crate) async fn stream_response_with_provider_handle(
             {
                 Ok(stream_details) => stream_details,
                 Err(err) => {
-                    app_state
-                        .active_users
-                        .release_unbound_session_reservation(
-                            &user.username,
-                            session_token,
-                            activation.placeholder_transition_version,
-                            activation.placeholder_transition_version.is_some(),
-                        )
-                        .await;
+                    release_unbound_unless_head_probe(
+                        app_state,
+                        &user.username,
+                        session_token,
+                        activation.placeholder_transition_version,
+                        is_head,
+                    )
+                    .await;
                     error!("Failed to stream: {err}");
                     return StreamPlaybackOutcome::failure(
                         crate::api::api_utils::stream_open_failure_status(&err).into_response(),
@@ -896,15 +918,14 @@ pub(crate) async fn stream_response_with_provider_handle(
             }
 
             let Some(mut opened) = opened else {
-                app_state
-                    .active_users
-                    .release_unbound_session_reservation(
-                        &user.username,
-                        session_token,
-                        activation.placeholder_transition_version,
-                        activation.placeholder_transition_version.is_some(),
-                    )
-                    .await;
+                release_unbound_unless_head_probe(
+                    app_state,
+                    &user.username,
+                    session_token,
+                    activation.placeholder_transition_version,
+                    is_head,
+                )
+                .await;
                 if maintenance_only {
                     return StreamPlaybackOutcome::failure(
                         admission_failure_response(
@@ -1105,15 +1126,14 @@ pub(crate) async fn stream_response_with_provider_handle(
             {
                 Ok(cleanup) => Some(cleanup),
                 Err(reason) => {
-                    app_state
-                        .active_users
-                        .release_unbound_session_reservation(
-                            &user.username,
-                            session_token,
-                            activation.placeholder_transition_version,
-                            activation.placeholder_transition_version.is_some(),
-                        )
-                        .await;
+                    release_unbound_unless_head_probe(
+                        app_state,
+                        &user.username,
+                        session_token,
+                        activation.placeholder_transition_version,
+                        is_head,
+                    )
+                    .await;
                     return StreamPlaybackOutcome::failure(
                         stream_admission_rejected_response(reason.into(), &user.username),
                         FailureClass::Capacity,
@@ -1453,15 +1473,14 @@ pub(crate) async fn stream_response_with_provider_handle(
         };
     }
     app_state.connection_manager.release_managed_provider_handle(stream_details.provider_handle);
-    app_state
-        .active_users
-        .release_unbound_session_reservation(
-            &user.username,
-            session_token,
-            activation.placeholder_transition_version,
-            activation.placeholder_transition_version.is_some(),
-        )
-        .await;
+    release_unbound_unless_head_probe(
+        app_state,
+        &user.username,
+        session_token,
+        activation.placeholder_transition_version,
+        is_head,
+    )
+    .await;
     if stream_details.custom_reason == Some(ProviderStreamCustomReason::ProviderExhausted) {
         record_connect_failed_attempt(ConnectFailedAttempt {
             app_state,
@@ -1656,6 +1675,44 @@ pub(crate) fn should_apply_first_rap_start(
 mod tests {
     use super::*;
     use shared::model::PlaylistItemType;
+
+    #[tokio::test]
+    async fn head_probe_without_placeholder_keeps_the_existing_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = crate::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            user_access_control: true,
+            ..crate::model::Config::default()
+        };
+        let app_state = crate::api::model::create_test_app_state(config);
+        let user = crate::api::api_utils::create_api_proxy_user(&app_state);
+        let addr: std::net::SocketAddr = "127.0.0.1:55410".parse().expect("addr");
+        let token = "tp:head-2|api_user|100";
+        let create = |token: &'static str| crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: token,
+            virtual_id: 100,
+            provider: "provider_a",
+            stream_url: "http://127.0.0.1:1/live/user/pass/100.ts",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: false,
+        };
+        app_state.active_users.create_user_session(create(token)).await;
+        // An unfenced release bumps the transition version of the session it releases.
+        let version = || async {
+            app_state.active_users.get_user_session("api_user", token).await.map(|session| session.transition_version)
+        };
+        let before = version().await.expect("session");
+
+        release_unbound_unless_head_probe(&app_state, "api_user", token, None, true).await;
+        assert_eq!(version().await, Some(before));
+
+        release_unbound_unless_head_probe(&app_state, "api_user", token, None, false).await;
+        assert_eq!(version().await, Some(before + 1));
+    }
 
     #[test]
     fn test_should_apply_first_rap_start_matrix() {

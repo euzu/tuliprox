@@ -1252,6 +1252,7 @@ pub(crate) async fn stream_response(
         false,
         is_free_join,
         dedicated,
+        false,
     )
     .await
 }
