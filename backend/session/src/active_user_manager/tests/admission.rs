@@ -1251,6 +1251,8 @@ async fn streamless_candidate_timestamp_is_session_start_not_last_activity() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager.mark_grace_active("streamless-ts-user", &token).await;
@@ -1292,6 +1294,8 @@ async fn try_mark_active_stale_identity_keeps_stored_limits() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     let session = manager.get_user_session("activate-limits-user", &token).await.expect("session exists");
@@ -1322,6 +1326,8 @@ async fn streamless_eviction_aborts_when_a_stream_attached_after_capture() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager.mark_grace_active("streamless-attach-user", &token).await;
