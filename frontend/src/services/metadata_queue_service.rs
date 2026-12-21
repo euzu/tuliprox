@@ -1,7 +1,7 @@
 //! Typed client of the metadata queue routes (`/api/v1/metadata-queue`).
 //!
-//! Listing takes `PlaylistRead`; delete, ignore and pause take
-//! `PlaylistWrite`. Entry ids are opaque and pass through unchanged.
+//! Listing and counting take `PlaylistRead`; delete, ignore and pause
+//! take `PlaylistWrite`. Entry ids are opaque and pass through unchanged.
 
 use crate::{
     error::Error,
@@ -11,8 +11,9 @@ use crate::{
 use serde::de::DeserializeOwned;
 use shared::{
     model::{
-        MetadataQueueActionResultDto, MetadataQueueFilterDto, MetadataQueueKindDto, MetadataQueueListQueryDto,
-        MetadataQueueListResponseDto, MetadataQueuePauseDto, MetadataQueuePauseRequestDto, MetadataQueueSelectorDto,
+        MetadataQueueActionResultDto, MetadataQueueCountResponseDto, MetadataQueueFilterDto, MetadataQueueKindDto,
+        MetadataQueueListQueryDto, MetadataQueueListResponseDto, MetadataQueuePauseDto, MetadataQueuePauseRequestDto,
+        MetadataQueueSelectorDto,
     },
     utils::concat_path_leading_slash,
 };
@@ -47,6 +48,20 @@ impl MetadataQueueService {
             .collect::<Vec<_>>()
             .join("&");
         Self::get(&format!("{}?{joined}", Self::url(&[]))).await
+    }
+
+    /// Counts the selected entries still in the queue. A filter
+    /// selector subtracts its exclusions on the server, so the count
+    /// covers the whole query, not only the shown page.
+    pub async fn count(selector: &MetadataQueueSelectorDto) -> Result<MetadataQueueCountResponseDto, Error> {
+        request_post::<_, MetadataQueueCountResponseDto>(
+            &Self::url(&["count"]),
+            selector.clone(),
+            None,
+            Some(Encoding::Json),
+        )
+        .await?
+        .ok_or(Error::NotFound)
     }
 
     /// Deletes the selected entries. Stale generations count as skipped.

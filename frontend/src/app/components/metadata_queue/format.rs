@@ -4,6 +4,7 @@
 
 use crate::app::components::{Selection, SelectionTarget};
 use shared::model::{MetadataQueueEntryDto, MetadataQueueFilterDto, MetadataQueueKindDto, MetadataQueueSelectorDto};
+use std::rc::Rc;
 
 /// The i18n key of a queue kind's name.
 pub fn kind_label_key(kind: MetadataQueueKindDto) -> &'static str {
@@ -139,6 +140,76 @@ pub fn selector_dto(
     }
 }
 
+/// The shown entries behind an explicit selection, or none when a
+/// selected id is not shown. An unseen selected row can carry any type
+/// or input, so a selection that reaches off the page proves nothing.
+fn uniform_selected_entries<'a>(
+    selection: &Selection<String, MetadataQueueFilterDto>,
+    entries: &'a [Rc<MetadataQueueEntryDto>],
+) -> Option<Vec<&'a MetadataQueueEntryDto>> {
+    if selection.is_all_matches() {
+        return None;
+    }
+    let ids = selection.selected_ids();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut selected = Vec::with_capacity(ids.len());
+    for id in &ids {
+        selected.push(entries.iter().find(|entry| &entry.id == id)?.as_ref());
+    }
+    Some(selected)
+}
+
+/// The type a per-type pause acts on: the filter type, else the one
+/// type every selected row shares. A mixed selection yields none, so
+/// the pause item stays disabled instead of pausing a random type.
+pub fn pause_type_target(
+    filter_type: Option<MetadataQueueKindDto>,
+    selection: &Selection<String, MetadataQueueFilterDto>,
+    entries: &[Rc<MetadataQueueEntryDto>],
+) -> Option<MetadataQueueKindDto> {
+    if let Some(kind) = filter_type {
+        return Some(kind);
+    }
+    let selected = uniform_selected_entries(selection, entries)?;
+    let first = selected.first()?;
+    selected.iter().all(|entry| entry.entry_type == first.entry_type).then_some(first.entry_type)
+}
+
+/// The input a per-input pause acts on: the filter input, else the one
+/// input every selected row shares. A mixed selection yields none.
+pub fn pause_input_target(
+    filter_input: Option<&str>,
+    selection: &Selection<String, MetadataQueueFilterDto>,
+    entries: &[Rc<MetadataQueueEntryDto>],
+) -> Option<String> {
+    if let Some(input) = filter_input.filter(|input| !input.is_empty()) {
+        return Some(input.to_string());
+    }
+    let selected = uniform_selected_entries(selection, entries)?;
+    let first = selected.first()?;
+    selected.iter().all(|entry| entry.input == first.input).then_some(first.input.clone())
+}
+
+/// The selected count the bar shows. Explicit ids count locally. In
+/// filter mode the server count covers the whole query, so an off-page
+/// exclusion leaves the count on every page; until the first answer
+/// lands, the total minus the exclusions is the last known estimate.
+pub fn displayed_selected_count(
+    selection: &Selection<String, MetadataQueueFilterDto>,
+    filter: &MetadataQueueFilterDto,
+    server_count: Option<u64>,
+    total_matches: u64,
+) -> u64 {
+    match selection.target(filter) {
+        SelectionTarget::Ids(ids) => ids.len() as u64,
+        SelectionTarget::Filter(_, exclude) => {
+            server_count.unwrap_or_else(|| total_matches.saturating_sub(exclude.len() as u64))
+        }
+    }
+}
+
 /// Whether an entry's input is paused under the given pause state.
 pub fn input_is_paused(entry: &MetadataQueueEntryDto, paused_inputs: &[String]) -> bool {
     paused_inputs.iter().any(|input| input == &entry.input)
@@ -208,6 +279,137 @@ mod tests {
         assert_eq!(stable_queue_entry_key("mq1.in.sampling.3"), "mq1.in.sampling");
         assert_eq!(stable_queue_entry_key("mq1.in.vod.x"), "mq1.in.vod.x");
         assert_eq!(stable_queue_entry_key("plain"), "plain");
+    }
+
+    fn queue_entry(id: &str, input: &str, entry_type: MetadataQueueKindDto) -> Rc<MetadataQueueEntryDto> {
+        Rc::new(MetadataQueueEntryDto {
+            id: id.to_string(),
+            input: input.to_string(),
+            entry_type,
+            tmdb: false,
+            title: None,
+            group: None,
+            enqueued_at: 0,
+        })
+    }
+
+    fn queue_selection() -> Selection<String, MetadataQueueFilterDto> {
+        Selection::with_stable_key(|id: &String| id.clone())
+    }
+
+    #[test]
+    fn pause_targets_follow_a_uniform_explicit_selection() {
+        let entries = vec![
+            queue_entry("a", "input_a", MetadataQueueKindDto::ResolveVod),
+            queue_entry("b", "input_a", MetadataQueueKindDto::ResolveVod),
+            queue_entry("c", "input_b", MetadataQueueKindDto::ProbeLive),
+        ];
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(pause_type_target(None, &selection, &entries), Some(MetadataQueueKindDto::ResolveVod));
+        assert_eq!(pause_input_target(None, &selection, &entries), Some("input_a".to_string()));
+    }
+
+    #[test]
+    fn pause_targets_reject_a_mixed_explicit_selection() {
+        let entries = vec![
+            queue_entry("a", "input_a", MetadataQueueKindDto::ResolveVod),
+            queue_entry("b", "input_b", MetadataQueueKindDto::ProbeLive),
+        ];
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(pause_type_target(None, &selection, &entries), None, "mixed types offer no type pause");
+        assert_eq!(pause_input_target(None, &selection, &entries), None, "mixed inputs offer no input pause");
+    }
+
+    #[test]
+    fn pause_targets_stay_dimension_local_when_one_dimension_is_mixed() {
+        let entries = vec![
+            queue_entry("a", "input_a", MetadataQueueKindDto::ResolveVod),
+            queue_entry("b", "input_b", MetadataQueueKindDto::ResolveVod),
+        ];
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(pause_type_target(None, &selection, &entries), Some(MetadataQueueKindDto::ResolveVod));
+        assert_eq!(pause_input_target(None, &selection, &entries), None);
+    }
+
+    #[test]
+    fn pause_targets_reject_selected_rows_off_the_page() {
+        let entries = vec![queue_entry("a", "input_a", MetadataQueueKindDto::ResolveVod)];
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("elsewhere".to_string());
+        assert_eq!(pause_type_target(None, &selection, &entries), None, "an unseen row proves no uniform type");
+        assert_eq!(pause_input_target(None, &selection, &entries), None, "an unseen row proves no uniform input");
+    }
+
+    #[test]
+    fn pause_targets_take_the_filter_over_a_mixed_selection() {
+        let entries = vec![
+            queue_entry("a", "input_a", MetadataQueueKindDto::ResolveVod),
+            queue_entry("b", "input_b", MetadataQueueKindDto::ProbeLive),
+        ];
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(
+            pause_type_target(Some(MetadataQueueKindDto::Sampling), &selection, &entries),
+            Some(MetadataQueueKindDto::Sampling)
+        );
+        assert_eq!(pause_input_target(Some("input_b"), &selection, &entries), Some("input_b".to_string()));
+    }
+
+    #[test]
+    fn pause_targets_need_a_filter_in_all_matches_mode() {
+        let entries = vec![queue_entry("a", "input_a", MetadataQueueKindDto::ResolveVod)];
+        let mut selection = queue_selection();
+        selection.select_all_matches(MetadataQueueFilterDto::default());
+        assert_eq!(pause_type_target(None, &selection, &entries), None);
+        assert_eq!(pause_input_target(None, &selection, &entries), None);
+        assert_eq!(
+            pause_type_target(Some(MetadataQueueKindDto::ProbeVod), &selection, &entries),
+            Some(MetadataQueueKindDto::ProbeVod)
+        );
+        assert_eq!(pause_input_target(Some("input_a"), &selection, &entries), Some("input_a".to_string()));
+    }
+
+    #[test]
+    fn displayed_count_counts_explicit_ids_locally() {
+        let filter = MetadataQueueFilterDto::default();
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(displayed_selected_count(&selection, &filter, Some(99), 42), 2);
+        assert_eq!(displayed_selected_count(&selection, &filter, None, 42), 2);
+    }
+
+    #[test]
+    fn displayed_count_takes_the_server_number_in_filter_mode() {
+        let filter = MetadataQueueFilterDto { input: Some("input_a".to_string()), ..MetadataQueueFilterDto::default() };
+        let mut selection = queue_selection();
+        selection.select_all_matches(filter.clone());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        // 26 matches, one exclusion still in the queue: 25 on every page.
+        assert_eq!(displayed_selected_count(&selection, &filter, Some(25), 26), 25);
+        // A departed exclusion no longer subtracts on the server.
+        assert_eq!(displayed_selected_count(&selection, &filter, Some(26), 26), 26);
+    }
+
+    #[test]
+    fn displayed_count_estimates_until_the_first_server_answer() {
+        let filter = MetadataQueueFilterDto::default();
+        let mut selection = queue_selection();
+        selection.select_all_matches(filter.clone());
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(displayed_selected_count(&selection, &filter, None, 26), 24);
+        // A stale filter snapshot shows no selection.
+        let other = MetadataQueueFilterDto { input: Some("input_b".to_string()), ..MetadataQueueFilterDto::default() };
+        assert_eq!(displayed_selected_count(&selection, &other, Some(24), 26), 0);
     }
 
     #[test]
