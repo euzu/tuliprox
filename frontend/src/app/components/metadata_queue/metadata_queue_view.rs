@@ -7,8 +7,8 @@
 use super::format::{
     actions_visible, bulk_actions_enabled, bulk_bar_visible, bump_reload_tick, clamped_page, displayed_selected_count,
     format_age_secs, format_enqueued_age, input_is_paused, kind_label_key, pause_input_target as pause_input_for,
-    pause_type_target as pause_type_for, row_actions, selector_dto, server_count_at_count_start,
-    stable_queue_entry_key, RowAction,
+    pause_type_target as pause_type_for, row_actions, selector_dto, server_count_after_failed_count,
+    server_count_at_count_start, stable_queue_entry_key, ListingCoalescer, ListingStart, RowAction,
 };
 use crate::{
     app::components::{
@@ -240,61 +240,70 @@ pub fn MetadataQueueView() -> Html {
     let selection_dispatcher = selection.dispatcher();
     let reload_tick = use_state(|| 0u32);
     let reload_counter = use_mut_ref(|| 0u32);
-    let request_generation = use_mut_ref(|| 0u64);
+    let listing = use_mut_ref(ListingCoalescer::default);
     let server_selected_count = use_state(|| None::<u64>);
     let counted_selector = use_mut_ref(|| None::<MetadataQueueSelectorDto>);
     let count_generation = use_mut_ref(|| 0u64);
     let count_timer = use_mut_ref(|| None::<Timeout>);
 
-    // Reading a page: the filter, page and reload tick drive the effect,
-    // and the generation drops answers a newer read already superseded.
+    // Reading a page: the filter, page and reload tick drive the effect.
+    // A reload tick for the in-flight query queues one refresh behind
+    // it instead of superseding it, so a slow listing still applies
+    // under a steady queue-change stream. A changed query supersedes
+    // under a new generation, and the generation drops stale answers.
     {
         let data = data.clone();
         let data_filter = data_filter.clone();
         let fetch_failed = fetch_failed.clone();
         let selection_dispatcher = selection_dispatcher.clone();
-        let request_generation = request_generation.clone();
+        let listing = listing.clone();
+        let reload_tick = reload_tick.clone();
+        let reload_counter = reload_counter.clone();
         use_effect_with(
             ((*filter).clone(), *page, *page_size, *reload_tick),
             move |(current_filter, current_page, current_page_size, _tick)| {
-                let generation = {
-                    let mut current = request_generation.borrow_mut();
-                    *current += 1;
-                    *current
-                };
                 let query = MetadataQueueListQueryDto {
                     page: *current_page,
                     page_size: *current_page_size,
                     filter: current_filter.clone(),
                 };
-                let data = data.clone();
-                let data_filter = data_filter.clone();
-                let fetch_failed = fetch_failed.clone();
-                let selection_dispatcher = selection_dispatcher.clone();
-                let request_generation = request_generation.clone();
-                spawn_local(async move {
-                    let result = MetadataQueueService::fetch_page(&query).await;
-                    if generation != *request_generation.borrow() {
-                        return;
-                    }
-                    match result {
-                        Ok(response) => {
-                            let page_ids: Vec<String> =
-                                response.page.items.iter().map(|item| item.id.clone()).collect();
-                            selection_dispatcher.dispatch(QueueSelectionAction::PruneExclusions {
-                                page_ids,
-                                total_items: response.page.total_items,
-                            });
-                            data_filter.set(Some(query.filter.clone()));
-                            fetch_failed.set(false);
-                            data.set(Some(Rc::new(response)));
+                if let ListingStart::Start(generation) = listing.borrow_mut().on_request(query.clone()) {
+                    let data = data.clone();
+                    let data_filter = data_filter.clone();
+                    let fetch_failed = fetch_failed.clone();
+                    let selection_dispatcher = selection_dispatcher.clone();
+                    let listing = listing.clone();
+                    let reload_tick = reload_tick.clone();
+                    let reload_counter = reload_counter.clone();
+                    spawn_local(async move {
+                        let result = MetadataQueueService::fetch_page(&query).await;
+                        let refresh = listing.borrow_mut().on_settled(generation);
+                        if generation != listing.borrow().generation() {
+                            return;
                         }
-                        Err(err) => {
-                            error!("Failed to fetch the metadata queue: {err}");
-                            fetch_failed.set(true);
+                        match result {
+                            Ok(response) => {
+                                let page_ids: Vec<String> =
+                                    response.page.items.iter().map(|item| item.id.clone()).collect();
+                                selection_dispatcher.dispatch(QueueSelectionAction::PruneExclusions {
+                                    page_ids,
+                                    total_items: response.page.total_items,
+                                });
+                                data_filter.set(Some(query.filter.clone()));
+                                fetch_failed.set(false);
+                                data.set(Some(Rc::new(response)));
+                            }
+                            Err(err) => {
+                                error!("Failed to fetch the metadata queue: {err}");
+                                fetch_failed.set(true);
+                            }
                         }
-                    }
-                });
+                        if refresh {
+                            let tick = bump_reload_tick(&mut reload_counter.borrow_mut());
+                            reload_tick.set(tick);
+                        }
+                    });
+                }
                 || ()
             },
         );
@@ -474,7 +483,12 @@ pub fn MetadataQueueView() -> Html {
                                     server_selected_count.set(Some(result.matched));
                                 }
                             }
-                            Err(err) => error!("Failed to count the metadata queue selection: {err}"),
+                            Err(err) => {
+                                error!("Failed to count the metadata queue selection: {err}");
+                                let is_current = generation == *count_generation.borrow();
+                                let stored = server_count_after_failed_count(is_current, *server_selected_count);
+                                server_selected_count.set(stored);
+                            }
                         }
                     });
                 }));
