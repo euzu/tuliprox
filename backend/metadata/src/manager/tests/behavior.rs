@@ -466,10 +466,42 @@ async fn finalize_processed_task_success_requeues_when_generation_changed() {
 
     let mut worker = create_test_worker("input_a", tx, rx, pending_tasks.clone(), pending_task_count);
 
-    let requeued = worker.finalize_processed_task_success(&key, 0, "input_a").await;
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_a");
     assert!(requeued);
     assert!(pending_tasks.contains_key(&key));
     assert_eq!(worker.receiver.try_recv().expect("requeued signal should be present"), key);
+}
+
+#[tokio::test]
+async fn finalize_replay_on_a_full_channel_parks_without_blocking() {
+    let (tx, rx) = mpsc::channel::<TaskKey>(1);
+    tx.try_send(TaskKey::Vod(99)).expect("stale signal fills the channel");
+    let pending_tasks = Arc::new(DashMap::new());
+    let pending_task_count = Arc::new(AtomicUsize::new(1));
+    let key = TaskKey::Vod(7);
+    pending_tasks.insert(
+        key.clone(),
+        PendingTask::new(
+            UpdateTask::ResolveVod {
+                id: ProviderIdType::Id(7),
+                reason: ResolveReason::Info.into(),
+                delay: 0,
+                source_last_modified: None,
+            },
+            0,
+        ),
+    );
+    if let Some(entry) = pending_tasks.get(&key) {
+        entry.generation.store(1, Ordering::Relaxed);
+    }
+    let mut worker = create_test_worker("input_full", tx, rx, pending_tasks.clone(), pending_task_count);
+
+    // The channel is full and the worker is the only receiver, so a
+    // blocking send would never return here.
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_full");
+    assert!(requeued);
+    assert!(pending_tasks.contains_key(&key), "replayed entry stays pending");
+    assert!(worker.parked.contains(&key), "replayed key waits in the parked deque");
 }
 
 #[tokio::test]
@@ -496,7 +528,7 @@ async fn finalize_processed_task_success_removes_when_unchanged() {
     assert!(worker.recently_completed_no_change.contains_key(&key));
     assert!(!worker.scheduled_requeues.contains_key(&key));
 
-    let requeued = worker.finalize_processed_task_success(&key, 0, "input_b").await;
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_b");
     assert!(!requeued);
     assert!(!pending_tasks.contains_key(&key));
     assert!(matches!(worker.receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));

@@ -4,8 +4,8 @@ use crate::failover_group::{
 };
 use shared::{
     model::{
-        AudioChannels, AudioCodec, FailoverGroupPolicy, MemberSelectorDto, RuntimeAudioLanguage, VideoCodec,
-        VideoResolution,
+        AudioChannels, AudioCodec, FailoverGroupOrigin, FailoverGroupPolicy, MemberSelectorDto, RuntimeAudioLanguage,
+        VideoCodec, VideoResolution,
     },
     utils::quality_rank,
 };
@@ -219,11 +219,20 @@ fn matches_dynamic_stored(member: &GroupMember, selector: &MemberSelectorDto) ->
 /// Static refs resolve in list order. A dynamic selector with only input, title or EPG criteria
 /// matches stored members in stored order. Unplaced members keep stored order at the end.
 /// A selector that is neither a static ref nor resolvable from stored members voids the whole
-/// config order, so the stored order stands.
-pub fn effective_order_positions(members: &[GroupMember], selectors: &[MemberSelectorDto]) -> Vec<usize> {
+/// config order, so the stored order stands. A manual group with any dynamic selector also
+/// keeps the stored order: manual resolution runs against the full catalog, where a selector
+/// can be ambiguous or its member excluded, and the stored subset cannot prove either.
+pub fn effective_order_positions(
+    members: &[GroupMember],
+    selectors: &[MemberSelectorDto],
+    origin: FailoverGroupOrigin,
+) -> Vec<usize> {
     const UNPLACED: usize = usize::MAX;
     if selectors.iter().any(|selector| selector.as_static_ref().is_none() && !dynamic_resolvable_from_stored(selector))
     {
+        return Vec::new();
+    }
+    if origin == FailoverGroupOrigin::Manual && selectors.iter().any(|selector| selector.as_static_ref().is_none()) {
         return Vec::new();
     }
     let mut positions = vec![UNPLACED; members.len()];
@@ -567,7 +576,7 @@ mod tests {
     fn effective_positions_reverse_the_stored_order() {
         let (members, _health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
         let selectors = [static_selector(&members[2]), static_selector(&members[1]), static_selector(&members[0])];
-        assert_eq!(effective_order_positions(&members, &selectors), vec![2, 1, 0]);
+        assert_eq!(effective_order_positions(&members, &selectors, FailoverGroupOrigin::Auto), vec![2, 1, 0]);
     }
 
     #[test]
@@ -579,7 +588,7 @@ mod tests {
             ..MemberSelectorDto::default()
         };
         let selectors = [unknown, static_selector(&members[1])];
-        assert_eq!(effective_order_positions(&members, &selectors), vec![1, 0, 2]);
+        assert_eq!(effective_order_positions(&members, &selectors, FailoverGroupOrigin::Auto), vec![1, 0, 2]);
     }
 
     #[test]
@@ -591,7 +600,17 @@ mod tests {
         members[2].title = "Alpha".into();
         let dynamic = MemberSelectorDto { title: Some("Alpha".to_string()), ..MemberSelectorDto::default() };
         let selectors = [dynamic, static_selector(&members[1])];
-        assert_eq!(effective_order_positions(&members, &selectors), vec![0, 2, 1]);
+        assert_eq!(effective_order_positions(&members, &selectors, FailoverGroupOrigin::Auto), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn effective_positions_manual_dynamic_selector_keeps_stored_order() {
+        let (mut members, _health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, "")]);
+        members[0].title = "Y".into();
+        members[1].title = "X".into();
+        let dynamic = MemberSelectorDto { title: Some("X".to_string()), ..MemberSelectorDto::default() };
+        let selectors = [dynamic, static_selector(&members[0]), static_selector(&members[1])];
+        assert_eq!(effective_order_positions(&members, &selectors, FailoverGroupOrigin::Manual), Vec::<usize>::new());
     }
 
     #[test]
@@ -599,14 +618,14 @@ mod tests {
         let (members, _health) = fixture(&[("korath", 1, None, ""), ("solis", 2, None, "")]);
         let dynamic = MemberSelectorDto { name_regex: Some(".*UHD.*".to_string()), ..MemberSelectorDto::default() };
         let selectors = [dynamic, static_selector(&members[1])];
-        assert_eq!(effective_order_positions(&members, &selectors), Vec::<usize>::new());
+        assert_eq!(effective_order_positions(&members, &selectors, FailoverGroupOrigin::Auto), Vec::<usize>::new());
     }
 
     #[test]
     fn priority_ranking_follows_effective_positions_over_stored_index() {
         let (members, health) = fixture(&[("solis", 1, None, ""), ("korath", 7, None, ""), ("veyra", 3, None, "")]);
         let selectors = [static_selector(&members[2]), static_selector(&members[1]), static_selector(&members[0])];
-        let positions = effective_order_positions(&members, &selectors);
+        let positions = effective_order_positions(&members, &selectors, FailoverGroupOrigin::Auto);
         let ranked = rank_with_positions(&members, &positions, FailoverGroupPolicy::Priority, &health);
         assert_eq!(ranked.iter().map(|c| c.index).collect::<Vec<_>>(), vec![2, 1, 0]);
         assert_eq!(ranked.iter().map(|c| c.score.order).collect::<Vec<_>>(), vec![100, 67, 34]);
@@ -616,7 +635,7 @@ mod tests {
     fn auto_order_points_follow_effective_positions_over_stored_index() {
         let (members, health) = fixture(&[("solis", 1, Some(50), ""), ("korath", 7, Some(50), "")]);
         let selectors = [static_selector(&members[1]), static_selector(&members[0])];
-        let positions = effective_order_positions(&members, &selectors);
+        let positions = effective_order_positions(&members, &selectors, FailoverGroupOrigin::Auto);
         let ranked = rank_with_positions(&members, &positions, FailoverGroupPolicy::Auto, &health);
         assert_eq!(ranked.iter().map(|c| c.index).collect::<Vec<_>>(), vec![1, 0]);
         assert_eq!(ranked[0].score.order, 100);

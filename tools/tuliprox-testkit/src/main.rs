@@ -86,14 +86,27 @@ fn tv_retry_after_evidence(status: u16, headers: &reqwest::header::HeaderMap) ->
     status == 503 && headers.contains_key(reqwest::header::RETRY_AFTER)
 }
 
+/// Whether a TV TS listen answer proves an admission rejection. The bare
+/// 503 with `Retry-After` pair does not: a post-admission watch failure
+/// answers it too. Only the rejection evidence counts here.
+fn tv_ts_rejection_evidence(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    response_http_admission_evidence(status, headers)
+}
+
+/// Whether a TV TS listen answer may retry a listen that expects success:
+/// rejection evidence or the 503 with `Retry-After` pair.
+fn tv_ts_retry_evidence(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    tv_ts_rejection_evidence(status, headers) || tv_retry_after_evidence(status, headers)
+}
+
 /// Judges one TV HLS listen answer: admission failures answer a
 /// manifest without channel segments, and only a playlist with
 /// segment lines counts as accepted playback. A 503 with
 /// `Retry-After` comes from encoder and watch failures, so it
 /// never counts as rejection evidence here; it only retries a
-/// listen that expects success. The TS listen keeps it as
-/// rejection evidence because TS admission exhaustion answers
-/// exactly that pair.
+/// listen that expects success. The TS listen judges the same way:
+/// TS admission exhaustion carries the rejection marker on top of
+/// the pair, so the marker is its rejection evidence.
 fn tv_hls_listen_verdict(
     status: u16,
     headers: &reqwest::header::HeaderMap,
@@ -4435,14 +4448,8 @@ async fn execute_scenario_steps_with_probe<'a>(
                                     // rejection status, the quiet 204,
                                     // or the admission marker in the
                                     // body. Anything else fails.
-                                    let http_evidence =
-                                        response_http_admission_evidence(status.as_u16(), response.headers());
-                                    // TV admission exhaustion answers 503 with
-                                    // `Retry-After` (no rejection header); for a
-                                    // TV listen that pair is the rejection evidence.
-                                    let http_evidence = http_evidence
-                                        || (status.as_u16() == 503
-                                            && response.headers().contains_key(reqwest::header::RETRY_AFTER));
+                                    let http_evidence = tv_ts_rejection_evidence(status.as_u16(), response.headers());
+                                    let retry_evidence = tv_ts_retry_evidence(status.as_u16(), response.headers());
                                     let (response, body_evidence) =
                                         if status.is_success() && !http_evidence && (rejected_expected || !is_ts) {
                                             (None, response_body_shows_admission_rejection(response).await)
@@ -4452,7 +4459,7 @@ async fn execute_scenario_steps_with_probe<'a>(
                                     if rejected_expected && (http_evidence || body_evidence) {
                                         events.push((step.command_id.as_str(), "tv_ts_listen_rejected"));
                                     } else if !rejected_expected
-                                        && (http_evidence || body_evidence)
+                                        && (http_evidence || body_evidence || retry_evidence)
                                         && tokio::time::Instant::now() < retry_deadline
                                     {
                                         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5852,6 +5859,22 @@ mod tests {
         assert!(response_http_admission_evidence(503, &marked));
         assert!(response_http_admission_evidence(502, &marked));
         assert!(!response_http_admission_evidence(500, &marked), "the header only counts on 502/503");
+    }
+
+    #[test]
+    fn tv_ts_503_retry_after_alone_is_not_rejection_evidence() {
+        let mut retry_after = reqwest::header::HeaderMap::new();
+        retry_after.insert("retry-after", reqwest::header::HeaderValue::from_static("5"));
+        assert!(
+            !tv_ts_rejection_evidence(503, &retry_after),
+            "a post-admission watch failure answers the same pair and must not pass as a rejection"
+        );
+        assert!(tv_ts_retry_evidence(503, &retry_after), "a success-expected listen still retries on the pair");
+
+        let mut marked = reqwest::header::HeaderMap::new();
+        marked.insert("retry-after", reqwest::header::HeaderValue::from_static("5"));
+        marked.insert("x-tuliprox-rejection", reqwest::header::HeaderValue::from_static("admission_rejected"));
+        assert!(tv_ts_rejection_evidence(503, &marked), "the admission marker proves the rejection");
     }
 
     #[test]

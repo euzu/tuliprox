@@ -237,6 +237,8 @@ pub use self::queue_view::{
     QueuePageRequest, QueuePauseView, QueueRegexTarget, QueueStatsView, QueueTaskKind, QueueViewError,
 };
 #[cfg(test)]
+use self::retry_store::metadata_retry_path_lock;
+#[cfg(test)]
 use self::task_queue::SubmitTaskResult;
 use self::{
     publication::DbHandle,

@@ -556,7 +556,7 @@ pub(crate) fn effective_group_positions(
     if selectors.is_empty() {
         return Vec::new();
     }
-    effective_order_positions(&group.members, selectors)
+    effective_order_positions(&group.members, selectors, group.origin)
 }
 
 /// Selection settings of `target`, defaults when the target has no `failover_groups` block.

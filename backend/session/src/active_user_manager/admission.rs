@@ -714,14 +714,14 @@ impl ActiveUserManager {
         let Some(connection_data) = user_connections.by_key.get_mut(username) else {
             return false;
         };
-        connection_data.max_connections = max_connections;
-        connection_data.soft_connections = soft_connections;
         let Some(session_index) = connection_data.sessions.iter().position(|session| session.token == token) else {
             return false;
         };
         if connection_data.sessions[session_index].identity() != expected_identity {
             return false;
         }
+        connection_data.max_connections = max_connections;
+        connection_data.soft_connections = soft_connections;
         if connection_data.sessions[session_index].lifecycle == PlaybackLifecycle::Active {
             return true;
         }

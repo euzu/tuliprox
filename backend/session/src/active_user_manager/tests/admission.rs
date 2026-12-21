@@ -1193,6 +1193,137 @@ async fn streamless_counted_session_is_eviction_candidate_and_ends_once() {
 }
 
 #[tokio::test]
+async fn streamless_candidate_timestamp_is_session_start_not_last_activity() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55961".parse().unwrap();
+    let user = test_user_credentials("streamless-ts-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-streamless-ts",
+            virtual_id: 9041,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("streamless-ts-user", &token).await;
+    {
+        let mut connections = manager.connections.write().await;
+        let session = connections
+            .by_key
+            .get_mut("streamless-ts-user")
+            .unwrap()
+            .sessions
+            .iter_mut()
+            .find(|s| s.token == token)
+            .unwrap();
+        session.started_at = 1_000;
+        session.ts = 2_000;
+    }
+    let candidates = manager.get_eviction_candidates("streamless-ts-user", "127.0.0.1").await;
+    assert_eq!(candidates.len(), 1, "counted streamless session is a candidate");
+    assert_eq!(candidates[0].ts, 1_000, "candidate ranks by playback start, not last activity");
+}
+
+#[tokio::test]
+async fn try_mark_active_stale_identity_keeps_stored_limits() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55962".parse().unwrap();
+    let user = test_user_credentials("activate-limits-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-activate-limits",
+            virtual_id: 9042,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let session = manager.get_user_session("activate-limits-user", &token).await.expect("session exists");
+    let stale =
+        crate::SessionIdentity { incarnation: session.incarnation + 1, binding_generation: session.binding_generation };
+    assert!(!manager.try_mark_active_within_capacity("activate-limits-user", &token, stale, 5, 0).await);
+    let stored_max = manager.connections.read().await.by_key.get("activate-limits-user").unwrap().max_connections;
+    assert_eq!(stored_max, 1, "a fenced-out activation commits no limit update");
+}
+
+#[tokio::test]
+async fn streamless_eviction_aborts_when_a_stream_attached_after_capture() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55963".parse().unwrap();
+    let user = test_user_credentials("streamless-attach-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-streamless-attach",
+            virtual_id: 9044,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("streamless-attach-user", &token).await;
+    let candidate = manager
+        .get_eviction_candidates("streamless-attach-user", "127.0.0.1")
+        .await
+        .into_iter()
+        .next()
+        .expect("candidate exists");
+    let target = crate::EvictionTarget {
+        addr: candidate.addr,
+        virtual_id: candidate.virtual_id,
+        uid: candidate.uid,
+        session_token: candidate.session_token.clone(),
+        session_identity: candidate.session_identity,
+        session_socket_bound: candidate.session_socket_bound,
+    };
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut("streamless-attach-user").unwrap();
+        data.streams.push(shared::model::StreamInfo::new(shared::model::StreamInfoParams {
+            uid: 7,
+            meter_uid: 7,
+            username: "streamless-attach-user",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            provider: "provider-a".intern(),
+            stream_channel: test_channel(9044),
+            user_agent: "ua".to_string(),
+            country_code: None,
+            session_token: Some(token.as_str()),
+        }));
+    }
+    let _ended = manager.terminate_eviction_session("streamless-attach-user", &target).await;
+    assert!(
+        manager.get_user_session("streamless-attach-user", &token).await.is_some(),
+        "a session that attached a stream after capture survives the fenced eviction"
+    );
+}
+
+#[tokio::test]
 async fn streamless_candidate_uses_stored_client_ip() {
     let config = Config::default();
     let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());

@@ -416,6 +416,7 @@ struct QueueCandidate {
     generation: u64,
     kind: QueueTaskKind,
     enqueued_at: i64,
+    insert_seq: u64,
 }
 
 fn compile_queue_regex(filter: &QueueFilter) -> Result<Option<Regex>, QueueViewError> {
@@ -574,6 +575,11 @@ impl MetadataUpdateManager {
                 oldest_enqueued_at = Some(oldest_enqueued_at.map_or(enqueued_at, |oldest| oldest.min(enqueued_at)));
             }
         }
+        let sampling_count = self.sampling_inputs.len();
+        if sampling_count > 0 {
+            *by_kind.entry(QueueTaskKind::Sampling).or_insert(0) += sampling_count;
+            pending_total += sampling_count;
+        }
         let mut pending_by_kind: Vec<(QueueTaskKind, usize)> = by_kind.into_iter().collect();
         pending_by_kind.sort_by_key(|(kind, _)| *kind);
         QueueStatsView {
@@ -623,6 +629,7 @@ impl MetadataUpdateManager {
                     generation: entry.generation.load(Ordering::Relaxed),
                     kind,
                     enqueued_at: entry.enqueued_at.load(Ordering::Relaxed),
+                    insert_seq: entry.insert_seq,
                 });
             }
         }
@@ -769,7 +776,8 @@ fn task_reason_set(task: &UpdateTask) -> ResolveReasonSet {
 impl MetadataUpdateManager {
     /// Lists one page of queue entries plus the full match count.
     ///
-    /// Order is `enqueued_at` ascending, then input name, then task key.
+    /// Order is `enqueued_at` ascending, then insertion sequence, then input
+    /// name, then task key.
     /// Sampling rows follow all task rows, ordered by input name. A later
     /// enqueue lands after every earlier page, so entries do not move
     /// between pages while the caller pages through.
@@ -799,6 +807,7 @@ impl MetadataUpdateManager {
         candidates.sort_by(|left, right| {
             left.enqueued_at
                 .cmp(&right.enqueued_at)
+                .then_with(|| left.insert_seq.cmp(&right.insert_seq))
                 .then_with(|| left.input_name.cmp(&right.input_name))
                 .then_with(|| left.task_key.cmp(&right.task_key))
         });
@@ -1222,7 +1231,7 @@ impl super::InputWorker {
     }
 
     /// Parks one key at the deque end unless it already waits there.
-    fn park_key(&mut self, key: TaskKey) {
+    pub(super) fn park_key(&mut self, key: TaskKey) {
         if self.parked_set.insert(key.clone()) {
             self.parked.push_back(key);
         }

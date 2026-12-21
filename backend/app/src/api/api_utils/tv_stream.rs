@@ -90,6 +90,17 @@ pub(crate) fn unavailable_response(retry_after_secs: u64) -> Response<Body> {
     response
 }
 
+/// Admission exhaustion for a TS listen: the 503 pair plus the rejection
+/// marker, so clients can tell it apart from a post-admission watch
+/// failure that answers the same pair without the marker.
+fn admission_exhausted_response(retry_after_secs: u64) -> Response<Body> {
+    let mut response = unavailable_response(retry_after_secs);
+    response
+        .headers_mut()
+        .insert(shared::model::HEADER_TULIPROX_REJECTION, HeaderValue::from_static("admission_rejected"));
+    response
+}
+
 /// True when `session` is a provisional grace session of the very request
 /// at hand: same input and virtual id, and not exhausted. The session token
 /// names only the device and the virtual id, so the same token can reach a
@@ -344,7 +355,7 @@ async fn tv_ts_response_guarded(
 ) -> Response<Body> {
     let connection_permission = if connection_permission == UserConnectionPermission::Exhausted {
         if !exhausted_may_reopen(app_state, user, playback_session_token, input.name.as_ref(), pli.virtual_id).await {
-            return unavailable_response(TV_RETRY_AFTER_SECS);
+            return admission_exhausted_response(TV_RETRY_AFTER_SECS);
         }
         UserConnectionPermission::Allowed
     } else {
@@ -1849,6 +1860,10 @@ mod tests {
         .await;
         assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(second.headers().get("retry-after").expect("retry-after"), "5");
+        assert_eq!(
+            second.headers().get(shared::model::HEADER_TULIPROX_REJECTION).expect("admission rejection marker"),
+            "admission_rejected"
+        );
         assert_eq!(state.active_users.user_connections(&user.username).await, 1, "still one counted session");
         assert_eq!(instances.ts_pipeline(0).starts(), 1, "exhausted viewer starts no remuxer");
         assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 1);

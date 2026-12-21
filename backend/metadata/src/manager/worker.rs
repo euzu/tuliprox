@@ -460,6 +460,13 @@ impl InputWorker {
                     let Some(_pause_guard) = self.wait_for_update_pause_window().await else {
                         break;
                     };
+                    // A pause that landed during the wait still stops this
+                    // task: it has not run yet, so the gate parks it again.
+                    if self.gate_parked_task(&current_key, current_generation, &task_for_execution)
+                        != super::queue_view::QueuePauseGate::Run
+                    {
+                        continue;
+                    }
                     Self::process_task_static(
                         &input_name,
                         bound_ctx.as_ref(),
@@ -841,7 +848,7 @@ impl InputWorker {
             }
 
             if remove_current_task {
-                self.finalize_processed_task_success(&current_key, current_generation, &input_name).await;
+                self.finalize_processed_task_success(&current_key, current_generation, &input_name);
             }
 
             if apply_rate_limit {

@@ -94,7 +94,7 @@ impl ActiveUserManager {
                     addr: session.addr,
                     client_ip: session_client_ip(session),
                     virtual_id: shared::model::VirtualId::new(session.virtual_id),
-                    ts: session.ts,
+                    ts: session.started_at,
                     uid: u32::try_from(session.incarnation).unwrap_or(u32::MAX),
                     session_token: Some(session.token.clone()),
                     session_identity: Some(session.identity()),
@@ -105,14 +105,24 @@ impl ActiveUserManager {
     }
 
     /// Ends the streamless counted session behind an eviction
-    /// target, fenced by incarnation. A stream-row target holds no
-    /// session here: the socket release already ended it.
-    pub async fn terminate_eviction_session(&self, username: &str, target: &crate::EvictionTarget) {
+    /// target, fenced by incarnation, streamlessness and the captured
+    /// socket binding. A stream-row target holds no session here: the
+    /// socket release already ended it. Returns false when the session
+    /// changed since capture and survives.
+    pub async fn terminate_eviction_session(&self, username: &str, target: &crate::EvictionTarget) -> bool {
         if let (Some(session_token), Some(session_identity)) =
             (target.session_token.as_deref(), target.session_identity)
         {
-            self.terminate_session_if_identity(username, session_token, session_identity).await;
+            return self
+                .terminate_eviction_session_if_streamless(
+                    username,
+                    session_token,
+                    session_identity,
+                    target.session_socket_bound,
+                )
+                .await;
         }
+        true
     }
 
     pub async fn is_user_blocked_for_stream(&self, username: &str, virtual_id: VirtualId) -> bool {

@@ -1636,3 +1636,76 @@ async fn delete_and_ignore_multiple_stream_digests_of_one_input() {
     assert_eq!(result, QueueActionResult { matched: 2, skipped: 0 });
     assert_eq!(pending_count(&manager, input), 0);
 }
+
+#[test]
+fn queue_stats_count_sampling_inputs_without_pending_tasks() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    manager.sampling_inputs.insert(Arc::from("input_sampling"), ());
+    let stats = manager.queue_stats();
+    assert_eq!(stats.pending_total, 1);
+    assert_eq!(stats.pending_by_kind, vec![(QueueTaskKind::Sampling, 1)]);
+}
+
+#[tokio::test]
+async fn list_queue_keeps_insertion_order_for_equal_enqueue_times() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    // Vod(2) enters first, Vod(1) second, both in the same second.
+    let first = insert_pending(&manager, "input_tie", vod_task(2, ResolveReason::Info.into()), 10);
+    let second = insert_pending(&manager, "input_tie", vod_task(1, ResolveReason::Info.into()), 11);
+    set_enqueued_at(&manager, &first, 1_700_000_000);
+    set_enqueued_at(&manager, &second, 1_700_000_000);
+
+    let page1 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 1, page_size: 1 })
+        .await
+        .expect("page 1 lists");
+    assert_eq!(page1.entries.iter().map(|e| e.task_key.clone()).collect::<Vec<_>>(), vec![Some(TaskKey::Vod(2))]);
+    let page2 = manager
+        .list_queue(&QueueFilter::default(), &QueuePageRequest { page: 2, page_size: 1 })
+        .await
+        .expect("page 2 lists");
+    assert_eq!(page2.entries.iter().map(|e| e.task_key.clone()).collect::<Vec<_>>(), vec![Some(TaskKey::Vod(1))]);
+}
+
+#[tokio::test]
+async fn pause_during_update_wait_parks_task_without_running_it() {
+    let manager = Arc::new(MetadataUpdateManager::new(CancellationToken::new()));
+    let input = "input_pause_wait";
+    let key = TaskKey::Vod(41);
+    let (tx, rx) = mpsc::channel::<TaskKey>(8);
+    let pending = pending_with(&[(vod_task(41, ResolveReason::Info.into()), 3)]);
+    let pending_count = Arc::new(AtomicUsize::new(1));
+    let mut worker = create_test_worker(input, tx.clone(), rx, Arc::clone(&pending), Arc::clone(&pending_count));
+    worker.queue_pause = Arc::clone(&manager.queue_pause);
+    let scheduled_requeues = Arc::clone(&worker.scheduled_requeues);
+    let cancel_token = worker.cancel_token.clone();
+    worker.metadata_retry_loaded = true;
+    worker.last_retry_state_prune_at_ts = Some(chrono::Utc::now().timestamp());
+    // Hold the foreground-update gate so the worker passes the pause gate
+    // and then waits before execution.
+    let gate = Arc::clone(&worker.update_pause_gate);
+    let write_guard = gate.write_owned().await;
+    tx.try_send(key.clone()).expect("key reaches the queue channel");
+
+    let handle = tokio::spawn(worker.run());
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    manager.pause_queue_global();
+    drop(write_guard);
+
+    let mut executed = false;
+    for _ in 0..1000 {
+        if !pending.contains_key(&key) || scheduled_requeues.contains_key(&key) {
+            executed = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    cancel_token.cancel();
+    handle.await.expect("worker run completes");
+
+    assert!(!executed, "task admitted before the pause must park, not run");
+    assert!(pending.contains_key(&key), "parked task stays pending");
+    assert!(scheduled_requeues.is_empty(), "parked task gets no retry schedule");
+}

@@ -987,7 +987,7 @@ impl ActiveUserManager {
     /// whether streams are currently active, and always removes associated streams.
     /// Returns `true` only when the session existed and was removed by this call.
     pub async fn terminate_session(&self, username: &str, session_token: &str) -> bool {
-        self.terminate_session_inner(username, session_token, None, PendingBindingFence::Unconditional).await
+        self.terminate_session_inner(username, session_token, None, PendingBindingFence::Unconditional, None).await
     }
 
     /// Terminates a session only while it still is the incarnation the
@@ -999,8 +999,36 @@ impl ActiveUserManager {
         session_token: &str,
         identity: SessionIdentity,
     ) -> bool {
-        self.terminate_session_inner(username, session_token, Some((identity, None)), PendingBindingFence::Preserve)
-            .await
+        self.terminate_session_inner(
+            username,
+            session_token,
+            Some((identity, None)),
+            PendingBindingFence::Preserve,
+            None,
+        )
+        .await
+    }
+
+    /// Ends a streamless eviction candidate only while it still holds no
+    /// stream row and keeps the socket binding captured at selection. A
+    /// provider-backed stream attached after capture keeps its session:
+    /// ending it here would free the counted slot while its response and
+    /// provider allocation stay alive.
+    pub async fn terminate_eviction_session_if_streamless(
+        &self,
+        username: &str,
+        session_token: &str,
+        identity: SessionIdentity,
+        socket_bound: bool,
+    ) -> bool {
+        self.terminate_session_inner(
+            username,
+            session_token,
+            Some((identity, None)),
+            PendingBindingFence::Preserve,
+            Some(socket_bound),
+        )
+        .await
     }
 
     /// Like [`Self::terminate_session_if_identity`], additionally
@@ -1020,6 +1048,7 @@ impl ActiveUserManager {
             session_token,
             Some((identity, Some(transition_version))),
             PendingBindingFence::Preserve,
+            None,
         )
         .await
     }
@@ -1039,8 +1068,14 @@ impl ActiveUserManager {
     ) -> bool {
         let pending_fence =
             pending_generation.map_or(PendingBindingFence::GenerationNone, PendingBindingFence::Generation);
-        self.terminate_session_inner(username, session_token, Some((identity, Some(transition_version))), pending_fence)
-            .await
+        self.terminate_session_inner(
+            username,
+            session_token,
+            Some((identity, Some(transition_version))),
+            pending_fence,
+            None,
+        )
+        .await
     }
 
     async fn terminate_session_inner(
@@ -1049,6 +1084,7 @@ impl ActiveUserManager {
         session_token: &str,
         expected_identity: Option<(SessionIdentity, Option<u64>)>,
         pending_fence: PendingBindingFence,
+        streamless_socket_bound: Option<bool>,
     ) -> bool {
         let (connection_changed, removed_streams, promotions) = {
             let mut user_connections = self.write_connections().await;
@@ -1089,6 +1125,13 @@ impl ActiveUserManager {
                 session.identity() != identity || version.is_some_and(|version| session.transition_version != version)
             }) {
                 return false;
+            }
+            if let Some(expected_socket_bound) = streamless_socket_bound {
+                let stream_attached =
+                    connection_data.streams.iter().any(|stream| stream.session_token.as_deref() == Some(session_token));
+                if connection_data.sessions[session_index].socket_bound != expected_socket_bound || stream_attached {
+                    return false;
+                }
             }
 
             let counted_kind = connection_data.sessions[session_index]
