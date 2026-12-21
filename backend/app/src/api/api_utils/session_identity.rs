@@ -100,12 +100,15 @@ pub(crate) async fn resolve_guarded_admission(
 /// later user with the same name.
 pub(crate) async fn sync_tp_bindings_with_config(app_state: &Arc<AppState>) {
     if let Some(api_proxy) = app_state.app_config.api_proxy.load().as_ref() {
-        let usernames: std::collections::HashSet<String> = api_proxy
+        let mut usernames: std::collections::HashSet<String> = api_proxy
             .user
             .iter()
             .flat_map(|target_user| target_user.credentials.iter())
             .map(|user| user.username.clone())
             .collect();
+        // Internal users never appear in the config but hold sessions too.
+        usernames.insert("api_user".to_string());
+        usernames.insert(tuliprox_core::model::RECORDING_PROXY_USERNAME.to_string());
         app_state.active_users.retain_tp_binding_users(&usernames).await;
     }
 }

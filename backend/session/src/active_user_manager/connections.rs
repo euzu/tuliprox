@@ -439,14 +439,34 @@ impl UserConnections {
         by_key.entry(key.to_string()).or_default().insert(id.to_string(), now);
         let total: usize = by_key.values().map(HashMap::len).sum();
         if total > USER_SESSION_LIMIT {
-            let mut oldest: Vec<(u64, String, String)> = by_key
+            // Dead bindings go before live ones, then the oldest; the binding
+            // just recorded is never a candidate.
+            let live_ids: HashSet<String> = self
+                .by_key
+                .get(username)
+                .map(|data| {
+                    data.sessions
+                        .iter()
+                        .filter(|session| session.is_live())
+                        .filter_map(|session| tp_id_in_token(&session.token).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let live_ids = &live_ids;
+            let Some(by_key) = self.tp_bindings.get_mut(username) else { return };
+            let mut candidates: Vec<(bool, u64, String, String)> = by_key
                 .iter()
-                .flat_map(|(key, ids)| ids.iter().map(move |(id, last_seen)| (*last_seen, key.clone(), id.clone())))
+                .flat_map(|(cand_key, ids)| {
+                    ids.iter().map(move |(cand_id, last_seen)| {
+                        (live_ids.contains(cand_id), *last_seen, cand_key.clone(), cand_id.clone())
+                    })
+                })
+                .filter(|(_, _, cand_key, cand_id)| !(cand_key == key && cand_id == id))
                 .collect();
-            oldest.sort();
-            for (_, key, id) in oldest.iter().take(total - USER_SESSION_LIMIT) {
-                if let Some(ids) = by_key.get_mut(key) {
-                    ids.remove(id);
+            candidates.sort();
+            for (_, _, cand_key, cand_id) in candidates.iter().take(total - USER_SESSION_LIMIT) {
+                if let Some(ids) = by_key.get_mut(cand_key) {
+                    ids.remove(cand_id);
                 }
             }
             by_key.retain(|_, ids| !ids.is_empty());

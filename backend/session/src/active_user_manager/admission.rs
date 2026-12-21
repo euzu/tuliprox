@@ -911,6 +911,7 @@ impl ActiveUserManager {
             }
             if !matched_session_tokens.is_empty() {
                 user_connections.mark_sessions_ended(matched_session_tokens.iter().cloned());
+                user_connections.prune_tp_bindings_for_removed(username, &matched_session_tokens);
             }
 
             let (mut placeholder_info, placeholder_pending_generation) =
@@ -1146,6 +1147,9 @@ impl ActiveUserManager {
 
             if clear_pending_binding {
                 user_connections.pending_member_bindings.remove(session_token);
+            }
+            if remove_session_if_unbound {
+                user_connections.prune_tp_bindings_for_removed(username, &[session_token.to_string()]);
             }
             if user_removed {
                 user_connections.by_key.remove(username);

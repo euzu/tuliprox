@@ -395,3 +395,30 @@ async fn session_token_logs_do_not_contain_raw_tp_id() {
         "no hashed token in logs: {session_logs:?}"
     );
 }
+
+#[tokio::test]
+async fn binding_cap_never_evicts_the_binding_just_recorded() {
+    use shared::utils::current_time_secs;
+
+    let manager = test_manager();
+    let now = current_time_secs();
+    for index in 0..super::USER_SESSION_LIMIT {
+        let id = format!("start-{index}");
+        assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some(&id))).await, tp(&id));
+    }
+    {
+        let mut connections = manager.connections.write().await;
+        let ids = connections.tp_bindings.get_mut(USERNAME).unwrap().get_mut(CLASSIC_KEY).unwrap();
+        for index in 0..super::USER_SESSION_LIMIT {
+            ids.insert(format!("start-{index}"), now);
+        }
+    }
+
+    // Same last-seen for all; the new id sorts before every other one.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("a-new"))).await, tp("a-new"));
+
+    let connections = manager.connections.read().await;
+    let ids = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap();
+    assert_eq!(ids.len(), super::USER_SESSION_LIMIT);
+    assert!(ids.contains_key("a-new"));
+}

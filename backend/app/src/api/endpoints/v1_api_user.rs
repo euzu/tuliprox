@@ -252,6 +252,11 @@ async fn save_config_api_proxy_user(
     // files of accounts that are not published stay on disk.
     app_state.subsonic_users.sync_accounts(&new_api_proxy);
     crate::api::api_utils::sync_tp_bindings_with_config(&app_state).await;
+    if !is_update {
+        // A request of a deleted user with the same name may have bound an
+        // id after the delete; the new user starts without it.
+        app_state.active_users.clear_user_tp_bindings(new_user.username.as_str()).await;
+    }
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
     app_state.event_manager.send_event(EventMessage::UserLifecycle(UserLifecycleEvent::new(
