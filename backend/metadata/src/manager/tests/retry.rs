@@ -1,6 +1,7 @@
 use super::{
-    create_test_worker, load_metadata_retry_states_from_disk, persist_metadata_retry_state_to_disk, InputWorker,
-    MetadataUpdateRuntimeSettings, RetryDomain, RetryState, TaskKey, TaskRetryState,
+    create_test_worker, load_metadata_retry_states_from_disk, metadata_retry_path_lock,
+    persist_metadata_retry_state_to_disk, persist_queue_ignores_to_disk, InputWorker, MetadataUpdateRuntimeSettings,
+    RetryDomain, RetryState, TaskKey, TaskRetryState,
 };
 use dashmap::DashMap;
 use std::sync::{atomic::AtomicUsize, Arc};
@@ -244,6 +245,48 @@ fn expired_stored_ignore_is_not_kept() {
     persist_metadata_retry_state_to_disk(&path, &key, None).expect("state clear should succeed");
     let loaded = load_metadata_retry_states_from_disk(&path).expect("state reload should succeed");
     assert!(!loaded.contains_key(&key));
+}
+
+#[test]
+fn retry_persistence_serializes_the_read_modify_write_cycle_per_path() {
+    let dir = tempdir().expect("tempdir should be created");
+    let path = dir.path().join("metadata_retry_state.db");
+    let key = TaskKey::Vod(43);
+    let until_ts = chrono::Utc::now().timestamp() + 3600;
+    persist_metadata_retry_state_to_disk(
+        &path,
+        &key,
+        Some(&TaskRetryState {
+            resolve: Some(RetryState { attempts: 2, ..blank_retry_state() }),
+            updated_at_ts: 1,
+            ..TaskRetryState::default()
+        }),
+    )
+    .expect("seed persistence should succeed");
+
+    let lock = metadata_retry_path_lock(&path);
+    let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let thread_path = path.clone();
+    let thread_key = key.clone();
+    let handle = std::thread::spawn(move || {
+        persist_queue_ignores_to_disk(&thread_path, &[(thread_key, RetryDomain::Resolve, until_ts)])
+            .expect("ignore persistence should succeed");
+        let _ = done_tx.send(());
+    });
+    assert_eq!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(300)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "the writer waits while the same path is locked"
+    );
+    drop(guard);
+    done_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("writer finishes after release");
+    handle.join().expect("writer thread joins");
+
+    let loaded = load_metadata_retry_states_from_disk(&path).expect("state reload should succeed");
+    let stored = loaded.get(&key).expect("retry state should be stored");
+    assert_eq!(stored.resolve.as_ref().expect("resolve state").ignored_until_ts, Some(until_ts));
+    assert_eq!(stored.resolve.as_ref().expect("resolve state").attempts, 2);
 }
 
 fn blank_retry_state() -> RetryState {

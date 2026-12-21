@@ -312,6 +312,9 @@ pub struct TvTsGuard {
     runtime: Arc<dyn TvRuntime>,
     session_token: String,
     session_owner: Option<(Arc<AppState>, String, std::net::SocketAddr, Option<tuliprox_session::SessionIdentity>)>,
+    /// Runtime captured at creation, so the release still runs when the
+    /// listener drops on a plain thread outside any runtime.
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for TvTsGuard {
@@ -320,7 +323,8 @@ impl Drop for TvTsGuard {
         let runtime = Arc::clone(&self.runtime);
         let session_token = self.session_token.clone();
         let session_owner = self.session_owner.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 runtime.ts_unsubscribe().await;
                 let should_terminate = match channel.upgrade() {
@@ -344,6 +348,7 @@ struct JoinGuard {
     channel: std::sync::Weak<TvChannel>,
     runtime: Arc<dyn TvRuntime>,
     armed: bool,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for JoinGuard {
@@ -353,7 +358,8 @@ impl Drop for JoinGuard {
         }
         let channel = self.channel.clone();
         let runtime = Arc::clone(&self.runtime);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 if let Some(channel) = channel.upgrade() {
                     let inner = channel.inner.lock().await;
@@ -374,6 +380,7 @@ struct FreshViewerGuard {
     channel: std::sync::Weak<TvChannel>,
     session_token: String,
     armed: bool,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for FreshViewerGuard {
@@ -383,7 +390,8 @@ impl Drop for FreshViewerGuard {
         }
         let channel = self.channel.clone();
         let session_token = self.session_token.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 if let Some(channel) = channel.upgrade() {
                     channel.leave_viewer(&session_token).await;
@@ -404,6 +412,7 @@ struct TsJoinGuard {
     session_token: String,
     subscribed: bool,
     armed: bool,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for TsJoinGuard {
@@ -415,7 +424,8 @@ impl Drop for TsJoinGuard {
         let runtime = self.runtime.clone();
         let session_token = self.session_token.clone();
         let subscribed = self.subscribed;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 if subscribed {
                     if let Some(runtime) = runtime {
@@ -1622,7 +1632,12 @@ impl TvChannel {
             }
         }
         let joined = self.subscribe_current(runtime, candidate_id, offset_ms, start_utc_ms).await?;
-        let mut guard = JoinGuard { channel: Arc::downgrade(self), runtime: Arc::clone(&joined), armed: true };
+        let mut guard = JoinGuard {
+            channel: Arc::downgrade(self),
+            runtime: Arc::clone(&joined),
+            armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        };
         let already_joined = {
             let mut inner = self.inner.lock().await;
             if inner.stopped {
@@ -1913,6 +1928,7 @@ impl TvChannel {
             channel: Arc::downgrade(self),
             session_token: facts.session_token.to_string(),
             armed: inserted,
+            handle: tokio::runtime::Handle::try_current().ok(),
         };
 
         // The origin of the current runtime: a boundary rebuild may
@@ -2153,6 +2169,7 @@ impl TvChannel {
             session_token: facts.session_token.to_string(),
             subscribed: false,
             armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
         };
         let mut target =
             self.ts_subscribe_joined(&mut guard, joined, &candidate_id, offset_ms, facts.session_token).await?;
@@ -2218,6 +2235,7 @@ impl TvChannel {
                 runtime: target,
                 session_token: facts.session_token.to_string(),
                 session_owner: None,
+                handle: tokio::runtime::Handle::try_current().ok(),
             },
             last_session_touch: tokio::time::Instant::now(),
         })
@@ -5535,7 +5553,7 @@ mod tests {
     #[tokio::test]
     async fn ts_guard_drop_outside_a_runtime_does_not_panic() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (_state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
         let storage = temp.path().to_string_lossy().into_owned();
         let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
         let listener = channel
@@ -5544,6 +5562,23 @@ mod tests {
             .unwrap();
         let joined = std::thread::spawn(move || drop(listener)).join();
         assert!(joined.is_ok(), "dropping the TS guard on a plain thread must not panic");
+        // The captured runtime still runs the release: the holder, the
+        // viewer and both subscriptions leave.
+        for _ in 0..200 {
+            let holder_left = !channel.inner.lock().await.ts_holders.contains_key("viewer-s1");
+            if holder_left
+                && channel.viewer_count().await == 0
+                && instances.ts_supervisor(0).subscriber_count().await == 0
+                && instances.supervisor(0).subscriber_count().await == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!channel.inner.lock().await.ts_holders.contains_key("viewer-s1"), "TS holder released");
+        assert_eq!(channel.viewer_count().await, 0, "viewer released");
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0, "remuxer subscription released");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0, "encoder subscription released");
     }
 
     #[tokio::test]
@@ -5798,6 +5833,7 @@ mod tests {
             session_token: "viewer-b".to_string(),
             subscribed: false,
             armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
@@ -6330,7 +6366,12 @@ mod tests {
             "the fresh runtime inherits the in-flight viewer from the old runtime"
         );
 
-        drop(JoinGuard { channel: Arc::downgrade(&channel), runtime: Arc::clone(&old_runtime), armed: true });
+        drop(JoinGuard {
+            channel: Arc::downgrade(&channel),
+            runtime: Arc::clone(&old_runtime),
+            armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        });
         for _ in 0..200 {
             if instances.supervisor(1).subscriber_count().await == 0 {
                 break;

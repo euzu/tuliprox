@@ -149,13 +149,35 @@ pub(crate) fn compute_cooldown(policy: &CircuitPolicy, open_level: u8) -> Durati
     scaled.min(policy.cooldown_max)
 }
 
+/// Generations a guarded failure observed before releasing the member and
+/// input locks. The input update applies only while both still match, so a
+/// reset between the observation and this write fences the stale trial.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InputFailureFence {
+    pub member_gen: u64,
+    pub input_gen: Option<u64>,
+}
+
 pub(crate) fn record_input_failure_in_shared(
     shared: &CircuitSharedState,
     key: &MemberKey,
     now: Instant,
     policy: &CircuitPolicy,
+    fence: Option<InputFailureFence>,
 ) {
     let mut entry = shared.input_circuits.entry(Arc::clone(&key.0)).or_default();
+    if let Some(fence) = &fence {
+        if fence.input_gen.is_some_and(|gen| entry.circuit.trial_gen != gen) {
+            return;
+        }
+        let member_stale = match shared.circuits.get(key) {
+            Some(member) => member.trial_gen != fence.member_gen,
+            None => fence.member_gen != 0,
+        };
+        if member_stale {
+            return;
+        }
+    }
     entry.recent.push_back((key.clone(), now));
     let window = policy.input_window;
     entry.recent.retain(|(_, ts)| if *ts <= now { now.duration_since(*ts) <= window } else { true });

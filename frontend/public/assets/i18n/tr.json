@@ -3286,6 +3286,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "{count} eşleşmenin tümünü seç",
     "METADATA_QUEUE_ACTION_DONE": "{matched} eşleşti, {skipped} atlandı",
     "METADATA_QUEUE_ACTION_FAILED": "İşlem başarısız oldu. Lütfen tekrar deneyin.",
+    "METADATA_QUEUE_LOAD_FAILED": "Metadata kuyruğu yüklenemedi.",
     "METADATA_QUEUE_COL_TYPE": "Tür",
     "METADATA_QUEUE_COL_ENQUEUED": "Kuyruğa giriş",
     "VIEW_TYPE_METADATA_QUEUE": "Meta Veri Kuyruğu"

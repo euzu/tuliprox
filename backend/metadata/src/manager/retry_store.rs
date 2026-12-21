@@ -1,5 +1,23 @@
 use super::{RetryDomain, RetryState, TaskKey, TaskRetryState};
-use std::{collections::HashMap, io, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
+
+/// Serializes one database path for a whole read-merge-write cycle. The
+/// registry lock is held only to clone the per-path lock; the per-path lock
+/// itself covers the query, the merge and the update transaction, so a
+/// concurrent writer cannot slip a fresh ignore between the read and the
+/// write of a stale snapshot.
+pub(super) fn metadata_retry_path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
 use tuliprox_repository::{
     BPlusTree, BPlusTreeQuery, BPlusTreeUpdate, MetadataRetryDbKey, MetadataRetryDbValue, RetryStateDbValue,
 };
@@ -94,6 +112,8 @@ fn ensure_metadata_retry_db(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn load_metadata_retry_states_from_disk(path: &Path) -> io::Result<HashMap<TaskKey, TaskRetryState>> {
+    let path_lock = metadata_retry_path_lock(path);
+    let _path_guard = path_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_metadata_retry_db(path)?;
 
     let mut result = HashMap::new();
@@ -125,6 +145,8 @@ pub(super) fn persist_metadata_retry_state_to_disk(
     task_key: &TaskKey,
     state: Option<&TaskRetryState>,
 ) -> io::Result<()> {
+    let path_lock = metadata_retry_path_lock(path);
+    let _path_guard = path_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let db_key = metadata_retry_key_from_task_key(task_key);
 
     ensure_metadata_retry_db(path)?;
@@ -184,6 +206,8 @@ fn merge_stored_ignores(
 /// the touched keys; one update handle writes them all. A read error aborts
 /// the batch before any write, so sibling domains keep their stored state.
 pub(super) fn persist_queue_ignores_to_disk(path: &Path, ignores: &[(TaskKey, RetryDomain, i64)]) -> io::Result<()> {
+    let path_lock = metadata_retry_path_lock(path);
+    let _path_guard = path_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_metadata_retry_db(path)?;
 
     let mut bundles: HashMap<TaskKey, TaskRetryState> = HashMap::new();

@@ -990,3 +990,9 @@ fn candidate_row_and_new_group_filter_respect_reports_when_static_ref_also_prese
         })
     );
 }
+
+#[test]
+fn circuit_reset_error_surfaces_failures() {
+    assert_eq!(circuit_reset_error(&Ok::<(), String>(())), None);
+    assert_eq!(circuit_reset_error(&Err::<(), String>("gone".to_string())), Some("gone".to_string()));
+}

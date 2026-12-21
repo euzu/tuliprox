@@ -6,7 +6,7 @@
 
 use super::format::{
     actions_visible, bump_reload_tick, clamped_page, format_age_secs, format_enqueued_age, input_is_paused,
-    kind_label_key, row_actions, selector_dto, RowAction,
+    kind_label_key, row_actions, selector_dto, stable_queue_entry_key, RowAction,
 };
 use crate::{
     app::components::{
@@ -55,6 +55,25 @@ const QUEUE_KINDS: [MetadataQueueKindDto; 6] = [
 ];
 
 fn count_text(value: u64) -> String { format_number(usize::try_from(value).unwrap_or(usize::MAX)) }
+
+/// Whether the shown response belongs to the active filter. While a
+/// fetch for a new filter runs, the table still shows the previous
+/// answer, and selection must not act on it as the new query.
+fn query_is_current(shown: Option<&MetadataQueueFilterDto>, current: &MetadataQueueFilterDto) -> bool {
+    shown.is_some_and(|shown| shown == current)
+}
+
+/// Whether a failed first listing shows its error instead of the
+/// loading spinner: the request settled, so spinning misleads.
+fn shows_load_error(fetch_failed: bool, has_data: bool) -> bool { fetch_failed && !has_data }
+
+/// Whether a failed refresh banners over the current listing, which
+/// stays readable and keeps its query identity.
+fn shows_refresh_error(fetch_failed: bool, has_data: bool) -> bool { fetch_failed && has_data }
+
+fn new_queue_selection() -> Selection<String, MetadataQueueFilterDto> {
+    Selection::with_stable_key(|id: &String| stable_queue_entry_key(id))
+}
 
 fn row_action_label_key(action: RowAction) -> &'static str {
     match action {
@@ -125,7 +144,10 @@ pub fn MetadataQueueView() -> Html {
     let page = use_state(|| 1u32);
     let page_size = use_state(|| 25u16);
     let data = use_state(|| None::<Rc<MetadataQueueListResponseDto>>);
-    let selection = use_state(|| Rc::new(Selection::<String, MetadataQueueFilterDto>::new()));
+    let data_filter = use_state(|| None::<MetadataQueueFilterDto>);
+    let fetch_failed = use_state(|| false);
+    let previous_page = use_state(|| None::<Rc<(MetadataQueueFilterDto, u32, u16, Vec<String>)>>);
+    let selection = use_state(|| Rc::new(new_queue_selection()));
     let reload_tick = use_state(|| 0u32);
     let reload_counter = use_mut_ref(|| 0u32);
     let request_generation = use_mut_ref(|| 0u64);
@@ -134,6 +156,10 @@ pub fn MetadataQueueView() -> Html {
     // and the generation drops answers a newer read already superseded.
     {
         let data = data.clone();
+        let data_filter = data_filter.clone();
+        let fetch_failed = fetch_failed.clone();
+        let previous_page = previous_page.clone();
+        let selection = selection.clone();
         let request_generation = request_generation.clone();
         use_effect_with(
             ((*filter).clone(), *page, *page_size, *reload_tick),
@@ -149,6 +175,10 @@ pub fn MetadataQueueView() -> Html {
                     filter: current_filter.clone(),
                 };
                 let data = data.clone();
+                let data_filter = data_filter.clone();
+                let fetch_failed = fetch_failed.clone();
+                let previous_page = previous_page.clone();
+                let selection = selection.clone();
                 let request_generation = request_generation.clone();
                 spawn_local(async move {
                     let result = MetadataQueueService::fetch_page(&query).await;
@@ -156,8 +186,50 @@ pub fn MetadataQueueView() -> Html {
                         return;
                     }
                     match result {
-                        Ok(response) => data.set(Some(Rc::new(response))),
-                        Err(err) => error!("Failed to fetch the metadata queue: {err}"),
+                        Ok(response) => {
+                            let page_ids: Vec<String> =
+                                response.page.items.iter().map(|item| item.id.clone()).collect();
+                            let covers_all =
+                                u64::try_from(page_ids.len()).unwrap_or(u64::MAX) >= response.page.total_items;
+                            let previous = (*previous_page).as_ref().map(|prev| (**prev).clone());
+                            let same_query = previous.as_ref().is_some_and(|(prev_filter, prev_page, prev_size, _)| {
+                                prev_filter == &query.filter
+                                    && *prev_page == query.page
+                                    && *prev_size == query.page_size
+                            });
+                            let mut next_selection = (**selection).clone();
+                            let pruned = if covers_all {
+                                next_selection.retain_exclusions(&page_ids)
+                            } else if same_query {
+                                let current_keys: HashSet<String> =
+                                    page_ids.iter().map(|id| stable_queue_entry_key(id)).collect();
+                                let gone: Vec<String> = previous.map_or_else(Vec::new, |(_, _, _, prev_ids)| {
+                                    prev_ids
+                                        .into_iter()
+                                        .filter(|id| !current_keys.contains(&stable_queue_entry_key(id)))
+                                        .collect()
+                                });
+                                next_selection.remove_exclusions(&gone)
+                            } else {
+                                false
+                            };
+                            if pruned {
+                                selection.set(Rc::new(next_selection));
+                            }
+                            previous_page.set(Some(Rc::new((
+                                query.filter.clone(),
+                                query.page,
+                                query.page_size,
+                                page_ids,
+                            ))));
+                            data_filter.set(Some(query.filter.clone()));
+                            fetch_failed.set(false);
+                            data.set(Some(Rc::new(response)));
+                        }
+                        Err(err) => {
+                            error!("Failed to fetch the metadata queue: {err}");
+                            fetch_failed.set(true);
+                        }
                     }
                 });
                 || ()
@@ -229,7 +301,7 @@ pub fn MetadataQueueView() -> Html {
         Callback::from(move |next: MetadataQueueFilterDto| {
             filter.set(next);
             page.set(1);
-            selection.set(Rc::new(Selection::new()));
+            selection.set(Rc::new(new_queue_selection()));
         })
     };
 
@@ -313,6 +385,7 @@ pub fn MetadataQueueView() -> Html {
         let selection = selection.clone();
         let reload_now = reload_now.clone();
         Callback::from(move |(entry, action): (Rc<MetadataQueueEntryDto>, RowAction)| {
+            let submitted_revision = (**selection).revision();
             let services = services.clone();
             let translate = translate.clone();
             let selection = selection.clone();
@@ -336,7 +409,10 @@ pub fn MetadataQueueView() -> Html {
                                         ("skipped", &result.skipped.to_string()),
                                     ],
                                 ));
-                                selection.set(Rc::new(Selection::new()));
+                                let mut next_selection = (**selection).clone();
+                                if next_selection.clear_if_revision(submitted_revision) {
+                                    selection.set(Rc::new(next_selection));
+                                }
                                 reload_now.emit(());
                             }
                             Err(err) => {
@@ -381,6 +457,7 @@ pub fn MetadataQueueView() -> Html {
     let total_matches = data.as_ref().map_or(0, |response| response.page.total_items);
     let current_selection = (*selection).clone();
     let selected_count = current_selection.selected_count(total_matches);
+    let query_current = query_is_current((*data_filter).as_ref(), &filter);
 
     // Bulk delete and ignore act on the current selection target.
     let on_bulk_action = {
@@ -390,7 +467,11 @@ pub fn MetadataQueueView() -> Html {
         let filter = filter.clone();
         let reload_now = reload_now.clone();
         Callback::from(move |name: String| {
+            if !query_current {
+                return;
+            }
             let ignore = name == "bulk_ignore";
+            let submitted_revision = (**selection).revision();
             let selector = selector_dto(&selection, &filter);
             let services = services.clone();
             let translate = translate.clone();
@@ -409,7 +490,10 @@ pub fn MetadataQueueView() -> Html {
                             "LABEL.METADATA_QUEUE_ACTION_DONE",
                             &[("matched", &result.matched.to_string()), ("skipped", &result.skipped.to_string())],
                         ));
-                        selection.set(Rc::new(Selection::new()));
+                        let mut next_selection = (**selection).clone();
+                        if next_selection.clear_if_revision(submitted_revision) {
+                            selection.set(Rc::new(next_selection));
+                        }
                         reload_now.emit(());
                     }
                     Err(err) => {
@@ -488,7 +572,25 @@ pub fn MetadataQueueView() -> Html {
 
     let breadcrumbs = Rc::new(vec![translate.t("LABEL.METADATA_QUEUE")]);
 
+    let retry_now = {
+        let reload_now = reload_now.clone();
+        Callback::from(move |_: String| reload_now.emit(()))
+    };
+
     let Some(current) = data.as_ref() else {
+        if shows_load_error(*fetch_failed, false) {
+            return html! {
+                <div class="tp__metadata-queue">
+                    <Breadcrumbs items={breadcrumbs} />
+                    <div class="tp__metadata-queue__note" role="alert">
+                        <span>{ translate.t("LABEL.METADATA_QUEUE_LOAD_FAILED") }</span>
+                        { " " }
+                        <TextButton name="metadata_queue_retry" icon="Refresh"
+                            title={translate.t("LABEL.RETRY")} onclick={retry_now.clone()} />
+                    </div>
+                </div>
+            };
+        }
         return html! {
             <div class="tp__metadata-queue">
                 <Breadcrumbs items={breadcrumbs} />
@@ -504,6 +606,9 @@ pub fn MetadataQueueView() -> Html {
     let on_toggle_row = {
         let selection = selection.clone();
         Callback::from(move |id: String| {
+            if !query_current {
+                return;
+            }
             let mut next = (**selection).clone();
             next.toggle(id);
             selection.set(Rc::new(next));
@@ -513,6 +618,9 @@ pub fn MetadataQueueView() -> Html {
         let selection = selection.clone();
         let page_ids = page_ids.clone();
         Callback::from(move |want_selected: bool| {
+            if !query_current {
+                return;
+            }
             let mut next = (**selection).clone();
             if next.page_all_selected(&page_ids) != want_selected {
                 next.toggle_page(&page_ids);
@@ -530,6 +638,7 @@ pub fn MetadataQueueView() -> Html {
             Some(MetadataQueueColumn::Actions) => html! {},
             Some(MetadataQueueColumn::Select) => html! {
                 <SelectionPageCheckbox checked={current_selection.page_all_selected(&page_ids)}
+                    disabled={!query_current}
                     aria_label={Some(translate.t("LABEL.SELECT_ALL"))} on_select_page={on_select_page.clone()} />
             },
             Some(column) => html! { <span>{ translate.t(column.header_label()) }</span> },
@@ -548,7 +657,11 @@ pub fn MetadataQueueView() -> Html {
                 col,
             ) {
                 Some(MetadataQueueColumn::Actions) => {
-                    let actions = row_actions(entry.entry_type, can_write, input_is_paused(&entry, &paused_inputs));
+                    let actions = if query_current {
+                        row_actions(entry.entry_type, can_write, input_is_paused(&entry, &paused_inputs))
+                    } else {
+                        Vec::new()
+                    };
                     if actions.is_empty() {
                         html! {}
                     } else {
@@ -582,6 +695,7 @@ pub fn MetadataQueueView() -> Html {
                 }
                 Some(MetadataQueueColumn::Select) => html! {
                     <SelectionRowCheckbox<String> id={entry.id.clone()} checked={current_selection.is_selected(&entry.id)}
+                        disabled={!query_current}
                         aria_label={Some(translate.t("LABEL.SELECTED"))} on_toggle={on_toggle_row.clone()} />
                 },
                 Some(MetadataQueueColumn::EntryType) => {
@@ -657,6 +771,9 @@ pub fn MetadataQueueView() -> Html {
         let selection = selection.clone();
         let filter = filter.clone();
         Callback::from(move |()| {
+            if !query_current {
+                return;
+            }
             let mut next = (**selection).clone();
             next.select_all_matches((*filter).clone());
             selection.set(Rc::new(next));
@@ -721,7 +838,19 @@ pub fn MetadataQueueView() -> Html {
                         disabled_ids={Some(pause_disabled_ids.clone())} on_select={on_bulk_pause.clone()} />
                 }
             </div>
-            if actions_visible(can_write) && selected_count > 0 {
+            { if shows_refresh_error(*fetch_failed, true) {
+                html! {
+                    <div class="tp__metadata-queue__note" role="alert">
+                        <span>{ translate.t("LABEL.METADATA_QUEUE_LOAD_FAILED") }</span>
+                        { " " }
+                        <TextButton name="metadata_queue_retry_refresh" icon="Refresh"
+                            title={translate.t("LABEL.RETRY")} onclick={retry_now.clone()} />
+                    </div>
+                }
+            } else {
+                html! {}
+            } }
+            if actions_visible(can_write) && query_current && selected_count > 0 {
                 <BulkActionBar
                     count_label={t_fmt(&translate, "LABEL.METADATA_QUEUE_SELECTED_COUNT", &[("count", &selected_count.to_string())])}
                     select_all_label={select_all_label.clone()}
@@ -746,5 +875,28 @@ mod tests {
     #[test]
     fn select_column_renders_its_header_cell() {
         assert!(MetadataQueueColumn::Select.definition().content, "select column carries the page checkbox");
+    }
+
+    #[test]
+    fn load_error_replaces_spinner_only_without_data() {
+        assert!(shows_load_error(true, false));
+        assert!(!shows_load_error(true, true));
+        assert!(!shows_load_error(false, false));
+    }
+
+    #[test]
+    fn refresh_error_banner_keeps_current_listing() {
+        assert!(shows_refresh_error(true, true));
+        assert!(!shows_refresh_error(true, false));
+        assert!(!shows_refresh_error(false, true));
+    }
+
+    #[test]
+    fn query_identity_must_match_the_shown_filter() {
+        let shown = MetadataQueueFilterDto { input: Some("input_a".to_string()), ..MetadataQueueFilterDto::default() };
+        let other = MetadataQueueFilterDto { input: Some("input_b".to_string()), ..MetadataQueueFilterDto::default() };
+        assert!(!query_is_current(None, &shown));
+        assert!(query_is_current(Some(&shown), &shown));
+        assert!(!query_is_current(Some(&shown), &other));
     }
 }

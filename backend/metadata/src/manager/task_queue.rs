@@ -67,6 +67,10 @@ pub(super) struct PendingTask {
     /// Insert time in unix seconds. A merge keeps the existing value, so the
     /// oldest enqueue time wins.
     pub(super) enqueued_at: AtomicI64,
+    /// Monotonic insertion order from the shared generation counter. A merge
+    /// bumps `generation` but keeps this value, so equal enqueue times still
+    /// order by arrival.
+    pub(super) insert_seq: u64,
 }
 
 impl PendingTask {
@@ -75,6 +79,7 @@ impl PendingTask {
             task: ParkingMutex::new(task),
             generation: AtomicU64::new(generation),
             enqueued_at: AtomicI64::new(chrono::Utc::now().timestamp()),
+            insert_seq: generation,
         }
     }
 }

@@ -1,6 +1,6 @@
 use super::circuit::{
     compute_cooldown, record_input_failure_in_shared, CircuitAdmission, CircuitEntry, CircuitPolicy,
-    CircuitSharedState, CircuitState, CircuitView, FailureClass, HalfOpenGuard, MemberKey,
+    CircuitSharedState, CircuitState, CircuitView, FailureClass, HalfOpenGuard, InputFailureFence, MemberKey,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
@@ -46,6 +46,10 @@ pub struct ProbePart {
     pub audio_codec: AudioCodec,
     pub audio_channels: AudioChannels,
     pub audio_language: Option<Arc<str>>,
+    /// True for a seed copied from stored member data, false for a runtime
+    /// probe result. A newer stored seed refreshes a seed but never a
+    /// runtime result.
+    pub stored: bool,
 }
 
 /// Probe data stored on the member at assembly time; `None` when it carries no usable probe.
@@ -61,6 +65,7 @@ pub fn stored_probe_part(member: &GroupMember) -> Option<ProbePart> {
         audio_codec: quality.audio_codec,
         audio_channels: quality.audio_channels,
         audio_language: None,
+        stored: true,
     };
     if probe.resolution == VideoResolution::Unknown && probe.codec == VideoCodec::Other && probe.bitrate_kbps == 0 {
         return None;
@@ -176,14 +181,25 @@ impl MemberHealthIndex {
         self.member_keys.load().as_ref().is_none_or(|keys| keys.contains(key))
     }
 
-    /// Seeds an absent runtime probe entry from the stored member data; a runtime entry stays unchanged.
+    /// Seeds the probe entry from the stored member data. A stored seed is
+    /// refreshed in place so a playlist update wins; a runtime probe entry
+    /// stays unchanged.
     pub fn seed_stored_probe(&self, member: &GroupMember) {
         let key = member_key(member);
         if !self.tracks_probe(&key) {
             return;
         }
         if let Some(probe) = stored_probe_part(member) {
-            self.probe.entry(key).or_insert(probe);
+            use dashmap::mapref::entry::Entry;
+            match self.probe.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(probe);
+                }
+                Entry::Occupied(mut entry) if entry.get().stored => {
+                    *entry.get_mut() = probe;
+                }
+                Entry::Occupied(_) => {}
+            }
         }
     }
 
@@ -201,6 +217,7 @@ impl MemberHealthIndex {
                 part.resolution.clone_from(&resolution);
                 part.codec.clone_from(&codec);
                 part.bitrate_kbps = bitrate_kbps;
+                part.stored = false;
             })
             .or_insert_with(|| ProbePart {
                 resolution: resolution.clone(),
@@ -209,6 +226,7 @@ impl MemberHealthIndex {
                 audio_codec: AudioCodec::default(),
                 audio_channels: AudioChannels::default(),
                 audio_language: None,
+                stored: false,
             });
     }
 
@@ -246,6 +264,7 @@ impl MemberHealthIndex {
                 part.audio_codec.clone_from(&audio_codec);
                 part.audio_channels.clone_from(&audio_channels);
                 part.audio_language.clone_from(&audio_language);
+                part.stored = false;
             })
             .or_insert_with(|| ProbePart {
                 resolution: VideoResolution::default(),
@@ -254,6 +273,7 @@ impl MemberHealthIndex {
                 audio_codec: audio_codec.clone(),
                 audio_channels: audio_channels.clone(),
                 audio_language: audio_language.clone(),
+                stored: false,
             });
     }
 
@@ -383,7 +403,7 @@ impl MemberHealthIndex {
             }
         }
         if class.counts_for_input() {
-            record_input_failure_in_shared(&self.shared, key, now, &policy);
+            record_input_failure_in_shared(&self.shared, key, now, &policy, None);
         }
     }
 
@@ -520,7 +540,11 @@ impl MemberHealthIndex {
         // Without an input trial the failure counts for the input only while the member leg is current;
         // a guard made stale by a reset must not open the input circuit.
         if class.counts_for_input() && (input_settled || (guard.input_gen.is_none() && member_current)) {
-            record_input_failure_in_shared(&self.shared, &guard.member_key, now, &policy);
+            let input_gen = guard
+                .input_gen
+                .or_else(|| self.shared.input_circuits.get(&guard.member_key.0).map(|entry| entry.circuit.trial_gen));
+            let fence = InputFailureFence { member_gen: guard.member_gen, input_gen };
+            record_input_failure_in_shared(&self.shared, &guard.member_key, now, &policy, Some(fence));
         }
     }
 
@@ -688,6 +712,28 @@ mod tests {
         fn emit(&self, event: shared::model::EventMessage) { self.events.lock().expect("sink lock").push(event); }
     }
 
+    struct ResetOnCircuitSink {
+        index: Arc<MemberHealthIndex>,
+        key: MemberKey,
+        armed: std::sync::atomic::AtomicBool,
+        done: std::sync::atomic::AtomicBool,
+    }
+
+    impl shared::model::EventSink for ResetOnCircuitSink {
+        fn emit(&self, event: shared::model::EventMessage) {
+            use std::sync::atomic::Ordering;
+            if !self.armed.load(Ordering::Relaxed) || self.done.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            if let shared::model::EventMessage::FailoverGroupCircuitChanged { input_name, input_stream_id, .. } = &event
+            {
+                if input_name.as_ref() == self.key.0.as_ref() && input_stream_id.as_ref() == self.key.1.as_ref() {
+                    self.index.reset_circuit(&self.key);
+                }
+            }
+        }
+    }
+
     fn qos(score_24h: u8, score_7d: u8, confidence: u8) -> QosPart {
         QosPart { score_24h, score_7d, confidence, failure_streak: 0 }
     }
@@ -778,6 +824,57 @@ mod tests {
         assert_eq!(
             (probe.resolution, probe.codec, probe.bitrate_kbps),
             (VideoResolution::P720, VideoCodec::H265, 3_000)
+        );
+    }
+
+    #[test]
+    fn seed_stored_probe_refreshes_stored_seed_but_keeps_runtime_probe() {
+        let index = MemberHealthIndex::new(CircuitPolicy::default());
+        let target: Arc<str> = "Main".into();
+        let old = stored_member("solis", "1", 1, 101, r#"{"codec_name":"h264","width":1920,"height":1080}"#, 4_500_000);
+        index.seed_stored_probe(&old);
+        let refreshed =
+            stored_member("solis", "1", 1, 101, r#"{"codec_name":"hevc","width":1280,"height":720}"#, 3_000_000);
+        index.seed_stored_probe(&refreshed);
+        let probe = index.health(&target, &refreshed, Instant::now()).probe.expect("seeded probe");
+        assert_eq!(probe.resolution, VideoResolution::P720, "a refreshed stored seed replaces the old seed");
+
+        index.patch_probe(&member_key(&refreshed), Some(r#"{"codec_name":"h264","width":1920,"height":1080}"#), 4_500);
+        index.seed_stored_probe(&old);
+        let probe = index.health(&target, &refreshed, Instant::now()).probe.expect("runtime probe");
+        assert_eq!(
+            (probe.resolution, probe.codec, probe.bitrate_kbps),
+            (VideoResolution::P1080, VideoCodec::H264, 4_500),
+            "a runtime probe survives a later stored seed"
+        );
+    }
+
+    #[test]
+    fn reset_between_member_and_input_legs_fences_stale_input_failure() {
+        use std::sync::atomic::Ordering;
+        let policy = CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(600))
+            .with_input(2, Duration::from_secs(120));
+        let index = Arc::new(MemberHealthIndex::new(policy));
+        let key_a: MemberKey = ("sensio".into(), "1".into());
+        let key_b: MemberKey = ("sensio".into(), "2".into());
+        let sink = Arc::new(ResetOnCircuitSink {
+            index: Arc::clone(&index),
+            key: key_a.clone(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            done: std::sync::atomic::AtomicBool::new(false),
+        });
+        index.set_event_sink(sink.clone());
+        let t0 = Instant::now();
+        index.record_classified_failure(&key_b, FailureClass::Transport, t0);
+        index.record_failure(&key_a, t0);
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(guard) = index.admit(&key_a, t1) else { panic!("expected a half-open trial") };
+        sink.armed.store(true, Ordering::Relaxed);
+        index.record_classified_failure_with(guard, FailureClass::Transport, t1);
+        assert_eq!(
+            index.input_circuit_view("sensio", t1),
+            CircuitView::Closed,
+            "the reset fences the stale trial from reopening the input"
         );
     }
 

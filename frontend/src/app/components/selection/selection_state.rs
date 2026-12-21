@@ -23,6 +23,8 @@ enum SelectionMode<I, F> {
 #[derive(Debug, Clone)]
 pub struct Selection<I, F> {
     mode: SelectionMode<I, F>,
+    stable_key: Option<fn(&I) -> I>,
+    revision: u64,
 }
 
 impl<I, F> Selection<I, F>
@@ -30,8 +32,30 @@ where
     I: Clone + Eq + std::hash::Hash,
     F: Clone + PartialEq,
 {
-    /// An empty selection with no ids.
-    pub fn new() -> Self { Self { mode: SelectionMode::Ids(HashSet::new()) } }
+    /// An empty selection whose filter mode matches exclusions by the
+    /// stable key of an id: a refreshed row with a new generation still
+    /// counts as the excluded row, while the stored id stays the full
+    /// one the server resolves.
+    pub fn with_stable_key(stable_key: fn(&I) -> I) -> Self {
+        Self { mode: SelectionMode::Ids(HashSet::new()), stable_key: Some(stable_key), revision: 0 }
+    }
+
+    fn stable_matches(stable_key: Option<fn(&I) -> I>, left: &I, right: &I) -> bool {
+        match stable_key {
+            Some(key) => key(left) == key(right),
+            None => left == right,
+        }
+    }
+
+    fn excluded_contains(stable_key: Option<fn(&I) -> I>, excluded: &HashSet<I>, id: &I) -> bool {
+        excluded.iter().any(|candidate| Self::stable_matches(stable_key, candidate, id))
+    }
+
+    fn excluded_remove(stable_key: Option<fn(&I) -> I>, excluded: &mut HashSet<I>, id: &I) -> bool {
+        let before = excluded.len();
+        excluded.retain(|candidate| !Self::stable_matches(stable_key, candidate, id));
+        excluded.len() != before
+    }
 
     /// Whether the mode selects every filter match.
     pub fn is_all_matches(&self) -> bool { matches!(self.mode, SelectionMode::AllMatches { .. }) }
@@ -41,7 +65,7 @@ where
     pub fn is_selected(&self, id: &I) -> bool {
         match &self.mode {
             SelectionMode::Ids(ids) => ids.contains(id),
-            SelectionMode::AllMatches { excluded, .. } => !excluded.contains(id),
+            SelectionMode::AllMatches { excluded, .. } => !Self::excluded_contains(self.stable_key, excluded, id),
         }
     }
 
@@ -56,6 +80,8 @@ where
 
     /// Toggles one row.
     pub fn toggle(&mut self, id: I) {
+        self.revision += 1;
+        let stable_key = self.stable_key;
         match &mut self.mode {
             SelectionMode::Ids(ids) => {
                 if !ids.insert(id.clone()) {
@@ -63,8 +89,8 @@ where
                 }
             }
             SelectionMode::AllMatches { excluded, .. } => {
-                if !excluded.insert(id.clone()) {
-                    excluded.remove(&id);
+                if !Self::excluded_remove(stable_key, excluded, &id) {
+                    excluded.insert(id);
                 }
             }
         }
@@ -78,6 +104,8 @@ where
     /// Selects a whole page, or deselects it when every row already is
     /// selected.
     pub fn toggle_page(&mut self, page_ids: &[I]) {
+        self.revision += 1;
+        let stable_key = self.stable_key;
         let deselect = self.page_all_selected(page_ids);
         for id in page_ids {
             match &mut self.mode {
@@ -90,9 +118,11 @@ where
                 }
                 SelectionMode::AllMatches { excluded, .. } => {
                     if deselect {
-                        excluded.insert(id.clone());
+                        if !Self::excluded_contains(stable_key, excluded, id) {
+                            excluded.insert(id.clone());
+                        }
                     } else {
-                        excluded.remove(id);
+                        Self::excluded_remove(stable_key, excluded, id);
                     }
                 }
             }
@@ -102,12 +132,63 @@ where
     /// Switches to filter mode: every entry matching `filter` counts as
     /// selected.
     pub fn select_all_matches(&mut self, filter: F) {
+        self.revision += 1;
         self.mode = SelectionMode::AllMatches { filter, excluded: HashSet::new() };
     }
 
     /// Drops every selection. Callers invoke this when the filter changes,
     /// so a stale filter snapshot can never drive an action.
-    pub fn clear(&mut self) { self.mode = SelectionMode::Ids(HashSet::new()); }
+    pub fn clear(&mut self) {
+        self.revision += 1;
+        self.mode = SelectionMode::Ids(HashSet::new());
+    }
+
+    /// Monotonic counter of selection changes. An action captures it at
+    /// submit and clears only when it still matches, so a selection made
+    /// while the request ran survives the completion.
+    pub fn revision(&self) -> u64 { self.revision }
+
+    /// Clears the selection only when no change landed after `revision`.
+    /// Returns whether it cleared.
+    pub fn clear_if_revision(&mut self, revision: u64) -> bool {
+        if self.revision != revision {
+            return false;
+        }
+        self.revision += 1;
+        self.mode = SelectionMode::Ids(HashSet::new());
+        true
+    }
+
+    /// Keeps only exclusions still present in `still_present`, matched
+    /// by stable key. Callers pass the full match set when one page
+    /// holds every match, so rows that left the queue stop counting.
+    pub fn retain_exclusions(&mut self, still_present: &[I]) -> bool {
+        let stable_key = self.stable_key;
+        let SelectionMode::AllMatches { excluded, .. } = &mut self.mode else { return false };
+        let before = excluded.len();
+        excluded.retain(|candidate| {
+            still_present.iter().any(|present| Self::stable_matches(stable_key, candidate, present))
+        });
+        let changed = excluded.len() != before;
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
+
+    /// Drops exclusions for `gone`, matched by stable key. Returns
+    /// whether anything changed.
+    pub fn remove_exclusions(&mut self, gone: &[I]) -> bool {
+        let stable_key = self.stable_key;
+        let SelectionMode::AllMatches { excluded, .. } = &mut self.mode else { return false };
+        let before = excluded.len();
+        excluded.retain(|candidate| !gone.iter().any(|row| Self::stable_matches(stable_key, candidate, row)));
+        let changed = excluded.len() != before;
+        if changed {
+            self.revision += 1;
+        }
+        changed
+    }
 
     /// The action target for the filter the list currently shows. A stale
     /// filter snapshot yields no ids instead of acting on the old filter.
@@ -134,7 +215,7 @@ where
 mod tests {
     use super::*;
 
-    fn text_selection() -> Selection<String, String> { Selection::new() }
+    fn text_selection() -> Selection<String, String> { Selection::with_stable_key(|id: &String| id.clone()) }
 
     #[test]
     fn selection_toggle_adds_and_removes_ids() {
@@ -203,6 +284,79 @@ mod tests {
         };
         excluded.sort();
         assert_eq!(excluded, vec!["b".to_string(), "c".to_string()]);
+    }
+
+    fn strip_generation(id: &str) -> String {
+        id.rsplit_once('.').map_or_else(|| id.to_string(), |(head, _)| head.to_string())
+    }
+
+    fn queue_selection() -> Selection<String, String> { Selection::with_stable_key(|id: &String| strip_generation(id)) }
+
+    #[test]
+    fn selection_exclusion_follows_a_row_across_generations() {
+        let mut selection = queue_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        assert!(!selection.is_selected(&"mq1.in.vod.2.9".to_string()), "generation bump keeps the exclusion");
+        selection.toggle("mq1.in.vod.2.9".to_string());
+        assert!(selection.is_selected(&"mq1.in.vod.2.9".to_string()), "recheck removes the older exclusion");
+        assert_eq!(selection.selected_count(1), 1);
+    }
+
+    #[test]
+    fn selection_page_toggle_matches_rows_across_generations() {
+        let mut selection = queue_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        let page = vec!["mq1.in.vod.2.9".to_string(), "mq1.in.vod.3.1".to_string()];
+        assert!(!selection.page_all_selected(&page));
+        selection.toggle_page(&page);
+        assert!(selection.page_all_selected(&page));
+        assert_eq!(selection.selected_count(2), 2);
+    }
+
+    #[test]
+    fn selection_target_keeps_the_stored_excluded_id() {
+        let mut selection = queue_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        assert_eq!(
+            selection.target(&"input:input_a".to_string()),
+            SelectionTarget::Filter("input:input_a".to_string(), vec!["mq1.in.vod.2.5".to_string()])
+        );
+    }
+
+    #[test]
+    fn selection_count_stays_positive_when_an_excluded_row_leaves() {
+        let mut selection = text_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("b".to_string());
+        selection.retain_exclusions(&["a".to_string()]);
+        assert_eq!(selection.selected_count(1), 1);
+    }
+
+    #[test]
+    fn selection_remove_exclusions_matches_across_generations() {
+        let mut selection = queue_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("mq1.in.vod.2.5".to_string());
+        selection.toggle("mq1.in.vod.3.1".to_string());
+        selection.remove_exclusions(&["mq1.in.vod.2.9".to_string()]);
+        assert!(selection.is_selected(&"mq1.in.vod.2.9".to_string()));
+        assert!(!selection.is_selected(&"mq1.in.vod.3.1".to_string()));
+        assert_eq!(selection.selected_count(2), 1);
+    }
+
+    #[test]
+    fn selection_clear_if_revision_keeps_newer_changes() {
+        let mut selection = text_selection();
+        selection.toggle("a".to_string());
+        let submitted = selection.revision();
+        selection.toggle("b".to_string());
+        assert!(!selection.clear_if_revision(submitted), "a change after submit stays");
+        assert!(selection.is_selected(&"b".to_string()));
+        assert!(selection.clear_if_revision(selection.revision()));
+        assert_eq!(selection.selected_count(10), 0);
     }
 
     #[test]

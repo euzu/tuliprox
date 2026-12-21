@@ -3278,6 +3278,7 @@
     "METADATA_QUEUE_SELECT_ALL_MATCHES": "Seleccionar {count} coincidencias",
     "METADATA_QUEUE_ACTION_DONE": "{matched} coincidentes, {skipped} omitidos",
     "METADATA_QUEUE_ACTION_FAILED": "La acción falló. Inténtalo de nuevo.",
+    "METADATA_QUEUE_LOAD_FAILED": "La cola de metadatos no se pudo cargar.",
     "METADATA_QUEUE_COL_TYPE": "Tipo",
     "METADATA_QUEUE_COL_ENQUEUED": "En cola desde",
     "VIEW_TYPE_METADATA_QUEUE": "Cola de metadatos"

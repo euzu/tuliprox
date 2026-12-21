@@ -599,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_user_member_health_table() {
         use shared::model::{UserMemberHealthDto, UserMemberHealthState, VideoCodec, VideoResolution};
         use std::time::Duration;
@@ -674,6 +675,7 @@ mod tests {
                 audio_codec: shared::model::AudioCodec::AAC,
                 audio_channels: shared::model::AudioChannels::Stereo,
                 audio_language: None,
+                stored: false,
             }),
             circuit: CircuitView::Closed,
         };
@@ -692,6 +694,7 @@ mod tests {
                 audio_codec: shared::model::AudioCodec::AAC,
                 audio_channels: shared::model::AudioChannels::Stereo,
                 audio_language: None,
+                stored: false,
             }),
             circuit: CircuitView::Closed,
         };
@@ -710,6 +713,7 @@ mod tests {
                 audio_codec: shared::model::AudioCodec::AAC,
                 audio_channels: shared::model::AudioChannels::Stereo,
                 audio_language: None,
+                stored: false,
             }),
             circuit: CircuitView::Closed,
         };

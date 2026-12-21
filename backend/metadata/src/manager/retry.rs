@@ -276,7 +276,7 @@ impl InputWorker {
         });
     }
 
-    pub(super) async fn finalize_processed_task_success(
+    pub(super) fn finalize_processed_task_success(
         &mut self,
         current_key: &TaskKey,
         current_generation: u64,
@@ -287,12 +287,22 @@ impl InputWorker {
             let latest_generation = removed_task.generation.load(Ordering::Relaxed);
             if latest_generation != current_generation {
                 self.pending_tasks.insert(current_key.clone(), removed_task);
-                if self.sender.send(current_key.clone()).await.is_err() {
-                    if self.pending_tasks.remove(current_key).is_some() {
-                        MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+                // The worker is the only receiver, so an awaited send on a
+                // full channel would block the worker that frees the slot.
+                // A full channel parks the key worker-locally instead; the
+                // next wait picks it up without needing channel space.
+                match self.sender.try_send(current_key.clone()) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        self.park_key(current_key.clone());
                     }
-                    warn!("Failed to schedule merged task replay for input {input_name}");
-                    return false;
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        if self.pending_tasks.remove(current_key).is_some() {
+                            MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+                        }
+                        warn!("Failed to schedule merged task replay for input {input_name}");
+                        return false;
+                    }
                 }
                 self.queue_changed.bump();
                 return true;

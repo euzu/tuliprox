@@ -159,9 +159,9 @@ impl From<&LibraryConfigDto> for LibraryConfig {
     }
 }
 
-/// Every directory an input selects must exist, and only the `library`
-/// and `music_library` inputs may select directories. The error names
-/// the input and the directory.
+/// Every directory an input selects must exist, and only the `library`,
+/// `music_library` and `tv_channel` inputs may select directories. The
+/// error names the input and the directory.
 pub fn validate_input_directories(
     inputs: &[std::sync::Arc<crate::model::ConfigInput>],
     scan_directories: &[LibraryScanDirectory],
@@ -170,9 +170,9 @@ pub fn validate_input_directories(
         if input.directories.is_empty() {
             continue;
         }
-        if !input.input_type.is_library() {
+        if !input.input_type.is_library() && !input.input_type.is_tv_channel() {
             return Err(TuliproxError::Config(format!(
-                "Input '{}' uses directories, but only library and music_library inputs do",
+                "Input '{}' uses directories, but only library, music_library and tv_channel inputs do",
                 input.name
             )));
         }
@@ -364,6 +364,12 @@ mod tests {
             input("all", InputType::Library, &[]),
         ];
         validate_input_directories(&inputs, &scan_directories()).expect("known names pass");
+    }
+
+    #[test]
+    fn input_directories_accept_known_names_for_tv_channel_inputs() {
+        let inputs = vec![input("tv", InputType::TvChannel, &["movies"])];
+        validate_input_directories(&inputs, &scan_directories()).expect("known names pass for tv_channel");
     }
 
     #[test]

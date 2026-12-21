@@ -430,6 +430,41 @@ async fn snapshot_pending_provider_release(
     Some(snapshot)
 }
 
+/// Ends the session behind a streamless eviction target. False when the
+/// session changed since capture and survives; the caller then skips
+/// later eviction strategies.
+async fn terminate_eviction_target(adm: &AdmissionCtx, username: &str, target: &crate::EvictionTarget) -> bool {
+    let ended = adm.active_users.terminate_eviction_session(username, target).await;
+    if !ended {
+        debug!("Eviction target for user {username} changed since capture, skipping eviction");
+    }
+    ended
+}
+
+/// Waits for a snapshotted provider release and clears its pending mark.
+/// False lets the caller reject: the allocation outlived the close timeout
+/// or the pending mark was already gone.
+async fn wait_pending_release(
+    adm: &AdmissionCtx,
+    username: &str,
+    target: &crate::EvictionTarget,
+    pending_release: Option<crate::active_provider_manager::ProviderReleaseSnapshot>,
+) -> bool {
+    let Some(snapshot) = pending_release else {
+        return true;
+    };
+    let released = adm
+        .connection_manager
+        .provider_manager
+        .wait_for_snapshot_release(&snapshot, EVICTED_PROVIDER_RELEASE_TIMEOUT)
+        .await;
+    if !released {
+        debug!("Provider allocation for evicted connection {} remains active after close timeout", target.addr);
+        return false;
+    }
+    adm.active_users.clear_pending_provider_release(username, &snapshot).await
+}
+
 /// Shared strategy-evaluation loop used by both the initial admission path
 /// (`resolve_admission_with_strategies`) and the remaining-strategies path
 /// (`evaluate_remaining_strategies_after_grace`).
@@ -524,24 +559,13 @@ where
                 if !skip_socket_release {
                     adm.connection_manager.release_connection_as_preempted(&target.addr).await;
                 }
-                adm.active_users.terminate_eviction_session(username, &target).await;
+                if !terminate_eviction_target(adm, username, &target).await {
+                    evictions_ineffective = true;
+                    continue;
+                }
                 // This request cannot wait for its own transport to close.
-                if let Some(snapshot) = pending_release {
-                    let released = adm
-                        .connection_manager
-                        .provider_manager
-                        .wait_for_snapshot_release(&snapshot, EVICTED_PROVIDER_RELEASE_TIMEOUT)
-                        .await;
-                    if !released {
-                        debug!(
-                            "Provider allocation for evicted connection {} remains active after close timeout",
-                            target.addr
-                        );
-                        return StrategyLoopResult::Rejected(crate::AdmissionRejectionReason::UserConnectionsExhausted);
-                    }
-                    if !adm.active_users.clear_pending_provider_release(username, &snapshot).await {
-                        return StrategyLoopResult::Rejected(crate::AdmissionRejectionReason::UserConnectionsExhausted);
-                    }
+                if !wait_pending_release(adm, username, &target, pending_release).await {
+                    return StrategyLoopResult::Rejected(crate::AdmissionRejectionReason::UserConnectionsExhausted);
                 }
                 performed_legitimate_eviction = true;
                 let retry_admission = get_admission_for_request(adm, request).await;
