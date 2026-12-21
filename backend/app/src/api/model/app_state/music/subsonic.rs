@@ -1721,10 +1721,13 @@ impl PendingDirSyncs {
 struct UserEntry {
     data: Mutex<UserStateData>,
     loaded: AtomicBool,
-    /// Set when the load found a database on disk. A later flush
-    /// that finds the file gone writes the complete state instead
-    /// of one incremental batch into a fresh empty database.
-    loaded_from_disk: AtomicBool,
+    /// Set while this load cycle has a database file on disk:
+    /// the load found one, or a persist wrote one. Cleared when
+    /// the state unloads. A later flush that finds the file gone
+    /// writes the complete state instead of one incremental
+    /// batch into a fresh empty database, and a state without a
+    /// file never gets one created by an empty flush.
+    has_disk_file: AtomicBool,
     /// The (rollover generation, version) pair last written to disk.
     /// A version counts as persisted only in its own generation.
     persisted: Mutex<(u64, u64)>,
@@ -1764,7 +1767,7 @@ impl UserEntry {
         Self {
             data: Mutex::new(UserStateData::default()),
             loaded: AtomicBool::new(false),
-            loaded_from_disk: AtomicBool::new(false),
+            has_disk_file: AtomicBool::new(false),
             persisted: Mutex::new((0, 0)),
             baseline_unknown: AtomicBool::new(false),
             rollover_generation: AtomicU64::new(0),
@@ -1945,6 +1948,10 @@ struct CachedDiskSnapshot {
 struct DiskHeaderCache {
     by_path: HashMap<PathBuf, CachedDiskSnapshot>,
     order: VecDeque<PathBuf>,
+    /// Bumped by every remove, eviction and shrink, so a scan
+    /// that read its files before one of those never inserts
+    /// the stale headers it captured.
+    generation: u64,
 }
 
 impl DiskHeaderCache {
@@ -1962,7 +1969,16 @@ impl DiskHeaderCache {
         Some(headers)
     }
 
-    fn insert(&mut self, path: PathBuf, snapshot: CachedDiskSnapshot) {
+    fn generation(&self) -> u64 { self.generation }
+
+    /// Inserts one snapshot only while the cache generation still
+    /// equals the one captured before the scan read its files.
+    /// A flush, unload or eviction since the capture bumped the
+    /// generation, and the captured headers stay out.
+    fn insert_fenced(&mut self, generation: u64, path: PathBuf, snapshot: CachedDiskSnapshot) -> bool {
+        if self.generation != generation {
+            return false;
+        }
         if self.by_path.insert(path.clone(), snapshot).is_none() {
             self.order.push_back(path);
         } else if let Some(position) = self.order.iter().position(|seen| *seen == path) {
@@ -1972,17 +1988,24 @@ impl DiskHeaderCache {
         while self.by_path.len() > MAX_DISK_LISTING_FILES {
             let Some(oldest) = self.order.pop_front() else { break };
             self.by_path.remove(&oldest);
+            self.generation = self.generation.wrapping_add(1);
         }
+        true
     }
 
     fn remove(&mut self, path: &Path) {
         self.by_path.remove(path);
         self.order.retain(|seen| seen != path);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn retain_seen(&mut self, seen: &std::collections::HashSet<PathBuf>) {
+        let before = self.by_path.len();
         self.by_path.retain(|path, _| seen.contains(path));
         self.order.retain(|path| seen.contains(path));
+        if self.by_path.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 }
 
@@ -2179,8 +2202,9 @@ impl SubsonicUserState {
     /// existing persist path first, fenced on the epoch captured
     /// here. The drop then runs under the capture lock and the
     /// write gate, in the flush path's lock order, and rechecks
-    /// configured, epoch, retirement, idleness, the baseline and
-    /// the dirty sets under the data lock: a writer that committed
+    /// configured, epoch, retirement, idleness, the baseline, a
+    /// pending directory sync and the dirty sets under the data
+    /// lock: a writer that committed
     /// meanwhile refreshed the access time, so the state stays
     /// loaded, and an unknown baseline keeps the only copy that
     /// can still reconcile against disk. A writer that passed its
@@ -2202,7 +2226,8 @@ impl SubsonicUserState {
             let data = lock(&entry.data);
             !data.dirty_records.is_empty() || !data.removed_records.is_empty()
         };
-        if dirty || entry.baseline_is_unknown() {
+        let pending_sync = self.pending_dir_syncs.is_pending(&self.user_path(key));
+        if dirty || pending_sync || entry.baseline_is_unknown() {
             if let Err(err) = self.flush_user_entry(entry, key, Some(epoch)).await {
                 if !matches!(err, UserStateError::Retired | UserStateError::Stale) {
                     log::warn!("Subsonic user state unload for {key} keeps the state loaded: flush failed: {err}");
@@ -2220,19 +2245,20 @@ impl SubsonicUserState {
             || self.epoch(key) != epoch
             || !idle
             || entry.baseline_is_unknown()
+            || self.pending_dir_syncs.is_pending(&self.user_path(key))
             || !data.dirty_records.is_empty()
             || !data.removed_records.is_empty()
         {
             return;
         }
         // The drop resets the bookkeeping of the loaded copy: the
-        // persisted marker, the loaded-from-disk flag and the
+        // persisted marker, the database file flag and the
         // baseline belong to the next load, and the rollover and
         // flush generations fence stale snapshots and debounced
         // flushes. Retirement, the access time and the per-key
         // locks keep their identity across load cycles.
         entry.flush_generation.fetch_add(1, Ordering::SeqCst);
-        entry.loaded_from_disk.store(false, Ordering::SeqCst);
+        entry.has_disk_file.store(false, Ordering::SeqCst);
         entry.clear_baseline_unknown();
         let generation = entry.rollover_generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         entry.mark_persisted(generation, 0);
@@ -2891,7 +2917,7 @@ impl SubsonicUserState {
         match loaded {
             Ok(Some(mut data)) => {
                 let generation = entry.rollover_generation.load(Ordering::SeqCst);
-                entry.loaded_from_disk.store(true, Ordering::SeqCst);
+                entry.has_disk_file.store(true, Ordering::SeqCst);
                 entry.mark_persisted(generation, data.version);
                 if let Some(username) = self.username_for_key(key) {
                     data.username = username;
@@ -3133,11 +3159,13 @@ impl SubsonicUserState {
             // the pending chain and surfaces the failure before
             // counting the state as written.
             let path = self.user_path(key);
+            let mut pending_error: Option<UserStateError> = None;
             if self.pending_dir_syncs.is_pending(&path) {
                 let _gate = entry.write_lock.lock().await;
                 if let Err(err) = retry_dir_sync_pending(&self.pending_dir_syncs, entry, &path, &self.storage_dir).await
                 {
                     log::warn!("pending directory sync retry for {key} failed before the load: {err}");
+                    pending_error = Some(err);
                 }
             }
             // Under the capture lock an entry the idle sweep
@@ -3147,9 +3175,16 @@ impl SubsonicUserState {
             // zero; a never-loaded entry keeps the zero marker
             // and still loads below, so its flush surfaces load
             // failures. The pending sync retry above already ran
-            // without loading in both cases.
+            // without loading in both cases. A retry that left
+            // the sync pending answers its error instead of
+            // certifying a publication nobody confirmed.
             let rollover = entry.rollover_generation.load(Ordering::SeqCst);
             if !entry.loaded.load(Ordering::SeqCst) && rollover > 0 && entry.persisted_marker() == (rollover, 0) {
+                if self.pending_dir_syncs.is_pending(&path) {
+                    return Err(pending_error.unwrap_or_else(|| {
+                        UserStateError::Io(format!("directory sync of user state {key} is still pending"))
+                    }));
+                }
                 return Ok(());
             }
             self.ensure_loaded(entry, key).await?;
@@ -3714,6 +3749,10 @@ impl SubsonicUserState {
     /// a caller that needs one playlist's entries reads them from
     /// that user's file on demand.
     pub async fn disk_snapshots(&self) -> Vec<DiskUserListing> {
+        // Captured before the scan reads any file: a flush,
+        // unload or eviction after this point fences the inserts
+        // of the headers this scan captured.
+        let cache_generation = lock(&self.disk_cache).generation();
         let usernames_by_stem: HashMap<String, String> = {
             let accounts = lock(&self.accounts);
             if !accounts.loaded {
@@ -3775,7 +3814,7 @@ impl SubsonicUserState {
             }
             to_load.push(candidate);
         }
-        self.load_disk_candidates(&dir, to_load, &mut result, &mut seen_paths).await;
+        self.load_disk_candidates(&dir, to_load, &mut result, &mut seen_paths, cache_generation).await;
         lock(&self.disk_cache).retain_seen(&seen_paths);
         result.sort_by(|a, b| a.username.cmp(&b.username));
         result
@@ -3792,6 +3831,7 @@ impl SubsonicUserState {
         to_load: Vec<DiskCandidate>,
         result: &mut Vec<DiskUserListing>,
         seen_paths: &mut std::collections::HashSet<PathBuf>,
+        cache_generation: u64,
     ) {
         if to_load.is_empty() {
             return;
@@ -3810,7 +3850,8 @@ impl SubsonicUserState {
                             seen_paths.insert(candidate.path.clone());
                             let infos: Vec<PlaylistHeaderInfo> =
                                 headers.iter().map(PlaylistHeaderInfo::from_header).collect();
-                            lock(&self.disk_cache).insert(
+                            lock(&self.disk_cache).insert_fenced(
+                                cache_generation,
                                 candidate.path.clone(),
                                 CachedDiskSnapshot {
                                     modified: candidate.modified,
@@ -3885,12 +3926,19 @@ impl SubsonicUserState {
             .find(|listing| listing.playlists.iter().any(|header| header.id == playlist_id))
             .map(|listing| listing.username.clone())?;
         let key = self.key_for_username(&owner)?;
+        // A loaded owner serves its in-memory state only: its
+        // disk copy can lag the latest commit. The check repeats
+        // after the read, so an owner that loaded meanwhile
+        // never serves the copy read here.
+        if self.is_loaded(&key) {
+            return None;
+        }
         let path = self.user_path(&key);
         let playlist_id = playlist_id.to_string();
         let loaded = tokio::task::spawn_blocking(move || load_playlist_full(&path, &playlist_id)).await;
         match loaded {
-            Ok(Ok(Some(playlist))) => Some((owner, playlist)),
-            Ok(Ok(None)) => None,
+            Ok(Ok(Some(playlist))) if !self.is_loaded(&key) => Some((owner, playlist)),
+            Ok(Ok(Some(_) | None)) => None,
             Ok(Err(err)) => {
                 log::warn!("Subsonic user state playlist read failed: {err}. Skipping.");
                 None
@@ -4089,8 +4137,7 @@ async fn persist_snapshot(
     let mut write_generation = snapshot.generation;
     let mut write_version = snapshot.version;
     let database_missing = tokio::fs::metadata(&path).await.is_err();
-    let reconcile = entry.baseline_is_unknown()
-        || (database_missing && (entry.persisted_marker() != (0, 0) || entry.loaded_from_disk.load(Ordering::SeqCst)));
+    let reconcile = entry.baseline_is_unknown() || (database_missing && entry.has_disk_file.load(Ordering::SeqCst));
     // The already persisted shortcut runs only against an intact
     // database: when the file vanished, the reconcile above turns
     // this flush into a complete rewrite instead. A new account
@@ -4115,6 +4162,7 @@ async fn persist_snapshot(
         match reconciled_diff(entry, username, &path, snapshot.generation, &mut key_guard).await? {
             BaselineDiff::Stale => return Ok(PersistOutcome::Stale),
             BaselineDiff::AlreadyPersisted => {
+                entry.has_disk_file.store(true, Ordering::SeqCst);
                 retry_dir_sync_pending(pending, entry, &path, storage_dir).await?;
                 return Ok(PersistOutcome::AlreadyPersisted);
             }
@@ -4125,7 +4173,7 @@ async fn persist_snapshot(
             }
         }
     } else {
-        let allow_create = entry.persisted_marker() == (0, 0) && !entry.loaded_from_disk.load(Ordering::SeqCst);
+        let allow_create = !entry.has_disk_file.load(Ordering::SeqCst);
         (std::mem::take(&mut snapshot.upserts), std::mem::take(&mut snapshot.deletes), allow_create)
     };
     #[cfg(test)]
@@ -4150,6 +4198,7 @@ async fn persist_snapshot(
         dispatch_write_plan(pending, &writer, entry, key, username, &path, storage_dir, snapshot.generation, plan)
             .await?;
     if matches!(outcome, PersistOutcome::Written { .. } | PersistOutcome::AlreadyPersisted) {
+        entry.has_disk_file.store(true, Ordering::SeqCst);
         retry_dir_sync_pending(pending, entry, &path, storage_dir).await?;
     }
     Ok(outcome)
@@ -6505,6 +6554,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_playlist_never_serves_a_loaded_owner() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let path = user_file(dir.path(), "music:alice");
+        let mut alice = UserStateData { username: "alice".to_string(), version: 1, ..UserStateData::default() };
+        alice.upsert_playlist(super::PlaylistData {
+            id: "pl-1".to_string(),
+            name: "Mix".to_string(),
+            comment: None,
+            public: true,
+            created_ms: 1,
+            changed_ms: 1,
+            entries: vec!["song-1".to_string()],
+            source_url: None,
+            order: 0,
+            revision: 1,
+        });
+        write_state_db(&path, &alice);
+        let (owner, playlist) = store.disk_playlist("pl-1").await.expect("the unloaded owner serves from disk");
+        assert_eq!(owner, "alice");
+        assert!(playlist.public);
+        store.snapshot("music:alice").await.expect("load");
+        store
+            .update("music:alice", |data| {
+                for playlist in &mut data.playlists {
+                    if playlist.id == "pl-1" {
+                        playlist.public = false;
+                    }
+                }
+                data.touch_playlist("pl-1");
+                Ok(())
+            })
+            .await
+            .expect("turn private in memory");
+        assert!(store.disk_playlist("pl-1").await.is_none(), "a loaded owner never serves its disk copy");
+    }
+
+    #[test]
+    fn disk_cache_inserts_are_fenced_by_the_cache_generation() {
+        let snapshot = || super::CachedDiskSnapshot {
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            len: 1,
+            headers: std::sync::Arc::new(Vec::new()),
+        };
+        let mut cache = super::DiskHeaderCache::default();
+        let path = std::path::PathBuf::from("bob.db");
+        let generation = cache.generation();
+        assert!(cache.insert_fenced(generation, path.clone(), snapshot()), "a current capture inserts");
+        cache.remove(&path);
+        assert!(!cache.insert_fenced(generation, path.clone(), snapshot()), "a remove fences earlier captures");
+        assert!(
+            cache.get(&path, std::time::SystemTime::UNIX_EPOCH, 1).is_none(),
+            "the fenced insert leaves the cache without the path"
+        );
+        let generation = cache.generation();
+        assert!(cache.insert_fenced(generation, path.clone(), snapshot()));
+        cache.retain_seen(&std::collections::HashSet::new());
+        assert!(!cache.insert_fenced(generation, path.clone(), snapshot()), "a shrink fences earlier captures");
+        // Eviction past the bound bumps the generation as well.
+        let mut cache = super::DiskHeaderCache::default();
+        for index in 0..super::MAX_DISK_LISTING_FILES {
+            let generation = cache.generation();
+            assert!(cache.insert_fenced(generation, std::path::PathBuf::from(format!("u{index}.db")), snapshot()));
+        }
+        let generation = cache.generation();
+        assert!(cache.insert_fenced(generation, std::path::PathBuf::from("overflow.db"), snapshot()));
+        assert_ne!(cache.generation(), generation, "the eviction bumps the generation");
+        assert!(
+            !cache.insert_fenced(generation, std::path::PathBuf::from("late.db"), snapshot()),
+            "the eviction fences earlier captures"
+        );
+    }
+
+    #[tokio::test]
     async fn removed_key_state_fails_closed() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
@@ -7825,6 +7948,95 @@ mod tests {
         assert!(!store.is_loaded("music:bob"), "the shutdown flush does not load bob");
         assert!(!store.pending_dir_syncs.is_pending(&bob_path), "the pending sync retries without loading");
         assert_eq!(read_state_db(&bob_path).starred.get("song-2"), Some(&100));
+    }
+
+    #[tokio::test]
+    async fn idle_unload_never_unloads_with_a_pending_directory_sync() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        let entry = store.entry_for("music:alice");
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the sync failure surfaces: {failed:?}");
+        assert!(entry.baseline_is_unknown(), "the sync failure leaves the baseline unknown");
+        // The reconciled flush clears the baseline and the dirty
+        // keys, then fails the chain sync retry: only the pending
+        // sync obligation remains.
+        let failed = store.flush_user("music:alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the retry failure surfaces: {failed:?}");
+        assert!(!entry.baseline_is_unknown(), "the reconciled flush clears the unknown baseline");
+        let path = user_file(dir.path(), "music:alice");
+        assert!(store.pending_dir_syncs.is_pending(&path), "the chain sync stays pending");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(store.is_loaded("music:alice"), "a pending directory sync keeps the state loaded");
+        entry.test_fail_dir_sync.store(false, std::sync::atomic::Ordering::SeqCst);
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:alice"), "the cleared sync lets the state unload");
+        assert!(!store.pending_dir_syncs.is_pending(&path), "the unload flush cleared the pending sync");
+    }
+
+    #[tokio::test]
+    async fn flush_of_unloaded_entry_with_pending_sync_returns_the_retry_error() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("music:bob", |data| {
+                data.set_starred("song-2".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:bob").await.expect("flush");
+        let entry = store.entry_for("music:bob");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:bob"), "bob unloads");
+        let path = user_file(dir.path(), "music:bob");
+        store.pending_dir_syncs.mark_pending(&path);
+        entry.test_fail_dir_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = store.flush_user("music:bob").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "the pending sync failure surfaces: {failed:?}");
+        assert!(store.pending_dir_syncs.is_pending(&path), "the failed retry keeps the sync pending");
+        assert!(!store.is_loaded("music:bob"), "the flush does not load the unloaded state");
+        entry.test_fail_dir_sync.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.flush_user("music:bob").await.expect("the cleared retry flushes");
+        assert!(!store.pending_dir_syncs.is_pending(&path), "the retry clears the pending sync");
+        assert!(!store.is_loaded("music:bob"), "the flush stays unloaded");
+    }
+
+    #[tokio::test]
+    async fn unload_reload_flush_creates_no_file_for_a_read_only_user() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let path = user_file(dir.path(), "music:alice");
+        store.snapshot("music:alice").await.expect("load without a database");
+        assert!(!path.exists(), "the load creates no file");
+        let entry = store.entry_for("music:alice");
+        backdate_access(&entry, 301);
+        store.unload_idle_entries().await;
+        assert!(!store.is_loaded("music:alice"), "the idle state unloads");
+        store.snapshot("music:alice").await.expect("reload without a database");
+        store.flush_user("music:alice").await.expect("flush after reload");
+        assert!(!path.exists(), "the flush of an empty reloaded state creates no file");
+        store
+            .update("music:alice", |data| {
+                data.set_starred("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("music:alice").await.expect("flush after commit");
+        assert!(path.exists(), "the first real commit creates the file");
+        assert_eq!(read_state_db(&path).starred.get("song-1"), Some(&100));
     }
 
     #[tokio::test]
