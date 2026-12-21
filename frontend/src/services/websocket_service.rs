@@ -558,6 +558,10 @@ impl WebSocketService {
             ProtocolMessage::JobChangedResponse(event) => {
                 event_service.broadcast(EventMessage::JobChanged(Arc::new(event)));
             }
+            ProtocolMessage::MetadataQueueChangedResponse(_) => {
+                // The metadata queue view re-reads list and counts over HTTP.
+                event_service.broadcast(EventMessage::MetadataQueueChanged);
+            }
         }
         None
     }

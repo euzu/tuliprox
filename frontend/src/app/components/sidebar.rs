@@ -18,10 +18,9 @@ use yew_hooks::use_mount;
 
 const TP_SIDEBAR_COLLAPSED_KEY: &str = "tp-sidebar-collapsed";
 
-/// Gates the 24/7 TV channel feature for this release. The TV views
-/// and editors stay in the tree; navigation, home and the source
-/// editor all check this one flag.
-pub(crate) const TV_CHANNELS_ENABLED: bool = false;
+/// Gates the 24/7 TV channel feature. Navigation, home and the
+/// source editor all check this one flag.
+pub(crate) const TV_CHANNELS_ENABLED: bool = true;
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum CollapseState {
@@ -192,6 +191,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.playlist_write, NavEntry::new(ViewType::PlaylistUpdate, "Refresh", "LABEL.UPDATE")),
                 (access.playlist_read, NavEntry::new(ViewType::PlaylistStats, "Stats", "LABEL.PLAYLIST_STATS")),
                 (access.playlist_read, NavEntry::new(ViewType::PlaylistExplorer, "Live", "LABEL.PLAYLIST_VIEWER")),
+                (access.playlist_read, NavEntry::new(ViewType::MetadataQueue, "Metadata", "LABEL.METADATA_QUEUE")),
                 (access.epg_read, NavEntry::new(ViewType::PlaylistEpg, "Epg", "LABEL.PLAYLIST_EPG")),
                 (
                     access.source_read || access.playlist_read,
@@ -579,6 +579,7 @@ mod tests {
                 ViewType::Dashboard,
                 ViewType::Stats,
                 ViewType::Streams,
+                ViewType::TvChannels,
                 ViewType::Logs,
                 ViewType::Jobs,
                 ViewType::StreamHistory,
@@ -592,6 +593,7 @@ mod tests {
                 ViewType::PlaylistUpdate,
                 ViewType::PlaylistStats,
                 ViewType::PlaylistExplorer,
+                ViewType::MetadataQueue,
                 ViewType::PlaylistEpg,
                 ViewType::PlaylistSettings,
                 ViewType::RecordingLibrary,
@@ -600,8 +602,8 @@ mod tests {
         );
         let titles: Vec<_> = sections.iter().map(|section| section.title_key).collect();
         assert_eq!(titles, vec![None, Some("LABEL.SETTINGS"), Some("LABEL.PLAYLIST"), Some("LABEL.RECORDING")]);
-        const { assert!(!super::TV_CHANNELS_ENABLED) }
-        assert!(!views(&sections).contains(&ViewType::TvChannels));
+        const { assert!(super::TV_CHANNELS_ENABLED) }
+        assert!(views(&sections).contains(&ViewType::TvChannels));
     }
 
     #[test]
@@ -614,6 +616,7 @@ mod tests {
                 ViewType::FailoverGroups,
                 ViewType::PlaylistStats,
                 ViewType::PlaylistExplorer,
+                ViewType::MetadataQueue,
                 ViewType::PlaylistSettings
             ]
         );

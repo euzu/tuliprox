@@ -14,7 +14,7 @@ use shared::{
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -229,12 +229,14 @@ async fn submit_task_merges_existing_task_and_increments_generation() {
         source_last_modified: None,
     };
     let queue_size = MetadataUpdateRuntimeSettings::default().max_queue_size;
+    let generation_counter = AtomicU64::new(1);
     MetadataUpdateManager::submit_task(
         tx.clone(),
         pending_tasks.clone(),
         pending_task_count.clone(),
         "input_a",
         queue_size,
+        &generation_counter,
         task_initial,
     )
     .await;
@@ -251,6 +253,7 @@ async fn submit_task_merges_existing_task_and_increments_generation() {
         pending_task_count.clone(),
         "input_a",
         queue_size,
+        &generation_counter,
         task_merge,
     )
     .await;
@@ -263,7 +266,7 @@ async fn submit_task_merges_existing_task_and_increments_generation() {
     ));
 
     let entry = pending_tasks.get(&TaskKey::Vod(42)).expect("pending entry should exist");
-    assert_eq!(entry.generation.load(Ordering::Relaxed), 1);
+    assert_eq!(entry.generation.load(Ordering::Relaxed), 2);
 
     let merged = entry.task.lock().clone();
     match merged {
@@ -282,6 +285,7 @@ async fn submit_task_identical_resolve_merge_keeps_generation() {
     let pending_tasks = Arc::new(DashMap::new());
     let pending_task_count = Arc::new(AtomicUsize::new(0));
     let queue_size = MetadataUpdateRuntimeSettings::default().max_queue_size;
+    let generation_counter = AtomicU64::new(1);
 
     let initial = UpdateTask::ResolveVod {
         id: ProviderIdType::Id(42),
@@ -295,6 +299,7 @@ async fn submit_task_identical_resolve_merge_keeps_generation() {
         pending_task_count.clone(),
         "input_a",
         queue_size,
+        &generation_counter,
         initial,
     )
     .await;
@@ -311,6 +316,7 @@ async fn submit_task_identical_resolve_merge_keeps_generation() {
         pending_task_count.clone(),
         "input_a",
         queue_size,
+        &generation_counter,
         identical_merge,
     )
     .await;
@@ -323,7 +329,7 @@ async fn submit_task_identical_resolve_merge_keeps_generation() {
     ));
 
     let entry = pending_tasks.get(&TaskKey::Vod(42)).expect("pending entry should exist");
-    assert_eq!(entry.generation.load(Ordering::Relaxed), 0);
+    assert_eq!(entry.generation.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -332,6 +338,7 @@ async fn submit_task_probe_stream_merge_keeps_existing_payload_when_present() {
     let pending_tasks = Arc::new(DashMap::new());
     let pending_task_count = Arc::new(AtomicUsize::new(0));
     let queue_size = MetadataUpdateRuntimeSettings::default().max_queue_size;
+    let generation_counter = AtomicU64::new(1);
 
     let initial = UpdateTask::ProbeStream {
         probe_scope: Arc::from("scope_a"),
@@ -347,6 +354,7 @@ async fn submit_task_probe_stream_merge_keeps_existing_payload_when_present() {
         pending_task_count.clone(),
         "input_a",
         queue_size,
+        &generation_counter,
         initial,
     )
     .await;
@@ -365,6 +373,7 @@ async fn submit_task_probe_stream_merge_keeps_existing_payload_when_present() {
         pending_task_count.clone(),
         "input_a",
         queue_size,
+        &generation_counter,
         merged_in,
     )
     .await;
@@ -378,7 +387,7 @@ async fn submit_task_probe_stream_merge_keeps_existing_payload_when_present() {
 
     let key = TaskKey::Stream { scope: Arc::from("scope_a"), id: Arc::from("uid_1") };
     let entry = pending_tasks.get(&key).expect("pending entry should exist");
-    assert_eq!(entry.generation.load(Ordering::Relaxed), 1);
+    assert_eq!(entry.generation.load(Ordering::Relaxed), 2);
 
     let merged = entry.task.lock().clone();
     match merged {
@@ -407,7 +416,7 @@ async fn submit_task_with_closed_sender_does_not_report_merged_for_existing_pend
         delay: 10,
         source_last_modified: None,
     };
-    pending_tasks.insert(key.clone(), PendingTask::new(existing_task));
+    pending_tasks.insert(key.clone(), PendingTask::new(existing_task, 0));
 
     let incoming_task = UpdateTask::ResolveVod {
         id: ProviderIdType::Id(42),
@@ -422,6 +431,7 @@ async fn submit_task_with_closed_sender_does_not_report_merged_for_existing_pend
         pending_task_count.clone(),
         "input_a",
         MetadataUpdateRuntimeSettings::default().max_queue_size,
+        &AtomicU64::new(1),
         incoming_task,
     )
     .await;
@@ -440,12 +450,15 @@ async fn finalize_processed_task_success_requeues_when_generation_changed() {
 
     pending_tasks.insert(
         key.clone(),
-        PendingTask::new(UpdateTask::ResolveVod {
-            id: ProviderIdType::Id(7),
-            reason: ResolveReason::Info.into(),
-            delay: 0,
-            source_last_modified: None,
-        }),
+        PendingTask::new(
+            UpdateTask::ResolveVod {
+                id: ProviderIdType::Id(7),
+                reason: ResolveReason::Info.into(),
+                delay: 0,
+                source_last_modified: None,
+            },
+            0,
+        ),
     );
     if let Some(entry) = pending_tasks.get(&key) {
         entry.generation.store(1, Ordering::Relaxed);
@@ -453,10 +466,42 @@ async fn finalize_processed_task_success_requeues_when_generation_changed() {
 
     let mut worker = create_test_worker("input_a", tx, rx, pending_tasks.clone(), pending_task_count);
 
-    let requeued = worker.finalize_processed_task_success(&key, 0, "input_a").await;
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_a");
     assert!(requeued);
     assert!(pending_tasks.contains_key(&key));
     assert_eq!(worker.receiver.try_recv().expect("requeued signal should be present"), key);
+}
+
+#[tokio::test]
+async fn finalize_replay_on_a_full_channel_parks_without_blocking() {
+    let (tx, rx) = mpsc::channel::<TaskKey>(1);
+    tx.try_send(TaskKey::Vod(99)).expect("stale signal fills the channel");
+    let pending_tasks = Arc::new(DashMap::new());
+    let pending_task_count = Arc::new(AtomicUsize::new(1));
+    let key = TaskKey::Vod(7);
+    pending_tasks.insert(
+        key.clone(),
+        PendingTask::new(
+            UpdateTask::ResolveVod {
+                id: ProviderIdType::Id(7),
+                reason: ResolveReason::Info.into(),
+                delay: 0,
+                source_last_modified: None,
+            },
+            0,
+        ),
+    );
+    if let Some(entry) = pending_tasks.get(&key) {
+        entry.generation.store(1, Ordering::Relaxed);
+    }
+    let mut worker = create_test_worker("input_full", tx, rx, pending_tasks.clone(), pending_task_count);
+
+    // The channel is full and the worker is the only receiver, so a
+    // blocking send would never return here.
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_full");
+    assert!(requeued);
+    assert!(pending_tasks.contains_key(&key), "replayed entry stays pending");
+    assert!(worker.parked.contains(&key), "replayed key waits in the parked deque");
 }
 
 #[tokio::test]
@@ -472,7 +517,7 @@ async fn finalize_processed_task_success_removes_when_unchanged() {
         source_last_modified: None,
     };
 
-    pending_tasks.insert(key.clone(), PendingTask::new(task.clone()));
+    pending_tasks.insert(key.clone(), PendingTask::new(task.clone(), 0));
 
     let mut worker = create_test_worker("input_b", tx, rx, pending_tasks.clone(), pending_task_count);
     let runtime_settings = MetadataUpdateRuntimeSettings::default();
@@ -483,7 +528,7 @@ async fn finalize_processed_task_success_removes_when_unchanged() {
     assert!(worker.recently_completed_no_change.contains_key(&key));
     assert!(!worker.scheduled_requeues.contains_key(&key));
 
-    let requeued = worker.finalize_processed_task_success(&key, 0, "input_b").await;
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_b");
     assert!(!requeued);
     assert!(!pending_tasks.contains_key(&key));
     assert!(matches!(worker.receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
@@ -814,7 +859,7 @@ fn take_pending_probe_task_snapshot_skips_scheduled_requeues() {
         delay: 0,
         interval: 60,
     };
-    pending_tasks.insert(key.clone(), PendingTask::new(task));
+    pending_tasks.insert(key.clone(), PendingTask::new(task, 0));
     worker.scheduled_requeues.insert(key, chrono::Utc::now().timestamp().saturating_add(30));
 
     assert!(worker.take_pending_probe_task_snapshot().is_none());
@@ -834,7 +879,7 @@ fn take_pending_probe_task_snapshot_accepts_probe_only_resolve() {
         delay: 0,
         source_last_modified: None,
     };
-    pending_tasks.insert(key.clone(), PendingTask::new(task));
+    pending_tasks.insert(key.clone(), PendingTask::new(task, 0));
 
     let snapshot = worker.take_pending_probe_task_snapshot().expect("expected probe-domain snapshot");
     assert_eq!(snapshot.0, key);

@@ -205,6 +205,7 @@ pub(crate) async fn activate_local_file_stream(
             provider: input.name.as_ref(),
             stream_url: &pli.url,
             addr: &fingerprint.addr,
+            client_ip: &fingerprint.client_ip,
             connection_permission,
             connection_kind: Some(resolved_connection_kind),
             socket_bound,

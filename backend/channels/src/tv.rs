@@ -459,6 +459,9 @@ impl TvPlayout {
         threshold_ms: u64,
     ) -> bool {
         let before_len = self.data.items.len();
+        // Capture the resume block before pruning: the cutoff can
+        // remove the tail item the resume is derived from.
+        let resume = resume_after(self.data.items.last(), specs);
         self.data.items.retain(|item| item.end_utc_ms() > prune_before_ms);
         let mut changed = self.data.items.len() != before_len;
 
@@ -479,7 +482,7 @@ impl TvPlayout {
 
             let start_ms = self.horizon_end_ms().unwrap_or(cursor_ms).max(cursor_ms);
             let target_end = start_ms.saturating_add(horizon_ms.max(1));
-            let (start_index, resume_flood) = resume_after(self.data.items.last(), specs);
+            let (start_index, resume_flood) = resume;
             let continuation = self.data.continuation.take();
             let len_before = self.data.items.len();
             self.data.continuation = build_range(
@@ -786,39 +789,39 @@ fn build_range<C: TvCandidateSlice>(
                     }
                 }
                 TvContinuation::Duration { block_end_utc_ms, .. } => {
-                    if !collection.is_empty() {
-                        loop {
-                            if cursor >= block_end_utc_ms || cursor >= horizon_end_ms {
-                                break;
-                            }
-                            let Some(peeked) = peek_next(&enumerators[ci], pool) else { break };
-                            if cursor.saturating_add(collection[peeked].borrow().duration_ms()) > block_end_utc_ms {
-                                break;
-                            }
-                            if !push_scheduled(&mut enumerators[ci], collection, pool, ci, &mut cursor, items) {
-                                break;
-                            }
+                    // An empty collection reserves the rest of the
+                    // block with padding instead of skipping it.
+                    loop {
+                        if cursor >= block_end_utc_ms || cursor >= horizon_end_ms {
+                            break;
+                        }
+                        let Some(peeked) = peek_next(&enumerators[ci], pool) else { break };
+                        if cursor.saturating_add(collection[peeked].borrow().duration_ms()) > block_end_utc_ms {
+                            break;
+                        }
+                        if !push_scheduled(&mut enumerators[ci], collection, pool, ci, &mut cursor, items) {
+                            break;
+                        }
+                    }
+                    if cursor < block_end_utc_ms {
+                        // Pad only when the block items are done
+                        // (cursor still inside the horizon); a
+                        // horizon cut mid-block resumes the items
+                        // themselves on the next extension.
+                        if cursor < horizon_end_ms {
+                            pad_gap(
+                                &mut cursor,
+                                block_end_utc_ms,
+                                horizon_end_ms,
+                                (ci + 1) % specs.len(),
+                                filler_collection,
+                                &filler_pool,
+                                filler_enumerator,
+                                items,
+                            );
                         }
                         if cursor < block_end_utc_ms {
-                            // Pad only when the block items are done
-                            // (cursor still inside the horizon); a
-                            // horizon cut mid-block resumes the items
-                            // themselves on the next extension.
-                            if cursor < horizon_end_ms {
-                                pad_gap(
-                                    &mut cursor,
-                                    block_end_utc_ms,
-                                    horizon_end_ms,
-                                    (ci + 1) % specs.len(),
-                                    filler_collection,
-                                    &filler_pool,
-                                    filler_enumerator,
-                                    items,
-                                );
-                            }
-                            if cursor < block_end_utc_ms {
-                                return Some(TvContinuation::Duration { index: ci, block_end_utc_ms });
-                            }
+                            return Some(TvContinuation::Duration { index: ci, block_end_utc_ms });
                         }
                     }
                 }
@@ -858,7 +861,9 @@ fn build_range<C: TvCandidateSlice>(
                     }
                 }
             }
-            if cursor < horizon_end_ms && !collection.is_empty() {
+            // A Duration block reserves its span with padding
+            // even when its collection is empty.
+            if cursor < horizon_end_ms && (!collection.is_empty() || matches!(spec.mode, TvMode::Duration(_))) {
                 let enumerator = &mut enumerators[index];
                 match spec.mode {
                     TvMode::One => {
@@ -1818,6 +1823,71 @@ mod tests {
         let gen = playout.mutation_generation();
         playout.mark_saved(gen);
         assert!(!playout.is_dirty());
+    }
+
+    #[test]
+    fn extend_resumes_after_a_tail_pruned_exactly_at_its_end() {
+        let collections = vec![vec![cand("a", 60)], vec![cand("b", 60)]];
+        let specs = [TvScheduleSpec::dynamic(TvMode::One), TvScheduleSpec::dynamic(TvMode::One)];
+        let mut enumerators = [AnyEnumerator::chronological(), AnyEnumerator::chronological()];
+        let mut filler = AnyEnumerator::chronological();
+        let anchor = ms(2025, 1, 15, 10, 0);
+        let mut playout = build(&specs, &collections, &[], &mut enumerators, &mut filler, chrono_tz::UTC, anchor, 60);
+        assert_eq!(ids(&playout), vec!["a"]);
+        let changed = playout.extend_to(
+            &specs,
+            &collections,
+            &[],
+            chrono_tz::UTC,
+            ms(2025, 1, 15, 11, 0),
+            ms(2025, 1, 15, 11, 0),
+            mins(60),
+            mins(30),
+        );
+        assert!(changed);
+        assert_eq!(ids(&playout), vec!["b"]);
+        assert_eq!(starts(&playout), vec![ms(2025, 1, 15, 11, 0)]);
+    }
+
+    #[test]
+    fn empty_duration_block_reserves_its_span_with_slate() {
+        let collections: Vec<Vec<TvCandidate>> = vec![Vec::new(), vec![cand("c", 30)]];
+        let specs = [TvScheduleSpec::dynamic(TvMode::Duration(60)), TvScheduleSpec::dynamic(TvMode::One)];
+        let mut enumerators = [AnyEnumerator::chronological(), AnyEnumerator::chronological()];
+        let mut filler = AnyEnumerator::chronological();
+        let playout =
+            build(&specs, &collections, &[], &mut enumerators, &mut filler, chrono_tz::UTC, ms(2025, 1, 15, 10, 0), 90);
+        assert_eq!(ids(&playout), vec![SLATE_CANDIDATE_ID, "c"]);
+        assert_eq!(kinds(&playout), vec![TvItemKind::Slate, TvItemKind::Scheduled]);
+        assert_eq!(starts(&playout), vec![ms(2025, 1, 15, 10, 0), ms(2025, 1, 15, 11, 0)]);
+        assert_eq!(playout.items()[0].duration_ms, mins(60));
+        assert_eq!(playout.items()[0].schedule_index, Some(1));
+    }
+
+    #[test]
+    fn empty_duration_continuation_pads_to_the_block_end() {
+        let collections = vec![vec![cand("x", 50), cand("y", 50)], vec![cand("n", 30)]];
+        let specs = [TvScheduleSpec::dynamic(TvMode::Duration(120)), TvScheduleSpec::dynamic(TvMode::One)];
+        let mut enumerators = [AnyEnumerator::chronological(), AnyEnumerator::chronological()];
+        let mut filler = AnyEnumerator::chronological();
+        let anchor = ms(2025, 1, 15, 10, 0);
+        let mut playout = build(&specs, &collections, &[], &mut enumerators, &mut filler, chrono_tz::UTC, anchor, 110);
+        assert_eq!(ids(&playout), vec!["x", "y", SLATE_CANDIDATE_ID]);
+        assert!(matches!(playout.data().continuation, Some(TvContinuation::Duration { .. })));
+        let empty: Vec<Vec<TvCandidate>> = vec![Vec::new(), vec![cand("n", 30)]];
+        let changed =
+            playout.extend_to(&specs, &empty, &[], chrono_tz::UTC, anchor, ms(2025, 1, 15, 11, 0), mins(120), mins(60));
+        assert!(changed);
+        let tail: Vec<(&str, u64)> =
+            playout.items().iter().skip(3).map(|item| (item.candidate_id.as_str(), item.start_utc_ms)).collect();
+        assert_eq!(
+            tail,
+            vec![
+                (SLATE_CANDIDATE_ID, ms(2025, 1, 15, 11, 50)),
+                ("n", ms(2025, 1, 15, 12, 0)),
+                (SLATE_CANDIDATE_ID, ms(2025, 1, 15, 12, 30)),
+            ]
+        );
     }
 
     #[test]

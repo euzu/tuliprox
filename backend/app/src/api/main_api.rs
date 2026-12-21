@@ -974,6 +974,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     let server_cancel_token = CancellationToken::new();
     exec_xtream_expiry_sync(&app_state, &server_cancel_token);
     exec_sync_sweep(&app_state.app_config, &server_cancel_token);
+    super::endpoints::metadata_queue_api::spawn_metadata_queue_producer(&app_state, &server_cancel_token);
     let server_cancel_token_signal = server_cancel_token.clone();
     let app_state_signal = Arc::clone(&app_state);
     tokio::spawn(async move {

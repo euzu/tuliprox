@@ -21,6 +21,7 @@ pub(super) struct RetryState {
     pub(super) cooldown_until_ts: Option<i64>,
     pub(super) last_error: Option<String>,
     pub(super) source_last_modified: Option<u64>,
+    pub(super) ignored_until_ts: Option<i64>,
 }
 
 impl RetryState {
@@ -31,11 +32,12 @@ impl RetryState {
             cooldown_until_ts: None,
             last_error: None,
             source_last_modified: None,
+            ignored_until_ts: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum RetryDomain {
     Resolve,
     Probe,
@@ -56,7 +58,9 @@ impl TaskRetryState {
     pub(super) fn touch(&mut self, now_ts: i64) { self.updated_at_ts = now_ts.max(1); }
 
     pub(super) fn max_domain_timestamp(&self) -> i64 {
-        let domain_max = |state: &RetryState| state.next_allowed_at_ts.max(state.cooldown_until_ts.unwrap_or(0));
+        let domain_max = |state: &RetryState| {
+            state.next_allowed_at_ts.max(state.cooldown_until_ts.unwrap_or(0)).max(state.ignored_until_ts.unwrap_or(0))
+        };
         self.resolve
             .as_ref()
             .map_or(0, domain_max)
@@ -104,6 +108,7 @@ impl MetadataUpdateManager {
         }
         self.last_resolve_enqueue_suppression_prune_at_ts.store(now_ts, Ordering::Relaxed);
         self.resolve_enqueue_suppressions.retain(|_, suppressed_until_ts| *suppressed_until_ts > now_ts);
+        self.enqueue_suppressions.retain(|_, suppressed_until_ts| *suppressed_until_ts > now_ts);
     }
 }
 
@@ -160,6 +165,7 @@ impl InputWorker {
         // full `UpdateTask` payload for all variants.
         for (key, state) in loaded {
             self.sync_resolve_enqueue_suppression_from_retry_state(&key, &state, now_ts);
+            self.sync_enqueue_suppressions_from_retry_state(&key, &state, now_ts);
             self.retry_states.insert(key, state);
         }
         self.prune_retry_tracking_maps(now_ts, runtime_settings).await;
@@ -178,7 +184,10 @@ impl InputWorker {
 
         let key_for_persist = key.clone();
         let key_for_dirty = key.clone();
-        let state = state.cloned();
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut merged = state.cloned().unwrap_or_default();
+        self.reapply_recorded_suppressions(key, &mut merged, now_ts);
+        let state = if state.is_some() || !merged.is_empty() { Some(merged) } else { None };
         let input_name = self.input_name.clone();
         let persist_result = spawn_blocking_limited(move || {
             persist_metadata_retry_state_to_disk(&path, &key_for_persist, state.as_ref())
@@ -191,6 +200,21 @@ impl InputWorker {
             }
             Ok(Err(err)) => warn!("Failed to persist metadata retry state for input {input_name}: {err}"),
             Err(err) => warn!("Failed to persist metadata retry state for input {input_name}: {err}"),
+        }
+    }
+
+    /// Re-applies recorded ignores to the bundle about to persist. Only the
+    /// ignore deadline is set; normal cooldowns keep the snapshot values, so
+    /// a stale snapshot cannot overwrite an ignore and a cleared domain
+    /// regains only its ignore, never a resurrected backoff.
+    fn reapply_recorded_suppressions(&self, key: &TaskKey, bundle: &mut TaskRetryState, now_ts: i64) {
+        let scoped_key = ScopedTaskKey::new(self.input_name.clone(), key.clone());
+        for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
+            let suppression_key = (scoped_key.clone(), domain);
+            let until_ts = self.enqueue_suppressions.get(&suppression_key).map(|entry| *entry);
+            if let Some(until_ts) = until_ts.filter(|until_ts| *until_ts > now_ts) {
+                bundle.get_mut_or_insert(domain).ignored_until_ts = Some(until_ts);
+            }
         }
     }
 
@@ -252,7 +276,7 @@ impl InputWorker {
         });
     }
 
-    pub(super) async fn finalize_processed_task_success(
+    pub(super) fn finalize_processed_task_success(
         &mut self,
         current_key: &TaskKey,
         current_generation: u64,
@@ -263,17 +287,29 @@ impl InputWorker {
             let latest_generation = removed_task.generation.load(Ordering::Relaxed);
             if latest_generation != current_generation {
                 self.pending_tasks.insert(current_key.clone(), removed_task);
-                if self.sender.send(current_key.clone()).await.is_err() {
-                    if self.pending_tasks.remove(current_key).is_some() {
-                        MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+                // The worker is the only receiver, so an awaited send on a
+                // full channel would block the worker that frees the slot.
+                // A full channel parks the key worker-locally instead; the
+                // next wait picks it up without needing channel space.
+                match self.sender.try_send(current_key.clone()) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        self.park_key(current_key.clone());
                     }
-                    warn!("Failed to schedule merged task replay for input {input_name}");
-                    return false;
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        if self.pending_tasks.remove(current_key).is_some() {
+                            MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+                        }
+                        warn!("Failed to schedule merged task replay for input {input_name}");
+                        return false;
+                    }
                 }
+                self.queue_changed.bump();
                 return true;
             }
             // Task finished and is not reinserted.
             MetadataUpdateManager::decrement_pending_task_count(&self.pending_task_count);
+            self.queue_changed.bump();
         }
         false
     }
@@ -447,6 +483,29 @@ impl InputWorker {
             self.set_resolve_enqueue_suppression(current_key, suppressed_until_ts);
         } else {
             self.clear_resolve_enqueue_suppression(current_key);
+        }
+    }
+
+    /// Syncs active ignore deadlines into the enqueue suppressions, so a
+    /// resumed worker suppresses re-enqueue exactly like the manager side.
+    pub(super) fn sync_enqueue_suppressions_from_retry_state(
+        &self,
+        current_key: &TaskKey,
+        state: &TaskRetryState,
+        now_ts: i64,
+    ) {
+        let scoped_key = ScopedTaskKey::new(self.input_name.clone(), current_key.clone());
+        for domain in [RetryDomain::Resolve, RetryDomain::Probe, RetryDomain::Tmdb] {
+            let ignore_until_ts = state
+                .get(domain)
+                .and_then(|domain_state| domain_state.ignored_until_ts)
+                .filter(|until_ts| *until_ts > now_ts);
+            if let Some(ignore_until_ts) = ignore_until_ts {
+                self.enqueue_suppressions
+                    .entry((scoped_key.clone(), domain))
+                    .and_modify(|until_ts| *until_ts = (*until_ts).max(ignore_until_ts))
+                    .or_insert(ignore_until_ts);
+            }
         }
     }
 

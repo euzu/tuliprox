@@ -34,6 +34,7 @@ async fn terminate_session_releases_counted_lease() {
             provider: "provider-terminate-counted",
             stream_url: "http://localhost/test.ts",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -84,6 +85,7 @@ async fn expire_pending_provider_releases_counted_slot_for_pending_session() {
             provider: "provider-a",
             stream_url: "http://provider/live/1005.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -279,6 +281,7 @@ async fn eviction_candidates_include_other_ips_for_user_wide_rules() {
                 provider: "provider-a",
                 stream_url: "",
                 addr: &addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(ConnectionKind::Normal),
                 socket_bound: false,
@@ -393,6 +396,7 @@ async fn origin_policy_refresh_promotes_counted_soft_session_when_hard_slot_is_a
             provider: "provider-a",
             stream_url: "http://localhost/live-normal.m3u8",
             addr: &normal_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -406,6 +410,7 @@ async fn origin_policy_refresh_promotes_counted_soft_session_when_hard_slot_is_a
             provider: "provider-a",
             stream_url: "http://localhost/live-soft.m3u8",
             addr: &soft_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -536,6 +541,7 @@ async fn origin_policy_refresh_returns_none_for_pending_grace_without_available_
             provider: "provider-a",
             stream_url: "http://localhost/live-active.m3u8",
             addr: &active_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -568,6 +574,7 @@ async fn origin_policy_refresh_returns_none_for_pending_grace_without_available_
             provider: "provider-a",
             stream_url: "http://localhost/live-pending.m3u8",
             addr: &pending_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::GracePeriod,
             connection_kind: None,
             socket_bound: false,
@@ -615,6 +622,7 @@ async fn release_unbound_session_reservation_frees_reserved_slot() {
             provider: "provider-a",
             stream_url: "http://localhost/live-release.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -659,6 +667,7 @@ async fn release_unbound_session_reservation_ignores_stale_transition_version() 
             provider: "provider-a",
             stream_url: "http://localhost/live-stale.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -673,6 +682,7 @@ async fn release_unbound_session_reservation_ignores_stale_transition_version() 
             provider: "provider-b",
             stream_url: "http://localhost/live-stale-updated.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -797,6 +807,7 @@ async fn replace_placeholder_cancel_after_return_removes_placeholder_via_caller_
             provider: "provider-a",
             stream_url: "http://localhost/counted.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -847,6 +858,7 @@ async fn replace_placeholder_cancel_after_return_removes_placeholder_via_caller_
                         provider: "provider-a",
                         stream_url: "http://localhost/new.m3u8",
                         addr: &addr,
+                        client_ip: "",
                         connection_permission: UserConnectionPermission::Allowed,
                         connection_kind: Some(ConnectionKind::Normal),
                         socket_bound: false,
@@ -905,6 +917,7 @@ async fn replace_returns_effect_before_divergence_log_awaits() {
             provider: "provider-a",
             stream_url: "http://localhost/old.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -929,6 +942,7 @@ async fn replace_returns_effect_before_divergence_log_awaits() {
             provider: "provider-a",
             stream_url: "http://localhost/other.m3u8",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -976,6 +990,7 @@ async fn replace_returns_effect_before_divergence_log_awaits() {
                     provider: "provider-a",
                     stream_url: "http://localhost/new.m3u8",
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(ConnectionKind::Normal),
                     socket_bound: false,
@@ -989,4 +1004,506 @@ async fn replace_returns_effect_before_divergence_log_awaits() {
         .expect("replacement task joins");
     drop(cache_guard);
     assert_eq!(effect.ended_session_tokens, vec!["tok-effect-old".to_string()]);
+}
+
+#[tokio::test]
+async fn counted_mark_serializes_two_placeholders_at_limit() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55941".parse().unwrap();
+    let user = test_user_credentials("counted-mark-user", 1, 0);
+    for token in ["tok-counted-a", "tok-counted-b"] {
+        manager
+            .create_user_session(CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 9042,
+                provider: "provider-a",
+                stream_url: "",
+                addr: &addr,
+                client_ip: "",
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+    }
+    // Both placeholders were admitted while uncounted; only the
+    // first counted mark may take the single slot.
+    assert!(manager.try_mark_grace_active_within_capacity("counted-mark-user", "tok-counted-a", 1, 0).await);
+    assert_eq!(manager.user_connections("counted-mark-user").await, 1);
+    assert!(!manager.try_mark_grace_active_within_capacity("counted-mark-user", "tok-counted-b", 1, 0).await);
+    assert_eq!(manager.user_connections("counted-mark-user").await, 1, "the second mark stays uncounted");
+    let second_state = {
+        let connections = manager.connections.read().await;
+        connections.by_key.get("counted-mark-user").and_then(|data| {
+            data.sessions
+                .iter()
+                .find(|session| session.token == "tok-counted-b")
+                .map(|session| (session.lifecycle.clone(), session.permission))
+        })
+    };
+    assert_eq!(second_state, Some((PlaybackLifecycle::Prepared, UserConnectionPermission::Exhausted)));
+    // An already counted session reports success without counting again.
+    assert!(manager.try_mark_grace_active_within_capacity("counted-mark-user", "tok-counted-a", 1, 0).await);
+    assert_eq!(manager.user_connections("counted-mark-user").await, 1);
+    // Once the slot frees, the waiting placeholder counts.
+    assert!(manager.terminate_session("counted-mark-user", "tok-counted-a").await);
+    assert!(manager.try_mark_grace_active_within_capacity("counted-mark-user", "tok-counted-b", 1, 0).await);
+    assert_eq!(manager.user_connections("counted-mark-user").await, 1);
+    assert_eq!(manager.connection_accounting_for_test("counted-mark-user").await, Some((1, 0, Vec::new())));
+}
+
+#[tokio::test]
+async fn try_mark_active_within_capacity_commits_counted_activation_once() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+
+    let addr: SocketAddr = "127.0.0.1:55953".parse().unwrap();
+    let user = test_user_credentials("activate-mark-user", 1, 0);
+    for token in ["tok-activate-a", "tok-activate-b"] {
+        manager
+            .create_user_session(CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 9043,
+                provider: "provider-a",
+                stream_url: "",
+                addr: &addr,
+                client_ip: "",
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+    }
+
+    let session_a = manager.get_user_session("activate-mark-user", "tok-activate-a").await.expect("session a exists");
+    assert!(
+        manager
+            .try_mark_active_within_capacity("activate-mark-user", "tok-activate-a", session_a.identity(), 1, 0)
+            .await
+    );
+    let activated = manager.get_user_session("activate-mark-user", "tok-activate-a").await.expect("session a exists");
+    assert_eq!(activated.lifecycle, PlaybackLifecycle::Active);
+    assert_eq!(activated.permission, UserConnectionPermission::Allowed);
+    assert_eq!(manager.user_connections("activate-mark-user").await, 1);
+    // Repeating the activation reports success without counting again.
+    assert!(
+        manager
+            .try_mark_active_within_capacity("activate-mark-user", "tok-activate-a", session_a.identity(), 1, 0)
+            .await
+    );
+    assert_eq!(manager.user_connections("activate-mark-user").await, 1);
+
+    // A stale identity commits nothing on the other session.
+    let session_b = manager.get_user_session("activate-mark-user", "tok-activate-b").await.expect("session b exists");
+    assert!(
+        !manager
+            .try_mark_active_within_capacity("activate-mark-user", "tok-activate-b", session_a.identity(), 1, 0)
+            .await
+    );
+    let untouched = manager.get_user_session("activate-mark-user", "tok-activate-b").await.expect("session b exists");
+    assert_eq!(untouched.lifecycle, PlaybackLifecycle::Prepared);
+    // The matching identity still finds no free slot.
+    assert!(
+        !manager
+            .try_mark_active_within_capacity("activate-mark-user", "tok-activate-b", session_b.identity(), 1, 0)
+            .await
+    );
+    assert_eq!(manager.user_connections("activate-mark-user").await, 1);
+
+    // A counted GraceActive session promotes without a second count.
+    assert!(manager.terminate_session("activate-mark-user", "tok-activate-a").await);
+    manager.mark_grace_active("activate-mark-user", "tok-activate-b").await;
+    let grace_b = manager.get_user_session("activate-mark-user", "tok-activate-b").await.expect("session b exists");
+    assert!(
+        manager.try_mark_active_within_capacity("activate-mark-user", "tok-activate-b", grace_b.identity(), 1, 0).await
+    );
+    let promoted = manager.get_user_session("activate-mark-user", "tok-activate-b").await.expect("session b exists");
+    assert_eq!(promoted.lifecycle, PlaybackLifecycle::Active);
+    assert_eq!(promoted.permission, UserConnectionPermission::Allowed);
+    assert_eq!(manager.user_connections("activate-mark-user").await, 1);
+}
+
+#[tokio::test]
+async fn streamless_counted_session_is_eviction_candidate_and_ends_once() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55942".parse().unwrap();
+    let user = test_user_credentials("streamless-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-streamless-tv",
+            virtual_id: 9040,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    // A Prepared (uncounted) session holds no slot and is no candidate.
+    assert_eq!(manager.get_eviction_candidates("streamless-user", "127.0.0.1").await.len(), 0);
+    manager.mark_grace_active("streamless-user", &token).await;
+    assert_eq!(manager.user_connections("streamless-user").await, 1);
+    let session = manager.get_user_session("streamless-user", &token).await.expect("session exists");
+    let candidates = manager.get_eviction_candidates("streamless-user", "127.0.0.1").await;
+    assert_eq!(candidates.len(), 1, "counted streamless session is a candidate");
+    assert_eq!(candidates[0].addr, addr);
+    assert_eq!(candidates[0].virtual_id.get(), 9040);
+    assert_eq!(candidates[0].client_ip, "127.0.0.1");
+    assert_eq!(candidates[0].session_token.as_deref(), Some(token.as_str()));
+    assert_eq!(candidates[0].session_identity, Some(session.identity()));
+    // Ending the candidate releases the slot exactly once.
+    assert!(manager.terminate_session_if_identity("streamless-user", &token, session.identity()).await);
+    assert_eq!(manager.user_connections("streamless-user").await, 0);
+    assert!(manager.get_user_session("streamless-user", &token).await.is_none());
+    assert!(!manager.terminate_session_if_identity("streamless-user", &token, session.identity()).await);
+    assert_eq!(manager.user_connections("streamless-user").await, 0);
+    // Two counted streamless sessions sharing one address are no
+    // singleton candidate.
+    for shared_token in ["tok-shared-a", "tok-shared-b"] {
+        manager
+            .create_user_session(CreateUserSessionParams {
+                user: &user,
+                session_token: shared_token,
+                virtual_id: 9040,
+                provider: "provider-a",
+                stream_url: "",
+                addr: &addr,
+                client_ip: "",
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        manager.mark_grace_active("streamless-user", shared_token).await;
+    }
+    assert_eq!(manager.get_eviction_candidates("streamless-user", "127.0.0.1").await.len(), 0);
+}
+
+#[tokio::test]
+async fn streamless_candidate_timestamp_is_session_start_not_last_activity() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55961".parse().unwrap();
+    let user = test_user_credentials("streamless-ts-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-streamless-ts",
+            virtual_id: 9041,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("streamless-ts-user", &token).await;
+    {
+        let mut connections = manager.connections.write().await;
+        let session = connections
+            .by_key
+            .get_mut("streamless-ts-user")
+            .unwrap()
+            .sessions
+            .iter_mut()
+            .find(|s| s.token == token)
+            .unwrap();
+        session.started_at = 1_000;
+        session.ts = 2_000;
+    }
+    let candidates = manager.get_eviction_candidates("streamless-ts-user", "127.0.0.1").await;
+    assert_eq!(candidates.len(), 1, "counted streamless session is a candidate");
+    assert_eq!(candidates[0].ts, 1_000, "candidate ranks by playback start, not last activity");
+}
+
+#[tokio::test]
+async fn try_mark_active_stale_identity_keeps_stored_limits() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55962".parse().unwrap();
+    let user = test_user_credentials("activate-limits-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-activate-limits",
+            virtual_id: 9042,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    let session = manager.get_user_session("activate-limits-user", &token).await.expect("session exists");
+    let stale =
+        crate::SessionIdentity { incarnation: session.incarnation + 1, binding_generation: session.binding_generation };
+    assert!(!manager.try_mark_active_within_capacity("activate-limits-user", &token, stale, 5, 0).await);
+    let stored_max = manager.connections.read().await.by_key.get("activate-limits-user").unwrap().max_connections;
+    assert_eq!(stored_max, 1, "a fenced-out activation commits no limit update");
+}
+
+#[tokio::test]
+async fn streamless_eviction_aborts_when_a_stream_attached_after_capture() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55963".parse().unwrap();
+    let user = test_user_credentials("streamless-attach-user", 1, 0);
+    let token = manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-streamless-attach",
+            virtual_id: 9044,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("streamless-attach-user", &token).await;
+    let candidate = manager
+        .get_eviction_candidates("streamless-attach-user", "127.0.0.1")
+        .await
+        .into_iter()
+        .next()
+        .expect("candidate exists");
+    let target = crate::EvictionTarget {
+        addr: candidate.addr,
+        virtual_id: candidate.virtual_id,
+        uid: candidate.uid,
+        session_token: candidate.session_token.clone(),
+        session_identity: candidate.session_identity,
+        session_socket_bound: candidate.session_socket_bound,
+    };
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut("streamless-attach-user").unwrap();
+        data.streams.push(shared::model::StreamInfo::new(shared::model::StreamInfoParams {
+            uid: 7,
+            meter_uid: 7,
+            username: "streamless-attach-user",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            provider: "provider-a".intern(),
+            stream_channel: test_channel(9044),
+            user_agent: "ua".to_string(),
+            country_code: None,
+            session_token: Some(token.as_str()),
+        }));
+    }
+    let outcome = manager
+        .guard_and_terminate_eviction_session(
+            "streamless-attach-user",
+            &target,
+            "127.0.0.1:55964".parse().unwrap(),
+            Duration::from_secs(10),
+            true,
+        )
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::Survived);
+    assert!(
+        manager.get_user_session("streamless-attach-user", &token).await.is_some(),
+        "a session that attached a stream after capture survives the fenced eviction"
+    );
+    assert!(!manager.is_session_ended(&token).await, "the refused eviction marks nothing ended");
+}
+
+/// Builds one counted streamless session and its eviction target.
+async fn streamless_eviction_setup(
+    manager: &ActiveUserManager,
+    username: &str,
+    token: &str,
+    addr: &SocketAddr,
+    virtual_id: u32,
+    socket_bound: bool,
+) -> crate::EvictionTarget {
+    let user = test_user_credentials(username, 1, 0);
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: token,
+            virtual_id,
+            provider: "provider-a",
+            stream_url: "",
+            addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound,
+        })
+        .await;
+    manager.mark_grace_active(username, token).await;
+    let candidate = manager
+        .get_eviction_candidates(username, "127.0.0.1")
+        .await
+        .into_iter()
+        .next()
+        .expect("streamless candidate exists");
+    crate::EvictionTarget {
+        addr: candidate.addr,
+        virtual_id: candidate.virtual_id,
+        uid: candidate.uid,
+        session_token: candidate.session_token.clone(),
+        session_identity: candidate.session_identity,
+        session_socket_bound: candidate.session_socket_bound,
+    }
+}
+
+#[tokio::test]
+async fn refused_eviction_publishes_no_ended_marker() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55971".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55972".parse().unwrap();
+    let target =
+        streamless_eviction_setup(&manager, "refused-eviction-user", "tok-refused-eviction", &addr, 9045, false).await;
+    let token = target.session_token.clone().expect("session token");
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut("refused-eviction-user").unwrap();
+        data.streams.push(shared::model::StreamInfo::new(shared::model::StreamInfoParams {
+            uid: 7,
+            meter_uid: 7,
+            username: "refused-eviction-user",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            provider: "provider-a".intern(),
+            stream_channel: test_channel(9045),
+            user_agent: "ua".to_string(),
+            country_code: None,
+            session_token: Some(token.as_str()),
+        }));
+    }
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session(
+            "refused-eviction-user",
+            &target,
+            protected_addr,
+            Duration::from_secs(10),
+            true,
+        )
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::Survived);
+    assert!(
+        manager.get_user_session("refused-eviction-user", &token).await.is_some(),
+        "the retained session stays visible to live-session lookups"
+    );
+    assert!(!manager.is_session_ended(&token).await, "a refused eviction marks nothing ended");
+    assert_eq!(manager.user_connections("refused-eviction-user").await, 1);
+}
+
+#[tokio::test]
+async fn eviction_ends_session_guards_it_and_reports_already_gone_on_repeat() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55973".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55974".parse().unwrap();
+    let target = streamless_eviction_setup(&manager, "evict-user", "tok-evict", &addr, 9046, false).await;
+    let token = target.session_token.clone().expect("session token");
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session("evict-user", &target, protected_addr, Duration::from_secs(10), true)
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::Ended);
+    assert!(manager.get_user_session("evict-user", &token).await.is_none());
+    assert!(manager.is_session_ended(&token).await, "an ended eviction marks the token ended");
+    assert_eq!(manager.user_connections("evict-user").await, 0);
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session("evict-user", &target, protected_addr, Duration::from_secs(10), true)
+        .await;
+    assert_eq!(outcome, crate::active_user_manager::EvictionOutcome::AlreadyGone);
+}
+
+#[tokio::test]
+async fn eviction_after_address_release_reports_already_gone() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+    let addr: SocketAddr = "127.0.0.1:55975".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55976".parse().unwrap();
+    let target = streamless_eviction_setup(&manager, "released-eviction-user", "tok-released", &addr, 9047, true).await;
+    assert_eq!(manager.user_connections("released-eviction-user").await, 1);
+
+    // The address release ends the sessions at the address before the
+    // session-scoped termination runs.
+    manager.terminate_sessions_for_addr("released-eviction-user", &addr).await;
+    assert_eq!(manager.user_connections("released-eviction-user").await, 0);
+
+    let outcome = manager
+        .guard_and_terminate_eviction_session(
+            "released-eviction-user",
+            &target,
+            protected_addr,
+            Duration::from_secs(10),
+            false,
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        crate::active_user_manager::EvictionOutcome::AlreadyGone,
+        "a target the release already removed is gone, not surviving"
+    );
+}
+
+#[tokio::test]
+async fn streamless_candidate_uses_stored_client_ip() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+
+    let addr: SocketAddr = "10.9.0.1:55954".parse().unwrap();
+    let user = test_user_credentials("forwarded-ip-user", 1, 0);
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-forwarded",
+            virtual_id: 9041,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &addr,
+            client_ip: "203.0.113.9",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("forwarded-ip-user", "tok-forwarded").await;
+
+    let candidates = manager.get_eviction_candidates("forwarded-ip-user", "203.0.113.9").await;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].addr, addr);
+    assert_eq!(candidates[0].client_ip, "203.0.113.9");
 }

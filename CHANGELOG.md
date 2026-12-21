@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Metadata queue view.** The web UI shows the live metadata queue with statistics,
+  filters, and delete, ignore, and pause actions. Pause controls are reachable without a
+  selection, and unchecked rows in select-all mode are excluded from bulk actions. See
+  [Metadata update](docs/src/configuration/metadata-update.md).
+
+- **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into
+  continuous live channels with a schedule, served as HLS or MPEG-TS. See
+  [TV Channels](docs/src/configuration/tv-channels.md).
+- TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.
+- The per-user connection limit now counts TV viewers correctly, and eviction can replace a TV viewer
+  to free a slot.
+- Failover group members now show resolution, codec, and bitrate from stored probe data when no
+  runtime probe is available.
+- Dashboard active failover streams now show the group channel title; the active source still names
+  the playing member.
+- Paused failover group members can be re-enabled from the member table row actions.
+- Saving a new member order of a failover group changes stream selection at once, without a playlist update;
+  the published channel entry updates with the next playlist update.
+
 - An interrupted first music override save no longer leaves a populated marker without a store file.
 - An unreadable music stamp reset file no longer keeps live override stamps from clearing.
 - Hidden playlist candidates keep the channel number from the view before the persist filter runs.

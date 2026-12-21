@@ -209,6 +209,20 @@ pub fn normalize_channel(channel: &TvChannelDto) -> TvChannelDto {
     }
 }
 
+/// Whether a draft edit may run. While a save is in flight
+/// the submitted snapshot is frozen: the disabled fieldset
+/// covers native controls only, so filter editors, dropdown
+/// popups, and drag handles need this guard on their callbacks
+/// or their edits land after submit and are then discarded.
+pub(crate) fn draft_edit_allowed(saving: bool) -> bool { !saving }
+
+/// Whether the channel draft stays locked: a save in flight, a finished
+/// save whose reload failed, or a reload retry. An edit made during the
+/// lock would close unsaved when the retry succeeds.
+pub(crate) fn draft_locked(saving: bool, reload_failed: bool, reload_retrying: bool) -> bool {
+    saving || reload_failed || reload_retrying
+}
+
 /// The draft value for one number input event. Empty or
 /// out-of-range text stores `0`, so submit validation rejects
 /// it instead of silently keeping or clamping the old value.
@@ -581,6 +595,14 @@ pub(crate) struct TvChannelDialogProps {
     pub saving: bool,
     pub on_save: Callback<TvChannelDto>,
     pub on_close: Callback<()>,
+    /// The save landed on the server but the config reload
+    /// failed: the dialog shows the notice and blocks resends.
+    #[prop_or_default]
+    pub reload_failed: bool,
+    #[prop_or_default]
+    pub reload_retrying: bool,
+    #[prop_or_default]
+    pub on_reload_retry: Callback<()>,
 }
 
 #[component]
@@ -610,6 +632,11 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     // until the next valid or blank input clears this flag.
     let number_invalid = use_state(|| false);
 
+    // The lock covers the save, a pending reload after it, and the
+    // reload retry: the draft stays frozen until the dialog closes.
+    let saving = draft_locked(props.saving, props.reload_failed, props.reload_retrying);
+    let reload_failed = props.reload_failed;
+
     let previews = use_state(HashMap::<String, FilterPreviewState>::new);
     // Concurrent preview replies merge into this live map; the state
     // above only publishes it, so no reply overwrites another row.
@@ -625,6 +652,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
         let preview_timers = preview_timers.clone();
         let directories = props.directories.clone();
         Callback::from(move |(key, filter, delay_ms): (String, Option<String>, u32)| {
+            if !draft_edit_allowed(saving) {
+                return;
+            }
             let gen = {
                 let mut gens = preview_generations.borrow_mut();
                 let next = gens.get(&key).copied().unwrap_or(0) + 1;
@@ -699,6 +729,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     let on_reorder = {
         let rows = rows.clone();
         Callback::from(move |ordered_ids: Vec<String>| {
+            if !draft_edit_allowed(saving) {
+                return;
+            }
             if let Some(reordered) = reorder_schedule_rows(&rows, &ordered_ids) {
                 rows.set(reordered);
             }
@@ -720,6 +753,12 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 on_close.emit(());
                 return;
             }
+            // A second confirm while saving, or a resend after
+            // the save landed but its reload failed, must not
+            // submit the draft again.
+            if !draft_edit_allowed(saving) || reload_failed {
+                return;
+            }
             if *number_invalid {
                 validation_error.set(Some("LABEL.TV_CHANNEL_VALIDATION_NUMBER_INVALID".to_string()));
                 return;
@@ -736,11 +775,12 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
     };
 
     let heading = if is_edit { translate.t(LABEL_EDIT_CHANNEL) } else { translate.t(LABEL_ADD_CHANNEL) };
-    // Both actions stay disabled while a save is pending: the
-    // disabled fieldset does not cover the toolbar, and a cancel
-    // landing mid-save would hide the dialog before the save
-    // outcome is known. They re-enable when the save ends,
-    // including after a failure, so the operator can retry.
+    // Both actions stay disabled while a save or a reload retry
+    // is pending: the disabled fieldset does not cover the
+    // toolbar, and a cancel landing mid-save would hide the
+    // dialog before the save outcome is known. They re-enable
+    // when the save ends, including after a failure, so the
+    // operator can retry.
     let actions = DialogActions {
         left: Some(vec![DialogAction::new(
             "close",
@@ -749,7 +789,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
             Some("Close".to_owned()),
             Some("secondary".to_string()),
         )
-        .with_disabled(props.saving)]),
+        .with_disabled(props.saving || props.reload_retrying)]),
         right: vec![DialogAction::new_focused(
             "save",
             "LABEL.SAVE",
@@ -757,7 +797,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
             Some("Accept".to_owned()),
             Some("primary".to_string()),
         )
-        .with_disabled(props.saving)],
+        .with_disabled(saving)],
     };
 
     let channel = (*channel_draft).clone();
@@ -809,6 +849,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
         let rows = rows.clone();
         let trigger = trigger_filter_preview.clone();
         Callback::from(move |_| {
+            if !draft_edit_allowed(saving) {
+                return;
+            }
             let mut next = (*rows).clone();
             let id = next_schedule_row_id(&next);
             next.push(ScheduleRowDraft { id: id.clone(), item: default_schedule_item() });
@@ -840,6 +883,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let trigger = trigger_filter_preview.clone();
                 let id = row_id.clone();
                 Callback::from(move |value: Option<String>| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     let clean = get_trimmed_string(value.as_deref());
                     let mut next = (*rows).clone();
                     if let Some(entry) = next.iter_mut().find(|r| r.id == id) {
@@ -866,6 +912,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let rows = rows.clone();
                 let id = row_id.clone();
                 Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     if let DropDownSelection::Single(val) = selection {
                         if let Ok(parsed) = val.parse::<TvOrder>() {
                             let mut next = (*rows).clone();
@@ -896,6 +945,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let rows = rows.clone();
                 let id = row_id.clone();
                 Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     if let DropDownSelection::Single(val) = selection {
                         let next_mode = match val.as_str() {
                             "multiple" => TvScheduleModeDto::Multiple { multiple: 2 },
@@ -916,6 +968,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let rows = rows.clone();
                 let id = row_id.clone();
                 Callback::from(move |val: Option<i64>| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     let numeric = u32_from_input(val);
                     let mut next = (*rows).clone();
                     if let Some(entry) = next.iter_mut().find(|r| r.id == id) {
@@ -946,6 +1001,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let rows = rows.clone();
                 let id = row_id.clone();
                 Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     if let DropDownSelection::Single(val) = selection {
                         let next_start = match val.as_str() {
                             "fixed" => TvScheduleStartDto::Fixed { fixed: "20:00".to_string() },
@@ -963,6 +1021,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let rows = rows.clone();
                 let id = row_id.clone();
                 Callback::from(move |val: String| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     let mut next = (*rows).clone();
                     if let Some(entry) = next.iter_mut().find(|r| r.id == id) {
                         entry.item.start = TvScheduleStartDto::Fixed { fixed: val };
@@ -974,6 +1035,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
             let move_up = {
                 let rows = rows.clone();
                 Callback::from(move |()| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     if let Some(target) = index.checked_sub(1) {
                         if let Some(next) = move_schedule_row(&rows, index, target) {
                             rows.set(next);
@@ -984,6 +1048,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
             let move_down = {
                 let rows = rows.clone();
                 Callback::from(move |()| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     if index + 1 < rows.len() {
                         if let Some(next) = move_schedule_row(&rows, index, index + 1) {
                             rows.set(next);
@@ -995,6 +1062,9 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 let rows = rows.clone();
                 let id = row_id.clone();
                 Callback::from(move |()| {
+                    if !draft_edit_allowed(saving) {
+                        return;
+                    }
                     let mut next = (*rows).clone();
                     next.retain(|entry| entry.id != id);
                     rows.set(next);
@@ -1043,6 +1113,27 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                 TvScheduleStartDto::Simple(_) => html! {},
             };
 
+            // The filter field is a clickable div, not a native
+            // control, so the disabled fieldset cannot freeze
+            // it: while saving it renders as a read-only input
+            // and its callback stays guarded.
+            let filter_field = if saving {
+                html! {
+                    <Input
+                        name={format!("filter_readonly_{row_id}")}
+                        value={item.collection.filter.clone().unwrap_or_default()}
+                        readonly={true}
+                    />
+                }
+            } else {
+                html! {
+                    <FilterInput
+                        filter={item.collection.filter.clone()}
+                        on_change={on_filter_change}
+                    />
+                }
+            };
+
             html! {
                 <div
                     key={row_id.clone()}
@@ -1052,12 +1143,13 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     <div class="tp__tv-schedule-row__bar">
                         <span
                             role="button"
-                            tabindex="0"
+                            tabindex={if saving { "-1" } else { "0" }}
+                            aria-disabled={saving.to_string()}
                             class="tp__icon-button tp__tv-schedule-row__handle"
                             title={drag_hint.clone()}
                             aria-label={drag_hint.clone()}
-                            onpointerdown={pointerdown}
-                            onkeydown={keydown}
+                            onpointerdown={(!saving).then_some(pointerdown)}
+                            onkeydown={(!saving).then_some(keydown)}
                         >
                             <AppIcon name="DragHandle" />
                         </span>
@@ -1068,22 +1160,23 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 name={format!("up_{row_id}")}
                                 icon="ArrowUp"
                                 hint={up_hint.clone()}
-                                aria_disabled={Some(index == 0)}
-                                class={if index == 0 { "disabled" } else { "" }}
+                                aria_disabled={Some(index == 0 || saving)}
+                                class={if index == 0 || saving { "disabled" } else { "" }}
                                 onclick={Callback::from(move |_| move_up.emit(()))}
                             />
                             <IconButton
                                 name={format!("down_{row_id}")}
                                 icon="ArrowDown"
                                 hint={down_hint.clone()}
-                                aria_disabled={Some(index + 1 >= row_count)}
-                                class={if index + 1 >= row_count { "disabled" } else { "" }}
+                                aria_disabled={Some(index + 1 >= row_count || saving)}
+                                class={if index + 1 >= row_count || saving { "disabled" } else { "" }}
                                 onclick={Callback::from(move |_| move_down.emit(()))}
                             />
                             <IconButton
                                 name={format!("del_{row_id}")}
                                 icon="Delete"
                                 hint={delete_hint.clone()}
+                                aria_disabled={Some(saving)}
                                 class="tp__tv-schedule-row__delete"
                                 onclick={Callback::from(move |_| delete_row.emit(()))}
                             />
@@ -1091,21 +1184,20 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     </div>
                     <div class="tp__tv-schedule-row__grid">
                         <div class="tp__tv-schedule-row__filter">
-                            <FilterInput
-                                filter={item.collection.filter.clone()}
-                                on_change={on_filter_change}
-                            />
+                            { filter_field }
                         </div>
                         <div class="tp__tv-schedule-row__controls">
                             <Select
                                 name={format!("order_{row_id}")}
                                 options={order_options}
+                                readonly={saving}
                                 on_select={on_order_select}
                             />
                             <div class="tp__tv-schedule-row__compound">
                                 <Select
                                     name={format!("mode_{row_id}")}
                                     options={mode_options}
+                                    readonly={saving}
                                     on_select={on_mode_select}
                                 />
                                 { mode_number_field }
@@ -1114,6 +1206,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 <Select
                                     name={format!("start_{row_id}")}
                                     options={start_options}
+                                    readonly={saving}
                                     on_select={on_start_select}
                                 />
                                 { fixed_time_field }
@@ -1127,8 +1220,30 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
 
     let filler_preview_badge = render_preview_badge(previews.get(FILLER_PREVIEW_KEY), &translate);
 
+    // The retry notice sits outside the fieldset: the fieldset takes
+    // the draft lock, and a disabled fieldset would block the retry
+    // that clears the pending reload.
     let content = html! {
-        <fieldset class="tp__tv-channel-dialog" disabled={props.saving}>
+        <>
+            { if props.reload_failed {
+                let retry = props.on_reload_retry.clone();
+                html! {
+                    <div class="tp__tv-channel-dialog__error" role="alert">
+                        <span>{ translate.t("MESSAGES.TV_CHANNEL_SAVE_RELOAD_FAILED") }</span>
+                        <TextButton
+                            name="tv_channel_reload_retry"
+                            icon="Refresh"
+                            title={translate.t("LABEL.RETRY")}
+                            class="secondary"
+                            disabled={props.reload_retrying}
+                            onclick={Callback::from(move |_| retry.emit(()))}
+                        />
+                    </div>
+                }
+            } else {
+                html! {}
+            } }
+            <fieldset class="tp__tv-channel-dialog" disabled={saving}>
             <h2>{ heading }</h2>
             <div class="tp__tv-channel-dialog__body">
                 { if let Some(err_key) = (*validation_error).as_ref() {
@@ -1212,7 +1327,11 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 <Select
                                     name="tv_channel_idle"
                                     options={idle_options}
+                                    readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                                        if !draft_edit_allowed(saving) {
+                                            return;
+                                        }
                                         if let DropDownSelection::Single(val) = selection {
                                             if let Ok(parsed) = val.parse::<TvIdle>() {
                                                 let mut next = (*channel_draft).clone();
@@ -1236,7 +1355,11 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 <Select
                                     name="tv_channel_resolution"
                                     options={resolution_options}
+                                    readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                                        if !draft_edit_allowed(saving) {
+                                            return;
+                                        }
                                         if let DropDownSelection::Single(val) = selection {
                                             if let Ok(parsed) = val.parse::<TvResolution>() {
                                                 let mut next = (*channel_draft).clone();
@@ -1294,7 +1417,11 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 <Select
                                     name="tv_channel_hwaccel"
                                     options={hwaccel_options}
+                                    readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                                        if !draft_edit_allowed(saving) {
+                                            return;
+                                        }
                                         if let DropDownSelection::Single(val) = selection {
                                             if let Ok(parsed) = val.parse::<TvHwaccel>() {
                                                 let mut next = (*channel_draft).clone();
@@ -1317,6 +1444,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             icon="Add"
                             title={translate.t("LABEL.TV_CHANNEL_ADD_SCHEDULE_ITEM")}
                             class="secondary"
+                            disabled={saving}
                             onclick={add_schedule_item}
                         />
                     </div>
@@ -1344,10 +1472,22 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                         { config_field_child!(translate.t("LABEL.TV_CHANNEL_FILLER_FILTER"), "TV_CHANNEL.FILLER_FILTER", {
                             let channel_draft = channel_draft.clone();
                             let trigger = trigger_filter_preview.clone();
+                            if saving {
+                                html! {
+                                    <Input
+                                        name="tv_channel_filler_filter_readonly"
+                                        value={filler.filter.clone().unwrap_or_default()}
+                                        readonly={true}
+                                    />
+                                }
+                            } else {
                             html! {
                                 <FilterInput
                                     filter={filler.filter.clone()}
                                     on_change={Callback::from(move |value: Option<String>| {
+                                        if !draft_edit_allowed(saving) {
+                                            return;
+                                        }
                                         let clean = get_trimmed_string(value.as_deref());
                                         let mut next = (*channel_draft).clone();
                                         let mut next_filler = next.filler.unwrap_or_default();
@@ -1358,6 +1498,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                     })}
                                 />
                             }
+                            }
                         }) }
                         { config_field_child!(translate.t("LABEL.TV_CHANNEL_FILLER_SLATE"), "TV_CHANNEL.FILLER_SLATE", {
                             let channel_draft = channel_draft.clone();
@@ -1365,7 +1506,11 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 <Select
                                     name="tv_channel_slate"
                                     options={slate_options}
+                                    readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                                        if !draft_edit_allowed(saving) {
+                                            return;
+                                        }
                                         if let DropDownSelection::Single(val) = selection {
                                             if let Ok(parsed) = val.parse::<TvSlate>() {
                                                 let mut next = (*channel_draft).clone();
@@ -1382,7 +1527,8 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     </div>
                 </div>
             </div>
-        </fieldset>
+            </fieldset>
+        </>
     };
 
     html! {
@@ -1636,6 +1782,20 @@ mod tests {
             "a bare placeholder without templates stays invalid"
         );
         assert_eq!(validate_channel(&channel, &[], Some(&templates)), None);
+    }
+
+    #[test]
+    fn saving_blocks_every_draft_edit() {
+        assert!(draft_edit_allowed(false));
+        assert!(!draft_edit_allowed(true), "filter, select, and drag edits must not land during a save");
+    }
+
+    #[test]
+    fn draft_lock_covers_pending_reload_and_retry() {
+        assert!(draft_edit_allowed(draft_locked(false, false, false)));
+        assert!(!draft_edit_allowed(draft_locked(true, false, false)), "save in flight locks");
+        assert!(!draft_edit_allowed(draft_locked(false, true, false)), "pending reload locks");
+        assert!(!draft_edit_allowed(draft_locked(false, false, true)), "reload retry locks");
     }
 
     #[test]

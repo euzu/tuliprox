@@ -1,6 +1,6 @@
 use super::{
-    create_socket_reentry_guard_key, test_channel, ActiveUserConnectionParams, ActiveUserManager,
-    CreateUserSessionParams,
+    create_socket_reentry_guard_key, test_channel, test_user_credentials, ActiveUserConnectionParams,
+    ActiveUserManager, CreateUserSessionParams,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -45,6 +45,7 @@ async fn recently_evicted_vod_uses_session_reentry_guard() {
             provider: "provider-a",
             stream_url: channel.url.as_ref(),
             addr: &evicted_addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
@@ -235,4 +236,83 @@ async fn arm_eviction_protection_protects_all_users_on_addr() {
 
     assert!(connections.recent_socket_reentry_guards.contains_key(&key_a), "user_a guard must be armed");
     assert!(connections.recent_socket_reentry_guards.contains_key(&key_b), "user_b guard must be armed");
+}
+
+#[tokio::test]
+async fn streamless_grace_active_session_gets_eviction_guard_without_socket_registration() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+
+    let evicted_addr: SocketAddr = "127.0.0.1:55943".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55944".parse().unwrap();
+    let user = test_user_credentials("streamless-guard-user", 1, 0);
+
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-guard-streamless",
+            virtual_id: 9050,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &evicted_addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("streamless-guard-user", "tok-guard-streamless").await;
+    // No add_connection or update_connection ran for this address, so the
+    // username is absent from key_by_addr; the session alone must still
+    // arm the eviction guard.
+    manager.mark_recent_eviction_guard_for_addr(&evicted_addr, protected_addr, Duration::from_secs(10)).await;
+
+    assert_eq!(manager.recently_evicted_session_protected_addr("tok-guard-streamless").await, Some(protected_addr));
+    assert!(manager.is_session_ended("tok-guard-streamless").await);
+}
+
+#[tokio::test]
+async fn non_socket_bound_grace_active_session_gets_no_socket_reentry_guard() {
+    let config = Config::default();
+    let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveUserManager::new(&config, &geoip, &event_manager);
+
+    let evicted_addr: SocketAddr = "127.0.0.1:55945".parse().unwrap();
+    let protected_addr: SocketAddr = "127.0.0.1:55946".parse().unwrap();
+    let user = test_user_credentials("grace-active-guard-user", 1, 0);
+
+    manager
+        .create_user_session(CreateUserSessionParams {
+            user: &user,
+            session_token: "tok-guard-grace",
+            virtual_id: 9051,
+            provider: "provider-a",
+            stream_url: "",
+            addr: &evicted_addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    manager.mark_grace_active("grace-active-guard-user", "tok-guard-grace").await;
+    // Socket activity registers the username without a stream row; the
+    // session is not socket-bound, so only the session guard may arm.
+    manager.touch_http_activity("grace-active-guard-user", "tok-guard-grace", &evicted_addr).await;
+    manager.mark_recent_eviction_guard_for_addr(&evicted_addr, protected_addr, Duration::from_secs(10)).await;
+
+    assert_eq!(
+        manager
+            .recent_socket_reentry_protected_addr(
+                "grace-active-guard-user",
+                "127.0.0.1",
+                shared::model::VirtualId::new(9051)
+            )
+            .await,
+        None
+    );
+    assert_eq!(manager.recently_evicted_session_protected_addr("tok-guard-grace").await, Some(protected_addr));
 }

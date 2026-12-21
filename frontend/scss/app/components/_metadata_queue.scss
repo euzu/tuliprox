@@ -1,0 +1,73 @@
+// The metadata queue page: the statistics strip reuses the playlist
+// stats KPI cards; this file owns the page column, the filter row, and
+// the pause note.
+
+.tp__metadata-queue {
+  display: flex;
+  flex-flow: column;
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: var(--max-view-width);
+  height: 100%;
+  min-height: 0;
+  gap: var(--gap-large);
+  padding: var(--padding-default) 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+
+  &__header {
+    h1 {
+      margin: 0;
+      font-size: var(--font-size-lg);
+      font-weight: 600;
+      color: var(--text-color);
+    }
+  }
+
+  &__kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+    gap: var(--gap-default);
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  &__note {
+    margin: 0;
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+  }
+
+  &__filters {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: flex-start;
+    gap: var(--gap-default);
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  &__filter-select {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-micro);
+    min-width: 12rem;
+  }
+
+  &__filter-label {
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+  }
+
+  &__filter-tmdb {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--gap-small);
+    padding-top: var(--padding-default);
+    font-size: var(--font-size-sm);
+    color: var(--text-color);
+  }
+}

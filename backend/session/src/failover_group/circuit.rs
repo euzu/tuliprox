@@ -83,10 +83,12 @@ pub struct CircuitEntry {
     pub failures: u8,
     pub open_level: u8,
     pub state: CircuitState,
+    /// Identity of the current half-open trial, bumped on trial admission and on reset.
+    pub trial_gen: u64,
 }
 
 impl Default for CircuitEntry {
-    fn default() -> Self { Self { failures: 0, open_level: 0, state: CircuitState::Closed } }
+    fn default() -> Self { Self { failures: 0, open_level: 0, state: CircuitState::Closed, trial_gen: 0 } }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,14 +98,102 @@ pub struct InputCircuitEntry {
 }
 
 #[derive(Default)]
+struct GuardState {
+    /// Live half-open guards per member.
+    outstanding: std::collections::HashMap<MemberKey, u64>,
+    /// Generation of a pruned member entry, kept while a guard admitted
+    /// against it can still settle.
+    absent_gens: std::collections::HashMap<MemberKey, u64>,
+}
+
+#[derive(Default)]
 pub struct CircuitSharedState {
     pub circuits: DashMap<MemberKey, CircuitEntry>,
     pub input_circuits: DashMap<Arc<str>, InputCircuitEntry>,
+    /// Monotonic source of member trial generations. A recreated member
+    /// entry gets a fresh generation, so a stale guard captured for the
+    /// previous entry never matches it. Zero stays the missing-entry
+    /// sentinel and is never handed out.
+    member_gen_counter: std::sync::atomic::AtomicU64,
+    /// Live guards and pruned-entry generations. One entry per member with
+    /// a live guard; the pruned generation leaves with the last guard drop.
+    guard_state: std::sync::Mutex<GuardState>,
+}
+
+impl CircuitSharedState {
+    pub(crate) fn next_member_gen(&self) -> u64 {
+        self.member_gen_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn lock_guard_state(&self) -> std::sync::MutexGuard<'_, GuardState> {
+        match self.guard_state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Generation of the pruned member entry; zero when nothing is kept.
+    pub(crate) fn absent_member_gen(&self, key: &MemberKey) -> u64 {
+        self.lock_guard_state().absent_gens.get(key).copied().unwrap_or(0)
+    }
+
+    /// Registers a guard for a present member entry.
+    pub(crate) fn register_guard(&self, key: &MemberKey) {
+        let mut state = self.lock_guard_state();
+        let count = state.outstanding.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Registers a guard for an absent member and returns its generation:
+    /// the kept pruned generation, or zero when none is kept.
+    pub(crate) fn register_guard_for_absent(&self, key: &MemberKey) -> u64 {
+        let mut state = self.lock_guard_state();
+        let count = state.outstanding.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        state.absent_gens.get(key).copied().unwrap_or(0)
+    }
+
+    fn unregister_guard(&self, key: &MemberKey) {
+        let mut state = self.lock_guard_state();
+        let remaining = match state.outstanding.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let count = entry.get_mut();
+                *count = count.saturating_sub(1);
+                *count
+            }
+            std::collections::hash_map::Entry::Vacant(_) => return,
+        };
+        if remaining == 0 {
+            state.outstanding.remove(key);
+            state.absent_gens.remove(key);
+        }
+    }
+
+    /// Keeps the pruned entry generation while a guard can still settle
+    /// against it; without a live guard the entry leaves no identity behind.
+    pub(crate) fn note_pruned_member(&self, key: &MemberKey, gen: u64) {
+        let mut state = self.lock_guard_state();
+        if state.outstanding.contains_key(key) {
+            state.absent_gens.insert(key.clone(), gen);
+        } else {
+            state.absent_gens.remove(key);
+        }
+    }
+}
+
+/// A new member entry carrying a fresh trial generation.
+pub(crate) fn new_member_entry(shared: &CircuitSharedState) -> CircuitEntry {
+    CircuitEntry { trial_gen: shared.next_member_gen(), ..CircuitEntry::default() }
 }
 
 pub struct HalfOpenGuard {
     pub(crate) member_key: MemberKey,
+    /// Member entry generation captured at admission, after the bump for a member trial.
+    pub(crate) member_gen: u64,
+    pub(crate) member_trial: bool,
     pub(crate) input_name: Option<Arc<str>>,
+    /// Input entry generation captured at admission, after the bump for an input trial.
+    pub(crate) input_gen: Option<u64>,
     pub(crate) admit_time: Instant,
     pub(crate) shared: Arc<CircuitSharedState>,
     pub(crate) consumed: bool,
@@ -112,19 +202,22 @@ pub struct HalfOpenGuard {
 impl Drop for HalfOpenGuard {
     fn drop(&mut self) {
         if !self.consumed {
-            if let Some(mut entry) = self.shared.circuits.get_mut(&self.member_key) {
-                if entry.state == CircuitState::HalfOpenInFlight {
-                    entry.state = CircuitState::OpenUntil(self.admit_time);
+            if self.member_trial {
+                if let Some(mut entry) = self.shared.circuits.get_mut(&self.member_key) {
+                    if entry.state == CircuitState::HalfOpenInFlight && entry.trial_gen == self.member_gen {
+                        entry.state = CircuitState::OpenUntil(self.admit_time);
+                    }
                 }
             }
-            if let Some(input) = &self.input_name {
+            if let (Some(input), Some(gen)) = (&self.input_name, self.input_gen) {
                 if let Some(mut entry) = self.shared.input_circuits.get_mut(input) {
-                    if entry.circuit.state == CircuitState::HalfOpenInFlight {
+                    if entry.circuit.state == CircuitState::HalfOpenInFlight && entry.circuit.trial_gen == gen {
                         entry.circuit.state = CircuitState::OpenUntil(self.admit_time);
                     }
                 }
             }
         }
+        self.shared.unregister_guard(&self.member_key);
     }
 }
 
@@ -140,13 +233,35 @@ pub(crate) fn compute_cooldown(policy: &CircuitPolicy, open_level: u8) -> Durati
     scaled.min(policy.cooldown_max)
 }
 
+/// Generations a guarded failure observed before releasing the member and
+/// input locks. The input update applies only while both still match, so a
+/// reset between the observation and this write fences the stale trial.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InputFailureFence {
+    pub member_gen: u64,
+    pub input_gen: Option<u64>,
+}
+
 pub(crate) fn record_input_failure_in_shared(
     shared: &CircuitSharedState,
     key: &MemberKey,
     now: Instant,
     policy: &CircuitPolicy,
+    fence: Option<InputFailureFence>,
 ) {
     let mut entry = shared.input_circuits.entry(Arc::clone(&key.0)).or_default();
+    if let Some(fence) = &fence {
+        if fence.input_gen.is_some_and(|gen| entry.circuit.trial_gen != gen) {
+            return;
+        }
+        let member_stale = match shared.circuits.get(key) {
+            Some(member) => member.trial_gen != fence.member_gen,
+            None => fence.member_gen != shared.absent_member_gen(key),
+        };
+        if member_stale {
+            return;
+        }
+    }
     entry.recent.push_back((key.clone(), now));
     let window = policy.input_window;
     entry.recent.retain(|(_, ts)| if *ts <= now { now.duration_since(*ts) <= window } else { true });
@@ -234,6 +349,57 @@ mod tests {
         index.record_success_with(guard);
         assert!(matches!(index.admit(&k, t0 + Duration::from_secs(2)), CircuitAdmission::Closed));
         assert!(matches!(index.circuit_view(&k, t0 + Duration::from_secs(2)), CircuitView::Closed));
+    }
+
+    #[test]
+    fn stale_trial_failure_after_reset_does_not_reopen() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+        let k = key("solis", "1");
+        let t0 = Instant::now();
+        index.record_failure(&k, t0);
+        let t1 = t0 + Duration::from_secs(61);
+        let CircuitAdmission::HalfOpen(guard) = index.admit(&k, t1) else { panic!("expected half-open") };
+        index.reset_circuit(&k);
+        index.record_success(&k);
+        index.record_failure_with(guard, t1);
+        assert_eq!(index.circuit_view(&k, t1), CircuitView::Closed);
+        assert!(matches!(index.admit(&k, t1), CircuitAdmission::Closed));
+    }
+
+    #[test]
+    fn stale_guard_drop_after_newer_trial_does_not_reopen_it() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(1), Duration::from_secs(8)));
+        let k = key("korath", "7");
+        let t0 = Instant::now();
+        index.record_failure(&k, t0);
+        let t1 = t0 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&k, t1) else { panic!("expected half-open") };
+        index.reset_circuit(&k);
+        index.record_failure(&k, t1);
+        let t2 = t1 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(current) = index.admit(&k, t2) else { panic!("expected half-open") };
+        drop(stale);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Open));
+        index.record_success_with(current);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Closed));
+    }
+
+    #[test]
+    fn stale_trial_success_after_newer_trial_does_not_close_it() {
+        let index = MemberHealthIndex::new(CircuitPolicy::new(1, Duration::from_secs(1), Duration::from_secs(8)));
+        let k = key("veyra", "3");
+        let t0 = Instant::now();
+        index.record_failure(&k, t0);
+        let t1 = t0 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(stale) = index.admit(&k, t1) else { panic!("expected half-open") };
+        index.reset_circuit(&k);
+        index.record_failure(&k, t1);
+        let t2 = t1 + Duration::from_secs(2);
+        let CircuitAdmission::HalfOpen(current) = index.admit(&k, t2) else { panic!("expected half-open") };
+        index.record_success_with(stale);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Open));
+        index.record_success_with(current);
+        assert!(matches!(index.admit(&k, t2), CircuitAdmission::Closed));
     }
 
     #[test]

@@ -252,6 +252,7 @@ pub struct GroupDetailProps {
     pub busy: bool,
     pub on_op: Callback<DraftOp>,
     pub on_back: Callback<()>,
+    pub on_re_enable: Callback<ChannelMemberRefDto>,
 }
 
 #[component]
@@ -525,7 +526,8 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
                     dynamic_members={dynamic_members}
                     busy={props.busy}
                     on_op={props.on_op.clone()}
-                    on_move_to={on_move_to}/>
+                    on_move_to={on_move_to}
+                    on_re_enable={props.on_re_enable.clone()}/>
                 if !unresolved.is_empty() {
                     <div class="tp__failover-groups__unresolved">
                         <span>{ translate.t("LABEL.FAILOVER_GROUPS_UNRESOLVED") }</span>

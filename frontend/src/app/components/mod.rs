@@ -35,6 +35,7 @@ mod loading_indicator;
 mod loading_screen;
 mod login;
 mod menu_item;
+mod metadata_queue;
 mod music;
 mod no_access;
 mod no_content;
@@ -54,6 +55,7 @@ mod role_based_content;
 mod search;
 mod select;
 mod select_helpers;
+pub(crate) mod selection;
 mod sidebar;
 mod split_button;
 mod split_pane;
@@ -96,12 +98,12 @@ pub(crate) use self::{
     date_input_action::*, datetime_input::*, drop_down_icon_button::*, error_boundary::*, field_explanation::*,
     field_id::*, field_wrapper::*, filter::*, health_banner::*, hide_content::*, home::*, icon_button::*,
     image_button::*, jobs::*, key_value_editor::*, language_picker::*, loading_indicator::*, loading_screen::*,
-    login::*, music::*, no_access::*, no_content::*, no_submit_form::*, panel::*, particle_flow_background::*,
-    playlist::*, progress_indicator::*, radio_button_group::*, range_slider::*, rbac::*, recording_options::*,
-    reveal_content::*, role_based_content::*, search::*, select::*, select_helpers::*, setup::*, sidebar::*,
-    source_editor::*, split_pane::*, svg_icon::*, tabset::*, tag_list::*, task_status_badge::*, text_button::*,
-    textarea::*, theme_picker::*, title_card::*, toastr::*, toggle_switch::*, tv_channels::*, userlist::*,
-    websocket_status::*,
+    login::*, metadata_queue::*, music::*, no_access::*, no_content::*, no_submit_form::*, panel::*,
+    particle_flow_background::*, playlist::*, progress_indicator::*, radio_button_group::*, range_slider::*, rbac::*,
+    recording_options::*, reveal_content::*, role_based_content::*, search::*, select::*, select_helpers::*,
+    selection::*, setup::*, sidebar::*, source_editor::*, split_pane::*, svg_icon::*, tabset::*, tag_list::*,
+    task_status_badge::*, text_button::*, textarea::*, theme_picker::*, title_card::*, toastr::*, toggle_switch::*,
+    tv_channels::*, userlist::*, websocket_status::*,
 };
 pub use self::{
     autocomplete_input::*, checkbox::*, confirm_dialog::*, content_dialog::*, plugins::*, split_button::*, table::*,

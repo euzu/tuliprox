@@ -5597,11 +5597,13 @@ name = "tuliprox-metadata"
 version = "3.3.243"
 dependencies = [
  "arc-swap",
+ "blake3",
  "chrono",
  "dashmap",
  "fastrand 2.5.0",
  "log",
  "parking_lot 0.13.0",
+ "regex",
  "reqwest",
  "rmp-serde",
  "serde",

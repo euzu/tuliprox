@@ -25,6 +25,7 @@
     - [Local Media Library](./configuration/local-library.md)
     - [Music API (Subsonic)](./configuration/music-api.md)
     - [Radio Stations](./configuration/radio.md)
+    - [TV Channels](./configuration/tv-channels.md)
     - [Background Job Queue](./configuration/jobs.md)
   - [source.yml (Inputs, Panel API & Targets)](./configuration/source.md)
     - [Failover Groups & Stream Failover](./configuration/failover-groups.md)

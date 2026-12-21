@@ -842,8 +842,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_router_returns_404_for_tv_routes_while_disabled() {
-        const { assert!(!tuliprox_core::model::TV_CHANNELS_ENABLED) }
+    async fn production_router_mounts_tv_routes_while_enabled() {
+        const { assert!(tuliprox_core::model::TV_CHANNELS_ENABLED) }
         let temp = tempfile::tempdir().unwrap();
         let (app_state, _instances, _channel) = setup_tv_state(temp.path()).await;
         for uri in [
@@ -856,7 +856,7 @@ mod tests {
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri}");
         }
     }
 }

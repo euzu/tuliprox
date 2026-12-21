@@ -10,10 +10,10 @@ use crate::{
             recording::{RecordingLibraryView, RecordingRulesView},
             theme::Theme,
             AppIcon, DashboardView, EpgView, ErrorBoundary, HealthBanner, IconButton, JobsView, LanguagePicker,
-            LogsView, NoAccess, Panel, ParticleFlowBackground, PlaylistExplorerView, PlaylistSettingsView,
-            PlaylistStatsView, PlaylistUpdateView, PluginMenuPage, PluginUiProvider, PluginsView, RbacView, Setup,
-            Sidebar, SourceEditor, StatsView, StreamHistoryView, StreamsView, ThemePicker, ToastrView, TvChannelsView,
-            UserlistView, WebsocketStatus,
+            LogsView, MetadataQueueView, NoAccess, Panel, ParticleFlowBackground, PlaylistExplorerView,
+            PlaylistSettingsView, PlaylistStatsView, PlaylistUpdateView, PluginMenuPage, PluginUiProvider, PluginsView,
+            RbacView, Setup, Sidebar, SourceEditor, StatsView, StreamHistoryView, StreamsView, ThemePicker, ToastrView,
+            TvChannelsView, UserlistView, WebsocketStatus,
         },
         context::{ConfigContext, FailoverGroupsNavigation, PlaylistContext, StatusContext},
     },
@@ -107,6 +107,7 @@ fn is_allowed_home_view(view: ViewType, access: HomeViewAccess) -> bool {
         ViewType::PlaylistStats => access.can_read_playlist,
         ViewType::PlaylistSettings => access.can_read_sources || access.can_read_playlist,
         ViewType::PlaylistExplorer => access.can_read_playlist,
+        ViewType::MetadataQueue => access.can_read_playlist,
         ViewType::PlaylistEpg => access.can_read_epg,
         ViewType::FailoverGroups => access.can_read_playlist,
         ViewType::Rbac => access.is_admin,
@@ -134,6 +135,7 @@ fn first_allowed_home_view(access: HomeViewAccess) -> ViewType {
         ViewType::PlaylistStats,
         ViewType::PlaylistSettings,
         ViewType::PlaylistExplorer,
+        ViewType::MetadataQueue,
         ViewType::PlaylistEpg,
         ViewType::FailoverGroups,
         ViewType::Rbac,
@@ -751,6 +753,15 @@ pub fn Home() -> Html {
                                          </ErrorBoundary>
                                        </Panel>
                                        })}
+                                       { html_if!(can_read_playlist, {
+                                       <Panel class="tp__full-width" value={ViewType::MetadataQueue.intern()} active={view_page.clone()}>
+                                         <ErrorBoundary name={translate.t("LABEL.METADATA_QUEUE")}>
+                                           { html_if!(view_page == ViewType::MetadataQueue.intern(), {
+                                             <MetadataQueueView/>
+                                           })}
+                                         </ErrorBoundary>
+                                       </Panel>
+                                       })}
                                        { html_if!(can_read_epg, {
                                        <Panel class="tp__full-width" value={ViewType::PlaylistEpg.intern()} active={view_page.clone()}>
                                          <ErrorBoundary name={translate.t("LABEL.PLAYLIST_EPG")}>
@@ -973,10 +984,8 @@ mod tests {
     #[test]
     fn is_allowed_home_view_tv_channels_requires_system_read() {
         let mut access = full_access();
-        // The TV page stays hidden while the feature gate is off,
-        // even for a reader with system status access.
-        const { assert!(!crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
-        assert!(!is_allowed_home_view(ViewType::TvChannels, access));
+        const { assert!(crate::app::components::sidebar::TV_CHANNELS_ENABLED) }
+        assert!(is_allowed_home_view(ViewType::TvChannels, access));
 
         access.can_read_system_status = false;
         assert!(!is_allowed_home_view(ViewType::TvChannels, access));

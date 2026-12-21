@@ -35,6 +35,11 @@ pub(super) struct PlaybackActivationResult {
     pub(super) grace_context: Option<crate::api::model::GraceResolutionContext>,
     pub(super) placeholder_transition_version: Option<u64>,
     pub(super) placeholder_identity: Option<tuliprox_session::SessionIdentity>,
+    /// True only when this activation inserted the placeholder.
+    /// A reused placeholder keeps its identity but stays unowned:
+    /// only the inserting call may arm a cleanup or termination
+    /// guard for it.
+    pub(super) placeholder_created: bool,
 }
 
 /// # Panics
@@ -125,6 +130,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         provider: input.name.as_ref(),
         stream_url,
         addr: &fingerprint.addr,
+        client_ip: &fingerprint.client_ip,
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound,
@@ -230,6 +236,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
                 grace_context: None,
                 placeholder_transition_version: transition_version,
                 placeholder_identity,
+                placeholder_created: created,
             };
         }
         return PlaybackActivationResult {
@@ -241,6 +248,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             grace_context: None,
             placeholder_transition_version: transition_version,
             placeholder_identity,
+            placeholder_created: created,
         };
     }
     let eviction_reentry_guard = if socket_bound {
@@ -268,9 +276,9 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
                 Some(placeholder_params),
             )
             .await;
-            let (placeholder_transition_version, placeholder_identity) = match placeholder_info {
-                Some((version, identity, _created)) => (Some(version), Some(identity)),
-                None => (None, None),
+            let (placeholder_transition_version, placeholder_identity, placeholder_created) = match placeholder_info {
+                Some((version, identity, created)) => (Some(version), Some(identity), created),
+                None => (None, None, false),
             };
             return PlaybackActivationResult {
                 admission,
@@ -278,6 +286,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
                 grace_context: None,
                 placeholder_transition_version,
                 placeholder_identity,
+                placeholder_created,
             };
         }
         app_state.active_users.clear_ended_session_for_activation(session_token).await;
@@ -298,6 +307,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             grace_context: None,
             placeholder_transition_version: None,
             placeholder_identity: existing_identity,
+            placeholder_created: false,
         };
     }
 
@@ -312,7 +322,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         activate_unbound_session: true,
         eviction_reentry_guard,
     };
-    let (result, placeholder_transition_version, placeholder_identity) = if playback_id.is_some() {
+    let (result, placeholder_transition_version, placeholder_identity, placeholder_created) = if playback_id.is_some() {
         let (result, placeholder_info) = resolve_admission_with_strategies_with_placeholder(
             &app_state.admission_ctx(),
             admission_request,
@@ -331,7 +341,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
                 }
             }
         }
-        (result, version, identity)
+        (result, version, identity, created)
     } else {
         let (version, identity, created) =
             app_state.active_users.ensure_user_session_placeholder_with_identity(placeholder_params, None, true).await;
@@ -345,7 +355,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
             None,
         )
         .await;
-        (result, Some(version), Some(identity))
+        (result, Some(version), Some(identity), created)
     };
     let mut admission = result.admission;
     let mut grace_mode = result.grace_mode;
@@ -405,6 +415,7 @@ pub(super) async fn activate_session_before_stream_open_with_playback_id(
         grace_context,
         placeholder_transition_version,
         placeholder_identity,
+        placeholder_created,
     }
 }
 

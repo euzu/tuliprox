@@ -1,8 +1,8 @@
 use super::{
-    decide_connection_kind, observability::DivergenceSnapshot, url_host_key, ActiveUserManager,
-    CreateUserSessionParams, DeferredWakes, GraceResolutionFence, PendingProviderReason, PendingProviderState,
-    PendingProviderWakeSource, PlaybackLifecycle, SessionChangeSignal, SessionIdentity, SocketRegistration,
-    UserConnectionData, UserConnections, UserSession, NEXT_SESSION_INCARNATION,
+    admission::RemovedStreamKey, decide_connection_kind, observability::DivergenceSnapshot, url_host_key,
+    ActiveUserManager, CreateUserSessionParams, DeferredWakes, GraceResolutionFence, PendingProviderReason,
+    PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle, PromotionAction, SessionChangeSignal,
+    SessionIdentity, SocketRegistration, UserConnectionData, UserConnections, UserSession, NEXT_SESSION_INCARNATION,
 };
 use crate::active_provider_manager::ConnectionKind;
 use log::{debug, warn};
@@ -39,6 +39,16 @@ pub(super) fn get_adaptive_session_ttl_secs(config: &Config) -> u64 {
 pub(super) fn stream_history_session_id(ts: u64, uid: u32) -> u64 { (ts << 32) | u64::from(uid) }
 
 pub fn next_session_incarnation() -> u64 { NEXT_SESSION_INCARNATION.fetch_add(1, Ordering::Relaxed) }
+
+/// Effects of a session removal committed under the write lock, published
+/// after the lock drops.
+#[derive(Default)]
+pub(super) struct SessionRemovalPublish {
+    pub(super) connection_changed: bool,
+    pub(super) removed_streams: Vec<RemovedStreamKey>,
+    pub(super) promotions: Vec<PromotionAction>,
+    pub(super) divergence: Option<DivergenceSnapshot>,
+}
 
 impl Default for SessionChangeSignal {
     fn default() -> Self { Self { notify: Arc::new(Notify::new()), deferred: None, owner: true } }
@@ -82,6 +92,7 @@ impl Default for UserSession {
             media_started: Arc::new(AtomicBool::new(false)),
             user_agent_stream_index: None,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            client_ip: String::new(),
             socket_bound: false,
             active_addrs: Vec::new(),
             ts: 0,
@@ -203,6 +214,7 @@ pub(super) struct UserSessionParams<'a> {
     pub(super) provider: &'a str,
     pub(super) stream_url: &'a str,
     pub(super) addr: &'a SocketAddr,
+    pub(super) client_ip: &'a str,
     pub(super) connection_permission: UserConnectionPermission,
     pub(super) connection_kind: Option<ConnectionKind>,
     pub(super) socket_bound: bool,
@@ -488,6 +500,7 @@ impl ActiveUserManager {
             provider,
             stream_url,
             addr,
+            client_ip,
             connection_permission,
             connection_kind,
             socket_bound,
@@ -504,6 +517,9 @@ impl ActiveUserManager {
         if let Some(session) = connection_data.sessions.iter_mut().find(|session| session.token == session_token) {
             session.ts = current_time_secs();
             session.socket_bound = socket_bound;
+            if !client_ip.is_empty() {
+                session.client_ip = client_ip.to_string();
+            }
             remember_session_addr(session, *addr);
             if session.connection_kind.is_none() {
                 session.connection_kind = connection_kind;
@@ -530,6 +546,7 @@ impl ActiveUserManager {
             provider,
             stream_url,
             addr,
+            client_ip,
             connection_permission,
             connection_kind,
             socket_bound,
@@ -980,7 +997,7 @@ impl ActiveUserManager {
     /// whether streams are currently active, and always removes associated streams.
     /// Returns `true` only when the session existed and was removed by this call.
     pub async fn terminate_session(&self, username: &str, session_token: &str) -> bool {
-        self.terminate_session_inner(username, session_token, None, PendingBindingFence::Unconditional).await
+        self.terminate_session_inner(username, session_token, None, PendingBindingFence::Unconditional, None).await
     }
 
     /// Terminates a session only while it still is the incarnation the
@@ -992,8 +1009,14 @@ impl ActiveUserManager {
         session_token: &str,
         identity: SessionIdentity,
     ) -> bool {
-        self.terminate_session_inner(username, session_token, Some((identity, None)), PendingBindingFence::Preserve)
-            .await
+        self.terminate_session_inner(
+            username,
+            session_token,
+            Some((identity, None)),
+            PendingBindingFence::Preserve,
+            None,
+        )
+        .await
     }
 
     /// Like [`Self::terminate_session_if_identity`], additionally
@@ -1013,6 +1036,7 @@ impl ActiveUserManager {
             session_token,
             Some((identity, Some(transition_version))),
             PendingBindingFence::Preserve,
+            None,
         )
         .await
     }
@@ -1032,8 +1056,75 @@ impl ActiveUserManager {
     ) -> bool {
         let pending_fence =
             pending_generation.map_or(PendingBindingFence::GenerationNone, PendingBindingFence::Generation);
-        self.terminate_session_inner(username, session_token, Some((identity, Some(transition_version))), pending_fence)
-            .await
+        self.terminate_session_inner(
+            username,
+            session_token,
+            Some((identity, Some(transition_version))),
+            pending_fence,
+            None,
+        )
+        .await
+    }
+
+    /// Removes the session at `session_index` from the locked state and
+    /// collects the effects to publish after the lock drops. Callers run
+    /// their fence before calling: this owns the token, so the pending
+    /// binding goes with the session.
+    pub(super) fn remove_session_locked(
+        connections: &mut UserConnections,
+        username: &str,
+        session_index: usize,
+    ) -> SessionRemovalPublish {
+        let Some(connection_data) = connections.by_key.get_mut(username) else {
+            return SessionRemovalPublish::default();
+        };
+        if session_index >= connection_data.sessions.len() {
+            return SessionRemovalPublish::default();
+        }
+        let session_token = connection_data.sessions[session_index].token.clone();
+        let counted_kind = connection_data.sessions[session_index]
+            .lifecycle
+            .is_counted()
+            .then(|| connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal));
+        let (removed_streams, connection_changed) =
+            connection_data.remove_streams_for_session_and_release_counted(&session_token, counted_kind);
+
+        // Expire and remove the session immediately, so lookups return
+        // None for the token from here on.
+        connection_data.sessions.swap_remove(session_index);
+
+        // Reset grace if no connections remain.
+        if connection_data.connections == 0 && connection_data.streams.is_empty() {
+            connection_data.granted_grace = false;
+            connection_data.grace_ts = 0;
+        }
+
+        let promotions = Self::collect_promotions_after_capacity_release(connection_data);
+        let divergence = Self::collect_divergence_snapshot(connection_data, username);
+        connections.pending_member_bindings.remove(&session_token);
+        SessionRemovalPublish { connection_changed, removed_streams, promotions, divergence }
+    }
+
+    /// Publishes the effects of a committed session removal. Runs without
+    /// the write lock held.
+    pub(super) async fn publish_session_removal(
+        &self,
+        username: &str,
+        session_token: &str,
+        publish: SessionRemovalPublish,
+    ) {
+        self.log_divergence_snapshot(publish.divergence).await;
+        self.emit_removed_streams(&publish.removed_streams);
+        if publish.connection_changed {
+            self.log_active_user().await;
+        }
+        for action in publish.promotions {
+            self.emit_promotion_update(username, action).await;
+        }
+        debug!(
+            "Terminated session {session_token} for user {username}, released {} streams",
+            publish.removed_streams.len()
+        );
     }
 
     async fn terminate_session_inner(
@@ -1042,8 +1133,9 @@ impl ActiveUserManager {
         session_token: &str,
         expected_identity: Option<(SessionIdentity, Option<u64>)>,
         pending_fence: PendingBindingFence,
+        streamless_socket_bound: Option<bool>,
     ) -> bool {
-        let (connection_changed, removed_streams, promotions) = {
+        {
             let mut user_connections = self.write_connections().await;
             // Without the user or the session a fenced cleanup
             // cannot prove the standing binding is its own: only
@@ -1083,48 +1175,22 @@ impl ActiveUserManager {
             }) {
                 return false;
             }
-
-            let counted_kind = connection_data.sessions[session_index]
-                .lifecycle
-                .is_counted()
-                .then(|| connection_data.sessions[session_index].connection_kind.unwrap_or(ConnectionKind::Normal));
-            let (removed_streams, connection_changed) =
-                connection_data.remove_streams_for_session_and_release_counted(session_token, counted_kind);
-
-            // Expire and remove the session immediately. Unlike `release_unbound_session_reservation`
-            // which keeps the expired session for TTL-based GC cleanup, terminate_session explicitly
-            // removes the session from the list so `get_and_update_user_session` returns None.
-            connection_data.sessions.swap_remove(session_index);
-
-            // Reset grace if no connections remain.
-            if connection_data.connections == 0 && connection_data.streams.is_empty() {
-                connection_data.granted_grace = false;
-                connection_data.grace_ts = 0;
+            if let Some(expected_socket_bound) = streamless_socket_bound {
+                let stream_attached =
+                    connection_data.streams.iter().any(|stream| stream.session_token.as_deref() == Some(session_token));
+                if connection_data.sessions[session_index].socket_bound != expected_socket_bound || stream_attached {
+                    return false;
+                }
             }
 
-            let promotions = Self::collect_promotions_after_capacity_release(connection_data);
-
-            let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            // The identity fence passed above, so this termination
-            // owns the token: only now may its pending binding go.
-            // A stale incarnation returns earlier and keeps the
+            // The fences passed above, so this termination owns the
+            // token; a stale incarnation returns earlier and keeps the
             // binding of the session that replaced it.
-            user_connections.pending_member_bindings.remove(session_token);
+            let publish = Self::remove_session_locked(&mut user_connections, username, session_index);
             drop(user_connections);
-            self.log_divergence_snapshot(divergence_snapshot).await;
-
-            (connection_changed, removed_streams, promotions)
-        };
-
-        self.emit_removed_streams(&removed_streams);
-        if connection_changed {
-            self.log_active_user().await;
+            self.publish_session_removal(username, session_token, publish).await;
+            true
         }
-        for action in promotions {
-            self.emit_promotion_update(username, action).await;
-        }
-        debug!("Terminated session {session_token} for user {username}, released {} streams", removed_streams.len());
-        true
     }
 
     /// Terminates all sessions associated with a given socket address for a user.

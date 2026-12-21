@@ -45,6 +45,7 @@ pub(in crate::api::endpoints::hls_api::tests) async fn register_test_hls_stream_
             provider,
             stream_url: "http://origin.example.com/live/user/pass/12345.m3u8",
             addr: &test_addr(),
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,

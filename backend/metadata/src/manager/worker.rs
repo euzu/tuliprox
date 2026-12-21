@@ -14,7 +14,7 @@ use shared::{
     utils::{generate_provider_playlist_uuid, sanitize_sensitive_info},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -45,6 +45,8 @@ impl MetadataUpdateManager {
         self.is_shutdown_flag.store(true, Ordering::Release);
         self.cancel_token.load_full().cancel();
         self.resolve_enqueue_suppressions.clear();
+        self.enqueue_suppressions.clear();
+        self.queue_pause.clear_all();
         self.tmdb_source_markers.clear();
         self.enqueue_state_loaded_inputs.clear();
         self.enqueue_state_load_retry_at_ts.clear();
@@ -68,6 +70,7 @@ impl MetadataUpdateManager {
             let old_token = self.cancel_token.swap(Arc::new(cancel_token));
             self.workers.clear();
             self.resolve_enqueue_suppressions.clear();
+            self.enqueue_suppressions.clear();
             self.tmdb_source_markers.clear();
             self.enqueue_state_loaded_inputs.clear();
             self.enqueue_state_load_retry_at_ts.clear();
@@ -134,8 +137,17 @@ pub(super) struct InputWorker {
     // Stores the reason set so that tasks with new/different reasons are not wrongly skipped.
     pub(super) recently_completed_no_change: HashMap<TaskKey, (Instant, ResolveReasonSet)>,
     pub(super) resolve_enqueue_suppressions: Arc<DashMap<ScopedTaskKey, i64>>,
+    pub(super) enqueue_suppressions: Arc<DashMap<(ScopedTaskKey, RetryDomain), i64>>,
     pub(super) tmdb_source_markers: Arc<DashMap<ScopedTaskKey, u64>>,
     pub(super) dirty_retry_state_keys: HashSet<TaskKey>,
+    pub(super) queue_pause: Arc<super::queue_view::QueuePauseState>,
+    pub(super) queue_stats: Arc<super::queue_view::QueueStatsState>,
+    pub(super) queue_changed: Arc<super::queue_view::QueueChangeSignal>,
+    /// Keys of pending tasks held back by a pause, in dequeue order. RAM
+    /// bound: at most one entry per pending task of this input. The set
+    /// mirrors the deque so a key parks only once.
+    pub(super) parked: VecDeque<TaskKey>,
+    pub(super) parked_set: HashSet<TaskKey>,
 }
 
 impl InputWorker {
@@ -190,15 +202,73 @@ impl InputWorker {
                 if let Some(probe_task) = self.take_pending_probe_task_snapshot() {
                     Some(probe_task)
                 } else {
-                    self.recv_task_fast_or_wait(&runtime_settings).await
+                    self.wait_for_runnable_task(&runtime_settings).await
                 }
             } else {
-                self.recv_task_fast_or_wait(&runtime_settings).await
+                self.wait_for_runnable_task(&runtime_settings).await
             };
 
-            let Some((current_key, current_task, current_generation)) = task_data else { break };
+            let Some((current_key, current_task, current_generation)) = task_data else {
+                // An externally emptied queue (delete or ignore of the
+                // last pending task) ends the wait without a final loop
+                // pass: settle the cycle here so changes from earlier in
+                // the cycle still publish. Cancellation keeps its path.
+                if queue_cycle_active && !self.cancel_token.is_cancelled() {
+                    self.flush_and_settle_cycle(
+                        &input_name,
+                        bound_ctx.as_ref(),
+                        cycle_had_changes,
+                        cycle_failed_tasks,
+                        cycle_last_error.as_ref(),
+                    )
+                    .await;
+                }
+                break;
+            };
             if self.cancel_token.is_cancelled() {
                 break;
+            }
+            // Pause gate: a paused task parks worker-locally so unpaused
+            // kinds keep running; a deleted entry never runs.
+            match self.gate_parked_task(&current_key, current_generation, &current_task) {
+                super::queue_view::QueuePauseGate::Run => {
+                    self.unpark_key(&current_key);
+                }
+                super::queue_view::QueuePauseGate::Parked => continue,
+                super::queue_view::QueuePauseGate::Gone => {
+                    // Deleting or ignoring the last pending task skips the
+                    // loop tail that settles a finished cycle. Settle here
+                    // when nothing remains; parked tasks stay pending and
+                    // keep the cycle open.
+                    if queue_cycle_active
+                        && next_task.is_none()
+                        && self.pending_tasks.is_empty()
+                        && self.receiver.is_empty()
+                        && self.scheduled_requeues.is_empty()
+                    {
+                        if !self
+                            .flush_and_settle_cycle(
+                                &input_name,
+                                bound_ctx.as_ref(),
+                                cycle_had_changes,
+                                cycle_failed_tasks,
+                                cycle_last_error.as_ref(),
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                        queue_cycle_active = false;
+                        cycle_had_changes = false;
+                        cycle_failed_tasks = 0;
+                        cycle_last_error = None;
+                        processed_vod_count = 0;
+                        processed_series_count = 0;
+                        consecutive_resolve_tasks = 0;
+                    }
+                    continue;
+                }
+                super::queue_view::QueuePauseGate::Cancelled => break,
             }
             if !self.metadata_retry_loaded {
                 self.ensure_metadata_retry_state_loaded(&input_name, bound_ctx.as_ref(), &runtime_settings).await;
@@ -324,13 +394,46 @@ impl InputWorker {
                 let mut clear_active_retry_state = false;
 
                 if !skip_execution {
+                    // An ignore recorded after the task passed the enqueue check
+                    // lives only in the shared map until the next persist.
+                    let live_ignore_until_ts = self
+                        .enqueue_suppressions
+                        .get(&(ScopedTaskKey::new(input_name.clone(), current_key.clone()), active_retry_domain))
+                        .map(|entry| *entry)
+                        .filter(|until_ts| *until_ts > now_ts);
+                    if let Some(ignored_until_ts) = live_ignore_until_ts {
+                        debug!(
+                            "[Metadata-Task] Skipping task (queue ignore) for input {input_name}: {task_for_execution} (ignored_until={ignored_until_ts})"
+                        );
+                        self.scheduled_requeues.remove(&current_key);
+                        remove_current_task = true;
+                        skip_execution = true;
+                    }
+                }
+
+                if !skip_execution {
                     if let Some(state_bundle) = self.retry_states.get(&current_key) {
                         if let Some(active_state) = state_bundle.get(active_retry_domain) {
-                            if let Some(cooldown_until_ts) = active_state.cooldown_until_ts {
-                                if now_ts < cooldown_until_ts {
-                                    let cooldown_label =
-                                        if active_retry_domain == RetryDomain::Probe { "probe" } else { "resolve" };
-                                    debug!(
+                            if let Some(ignored_until_ts) =
+                                active_state.ignored_until_ts.filter(|ignored_until_ts| *ignored_until_ts > now_ts)
+                            {
+                                debug!(
+                                    "[Metadata-Task] Skipping task (queue ignore) for input {}: {} (ignored_until={}, remaining={}s)",
+                                    input_name,
+                                    task_for_execution,
+                                    ignored_until_ts,
+                                    ignored_until_ts.saturating_sub(now_ts)
+                                );
+                                self.scheduled_requeues.remove(&current_key);
+                                remove_current_task = true;
+                                skip_execution = true;
+                            }
+                            if !skip_execution {
+                                if let Some(cooldown_until_ts) = active_state.cooldown_until_ts {
+                                    if now_ts < cooldown_until_ts {
+                                        let cooldown_label =
+                                            if active_retry_domain == RetryDomain::Probe { "probe" } else { "resolve" };
+                                        debug!(
                                         "[Metadata-Task] Skipping task ({} cooldown) for input {}: {} (cooldown_until={}, remaining={}s)",
                                         cooldown_label,
                                         input_name,
@@ -338,11 +441,12 @@ impl InputWorker {
                                         cooldown_until_ts,
                                         cooldown_until_ts.saturating_sub(now_ts)
                                     );
-                                    self.scheduled_requeues.remove(&current_key);
-                                    remove_current_task = true;
-                                    skip_execution = true;
-                                } else {
-                                    clear_active_retry_state = true;
+                                        self.scheduled_requeues.remove(&current_key);
+                                        remove_current_task = true;
+                                        skip_execution = true;
+                                    } else {
+                                        clear_active_retry_state = true;
+                                    }
                                 }
                             }
 
@@ -405,6 +509,13 @@ impl InputWorker {
                     let Some(_pause_guard) = self.wait_for_update_pause_window().await else {
                         break;
                     };
+                    // A pause that landed during the wait still stops this
+                    // task: it has not run yet, so the gate parks it again.
+                    if self.gate_parked_task(&current_key, current_generation, &task_for_execution)
+                        != super::queue_view::QueuePauseGate::Run
+                    {
+                        continue;
+                    }
                     Self::process_task_static(
                         &input_name,
                         bound_ctx.as_ref(),
@@ -418,6 +529,7 @@ impl InputWorker {
 
                 match task_result {
                     Ok(task_outcome) => {
+                        self.queue_stats.record_processed();
                         if Self::is_vod_task_key(&current_key) {
                             processed_vod_count += 1;
                         } else if Self::is_series_task_key(&current_key) {
@@ -485,6 +597,7 @@ impl InputWorker {
                                     cooldown_until_ts: Some(cooldown_until_ts),
                                     last_error: Some("TMDB lookup completed without matching result".to_string()),
                                     source_last_modified: task_source_last_modified,
+                                    ignored_until_ts: None,
                                 }),
                                 updated_at_ts: now_ts.max(1),
                             };
@@ -571,6 +684,7 @@ impl InputWorker {
                     }
                     Err(e) => {
                         if Self::is_permanent_not_found_error(e.message()) {
+                            self.queue_stats.record_failed();
                             debug!(
                                 "[Task] Task failed with permanent not-found for input {}: {} (error={})",
                                 input_name,
@@ -686,6 +800,7 @@ impl InputWorker {
                             let attempts = state_after_update.attempts;
 
                             if attempts >= max_attempts {
+                                self.queue_stats.record_failed();
                                 cycle_failed_tasks = cycle_failed_tasks.saturating_add(1);
                                 cycle_last_error = Some(sanitize_sensitive_info(e.message()).into_owned());
                                 self.scheduled_requeues.remove(&current_key);
@@ -782,7 +897,7 @@ impl InputWorker {
             }
 
             if remove_current_task {
-                self.finalize_processed_task_success(&current_key, current_generation, &input_name).await;
+                self.finalize_processed_task_success(&current_key, current_generation, &input_name);
             }
 
             if apply_rate_limit {
@@ -806,15 +921,7 @@ impl InputWorker {
                 if self.cancel_token.is_cancelled() {
                     break;
                 }
-                while let Ok(key) = self.receiver.try_recv() {
-                    if self.cancel_token.is_cancelled() {
-                        break;
-                    }
-                    if let Some(snapshot) = self.load_task_snapshot(key) {
-                        next_task = Some(snapshot);
-                        break;
-                    }
-                }
+                next_task = self.prefetch_next_task();
             }
 
             let channel_has_work = next_task.is_some() || !self.receiver.is_empty();
@@ -840,36 +947,22 @@ impl InputWorker {
             }
 
             if queue_cycle_active && queue_completely_empty {
-                self.last_cycle_completed_at_ts = Some(chrono::Utc::now().timestamp());
+                if !self
+                    .flush_and_settle_cycle(
+                        &input_name,
+                        bound_ctx.as_ref(),
+                        cycle_had_changes,
+                        cycle_failed_tasks,
+                        cycle_last_error.as_ref(),
+                    )
+                    .await
+                {
+                    break;
+                }
                 queue_cycle_active = false;
                 processed_vod_count = 0;
                 processed_series_count = 0;
                 consecutive_resolve_tasks = 0;
-                if cycle_had_changes {
-                    info!("All pending metadata resolves completed for input {input_name} (with changes)");
-                    if let Some(ctx) = bound_ctx.clone() {
-                        ctx.events.emit(EventMessage::InputMetadataUpdatesCompleted(input_name.clone()));
-                    }
-                } else {
-                    debug!("All pending metadata resolves completed for input {input_name} (no changes, skipping playlist update trigger)");
-                }
-                // Reported alongside the completion rather than instead of it:
-                // a cycle can both produce changes and exhaust tasks, and
-                // suppressing the completion would also suppress the playlist
-                // update it triggers.
-                if cycle_failed_tasks > 0 {
-                    warn!(
-                        "Metadata update cycle for input {input_name} exhausted {cycle_failed_tasks} task(s) without resolving them"
-                    );
-                    if let Some(ctx) = bound_ctx.clone() {
-                        ctx.events.emit(EventMessage::InputMetadataUpdatesFailed(MetadataUpdateFailure::new(
-                            input_name.clone(),
-                            cycle_failed_tasks,
-                            cycle_had_changes,
-                            cycle_last_error.clone(),
-                        )));
-                    }
-                }
                 cycle_had_changes = false;
                 cycle_failed_tasks = 0;
                 cycle_last_error = None;
@@ -888,80 +981,167 @@ impl InputWorker {
         debug!("Metadata worker stopped for input {input_name}");
     }
 
-    async fn recv_task_fast_or_wait(
+    /// Flushes buffered results and settles a finished cycle: the
+    /// completion event fires when the cycle changed metadata, and the
+    /// failure event alongside it when tasks exhausted their retries.
+    /// Returns false when the update pause window closed through
+    /// cancellation; the caller then stops without settling.
+    pub(super) async fn flush_and_settle_cycle(
+        &mut self,
+        input_name: &str,
+        bound_ctx: Option<&BoundMetadataUpdateCtx>,
+        cycle_had_changes: bool,
+        cycle_failed_tasks: usize,
+        cycle_last_error: Option<&String>,
+    ) -> bool {
+        if !self.batch_buffer.is_empty() {
+            self.release_db_handles();
+            let Some(_pause_guard) = self.wait_for_update_pause_window().await else {
+                return false;
+            };
+            Self::flush_batch_static(input_name, bound_ctx, &mut self.batch_buffer).await;
+        }
+        self.last_cycle_completed_at_ts = Some(chrono::Utc::now().timestamp());
+        if cycle_had_changes {
+            info!("All pending metadata resolves completed for input {input_name} (with changes)");
+            if let Some(ctx) = bound_ctx {
+                ctx.events.emit(EventMessage::InputMetadataUpdatesCompleted(Arc::from(input_name)));
+            }
+        } else {
+            debug!(
+                "All pending metadata resolves completed for input {input_name} (no changes, skipping playlist update trigger)"
+            );
+        }
+        // Reported alongside the completion rather than instead of it:
+        // a cycle can both produce changes and exhaust tasks, and
+        // suppressing the completion would also suppress the playlist
+        // update it triggers.
+        if cycle_failed_tasks > 0 {
+            warn!(
+                "Metadata update cycle for input {input_name} exhausted {cycle_failed_tasks} task(s) without resolving them"
+            );
+            if let Some(ctx) = bound_ctx {
+                ctx.events.emit(EventMessage::InputMetadataUpdatesFailed(MetadataUpdateFailure::new(
+                    Arc::from(input_name),
+                    cycle_failed_tasks,
+                    cycle_had_changes,
+                    cycle_last_error.cloned(),
+                )));
+            }
+        }
+        true
+    }
+
+    /// Fills the prefetch slot. A runnable parked task wins over channel
+    /// keys, so resumed work keeps its parked-before-channel order.
+    pub(super) fn prefetch_next_task(&mut self) -> Option<(TaskKey, UpdateTask, u64)> {
+        if let Some(snapshot) = self.take_runnable_parked_task() {
+            return Some(snapshot);
+        }
+        let mut channel_open = true;
+        match self.drain_channel_park_paused(&mut channel_open) {
+            super::queue_view::ChannelDrain::Task(snapshot) => Some(snapshot),
+            super::queue_view::ChannelDrain::Cancelled | super::queue_view::ChannelDrain::Drained => None,
+        }
+    }
+
+    /// Waits for the next runnable task. Parked keys promote before new
+    /// channel keys. With nothing runnable the worker parks on a select
+    /// over the channel, the resume signal, the next scheduled requeue
+    /// deadline and shutdown; the idle timeout only ends a fully empty
+    /// queue.
+    pub(super) async fn wait_for_runnable_task(
         &mut self,
         runtime_settings: &MetadataUpdateRuntimeSettings,
     ) -> Option<(TaskKey, UpdateTask, u64)> {
-        if self.cancel_token.is_cancelled() {
-            return None;
-        }
-
-        // Fast path: drain immediate signals until we find a real pending task.
+        let mut waited_deadline_ts: Option<i64> = None;
         loop {
             if self.cancel_token.is_cancelled() {
                 return None;
             }
-            match self.receiver.try_recv() {
-                Ok(key) => {
-                    if self.cancel_token.is_cancelled() {
-                        return None;
-                    }
-                    if let Some(snapshot) = self.load_task_snapshot(key) {
-                        return Some(snapshot);
-                    }
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    return None;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    break;
-                }
+            // Register the resume signal before re-checking conditions, so
+            // a resume landing between the checks and the select still wakes.
+            let queue_pause = Arc::clone(&self.queue_pause);
+            let mut notified = queue_pause.resume_notified();
+            if self.cancel_token.is_cancelled() {
+                return None;
             }
-        }
+            if let Some(snapshot) = self.take_runnable_parked_task() {
+                return Some(snapshot);
+            }
 
-        // When idle, release read handles to avoid writer starvation.
-        self.release_db_handles();
+            // Fast path: drain immediate signals until we find a runnable
+            // task. Paused keys park directly in channel order.
+            let mut channel_open = true;
+            match self.drain_channel_park_paused(&mut channel_open) {
+                super::queue_view::ChannelDrain::Task(snapshot) => return Some(snapshot),
+                super::queue_view::ChannelDrain::Cancelled => return None,
+                super::queue_view::ChannelDrain::Drained => {}
+            }
+            if self.cancel_token.is_cancelled() {
+                return None;
+            }
+            // The drain may park a key that is runnable right away (for
+            // example after a merge changed its generation); no signal wakes
+            // the wait below for it.
+            if let Some(snapshot) = self.take_runnable_parked_task() {
+                return Some(snapshot);
+            }
 
-        loop {
+            // When idle, release read handles to avoid writer starvation.
+            self.release_db_handles();
+
+            let now_ts = chrono::Utc::now().timestamp();
+            let next_deadline_ts = self.scheduled_requeues.iter().map(|entry| *entry.value()).min();
+            // A deadline already waited for stays pending: its sender task
+            // delivers the key through the channel arm instead of spinning.
+            let mut deadline_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                match next_deadline_ts {
+                    Some(deadline_ts) if deadline_ts > now_ts && waited_deadline_ts != Some(deadline_ts) => {
+                        let delay_secs = u64::try_from(deadline_ts.saturating_sub(now_ts)).unwrap_or(u64::MAX);
+                        Box::pin(tokio::time::sleep(Duration::from_secs(delay_secs)))
+                    }
+                    _ => Box::pin(std::future::pending()),
+                };
+            let idle_secs = runtime_settings.worker_idle_timeout_secs.max(1);
+
             tokio::select! {
                 biased;
                 () = self.cancel_token.cancelled() => return None,
-                res = tokio::time::timeout(Duration::from_secs(runtime_settings.worker_idle_timeout_secs), self.receiver.recv()) => {
+                () = &mut notified => {},
+                res = self.receiver.recv(), if channel_open => {
                     match res {
-                        Ok(Some(key)) => {
+                        Some(key) => {
                             if self.cancel_token.is_cancelled() {
                                 return None;
                             }
                             if let Some(snapshot) = self.load_task_snapshot(key) {
-                                return Some(snapshot);
-                            }
-                        }
-                        Ok(None) => return None,
-                        Err(_) => {
-                            loop {
-                                if self.cancel_token.is_cancelled() {
-                                    return None;
-                                }
-                                match self.receiver.try_recv() {
-                                    Ok(key) => {
-                                        if self.cancel_token.is_cancelled() {
-                                            return None;
-                                        }
-                                        if let Some(snapshot) = self.load_task_snapshot(key) {
-                                            return Some(snapshot);
+                                match self.gate_parked_task(&snapshot.0, snapshot.2, &snapshot.1) {
+                                    super::queue_view::QueuePauseGate::Run => return Some(snapshot),
+                                    super::queue_view::QueuePauseGate::Parked
+                                    | super::queue_view::QueuePauseGate::Gone => {
+                                        match self.drain_channel_park_paused(&mut channel_open) {
+                                            super::queue_view::ChannelDrain::Task(task) => return Some(task),
+                                            super::queue_view::ChannelDrain::Cancelled => return None,
+                                            super::queue_view::ChannelDrain::Drained => {}
                                         }
                                     }
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return None,
-                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                    super::queue_view::QueuePauseGate::Cancelled => return None,
                                 }
                             }
-                            if self.pending_tasks.is_empty()
-                                && self.receiver.is_empty()
-                                && self.scheduled_requeues.is_empty()
-                            {
-                                return None;
-                            }
                         }
+                        None => return None,
+                    }
+                }
+                () = deadline_fut.as_mut() => {
+                    waited_deadline_ts = next_deadline_ts;
+                }
+                () = tokio::time::sleep(Duration::from_secs(idle_secs)) => {
+                    if self.pending_tasks.is_empty()
+                        && self.receiver.is_empty()
+                        && self.scheduled_requeues.is_empty()
+                    {
+                        return None;
                     }
                 }
             }
@@ -983,7 +1163,7 @@ impl InputWorker {
         }
     }
 
-    fn release_db_handles(&mut self) {
+    pub(super) fn release_db_handles(&mut self) {
         if !self.db_handles.is_empty() {
             self.db_handles.clear();
         }

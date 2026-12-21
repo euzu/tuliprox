@@ -1,7 +1,7 @@
 use super::{
     super::failover_group::{
         acquire_group_member, acquire_group_member_with_race, group_playback_settings, group_representative,
-        member_stream_channel, GroupSelectionFailure, GroupSelectionRequest,
+        member_open_channel, member_stream_channel, GroupSelectionFailure, GroupSelectionRequest,
     },
     support::{create_test_app_config, create_test_app_state_for_config},
 };
@@ -9,7 +9,8 @@ use crate::api::model::AppState;
 use arc_swap::ArcSwap;
 use shared::{
     model::{
-        FailoverGroupPolicy, FailoverGroupsConfig, InputType, PlaylistItemType, ReverseProxyConfigDto, StreamConfigDto,
+        AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, FailoverGroupsConfig, InputType,
+        MemberSelectorDto, PlaylistItemType, ReverseProxyConfigDto, StreamConfigDto, TargetFailoverOverridesDto,
         VirtualId, XtreamCluster,
     },
     utils::Internable,
@@ -144,6 +145,25 @@ impl SelectionEnv {
     fn slots_in_use(&self) -> usize {
         self.app_state.active_provider.active_connections().unwrap_or_default().values().sum()
     }
+
+    fn install_auto_order(&self, order: Vec<MemberSelectorDto>) {
+        let mut section = TargetFailoverOverridesDto::new(self.target.as_ref());
+        section.auto_overrides =
+            vec![AutoGroupOverrideDto { auto_key: "zdf".to_string(), order, ..AutoGroupOverrideDto::default() }];
+        let entry = Arc::new(tuliprox_core::model::TargetOverridesEntry {
+            overrides: section,
+            file: std::path::PathBuf::from("failover.yml"),
+            etag: Arc::from("etag-2"),
+            findings: Vec::new(),
+        });
+        let mut overrides = tuliprox_core::model::FailoverOverrides::default();
+        overrides.sections.insert(Arc::clone(&self.target), entry);
+        self.app_state.app_config.failover.store(Arc::new(overrides));
+    }
+}
+
+fn static_selector(input: &str, stream_id: &str) -> MemberSelectorDto {
+    ChannelMemberRefDto { input: input.to_string(), stream_id: stream_id.to_string() }.into()
 }
 
 #[tokio::test]
@@ -267,6 +287,77 @@ fn member_stream_channel_carries_member_identity() {
     assert_eq!((channel.target_id, channel.virtual_id, channel.group_virtual_id), (3, 300, Some(7)));
     assert_eq!((channel.input_name.as_ref(), channel.provider_id), ("korath", 42));
     assert_eq!(channel.url.as_ref(), env_group.members[0].url.as_ref());
+    assert_eq!(channel.title.as_ref(), "korath stream");
+}
+
+fn titled_group() -> FailoverGroupRecord {
+    let mut first = group_member("korath", "42", 42, 300);
+    first.title = "Representative".into();
+    let mut second = group_member("solis", "7", 43, 301);
+    second.title = "Selected Member".into();
+    FailoverGroupRecord {
+        group_vid: VirtualId::new(7),
+        key: "zdf".into(),
+        origin: FailoverGroupOrigin::Auto,
+        policy: FailoverGroupPolicy::Priority,
+        orphaned: Vec::new(),
+        members: vec![first, second],
+    }
+}
+
+#[test]
+fn member_stream_channel_keeps_group_title_and_carries_member_identity() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel {
+        target_id: 3,
+        virtual_id: 7,
+        title: "Group Channel".into(),
+        ..shared::model::StreamChannel::default()
+    };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    assert_eq!(channel.title.as_ref(), "Group Channel");
+    assert_eq!((channel.virtual_id, channel.group_virtual_id), (301, Some(7)));
+    assert_eq!(channel.input_name.as_ref(), "solis");
+    assert_eq!(channel.url.as_ref(), group.members[1].url.as_ref());
+}
+
+#[test]
+fn member_stream_channel_empty_base_falls_back_to_representative() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel { target_id: 3, virtual_id: 7, ..shared::model::StreamChannel::default() };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    assert_eq!(channel.title.as_ref(), "Representative");
+    assert_eq!(channel.virtual_id, 301);
+}
+
+#[test]
+fn member_stream_channel_keeps_preset_member_title_for_connect_failed_row() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel {
+        target_id: 3,
+        virtual_id: 7,
+        title: "Selected Member".into(),
+        ..shared::model::StreamChannel::default()
+    };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    assert_eq!(channel.title.as_ref(), "Selected Member");
+    assert_eq!(channel.virtual_id, 301);
+}
+
+#[test]
+fn member_open_channel_uses_member_title_and_keeps_group_channel() {
+    let group = titled_group();
+    let base = shared::model::StreamChannel {
+        target_id: 3,
+        virtual_id: 7,
+        title: "Group Channel".into(),
+        ..shared::model::StreamChannel::default()
+    };
+    let channel = member_stream_channel(&base, &group, &group.members[1]);
+    let open_channel = member_open_channel(&channel, &group.members[1]);
+    assert_eq!(open_channel.title.as_ref(), "Selected Member");
+    assert_eq!((open_channel.virtual_id, open_channel.group_virtual_id), (301, Some(7)));
+    assert_eq!(channel.title.as_ref(), "Group Channel");
 }
 
 #[tokio::test]
@@ -328,4 +419,43 @@ async fn selection_request_defaults_match_start_path() {
     assert!(req.lease.is_none() && req.exclude.is_empty() && req.demoted_inputs.is_empty() && req.prefer.is_none());
     assert!(req.allow_provider_grace && req.allow_preempt && !req.bypass_maintenance);
     assert_eq!((req.priority, req.username), (3, "viewer"));
+}
+
+#[tokio::test]
+async fn config_order_reversed_changes_selected_member_without_changing_stored_group() {
+    let env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    {
+        let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+        assert_eq!(acquired.index, 0);
+    }
+
+    env.install_auto_order(vec![static_selector("solis", "2"), static_selector("korath", "1")]);
+
+    let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+    assert_eq!(acquired.index, 1);
+    drop(acquired);
+    let stored_vids: Vec<VirtualId> = env.group.members.iter().map(|member| member.member_vid).collect();
+    assert_eq!(stored_vids, vec![VirtualId::new(100), VirtualId::new(101)]);
+    let (representative, _) = group_representative(&env.app_state, &env.group).expect("representative");
+    assert_eq!(representative.name.as_ref(), "korath");
+}
+
+#[tokio::test]
+async fn config_order_with_dynamic_selector_changes_selected_member_without_changing_stored_group() {
+    let env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    {
+        let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+        assert_eq!(acquired.index, 0);
+    }
+
+    let dynamic = MemberSelectorDto { title: Some("solis stream".to_string()), ..MemberSelectorDto::default() };
+    env.install_auto_order(vec![dynamic, static_selector("korath", "1")]);
+
+    let acquired = acquire_group_member(&env.app_state, env.request(&[], true)).await.expect("acquired");
+    assert_eq!(acquired.index, 1);
+    drop(acquired);
+    let stored_vids: Vec<VirtualId> = env.group.members.iter().map(|member| member.member_vid).collect();
+    assert_eq!(stored_vids, vec![VirtualId::new(100), VirtualId::new(101)]);
+    let (representative, _) = group_representative(&env.app_state, &env.group).expect("representative");
+    assert_eq!(representative.name.as_ref(), "korath");
 }

@@ -546,6 +546,9 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
             (ProtocolMessage::PluginImportProgressResponse(progress), "Plugin import progress event")
         }
         EventMessage::JobChanged(event) => (ProtocolMessage::JobChangedResponse(unwrap_or_clone(event)), "Job changed event"),
+        EventMessage::MetadataQueueChanged(counts) => {
+            (ProtocolMessage::MetadataQueueChangedResponse(counts), "Metadata queue changed event")
+        }
 
         // Handled by `handle_event_message`, not translatable here:
         // `RecordingChanged` needs a per-session snapshot re-fetch, and the
@@ -1099,6 +1102,13 @@ mod tests {
             )),
             crate::api::model::sample_job_changed_event(),
             EventMessage::JobAlert(crate::api::model::sample_job_alert()),
+            EventMessage::MetadataQueueChanged(shared::model::MetadataQueueCountsDto {
+                pending_total: 2,
+                pending_by_kind: vec![shared::model::MetadataQueueKindCountDto {
+                    entry_type: shared::model::MetadataQueueKindDto::ResolveVod,
+                    count: 2,
+                }],
+            }),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples
@@ -1616,6 +1626,45 @@ mod tests {
             ProtocolHandlerMemory { permissions: Permission::SystemRead.into(), ..ProtocolHandlerMemory::default() };
         mem.role = UserRole::User;
         assert!(!websocket_can_receive_runtime_events(&mem, &event));
+    }
+
+    #[test]
+    fn websocket_metadata_queue_event_needs_playlist_read_and_maps_counts() {
+        use shared::model::{EventKind, MetadataQueueCountsDto, MetadataQueueKindCountDto, MetadataQueueKindDto};
+        let counts = MetadataQueueCountsDto {
+            pending_total: 3,
+            pending_by_kind: vec![MetadataQueueKindCountDto { entry_type: MetadataQueueKindDto::ProbeLive, count: 3 }],
+        };
+        let event = EventMessage::MetadataQueueChanged(counts.clone());
+        assert_eq!(event.kind(), EventKind::MetadataQueueChanged);
+        assert_eq!(event.required_permission(), Permission::PlaylistRead);
+        assert_eq!(EventKind::from_wire_name("metadata.queue.changed"), Some(EventKind::MetadataQueueChanged));
+
+        let reader = ProtocolHandlerMemory {
+            permissions: Permission::PlaylistRead.into(),
+            role: UserRole::User,
+            ..ProtocolHandlerMemory::default()
+        };
+        assert!(websocket_can_receive_runtime_events(&reader, &event));
+        let system_only = ProtocolHandlerMemory {
+            permissions: Permission::SystemRead.into(),
+            role: UserRole::User,
+            ..ProtocolHandlerMemory::default()
+        };
+        assert!(!websocket_can_receive_runtime_events(&system_only, &event));
+        let write_only = ProtocolHandlerMemory {
+            permissions: Permission::PlaylistWrite.into(),
+            role: UserRole::User,
+            ..ProtocolHandlerMemory::default()
+        };
+        assert!(!websocket_can_receive_runtime_events(&write_only, &event));
+
+        let mapped = to_protocol_message(event).expect("metadata queue event is wire mapped");
+        assert_eq!(mapped.1, "Metadata queue changed event");
+        let ProtocolMessage::MetadataQueueChangedResponse(wire_counts) = mapped.0 else {
+            panic!("expected metadata queue counts frame");
+        };
+        assert_eq!(wire_counts, counts);
     }
 
     #[test]

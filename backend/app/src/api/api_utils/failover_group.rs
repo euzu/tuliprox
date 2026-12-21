@@ -12,8 +12,9 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures::StreamExt;
 use shared::model::{
-    FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig, M3uPlaylistItem, PlaylistItemType,
-    StreamChannel, UserConnectionPermission, VirtualId, XtreamCluster, XtreamPlaylistItem,
+    FailoverGroupOrigin, FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig, M3uPlaylistItem,
+    MemberSelectorDto, PlaylistItemType, StreamChannel, UserConnectionPermission, VirtualId, XtreamCluster,
+    XtreamPlaylistItem,
 };
 use std::{borrow::Cow, collections::VecDeque, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Notify;
@@ -26,7 +27,9 @@ use tuliprox_repository::{
 pub(crate) use tuliprox_session::failover_group::{member_key, CircuitAdmission, CircuitView, SelectionMode};
 use tuliprox_session::{
     active_provider_manager::{CapacityTier, ConnectionKind, ManagedProviderHandle, PlaybackLeaseRef},
-    failover_group::{rank_members, FailureClass, HalfOpenGuard, MemberHealthIndex, RankedCandidate},
+    failover_group::{
+        effective_order_positions, rank_members, FailureClass, HalfOpenGuard, MemberHealthIndex, RankedCandidate,
+    },
     stream_options::StreamOptions,
 };
 
@@ -303,8 +306,16 @@ async fn select_member_loop<F: FnOnce(&Arc<AppState>)>(
     after_probe: Option<F>,
 ) -> Result<AcquiredMember, GroupSelectionFailure> {
     let now = std::time::Instant::now();
-    let mut ranked =
-        rank_members(req.target_name, &req.group.members, req.policy, &app_state.member_health, &req.mode, now);
+    let order_positions = effective_group_positions(app_state, req.target_name, req.group);
+    let mut ranked = rank_members(
+        req.target_name,
+        &req.group.members,
+        &order_positions,
+        req.policy,
+        &app_state.member_health,
+        &req.mode,
+        now,
+    );
 
     ranked.retain(|c| !req.exclude.contains(&c.index));
     if ranked.is_empty() {
@@ -517,6 +528,37 @@ pub(crate) fn record_member_success(health: &MemberHealthIndex, member: &GroupMe
     }
 }
 
+/// Effective member positions of `group` under the applied failover config of `target_name`.
+/// Empty when the config holds no order for the group; ranking then falls back to the stored index.
+/// The stored record and the published playlist item stay unchanged until the next playlist update.
+pub(crate) fn effective_group_positions(
+    app_state: &AppState,
+    target_name: &str,
+    group: &FailoverGroupRecord,
+) -> Vec<usize> {
+    let Some(section) = app_state.app_config.failover_section(target_name) else {
+        return Vec::new();
+    };
+    let selectors: &[MemberSelectorDto] = match group.origin {
+        FailoverGroupOrigin::Manual => section
+            .overrides
+            .groups
+            .iter()
+            .find(|candidate| candidate.id == group.key.as_ref())
+            .map_or(&[], |candidate| candidate.members.as_slice()),
+        FailoverGroupOrigin::Auto | FailoverGroupOrigin::AutoEdited => section
+            .overrides
+            .auto_overrides
+            .iter()
+            .find(|candidate| candidate.auto_key == group.key.as_ref())
+            .map_or(&[], |candidate| candidate.order.as_slice()),
+    };
+    if selectors.is_empty() {
+        return Vec::new();
+    }
+    effective_order_positions(&group.members, selectors, group.origin)
+}
+
 /// Selection settings of `target`, defaults when the target has no `failover_groups` block.
 /// The `config.yml` failover group settings with the overrides of `target`.
 pub(crate) fn group_playback_settings(app_state: &AppState, target: &ConfigTarget) -> FailoverGroupPlayback {
@@ -532,9 +574,11 @@ pub(crate) fn archive_member_order(
     start_ts: i64,
 ) -> Vec<usize> {
     let now_ts = chrono::Utc::now().timestamp();
+    let order_positions = effective_group_positions(app_state, target.name.as_str(), group);
     let ranked = rank_members(
         target.name.as_str(),
         &group.members,
+        &order_positions,
         group.policy,
         &app_state.member_health,
         &SelectionMode::Archive { start_ts, now_ts },
@@ -557,6 +601,8 @@ pub(crate) fn group_representative<'a>(
 }
 
 /// The client channel of a group playback carrying the identity of `member`.
+/// A non-empty base title stays the group channel title; an empty one falls back to the
+/// first stored member, not to `member`.
 pub(crate) fn member_stream_channel(
     base: &StreamChannel,
     group: &FailoverGroupRecord,
@@ -568,10 +614,21 @@ pub(crate) fn member_stream_channel(
     channel.input_name = Arc::clone(&member.input_name);
     channel.item_type = member.item_type;
     channel.cluster = member.cluster;
-    channel.title = Arc::clone(&member.title);
+    if channel.title.is_empty() {
+        channel.title =
+            group.members.first().map_or_else(|| Arc::clone(&member.title), |first| Arc::clone(&first.title));
+    }
     channel.url = Arc::clone(&member.url);
     channel.provider_id = member.provider_id;
     channel
+}
+
+/// Channel for the provider open of `member`: the member title goes to the provider-open
+/// failure history row, while the returned group channel keeps the group title.
+pub(crate) fn member_open_channel(channel: &StreamChannel, member: &GroupMember) -> StreamChannel {
+    let mut open_channel = channel.clone();
+    open_channel.title = Arc::clone(&member.title);
+    open_channel
 }
 
 pub(crate) const PROBE_MIN_BYTES: usize = 3 * tuliprox_mpegts::packet::TS_PACKET_SIZE;
@@ -877,6 +934,7 @@ pub(crate) async fn open_group_member(
         return Err(fail(FailureClass::Stream, half_open));
     };
     let channel = member_stream_channel(req.base_channel, req.group, &member);
+    let open_channel = member_open_channel(&channel, &member);
     // Group selection acquired a slot of one account of the member's input lineup.
     let allocated = handle
         .handle()
@@ -897,7 +955,7 @@ pub(crate) async fn open_group_member(
         req,
         &input,
         &member,
-        &channel,
+        &open_channel,
         url.as_ref(),
         &allocated,
         Some(handle),
@@ -924,7 +982,8 @@ pub(crate) async fn open_group_member(
             )
             .await;
             if let Some((_, fresh)) = fresh.filter(|(_, fresh)| fresh.as_str() != url.as_ref()) {
-                match open_member_details(req, &input, &member, &channel, &fresh, &allocated, None, open_deadline).await
+                match open_member_details(req, &input, &member, &open_channel, &fresh, &allocated, None, open_deadline)
+                    .await
                 {
                     Ok(retried) => {
                         details = retried;

@@ -22,11 +22,13 @@ tuliprox-repository = { workspace = true }
 tuliprox-session = { workspace = true }
 tuliprox-plugins = { workspace = true, optional = true }
 arc-swap.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 fastrand.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+regex.workspace = true
 reqwest = { workspace = true, features = ["default", "json", "stream", "rustls", "socks", "form", "query"] }
 serde.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time", "macros", "sync"] }

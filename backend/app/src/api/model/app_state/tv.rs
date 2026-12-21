@@ -312,6 +312,9 @@ pub struct TvTsGuard {
     runtime: Arc<dyn TvRuntime>,
     session_token: String,
     session_owner: Option<(Arc<AppState>, String, std::net::SocketAddr, Option<tuliprox_session::SessionIdentity>)>,
+    /// Runtime captured at creation, so the release still runs when the
+    /// listener drops on a plain thread outside any runtime.
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for TvTsGuard {
@@ -320,7 +323,8 @@ impl Drop for TvTsGuard {
         let runtime = Arc::clone(&self.runtime);
         let session_token = self.session_token.clone();
         let session_owner = self.session_owner.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 runtime.ts_unsubscribe().await;
                 let should_terminate = match channel.upgrade() {
@@ -344,6 +348,7 @@ struct JoinGuard {
     channel: std::sync::Weak<TvChannel>,
     runtime: Arc<dyn TvRuntime>,
     armed: bool,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for JoinGuard {
@@ -353,7 +358,8 @@ impl Drop for JoinGuard {
         }
         let channel = self.channel.clone();
         let runtime = Arc::clone(&self.runtime);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 if let Some(channel) = channel.upgrade() {
                     let inner = channel.inner.lock().await;
@@ -374,6 +380,7 @@ struct FreshViewerGuard {
     channel: std::sync::Weak<TvChannel>,
     session_token: String,
     armed: bool,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for FreshViewerGuard {
@@ -383,7 +390,8 @@ impl Drop for FreshViewerGuard {
         }
         let channel = self.channel.clone();
         let session_token = self.session_token.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 if let Some(channel) = channel.upgrade() {
                     channel.leave_viewer(&session_token).await;
@@ -404,6 +412,7 @@ struct TsJoinGuard {
     session_token: String,
     subscribed: bool,
     armed: bool,
+    handle: Option<tokio::runtime::Handle>,
 }
 
 impl Drop for TsJoinGuard {
@@ -415,7 +424,8 @@ impl Drop for TsJoinGuard {
         let runtime = self.runtime.clone();
         let session_token = self.session_token.clone();
         let subscribed = self.subscribed;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = self.handle.clone().or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
             handle.spawn(async move {
                 if subscribed {
                     if let Some(runtime) = runtime {
@@ -945,7 +955,7 @@ pub struct TvChannel {
 }
 
 impl TvChannel {
-    fn new(id: String, input_name: Arc<str>, channel: TvChannelConfig) -> Self {
+    fn new(id: String, input_name: Arc<str>, channel: TvChannelConfig, directories: Vec<String>) -> Self {
         Self {
             id,
             input_name,
@@ -984,7 +994,7 @@ impl TvChannel {
                 ts_validation_gate: None,
                 stopped: false,
                 storage_dir: String::new(),
-                directories: Vec::new(),
+                directories,
                 viewers: HashMap::new(),
                 ts_holders: HashMap::new(),
             }),
@@ -1171,6 +1181,10 @@ struct TvWatchFacts<'a> {
     /// fetch. A bump since then (restart or config change) fences
     /// this watch's catalog out of the shared state.
     config_generation: u64,
+    /// Directory selection of the input the catalog came from. A
+    /// commit whose selection differs from the recorded one is
+    /// stale and installs nothing.
+    directories: Vec<String>,
     limiter: TranscodeLimiter,
     storage_dir: &'a str,
     session_token: &'a str,
@@ -1232,6 +1246,7 @@ impl TvChannel {
         videos: &Arc<HashMap<String, TvVideoInfo>>,
         force: bool,
         expected_generation: u64,
+        expected_directories: &[String],
     ) -> Option<(String, u64, Option<u64>)> {
         let (channel, shared_schedule, previous, generation) = {
             let inner = self.inner.lock().await;
@@ -1242,7 +1257,7 @@ impl TvChannel {
             // fenced this snapshot out: it must not overwrite the
             // shared videos, publish facts, or consume a pending
             // edit. Serve the position of the installed playout.
-            if inner.config_generation != expected_generation {
+            if inner.config_generation != expected_generation || inner.directories != expected_directories {
                 return playout_position(inner.playout.as_ref());
             }
             {
@@ -1284,7 +1299,7 @@ impl TvChannel {
             // older config never overwrites the facts a newer
             // build installed.
             let inner = self.inner.lock().await;
-            if inner.stopped || inner.config_generation != generation {
+            if inner.stopped || inner.config_generation != generation || inner.directories != expected_directories {
                 return playout_position(inner.playout.as_ref());
             }
             let mut slot = shared_schedule.write().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1309,7 +1324,7 @@ impl TvChannel {
             if inner.stopped {
                 return None;
             }
-            if inner.config_generation != generation {
+            if inner.config_generation != generation || inner.directories != expected_directories {
                 return playout_position(inner.playout.as_ref());
             }
             inner.pending_playout = false;
@@ -1393,6 +1408,10 @@ impl TvChannel {
     /// a later ensure rejects catalog data fetched before a bump.
     async fn config_generation_snapshot(&self) -> u64 { self.inner.lock().await.config_generation }
 
+    /// Directory selection recorded for the channel, as of the
+    /// last sync.
+    async fn recorded_directories(&self) -> Vec<String> { self.inner.lock().await.directories.clone() }
+
     async fn current_runtime(&self) -> Option<Arc<dyn TvRuntime>> { self.inner.lock().await.runtime.clone() }
 
     /// The shared origin of the current runtime, when one exists.
@@ -1414,7 +1433,9 @@ impl TvChannel {
         let expired: Vec<String> = inner
             .viewers
             .iter()
-            .filter(|(_, viewer)| viewer.pending_ts == 0 && viewer.last_seen.elapsed() >= ttl)
+            .filter(|(token, viewer)| {
+                viewer.pending_ts == 0 && !inner.ts_holders.contains_key(*token) && viewer.last_seen.elapsed() >= ttl
+            })
             .map(|(token, _)| token.clone())
             .collect();
         for token in &expired {
@@ -1449,6 +1470,11 @@ impl TvChannel {
             inner.viewers.get(session_token).map(|viewer| (viewer.last_seen, viewer.pending_ts))?;
         if pending_ts > 0 {
             // A TS join still in startup owns the subscription:
+            // wake again after the TTL instead of expiring under it.
+            return Some(ttl);
+        }
+        if inner.ts_holders.contains_key(session_token) {
+            // An open TS response owns the viewer until it drops:
             // wake again after the TTL instead of expiring under it.
             return Some(ttl);
         }
@@ -1606,7 +1632,12 @@ impl TvChannel {
             }
         }
         let joined = self.subscribe_current(runtime, candidate_id, offset_ms, start_utc_ms).await?;
-        let mut guard = JoinGuard { channel: Arc::downgrade(self), runtime: Arc::clone(&joined), armed: true };
+        let mut guard = JoinGuard {
+            channel: Arc::downgrade(self),
+            runtime: Arc::clone(&joined),
+            armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        };
         let already_joined = {
             let mut inner = self.inner.lock().await;
             if inner.stopped {
@@ -1793,8 +1824,16 @@ impl TvChannel {
             (inner.pending_playout, inner.storage_dir.clone())
         };
         let (force, placement_dir) = force;
-        let position =
-            self.ensure_playout(&placement_dir, facts.entries, &facts.videos, force, facts.config_generation).await;
+        let position = self
+            .ensure_playout(
+                &placement_dir,
+                facts.entries,
+                &facts.videos,
+                force,
+                facts.config_generation,
+                &facts.directories,
+            )
+            .await;
         let Some((candidate_id, offset_ms, start_utc_ms)) = position else {
             return Err(TvWatchError::Unavailable("tv playout unavailable".to_string()));
         };
@@ -1889,6 +1928,7 @@ impl TvChannel {
             channel: Arc::downgrade(self),
             session_token: facts.session_token.to_string(),
             armed: inserted,
+            handle: tokio::runtime::Handle::try_current().ok(),
         };
 
         // The origin of the current runtime: a boundary rebuild may
@@ -2129,6 +2169,7 @@ impl TvChannel {
             session_token: facts.session_token.to_string(),
             subscribed: false,
             armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
         };
         let mut target =
             self.ts_subscribe_joined(&mut guard, joined, &candidate_id, offset_ms, facts.session_token).await?;
@@ -2194,6 +2235,7 @@ impl TvChannel {
                 runtime: target,
                 session_token: facts.session_token.to_string(),
                 session_owner: None,
+                handle: tokio::runtime::Handle::try_current().ok(),
             },
             last_session_touch: tokio::time::Instant::now(),
         })
@@ -2232,10 +2274,13 @@ impl TvChannel {
         let Some(input) = state.app_config.get_input_by_name(&self.input_name) else {
             return;
         };
-        let (entries, videos) = state.tv.catalog_with_videos(&state, &input).await;
+        // The fence compares the recorded selection against the
+        // selection the catalog was loaded under, never against a
+        // snapshot from before the load.
+        let (entries, videos, directories) = state.tv.catalog_with_videos(&state, &input).await;
         let facts = self.resolve_schedule_facts(&channel, &entries);
         let inner = self.inner.lock().await;
-        if inner.stopped || inner.config_generation != generation {
+        if inner.stopped || inner.config_generation != generation || inner.directories != directories {
             return;
         }
         {
@@ -2462,8 +2507,10 @@ impl TvChannel {
         videos: &Arc<HashMap<String, TvVideoInfo>>,
         now: u64,
         expected_generation: u64,
+        expected_directories: &[String],
     ) -> TvChannelStatusDto {
-        let _ = self.ensure_playout(storage_dir, entries, videos, false, expected_generation).await;
+        let _ =
+            self.ensure_playout(storage_dir, entries, videos, false, expected_generation, expected_directories).await;
         let (name, number, logo, viewers, pending_rebuild, runtime, now_playing) = {
             let inner = self.inner.lock().await;
             // Re-read clock after ensure_playout so a freshly built playout is not 1ms ahead of `now`.
@@ -2535,6 +2582,7 @@ impl TvChannel {
         offset: usize,
         limit: usize,
         expected_generation: u64,
+        expected_directories: &[String],
     ) -> TvChannelGuidePageDto {
         self.guide_page_anchored(
             storage_dir,
@@ -2547,6 +2595,7 @@ impl TvChannel {
             None,
             None,
             expected_generation,
+            expected_directories,
         )
         .await
     }
@@ -2566,8 +2615,10 @@ impl TvChannel {
         anchor_utc_ms: Option<u64>,
         since_utc_ms: Option<u64>,
         expected_generation: u64,
+        expected_directories: &[String],
     ) -> TvChannelGuidePageDto {
-        let _ = self.ensure_playout(storage_dir, entries, videos, false, expected_generation).await;
+        let _ =
+            self.ensure_playout(storage_dir, entries, videos, false, expected_generation, expected_directories).await;
         let (live_now, channel_name, time_zone, all_items) = {
             let inner = self.inner.lock().await;
             let live_now = now.max(now_ms());
@@ -2604,6 +2655,7 @@ impl TvChannel {
         videos: &Arc<HashMap<String, TvVideoInfo>>,
         limiter: TranscodeLimiter,
         expected_generation: u64,
+        expected_directories: &[String],
     ) -> Result<(), TvWatchError> {
         let generation = {
             let mut inner = self.inner.lock().await;
@@ -2613,7 +2665,7 @@ impl TvChannel {
             // A restart or config change since the catalog fetch
             // superseded this snapshot: installing it would undo
             // the newer rebuild, so report success without acting.
-            if inner.config_generation != expected_generation {
+            if inner.config_generation != expected_generation || inner.directories != expected_directories {
                 return Ok(());
             }
             inner.limiter = Some(limiter.clone());
@@ -2623,7 +2675,7 @@ impl TvChannel {
             inner.config_generation = inner.config_generation.saturating_add(1);
             inner.config_generation
         };
-        let position = self.ensure_playout(storage_dir, entries, videos, true, generation).await;
+        let position = self.ensure_playout(storage_dir, entries, videos, true, generation, expected_directories).await;
         // Hold the gate from the swap until the fresh runtime
         // started, like the boundary handoff. The owned guard
         // moves into the detached handoff below, so cancelling
@@ -2639,7 +2691,7 @@ impl TvChannel {
             // fenced, so swapping now would undo the newer
             // state. Report success without acting, like the
             // entry fence above.
-            if inner.config_generation != generation {
+            if inner.config_generation != generation || inner.directories != expected_directories {
                 return Ok(());
             }
             inner.pending_rebuild = false;
@@ -2739,7 +2791,11 @@ fn tv_permits(config: &Config) -> usize {
     )
 }
 
-type CatalogVideos = (Arc<Vec<TvCatalogEntry>>, Arc<HashMap<String, TvVideoInfo>>);
+/// One catalog snapshot: entries, their video map, and the
+/// directory selection the snapshot was loaded under. Callers
+/// fence installs against that selection, so a reload under a
+/// changed selection never installs under the previous one.
+type CatalogVideos = (Arc<Vec<TvCatalogEntry>>, Arc<HashMap<String, TvVideoInfo>>, Vec<String>);
 
 /// Cache identity of one catalog snapshot: the input name plus
 /// its directory selection. A selection change under the same
@@ -2828,7 +2884,7 @@ impl TvRegistry {
                 let cached = self.catalogs.lock().await;
                 if let Some((at, entries, videos)) = cached.get(&key) {
                     if at.elapsed() < CATALOG_TTL {
-                        return (Arc::clone(entries), Arc::clone(videos));
+                        return (Arc::clone(entries), Arc::clone(videos), key.1.clone());
                     }
                 }
             }
@@ -2836,8 +2892,9 @@ impl TvRegistry {
             let loaded = load_tv_catalog(&state.app_config, effective).await.unwrap_or_default();
             let entries = Arc::new(loaded);
             let videos = Arc::new(video_infos(&entries));
+            let directories = key.1.clone();
             if self.store_catalog_if_current(generation, key, Arc::clone(&entries), Arc::clone(&videos)).await {
-                return (entries, videos);
+                return (entries, videos, directories);
             }
             // The scan lost its generation fence, so the input
             // selection may have changed under it: reload the
@@ -2993,7 +3050,7 @@ impl TvRegistry {
                     channels = self.channels.lock().await;
                 }
                 None => {
-                    channels.insert(id.clone(), Arc::new(TvChannel::new(id, input_name, config)));
+                    channels.insert(id.clone(), Arc::new(TvChannel::new(id, input_name, config, directories)));
                 }
             }
         }
@@ -3013,9 +3070,9 @@ impl TvRegistry {
     ) -> Result<String, TvWatchError> {
         let channel = self.channel(channel_id).await.ok_or(TvWatchError::UnknownChannel)?;
         let input_name = Arc::clone(channel.input_name());
-        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
         let config_generation = channel.config_generation_snapshot().await;
-        let (entries, videos) = self.catalog_with_videos(state, &input).await;
+        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
+        let (entries, videos, directories) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
         let storage_dir = self.placement_storage_dir(state).await;
         channel
@@ -3025,6 +3082,7 @@ impl TvRegistry {
                     entries: &entries,
                     videos,
                     config_generation,
+                    directories,
                     limiter,
                     storage_dir: &storage_dir,
                     session_token,
@@ -3048,9 +3106,9 @@ impl TvRegistry {
     ) -> Result<TvTsListener, TvWatchError> {
         let channel = self.channel(channel_id).await.ok_or(TvWatchError::UnknownChannel)?;
         let input_name = Arc::clone(channel.input_name());
-        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
         let config_generation = channel.config_generation_snapshot().await;
-        let (entries, videos) = self.catalog_with_videos(state, &input).await;
+        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
+        let (entries, videos, directories) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
         let storage_dir = self.placement_storage_dir(state).await;
         channel
@@ -3058,6 +3116,7 @@ impl TvRegistry {
                 entries: &entries,
                 videos,
                 config_generation,
+                directories,
                 limiter,
                 storage_dir: &storage_dir,
                 session_token,
@@ -3075,22 +3134,34 @@ impl TvRegistry {
         };
         let storage_dir = self.placement_storage_dir(state).await;
         let now = now_ms();
-        let mut catalogs: HashMap<String, CatalogVideos> = HashMap::new();
+        let mut catalogs: HashMap<String, (CatalogVideos, Arc<Vec<String>>)> = HashMap::new();
         let mut statuses = Vec::with_capacity(channels.len());
         for channel in channels {
             let input_name = channel.input_name().to_string();
             let config_generation = channel.config_generation_snapshot().await;
-            let (entries, videos) = if let Some(cached) = catalogs.get(&input_name) {
-                (Arc::clone(&cached.0), Arc::clone(&cached.1))
+            let (entries, videos, directories) = if let Some(cached) = catalogs.get(&input_name) {
+                (Arc::clone(&cached.0 .0), Arc::clone(&cached.0 .1), Arc::clone(&cached.1))
             } else {
                 let loaded = match state.app_config.get_input_by_name(&Arc::from(input_name.as_str())) {
-                    Some(input) => self.catalog_with_videos(state, &input).await,
-                    None => (Arc::new(Vec::new()), Arc::new(HashMap::new())),
+                    Some(input) => {
+                        let loaded = self.catalog_with_videos(state, &input).await;
+                        let directories = Arc::new(loaded.2.clone());
+                        (loaded, directories)
+                    }
+                    None => (
+                        (Arc::new(Vec::new()), Arc::new(HashMap::new()), Vec::new()),
+                        Arc::new(channel.recorded_directories().await),
+                    ),
                 };
-                catalogs.insert(input_name, (Arc::clone(&loaded.0), Arc::clone(&loaded.1)));
-                loaded
+                catalogs.insert(
+                    input_name,
+                    ((Arc::clone(&loaded.0 .0), Arc::clone(&loaded.0 .1), loaded.0 .2.clone()), Arc::clone(&loaded.1)),
+                );
+                (loaded.0 .0, loaded.0 .1, loaded.1)
             };
-            statuses.push(channel.status_snapshot(&storage_dir, &entries, &videos, now, config_generation).await);
+            statuses.push(
+                channel.status_snapshot(&storage_dir, &entries, &videos, now, config_generation, &directories).await,
+            );
         }
         statuses.sort_by(|a, b| {
             a.number
@@ -3117,9 +3188,12 @@ impl TvRegistry {
         let channel = self.channel(channel_id).await?;
         let input_name = Arc::clone(channel.input_name());
         let config_generation = channel.config_generation_snapshot().await;
-        let (entries, videos) = match state.app_config.get_input_by_name(&input_name) {
-            Some(input) => self.catalog_with_videos(state, &input).await,
-            None => (Arc::new(Vec::new()), Arc::new(HashMap::new())),
+        let (entries, videos, directories) = match state.app_config.get_input_by_name(&input_name) {
+            Some(input) => {
+                let loaded = self.catalog_with_videos(state, &input).await;
+                (loaded.0, loaded.1, loaded.2)
+            }
+            None => (Arc::new(Vec::new()), Arc::new(HashMap::new()), channel.recorded_directories().await),
         };
         let storage_dir = self.placement_storage_dir(state).await;
         Some(
@@ -3135,6 +3209,7 @@ impl TvRegistry {
                     anchor_utc_ms,
                     since_utc_ms,
                     config_generation,
+                    &directories,
                 )
                 .await,
         )
@@ -3144,13 +3219,13 @@ impl TvRegistry {
     pub async fn restart_channel(&self, state: &AppState, channel_id: &str) -> Result<(), TvWatchError> {
         let channel = self.channel(channel_id).await.ok_or(TvWatchError::UnknownChannel)?;
         let input_name = Arc::clone(channel.input_name());
-        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
         let config_generation = channel.config_generation_snapshot().await;
+        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
         self.invalidate_catalogs().await;
-        let (entries, videos) = self.catalog_with_videos(state, &input).await;
+        let (entries, videos, directories) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
         let storage_dir = self.placement_storage_dir(state).await;
-        channel.restart(&storage_dir, &entries, &videos, limiter, config_generation).await
+        channel.restart(&storage_dir, &entries, &videos, limiter, config_generation, &directories).await
     }
 
     /// Opens an admin preview HLS playlist for a channel without requiring a
@@ -3168,9 +3243,9 @@ impl TvRegistry {
     ) -> Result<String, TvWatchError> {
         let channel = self.channel(channel_id).await.ok_or(TvWatchError::UnknownChannel)?;
         let input_name = Arc::clone(channel.input_name());
-        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
         let config_generation = channel.config_generation_snapshot().await;
-        let (entries, videos) = self.catalog_with_videos(state, &input).await;
+        let input = state.app_config.get_input_by_name(&input_name).ok_or(TvWatchError::UnknownChannel)?;
+        let (entries, videos, directories) = self.catalog_with_videos(state, &input).await;
         let limiter = self.limiter().await;
         let storage_dir = self.placement_storage_dir(state).await;
         channel
@@ -3179,6 +3254,7 @@ impl TvRegistry {
                     entries: &entries,
                     videos,
                     config_generation,
+                    directories,
                     limiter,
                     storage_dir: &storage_dir,
                     session_token,
@@ -3686,7 +3762,7 @@ impl TvRegistry {
         channel: TvChannelConfig,
         instances: &Arc<FakeTvInstances>,
     ) -> Arc<TvChannel> {
-        let entry = TvChannel::new(channel_id.to_string(), Arc::from(input_name), channel);
+        let entry = TvChannel::new(channel_id.to_string(), Arc::from(input_name), channel, Vec::new());
         entry.inner.lock().await.builder = Some(instances.builder());
         let entry = Arc::new(entry);
         self.channels.lock().await.insert(channel_id.to_string(), Arc::clone(&entry));
@@ -3782,6 +3858,7 @@ mod tests {
     ) -> TvWatchFacts<'a> {
         TvWatchFacts {
             config_generation: 0,
+            directories: Vec::new(),
             entries,
             videos: Arc::new(video_infos(entries)),
             limiter: TranscodeLimiter::new(4),
@@ -3805,6 +3882,7 @@ mod tests {
     ) -> TvWatchFacts<'a> {
         let mut facts = facts(entries, storage, token, ttl, wait);
         facts.config_generation = channel.config_generation_snapshot().await;
+        facts.directories = channel.recorded_directories().await;
         facts
     }
 
@@ -3841,6 +3919,7 @@ mod tests {
                 0,
                 limit,
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await
             .items
@@ -3884,6 +3963,7 @@ mod tests {
                     &state,
                     &TvWatchFacts {
                         config_generation: 0,
+                        directories: Vec::new(),
                         entries: &entries,
                         videos: Arc::new(video_infos(&entries)),
                         limiter: TranscodeLimiter::new(4),
@@ -3934,6 +4014,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &entries,
                     videos: Arc::new(video_infos(&entries)),
                     limiter: TranscodeLimiter::new(4),
@@ -3975,6 +4056,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &[],
                     videos: Arc::new(video_infos(&[])),
                     limiter: TranscodeLimiter::new(4),
@@ -4011,6 +4093,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &entries,
                     videos: Arc::new(video_infos(&entries)),
                     limiter: TranscodeLimiter::new(0),
@@ -4044,7 +4127,8 @@ mod tests {
             ts_subscribe_gate: None,
             panic_on_stop: std::sync::atomic::AtomicBool::new(false),
         });
-        let saturated_channel = TvChannel::new("test-tv::Full".to_string(), Arc::from("test-tv"), flood_channel());
+        let saturated_channel =
+            TvChannel::new("test-tv::Full".to_string(), Arc::from("test-tv"), flood_channel(), Vec::new());
         saturated_channel.inner.lock().await.builder =
             Some(Arc::new(move |_channel, _playout, _limiter| Arc::clone(&runtime)));
         let saturated_channel = Arc::new(saturated_channel);
@@ -4053,6 +4137,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &entries,
                     videos: Arc::new(video_infos(&entries)),
                     limiter: TranscodeLimiter::new(4),
@@ -4089,6 +4174,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &entries,
                     videos: Arc::new(video_infos(&entries)),
                     limiter: TranscodeLimiter::new(4),
@@ -4126,6 +4212,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &entries,
                     videos: Arc::new(video_infos(&entries)),
                     limiter: TranscodeLimiter::new(4),
@@ -4294,6 +4381,26 @@ mod tests {
         assert_eq!(inner.directories, vec!["/media/b".to_string()]);
     }
 
+    #[tokio::test]
+    async fn new_channel_starts_with_desired_directories() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = test_state(temp.path());
+        state.app_config.sources.store(sources_with_dirs(&["/media/a"]));
+        state.tv.sync(&state).await;
+        let channel = state.tv.channel("test-tv::Prime").await.expect("channel registered");
+        {
+            let inner = channel.inner.lock().await;
+            assert_eq!(inner.directories, vec!["/media/a".to_string()], "a new channel records its desired selection");
+            assert_eq!(inner.config_generation, 0, "registration alone does not bump the generation");
+        }
+        state.app_config.sources.store(sources_with_dirs(&[]));
+        state.tv.sync(&state).await;
+        let inner = channel.inner.lock().await;
+        assert_eq!(inner.config_generation, 1, "clearing the selection fences older builds");
+        assert!(inner.pending_playout, "clearing the selection invalidates the playout");
+        assert_eq!(inner.directories, Vec::<String>::new());
+    }
+
     #[test]
     fn origin_dir_is_under_only_the_exact_storage_root() {
         let dir = Path::new("/data").join("channels").join("tv").join("test-tv%3A%3APrime");
@@ -4325,6 +4432,7 @@ mod tests {
                     &state,
                     &TvWatchFacts {
                         config_generation: 0,
+                        directories: Vec::new(),
                         entries: &entries,
                         videos: Arc::new(video_infos(&entries)),
                         limiter: TranscodeLimiter::new(4),
@@ -4365,11 +4473,13 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 TranscodeLimiter::new(4),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await
             .unwrap();
         let facts = TvWatchFacts {
             config_generation: 0,
+            directories: Vec::new(),
             entries: &entries,
             videos: Arc::new(video_infos(&entries)),
             limiter: TranscodeLimiter::new(4),
@@ -4401,11 +4511,13 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 TranscodeLimiter::new(4),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await
             .unwrap();
         let facts = TvWatchFacts {
             config_generation: 0,
+            directories: Vec::new(),
             entries: &entries,
             videos: Arc::new(video_infos(&entries)),
             limiter: TranscodeLimiter::new(4),
@@ -4447,6 +4559,7 @@ mod tests {
                 &state,
                 &TvWatchFacts {
                     config_generation: 0,
+                    directories: Vec::new(),
                     entries: &entries,
                     videos: Arc::new(video_infos(&entries)),
                     limiter: TranscodeLimiter::new(4),
@@ -4727,6 +4840,7 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 TranscodeLimiter::new(4),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await
             .unwrap();
@@ -4763,7 +4877,7 @@ mod tests {
         assert_eq!(before[0], "movie-0", "the first build starts at the pool head");
 
         // A fresh channel over the same storage loads the persisted playout.
-        let cold = TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel());
+        let cold = TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel(), Vec::new());
         cold.inner.lock().await.builder = Some(instances.builder());
         let cold = Arc::new(cold);
         let target2 = TvPlaylistTarget {
@@ -5320,7 +5434,7 @@ mod tests {
         // removes both.
         let mut channels = Vec::new();
         for id in ["test-tv::Prime", "test-tv::Second"] {
-            let channel = Arc::new(TvChannel::new(id.to_string(), Arc::from("test-tv"), flood_channel()));
+            let channel = Arc::new(TvChannel::new(id.to_string(), Arc::from("test-tv"), flood_channel(), Vec::new()));
             registry.channels.lock().await.insert(id.to_string(), Arc::clone(&channel));
             channels.push(channel);
         }
@@ -5398,7 +5512,7 @@ mod tests {
     async fn status_of_a_stopped_channel_does_not_recreate_its_playout() {
         let temp = tempfile::tempdir().expect("tempdir");
         let instances = FakeTvInstances::new(temp.path().join("fake-origin"), 2);
-        let channel = TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel());
+        let channel = TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel(), Vec::new());
         channel.inner.lock().await.builder = Some(instances.builder());
         let channel = Arc::new(channel);
         let storage = temp.path().to_string_lossy().into_owned();
@@ -5412,6 +5526,7 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 now_ms(),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await;
         assert_eq!(status.state, TvChannelRuntimeState::Idle);
@@ -5428,6 +5543,7 @@ mod tests {
                 0,
                 10,
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await;
         assert_eq!(guide.total, 0);
@@ -5437,7 +5553,7 @@ mod tests {
     #[tokio::test]
     async fn ts_guard_drop_outside_a_runtime_does_not_panic() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (_state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
         let storage = temp.path().to_string_lossy().into_owned();
         let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
         let listener = channel
@@ -5446,6 +5562,23 @@ mod tests {
             .unwrap();
         let joined = std::thread::spawn(move || drop(listener)).join();
         assert!(joined.is_ok(), "dropping the TS guard on a plain thread must not panic");
+        // The captured runtime still runs the release: the holder, the
+        // viewer and both subscriptions leave.
+        for _ in 0..200 {
+            let holder_left = !channel.inner.lock().await.ts_holders.contains_key("viewer-s1");
+            if holder_left
+                && channel.viewer_count().await == 0
+                && instances.ts_supervisor(0).subscriber_count().await == 0
+                && instances.supervisor(0).subscriber_count().await == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!channel.inner.lock().await.ts_holders.contains_key("viewer-s1"), "TS holder released");
+        assert_eq!(channel.viewer_count().await, 0, "viewer released");
+        assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0, "remuxer subscription released");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0, "encoder subscription released");
     }
 
     #[tokio::test]
@@ -5700,6 +5833,7 @@ mod tests {
             session_token: "viewer-b".to_string(),
             subscribed: false,
             armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
@@ -5824,6 +5958,7 @@ mod tests {
                 provider: "provider-a",
                 stream_url: "http://provider-1.example/vod/7.ts",
                 addr: &addr,
+                client_ip: "",
                 connection_permission: shared::model::UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
@@ -5867,6 +6002,7 @@ mod tests {
                         &Arc::new(video_infos(&movie_entries(600))),
                         false,
                         channel.config_generation_snapshot().await,
+                        &[],
                     )
                     .await
             })
@@ -5883,6 +6019,7 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 true,
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await;
         assert!(position.is_some(), "the newer build installs its playout");
@@ -5901,6 +6038,45 @@ mod tests {
         let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (item, _) = guard.item_at(now_ms()).expect("the newer playout covers now");
         assert_eq!(item.candidate_id, "movie-0", "the newer playout stays installed");
+    }
+
+    #[tokio::test]
+    async fn ensure_playout_rejects_directories_mismatch_at_current_generation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        let entries = movie_entries(600);
+        channel.inner.lock().await.directories = vec!["/media/a".to_string()];
+        let generation = channel.config_generation_snapshot().await;
+
+        let rejected = channel
+            .ensure_playout(
+                &storage,
+                &entries,
+                &Arc::new(video_infos(&entries)),
+                true,
+                generation,
+                &["/media/b".to_string()],
+            )
+            .await;
+        assert_eq!(rejected, None, "a build over a stale selection installs nothing");
+        {
+            let inner = channel.inner.lock().await;
+            assert!(inner.playout.is_none(), "the stale build must not install a playout");
+            let videos = inner.shared_videos.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(videos.is_empty(), "the stale build must not publish its catalog");
+        }
+        let accepted = channel
+            .ensure_playout(
+                &storage,
+                &entries,
+                &Arc::new(video_infos(&entries)),
+                true,
+                generation,
+                &["/media/a".to_string()],
+            )
+            .await;
+        assert!(accepted.is_some(), "a build over the recorded selection installs");
     }
 
     #[tokio::test]
@@ -5956,14 +6132,44 @@ mod tests {
             ),
         );
 
-        let (entries_a, _) = registry.catalog_with_videos(&state, &input_a).await;
+        let (entries_a, _, directories_a) = registry.catalog_with_videos(&state, &input_a).await;
         assert_eq!(entries_a.len(), 1, "the unchanged selection hits its cached snapshot");
-        let (entries_b, _) = registry.catalog_with_videos(&state, &input_b).await;
+        assert_eq!(directories_a, vec!["/media-a".to_string()]);
+        let (entries_b, _, directories_b) = registry.catalog_with_videos(&state, &input_b).await;
+        assert_eq!(directories_b, vec!["/media-b".to_string()]);
         assert!(
             entries_b.is_empty(),
             "a changed selection must not hit the previous selection cache, got {} entries",
             entries_b.len()
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_schedule_facts_rejects_a_selection_the_channel_does_not_record() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        channel.set_app_state(Arc::downgrade(&state));
+        channel.inner.lock().await.directories = vec!["/media/a".to_string()];
+        state.app_config.sources.store(sources_with_dirs(&["/media/b"]));
+        let entries = Arc::new(vec![fake_entry("movie-b", "/media/b/movie.mp4", 3_600_000)]);
+        state.tv.catalogs.lock().await.insert(
+            ("test-tv".to_string(), vec!["/media/b".to_string()]),
+            (tokio::time::Instant::now(), Arc::clone(&entries), Arc::new(video_infos(&entries))),
+        );
+
+        channel.refresh_schedule_facts().await;
+        {
+            let inner = channel.inner.lock().await;
+            let videos = inner.shared_videos.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(videos.is_empty(), "a catalog over /media/b must not install while the channel records /media/a");
+        }
+
+        channel.inner.lock().await.directories = vec!["/media/b".to_string()];
+        channel.refresh_schedule_facts().await;
+        let inner = channel.inner.lock().await;
+        let videos = inner.shared_videos.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(videos.len(), 1, "the recorded selection installs its catalog");
+        assert!(videos.contains_key("movie-b"), "the recorded selection installs its catalog");
     }
 
     #[tokio::test]
@@ -6071,6 +6277,7 @@ mod tests {
                         &Arc::new(video_infos(&entries)),
                         TranscodeLimiter::new(4),
                         channel.config_generation_snapshot().await,
+                        &[],
                     )
                     .await
             })
@@ -6157,7 +6364,12 @@ mod tests {
             "the fresh runtime inherits the in-flight viewer from the old runtime"
         );
 
-        drop(JoinGuard { channel: Arc::downgrade(&channel), runtime: Arc::clone(&old_runtime), armed: true });
+        drop(JoinGuard {
+            channel: Arc::downgrade(&channel),
+            runtime: Arc::clone(&old_runtime),
+            armed: true,
+            handle: tokio::runtime::Handle::try_current().ok(),
+        });
         for _ in 0..200 {
             if instances.supervisor(1).subscriber_count().await == 0 {
                 break;
@@ -6210,6 +6422,7 @@ mod tests {
                         &Arc::new(video_infos(&entries)),
                         TranscodeLimiter::new(4),
                         channel.config_generation_snapshot().await,
+                        &[],
                     )
                     .await
             })
@@ -6315,6 +6528,7 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 TranscodeLimiter::new(4),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await
             .unwrap();
@@ -6346,11 +6560,15 @@ mod tests {
                 viewer.last_seen = tokio::time::Instant::now() - Duration::from_secs(120);
             }
         }
-        assert!(channel.expire_viewer("viewer-s1", Duration::from_secs(60)).await.is_none());
-        assert_eq!(channel.viewer_count().await, 0);
-        assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
+        assert_eq!(
+            channel.expire_viewer("viewer-s1", Duration::from_secs(60)).await,
+            Some(Duration::from_secs(60)),
+            "an open TS holder never expires through the idle check"
+        );
+        assert_eq!(channel.viewer_count().await, 1, "the open TS holder keeps its viewer entry");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
         let flag = { channel.inner.lock().await.ts_holders.get("viewer-s1").map(|(_, inserted)| *inserted) };
-        assert_eq!(flag, Some(false), "expiry clears the TS inserted-viewer flag");
+        assert_eq!(flag, Some(true), "expiry leaves the TS inserted-viewer flag standing");
 
         let user = target_user();
         let target = TvPlaylistTarget {
@@ -6382,7 +6600,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prune_clears_ts_inserted_viewer_flag() {
+    async fn open_ts_holder_survives_prune_until_response_drops() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (_state, _registry, channel, instances) = fake_channel(temp.path(), 2).await;
         let storage = temp.path().to_string_lossy().into_owned();
@@ -6399,10 +6617,14 @@ mod tests {
             }
         }
         channel.prune_viewers(Duration::from_secs(60)).await;
-        assert_eq!(channel.viewer_count().await, 0);
-        assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
+        assert_eq!(channel.viewer_count().await, 1, "pruning keeps the viewer of an open TS holder");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 1);
         let flag = { channel.inner.lock().await.ts_holders.get("viewer-s1").map(|(_, inserted)| *inserted) };
-        assert_eq!(flag, Some(false), "pruning clears the TS inserted-viewer flag");
+        assert_eq!(flag, Some(true), "pruning leaves the TS inserted-viewer flag standing");
+        assert!(channel.release_ts_holder("viewer-s1", false).await, "the last holder release ends the session");
+        assert_eq!(channel.viewer_count().await, 0, "the viewer leaves when the response drops");
+        assert_eq!(instances.supervisor(0).subscriber_count().await, 0);
+        assert_eq!(channel.inner.lock().await.ts_holders.len(), 0, "the TS holder is released");
         drop(listener);
     }
 
@@ -6536,6 +6758,7 @@ mod tests {
                         &Arc::new(video_infos(&movie_entries(600))),
                         true,
                         channel.config_generation_snapshot().await,
+                        &[],
                     )
                     .await
             })
@@ -6551,6 +6774,7 @@ mod tests {
                 &Arc::new(video_infos(&entries_new)),
                 TranscodeLimiter::new(4),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await
             .unwrap();
@@ -6612,6 +6836,7 @@ mod tests {
                         &Arc::new(video_infos(&movie_entries(600))),
                         TranscodeLimiter::new(4),
                         generation_before,
+                        &[],
                     )
                     .await
             })
@@ -6644,11 +6869,13 @@ mod tests {
         tokio::fs::create_dir_all(&new_root).await.unwrap();
         let old_storage = old_root.to_string_lossy().into_owned();
         let new_storage = new_root.to_string_lossy().into_owned();
-        let channel = Arc::new(TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel()));
+        let channel =
+            Arc::new(TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel(), Vec::new()));
         let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
         let (runtime0, _candidate, _offset, _start_utc) = channel
             .ensure_runtime(&TvWatchFacts {
                 config_generation: 0,
+                directories: Vec::new(),
                 entries: &entries,
                 videos: Arc::new(video_infos(&entries)),
                 limiter: TranscodeLimiter::new(4),
@@ -6691,7 +6918,8 @@ mod tests {
         tokio::fs::create_dir_all(&new_root).await.unwrap();
         let old_storage = old_root.to_string_lossy().into_owned();
         let new_storage = new_root.to_string_lossy().into_owned();
-        let channel = Arc::new(TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel()));
+        let channel =
+            Arc::new(TvChannel::new("test-tv::Prime".to_string(), Arc::from("test-tv"), flood_channel(), Vec::new()));
         let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
         let (runtime0, _candidate, _offset, _start_utc) = channel
             .ensure_runtime(&facts(&entries, &old_storage, "viewer-s1", Duration::from_secs(60), Duration::ZERO))
@@ -6711,6 +6939,7 @@ mod tests {
                 channel
                     .ensure_runtime(&TvWatchFacts {
                         config_generation: 0,
+                        directories: Vec::new(),
                         entries: &entries,
                         videos: Arc::new(video_infos(&entries)),
                         limiter: TranscodeLimiter::new(4),
@@ -6795,7 +7024,7 @@ mod tests {
         let videos = Arc::new(video_infos(&entries));
 
         channel
-            .ensure_playout(&storage, &entries, &videos, false, channel.config_generation_snapshot().await)
+            .ensure_playout(&storage, &entries, &videos, false, channel.config_generation_snapshot().await, &[])
             .await
             .expect("playout builds");
         let first = {
@@ -6804,7 +7033,7 @@ mod tests {
             Arc::clone(&slot)
         };
         channel
-            .ensure_playout(&storage, &entries, &videos, false, channel.config_generation_snapshot().await)
+            .ensure_playout(&storage, &entries, &videos, false, channel.config_generation_snapshot().await, &[])
             .await
             .expect("playout stays");
         let second = {
@@ -6908,6 +7137,7 @@ mod tests {
                         &Arc::new(video_infos(&entries)),
                         TranscodeLimiter::new(4),
                         channel.config_generation_snapshot().await,
+                        &[],
                     )
                     .await
             })
@@ -6963,6 +7193,7 @@ mod tests {
                 &Arc::new(video_infos(&entries)),
                 TranscodeLimiter::new(4),
                 channel.config_generation_snapshot().await,
+                &[],
             )
             .await;
         assert!(
@@ -7330,13 +7561,20 @@ mod tests {
 
         let generation = channel.config_generation_snapshot().await;
         channel
-            .restart(&storage, &new_entries, &Arc::new(video_infos(&new_entries)), TranscodeLimiter::new(4), generation)
+            .restart(
+                &storage,
+                &new_entries,
+                &Arc::new(video_infos(&new_entries)),
+                TranscodeLimiter::new(4),
+                generation,
+                &[],
+            )
             .await
             .unwrap();
         channel.apply_config(channel_1080()).await;
 
         let position = channel
-            .ensure_playout(&storage, &old_entries, &Arc::new(video_infos(&old_entries)), true, stale_generation)
+            .ensure_playout(&storage, &old_entries, &Arc::new(video_infos(&old_entries)), true, stale_generation, &[])
             .await;
         assert_eq!(position.map(|(candidate, _, _)| candidate), Some("movie-new".to_string()));
         let inner = channel.inner.lock().await;

@@ -409,6 +409,51 @@ async fn pending_provider_release_ready(adm: &AdmissionCtx, username: &str) -> b
     adm.active_users.clear_pending_provider_release(username, &snapshot).await
 }
 
+/// Snapshots the evicted address provider release to wait for,
+/// unless the eviction skips the socket release or targets the
+/// requesting address itself.
+async fn snapshot_pending_provider_release(
+    adm: &AdmissionCtx,
+    username: &str,
+    target: &crate::EvictionTarget,
+    skip_socket_release: bool,
+    request_addr: &std::net::SocketAddr,
+) -> Option<crate::active_provider_manager::ProviderReleaseSnapshot> {
+    if skip_socket_release || target.addr == *request_addr {
+        return None;
+    }
+    let snapshot = adm.connection_manager.provider_manager.release_snapshot_for_addr(&target.addr);
+    if snapshot.is_empty() {
+        return None;
+    }
+    adm.active_users.set_pending_provider_release(username, snapshot.clone()).await;
+    Some(snapshot)
+}
+
+/// Waits for a snapshotted provider release and clears its pending mark.
+/// False lets the caller reject: the allocation outlived the close timeout
+/// or the pending mark was already gone.
+async fn wait_pending_release(
+    adm: &AdmissionCtx,
+    username: &str,
+    target: &crate::EvictionTarget,
+    pending_release: Option<crate::active_provider_manager::ProviderReleaseSnapshot>,
+) -> bool {
+    let Some(snapshot) = pending_release else {
+        return true;
+    };
+    let released = adm
+        .connection_manager
+        .provider_manager
+        .wait_for_snapshot_release(&snapshot, EVICTED_PROVIDER_RELEASE_TIMEOUT)
+        .await;
+    if !released {
+        debug!("Provider allocation for evicted connection {} remains active after close timeout", target.addr);
+        return false;
+    }
+    adm.active_users.clear_pending_provider_release(username, &snapshot).await
+}
+
 /// Shared strategy-evaluation loop used by both the initial admission path
 /// (`resolve_admission_with_strategies`) and the remaining-strategies path
 /// (`evaluate_remaining_strategies_after_grace`).
@@ -475,43 +520,46 @@ where
                         target.addr
                     );
                     suppressed_candidate = true;
-                    // Exclude this specific stream candidate so subsequent strategies can evaluate other candidates
-                    candidates.retain(|c| c.uid != target.uid);
+                    // Exclude this specific candidate so subsequent strategies can evaluate other candidates
+                    candidates.retain(|c| c.uid != target.uid || c.session_token != target.session_token);
                     continue;
                 }
                 debug!("Evicting connection {} for user {username}", target.addr);
                 let connections_before = adm.active_users.user_connections(username).await;
                 let ttl = get_reentry_ttl(adm);
-                adm.active_users.mark_recent_eviction_guard_for_addr(&target.addr, *request_addr, ttl).await;
-                let pending_release = if target.addr == *request_addr {
-                    None
-                } else {
-                    let snapshot = adm.connection_manager.provider_manager.release_snapshot_for_addr(&target.addr);
-                    if snapshot.is_empty() {
-                        None
-                    } else {
-                        adm.active_users.set_pending_provider_release(username, snapshot.clone()).await;
-                        Some(snapshot)
-                    }
-                };
-                adm.connection_manager.release_connection_as_preempted(&target.addr).await;
+                // A non-socket-bound streamless target ends by session
+                // only: releasing its address would close a socket the
+                // requesting session may already own. The same address
+                // as the request never waits for its own transport either.
+                let skip_socket_release =
+                    target.session_token.is_some() && (!target.session_socket_bound || target.addr == *request_addr);
+                let pending_release =
+                    snapshot_pending_provider_release(adm, username, &target, skip_socket_release, request_addr).await;
+                // The fence, the guard insertion and the session removal
+                // commit in one write-lock section. Without the socket
+                // release the guard stays scoped to the evicted session;
+                // other sessions on the shared address keep their playback.
+                // A refused eviction publishes nothing and skips the
+                // socket release too, so a stream that attached after
+                // capture keeps playing. A target the address release or
+                // another path already ended reports AlreadyGone and
+                // falls through to the retry below.
+                let guard_for_session = skip_socket_release && target.session_identity.is_some();
+                let outcome = adm
+                    .active_users
+                    .guard_and_terminate_eviction_session(username, &target, *request_addr, ttl, guard_for_session)
+                    .await;
+                if outcome == crate::active_user_manager::EvictionOutcome::Survived {
+                    debug!("Eviction target for user {username} changed since capture, skipping eviction");
+                    evictions_ineffective = true;
+                    continue;
+                }
+                if !skip_socket_release {
+                    adm.connection_manager.release_connection_as_preempted(&target.addr).await;
+                }
                 // This request cannot wait for its own transport to close.
-                if let Some(snapshot) = pending_release {
-                    let released = adm
-                        .connection_manager
-                        .provider_manager
-                        .wait_for_snapshot_release(&snapshot, EVICTED_PROVIDER_RELEASE_TIMEOUT)
-                        .await;
-                    if !released {
-                        debug!(
-                            "Provider allocation for evicted connection {} remains active after close timeout",
-                            target.addr
-                        );
-                        return StrategyLoopResult::Rejected(crate::AdmissionRejectionReason::UserConnectionsExhausted);
-                    }
-                    if !adm.active_users.clear_pending_provider_release(username, &snapshot).await {
-                        return StrategyLoopResult::Rejected(crate::AdmissionRejectionReason::UserConnectionsExhausted);
-                    }
+                if !wait_pending_release(adm, username, &target, pending_release).await {
+                    return StrategyLoopResult::Rejected(crate::AdmissionRejectionReason::UserConnectionsExhausted);
                 }
                 performed_legitimate_eviction = true;
                 let retry_admission = get_admission_for_request(adm, request).await;

@@ -81,6 +81,8 @@ pub enum EventKind {
     JobChanged,
     /// A job needs attention: it ran too long, waited too long, or failed every attempt.
     JobAlert,
+    /// Metadata queue counts changed. Appended last so no existing kind's bit position shifts.
+    MetadataQueueChanged,
 }
 
 impl EventKind {
@@ -88,7 +90,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 56] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -144,6 +146,7 @@ impl EventKind {
         Self::PluginImportProgress,
         Self::JobChanged,
         Self::JobAlert,
+        Self::MetadataQueueChanged,
     ];
 
     /// This kind's bit position.
@@ -217,6 +220,7 @@ impl EventKind {
             | Self::PluginUpdateApplied
             | Self::PluginUpdateFailed => Permission::SystemRead,
             Self::MaintenanceChanged => Permission::MaintenanceRead,
+            Self::MetadataQueueChanged => Permission::PlaylistRead,
             // The failover files back the failover group editor, which is a playlist view.
             Self::FailoverOverridesChanged => Permission::PlaylistRead,
             Self::PluginImportProgress => Permission::SystemWrite,
@@ -245,6 +249,7 @@ impl EventKind {
                 | Self::RecordingProgress
                 | Self::SystemInfoUpdate
                 | Self::PluginImportProgress
+                | Self::MetadataQueueChanged
         )
     }
 
@@ -338,6 +343,7 @@ impl EventKind {
             Self::PluginImportProgress => "plugin.import.progress",
             Self::JobChanged => "job.changed",
             Self::JobAlert => "job.alert",
+            Self::MetadataQueueChanged => "metadata.queue.changed",
         }
     }
 

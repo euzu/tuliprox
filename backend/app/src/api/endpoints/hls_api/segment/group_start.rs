@@ -567,7 +567,13 @@ fn record_probe_member_connect_failed(
     let Some(user) = app_state.app_config.get_user_credentials(username) else {
         return;
     };
-    let base = StreamChannel { target_id: target.id, virtual_id: group.group_vid.get(), ..StreamChannel::default() };
+    // The base carries the member title so the per-member row keeps it.
+    let base = StreamChannel {
+        target_id: target.id,
+        virtual_id: group.group_vid.get(),
+        title: Arc::clone(&member.title),
+        ..StreamChannel::default()
+    };
     let stream_channel = member_stream_channel(&base, group, member);
     record_connect_failed_attempt(ConnectFailedAttempt {
         app_state,

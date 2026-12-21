@@ -23,7 +23,7 @@ async fn recent_no_change_skip_ttl_expiry_allows_requeue() {
         source_last_modified: None,
     };
 
-    pending_tasks.insert(key.clone(), PendingTask::new(task.clone()));
+    pending_tasks.insert(key.clone(), PendingTask::new(task.clone(), 0));
     if let Some(entry) = pending_tasks.get(&key) {
         entry.generation.store(1, Ordering::Relaxed);
     }
@@ -37,7 +37,7 @@ async fn recent_no_change_skip_ttl_expiry_allows_requeue() {
     assert!(!worker.should_skip_recent_no_change_task(&key, &task, &runtime_settings));
     assert!(!worker.recently_completed_no_change.contains_key(&key));
 
-    let requeued = worker.finalize_processed_task_success(&key, 0, "input_d").await;
+    let requeued = worker.finalize_processed_task_success(&key, 0, "input_d");
     assert!(requeued);
     assert!(pending_tasks.contains_key(&key));
     assert_eq!(worker.receiver.try_recv().expect("requeued signal should be present"), key);

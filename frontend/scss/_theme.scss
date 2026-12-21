@@ -664,6 +664,12 @@ body {
   --playlist-stats-error-color: var(--theme-brand-danger);
   --playlist-stats-error-surface: color-mix(in srgb, var(--theme-brand-danger-strong) 18%, transparent);
 
+  --metadata-queue-pending-color: var(--cluster-vod-color);
+  --metadata-queue-rate-color: var(--theme-brand-positive);
+  --metadata-queue-error-color: var(--theme-brand-danger);
+  --metadata-queue-oldest-color: var(--theme-brand-warning);
+  --metadata-queue-pause-color: var(--theme-brand-info);
+
   --toastr-success-color: var(--theme-brand-text-inverse);
   --toastr-success-background-color: color-mix(in srgb, var(--theme-brand-positive) 70%, transparent);
   --toastr-error-color: var(--theme-brand-text-inverse);

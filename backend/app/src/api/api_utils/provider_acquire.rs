@@ -1188,6 +1188,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                             provider,
                             stream_url: actual_request_url.as_ref(),
                             addr: &fingerprint.addr,
+                            client_ip: &fingerprint.client_ip,
                             connection_permission,
                             connection_kind: Some(connection_kind),
                             socket_bound,
@@ -1417,6 +1418,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                         provider: &provider,
                         session_url: &session_url,
                         addr: &fingerprint.addr,
+                        client_ip: &fingerprint.client_ip,
                         connection_permission,
                         connection_kind,
                         socket_bound,
@@ -1527,6 +1529,7 @@ struct DirectPlaybackSessionCommit<'a> {
     provider: &'a Arc<str>,
     session_url: &'a str,
     addr: &'a std::net::SocketAddr,
+    client_ip: &'a str,
     connection_permission: UserConnectionPermission,
     connection_kind: crate::api::model::ConnectionKind,
     socket_bound: bool,
@@ -1548,6 +1551,7 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
         provider,
         session_url,
         addr,
+        client_ip,
         connection_permission,
         connection_kind,
         socket_bound,
@@ -1566,6 +1570,7 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
         provider: provider.as_ref(),
         stream_url: session_url,
         addr,
+        client_ip,
         connection_permission,
         connection_kind: Some(connection_kind),
         socket_bound,
@@ -1824,6 +1829,7 @@ mod tests {
                     provider: provider_name.as_ref(),
                     stream_url: initial_url,
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
@@ -1843,6 +1849,7 @@ mod tests {
                     provider: "provider_winner",
                     stream_url: winning_url,
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
@@ -1859,6 +1866,7 @@ mod tests {
             provider: &provider_name,
             session_url: initial_url,
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: crate::api::model::ConnectionKind::Normal,
             socket_bound: false,
@@ -1890,6 +1898,44 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn direct_playback_commit_stores_forwarded_client_ip() {
+        let app_state = crate::api::api_utils::tests::create_test_app_state();
+        let provider_name: Arc<str> = "local_media".intern();
+        let mut user = ProxyUserCredentials::default();
+        user.username = "direct-ip-user".to_string();
+        user.max_connections = 2;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_243));
+        let result = finalize_direct_playback_session(DirectPlaybackSessionCommit {
+            app_state: &app_state,
+            user: &user,
+            session_token: "tok-direct-ip",
+            virtual_id: 101,
+            provider: &provider_name,
+            session_url: "http://provider-1.example/movie/101.mp4",
+            addr: &addr,
+            client_ip: "203.0.113.9",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: crate::api::model::ConnectionKind::Normal,
+            socket_bound: false,
+            placeholder_identity: None,
+            bound_member: None,
+            playback_id: None,
+            user_agent_stream_index: None,
+            should_pin_provider: false,
+            item_type: PlaylistItemType::Video,
+            playback_extension: Some("mp4"),
+        })
+        .await;
+        assert!(matches!(result, Ok(())), "direct playback commit succeeds: {result:?}");
+        let session = app_state
+            .active_users
+            .get_user_session(&user.username, "tok-direct-ip")
+            .await
+            .expect("committed session exists");
+        assert_eq!(session.client_ip, "203.0.113.9");
+    }
+
     #[tokio::test]
     async fn failed_media_session_cleanup_terminates_only_the_inserting_call() {
         let app_state = crate::api::api_utils::tests::create_test_app_state();
@@ -1908,6 +1954,7 @@ mod tests {
                     provider: "local_media",
                     stream_url: "http://provider-1.example/movie/101.mp4",
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
@@ -1927,6 +1974,7 @@ mod tests {
                     provider: "local_media",
                     stream_url: "http://provider-1.example/movie/101.mp4",
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,
@@ -2003,6 +2051,7 @@ mod tests {
                     provider: "local_media",
                     stream_url: "http://provider-1.example/movie/101.mp4",
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                     socket_bound: false,

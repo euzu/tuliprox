@@ -6,7 +6,10 @@ use super::{
 use crate::active_provider_manager::{ConnectionKind, ProviderReleaseSnapshot};
 use jsonwebtoken::get_current_timestamp;
 use log::debug;
-use shared::model::{StreamInfo, UserConnectionPermission};
+use shared::{
+    model::{StreamInfo, UserConnectionPermission},
+    utils::current_time_secs,
+};
 use std::{
     collections::HashSet,
     net::SocketAddr,
@@ -650,6 +653,93 @@ impl ActiveUserManager {
             }
         }
         admission
+    }
+
+    /// Counts one uncounted session only while capacity remains.
+    /// The capacity read, the kind increment, and the lifecycle
+    /// flip share one write-lock section, so two placeholders
+    /// admitted against the same free slot cannot both count: the
+    /// second caller observes the first caller's increment and
+    /// stays uncounted. An already counted session reports
+    /// success without counting again.
+    pub async fn try_mark_grace_active_within_capacity(
+        &self,
+        username: &str,
+        token: &str,
+        max_connections: u32,
+        soft_connections: u16,
+    ) -> bool {
+        let mut user_connections = self.write_connections().await;
+        let Some(connection_data) = user_connections.by_key.get_mut(username) else {
+            return false;
+        };
+        connection_data.max_connections = max_connections;
+        connection_data.soft_connections = soft_connections;
+        let Some(session_index) = connection_data.sessions.iter().position(|session| session.token == token) else {
+            return false;
+        };
+        if connection_data.sessions[session_index].lifecycle.is_counted() {
+            return true;
+        }
+        let counts = connection_data.effective_counts_for_admission(Some(token));
+        let Some(kind) = decide_connection_kind(counts, max_connections, soft_connections) else {
+            connection_data.sessions[session_index].set_permission(UserConnectionPermission::Exhausted);
+            return false;
+        };
+        connection_data.increment_kind(kind);
+        let session = &mut connection_data.sessions[session_index];
+        session.connection_kind = Some(kind);
+        session.ts = current_time_secs();
+        Self::bump_session_transition_version(session);
+        session.lifecycle = PlaybackLifecycle::GraceActive;
+        session.set_permission(UserConnectionPermission::GracePeriod);
+        true
+    }
+
+    /// Counts one session and publishes `Active`/`Allowed` in the
+    /// same write-lock section, fenced by the session identity the
+    /// caller captured. An already counted session (including a
+    /// provisional `GraceActive` one) promotes without a second
+    /// count; a stale identity commits nothing. No provisional
+    /// lifecycle is published on the way.
+    pub async fn try_mark_active_within_capacity(
+        &self,
+        username: &str,
+        token: &str,
+        expected_identity: SessionIdentity,
+        max_connections: u32,
+        soft_connections: u16,
+    ) -> bool {
+        let mut user_connections = self.write_connections().await;
+        let Some(connection_data) = user_connections.by_key.get_mut(username) else {
+            return false;
+        };
+        let Some(session_index) = connection_data.sessions.iter().position(|session| session.token == token) else {
+            return false;
+        };
+        if connection_data.sessions[session_index].identity() != expected_identity {
+            return false;
+        }
+        connection_data.max_connections = max_connections;
+        connection_data.soft_connections = soft_connections;
+        if connection_data.sessions[session_index].lifecycle == PlaybackLifecycle::Active {
+            return true;
+        }
+        if !connection_data.sessions[session_index].lifecycle.is_counted() {
+            let counts = connection_data.effective_counts_for_admission(Some(token));
+            let Some(kind) = decide_connection_kind(counts, max_connections, soft_connections) else {
+                connection_data.sessions[session_index].set_permission(UserConnectionPermission::Exhausted);
+                return false;
+            };
+            connection_data.increment_kind(kind);
+            connection_data.sessions[session_index].connection_kind = Some(kind);
+        }
+        let session = &mut connection_data.sessions[session_index];
+        session.ts = current_time_secs();
+        Self::bump_session_transition_version(session);
+        session.lifecycle = PlaybackLifecycle::Active;
+        session.set_permission(UserConnectionPermission::Allowed);
+        true
     }
 
     #[expect(

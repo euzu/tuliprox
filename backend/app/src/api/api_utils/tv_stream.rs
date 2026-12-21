@@ -90,6 +90,17 @@ pub(crate) fn unavailable_response(retry_after_secs: u64) -> Response<Body> {
     response
 }
 
+/// Admission exhaustion for a TS listen: the 503 pair plus the rejection
+/// marker, so clients can tell it apart from a post-admission watch
+/// failure that answers the same pair without the marker.
+fn admission_exhausted_response(retry_after_secs: u64) -> Response<Body> {
+    let mut response = unavailable_response(retry_after_secs);
+    response
+        .headers_mut()
+        .insert(shared::model::HEADER_TULIPROX_REJECTION, HeaderValue::from_static("admission_rejected"));
+    response
+}
+
 /// True when `session` is a provisional grace session of the very request
 /// at hand: same input and virtual id, and not exhausted. The session token
 /// names only the device and the virtual id, so the same token can reach a
@@ -267,6 +278,27 @@ pub(crate) fn tv_ts_body_stream(listener: TvTsListener) -> BoxedProviderStream {
 /// the deadline passes, even between chunks. Used by the admin
 /// preview, whose signed grant bounds one connection's lifetime
 /// exactly like it bounds new requests.
+/// Runs one touch under the delivery deadline: the deadline
+/// bounds the wait itself, and a touch that completes at or
+/// after it still reports no delivery.
+async fn touch_before_deadline<F>(deadline: Option<tokio::time::Instant>, touch: F) -> bool
+where
+    F: std::future::Future<Output = bool>,
+{
+    match deadline {
+        Some(deadline) => {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            match tokio::time::timeout_at(deadline, touch).await {
+                Ok(touched) => touched && tokio::time::Instant::now() < deadline,
+                Err(_) => false,
+            }
+        }
+        None => touch.await,
+    }
+}
+
 pub(crate) fn tv_ts_body_stream_until(
     listener: TvTsListener,
     deadline: Option<tokio::time::Instant>,
@@ -284,7 +316,8 @@ pub(crate) fn tv_ts_body_stream_until(
         };
         match received {
             Ok(Some(chunk)) => {
-                if !body.listener.touch().await {
+                let deadline = body.deadline;
+                if !touch_before_deadline(deadline, body.listener.touch()).await {
                     return None;
                 }
                 Some((Ok(chunk.data), body))
@@ -322,7 +355,7 @@ async fn tv_ts_response_guarded(
 ) -> Response<Body> {
     let connection_permission = if connection_permission == UserConnectionPermission::Exhausted {
         if !exhausted_may_reopen(app_state, user, playback_session_token, input.name.as_ref(), pli.virtual_id).await {
-            return unavailable_response(TV_RETRY_AFTER_SECS);
+            return admission_exhausted_response(TV_RETRY_AFTER_SECS);
         }
         UserConnectionPermission::Allowed
     } else {
@@ -354,9 +387,11 @@ async fn tv_ts_response_guarded(
             session_guard.activate_completed(created, identity);
         } else {
             // Activation already cleaned up its own session:
-            // the guard must not fire for a later retry.
+            // the guard must not fire for a later retry. The
+            // activation rejection answers with the admission
+            // marker, unlike a post-admission watch failure.
             session_guard.disarm();
-            return unavailable_response(TV_RETRY_AFTER_SECS);
+            return admission_exhausted_response(TV_RETRY_AFTER_SECS);
         }
     }
     let viewer_ttl = Duration::from_secs(get_hls_session_ttl_secs(app_state));
@@ -424,53 +459,65 @@ async fn apply_admission_activation(
     app_state: &Arc<AppState>,
     user: &ProxyUserCredentials,
     session_token: &str,
+    created_identity: Option<tuliprox_session::SessionIdentity>,
     permission: UserConnectionPermission,
-) {
+) -> bool {
     let limits_enabled = app_state.app_config.config.load().user_access_control
         && (user.max_connections > 0 || user.soft_connections > 0);
     if !limits_enabled {
-        return;
+        return true;
     }
     match permission {
         // The fenced create leaves a Prepared session, so an
         // Allowed admission still needs its counted activation.
+        // The counted mark rechecks capacity in the same write-lock
+        // section that increments it: a placeholder admitted
+        // against a slot another viewer claimed in between stays
+        // uncounted and reports failure here.
         UserConnectionPermission::Allowed => {
-            let current = app_state.active_users.get_user_session(&user.username, session_token).await;
-            match current.as_ref().map(|session| &session.lifecycle) {
-                // An already counted session stays counted: routing it through
-                // GraceActive would publish the provisional state to readers.
-                Some(crate::api::model::PlaybackLifecycle::Active) => {}
-                Some(crate::api::model::PlaybackLifecycle::GraceActive) => {
-                    let version = current.map_or(0, |session| session.transition_version);
-                    app_state.active_users.activate_grace_active(&user.username, session_token, version).await;
-                }
-                _ => {
-                    app_state.active_users.mark_grace_active(&user.username, session_token).await;
-                    if let Some(version) =
-                        app_state.active_users.grace_active_version(&user.username, session_token).await
-                    {
-                        app_state.active_users.activate_grace_active(&user.username, session_token, version).await;
-                    }
-                }
-            }
+            // One identity-fenced write on the identity this request
+            // created commits the capacity check, the kind increment,
+            // and Active/Allowed together; a replacement incarnation
+            // on the same token commits nothing.
+            let Some(created_identity) = created_identity else {
+                return false;
+            };
+            return app_state
+                .active_users
+                .try_mark_active_within_capacity(
+                    &user.username,
+                    session_token,
+                    created_identity,
+                    user.max_connections,
+                    user.soft_connections,
+                )
+                .await;
         }
         UserConnectionPermission::GracePeriod => {
-            if let Some(session) =
-                app_state.active_users.get_and_update_user_session(&user.username, session_token).await
-            {
-                if let Some(fence) = grace_fence_for(&session.lifecycle, session.transition_version) {
-                    spawn_tv_grace_resolution(
-                        Arc::clone(app_state),
-                        user.username.clone(),
-                        session_token.to_string(),
-                        session.identity(),
-                        fence,
-                    );
-                }
+            // The grace timer arms only for the incarnation this
+            // request created; a replaced or ended session fails here.
+            let Some(created_identity) = created_identity else {
+                return false;
+            };
+            let Some(session) = app_state.active_users.get_user_session(&user.username, session_token).await else {
+                return false;
+            };
+            if session.identity() != created_identity {
+                return false;
+            }
+            if let Some(fence) = grace_fence_for(&session.lifecycle, session.transition_version) {
+                spawn_tv_grace_resolution(
+                    Arc::clone(app_state),
+                    user.username.clone(),
+                    session_token.to_string(),
+                    created_identity,
+                    fence,
+                );
             }
         }
         UserConnectionPermission::Exhausted => {}
     }
+    true
 }
 
 /// The fence of one provisional session at arming time.
@@ -510,6 +557,30 @@ fn spawn_tv_grace_resolution(
             app_state.active_users.resolve_grace_at_timeout(&username, &session_token, identity, fence).await;
         });
     }
+}
+
+/// Builds the admission failure manifest of one activation.
+async fn tv_admission_failure_response(
+    app_state: &Arc<AppState>,
+    fingerprint: &Fingerprint,
+    user: &ProxyUserCredentials,
+    pli: &StreamChannel,
+    input: &ConfigInput,
+    req_headers: &HeaderMap,
+) -> Box<Response<Body>> {
+    Box::new(
+        hls_admission_failure_manifest_response(
+            app_state,
+            fingerprint,
+            user,
+            pli.clone(),
+            input.name.clone(),
+            req_headers,
+            ConnectFailureReason::UserConnectionsExhausted,
+        )
+        .await
+        .into_response(),
+    )
 }
 
 /// Activates and counts the viewer session of one entry request.
@@ -573,7 +644,10 @@ async fn activate_tv_viewer_session(
     )
     .await;
     if activation.admission.permission() == UserConnectionPermission::Exhausted {
-        if !existed_before {
+        // Only a placeholder this activation inserted may end here:
+        // a reused placeholder belongs to the request that created
+        // it, never to this failing follow-up.
+        if activation.placeholder_created {
             session_guard.note_created(activation.placeholder_identity);
             match activation.placeholder_identity {
                 Some(identity) => {
@@ -583,20 +657,9 @@ async fn activate_tv_viewer_session(
                     app_state.active_users.terminate_session(&user.username, session_token).await;
                 }
             }
+            session_guard.disarm();
         }
-        return Err(Box::new(
-            hls_admission_failure_manifest_response(
-                app_state,
-                fingerprint,
-                user,
-                pli.clone(),
-                input.name.clone(),
-                req_headers,
-                ConnectFailureReason::UserConnectionsExhausted,
-            )
-            .await
-            .into_response(),
-        ));
+        return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
     }
     let params = crate::api::model::CreateUserSessionParams {
         user,
@@ -605,14 +668,20 @@ async fn activate_tv_viewer_session(
         provider: input.name.as_ref(),
         stream_url: &pli.url,
         addr: &fingerprint.addr,
+        client_ip: &fingerprint.client_ip,
         connection_permission: activation.admission.permission(),
         connection_kind: activation.admission.kind().or(Some(connection_kind)),
         socket_bound,
     };
+    let placeholder_created = activation.placeholder_created;
+    let has_placeholder = activation.placeholder_identity.is_some();
     let created_identity = if let Some(identity) = activation.placeholder_identity {
-        // Publish before the registration suspension: a cancel here
-        // ends exactly the placeholder this request created.
-        session_guard.note_created(Some(identity));
+        // Publish before the registration suspension, but only for
+        // a placeholder this request inserted: a cancel here ends
+        // exactly that placeholder, never a reused live session.
+        if placeholder_created {
+            session_guard.note_created(Some(identity));
+        }
         // A rejected fenced registration means the placeholder
         // was evicted or superseded while activation ran. The
         // token may belong to a newer incarnation by now, so
@@ -622,19 +691,7 @@ async fn activate_tv_viewer_session(
             .create_user_session_checked_with_playback_id(params, Some((identity, None)), playback_id)
             .await;
         if registered.is_none() {
-            return Err(Box::new(
-                hls_admission_failure_manifest_response(
-                    app_state,
-                    fingerprint,
-                    user,
-                    pli.clone(),
-                    input.name.clone(),
-                    req_headers,
-                    ConnectFailureReason::UserConnectionsExhausted,
-                )
-                .await
-                .into_response(),
-            ));
+            return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
         }
         registered.map(|(_, session_identity)| session_identity)
     } else {
@@ -642,11 +699,25 @@ async fn activate_tv_viewer_session(
         let created =
             app_state.active_users.create_user_session_checked_with_playback_id(params, None, playback_id).await;
         let identity = created.map(|(_, identity)| identity);
-        session_guard.note_created(identity);
+        if !existed_before {
+            session_guard.note_created(identity);
+        }
         identity
     };
-    apply_admission_activation(app_state, user, session_token, activation.admission.permission()).await;
-    Ok((!existed_before, created_identity))
+    if !apply_admission_activation(app_state, user, session_token, created_identity, activation.admission.permission())
+        .await
+    {
+        // Capacity closed between admission and the counted mark.
+        // End only the session this request created; a reused
+        // session stays with the request that owns it.
+        if let Some(identity) = session_guard.armed_identity() {
+            app_state.active_users.terminate_session_if_identity(&user.username, session_token, identity).await;
+            session_guard.disarm();
+        }
+        return Err(tv_admission_failure_response(app_state, fingerprint, user, pli, input, req_headers).await);
+    }
+    let session_created = if has_placeholder { placeholder_created } else { !existed_before };
+    Ok((session_created, created_identity))
 }
 
 /// Headers-only answer of a HEAD probe on a TV entry or token
@@ -1791,6 +1862,10 @@ mod tests {
         .await;
         assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(second.headers().get("retry-after").expect("retry-after"), "5");
+        assert_eq!(
+            second.headers().get(shared::model::HEADER_TULIPROX_REJECTION).expect("admission rejection marker"),
+            "admission_rejected"
+        );
         assert_eq!(state.active_users.user_connections(&user.username).await, 1, "still one counted session");
         assert_eq!(instances.ts_pipeline(0).starts(), 1, "exhausted viewer starts no remuxer");
         assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 1);
@@ -1807,6 +1882,51 @@ mod tests {
         }
         assert_eq!(instances.ts_supervisor(0).subscriber_count().await, 0);
         assert_eq!(state.active_users.user_connections(&user.username).await, 0);
+    }
+
+    #[tokio::test]
+    async fn ts_late_admission_rejection_carries_the_marker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, target, tv_input) = tv_test_state(temp.path());
+        let instances = FakeTvInstances::new(temp.path().join("fake-origin"), 2);
+        state.tv.register_fake_channel_for_test("test-tv::Prime", "test-tv", tv_channel_config(), &instances).await;
+        let user = test_user(1);
+
+        let first = entry_response(
+            &state,
+            &target,
+            &tv_input,
+            &user,
+            &fingerprint(55251),
+            UserConnectionPermission::Allowed,
+            false,
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+        assert_eq!(instances.ts_pipeline(0).starts(), 1);
+
+        // The slot is taken after admission already answered Allowed for
+        // this request shape: activation rejects late and the TS answer
+        // must carry the admission marker, not a plain watch failure.
+        let second = entry_response(
+            &state,
+            &target,
+            &tv_input,
+            &user,
+            &fingerprint_key("fp-late-device", 55252),
+            UserConnectionPermission::Allowed,
+            false,
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(second.headers().get("retry-after").expect("retry-after"), "5");
+        assert_eq!(
+            second.headers().get(shared::model::HEADER_TULIPROX_REJECTION).expect("admission rejection marker"),
+            "admission_rejected"
+        );
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1, "still one counted session");
+        assert_eq!(instances.ts_pipeline(0).starts(), 1, "late rejection starts no remuxer");
     }
 
     #[tokio::test]
@@ -2042,6 +2162,7 @@ mod tests {
                 provider: "other",
                 stream_url: "http://example.invalid/99.ts",
                 addr: &other_fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
@@ -2140,6 +2261,7 @@ mod tests {
                 provider: "other",
                 stream_url: "http://example.invalid/other.ts",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
@@ -2260,6 +2382,7 @@ mod tests {
                 provider: "evil-input",
                 stream_url: "http://example.invalid/live.ts",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
@@ -2387,6 +2510,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
@@ -2427,6 +2551,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: true,
@@ -2911,7 +3036,8 @@ mod tests {
         assert_eq!(before.lifecycle, crate::api::model::PlaybackLifecycle::Active);
         assert_eq!(before.permission, UserConnectionPermission::Allowed);
 
-        apply_admission_activation(&state, &user, &token, UserConnectionPermission::Allowed).await;
+        apply_admission_activation(&state, &user, &token, Some(before.identity()), UserConnectionPermission::Allowed)
+            .await;
 
         let after = state.active_users.get_user_session(&user.username, &token).await.expect("session exists");
         assert_eq!(after.lifecycle, crate::api::model::PlaybackLifecycle::Active);
@@ -2920,6 +3046,89 @@ mod tests {
             after.transition_version, before.transition_version,
             "an Allowed poll on an Active session must not flicker through GraceActive"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_activation_identity_cannot_promote_replacement_session() {
+        async fn grace_active_session(
+            state: &Arc<AppState>,
+            user: &ProxyUserCredentials,
+            token: &str,
+            fp: &Fingerprint,
+        ) -> tuliprox_session::SessionIdentity {
+            state
+                .active_users
+                .create_user_session(crate::api::model::CreateUserSessionParams {
+                    user,
+                    session_token: token,
+                    virtual_id: 42,
+                    provider: "test-tv",
+                    stream_url: "tvchannel://test-tv::Prime",
+                    addr: &fp.addr,
+                    client_ip: &fp.client_ip,
+                    connection_permission: UserConnectionPermission::GracePeriod,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                })
+                .await;
+            state.active_users.mark_grace_active(&user.username, token).await;
+            state.active_users.session_identity(&user.username, token).await.expect("grace session identity")
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _target, _tv_input) = tv_test_state(temp.path());
+        let user = test_user(1);
+
+        // The Allowed arm must not promote the GraceActive replacement
+        // that now owns the token when this request created an older
+        // incarnation of the same token.
+        let fp = fingerprint_key("tv-device", 55991);
+        let token = crate::api::api_utils::create_session_fingerprint(&fp, &user.username, 42, false);
+        let original_identity = grace_active_session(&state, &user, &token, &fp).await;
+        assert!(state.active_users.terminate_session_if_identity(&user.username, &token, original_identity).await);
+        state.active_users.clear_ended_session_for_activation(&token).await;
+        let replacement = grace_active_session(&state, &user, &token, &fp).await;
+        assert_ne!(original_identity, replacement);
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+        assert!(
+            !apply_admission_activation(
+                &state,
+                &user,
+                &token,
+                Some(original_identity),
+                UserConnectionPermission::Allowed
+            )
+            .await,
+            "a stale Allowed activation must fail without promoting the replacement session"
+        );
+        let current = state.active_users.get_user_session(&user.username, &token).await.expect("replacement session");
+        assert_eq!(current.identity(), replacement);
+        assert_eq!(current.lifecycle, crate::api::model::PlaybackLifecycle::GraceActive);
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+
+        // The GracePeriod arm must fail the same way instead of arming
+        // a grace timer for the replacement incarnation.
+        let fp2 = fingerprint_key("tv-device-2", 55992);
+        let token2 = crate::api::api_utils::create_session_fingerprint(&fp2, &user.username, 42, false);
+        let original_identity2 = grace_active_session(&state, &user, &token2, &fp2).await;
+        assert!(state.active_users.terminate_session_if_identity(&user.username, &token2, original_identity2).await);
+        state.active_users.clear_ended_session_for_activation(&token2).await;
+        let replacement2 = grace_active_session(&state, &user, &token2, &fp2).await;
+        assert!(
+            !apply_admission_activation(
+                &state,
+                &user,
+                &token2,
+                Some(original_identity2),
+                UserConnectionPermission::GracePeriod
+            )
+            .await,
+            "a stale GracePeriod activation must fail without arming the replacement session"
+        );
+        let current2 =
+            state.active_users.get_user_session(&user.username, &token2).await.expect("replacement2 session");
+        assert_eq!(current2.identity(), replacement2);
+        assert_eq!(current2.lifecycle, crate::api::model::PlaybackLifecycle::GraceActive);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3016,6 +3225,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
@@ -3051,6 +3261,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
@@ -3084,6 +3295,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
@@ -3115,6 +3327,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
@@ -3148,6 +3361,7 @@ mod tests {
                 provider: "test-tv",
                 stream_url: "tvchannel://test-tv::Prime",
                 addr: &fp.addr,
+                client_ip: "",
                 connection_permission: UserConnectionPermission::Allowed,
                 connection_kind: Some(crate::api::model::ConnectionKind::Normal),
                 socket_bound: false,
@@ -3159,5 +3373,203 @@ mod tests {
         }
         let session = state.active_users.get_user_session(&user.username, &token).await.expect("session stays");
         assert_eq!(session.identity(), identity, "a disarmed guard must not end a later session");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reused_placeholder_activation_never_arms_the_viewer_guard() {
+        use crate::api::api_utils::{activate_session_before_stream_open_with_playback_id, SessionActivationRequest};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _target, tv_input) = tv_test_state(temp.path());
+        let user = test_user(2);
+        let fp = fingerprint(56011);
+        let token = crate::api::api_utils::create_session_fingerprint(&fp, &user.username, 42, false);
+        let pli = stream_channel();
+        // A fresh token inserts its placeholder in this activation.
+        let fresh = activate_session_before_stream_open_with_playback_id(
+            &state,
+            SessionActivationRequest {
+                fingerprint: &fp,
+                input: &tv_input,
+                user: &user,
+                session_token: "fp|tv-alice|42|fresh41",
+                request_class: None,
+                virtual_id: shared::model::VirtualId::new(42),
+                item_type: pli.item_type,
+                stream_url: &pli.url,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: crate::api::model::ConnectionKind::Normal,
+                granted_grace_mode: None,
+                socket_bound: true,
+            },
+            None,
+        )
+        .await;
+        assert!(fresh.placeholder_created, "the inserting activation owns its placeholder");
+        assert!(fresh.placeholder_identity.is_some());
+        state.active_users.terminate_session(&user.username, "fp|tv-alice|42|fresh41").await;
+        // The live shared session of the first viewer: a follow-up
+        // activation reuses its placeholder and must stay unowned.
+        state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: &token,
+                virtual_id: 42,
+                provider: "test-tv",
+                stream_url: "tvchannel://test-tv::Prime",
+                addr: &fp.addr,
+                client_ip: "",
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: true,
+            })
+            .await;
+        state.active_users.mark_grace_active(&user.username, &token).await;
+        if let Some(version) = state.active_users.grace_active_version(&user.username, &token).await {
+            state.active_users.activate_grace_active(&user.username, &token, version).await;
+        }
+        let identity = state.active_users.session_identity(&user.username, &token).await.expect("session identity");
+        let activation = activate_session_before_stream_open_with_playback_id(
+            &state,
+            SessionActivationRequest {
+                fingerprint: &fp,
+                input: &tv_input,
+                user: &user,
+                session_token: &token,
+                request_class: None,
+                virtual_id: shared::model::VirtualId::new(42),
+                item_type: pli.item_type,
+                stream_url: &pli.url,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: crate::api::model::ConnectionKind::Normal,
+                granted_grace_mode: None,
+                socket_bound: true,
+            },
+            None,
+        )
+        .await;
+        assert!(!activation.placeholder_created, "a reused placeholder stays unowned");
+        assert_eq!(activation.placeholder_identity, Some(identity));
+        // The activation path arms the guard only for a created
+        // placeholder; dropping the guard then ends nothing.
+        let mut guard = TvViewerSessionGuard::new(&state, &user.username, &token, None);
+        if activation.placeholder_created {
+            guard.note_created(activation.placeholder_identity);
+        }
+        drop(guard);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let session = state
+            .active_users
+            .get_user_session(&user.username, &token)
+            .await
+            .expect("cancel during the fenced registration must not end the shared live session");
+        assert_eq!(session.identity(), identity);
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1);
+    }
+
+    #[tokio::test]
+    async fn evict_user_oldest_replaces_a_counted_tv_viewer() {
+        use crate::api::api_utils::{resolve_admission_with_strategies, AdmissionRequest, EvictionReentryGuard};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = Config {
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            user_access_control: true,
+            reverse_proxy: Some(crate::model::ReverseProxyConfig {
+                resource_rewrite_disabled: false,
+                rewrite_secret: [0; 16],
+                resource_retry: crate::model::ResourceRetryConfig::default(),
+                disabled_header: None,
+                stream: Some(crate::model::StreamConfig {
+                    admission_strategies: Some(vec![shared::model::AdmissionStrategy::EvictUserOldest]),
+                    grace_period_millis: 0,
+                    ..Default::default()
+                }),
+                cache: None,
+                rate_limit: None,
+                geoip: None,
+                stream_history: None,
+                qos_aggregation: None,
+                hls_cache: None,
+                hls_origin_telemetry: None,
+            }),
+            ..Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let tv_input = Arc::new(ConfigInput {
+            name: Arc::from("test-tv"),
+            input_type: InputType::TvChannel,
+            enabled: true,
+            channels: Some(crate::model::TvInputConfig { channels: vec![tv_channel_config()] }),
+            ..ConfigInput::default()
+        });
+        state.app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::clone(&tv_input)],
+            ..tuliprox_core::model::SourcesConfig::default()
+        }));
+        let target = Arc::new(test_target("test"));
+        let instances = FakeTvInstances::new(temp.path().join("fake-origin"), 2);
+        state.tv.register_fake_channel_for_test("test-tv::Prime", "test-tv", tv_channel_config(), &instances).await;
+        let user = test_user(1);
+        let fp = fingerprint(56021);
+        let token = crate::api::api_utils::create_session_fingerprint(&fp, &user.username, 42, false);
+        let response =
+            entry_response(&state, &target, &tv_input, &user, &fp, UserConnectionPermission::Allowed, false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_prefix, mut body) = read_prefix(response.into_body(), 376).await;
+        assert_eq!(state.active_users.user_connections(&user.username).await, 1, "the TV viewer holds the only slot");
+        assert!(state.active_users.get_user_session(&user.username, &token).await.is_some());
+        // A second device at the limit evicts the TV viewer instead
+        // of being denied.
+        let second_fp = fingerprint(56031);
+        let resolution = resolve_admission_with_strategies(
+            &state.admission_ctx(),
+            AdmissionRequest {
+                username: &user.username,
+                max_connections: 1,
+                soft_connections: 0,
+                client_ip: &second_fp.client_ip,
+                request_addr: &second_fp.addr,
+                use_session_admission: false,
+                session_token: None,
+                activate_unbound_session: false,
+                eviction_reentry_guard: EvictionReentryGuard::Session("second-device"),
+            },
+        )
+        .await;
+        assert_eq!(resolution.admission.permission(), UserConnectionPermission::Allowed);
+        assert!(state.active_users.get_user_session(&user.username, &token).await.is_none(), "viewer session ended");
+        assert_eq!(state.active_users.user_connections(&user.username).await, 0, "the slot freed exactly once");
+        let fanout = instances.ts_pipeline(0).fanout();
+        let mut packet = vec![0xFFu8; 188];
+        packet[0] = 0x47;
+        fanout.write(bytes::Bytes::from([packet.clone(), packet].concat()), None);
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame()).await.expect("frame arrives in time");
+        assert!(frame.is_none(), "the evicted TV body ends instead of streaming on");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn touch_suspended_past_deadline_ends_delivery() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let slow_touch = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            true
+        };
+        let poll = tokio::spawn(touch_before_deadline(Some(deadline), slow_touch));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let touched = tokio::time::timeout(Duration::from_secs(2), poll)
+            .await
+            .expect("the deadline bound ends the touch")
+            .expect("touch task joins");
+        assert!(!touched, "a touch that ends after the deadline reports no delivery");
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(touch_before_deadline(Some(later), async { true }).await, "a touch before the deadline passes");
+        assert!(touch_before_deadline(None, async { true }).await, "no deadline passes a live touch through");
+        assert!(!touch_before_deadline(None, async { false }).await, "no deadline keeps a dead touch dead");
     }
 }

@@ -347,27 +347,43 @@ impl TvHlsSettings {
         u32::try_from(bound_ms.div_ceil(1_000)).unwrap_or(u32::MAX)
     }
 
+    /// Media-time lag the continuous TS remuxer can trail the
+    /// live edge by: one chunk span plus the larger of the
+    /// encoder lead and the playlist window span.
+    pub fn remuxer_lag_ms(&self) -> u64 {
+        let segment_ms = self.segment_ms.max(1);
+        let chunk_ms = if self.chunk_ms == 0 { 60_000 } else { self.chunk_ms };
+        let lead_ms = u64::try_from(self.lead.as_millis()).unwrap_or(u64::MAX);
+        let window_ms = segment_ms.saturating_mul(self.window_segments.max(1) as u64);
+        chunk_ms.saturating_add(lead_ms.max(window_ms))
+    }
+
     /// Segments kept on disk: the window plus grace, grown to cover
-    /// the continuous TS remuxer lag. The remuxer reads segments at
-    /// realtime pace while the encoder registers one chunk span in a
-    /// burst, so it trails the newest segment by up to one chunk span
-    /// plus the window. Shorter retention deletes the segment the
-    /// remuxer opens next and the remuxer exits. A zero chunk span
-    /// encodes whole items; the floor then covers the default span.
-    /// The lag is media time, so it converts to records at the
-    /// shortest segment the timeline can carry (one second): short
-    /// items produce shorter segments than the nominal segment
-    /// length, and sizing by the nominal length would keep less
-    /// media time than the encoder lead.
+    /// the continuous TS remuxer lag plus one more chunk span. The
+    /// remuxer reads segments at realtime pace while the encoder
+    /// registers one chunk span in a burst, so it trails the newest
+    /// segment by up to the lag. The feeder also starts a full lag
+    /// behind the live edge, and the next burst lands before it
+    /// consumes that trail, so retention covers the start budget
+    /// plus the burst: short of that, the burst evicts the segment
+    /// the feeder opens next and the remuxer exits. A zero chunk
+    /// span encodes whole items; the floor then covers the default
+    /// span. The covered span is media time, so it converts to
+    /// records at the shortest segment the timeline can carry (one
+    /// second): short items produce shorter segments than the
+    /// nominal segment length, and sizing by the nominal length
+    /// would keep less media time than the encoder lead. Keeping
+    /// more records costs disk: at the nominal segment length the
+    /// retained count holds several minutes of segment files per
+    /// channel.
     pub fn retained_segments(&self) -> usize {
         let window = self.window_segments.max(1);
         let segment_ms = self.segment_ms.max(1);
         let shortest_segment_ms = segment_ms.min(1_000);
         let chunk_ms = if self.chunk_ms == 0 { 60_000 } else { self.chunk_ms };
-        let lead_ms = u64::try_from(self.lead.as_millis()).unwrap_or(u64::MAX);
-        let lag_ms = chunk_ms.saturating_add(lead_ms.max(segment_ms.saturating_mul(window as u64)));
-        let lag_segments = usize::try_from(lag_ms.div_ceil(shortest_segment_ms)).unwrap_or(usize::MAX);
-        let needed = window.saturating_add(lag_segments).saturating_add(2);
+        let covered_ms = self.remuxer_lag_ms().saturating_add(chunk_ms);
+        let covered_segments = usize::try_from(covered_ms.div_ceil(shortest_segment_ms)).unwrap_or(usize::MAX);
+        let needed = window.saturating_add(covered_segments).saturating_add(2);
         needed.max(window.saturating_add(self.grace_segments))
     }
 }
@@ -457,6 +473,11 @@ struct OriginState {
     /// The next successful publish reconciles the directory so
     /// the dropped files do not leak.
     deletions_dropped: bool,
+    /// Highest segment index whose pending deletion was dropped.
+    /// The sweep deletes only files at or below the cutoff
+    /// captured with the published playlist, so a segment the
+    /// encoder wrote but has not registered yet survives.
+    dropped_up_to: Option<u64>,
 }
 
 /// Bound for evicted segment files awaiting a playlist publish.
@@ -471,8 +492,11 @@ const MAX_PENDING_DELETIONS: usize = 4096;
 fn push_pending_deletion(state: &mut OriginState, path: PathBuf) {
     state.pending_deletions.push(path);
     while state.pending_deletions.len() > MAX_PENDING_DELETIONS {
-        state.pending_deletions.remove(0);
+        let dropped = state.pending_deletions.remove(0);
         state.deletions_dropped = true;
+        if let Some(index) = dropped.file_name().and_then(|name| name.to_str()).and_then(parse_segment_index) {
+            state.dropped_up_to = Some(state.dropped_up_to.map_or(index, |cutoff| cutoff.max(index)));
+        }
         log::warn!("tv hls pending segment deletions over bound; oldest entry dropped");
     }
 }
@@ -511,6 +535,7 @@ impl HlsOrigin {
                 discontinuity_base: 0,
                 pending_deletions: Vec::new(),
                 deletions_dropped: false,
+                dropped_up_to: None,
             }),
             write_lock: tokio::sync::Mutex::new(()),
             changed: tokio::sync::Notify::new(),
@@ -647,10 +672,10 @@ impl HlsOrigin {
     /// is still current. A worker from an older run reports `false`
     /// here instead of mixing its segments into the new timeline.
     pub async fn register_as(&self, record: SegmentRecord, generation: u64) -> bool {
-        // Snapshot the pending deletions together with the
-        // playlist text, in the same critical section that commits
-        // this registration.
-        let accepted: Option<(String, Vec<PathBuf>)> = {
+        // Snapshot the pending deletions and the dropped-deletion
+        // cutoff together with the playlist text, in the same
+        // critical section that commits this registration.
+        let accepted: Option<(String, Vec<PathBuf>, Option<u64>)> = {
             let mut state = self.state.lock().await;
             if state.generation != generation {
                 return false;
@@ -670,12 +695,12 @@ impl HlsOrigin {
                 state.playlist_text =
                     Some(render_playlist(&state.records, self.window, self.target_duration_secs, base));
                 let text = state.playlist_text.clone().unwrap_or_default();
-                Some((text, state.pending_deletions.clone()))
+                Some((text, state.pending_deletions.clone(), state.dropped_up_to))
             } else {
                 None
             }
         };
-        let Some((_accepted_text, captured_deletions)) = accepted else { return false };
+        let Some((_accepted_text, captured_deletions, dropped_cutoff)) = accepted else { return false };
         self.changed.notify_waiters();
         let _write_guard = self.write_lock.lock().await;
         // Re-read under the write lock: a writer delayed since its
@@ -695,19 +720,28 @@ impl HlsOrigin {
                         // so this write can never delete a file its
                         // own playlist still references. A failed
                         // publish likewise keeps every entry pending.
-                        let captured: HashSet<PathBuf> = captured_deletions.iter().cloned().collect();
-                        {
-                            let mut state = self.state.lock().await;
-                            state.pending_deletions.retain(|path| !captured.contains(path));
-                        }
-                        for path in captured_deletions {
-                            if let Err(error) = tokio::fs::remove_file(&path).await {
-                                if error.kind() != std::io::ErrorKind::NotFound {
-                                    log::debug!("tv hls stale segment remove failed {}: {error}", path.display());
+                        // Dequeue only entries whose unlink
+                        // succeeded (or found nothing): a failed
+                        // unlink stays pending for the next publish.
+                        let mut deleted: HashSet<PathBuf> = HashSet::new();
+                        for path in &captured_deletions {
+                            match tokio::fs::remove_file(path).await {
+                                Ok(()) => {
+                                    deleted.insert(path.clone());
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    deleted.insert(path.clone());
+                                }
+                                Err(error) => {
+                                    log::warn!("tv hls stale segment remove failed {}: {error}", path.display());
                                 }
                             }
                         }
-                        self.reconcile_dropped_deletions().await;
+                        if !deleted.is_empty() {
+                            let mut state = self.state.lock().await;
+                            state.pending_deletions.retain(|path| !deleted.contains(path));
+                        }
+                        self.reconcile_dropped_deletions(dropped_cutoff).await;
                     }
                     Err(error) => {
                         log::warn!("tv hls playlist write failed in {}: {error}", self.dir.display());
@@ -720,27 +754,63 @@ impl HlsOrigin {
 
     /// Reclaims segment files whose pending deletion was dropped
     /// at the bound. Runs only after a successful publish, under
-    /// the write lock: files of retained records (a superset of
-    /// the published playlist window) stay, every other segment
-    /// file goes. The flag clears before the sweep, so a drop
-    /// during the sweep re-arms it for the next publish.
-    async fn reconcile_dropped_deletions(&self) {
+    /// the write lock. Only files at or below `cutoff` (captured
+    /// with the published playlist in one critical section) and
+    /// outside the retained records go, so a segment the encoder
+    /// wrote but has not registered yet survives. The flag stays
+    /// set until a sweep completes without error and no drop
+    /// landed during the sweep.
+    async fn reconcile_dropped_deletions(&self, cutoff: Option<u64>) {
         let retained: HashSet<String> = {
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             if !state.deletions_dropped {
                 return;
             }
-            state.deletions_dropped = false;
             state.records.iter().map(|record| record.name.clone()).collect()
         };
-        if let Ok(mut entries) = tokio::fs::read_dir(&self.dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let name = entry.file_name();
-                if let Some(name) = name.to_str() {
-                    if is_valid_segment_name(name) && !retained.contains(name) {
-                        let _ = tokio::fs::remove_file(entry.path()).await;
+        let Some(cutoff) = cutoff else { return };
+        let mut failed = false;
+        match tokio::fs::read_dir(&self.dir).await {
+            Ok(mut entries) => loop {
+                match entries.next_entry().await {
+                    Ok(Some(entry)) => {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else { continue };
+                        let Some(index) = parse_segment_index(name) else { continue };
+                        if index <= cutoff && !retained.contains(name) {
+                            match tokio::fs::remove_file(entry.path()).await {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => {
+                                    failed = true;
+                                    log::warn!(
+                                        "tv hls dropped segment sweep failed {}: {error}",
+                                        entry.path().display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        failed = true;
+                        log::warn!("tv hls dropped segment sweep read failed in {}: {error}", self.dir.display());
+                        break;
                     }
                 }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                failed = true;
+                log::warn!("tv hls dropped segment sweep read failed in {}: {error}", self.dir.display());
+            }
+        }
+        if !failed {
+            let mut state = self.state.lock().await;
+            // A drop above the swept cutoff (landed during the
+            // publish or the sweep) keeps the flag for the next one.
+            if state.dropped_up_to == Some(cutoff) {
+                state.deletions_dropped = false;
             }
         }
     }
@@ -761,6 +831,7 @@ impl HlsOrigin {
             state.discontinuity_base = 0;
             state.pending_deletions.clear();
             state.deletions_dropped = false;
+            state.dropped_up_to = None;
         }
         self.changed.notify_waiters();
         let _write_guard = self.write_lock.lock().await;
@@ -1165,6 +1236,59 @@ mod tests {
         assert!(!origin.state.lock().await.deletions_dropped, "the flag clears after the reconcile");
     }
 
+    #[tokio::test]
+    async fn failed_pending_deletion_stays_pending_for_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), 1, 0, 6);
+        // A directory at the segment path makes the unlink fail
+        // with a non-NotFound error.
+        tokio::fs::create_dir(dir.join(segment_file_name(0))).await.unwrap();
+        assert!(origin.register(rec(0, 4000, false)).await);
+        tokio::fs::write(dir.join(segment_file_name(1)), b"x").await.unwrap();
+        assert!(origin.register(rec(1, 4000, false)).await);
+        let pending = origin.state.lock().await.pending_deletions.clone();
+        assert_eq!(pending, vec![dir.join(segment_file_name(0))]);
+        tokio::fs::remove_dir(dir.join(segment_file_name(0))).await.unwrap();
+        tokio::fs::write(dir.join(segment_file_name(2)), b"x").await.unwrap();
+        assert!(origin.register(rec(2, 4000, false)).await);
+        let pending = origin.state.lock().await.pending_deletions.clone();
+        assert!(pending.is_empty(), "a successful retry clears the pending deletion: {pending:?}");
+    }
+
+    #[tokio::test]
+    async fn dropped_deletion_sweep_keeps_unregistered_segments_above_cutoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chan");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let origin = HlsOrigin::new(dir.clone(), 2, 0, 6);
+        for index in 0..2u64 {
+            tokio::fs::write(dir.join(segment_file_name(index)), b"x").await.unwrap();
+            assert!(origin.register(rec(index, 4000, false)).await);
+        }
+        // Overflow drops the pending deletion for segment 0, so
+        // the sweep cutoff is 0. Segment 3 is written by the
+        // encoder but not registered yet.
+        {
+            let mut state = origin.state.lock().await;
+            push_pending_deletion(&mut state, dir.join(segment_file_name(0)));
+            for extra in 0..MAX_PENDING_DELETIONS {
+                push_pending_deletion(&mut state, dir.join(format!("filler-{extra}.ts")));
+            }
+            assert!(state.deletions_dropped, "overflow must flag the dropped deletion");
+        }
+        tokio::fs::write(dir.join(segment_file_name(3)), b"future").await.unwrap();
+        tokio::fs::write(dir.join(segment_file_name(2)), b"x").await.unwrap();
+        assert!(origin.register(rec(2, 4000, false)).await);
+        assert!(!dir.join(segment_file_name(0)).exists(), "the evicted segment file is gone");
+        assert!(
+            dir.join(segment_file_name(3)).exists(),
+            "the sweep must not delete a segment above the eviction cutoff"
+        );
+        assert!(!origin.state.lock().await.deletions_dropped, "the flag clears after the sweep");
+    }
+
     #[test]
     fn truncated_channel_dir_names_never_collide_with_plain_keys() {
         // The reviewer case: a long id whose truncated form used
@@ -1324,24 +1448,27 @@ mod tests {
     #[test]
     fn retained_segments_cover_the_ts_remuxer_lag() {
         // Defaults: window 6, segment 4 s, chunk 60 s, grace 3, lead 45 s.
-        // Lag = chunk span + max(lead, window span) = 105 s. Sized
-        // at the shortest possible segment (1 s), that is 105
-        // records, plus the window and a two-record margin:
-        // 6 + 105 + 2 = 113. One-second items produce one-second
-        // segments, so retention must cover the lag in media time,
-        // not in nominal segments.
+        // Lag = chunk span + max(lead, window span) = 105 s. The
+        // feeder starts that far behind the live edge and the next
+        // chunk burst adds another 60 s before the feeder consumes
+        // the trail, so retention covers 105 s + 60 s. At the
+        // shortest possible segment (1 s) that is 165 records, plus
+        // the window and a two-record margin: 6 + 165 + 2 = 173.
+        // One-second items produce one-second segments, so retention
+        // must cover the span in media time, not in nominal segments.
         let settings = TvHlsSettings::default();
-        assert_eq!(settings.retained_segments(), 113);
-        assert_eq!(settings.retained_segments() - settings.window_segments, 107);
-        // A smaller chunk span shrinks the lag: 8 s + 45 s = 53 s =
-        // 53 one-second records, plus the window and margin:
-        // 6 + 53 + 2 = 61.
+        assert_eq!(settings.retained_segments(), 173);
+        assert_eq!(settings.retained_segments() - settings.window_segments, 167);
+        // A smaller chunk span shrinks both the lag and the burst
+        // headroom: 8 s + 45 s lag plus an 8 s burst = 61 s = 61
+        // one-second records, plus the window and margin:
+        // 6 + 61 + 2 = 69.
         let small_chunk = TvHlsSettings { chunk_ms: 8_000, ..TvHlsSettings::default() };
-        assert_eq!(small_chunk.retained_segments(), 61);
+        assert_eq!(small_chunk.retained_segments(), 69);
         // A zero chunk span encodes whole items; the floor keeps
         // the default-span retention.
         let whole_items = TvHlsSettings { chunk_ms: 0, ..TvHlsSettings::default() };
-        assert_eq!(whole_items.retained_segments(), 113);
+        assert_eq!(whole_items.retained_segments(), 173);
         // An explicit grace above the lag wins over the formula.
         let deep_grace = TvHlsSettings { grace_segments: 200, ..TvHlsSettings::default() };
         assert_eq!(deep_grace.retained_segments(), 206);

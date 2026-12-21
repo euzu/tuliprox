@@ -391,6 +391,7 @@ async fn pinned_stalker_playlist_does_not_overwrite_rebound_session_or_store_ret
                     provider: "switched-provider",
                     stream_url: rebound_url,
                     addr: &addr,
+                    client_ip: "",
                     connection_permission: UserConnectionPermission::Allowed,
                     connection_kind: Some(ConnectionKind::Normal),
                     socket_bound: PlaylistItemType::LiveHls.uses_socket_bound_session(),

@@ -16,6 +16,7 @@ async fn touch_http_activity_is_processed_by_socket_activity_worker() {
             provider: "provider_1",
             stream_url: "http://provider-1.example/live.ts",
             addr: &addr,
+            client_ip: "",
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(crate::ConnectionKind::Normal),
             socket_bound: true,
