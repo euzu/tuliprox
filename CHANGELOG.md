@@ -8,6 +8,8 @@
 - Explorer override lookups ignore empty entries, matching the server: an empty alias entry no longer shadows the parent entry.
 - Undoing a bulk edit after a lost save response now settles when the server already holds the undo result.
 
+## 3.4.0 (2026-12-20)
+
 - **Per-cluster reverse proxy stream buffer.** `reverse_proxy.stream.buffer` gains a `clusters` list
   (`live`, `vod`, `series`; catch-up counts as VOD). With `clusters: [live]`, only live streams allocate the
   RAM ring buffer; VOD, series, and catch-up streams are piped directly with no ring buffer, which saves RAM
@@ -1082,7 +1084,7 @@
   the cleanup, retired runtimes leave the radio handoff chain once their last listener ends, and the README
   hardware-encoding line no longer claims VideoToolbox for the Docker image (it is macOS only).
 
-## ⚠️ Breaking Changes
+## ⚠️ Breaking Changes 3.4.0
 
 - **Deprecated `vesper_sync` player sync aliases removed.** Use the generic names introduced earlier; stored sync data
   under `<storage_dir>/sync/` is unchanged:
@@ -1349,7 +1351,7 @@
   up; a subscription naming `library.scan.completed` exactly will stop being told about failed scans and needs the new
   id added.
 
-## 🌟 New Features
+## 🌟 New Features 3.4.0
 
 - **Named outgoing proxies (`proxies:`) with per-provider, per-input, and per-alias routing.** `config.yml` now
   accepts a `proxies:` list alongside the global `proxy:` default. Each entry defines a named outgoing proxy (`name`,
@@ -3078,7 +3080,7 @@
   The playlist explorer shows the effective rating with its source; the detail panel shows the provider and the IMDb
   rating side by side.
 
-## ⚙️ Optimizations
+## ⚙️ Optimizations 3.4.0
 
 - **Leaner spool records for background `playlist.loaded` plugins.** A spool record now carries only the item fields the
   plugin receives, written positionally instead of as the whole item with field names, which shrinks the temporary spool
@@ -3275,7 +3277,7 @@
   database is rewritten, so repeated `epg_status` queries no longer rescan it. A cache hit is answered from the file
   metadata alone: it takes no scan slot and no file lock and does not open the database.
 
-## 🐛 Fixes
+## 🐛 Fixes 3.4.0
 
 - **Matchday no longer shows a tile in the source editor.** The plugin page stays in the menu; the source editor
   canvas no longer carries the Matchday frame.
@@ -4435,7 +4437,7 @@
   a URL-derived extension was published as `.mkv` and would have built `813563..mkv`; it is stripped now. Series
   episodes are unchanged: their properties carry no provider URL at that layer.
 
-## ⚙️ New Settings
+## ⚙️ New Settings 3.4.0
 
 - **config.yml (`jobs`)**: one block per lane - `playlist_update`, `library_scan`, `geoip_update`,
   `imdb_ratings_update`, `plugin_task` - each with `queue_size` (default 16, 1-1024), `history_size` (default 30,
@@ -4667,7 +4669,7 @@
   - Added the schedule type `ImdbRatingsUpdate` (aliases `imdb_ratings_update`, `imdb`) to refresh the IMDb ratings
     table. It requires `metadata_update.imdb.enabled: true`; a daily run is the recommended default.
 
-## 🛠 Maintenance
+## 🛠 Maintenance 3.4.0
 
 - **Docker images ship FFmpeg 9.0.2.** The bundled static `ffmpeg`/`ffprobe` moved from 7.1 to 9.0.2, and the
   resource build uses FFmpeg 9.0. The `ffprobe` JSON fields that Tuliprox reads are unchanged.
