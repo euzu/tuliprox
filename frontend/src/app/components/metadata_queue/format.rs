@@ -210,6 +210,47 @@ pub fn displayed_selected_count(
     }
 }
 
+/// Whether the bulk bar shows: the selection holds a target for the
+/// shown filter. The displayed count never gates the bar, because an
+/// estimate or a server count of zero still leaves a selection the
+/// user must be able to clear.
+pub fn bulk_bar_visible(
+    selection: &Selection<String, MetadataQueueFilterDto>,
+    filter: &MetadataQueueFilterDto,
+) -> bool {
+    !selection.is_empty_target(filter)
+}
+
+/// Whether bulk delete and ignore can act. Explicit ids act whenever
+/// any exist. In filter mode a server count of zero is a known zero
+/// (sampling rows never count) and disables both; a missing server
+/// count is not known zero and leaves them enabled.
+pub fn bulk_actions_enabled(
+    selection: &Selection<String, MetadataQueueFilterDto>,
+    filter: &MetadataQueueFilterDto,
+    server_count: Option<u64>,
+) -> bool {
+    if selection.is_empty_target(filter) {
+        return false;
+    }
+    !selection.is_all_matches() || server_count != Some(0)
+}
+
+/// The stored server count when counting starts for the next selector.
+/// A count belongs to the selector that produced it: a new selector,
+/// or no selector, clears it so the client estimate shows meanwhile
+/// and a failed request leaves no stale value behind.
+pub fn server_count_at_count_start(
+    previous_selector: Option<&MetadataQueueSelectorDto>,
+    next_selector: Option<&MetadataQueueSelectorDto>,
+    stored_count: Option<u64>,
+) -> Option<u64> {
+    match (previous_selector, next_selector) {
+        (Some(previous), Some(next)) if previous == next => stored_count,
+        _ => None,
+    }
+}
+
 /// Whether an entry's input is paused under the given pause state.
 pub fn input_is_paused(entry: &MetadataQueueEntryDto, paused_inputs: &[String]) -> bool {
     paused_inputs.iter().any(|input| input == &entry.input)
@@ -410,6 +451,70 @@ mod tests {
         // A stale filter snapshot shows no selection.
         let other = MetadataQueueFilterDto { input: Some("input_b".to_string()), ..MetadataQueueFilterDto::default() };
         assert_eq!(displayed_selected_count(&selection, &other, Some(24), 26), 0);
+    }
+
+    #[test]
+    fn bulk_bar_stays_visible_when_the_estimate_undercounts_to_zero() {
+        let filter = MetadataQueueFilterDto::default();
+        let mut selection = queue_selection();
+        selection.select_all_matches(filter.clone());
+        // Two exclusions left the queue on a partial page: the estimate
+        // subtracts both and reads zero before the first server answer.
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        assert_eq!(displayed_selected_count(&selection, &filter, None, 2), 0);
+        assert!(bulk_bar_visible(&selection, &filter), "a non-empty selection keeps the bar and its clear control");
+        assert!(bulk_actions_enabled(&selection, &filter, None), "a missing count is not a known zero");
+
+        let empty = queue_selection();
+        assert!(!bulk_bar_visible(&empty, &filter));
+        assert!(!bulk_actions_enabled(&empty, &filter, None));
+    }
+
+    #[test]
+    fn bulk_bar_stays_visible_when_the_server_count_is_zero_for_sampling_rows() {
+        let filter = MetadataQueueFilterDto::default();
+        let mut selection = queue_selection();
+        selection.select_all_matches(filter.clone());
+        // Sampling rows never count on the server, so the count is zero
+        // while every checkbox stays selected.
+        assert_eq!(displayed_selected_count(&selection, &filter, Some(0), 26), 0);
+        assert!(bulk_bar_visible(&selection, &filter), "clear stays available at a known zero");
+        assert!(!bulk_actions_enabled(&selection, &filter, Some(0)), "delete and ignore disable at a known zero");
+        assert!(bulk_actions_enabled(&selection, &filter, Some(3)));
+        assert!(bulk_actions_enabled(&selection, &filter, None));
+    }
+
+    #[test]
+    fn bulk_actions_stay_enabled_for_explicit_ids() {
+        let filter = MetadataQueueFilterDto::default();
+        let mut selection = queue_selection();
+        selection.toggle("a".to_string());
+        assert!(bulk_bar_visible(&selection, &filter));
+        assert!(bulk_actions_enabled(&selection, &filter, Some(0)), "explicit ids count locally, not from the server");
+    }
+
+    #[test]
+    fn count_start_clears_a_count_from_another_selector() {
+        let filter_a =
+            MetadataQueueFilterDto { input: Some("input_a".to_string()), ..MetadataQueueFilterDto::default() };
+        let filter_b =
+            MetadataQueueFilterDto { input: Some("input_b".to_string()), ..MetadataQueueFilterDto::default() };
+        let mut selection_a = queue_selection();
+        selection_a.select_all_matches(filter_a.clone());
+        let selector_a = selector_dto(&selection_a, &filter_a);
+        let mut selection_b = queue_selection();
+        selection_b.select_all_matches(filter_b.clone());
+        let selector_b = selector_dto(&selection_b, &filter_b);
+
+        // Input A counted zero; input B starts counting and shows the
+        // client estimate, not the stale zero.
+        let stored = server_count_at_count_start(Some(&selector_a), Some(&selector_b), Some(0));
+        assert_eq!(stored, None);
+        assert_eq!(displayed_selected_count(&selection_b, &filter_b, stored, 7), 7);
+        // Re-counting the same selector keeps its last answer.
+        assert_eq!(server_count_at_count_start(Some(&selector_a), Some(&selector_a), Some(25)), Some(25));
+        assert_eq!(server_count_at_count_start(Some(&selector_a), None, Some(0)), None);
     }
 
     #[test]

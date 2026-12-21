@@ -956,9 +956,12 @@ impl MetadataUpdateManager {
     }
 
     /// Counts the listed entries still present at their generation.
-    /// Missing entries and stale generations do not count.
+    /// Missing entries and stale generations do not count. Duplicate
+    /// ids count once per entry, matching what delete or ignore
+    /// removes for the same selector.
     pub fn count_queue_entries(&self, ids: &[QueueEntryId]) -> usize {
         let mut matched = 0_usize;
+        let mut matched_keys: HashSet<(Arc<str>, TaskKey)> = HashSet::new();
         let mut digest_maps: HashMap<Arc<str>, HashMap<String, TaskKey>> = HashMap::new();
         for id in ids {
             let Some(task_key) = self.resolve_entry_key(id, &mut digest_maps) else {
@@ -970,7 +973,7 @@ impl MetadataUpdateManager {
                     .get(&task_key)
                     .is_some_and(|entry| entry.generation.load(Ordering::Relaxed) == id.generation)
             });
-            if present {
+            if present && matched_keys.insert((Arc::clone(&id.input_name), task_key)) {
                 matched += 1;
             }
         }
