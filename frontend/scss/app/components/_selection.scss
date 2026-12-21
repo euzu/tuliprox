@@ -1,0 +1,41 @@
+// Reusable selection parts: the bulk action bar above a paged table and
+// the checkbox cells of its rows.
+
+.tp__selection-bar {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: center;
+  gap: var(--gap-default);
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--padding-small) var(--padding-default);
+  background-color: var(--card-background-color);
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius);
+
+  &__count {
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    color: var(--text-color);
+  }
+
+  &__actions {
+    display: inline-flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    margin-left: auto;
+  }
+}
+
+.tp__selection-checkbox {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tp__regex-select-field {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: flex-start;
+  gap: var(--gap-default);
+}

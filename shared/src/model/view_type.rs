@@ -25,6 +25,7 @@ const RECORDING_LIBRARY: &str = "recording_library";
 const RECORDING_RULES: &str = "recording_rules";
 const RECORDING_RULE_FORM: &str = "recording_rule_form";
 const PLUGINS: &str = "plugins";
+const METADATA_QUEUE: &str = "metadata_queue";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, EnumIter)]
 pub enum ViewType {
@@ -51,6 +52,7 @@ pub enum ViewType {
     RecordingRules,
     RecordingRuleForm,
     Plugins,
+    MetadataQueue,
 }
 
 impl ViewType {
@@ -79,6 +81,7 @@ impl ViewType {
             ViewType::RecordingRules => RECORDING_RULES,
             ViewType::RecordingRuleForm => RECORDING_RULE_FORM,
             ViewType::Plugins => PLUGINS,
+            ViewType::MetadataQueue => METADATA_QUEUE,
         }
     }
 }
@@ -110,6 +113,7 @@ impl FromStr for ViewType {
             RECORDING_RULES => Ok(ViewType::RecordingRules),
             RECORDING_RULE_FORM => Ok(ViewType::RecordingRuleForm),
             PLUGINS => Ok(ViewType::Plugins),
+            METADATA_QUEUE => Ok(ViewType::MetadataQueue),
             _ => Err(TuliproxError::Config(format!("Unknown view type: {s}"))),
         }
     }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Metadata queue view.** The web UI shows the live metadata queue with statistics,
+  filters, and delete, ignore, and pause actions. See
+  [Metadata update](docs/src/configuration/metadata-update.md).
+
 - **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into
   continuous live channels with a schedule, served as HLS or MPEG-TS. See
   [TV Channels](docs/src/configuration/tv-channels.md).

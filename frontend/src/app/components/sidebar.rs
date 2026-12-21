@@ -191,6 +191,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.playlist_write, NavEntry::new(ViewType::PlaylistUpdate, "Refresh", "LABEL.UPDATE")),
                 (access.playlist_read, NavEntry::new(ViewType::PlaylistStats, "Stats", "LABEL.PLAYLIST_STATS")),
                 (access.playlist_read, NavEntry::new(ViewType::PlaylistExplorer, "Live", "LABEL.PLAYLIST_VIEWER")),
+                (access.playlist_read, NavEntry::new(ViewType::MetadataQueue, "Metadata", "LABEL.METADATA_QUEUE")),
                 (access.epg_read, NavEntry::new(ViewType::PlaylistEpg, "Epg", "LABEL.PLAYLIST_EPG")),
                 (
                     access.source_read || access.playlist_read,
@@ -592,6 +593,7 @@ mod tests {
                 ViewType::PlaylistUpdate,
                 ViewType::PlaylistStats,
                 ViewType::PlaylistExplorer,
+                ViewType::MetadataQueue,
                 ViewType::PlaylistEpg,
                 ViewType::PlaylistSettings,
                 ViewType::RecordingLibrary,
@@ -614,6 +616,7 @@ mod tests {
                 ViewType::FailoverGroups,
                 ViewType::PlaylistStats,
                 ViewType::PlaylistExplorer,
+                ViewType::MetadataQueue,
                 ViewType::PlaylistSettings
             ]
         );

@@ -43,4 +43,7 @@ pub enum EventMessage {
     /// A background job was queued, merged, promoted, started, reported progress,
     /// was asked to stop, or finished.
     JobChanged(Arc<JobEventDto>),
+    /// The metadata queue counts changed on the server. Views re-read
+    /// the list and statistics over HTTP.
+    MetadataQueueChanged,
 }

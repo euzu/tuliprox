@@ -10,6 +10,7 @@ mod playlist_stats_view;
 mod stats_meta_line;
 mod targets_table;
 
+pub use kpi_card::KpiCard;
 pub use playlist_stats_view::*;
 
 /// Renders the `(before, value, after)` parts of [`crate::model::t_fmt_split`] with the value emphasized.

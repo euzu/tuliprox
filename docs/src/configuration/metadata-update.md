@@ -534,3 +534,33 @@ active **and** one of these conditions is met:
   Tuliprox "flattens" these into individually playable streams (`PlaylistItemType::Series`).
   Each episode is treated **individually** during probing, as codecs and resolutions
   can change from episode to episode.
+
+---
+
+## Metadata queue view
+
+The web UI sidebar entry **Metadata Queue** (Playlist section) shows the live metadata
+work queue. Listing and statistics need the `PlaylistRead` permission; the actions need
+`PlaylistWrite`.
+
+The header shows the pending count per type (resolve VOD, resolve series, probe live,
+probe VOD, probe series, sampling), the processed rate per minute, the errors of the last
+hour, the age of the oldest pending entry, and the pause state. It also states that
+pauses are runtime state and end on restart.
+
+Filters narrow the list by input, type, the TMDB reason flag, and a regex on the title,
+the input name, or the group (never the stream URL). The table shows type, input, title,
+group, TMDB, and the age of each entry. Rows can be selected by checkbox, by page, or
+with "select all matches" for the current filter.
+
+Actions:
+
+* **Delete** removes the selected entries. An entry that is already gone counts as skipped.
+* **Ignore** removes the selected entries and suppresses their re-enqueue for the usual
+  cooldown, so a playlist update does not queue them again right away.
+* **Pause / resume** stops or restarts processing globally, per type, or per input.
+  Enqueueing continues while paused, and a running entry finishes. Sampling rows offer
+  only the pause of their input.
+
+Bulk actions report how many entries matched and how many were skipped. The page
+re-reads itself when the queue changes on the server.
