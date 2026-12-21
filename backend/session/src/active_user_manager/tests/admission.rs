@@ -1400,6 +1400,8 @@ async fn streamless_eviction_setup(
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound,
+            tp_session_id: None,
+            classic_fallback_token: None,
         })
         .await;
     manager.mark_grace_active(username, token).await;
@@ -1543,8 +1545,6 @@ async fn streamless_candidate_uses_stored_client_ip() {
             connection_permission: UserConnectionPermission::Allowed,
             connection_kind: Some(ConnectionKind::Normal),
             socket_bound: false,
-            tp_session_id: None,
-            classic_fallback_token: None,
             tp_session_id: None,
             classic_fallback_token: None,
         })
