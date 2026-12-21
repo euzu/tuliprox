@@ -391,7 +391,8 @@ mod tests {
     use shared::model::{
         view_type::ViewType, AppConfigDto, ConfigInputDto, ContentSecurityPolicyConfigDto, HdHomeRunConfigDto,
         HdHomeRunDeviceConfigDto, LibraryConfigDto, LibraryScanDirectoryDto, MetadataUpdateConfigDto,
-        ReverseProxyConfigDto, SourcesConfigDto, StreamInfoConfigDto, WebAuthConfigDto, WebUiConfigDto,
+        ReverseProxyConfigDto, SourcesConfigDto, StreamInfoConfigDto, SubsonicConfigDto, WebAuthConfigDto,
+        WebUiConfigDto,
     };
     use std::rc::Rc;
 
@@ -522,6 +523,27 @@ mod tests {
         let rows = map_sources_to_playlist_rows(&sources);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.len(), 2);
+    }
+
+    #[test]
+    fn setup_subsonic_form_is_part_of_the_submitted_forms() {
+        use crate::app::components::{config::ConfigPage, setup::SetupStep};
+
+        assert_eq!(SetupStep::Subsonic.config_page(), Some(ConfigPage::Subsonic));
+
+        let config_ctx = ConfigContext { config: Some(Rc::new(AppConfigDto::default())), api_proxy: None };
+        let subsonic = SubsonicConfigDto { enabled: true, max_transcodes: 2, ..Default::default() };
+        let mut form_state = crate::app::components::setup::SetupConfigFormState::default();
+        form_state.update_form(ConfigForm::Subsonic(true, subsonic.clone()));
+        assert_eq!(form_state.collect_modified_forms(), vec![ConfigForm::Subsonic(true, subsonic.clone())]);
+
+        let app_cfg = build_setup_app_config(&config_ctx, &form_state, SourcesConfigDto::default());
+        assert_eq!(app_cfg.config.subsonic, Some(subsonic));
+
+        let mut form_state = crate::app::components::setup::SetupConfigFormState::default();
+        form_state.update_form(ConfigForm::Subsonic(true, SubsonicConfigDto::default()));
+        let app_cfg = build_setup_app_config(&config_ctx, &form_state, SourcesConfigDto::default());
+        assert_eq!(app_cfg.config.subsonic, None);
     }
 
     #[test]
