@@ -254,17 +254,11 @@ pub fn server_count_at_count_start(
     }
 }
 
-/// The stored server count after a failed count request. A failure
-/// for the current generation clears the count, so the client
-/// estimate gates the bar again. A stale failure keeps the count a
-/// newer request owns. A successful zero stays authoritative.
-pub fn server_count_after_failed_count(is_current: bool, stored_count: Option<u64>) -> Option<u64> {
-    if is_current {
-        None
-    } else {
-        stored_count
-    }
-}
+/// The update to the stored server count after a failed count request.
+/// A failure for the current generation clears the count, so the client
+/// estimate gates the bar again. A stale failure leaves the state alone:
+/// a newer request owns it. A successful zero stays authoritative.
+pub fn server_count_after_failed_count(is_current: bool) -> Option<Option<u64>> { is_current.then_some(None) }
 
 /// What a listing request does when the effect re-runs: start a fetch
 /// under a new generation, or fold into the in-flight fetch.
@@ -611,15 +605,13 @@ mod tests {
         assert!(!bulk_actions_enabled(&selection, &filter, Some(0)));
         // The same selector recounts it and fails: the stale zero
         // clears, so the client estimate gates the bar again.
-        let after_failure = server_count_after_failed_count(true, Some(0));
+        let after_failure = server_count_after_failed_count(true).unwrap_or(Some(0));
         assert_eq!(after_failure, None);
         assert!(bulk_actions_enabled(&selection, &filter, after_failure));
         assert_eq!(displayed_selected_count(&selection, &filter, after_failure, 7), 7);
-        // A failure for a stale generation keeps the newer count.
-        assert_eq!(server_count_after_failed_count(false, Some(0)), Some(0));
-        assert_eq!(server_count_after_failed_count(false, Some(25)), Some(25));
-        assert_eq!(server_count_after_failed_count(true, Some(25)), None);
-        assert_eq!(server_count_after_failed_count(true, None), None);
+        // A failure for a stale generation leaves the newer count alone.
+        assert_eq!(server_count_after_failed_count(false), None);
+        assert_eq!(server_count_after_failed_count(true), Some(None));
     }
 
     fn listing_query(filter: MetadataQueueFilterDto, page: u32, page_size: u16) -> MetadataQueueListQueryDto {
