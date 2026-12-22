@@ -150,6 +150,7 @@ normal tuliprox-parser -> tuliprox-core
 normal tuliprox-messaging -> shared
 normal tuliprox-messaging -> tuliprox-core
 normal tuliprox-library -> shared
+normal tuliprox-library -> tuliprox-btree
 normal tuliprox-library -> tuliprox-core
 normal tuliprox-core -> shared
 normal tuliprox-core -> tuliprox-mpegts
@@ -165,9 +166,11 @@ normal frontend -> shared
 dev tuliprox -> tuliprox-btree
 dev tuliprox -> tuliprox-hls
 dev tuliprox -> tuliprox-mpegts
+dev tuliprox -> tuliprox-channels
 dev tuliprox -> tuliprox-processing
 dev tuliprox -> tuliprox-repository
 dev tuliprox -> tuliprox-session
+dev tuliprox-dvr -> tuliprox-channels
 dev tuliprox-hls -> tuliprox-mpegts
 dev tuliprox-iptv -> tuliprox-repository
 dev tuliprox-processing -> tuliprox-iptv

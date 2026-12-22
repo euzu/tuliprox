@@ -1,15 +1,17 @@
 use super::{
-    failover_groups_form::TargetFailoverGroupsView, is_managed_channel_available, ManagedChannelsEditor,
+    add_mapping_id, delete_at, failover_groups_form::TargetFailoverGroupsView, is_managed_channel_available,
+    list_to_option, mapping_display_label, move_down, move_up, ManagedChannelsEditor, TargetRenameEditor,
     WatchEntriesEditor,
 };
 use crate::{
     app::{
         components::{
             build_options, config::HasFormData, dto_field_id, failover_groups::FailoverGroupsPreselect, select::Select,
-            selection_parse_first, AppIcon, BlockId, BlockInstance, Card, ClusterFlagsInput, ClusterFlagsInputMode,
-            DropDownSelection, EditMode, FilterInput, IconButton, Panel, SourceEditorContext, TextButton, ToggleSwitch,
+            selection_first, selection_parse_first, AppIcon, BlockId, BlockInstance, Card, ClusterFlagsInput,
+            ClusterFlagsInputMode, DropDownOption, DropDownSelection, EditMode, FilterInput, IconButton, Panel,
+            SourceEditorContext, TextButton, ToggleSwitch,
         },
-        context::FailoverGroupsNavigation,
+        context::{ConfigContext, FailoverGroupsNavigation},
     },
     config_field, config_field_bool, config_field_child, edit_field_bool, edit_field_list_option, edit_field_text,
     generate_form_reducer,
@@ -21,9 +23,9 @@ use crate::{
 use shared::{
     error::TuliproxError,
     model::{
-        permission::Permission, ClusterFlags, ConfigTargetDto, ConfigTargetFilterDto, ConfigTargetOptions,
-        ConfigWatchDto, CurationCatalogSelection, CurationConfigDto, FailoverGroupsTargetConfig, PluginSummaryDto,
-        ProcessingOrder, TargetBouquetMode, TargetBouquetStatusDto,
+        permission::Permission, ClusterFlags, ConfigRenameDto, ConfigTargetDto, ConfigTargetFilterDto,
+        ConfigTargetOptions, ConfigWatchDto, CurationCatalogSelection, CurationConfigDto, FailoverGroupsTargetConfig,
+        PluginSummaryDto, ProcessingOrder, TargetBouquetMode, TargetBouquetStatusDto,
     },
     utils::Internable,
 };
@@ -38,6 +40,7 @@ const LABEL_NAME: &str = "LABEL.NAME";
 const LABEL_FILTER: &str = "LABEL.FILTER";
 const LABEL_PERSIST_FILTER: &str = "LABEL.PERSIST_FILTER";
 const LABEL_MAPPING: &str = "LABEL.MAPPING";
+const LABEL_RENAME: &str = "LABEL.RENAME";
 const LABEL_WATCH: &str = "LABEL.WATCH";
 const LABEL_ADD_MAPPING: &str = "LABEL.ADD_MAPPING";
 const LABEL_USE_MEMORY_CACHE: &str = "LABEL.USE_MEMORY_CACHE";
@@ -90,6 +93,7 @@ enum TargetFormPage {
     Options,
     FailoverGroups,
     Mapping,
+    Rename,
     Watch,
     ManagedChannels,
 }
@@ -99,6 +103,7 @@ impl TargetFormPage {
     const OPTIONS: &str = "Options";
     const FAILOVER_GROUPS: &str = "FailoverGroups";
     const MAPPING: &str = "Mapping";
+    const RENAME: &str = "Rename";
     const WATCH: &str = "Watch";
     const MANAGED_CHANNELS: &str = "ManagedChannels";
 }
@@ -112,6 +117,7 @@ impl FromStr for TargetFormPage {
             Self::OPTIONS => Ok(TargetFormPage::Options),
             Self::FAILOVER_GROUPS => Ok(TargetFormPage::FailoverGroups),
             Self::MAPPING => Ok(TargetFormPage::Mapping),
+            Self::RENAME => Ok(TargetFormPage::Rename),
             Self::WATCH => Ok(TargetFormPage::Watch),
             Self::MANAGED_CHANNELS => Ok(TargetFormPage::ManagedChannels),
             _ => Err(TuliproxError::Config(format!("Unknown target form page: {s}"))),
@@ -126,6 +132,7 @@ impl Display for TargetFormPage {
             TargetFormPage::Options => write!(f, "{}", TargetFormPage::OPTIONS),
             TargetFormPage::FailoverGroups => write!(f, "{}", TargetFormPage::FAILOVER_GROUPS),
             TargetFormPage::Mapping => write!(f, "{}", TargetFormPage::MAPPING),
+            TargetFormPage::Rename => write!(f, "{}", TargetFormPage::RENAME),
             TargetFormPage::Watch => write!(f, "{}", TargetFormPage::WATCH),
             TargetFormPage::ManagedChannels => write!(f, "{}", TargetFormPage::MANAGED_CHANNELS),
         }
@@ -139,6 +146,7 @@ impl Internable for TargetFormPage {
             Self::Options => TargetFormPage::OPTIONS,
             Self::FailoverGroups => TargetFormPage::FAILOVER_GROUPS,
             Self::Mapping => TargetFormPage::MAPPING,
+            Self::Rename => TargetFormPage::RENAME,
             Self::Watch => TargetFormPage::WATCH,
             Self::ManagedChannels => TargetFormPage::MANAGED_CHANNELS,
         }
@@ -147,7 +155,6 @@ impl Internable for TargetFormPage {
 }
 
 // pub sort: Option<ConfigSortDto>,
-// pub rename: Option<Vec<ConfigRenameDto>>,
 // pub favourites: Option<Vec<ConfigFavouritesDto>>,
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +254,7 @@ generate_form_reducer!(
         ProcessingOrder => processing_order: ProcessingOrder,
         Filter => filter: ConfigTargetFilterDto,
         Mapping => mapping: Option<Vec<String>>,
+        Rename => rename: Option<Vec<ConfigRenameDto>>,
         Watch => watch: Option<Vec<ConfigWatchDto>>,
         UseMemoryCache => use_memory_cache: bool,
         ManagedChannels => managed_channels: Vec<shared::model::ManagedChannelBinding>,
@@ -265,9 +273,11 @@ pub struct ConfigTargetViewProps {
     pub(crate) music_only: bool,
 }
 
-/// Pages a music-only target never shows. Mapping, Watch and the
-/// bouquet filter still apply to music-only targets, so their
-/// pages stay available to inspect and edit.
+/// Pages a music-only target never shows. Mapping, Rename, Watch and
+/// the bouquet filter still apply to music-only targets, so their
+/// pages stay available to inspect and edit. Rename applies because
+/// the target pipe runs its rename stage for library and music
+/// inputs too, under the same processing order.
 fn music_only_hides_page(page: TargetFormPage, music_only: bool, has_managed_bindings: bool) -> bool {
     // Existing managed bindings stay accessible on a music-only
     // target; only the failover page and an unused managed page hide.
@@ -294,6 +304,19 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     let services = use_service_context();
     let source_editor_ctx = use_context::<SourceEditorContext>().expect("SourceEditorContext not found");
     let failover_navigation = use_context::<FailoverGroupsNavigation>();
+    let config_ctx = use_context::<ConfigContext>();
+    let available_mapping_ids: Vec<String> = config_ctx
+        .as_ref()
+        .and_then(|context| context.config.as_ref())
+        .and_then(|config| config.mappings.as_ref())
+        .map_or_else(Vec::new, |mappings| mappings.mappings.mapping.iter().map(|mapping| mapping.id.clone()).collect());
+    let rename_templates = config_ctx.as_ref().and_then(|context| context.config.as_ref()).and_then(|config| {
+        config
+            .templates
+            .as_ref()
+            .map(|definition| definition.templates.clone())
+            .or_else(|| config.sources.templates.clone())
+    });
 
     let target_form_state: UseReducerHandle<ConfigTargetFormState> =
         use_reducer(|| ConfigTargetFormState { form: ConfigTargetDto::default(), modified: false });
@@ -776,22 +799,124 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     };
 
     let render_mapping = || {
-        if props.allow_write {
+        let chosen = target_form_state.form.mapping.clone().unwrap_or_default();
+        let unknown_label = translate.t("LABEL.UNKNOWN_MAPPING");
+        if props.allow_write && !available_mapping_ids.is_empty() {
+            // The backend applies mappings in list order, so the picker
+            // only appends and the rows carry the order. Ids that are
+            // no longer in the config stay in the list, marked unknown.
+            let state = target_form_state.clone();
+            let on_add_mapping = {
+                let state = target_form_state.clone();
+                let chosen = chosen.clone();
+                Callback::from(move |(_name, selection): (String, DropDownSelection)| {
+                    if let Some(id) = selection_first(&selection).map(str::to_string) {
+                        let mut updated = chosen.clone();
+                        add_mapping_id(&mut updated, &id);
+                        if updated != chosen {
+                            state.dispatch(ConfigTargetFormAction::Mapping(list_to_option(updated)));
+                        }
+                    }
+                })
+            };
+            let mut add_options = vec![DropDownOption::new("", html! { translate.t(LABEL_ADD_MAPPING) }, true)];
+            for id in available_mapping_ids.iter().filter(|id| !chosen.contains(*id)) {
+                add_options.push(DropDownOption::new(id, html! { id.clone() }, false));
+            }
+            html! {
+                <Card class="tp__config-view__card">
+                { config_field_child!(translate.t(LABEL_MAPPING), dto_field_id(&target_form_state.form, "mapping"), "CONFIG_TARGET.MAPPING", {
+                html! {
+                <div class="tp__target-mapping-editor">
+                    <Select name={"mapping_add"} multi_select={false} options={Rc::new(add_options)} on_select={on_add_mapping} />
+                    <div class="tp__target-mapping-editor__list">
+                    { for chosen.iter().enumerate().map(|(index, id)| {
+                        let chosen_len = chosen.len();
+                        let on_up = {
+                            let chosen = chosen.clone();
+                            let state = state.clone();
+                            Callback::from(move |(_name, _event): (String, MouseEvent)| {
+                                let mut updated = chosen.clone();
+                                move_up(&mut updated, index);
+                                state.dispatch(ConfigTargetFormAction::Mapping(list_to_option(updated)));
+                            })
+                        };
+                        let on_down = {
+                            let chosen = chosen.clone();
+                            let state = state.clone();
+                            Callback::from(move |(_name, _event): (String, MouseEvent)| {
+                                let mut updated = chosen.clone();
+                                move_down(&mut updated, index);
+                                state.dispatch(ConfigTargetFormAction::Mapping(list_to_option(updated)));
+                            })
+                        };
+                        let on_delete = {
+                            let chosen = chosen.clone();
+                            let state = state.clone();
+                            Callback::from(move |(_name, _event): (String, MouseEvent)| {
+                                let mut updated = chosen.clone();
+                                delete_at(&mut updated, index);
+                                state.dispatch(ConfigTargetFormAction::Mapping(list_to_option(updated)));
+                            })
+                        };
+                        html! {
+                            <div key={format!("{index}-{id}")} class="tp__target-mapping-editor__row">
+                                <span>{ mapping_display_label(id, &available_mapping_ids, &unknown_label) }</span>
+                                <IconButton name={format!("mapping-up-{index}")} icon="ArrowUp"
+                                    hint={translate.t("LABEL.MOVE_UP")} aria_disabled={index == 0} onclick={on_up} />
+                                <IconButton name={format!("mapping-down-{index}")} icon="ArrowDown"
+                                    hint={translate.t("LABEL.MOVE_DOWN")} aria_disabled={index + 1 >= chosen_len} onclick={on_down} />
+                                <IconButton name={format!("mapping-delete-{index}")} icon="Delete"
+                                    hint={translate.t("LABEL.DELETE")} onclick={on_delete} />
+                            </div>
+                        }
+                    }) }
+                    </div>
+                </div>
+                }
+                }) }
+                </Card>
+            }
+        } else if props.allow_write {
             html! {
                 <Card class="tp__config-view__card">
                 { edit_field_list_option!(target_form_state, translate.t(LABEL_MAPPING), mapping, ConfigTargetFormAction::Mapping, translate.t(LABEL_ADD_MAPPING)) }
                 </Card>
             }
         } else {
+            let values = chosen
+                .iter()
+                .map(|id| mapping_display_label(id, &available_mapping_ids, &unknown_label))
+                .collect::<Vec<_>>()
+                .join(", ");
             html! {
                 <Card class="tp__config-view__card">
                 { config_field_child!(
                     translate.t(LABEL_MAPPING),
                     "CONFIG_TARGET.MAPPING",
-                    { html! { <span class="tp__form-field__value">{target_form_state.form.mapping.as_ref().map_or_else(String::new, |values| values.join(", "))}</span> } }
+                    { html! { <span class="tp__form-field__value">{ values }</span> } }
                 ) }
                 </Card>
             }
+        }
+    };
+
+    let render_rename = || {
+        let state = target_form_state.clone();
+        html! {
+            <Card class="tp__config-view__card">
+                { config_field_child!(translate.t(LABEL_RENAME), dto_field_id(&target_form_state.form, "rename"), "CONFIG_TARGET.RENAME", {
+                    html! {
+                        <TargetRenameEditor
+                            key={props.block_id.to_string()}
+                            rules={Rc::new(target_form_state.form.rename.clone().unwrap_or_default())}
+                            readonly={!props.allow_write}
+                            templates={rename_templates.clone()}
+                            on_change={Callback::from(move |rules| state.dispatch(ConfigTargetFormAction::Rename(rules)))}
+                        />
+                    }
+                }) }
+            </Card>
         }
     };
 
@@ -848,6 +973,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Panel value={TargetFormPage::Mapping.intern()} active={view_visible.intern()}>
                 {render_mapping()}
                 </Panel>
+                <Panel value={TargetFormPage::Rename.intern()} active={view_visible.intern()}>
+                {render_rename()}
+                </Panel>
                 <Panel value={TargetFormPage::Watch.intern()} active={view_visible.intern()}>
                 {render_watch()}
                 </Panel>
@@ -870,6 +998,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::FailoverGroups, if *view_visible == TargetFormPage::FailoverGroups { " active" } else {""})}  icon="Failover" hint={translate.t(LABEL_FAILOVER_GROUPS)} name={TargetFormPage::FailoverGroups.to_string()} onclick={&handle_menu_click}></IconButton>
             })}
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Mapping, if *view_visible == TargetFormPage::Mapping { " active" } else {""})}  icon="Mapping" hint={translate.t(LABEL_MAPPING)} name={TargetFormPage::Mapping.to_string()} onclick={&handle_menu_click}></IconButton>
+            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Rename, if *view_visible == TargetFormPage::Rename { " active" } else {""})}  icon="Edit" hint={translate.t(LABEL_RENAME)} name={TargetFormPage::Rename.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Watch, if *view_visible == TargetFormPage::Watch { " active" } else {""})}  icon="Visibility" hint={translate.t(LABEL_WATCH)} name={TargetFormPage::Watch.to_string()} onclick={&handle_menu_click}></IconButton>
             {html_if!(show_managed, {
                 <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::ManagedChannels, if *view_visible == TargetFormPage::ManagedChannels { " active" } else {""})} icon="Plugin" hint={translate.t(LABEL_MANAGED_CHANNELS)} name={TargetFormPage::ManagedChannels.to_string()} onclick={&handle_menu_click}></IconButton>
@@ -940,7 +1069,13 @@ mod tests {
 
     #[test]
     fn music_only_targets_keep_mapping_watch_and_bouquet_available() {
-        for page in [TargetFormPage::Main, TargetFormPage::Options, TargetFormPage::Mapping, TargetFormPage::Watch] {
+        for page in [
+            TargetFormPage::Main,
+            TargetFormPage::Options,
+            TargetFormPage::Mapping,
+            TargetFormPage::Rename,
+            TargetFormPage::Watch,
+        ] {
             assert!(!music_only_hides_page(page, true, false), "music-only targets keep the {page} page");
             assert!(!music_only_hides_page(page, false, false));
         }
@@ -1038,6 +1173,31 @@ mod tests {
             Some(TargetFormPage::FailoverGroups)
         );
         assert_eq!(TargetFormPage::FailoverGroups.to_string(), TargetFormPage::FAILOVER_GROUPS);
+    }
+
+    #[test]
+    fn target_form_page_rename_round_trips() {
+        assert_eq!(TargetFormPage::from_str(TargetFormPage::RENAME).ok(), Some(TargetFormPage::Rename));
+        assert_eq!(TargetFormPage::Rename.to_string(), TargetFormPage::RENAME);
+    }
+
+    #[test]
+    fn rename_rules_survive_other_edits_and_clear_to_none() {
+        use shared::model::{ConfigRenameDto, ItemField};
+        let rule = ConfigRenameDto {
+            field: ItemField::Group,
+            pattern: "^DE".to_string(),
+            new_name: "1. DE".to_string(),
+            t_pattern: None,
+        };
+        let initial: Rc<super::ConfigTargetFormState> =
+            Rc::new(super::ConfigTargetFormState { form: Default::default(), modified: false });
+        let state = initial.reduce(super::ConfigTargetFormAction::Rename(Some(vec![rule.clone()])));
+        assert_eq!(state.form.rename, Some(vec![rule.clone()]));
+        let state = state.reduce(super::ConfigTargetFormAction::Name("renamed".to_string()));
+        assert_eq!(state.form.rename, Some(vec![rule]));
+        let state = state.reduce(super::ConfigTargetFormAction::Rename(None));
+        assert_eq!(state.form.rename, None);
     }
 
     #[test]

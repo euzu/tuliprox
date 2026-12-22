@@ -1,3 +1,4 @@
+use super::{known_tmdb_id, tmdb_ids_compatible};
 use crate::{
     model::{info_doc_utils::InfoDocUtils, PlaylistEntry, StreamProperties, XtreamSeriesInfo, XtreamSeriesInfoDoc},
     utils::{
@@ -355,6 +356,22 @@ impl SeriesStreamProperties {
         }
     }
 
+    /// Genre of the series, `None` when it is missing or blank.
+    #[must_use]
+    pub fn filled_genre(&self) -> Option<&Arc<str>> { self.genre.as_ref().filter(|genre| !genre.trim().is_empty()) }
+
+    /// Takes the genre of `other` when this record has none and both can be the same series. Returns whether the
+    /// genre changed. `other` must come from the store that this record goes to, because a mapping can set the genre
+    /// of a target item.
+    pub fn fill_genre_from(&mut self, other: &Self) -> bool {
+        if self.filled_genre().is_some() || !tmdb_ids_compatible(self.tmdb, other.tmdb) {
+            return false;
+        }
+        let Some(genre) = other.filled_genre() else { return false };
+        self.genre = Some(Arc::clone(genre));
+        true
+    }
+
     pub(super) fn from_info_base(info: &XtreamSeriesInfo, series_id: u32) -> SeriesStreamProperties {
         SeriesStreamProperties {
             name: info.info.name.clone(),
@@ -378,7 +395,7 @@ impl SeriesStreamProperties {
             rating_5based: info.info.rating_5based,
             release_date: Some(info.info.release_date.clone()),
             youtube_trailer: info.info.youtube_trailer.clone(),
-            tmdb: info.info.tmdb,
+            tmdb: known_tmdb_id(info.info.tmdb),
             details: Some(SeriesStreamDetailProperties {
                 year: InfoDocUtils::extract_year_from_release_date(&info.info.release_date),
                 seasons: info.seasons.as_ref().map(|list| {

@@ -398,6 +398,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "Si está deshabilitado, se omite el procesamiento de esta salida de destino.",
       "MAPPING": "Lista de ID de mapeo a aplicar a este destino.",
+      "RENAME": "Las reglas de renombrado se ejecutan una tras otra en orden de lista. Cada regla reemplaza el texto que coincide con su expresión regular en el campo elegido. El reemplazo puede usar grupos de captura como $1. Los marcadores de plantilla como !NAME! se resuelven antes de ejecutar la regla.",
       "NAME": "Nombre legible para este elemento. Se utiliza para el procesamiento selectivo mediante el argumento CLI -t.",
       "USE_MEMORY_CACHE": "Si está habilitado, la lista de reproducción se guarda en caché en RAM para reducir la sobrecarga de disco (aumenta el uso de memoria).",
       "WATCH": "Lista de patrones de grupo a monitorizar. Cada patrón es una expresión regular que se compara con el nombre del grupo (p. ej. ^Sport.* o (?i)event). Cada entrada informa de cambios de canales, grupos nuevos y/o grupos eliminados. Las notificaciones se envían mediante la mensajería configurada."
@@ -931,7 +932,11 @@
       "FILTER": "Expresión de filtro global aplicada al destino antes de crear salidas explícitas.",
       "FORCE_REDIRECT": "Fuerza los streams directamente al proxy o al proveedor en lugar de resolverlos individualmente.",
       "PROCESSING_ORDER": "Determina la prioridad o la secuencia en la que se emparejan y listan los canales de destino.",
-      "FAILOVER_GROUPS_LINK": "Abre la vista de gestión de grupos de conmutación por error prefiltrada para los canales que pertenecen a este destino."
+      "FAILOVER_GROUPS_LINK": "Abre la vista de gestión de grupos de conmutación por error prefiltrada para los canales que pertenecen a este destino.",
+      "RENAME_FIELD": "El campo que reescribe esta regla. Para reglas nuevas solo se ofrecen campos que rename puede cambiar; una regla existente con otro campo queda visible.",
+      "RENAME_PATTERN": "Expresión regular comparada con el valor actual del campo. Puede contener marcadores de plantilla como !NAME!. Un patrón vacío o no válido no se puede guardar.",
+      "RENAME_NEW_NAME": "Texto de reemplazo para el texto coincidente. Los grupos de captura del patrón pueden referenciarse como $1, $2, etc.",
+      "RENAME_SAMPLE_TEXT": "Escriba texto aquí para previsualizar cómo lo reescriben las reglas del campo elegido."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Token de la API de Bot de Telegram. Obténgalo de @BotFather.",
@@ -2200,6 +2205,13 @@
     "CLEAR_INVALID_EPG_IDS": "Borrar ID de EPG no válidos",
     "RENAME": "Renombrar",
     "RENAME_SETTINGS": "Configuración de renombrado",
+    "ADD_RENAME_RULE": "Añadir regla de renombrado",
+    "EDIT_RENAME_RULE": "Editar regla de renombrado",
+    "SAMPLE_TEXT": "Texto de ejemplo",
+    "SAMPLE_RESULT": "Resultado",
+    "UNKNOWN_MAPPING": "desconocido",
+    "RENAME_PATTERN_EMPTY": "El patrón no debe estar vacío.",
+    "RENAME_PATTERN_INVALID": "Patrón no válido:",
     "REPEAT_PASSWORD": "Repetir contraseña",
     "RESOLVE": "Resolver",
     "RESOLVE_SERIES": "Resolver series",

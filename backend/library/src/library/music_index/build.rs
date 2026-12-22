@@ -1,6 +1,6 @@
 use super::{
     letter_of, normalize_words, MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicDiscSubtitle, MusicFolder,
-    MusicGenre, MusicIndex, MusicReplayGain, MusicScanDir, MusicTrack,
+    MusicGenre, MusicIndex, MusicReplayGain, MusicScanDir, MusicTrack, MusicTrackTags, PositionSet, TrackTagStore,
 };
 use crate::library::{
     apply_folder_decision, apply_override_to_metadata_with_derived, derive_music_names_for_path, DeezerArtwork,
@@ -14,7 +14,8 @@ use std::{
 };
 
 /// Shared strings are interned once per build so repeated artist,
-/// album and genre names share one allocation.
+/// album and genre names, suffixes and content types share one
+/// allocation.
 #[derive(Default)]
 struct Interner {
     values: HashMap<String, Arc<str>>,
@@ -217,6 +218,7 @@ struct AlbumBuild {
 
 #[derive(Default)]
 struct Builders {
+    track_tags: BTreeMap<u32, MusicTrackTags>,
     interner: Interner,
     artists: Vec<ArtistBuild>,
     artist_by_key: HashMap<String, usize>,
@@ -228,6 +230,10 @@ struct Builders {
 
 impl Builders {
     fn new() -> Self { Self::default() }
+
+    fn tags_at(&self, position: usize) -> Option<&MusicTrackTags> {
+        u32::try_from(position).ok().and_then(|position| self.track_tags.get(&position))
+    }
 
     fn artist_idx(
         &mut self,
@@ -356,6 +362,7 @@ pub(super) fn build_index(
     let genres = build_genres(&genre_names, &tracks, &albums);
 
     MusicIndex {
+        track_tags: Arc::new(TrackTagStore::Memory(builders.track_tags)),
         track_by_id: tracks.iter().enumerate().map(|(index, track)| (Arc::clone(&track.id), index)).collect(),
         album_by_id: albums.iter().enumerate().map(|(index, album)| (Arc::clone(&album.id), index)).collect(),
         artist_by_id: artists.iter().enumerate().map(|(index, artist)| (Arc::clone(&artist.id), index)).collect(),
@@ -563,15 +570,29 @@ fn push_track(
         title_fallback_owned = title_fallback(&entry.file_path);
         &title_fallback_owned
     };
+    let tags = MusicTrackTags {
+        title_sort: m.title_sort.as_deref().and_then(non_empty).map(Arc::from),
+        mb_track_id: mb_id(m.mb_track_id.as_deref()).map(Arc::from),
+        mb_recording_id: mb_id(m.mb_recording_id.as_deref()).map(Arc::from),
+        replay_gain: m.replay_gain.as_ref().map(|gain| MusicReplayGain {
+            track_gain: gain.track_gain,
+            track_peak: gain.track_peak,
+            album_gain: gain.album_gain,
+            album_peak: gain.album_peak,
+        }),
+        bpm: m.bpm,
+        isrc: m.isrc.iter().filter_map(|value| non_empty(value).map(Arc::from)).collect(),
+        comment: m.comment.as_deref().and_then(non_empty).map(Arc::from),
+        lyrics_entry: m.lyrics.as_deref().and_then(non_empty).map(|_| Arc::from(entry.uuid.as_str())),
+        lyrics_path: m.lyrics_path.as_deref().and_then(non_empty).map(Arc::from),
+    };
     let track = MusicTrack {
         id: track_id(&entry.file_path),
         title: Arc::from(title),
-        title_sort: m.title_sort.as_deref().and_then(non_empty).map(Arc::from),
         artist_ids,
         album_artist_ids,
         album_id: album_idx,
-        album_name: Arc::from(non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM)),
-        album_sort_name: m.album_sort.as_deref().and_then(non_empty).map(Arc::from),
+        album_name: builders.interner.intern(non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM)),
         disc: m.disc,
         track_number: m.track,
         year: m.year,
@@ -591,25 +612,18 @@ fn push_track(
         created: m.created,
         compilation: m.compilation,
         music_folder_id: folder_id,
-        disc_subtitle: m.disc_subtitle.as_deref().and_then(non_empty).map(Arc::from),
-        mb_track_id: mb_id(m.mb_track_id.as_deref()).map(Arc::from),
-        mb_recording_id: mb_id(m.mb_recording_id.as_deref()).map(Arc::from),
         size_bytes: m.size_bytes,
-        suffix: Arc::from(m.suffix.as_str()),
-        content_type: Arc::from(m.content_type.as_str()),
+        suffix: builders.interner.intern(&m.suffix),
+        content_type: builders.interner.intern(&m.content_type),
         bit_rate_kbps: m.bit_rate_kbps,
-        replay_gain: m.replay_gain.as_ref().map(|gain| MusicReplayGain {
-            track_gain: gain.track_gain,
-            track_peak: gain.track_peak,
-            album_gain: gain.album_gain,
-            album_peak: gain.album_peak,
-        }),
-        bpm: m.bpm,
-        isrc: m.isrc.iter().filter_map(|value| non_empty(value).map(Arc::from)).collect(),
-        comment: m.comment.as_deref().and_then(non_empty).map(Arc::from),
-        lyrics: m.lyrics.as_deref().and_then(non_empty).map(Arc::from),
-        lyrics_path: m.lyrics_path.as_deref().and_then(non_empty).map(Arc::from),
+        album_sort_name: m.album_sort.as_deref().and_then(non_empty).map(|name| builders.interner.intern(name)),
+        disc_subtitle: m.disc_subtitle.as_deref().and_then(non_empty).map(|name| builders.interner.intern(name)),
     };
+    if tags != MusicTrackTags::default() {
+        if let Ok(position) = u32::try_from(tracks.len()) {
+            builders.track_tags.insert(position, tags);
+        }
+    }
     builders.albums[album_idx].track_ids.push(tracks.len());
     tracks.push(track);
 }
@@ -649,11 +663,11 @@ fn build_genres(names: &[Arc<str>], tracks: &[MusicTrack], albums: &[MusicAlbum]
 /// The one disc default for ordering and disc subtitles alike.
 const DEFAULT_DISC: u32 = 1;
 
-fn track_order_key(track: &MusicTrack) -> (u32, u32, String, Arc<str>) {
+fn track_order_key(track: &MusicTrack, tags: Option<&MusicTrackTags>) -> (u32, u32, String, Arc<str>) {
     (
         track.disc.unwrap_or(DEFAULT_DISC),
         track.track_number.unwrap_or(0),
-        track.title_sort.as_ref().unwrap_or(&track.title).to_lowercase(),
+        tags.and_then(|tags| tags.title_sort.as_ref()).unwrap_or(&track.title).to_lowercase(),
         Arc::clone(&track.path),
     )
 }
@@ -669,7 +683,7 @@ fn finalize_albums(
         .iter()
         .map(|build| {
             let mut track_ids = build.track_ids.clone();
-            track_ids.sort_by_cached_key(|index| track_order_key(&tracks[*index]));
+            track_ids.sort_by_cached_key(|index| track_order_key(&tracks[*index], builders.tags_at(*index)));
             let mut genre_counts: HashMap<usize, usize> = HashMap::new();
             let mut artist_set: BTreeSet<usize> = BTreeSet::new();
             let mut album_artist_set: BTreeSet<usize> = BTreeSet::new();
@@ -925,19 +939,22 @@ fn build_search(tracks: &[MusicTrack], albums: &[MusicAlbum], artists: &[MusicAr
 /// albums: the view album name plus the album artists of its
 /// visible tracks. Invisible albums carry an empty text.
 #[must_use]
-pub fn view_album_search_texts(albums: &[Option<MusicAlbum>], artists: &[MusicArtist]) -> Vec<Arc<str>> {
+pub fn view_album_search_texts(index: &MusicIndex, albums: &[Option<MusicAlbum>]) -> Vec<Arc<str>> {
+    let artists = &index.artists;
+    let hidden: Arc<str> = Arc::from("");
     albums
         .iter()
-        .map(|album| match album {
+        .zip(&index.album_search)
+        .map(|(album, global)| match album {
             Some(album) => {
                 let mut parts: Vec<&str> = vec![&album.name];
                 parts.extend(album.album_artist_ids.iter().map(|index| artists[*index].name.as_ref()));
                 if !album.album_artist_ids.contains(&album.album_artist_id) {
                     parts.push(&artists[album.album_artist_id].name);
                 }
-                search_text(&parts)
+                shared_text(search_text(&parts), global)
             }
-            None => Arc::from(""),
+            None => Arc::clone(&hidden),
         })
         .collect()
 }
@@ -946,25 +963,37 @@ pub fn view_album_search_texts(albums: &[Option<MusicAlbum>], artists: &[MusicAr
 /// tracks: title and track artists plus the view album name of the
 /// track's album. Invisible tracks carry an empty text.
 #[must_use]
-pub fn view_track_search_texts<S: std::hash::BuildHasher>(
-    tracks: &[MusicTrack],
+pub fn view_track_search_texts(
+    index: &MusicIndex,
     albums: &[Option<MusicAlbum>],
-    artists: &[MusicArtist],
-    visible_tracks: &std::collections::HashSet<usize, S>,
+    visible_tracks: &PositionSet,
 ) -> Vec<Arc<str>> {
-    tracks
+    let artists = &index.artists;
+    let hidden: Arc<str> = Arc::from("");
+    index
+        .tracks
         .iter()
+        .zip(&index.track_search)
         .enumerate()
-        .map(|(index, track)| {
-            if !visible_tracks.contains(&index) {
-                return Arc::from("");
+        .map(|(position, (track, global))| {
+            if !visible_tracks.contains(position) {
+                return Arc::clone(&hidden);
             }
             let mut parts: Vec<&str> = vec![&track.title];
             parts.extend(track.artist_ids.iter().map(|artist_id| artists[*artist_id].name.as_ref()));
             if let Some(Some(album)) = albums.get(track.album_id) {
                 parts.push(&album.name);
             }
-            search_text(&parts)
+            shared_text(search_text(&parts), global)
         })
         .collect()
+}
+
+/// Keeps one copy of a text that the view and the index have in common.
+fn shared_text(text: Arc<str>, global: &Arc<str>) -> Arc<str> {
+    if text == *global {
+        Arc::clone(global)
+    } else {
+        text
+    }
 }

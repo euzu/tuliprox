@@ -12,7 +12,7 @@
 use crate::{
     api::{
         auth_middleware::permission_layer,
-        model::{AppState, LastFmSessionData, UserStateData, LASTFM_PENDING_TTL_MS},
+        model::{AppState, LastFmSessionData, LASTFM_PENDING_TTL_MS},
     },
     model::ScrobblingConfig,
 };
@@ -58,10 +58,6 @@ fn status_json(state: &AppState, listenbrainz_configured: bool, lastfm_username:
     })
 }
 
-fn status_value(state: &AppState, data: &UserStateData) -> Value {
-    status_json(state, data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.as_str()))
-}
-
 fn error_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
@@ -99,16 +95,25 @@ fn log_no_music_id(state: &AppState, username: &str) {
     }
 }
 
-async fn load_user(state: &AppState, username: &str) -> Result<UserStateData, StatusCode> {
+/// The credential status fields of one user, read from the meta
+/// part of the state inside the store read. Only these two
+/// scalars clone out.
+async fn load_status(state: &AppState, username: &str) -> Result<(bool, Option<String>), StatusCode> {
     let Some(key) = user_key(state, username) else {
         log_no_music_id(state, username);
         log::warn!("Loading Subsonic state of {username} failed: user not found");
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    state.subsonic_users.snapshot(&key).await.map_err(|err| {
-        log::warn!("Loading Subsonic state of {username} failed: {err}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    state
+        .subsonic_users
+        .read(&key, |data| {
+            (data.listenbrainz_token.is_some(), data.lastfm.as_ref().map(|session| session.username.clone()))
+        })
+        .await
+        .map_err(|err| {
+            log::warn!("Loading Subsonic state of {username} failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 async fn get_scrobbling(
@@ -118,8 +123,10 @@ async fn get_scrobbling(
     if let Some(response) = require_user(&state, &username) {
         return response;
     }
-    match load_user(&state, &username).await {
-        Ok(data) => Json(status_value(&state, &data)).into_response(),
+    match load_status(&state, &username).await {
+        Ok((listenbrainz_configured, lastfm_username)) => {
+            Json(status_json(&state, listenbrainz_configured, lastfm_username.as_deref())).into_response()
+        }
         Err(status) => error_response(status, "Could not load the user state"),
     }
 }
@@ -1378,6 +1385,23 @@ mod tests {
             super::user_key(&state, "alice"),
             None,
             "an account without a music id resolves no key from the stale account map"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_projection_matches_fixed_state() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_credentials(&state).await;
+        let (status, body) = call(open_router(&state), "GET", "/subsonic/users/alice/scrobbling", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "listenbrainz": { "configured": true },
+                "lastfm": { "connected": true, "username": "lfuser" },
+                "services": { "listenbrainz_enabled": true, "lastfm_enabled": true },
+            })
         );
     }
 }

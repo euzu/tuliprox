@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
       "MAPPING": "List of mapping IDs to apply to this target.",
+      "RENAME": "Umbenennungsregeln laufen in Listenreihenfolge nacheinander. Jede Regel ersetzt den Text, der auf ihren regulären Ausdruck im gewählten Feld passt. Die Ersetzung kann Fanggruppen wie $1 verwenden. Vorlagenplatzhalter wie !NAME! werden vor Ausführung der Regel aufgelöst.",
       "NAME": "Human readable name for this entry. Used for selective processing via -t CLI arg.",
       "USE_MEMORY_CACHE": "If enabled, the playlist is cached in RAM to reduce disk overhead (increases memory usage).",
       "WATCH": "List of group patterns to monitor. Each pattern is a regular expression matched against the group name (e.g. ^Sport.* or (?i)event). Each entry reports channel changes, new groups and/or removed groups. Notifications are sent via configured messaging."
@@ -932,7 +933,11 @@
       "FILTER": "Global filter expression applied to the target before creating explicit outputs.",
       "FORCE_REDIRECT": "Forces streams directly to the proxy or the provider instead of resolving individually.",
       "PROCESSING_ORDER": "Determines the priority or the sequence in which target channels are matched and listed.",
-      "FAILOVER_GROUPS_LINK": "Öffnet die Failover-Gruppen-Verwaltungsansicht, vorgefiltert auf Kanäle dieses Ziels."
+      "FAILOVER_GROUPS_LINK": "Öffnet die Failover-Gruppen-Verwaltungsansicht, vorgefiltert auf Kanäle dieses Ziels.",
+      "RENAME_FIELD": "Das Feld, das diese Regel umschreibt. Für neue Regeln werden nur Felder angeboten, die rename ändern kann; eine vorhandene Regel mit einem anderen Feld bleibt sichtbar.",
+      "RENAME_PATTERN": "Regulärer Ausdruck, der gegen den aktuellen Feldwert geprüft wird. Er kann Vorlagenplatzhalter wie !NAME! enthalten. Ein leeres oder ungültiges Muster kann nicht gespeichert werden.",
+      "RENAME_NEW_NAME": "Ersetzungstext für den übereinstimmenden Text. Fanggruppen aus dem Muster können als $1, $2 usw. referenziert werden.",
+      "RENAME_SAMPLE_TEXT": "Geben Sie hier Text ein, um zu sehen, wie die Regeln für das gewählte Feld ihn umschreiben."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Telegram Bot API token. Obtain this from @BotFather.",
@@ -2204,6 +2209,13 @@
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
     "RENAME_SETTINGS": "Rename Settings",
+    "ADD_RENAME_RULE": "Umbenennungsregel hinzufügen",
+    "EDIT_RENAME_RULE": "Umbenennungsregel bearbeiten",
+    "SAMPLE_TEXT": "Beispieltext",
+    "SAMPLE_RESULT": "Ergebnis",
+    "UNKNOWN_MAPPING": "unbekannt",
+    "RENAME_PATTERN_EMPTY": "Das Muster darf nicht leer sein.",
+    "RENAME_PATTERN_INVALID": "Ungültiges Muster:",
     "REPEAT_PASSWORD": "Repeat Password",
     "RESOLVE": "Resolve",
     "RESOLVE_SERIES": "Resolve Series",

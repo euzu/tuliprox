@@ -337,7 +337,7 @@ specific provider.
 | `flussonic_hls_catchup_max_duration_secs`  | Int    | `14400`       | Maximum origin window in seconds for generated `bounded_archive` sources (1-604800). Longer player ranges are capped; explicit sources and native streams are unaffected.                                                                                                                                                    |
 | `user_agent_stream_index`                  | Bool   | `false`       | Appends a process-local stream index to upstream `User-Agent` requests (e.g. `VLC/3.0 42`), keeping it stable for the session.                                                                                                                                                                                               |
 | `flussonic_hls_audio_tracks`               | Bool   | `false`       | Labels fragmented-MP4 HLS objects below Flussonic `tracks-a<N>` paths as `audio/mp4` when the provider sends no specific `Content-Type`. Enable only for Flussonic sources.                                                                                                                                                  |
-| `resolve_tmdb`                             | Bool   | `false`       | Enables TMDB queries for this specific input based on parsed titles to fill missing posters and release years.                                                                                                                                                                                                               |
+| `resolve_tmdb`                             | Bool   | `false`       | Enables TMDB queries for this specific input based on parsed titles to fill missing posters, release years and genres.                                                                                                                                                                                                       |
 | `resolve_background`                       | Bool   | `true`        | Metadata scans run asynchronously in the background so the general playlist update (which blocks clients) finishes instantly.                                                                                                                                                                                                |
 | `resolve_series` / `resolve_vod`           | Bool   | `false`       | Fetches missing details like Plot or Cast via the Provider's API (`get_vod_info` / `get_series_info`).                                                                                                                                                                                                                       |
 | `probe_series` / `probe_vod`               | Bool   | `false`       | Allows explicit FFprobe analysis of movies or entire TV show seasons.                                                                                                                                                                                                                                                        |
@@ -2077,6 +2077,10 @@ In above example, every group beginning with `DE` is renamed to start with `1.`,
 
 This can be useful for players that ignore provider order and perform their own alphabetical sorting.
 
+> **Web UI:** The source editor target form has a Rename page with these rules as a table.
+> You can add, edit, delete and reorder rules there and preview them on sample text while typing.
+> Rules for fields that rename cannot change stay visible and are kept on save.
+>
 > **Note:** The effective value that `rename` sees depends on `processing_order`.
 > If mapping runs before renaming, your rename pattern must match the already mapped value rather than the original
 > source value.
@@ -2102,6 +2106,10 @@ mapping:
 | `mapping` | List of Strings |    No    |         | Ordered list of mapping IDs to apply. Each referenced mapping can perform deep transformations on the playlist structure, metadata, grouping, or labels, making this one of the most powerful target-level processing stages in Tuliprox. |
 
 To define a new mapping IDs see details in chapter [Mapper DSL & Logic](./mapping-dsl.md).
+
+> **Web UI:** The source editor mapping page picks IDs from the loaded mappings and keeps the
+> chosen order, since mappings run in list order. An ID that no longer exists stays listed,
+> marked as unknown, and is kept on save. Without any loaded mappings, IDs stay free text.
 
 ---
 
