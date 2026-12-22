@@ -22,6 +22,9 @@
 - **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into
   continuous live channels with a schedule, served as HLS or MPEG-TS. See
   [TV Channels](docs/src/configuration/tv-channels.md).
+- The music index needs less memory. Embedded lyrics and rarely used tags (sort title, MusicBrainz ids, ISRC,
+  ReplayGain, BPM, comment) are read from disk when a client asks for them. The view of a target shares unchanged
+  albums, artists and folders with the index and unloads after five idle minutes.
 - Idle TV catalog snapshots now expire after their TTL, and idle radio stations release their playout and
   runtime after the idle stop; the next watch or listen reloads them.
 - TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.

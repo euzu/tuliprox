@@ -1540,6 +1540,7 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
     }
+    super::lyrics::store_test_entries(&state, &entries);
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
     write_visible_tracks(&state, &index);

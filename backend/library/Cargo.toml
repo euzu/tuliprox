@@ -16,6 +16,7 @@ ignored = ["paste"]
 [dependencies]
 arc-swap.workspace = true
 shared = { workspace = true }
+tuliprox-btree = { workspace = true }
 tuliprox-core = { workspace = true }
 blake3.workspace = true
 bytes.workspace = true

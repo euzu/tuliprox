@@ -12,6 +12,9 @@ use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
+/// Directory below the metadata storage for the paged parts of the music index.
+const MUSIC_INDEX_DIR: &str = "music_index";
+
 /// Delay before a failed index rebuild retries itself. A saved
 /// override stays unpublished until a rebuild adopts it, so a
 /// storage failure schedules one retry instead of dropping the
@@ -346,8 +349,19 @@ impl AppState {
         if !config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled) {
             deezer.folders.clear();
         }
+        let index_dir = storage_path.join(MUSIC_INDEX_DIR);
         let built = tokio::task::spawn_blocking(move || {
-            MusicIndex::build_with_deezer_and_overrides(&entries, &scan_dirs, &ignored_articles, &deezer, &overrides)
+            let mut index = MusicIndex::build_with_deezer_and_overrides(
+                &entries,
+                &scan_dirs,
+                &ignored_articles,
+                &deezer,
+                &overrides,
+            );
+            if let Err(err) = index.page_out_track_tags(&index_dir) {
+                error!("Music track tags stay in memory, their file could not be written: {err}");
+            }
+            index
         })
         .await;
         match built {
@@ -737,6 +751,52 @@ mod tests {
 
         state.rebuild_music_index().await;
         assert_eq!(state.music_index.track_count(), 1, "one broken file must not freeze the index");
+    }
+
+    #[tokio::test]
+    async fn rebuilt_index_serves_track_tags_from_one_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
+        let state = crate::api::model::create_test_app_state(music_test_config(dir.path(), &music_root));
+        state.app_config.sources.store(Arc::new(music_target_sources(true)));
+        let storage_path =
+            crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
+        let storage = crate::library::MetadataStorage::new(storage_path.clone());
+        storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let mut entry = crate::library::MetadataCacheEntry::new(
+            track_path.to_string_lossy().into_owned(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        let tag_files = || {
+            std::fs::read_dir(storage_path.join("music_index"))
+                .expect("index dir")
+                .flatten()
+                .filter(|file| file.path().extension().is_some_and(|extension| extension == "db"))
+                .count()
+        };
+
+        for bpm in [120, 128] {
+            let crate::library::MediaMetadata::Music(metadata) = &mut entry.metadata else { unreachable!() };
+            metadata.bpm = Some(bpm);
+            metadata.isrc = vec!["USRC1234567".to_string()];
+            storage.store(&entry).await.expect("entry stores");
+            state.rebuild_music_index().await;
+
+            let index = state.music_index.load();
+            let tags = index.track_tags(&index.tracks()[0]);
+            assert_eq!(tags.bpm, Some(bpm));
+            assert_eq!(tags.isrc.iter().map(AsRef::as_ref).collect::<Vec<&str>>(), ["USRC1234567"]);
+            assert_eq!(tag_files(), 1, "the file of the previous index is gone");
+        }
     }
 
     #[tokio::test]

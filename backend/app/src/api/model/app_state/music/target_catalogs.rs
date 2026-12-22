@@ -23,7 +23,7 @@ use crate::api::model::app_state::AppState;
 use log::warn;
 use shared::model::{EventKind, EventKindMask, EventMessage};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -31,38 +31,65 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tuliprox_core::model::Config;
 
-/// The music track ids of one target, as a sorted set.
+/// The music track ids of one target. The sorted ids share one
+/// text buffer, so a large catalog costs no allocation per id.
 #[derive(Debug, Default)]
 pub struct TargetMusicSet {
-    track_ids: BTreeSet<Arc<str>>,
+    ids: Box<str>,
+    /// End offset of every id in `ids`.
+    ends: Box<[usize]>,
     stamp_ms: i64,
 }
 
 impl TargetMusicSet {
-    pub fn new(track_ids: impl IntoIterator<Item = String>) -> Self {
-        Self { track_ids: track_ids.into_iter().map(Arc::from).collect(), stamp_ms: 0 }
-    }
+    pub fn new(track_ids: impl IntoIterator<Item = String>) -> Self { Self::new_stamped(track_ids, 0) }
 
     /// A set loaded by the catalog holder, stamped with its load
     /// time so a catalog change alone moves the view change stamp.
     pub fn new_stamped(track_ids: impl IntoIterator<Item = String>, stamp_ms: i64) -> Self {
-        Self { track_ids: track_ids.into_iter().map(Arc::from).collect(), stamp_ms }
+        let mut sorted: Vec<String> = track_ids.into_iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let ends = sorted
+            .iter()
+            .scan(0, |end, id| {
+                *end += id.len();
+                Some(*end)
+            })
+            .collect();
+        Self { ids: sorted.concat().into_boxed_str(), ends, stamp_ms }
     }
 
     /// An empty set stamped like [`Self::new_stamped`].
-    pub fn empty_stamped(stamp_ms: i64) -> Self { Self { track_ids: BTreeSet::new(), stamp_ms } }
+    pub fn empty_stamped(stamp_ms: i64) -> Self { Self { stamp_ms, ..Self::default() } }
 
     /// Load time of this set in milliseconds since the epoch, or 0
     /// for a set built without the catalog holder.
     pub fn stamp_ms(&self) -> i64 { self.stamp_ms }
 
-    pub fn contains(&self, track_id: &str) -> bool { self.track_ids.contains(track_id) }
+    fn id_at(&self, position: usize) -> &str {
+        let start = position.checked_sub(1).map_or(0, |previous| self.ends[previous]);
+        &self.ids[start..self.ends[position]]
+    }
 
-    pub fn is_empty(&self) -> bool { self.track_ids.is_empty() }
+    pub fn contains(&self, track_id: &str) -> bool {
+        let (mut low, mut high) = (0, self.ends.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.id_at(middle).cmp(track_id) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
 
-    pub fn len(&self) -> usize { self.track_ids.len() }
+    pub fn is_empty(&self) -> bool { self.ends.is_empty() }
 
-    pub fn track_ids(&self) -> impl Iterator<Item = &Arc<str>> { self.track_ids.iter() }
+    pub fn len(&self) -> usize { self.ends.len() }
+
+    pub fn track_ids(&self) -> impl Iterator<Item = &str> { (0..self.len()).map(|position| self.id_at(position)) }
 }
 
 #[derive(Clone, PartialEq, Eq)]

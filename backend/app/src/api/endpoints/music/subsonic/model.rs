@@ -539,6 +539,7 @@ fn disc_titles(album: &MusicAlbum) -> Vec<DiscTitle> {
 /// custom cover, and `path` stays relative to the music folder root.
 pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
     let album = &index.albums()[track.album_id];
+    let tags = index.track_tags(track);
     let mut child = Child::base(track.id.to_string(), false, track.title.to_string());
     child.parent = Some(album.id.to_string());
     child.album = Some(album.name.to_string());
@@ -563,22 +564,22 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
     child.album_id = Some(album.id.to_string());
     child.artist_id = track.artist_ids.first().and_then(|id| index.artists().get(*id)).map(|a| a.id.to_string());
     child.media_type = Some("song".to_string());
-    child.sort_name = track.title_sort.as_ref().map(ToString::to_string);
-    child.music_brainz_id = track.mb_recording_id.as_ref().or(track.mb_track_id.as_ref()).map(ToString::to_string);
-    child.isrc = track.isrc.iter().map(ToString::to_string).collect();
+    child.sort_name = tags.title_sort.as_ref().map(ToString::to_string);
+    child.music_brainz_id = tags.mb_recording_id.as_ref().or(tags.mb_track_id.as_ref()).map(ToString::to_string);
+    child.isrc = tags.isrc.iter().map(ToString::to_string).collect();
     child.genres = genre_names(index, &track.genre_ids);
     child.artists = artist_refs(index, &track.artist_ids);
     child.display_artist = child.artist.clone();
     child.album_artists = artist_refs(index, &track.album_artist_ids);
     child.display_album_artist = artist_name(index, &track.album_artist_ids);
-    child.replay_gain = track.replay_gain.map(|gain| ReplayGain {
+    child.replay_gain = tags.replay_gain.map(|gain| ReplayGain {
         track_gain: gain.track_gain,
         album_gain: gain.album_gain,
         track_peak: gain.track_peak,
         album_peak: gain.album_peak,
     });
-    child.bpm = track.bpm;
-    child.comment = track.comment.as_ref().map(ToString::to_string);
+    child.bpm = tags.bpm;
+    child.comment = tags.comment.as_ref().map(ToString::to_string);
     if let Some(annotations) = ann {
         annotations.apply_child(&mut child);
     }

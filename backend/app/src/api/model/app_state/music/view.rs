@@ -12,12 +12,54 @@ use super::{import::MatchIndex, TargetMusicSet};
 use crate::api::model::app_state::AppState;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
 };
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tuliprox_library::library::music_index::{
-    AlbumListQuery, FolderLetterGroup, FolderTopLevel, LetterGroup, MusicAlbum, MusicArtist, MusicDir, MusicFolder,
-    MusicGenre, MusicIndex, MusicTrack, SearchQuery, SearchResults, VisibleSets,
+    view_album_search_texts, view_track_search_texts, AlbumListQuery, FolderLetterGroup, FolderTopLevel, LetterGroup,
+    MusicAlbum, MusicArtist, MusicDir, MusicFolder, MusicGenre, MusicIndex, MusicTrack, PositionSet, SearchQuery,
+    SearchResults, VisibleSets,
 };
+
+/// One entity as a view shows it.
+enum ViewEntry<T> {
+    Hidden,
+    /// Same as in the index, which most entries of an unrestricted
+    /// target are.
+    Shared,
+    Own(Box<T>),
+}
+
+/// The entities of a view, parallel to the entities of its index.
+struct ViewEntries<T>(Box<[ViewEntry<T>]>);
+
+impl<T: PartialEq> ViewEntries<T> {
+    fn compact(entries: Vec<Option<T>>, index: &[T]) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .zip(index)
+                .map(|(entry, global)| match entry {
+                    None => ViewEntry::Hidden,
+                    Some(entry) if entry == *global => ViewEntry::Shared,
+                    Some(entry) => ViewEntry::Own(Box::new(entry)),
+                })
+                .collect(),
+        )
+    }
+}
+
+impl<T> ViewEntries<T> {
+    fn get<'a>(&'a self, index: &'a [T], position: usize) -> Option<&'a T> {
+        match self.0.get(position)? {
+            ViewEntry::Hidden => None,
+            ViewEntry::Shared => index.get(position),
+            ViewEntry::Own(entry) => Some(entry),
+        }
+    }
+}
 
 /// The music of one target seen through the shared index. Entity
 /// vectors parallel the index vectors: a `None` entry is invisible,
@@ -27,16 +69,13 @@ pub struct MusicView {
     index: Arc<MusicIndex>,
     visible: Arc<TargetMusicSet>,
     visible_tracks: Vec<usize>,
-    visible_track_set: HashSet<usize>,
+    visible_track_set: PositionSet,
     visible_albums: Vec<usize>,
-    visible_album_set: HashSet<usize>,
-    visible_artist_set: HashSet<usize>,
-    albums: Vec<Option<MusicAlbum>>,
-    artists: Vec<Option<MusicArtist>>,
-    dirs: Vec<Option<MusicDir>>,
-    album_by_id: HashMap<Arc<str>, usize>,
-    artist_by_id: HashMap<Arc<str>, usize>,
-    dir_by_id: HashMap<Arc<str>, usize>,
+    visible_album_set: PositionSet,
+    visible_artist_set: PositionSet,
+    albums: ViewEntries<MusicAlbum>,
+    artists: ViewEntries<MusicArtist>,
+    dirs: ViewEntries<MusicDir>,
     genres: Vec<MusicGenre>,
     folder_positions: Vec<usize>,
     visible_folder_ids: HashSet<u32>,
@@ -80,7 +119,7 @@ impl MusicView {
             .filter(|(_, track)| visible.contains(track.id.as_ref()))
             .map(|(track_index, _)| track_index)
             .collect();
-        let visible_track_set: HashSet<usize> = visible_tracks.iter().copied().collect();
+        let visible_track_set: PositionSet = visible_tracks.iter().copied().collect();
 
         let (albums, visible_album_set) = build_albums(&index, &visible_track_set);
         let visible_albums: Vec<usize> = (0..albums.len()).filter(|idx| albums[*idx].is_some()).collect();
@@ -97,30 +136,22 @@ impl MusicView {
             .map(|(position, _)| position)
             .collect();
 
-        let album_by_id: HashMap<Arc<str>, usize> =
-            index.albums().iter().enumerate().map(|(idx, album)| (Arc::clone(&album.id), idx)).collect();
-        let artist_by_id: HashMap<Arc<str>, usize> =
-            index.artists().iter().enumerate().map(|(idx, artist)| (Arc::clone(&artist.id), idx)).collect();
-        let dir_by_id: HashMap<Arc<str>, usize> =
-            index.dirs().iter().enumerate().map(|(idx, dir)| (Arc::clone(&dir.id), idx)).collect();
-
         let index_groups = artist_groups(&index, &albums, &artists, None);
         let mut index_groups_by_folder = HashMap::new();
         for folder in index.folders() {
             index_groups_by_folder.insert(folder.id, artist_groups(&index, &albums, &artists, Some(folder.id)));
         }
-        let top_levels = build_top_levels(&index, &dirs, &dir_by_id);
-        let album_search = tuliprox_library::library::music_index::view_album_search_texts(&albums, index.artists());
-        let track_search = tuliprox_library::library::music_index::view_track_search_texts(
-            index.tracks(),
-            &albums,
-            index.artists(),
-            &visible_track_set,
-        );
+        let top_levels = build_top_levels(&index, &dirs);
+        let album_search = view_album_search_texts(&index, &albums);
+        let track_search = view_track_search_texts(&index, &albums, &visible_track_set);
         let album_names: Vec<Arc<str>> = albums
             .iter()
             .map(|album| album.as_ref().map_or_else(|| Arc::from(""), |album| Arc::clone(&album.name)))
             .collect();
+
+        let albums = ViewEntries::compact(albums, index.albums());
+        let artists = ViewEntries::compact(artists, index.artists());
+        let dirs = ViewEntries::compact(dirs, index.dirs());
 
         Arc::new(Self {
             index,
@@ -133,9 +164,6 @@ impl MusicView {
             albums,
             artists,
             dirs,
-            album_by_id,
-            artist_by_id,
-            dir_by_id,
             genres,
             folder_positions,
             visible_folder_ids,
@@ -196,20 +224,16 @@ impl MusicView {
 
     /// Whether one album id holds at least one visible track.
     #[must_use]
-    pub fn album_visible(&self, id: &str) -> bool {
-        self.album_by_id.get(id).is_some_and(|idx| self.albums[*idx].is_some())
-    }
+    pub fn album_visible(&self, id: &str) -> bool { self.album_by_id(id).is_some() }
 
     /// Whether one artist id is credited on a visible track or owns
     /// at least one visible album.
     #[must_use]
-    pub fn artist_visible(&self, id: &str) -> bool {
-        self.artist_by_id.get(id).is_some_and(|idx| self.artists[*idx].is_some())
-    }
+    pub fn artist_visible(&self, id: &str) -> bool { self.artist_by_id(id).is_some() }
 
     /// Whether one directory id holds or leads to a visible track.
     #[must_use]
-    pub fn dir_visible(&self, id: &str) -> bool { self.dir_by_id.get(id).is_some_and(|idx| self.dirs[*idx].is_some()) }
+    pub fn dir_visible(&self, id: &str) -> bool { self.dir_by_id(id).is_some() }
 
     /// Index positions of the visible tracks, in index order.
     #[must_use]
@@ -235,12 +259,12 @@ impl MusicView {
     /// The visible album at one index position, rebuilt from its
     /// visible tracks. `None` when the album is invisible.
     #[must_use]
-    pub fn album_by_index(&self, idx: usize) -> Option<&MusicAlbum> { self.albums.get(idx).and_then(Option::as_ref) }
+    pub fn album_by_index(&self, idx: usize) -> Option<&MusicAlbum> { self.albums.get(self.index.albums(), idx) }
 
     /// The visible album of one id.
     #[must_use]
     pub fn album_by_id(&self, id: &str) -> Option<&MusicAlbum> {
-        self.album_by_id.get(id).and_then(|idx| self.album_by_index(*idx))
+        self.index.album_position(id).and_then(|idx| self.album_by_index(idx))
     }
 
     /// Cover art id of one album position: the album id when a
@@ -253,23 +277,23 @@ impl MusicView {
     /// The visible artist at one index position. `None` when the
     /// artist is invisible.
     #[must_use]
-    pub fn artist_by_index(&self, idx: usize) -> Option<&MusicArtist> { self.artists.get(idx).and_then(Option::as_ref) }
+    pub fn artist_by_index(&self, idx: usize) -> Option<&MusicArtist> { self.artists.get(self.index.artists(), idx) }
 
     /// The visible artist of one id.
     #[must_use]
     pub fn artist_by_id(&self, id: &str) -> Option<&MusicArtist> {
-        self.artist_by_id.get(id).and_then(|idx| self.artist_by_index(*idx))
+        self.index.artist_position(id).and_then(|idx| self.artist_by_index(idx))
     }
 
     /// The visible directory at one index position, with visible
     /// children and tracks only. `None` when invisible.
     #[must_use]
-    pub fn dir_by_index(&self, idx: usize) -> Option<&MusicDir> { self.dirs.get(idx).and_then(Option::as_ref) }
+    pub fn dir_by_index(&self, idx: usize) -> Option<&MusicDir> { self.dirs.get(self.index.dirs(), idx) }
 
     /// The visible directory of one id.
     #[must_use]
     pub fn dir_by_id(&self, id: &str) -> Option<&MusicDir> {
-        self.dir_by_id.get(id).and_then(|idx| self.dir_by_index(*idx))
+        self.index.dir_position(id).and_then(|idx| self.dir_by_index(idx))
     }
 
     /// Genres with at least one visible song, counts from visible
@@ -332,7 +356,10 @@ impl MusicView {
                 return ordered.iter().skip(query.offset).take(query.size).copied().collect();
             }
         }
-        self.index.album_list_view(query, &self.albums)
+        self.index.album_list_view(
+            query,
+            self.visible_albums.iter().filter_map(|position| Some((*position, self.album_by_index(*position)?))),
+        )
     }
 
     /// Stamp for client change checks. The cache assigns it when
@@ -343,11 +370,11 @@ impl MusicView {
 
     /// Index position of one artist id in the shared index.
     #[must_use]
-    pub fn artist_position(&self, id: &str) -> Option<usize> { self.artist_by_id.get(id).copied() }
+    pub fn artist_position(&self, id: &str) -> Option<usize> { self.index.artist_position(id) }
 
     /// Index position of one album id in the shared index.
     #[must_use]
-    pub fn album_position(&self, id: &str) -> Option<usize> { self.album_by_id.get(id).copied() }
+    pub fn album_position(&self, id: &str) -> Option<usize> { self.index.album_position(id) }
 
     /// Visible tracks by title, then id, built once per view so a
     /// songs page never re-sorts the catalog.
@@ -389,13 +416,13 @@ impl MusicView {
         self.albums_by_recent.get_or_init(|| {
             let mut ordered = self.visible_albums.clone();
             ordered.sort_by_cached_key(|position| {
-                let album = &self.albums[*position];
+                let album = self.album_by_index(*position);
                 match album {
                     Some(album) => (std::cmp::Reverse(album.created), album.name.to_lowercase(), album.id.clone()),
                     None => (std::cmp::Reverse(i64::MIN), String::new(), Arc::from("")),
                 }
             });
-            ordered.retain(|position| self.albums[*position].is_some());
+            ordered.retain(|position| self.album_by_index(*position).is_some());
             ordered
         })
     }
@@ -407,13 +434,13 @@ impl MusicView {
         self.albums_by_name.get_or_init(|| {
             let mut ordered = self.visible_albums.clone();
             ordered.sort_by_cached_key(|position| {
-                let album = &self.albums[*position];
+                let album = self.album_by_index(*position);
                 match album {
                     Some(album) => (album.sort_name.to_lowercase(), album.name.to_lowercase(), album.id.clone()),
                     None => (String::new(), String::new(), Arc::from("")),
                 }
             });
-            ordered.retain(|position| self.albums[*position].is_some());
+            ordered.retain(|position| self.album_by_index(*position).is_some());
             ordered
         })
     }
@@ -424,7 +451,7 @@ impl MusicView {
         self.albums_by_artist.get_or_init(|| {
             let mut ordered = self.visible_albums.clone();
             ordered.sort_by_cached_key(|position| {
-                let album = &self.albums[*position];
+                let album = self.album_by_index(*position);
                 match album {
                     Some(album) => {
                         let artist = self.index.artists()[album.album_artist_id].sort_name.to_lowercase();
@@ -433,7 +460,7 @@ impl MusicView {
                     None => (String::new(), String::new(), Arc::from("")),
                 }
             });
-            ordered.retain(|position| self.albums[*position].is_some());
+            ordered.retain(|position| self.album_by_index(*position).is_some());
             ordered
         })
     }
@@ -444,13 +471,13 @@ impl MusicView {
         self.albums_by_year.get_or_init(|| {
             let mut ordered = self.visible_albums.clone();
             ordered.sort_by_cached_key(|position| {
-                let album = &self.albums[*position];
+                let album = self.album_by_index(*position);
                 match album {
                     Some(album) => (album.year.unwrap_or(0), album.name.to_lowercase(), album.id.clone()),
                     None => (0, String::new(), Arc::from("")),
                 }
             });
-            ordered.retain(|position| self.albums[*position].is_some());
+            ordered.retain(|position| self.album_by_index(*position).is_some());
             ordered
         })
     }
@@ -561,32 +588,33 @@ impl MusicView {
         let Some(folder_id) = query.music_folder_id else {
             return self.index.search3_filtered(query, Some(&self.visible_sets()));
         };
-        let albums_in_folder: HashSet<usize> = self
+        let albums_in_folder: PositionSet = self
             .visible_album_set
             .iter()
-            .copied()
-            .filter(|idx| self.albums[*idx].as_ref().is_some_and(|album| album.in_music_folder(folder_id)))
+            .filter(|idx| self.album_by_index(*idx).is_some_and(|album| album.in_music_folder(folder_id)))
             .collect();
-        let tracks_in_folder: HashSet<usize> = self
+        let tracks_in_folder: PositionSet = self
             .visible_track_set
             .iter()
-            .copied()
             .filter(|idx| self.index.tracks()[*idx].music_folder_id == Some(folder_id))
             .collect();
-        let mut artists_in_folder: HashSet<usize> = tracks_in_folder
+        let mut artists_in_folder: PositionSet = tracks_in_folder
             .iter()
             .flat_map(|idx| {
-                let track = &self.index.tracks()[*idx];
+                let track = &self.index.tracks()[idx];
                 track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied())
             })
             .collect();
-        for (idx, artist) in self.artists.iter().enumerate() {
-            if artist.as_ref().is_some_and(|artist| artist.album_ids.iter().any(|aid| albums_in_folder.contains(aid))) {
+        for idx in 0..self.index.artists().len() {
+            if self
+                .artist_by_index(idx)
+                .is_some_and(|artist| artist.album_ids.iter().any(|aid| albums_in_folder.contains(*aid)))
+            {
                 artists_in_folder.insert(idx);
             }
         }
-        let artists_visible: HashSet<usize> =
-            self.visible_artist_set.intersection(&artists_in_folder).copied().collect();
+        let artists_visible: PositionSet =
+            self.visible_artist_set.iter().filter(|idx| artists_in_folder.contains(*idx)).collect();
         let narrowed = SearchQuery { music_folder_id: None, ..*query };
         self.index.search3_filtered(
             &narrowed,
@@ -604,12 +632,12 @@ impl MusicView {
 
 /// Rebuilds every album from its visible tracks, mirroring the index
 /// aggregation over the visible subset. Invisible albums stay `None`.
-fn build_albums(index: &MusicIndex, visible_track_set: &HashSet<usize>) -> (Vec<Option<MusicAlbum>>, HashSet<usize>) {
+fn build_albums(index: &MusicIndex, visible_track_set: &PositionSet) -> (Vec<Option<MusicAlbum>>, PositionSet) {
     let mut albums = Vec::with_capacity(index.albums().len());
-    let mut visible_album_set = HashSet::new();
+    let mut visible_album_set = PositionSet::default();
     for (idx, album) in index.albums().iter().enumerate() {
         let track_ids: Vec<usize> =
-            album.track_ids.iter().copied().filter(|tid| visible_track_set.contains(tid)).collect();
+            album.track_ids.iter().copied().filter(|tid| visible_track_set.contains(*tid)).collect();
         if track_ids.is_empty() {
             albums.push(None);
             continue;
@@ -706,11 +734,11 @@ fn build_albums(index: &MusicIndex, visible_track_set: &HashSet<usize>) -> (Vec<
 fn build_artists(
     index: &MusicIndex,
     albums: &[Option<MusicAlbum>],
-    visible_track_set: &HashSet<usize>,
-) -> (Vec<Option<MusicArtist>>, HashSet<usize>) {
-    let mut credited: HashSet<usize> = HashSet::new();
-    for track_id in visible_track_set {
-        let track = &index.tracks()[*track_id];
+    visible_track_set: &PositionSet,
+) -> (Vec<Option<MusicArtist>>, PositionSet) {
+    let mut credited = PositionSet::default();
+    for track_id in visible_track_set.iter() {
+        let track = &index.tracks()[track_id];
         credited.extend(track.artist_ids.iter().copied());
         credited.extend(track.album_artist_ids.iter().copied());
     }
@@ -724,7 +752,7 @@ fn build_artists(
     let mut artists = Vec::with_capacity(index.artists().len());
     for (idx, artist) in index.artists().iter().enumerate() {
         let album_ids = std::mem::take(&mut albums_by_artist[idx]);
-        if !credited.contains(&idx) && album_ids.is_empty() {
+        if !credited.contains(idx) && album_ids.is_empty() {
             artists.push(None);
             continue;
         }
@@ -740,11 +768,11 @@ fn build_artists(
 
 /// Rebuilds every directory from its visible tracks. A directory is
 /// visible when it holds a visible track or leads to one below it.
-fn build_dirs(index: &MusicIndex, visible_track_set: &HashSet<usize>) -> Vec<Option<MusicDir>> {
+fn build_dirs(index: &MusicIndex, visible_track_set: &PositionSet) -> Vec<Option<MusicDir>> {
     let mut has_visible = vec![false; index.dirs().len()];
     let mut direct: Vec<Vec<usize>> = vec![Vec::new(); index.dirs().len()];
     for (idx, dir) in index.dirs().iter().enumerate() {
-        direct[idx] = dir.track_ids.iter().copied().filter(|tid| visible_track_set.contains(tid)).collect();
+        direct[idx] = dir.track_ids.iter().copied().filter(|tid| visible_track_set.contains(*tid)).collect();
         if !direct[idx].is_empty() {
             let mut current: Option<usize> = Some(idx);
             while let Some(node) = current {
@@ -774,18 +802,14 @@ fn build_dirs(index: &MusicIndex, visible_track_set: &HashSet<usize>) -> Vec<Opt
 
 /// Genre counts from visible tracks and visible albums, mirroring
 /// the index counts over the visible subset.
-fn build_genres(
-    index: &MusicIndex,
-    albums: &[Option<MusicAlbum>],
-    visible_track_set: &HashSet<usize>,
-) -> Vec<MusicGenre> {
+fn build_genres(index: &MusicIndex, albums: &[Option<MusicAlbum>], visible_track_set: &PositionSet) -> Vec<MusicGenre> {
     let mut genres: Vec<MusicGenre> = index.genres().to_vec();
     for genre in &mut genres {
         genre.song_count = 0;
         genre.album_count = 0;
     }
-    for track_id in visible_track_set {
-        for genre_id in &index.tracks()[*track_id].genre_ids {
+    for track_id in visible_track_set.iter() {
+        for genre_id in &index.tracks()[track_id].genre_ids {
             genres[*genre_id].song_count += 1;
         }
     }
@@ -835,16 +859,12 @@ fn artist_groups(
 
 /// Visible top level of every folder root: visible child directories
 /// by first letter plus the visible tracks in the root itself.
-fn build_top_levels(
-    index: &MusicIndex,
-    dirs: &[Option<MusicDir>],
-    dir_by_id: &HashMap<Arc<str>, usize>,
-) -> HashMap<u32, FolderTopLevel> {
+fn build_top_levels(index: &MusicIndex, dirs: &[Option<MusicDir>]) -> HashMap<u32, FolderTopLevel> {
     let mut top_levels = HashMap::new();
     for folder in index.folders() {
         let Some(root) = index.root_dir(folder.id) else { continue };
-        let Some(root_idx) = dir_by_id.get(root.id.as_ref()) else { continue };
-        let Some(adjusted_root) = &dirs[*root_idx] else { continue };
+        let Some(root_idx) = index.dir_position(&root.id) else { continue };
+        let Some(adjusted_root) = &dirs[root_idx] else { continue };
         let mut groups: BTreeMap<char, Vec<usize>> = BTreeMap::new();
         for child_id in &adjusted_root.child_dir_ids {
             groups.entry(first_letter(&index.dirs()[*child_id].name)).or_default().push(*child_id);
@@ -864,10 +884,27 @@ fn first_letter(name: &str) -> char {
     name.chars().next().and_then(|c| if c.is_alphabetic() { c.to_uppercase().next() } else { None }).unwrap_or('#')
 }
 
+/// How long a view stays loaded without a request.
+const VIEW_IDLE_UNLOAD_AFTER: Duration = Duration::from_mins(5);
+const VIEW_IDLE_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+
+/// The view of one target and the input pair it was built from. An
+/// unloaded entry keeps the pair and its revision, so a rebuilt view
+/// of the same pair does not look changed to clients. The weak index
+/// handle lets a replaced index go while the entry stays.
 struct CachedView {
-    index: Arc<MusicIndex>,
+    index: Weak<MusicIndex>,
+    index_built_at_ms: i64,
     set: Arc<TargetMusicSet>,
-    view: Arc<MusicView>,
+    revision_ms: i64,
+    view: Option<Arc<MusicView>>,
+    last_used: Instant,
+}
+
+impl CachedView {
+    fn is_for(&self, index: &Arc<MusicIndex>, set: &Arc<TargetMusicSet>) -> bool {
+        std::ptr::eq(self.index.as_ptr(), Arc::as_ptr(index)) && Arc::ptr_eq(&self.set, set)
+    }
 }
 
 /// One cached view per target. An entry is reused only while both
@@ -875,7 +912,8 @@ struct CachedView {
 /// rebuilt index or a rewritten catalog file replaces it. Async
 /// builds take one build lock per target, so a burst of concurrent
 /// requests for the same input pair builds the view once; the
-/// synchronous path builds inline and one result wins.
+/// synchronous path builds inline and one result wins. A view
+/// without requests is unloaded after a while.
 #[derive(Default)]
 pub struct MusicViewCache {
     entries: Mutex<HashMap<String, CachedView>>,
@@ -890,7 +928,23 @@ impl MusicViewCache {
 
     /// Number of targets with a cached view.
     #[must_use]
-    pub fn cached_views(&self) -> usize { self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() }
+    pub fn cached_views(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|cached| cached.view.is_some())
+            .count()
+    }
+
+    /// Unloads the views nobody asked for lately.
+    fn unload_idle(&self) {
+        for cached in self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values_mut() {
+            if cached.last_used.elapsed() >= VIEW_IDLE_UNLOAD_AFTER {
+                cached.view = None;
+            }
+        }
+    }
 
     /// Drops one target's cached view and its build-lock entry.
     /// Unknown targets are ignored. A build lock a running builder
@@ -917,13 +971,10 @@ impl MusicViewCache {
     }
 
     fn cached(&self, target: &str, index: &Arc<MusicIndex>, set: &Arc<TargetMusicSet>) -> Option<Arc<MusicView>> {
-        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = entries.get(target)?;
-        if Arc::ptr_eq(&cached.index, index) && Arc::ptr_eq(&cached.set, set) {
-            Some(Arc::clone(&cached.view))
-        } else {
-            None
-        }
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = entries.get_mut(target).filter(|cached| cached.is_for(index, set))?;
+        cached.last_used = Instant::now();
+        cached.view.clone()
     }
 
     /// Caches one built view unless the cached pair is newer in
@@ -937,22 +988,43 @@ impl MusicViewCache {
     fn insert_view(
         &self,
         target: &str,
-        index: Arc<MusicIndex>,
+        index: &Arc<MusicIndex>,
         set: Arc<TargetMusicSet>,
         view: Arc<MusicView>,
     ) -> Arc<MusicView> {
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = entries.get(target) {
-            let index_newer_or_equal = existing.index.built_at_ms() >= index.built_at_ms();
+            let index_newer_or_equal = existing.index_built_at_ms >= index.built_at_ms();
             let set_newer_or_equal = existing.set.stamp_ms() >= set.stamp_ms();
             let pair_newer =
-                existing.index.built_at_ms() > index.built_at_ms() || existing.set.stamp_ms() > set.stamp_ms();
+                existing.index_built_at_ms > index.built_at_ms() || existing.set.stamp_ms() > set.stamp_ms();
             if index_newer_or_equal && set_newer_or_equal && pair_newer {
-                return Arc::clone(&existing.view);
+                return existing.view.clone().unwrap_or(view);
             }
         }
-        entries.insert(target.to_string(), CachedView { index, set, view: Arc::clone(&view) });
+        let cached = CachedView {
+            index: Arc::downgrade(index),
+            index_built_at_ms: index.built_at_ms(),
+            set,
+            revision_ms: view.last_modified_ms(),
+            view: Some(Arc::clone(&view)),
+            last_used: Instant::now(),
+        };
+        entries.insert(target.to_string(), cached);
         view
+    }
+
+    /// The revision of an (index, catalog) pair: the known one when
+    /// only the view was unloaded, a fresh one otherwise.
+    fn revision_for(&self, target: &str, index: &Arc<MusicIndex>, set: &Arc<TargetMusicSet>) -> i64 {
+        let known = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(target)
+            .filter(|cached| cached.is_for(index, set))
+            .map(|cached| cached.revision_ms);
+        known.unwrap_or_else(|| self.next_revision(index, set))
     }
 
     /// The next revision for a changed (index, catalog) pair:
@@ -980,9 +1052,9 @@ impl MusicViewCache {
         if let Some(view) = self.cached(target, &index, &set) {
             return view;
         }
-        let revision = self.next_revision(&index, &set);
+        let revision = self.revision_for(target, &index, &set);
         let view = MusicView::build_with_revision(Arc::clone(&index), Arc::clone(&set), revision);
-        self.insert_view(target, index, set, view)
+        self.insert_view(target, &index, set, view)
     }
 
     /// The view for one target without blocking an async worker:
@@ -1009,7 +1081,7 @@ impl MusicViewCache {
             } else {
                 let stored_index = Arc::clone(&index);
                 let stored_set = Arc::clone(&set);
-                let revision = self.next_revision(&index, &set);
+                let revision = self.revision_for(target, &index, &set);
                 let built = match tokio::task::spawn_blocking(move || {
                     MusicView::build_with_revision(index, set, revision)
                 })
@@ -1023,7 +1095,7 @@ impl MusicViewCache {
                         MusicView::build_with_revision(Arc::clone(&stored_index), Arc::clone(&stored_set), revision)
                     }
                 };
-                self.insert_view(target, stored_index, stored_set, built)
+                self.insert_view(target, &stored_index, stored_set, built)
             }
         };
         // The guard is released; prune the lock entry when no
@@ -1048,6 +1120,21 @@ impl MusicViewCache {
 }
 
 impl AppState {
+    /// Unloads idle music views until the token cancels.
+    pub(crate) fn spawn_music_view_sweep(&self, cancel_token: &CancellationToken) {
+        let views = Arc::clone(&self.music_views);
+        let cancel_token = cancel_token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(VIEW_IDLE_SWEEP_INTERVAL);
+            loop {
+                tokio::select! {
+                    () = cancel_token.cancelled() => break,
+                    _ = interval.tick() => views.unload_idle(),
+                }
+            }
+        });
+    }
+
     /// The music view of one target over the given index snapshot:
     /// the target catalog loaded lazily, then the cached derived
     /// view built off the async workers. The returned view always
@@ -1179,6 +1266,39 @@ mod tests {
     fn view_for(index: &Arc<MusicIndex>, titles: &[&str]) -> Arc<MusicView> {
         let ids: Vec<String> = titles.iter().map(|title| track_id(index, title)).collect();
         MusicView::build(Arc::clone(index), Arc::new(TargetMusicSet::new(ids)))
+    }
+
+    #[test]
+    fn unrestricted_view_copies_no_entity() {
+        let index = fixture_index();
+        let ids: Vec<String> = index.tracks().iter().map(|track| track.id.to_string()).collect();
+        let view = MusicView::build(Arc::clone(&index), Arc::new(TargetMusicSet::new(ids)));
+        assert!(view.albums.0.iter().all(|entry| matches!(entry, super::ViewEntry::Shared)));
+        assert!(view.artists.0.iter().all(|entry| matches!(entry, super::ViewEntry::Shared)));
+        assert!(view.dirs.0.iter().all(|entry| matches!(entry, super::ViewEntry::Shared)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_view_unloads_and_comes_back_with_the_same_revision() {
+        let index = fixture_index();
+        let set = Arc::new(TargetMusicSet::new([track_id(&index, "One")]));
+        let cache = MusicViewCache::new();
+        let revision = cache.get_or_build("main", Arc::clone(&index), Arc::clone(&set)).last_modified_ms();
+
+        tokio::time::advance(super::VIEW_IDLE_UNLOAD_AFTER / 2).await;
+        let _ = cache.get_or_build("main", Arc::clone(&index), Arc::clone(&set));
+        tokio::time::advance(super::VIEW_IDLE_UNLOAD_AFTER / 2).await;
+        cache.unload_idle();
+        assert_eq!(cache.cached_views(), 1, "a request restarts the idle time");
+
+        tokio::time::advance(super::VIEW_IDLE_UNLOAD_AFTER).await;
+        cache.unload_idle();
+        assert_eq!(cache.cached_views(), 0);
+        assert_eq!(Arc::strong_count(&index), 1, "an unloaded view releases its index");
+
+        let view = cache.get_or_build("main", Arc::clone(&index), set);
+        assert_eq!(view.last_modified_ms(), revision);
+        assert_eq!(view.visible_track_count(), 1);
     }
 
     #[test]

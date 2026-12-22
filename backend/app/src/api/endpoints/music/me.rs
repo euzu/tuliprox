@@ -16,7 +16,7 @@
 use super::subsonic::{
     auth::SubsonicUser,
     browsing::{user_album_list_page, UserAlbumList},
-    lyrics::sidecar_lrc,
+    lyrics::{embedded_lyrics, sidecar_lrc},
     media,
     model::{album_id3, artist_id3, track_child_view},
     params::SubsonicParams,
@@ -2127,7 +2127,8 @@ async fn admin_get_search(
 async fn lyrics_response(state: &Arc<AppState>, access: &MusicReadAccess, track_id: &str) -> Response {
     let view = &access.view;
     let Some(track) = view.track_by_id(track_id).cloned() else { return not_found() };
-    let dto = if let Some(parsed) = sidecar_lrc(state, &track).await {
+    let tags = view.index().track_tags(&track);
+    let dto = if let Some(parsed) = sidecar_lrc(state, &tags).await {
         MusicLyricsDto {
             track_id: track_id.to_string(),
             synced: true,
@@ -2139,7 +2140,7 @@ async fn lyrics_response(state: &Arc<AppState>, access: &MusicReadAccess, track_
                 .collect(),
         }
     } else {
-        let lines = track.lyrics.as_ref().filter(|text| !text.trim().is_empty()).map_or_else(Vec::new, |text| {
+        let lines = embedded_lyrics(state, &track, &tags).await.map_or_else(Vec::new, |text| {
             text.lines().map(|line| MusicLyricsLineDto { start_ms: None, value: line.to_string() }).collect()
         });
         MusicLyricsDto { track_id: track_id.to_string(), synced: false, offset_ms: 0, lines }
@@ -4488,7 +4489,10 @@ pub fn me_music_api_router() -> Router<Arc<AppState>> {
 mod tests {
     use super::*;
     use crate::{
-        api::model::{create_test_app_state, PlayStat, TargetMusicSet},
+        api::{
+            endpoints::music::subsonic::lyrics::store_test_entries,
+            model::{create_test_app_state, PlayStat, TargetMusicSet},
+        },
         auth::{create_cover_access_token, create_jwt_api_user},
         model::{
             ApiProxyConfig, Config, ConfigInput, ConfigSource, ConfigTarget, LibraryConfig, LibraryMetadataConfig,
@@ -4540,7 +4544,7 @@ mod tests {
     /// Six tracks: Abbey (Alpha Artist, Jazz, 1969, created 100),
     /// Zoo (Beta Band, Rock, 1975, created 400), Middle (Solo,
     /// Pop, 2000, created 300) and one other-target track.
-    fn build_test_index(lib: &std::path::Path) -> MusicIndex {
+    fn build_test_index(lib: &std::path::Path) -> (MusicIndex, Vec<MetadataCacheEntry>) {
         let base = lib.to_string_lossy().into_owned();
         let mut abbey_one = test_track("Abbey One", "Alpha Artist", "Abbey");
         abbey_one.year = Some(1969);
@@ -4590,7 +4594,7 @@ mod tests {
             entry(&format!("{base}/Solo/Middle/01 - Middle Song.mp3"), middle),
             entry(&format!("{base}/Other Artist/Other Album/01 - Other Song.mp3"), other),
         ];
-        MusicIndex::build(
+        let index = MusicIndex::build(
             &entries,
             &[MusicScanDir {
                 path: base,
@@ -4600,7 +4604,8 @@ mod tests {
                 name_pattern: String::new(),
             }],
             "The",
-        )
+        );
+        (index, entries)
     }
 
     struct Ids {
@@ -5000,7 +5005,8 @@ mod tests {
             ("nora", Some("nora-id")),
         ]);
 
-        let index = build_test_index(lib.path());
+        let (index, entries) = build_test_index(lib.path());
+        store_test_entries(&state, &entries);
         let ids = ids_of(&index);
         let generation = state.music_index.begin_rebuild();
         assert!(state.music_index.publish(generation, index.clone()), "index publishes");
@@ -6100,12 +6106,26 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["synced"], false);
         assert_eq!(body["lines"], serde_json::json!([]));
+
+        // An entry that was rewritten for another file must not lend its text.
+        let index = env.state.music_index.load();
+        let track = index.tracks().iter().find(|track| *track.id == *ids.abbey_two).expect("fixture track");
+        let tags = index.track_tags(track);
+        let uuid = tags.lyrics_entry.as_deref().expect("embedded lyrics are known");
+        let mut moved = entry("/elsewhere/other.mp3", test_track("Other", "Other", "Other"));
+        moved.uuid = uuid.to_string();
+        let MediaMetadata::Music(metadata) = &mut moved.metadata else { unreachable!() };
+        metadata.lyrics = Some("foreign".to_string());
+        store_test_entries(&env.state, &[moved]);
+        let (status, body) = get(&env.state, &env.alice, &format!("/api/v1/me/music/lyrics/{}", ids.abbey_two)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["lines"], serde_json::json!([]));
     }
 
     #[test]
     fn home_ranking_with_fixed_now_gives_exact_order() {
         let lib = TempDir::new().expect("lib temp dir");
-        let index = build_test_index(lib.path());
+        let (index, _) = build_test_index(lib.path());
         let ids = ids_of(&index);
         let view = MusicView::build(
             Arc::new(index.clone()),
