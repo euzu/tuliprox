@@ -614,6 +614,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
                 &original_hls_entry_path,
                 manifest_stage,
                 lookup_identity.as_ref(),
+                is_head,
             )
             .await
             .into_response();

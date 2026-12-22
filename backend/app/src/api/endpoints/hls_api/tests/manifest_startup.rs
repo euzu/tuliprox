@@ -670,6 +670,7 @@ pub(in crate::api::endpoints::hls_api::tests) async fn shared_request_flow_entry
         &fixture.entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response()

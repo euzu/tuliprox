@@ -5,17 +5,24 @@
 //! proxy user (the DVR gate decided before it reserved the slot) and requests
 //! carrying a slot reserved for them.
 
-use super::admission_failure_response;
+use super::{record_connect_failed_attempt, ConnectFailedAttempt};
 use crate::{
     api::{
-        endpoints::hls_api::hls_admission_failure_manifest_response,
-        model::{AppState, UserSession},
+        endpoints::hls_api::hls_custom_video_manifest_response,
+        model::{create_custom_video_stream_response, AppState, CustomVideoStreamType, UserSession},
     },
     auth::Fingerprint,
     model::{ConfigInput, ProxyUserCredentials},
 };
-use axum::http::HeaderMap;
-use shared::model::{ConnectFailureReason, StreamChannel};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
+use log::info;
+use shared::{
+    model::{ConnectFailureReason, FailureStage, StreamChannel},
+    utils::sanitize_sensitive_info,
+};
 use std::sync::Arc;
 
 /// A session that is counted against the user's connections is a running playback; a request
@@ -26,7 +33,9 @@ pub(crate) fn is_running_playback(user_session: Option<&UserSession>) -> bool {
 }
 
 /// The maintenance answer for a new playback, given before admission so it neither counts
-/// against the user's connections nor evicts anything.
+/// against the user's connections nor evicts anything. A HEAD probe serves no stream, so it
+/// leaves no trace in the history or the log.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn maintenance_rejection_response(
     app_state: &Arc<AppState>,
     fingerprint: &Fingerprint,
@@ -35,28 +44,48 @@ pub(crate) async fn maintenance_rejection_response(
     input: &ConfigInput,
     req_headers: &HeaderMap,
     is_hls: bool,
+    is_head: bool,
 ) -> axum::response::Response {
-    if is_hls {
-        return hls_admission_failure_manifest_response(
+    if !is_head {
+        record_connect_failed_attempt(ConnectFailedAttempt {
             app_state,
             fingerprint,
             user,
             stream_channel,
-            Arc::clone(&input.name),
+            provider_name: Arc::clone(&input.name),
             req_headers,
-            ConnectFailureReason::Maintenance,
+            reason: ConnectFailureReason::Maintenance,
+            failure_stage: FailureStage::Admission,
+        });
+    }
+    if is_hls {
+        return hls_custom_video_manifest_response(
+            app_state,
+            user,
+            CustomVideoStreamType::Maintenance,
+            StatusCode::FORBIDDEN,
         )
         .await;
     }
-    admission_failure_response(
-        app_state,
-        fingerprint,
-        user,
-        stream_channel,
-        Arc::clone(&input.name),
-        req_headers,
-        ConnectFailureReason::Maintenance,
+    create_custom_video_stream_response(
+        &app_state.provider_stream_ctx(),
+        &fingerprint.addr,
+        CustomVideoStreamType::Maintenance,
     )
+    .into_response()
+}
+
+/// The info line for one served maintenance stream. The channel title goes
+/// through the log sanitizer; no URL is logged.
+pub(super) fn maintenance_served_log_line(username: &str, title: &str, virtual_id: u32) -> String {
+    format!(
+        "Maintenance mode: serving maintenance stream to user {username} for channel '{}' (virtual_id {virtual_id})",
+        sanitize_sensitive_info(title)
+    )
+}
+
+pub(super) fn log_maintenance_stream_served(username: &str, title: &str, virtual_id: u32) {
+    info!("{}", maintenance_served_log_line(username, title, virtual_id));
 }
 
 pub(crate) fn blocks_new_playback(

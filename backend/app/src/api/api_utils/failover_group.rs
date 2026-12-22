@@ -567,11 +567,14 @@ pub(crate) fn group_playback_settings(app_state: &AppState, target: &ConfigTarge
 }
 
 /// Member indices ordered for archive playback (best first), capped by target's max start attempts.
+/// Members in maintenance are left out. When no other member has the archive, the best one stays and
+/// answers with the maintenance stream.
 pub(crate) fn archive_member_order(
     app_state: &AppState,
     target: &ConfigTarget,
     group: &FailoverGroupRecord,
     start_ts: i64,
+    bypass_maintenance: bool,
 ) -> Vec<usize> {
     let now_ts = chrono::Utc::now().timestamp();
     let order_positions = effective_group_positions(app_state, target.name.as_str(), group);
@@ -585,8 +588,22 @@ pub(crate) fn archive_member_order(
         std::time::Instant::now(),
     );
     let playback = group_playback_settings(app_state, target);
-    let max_attempts = (playback.start.max_attempts.max(1) as usize).min(ranked.len());
-    ranked.into_iter().take(max_attempts).map(|c| c.index).collect()
+    let max_attempts = playback.start.max_attempts.max(1) as usize;
+    let ranked: Vec<usize> = ranked.into_iter().map(|c| c.index).collect();
+    if bypass_maintenance {
+        return ranked.into_iter().take(max_attempts).collect();
+    }
+    let available: Vec<usize> = ranked
+        .iter()
+        .copied()
+        .filter(|index| !app_state.maintenance.is_in_maintenance(&group.members[*index].input_name))
+        .take(max_attempts)
+        .collect();
+    if available.is_empty() {
+        ranked.into_iter().take(1).collect()
+    } else {
+        available
+    }
 }
 
 /// First member whose input is configured, with its URL; it stands in for the group until a

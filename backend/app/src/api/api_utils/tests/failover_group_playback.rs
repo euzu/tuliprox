@@ -351,9 +351,37 @@ async fn archive_member_order_ranks_capable_members_and_caps_by_max_attempts() {
         &env.target,
         &env.group_record,
         start_ts,
+        false,
     );
     // korath (index 1) has 7 days archive covering start_ts; solis (index 0) has none
     assert_eq!(order, vec![1]);
+}
+
+#[tokio::test]
+async fn archive_member_order_leaves_out_members_in_maintenance() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .without_plain_channel()
+        .with_member_archives(&[Some(7), Some(7)])
+        .build()
+        .await;
+    let start_ts = chrono::Utc::now().timestamp() - 3600;
+    let order = |bypass| {
+        crate::api::api_utils::failover_group::archive_member_order(
+            &env.app_state,
+            &env.target,
+            &env.group_record,
+            start_ts,
+            bypass,
+        )
+    };
+    assert_eq!(order(false), vec![0, 1]);
+
+    env.app_state.maintenance.add("solis", None, 1).await.expect("maintenance");
+    assert_eq!(order(false), vec![1]);
+    assert_eq!(order(true), vec![0, 1], "recordings play inputs in maintenance");
+
+    env.app_state.maintenance.add("korath", None, 1).await.expect("maintenance");
+    assert_eq!(order(false), vec![0], "one member answers with the maintenance stream");
 }
 
 #[tokio::test]

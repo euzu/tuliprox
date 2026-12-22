@@ -456,6 +456,7 @@ pub(super) async fn recreate_hls_session_from_token(
             origin_member_vid: decoded.origin_member_vid,
         },
         Some(&identity),
+        is_head,
     )
     .await
     .into_response()

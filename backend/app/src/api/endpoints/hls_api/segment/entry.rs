@@ -14,8 +14,8 @@ use crate::{
         api_utils::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
             failover_group::record_member_failure, get_hls_playback_ttl_secs, group_playback_settings,
-            is_running_playback, resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind,
-            GroupSelectionRequest,
+            is_running_playback, record_connect_failed_attempt, resolve_stalker_stream_for_account,
+            select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt, GroupSelectionRequest,
         },
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
@@ -36,7 +36,10 @@ use axum::{
 use log::{error, warn};
 use shared::{
     defaults::HLS_EXT,
-    model::{PlaylistItemType, StreamChannel, TargetType, UserConnectionPermission, VirtualId},
+    model::{
+        ConnectFailureReason, FailureStage, PlaylistItemType, StreamChannel, TargetType, UserConnectionPermission,
+        VirtualId, XtreamCluster,
+    },
     utils::sanitize_sensitive_info,
 };
 use std::sync::{
@@ -103,6 +106,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
     original_hls_entry_path: &str,
     stage: HlsRequestStage<'_>,
     entry_identity: Option<&ResolvedIdentity>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     let virtual_id = stream_context.virtual_id();
     if app_state.active_users.is_user_blocked_for_stream(&user.username, VirtualId::new(virtual_id)).await {
@@ -163,6 +167,42 @@ pub(in crate::api) async fn handle_hls_stream_request(
         && !is_running_playback(user_session)
         && blocks_new_playback(app_state, input, user, false)
     {
+        // A HEAD probe serves no stream, so it leaves no trace in the history or the log.
+        if !is_head {
+            let unknown: Arc<str> = Arc::from("Unknown");
+            record_connect_failed_attempt(ConnectFailedAttempt {
+                app_state,
+                fingerprint,
+                user,
+                stream_channel: StreamChannel {
+                    target_id: target.id,
+                    virtual_id,
+                    group_virtual_id: None,
+                    provider_id: 0,
+                    input_name: Arc::clone(&input.name),
+                    item_type: if archive_reference.is_some() {
+                        PlaylistItemType::Catchup
+                    } else {
+                        PlaylistItemType::LiveHls
+                    },
+                    cluster: XtreamCluster::Live,
+                    group: Arc::clone(&unknown),
+                    title: Arc::clone(&unknown),
+                    url: Arc::from(""),
+                    shared: false,
+                    shared_joined_existing: None,
+                    shared_stream_id: None,
+                    technical: None,
+                    epg_channel_id: None,
+                    epg_reference_ts: archive_reference,
+                    upstream_user_agent: None,
+                },
+                provider_name: Arc::clone(&input.name),
+                req_headers,
+                reason: ConnectFailureReason::Maintenance,
+                failure_stage: FailureStage::Admission,
+            });
+        }
         return hls_custom_video_manifest_response(
             app_state,
             user,
@@ -2433,6 +2473,7 @@ mod playback_provider_tests {
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
             None,
+            false,
         )
         .await
         .into_response();
@@ -2480,6 +2521,7 @@ mod playback_provider_tests {
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
             None,
+            false,
         )
         .await
         .into_response();
@@ -2573,6 +2615,7 @@ mod playback_provider_tests {
                     "/iptv/hls/viewer/secret/live/1.m3u8",
                     $stage,
                     None,
+                    false,
                 )
                 .await
                 .into_response()
@@ -2725,6 +2768,7 @@ mod playback_provider_tests {
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
             None,
+            false,
         )
         .await
         .into_response();
@@ -2788,6 +2832,7 @@ mod playback_provider_tests {
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
             None,
+            false,
         )
         .await
         .into_response();
@@ -3485,6 +3530,7 @@ mod legacy_rebase_tests {
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
             None,
+            false,
         )
         .await
         .into_response();

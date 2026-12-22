@@ -83,6 +83,15 @@ pub struct DisconnectQos {
 }
 
 impl StreamHistoryRecord {
+    /// Whether this record is a maintenance answer. Records written before maintenance had its
+    /// own event type appear as a failed connect with the maintenance reason.
+    #[must_use]
+    pub fn is_maintenance_rejection(&self) -> bool {
+        self.event_type == StreamHistoryEventType::MaintenanceRejected
+            || (self.event_type == StreamHistoryEventType::ConnectFailed
+                && self.connect_failure_reason == Some(ConnectFailureReason::Maintenance))
+    }
+
     fn build_stream_identity_key(info: &StreamInfo) -> Option<String> {
         if info.channel.input_name.is_empty() {
             return None;
@@ -208,7 +217,12 @@ impl StreamHistoryRecord {
     ) -> Self {
         let event_ts = now_utc_secs();
         let mut record = Self::base(info, event_ts);
-        record.event_type = StreamHistoryEventType::ConnectFailed;
+        // A maintenance answer never reached the provider, so it is not a failed connect.
+        record.event_type = if reason == ConnectFailureReason::Maintenance {
+            StreamHistoryEventType::MaintenanceRejected
+        } else {
+            StreamHistoryEventType::ConnectFailed
+        };
         record.session_id = (event_ts << 32) | u64::from(attempt_uid);
         record.failure_stage = Some(failure_stage);
         record.connect_failure_reason = Some(reason);
@@ -282,5 +296,83 @@ impl From<&StreamHistoryRecord> for StreamHistoryRecordDto {
             previous_session_id: record.previous_session_id,
             target_name: record.target_name.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamHistoryRecord;
+    use shared::{
+        model::{
+            ConnectFailureReason, FailureStage, PlaylistItemType, StreamChannel, StreamInfo, StreamInfoParams,
+            XtreamCluster,
+        },
+        utils::Internable,
+    };
+    use std::net::SocketAddr;
+
+    fn test_info() -> StreamInfo {
+        let addr: SocketAddr = "127.0.0.1:55201".parse().expect("test addr");
+        let channel = StreamChannel {
+            target_id: 1,
+            virtual_id: 42,
+            group_virtual_id: None,
+            provider_id: 7,
+            input_name: "provider_1".intern(),
+            item_type: PlaylistItemType::Live,
+            cluster: XtreamCluster::Live,
+            group: "news".intern(),
+            title: "Channel One".intern(),
+            url: "http://127.0.0.1:1/live/user/pass/42.ts".intern(),
+            shared: false,
+            shared_joined_existing: None,
+            shared_stream_id: None,
+            technical: None,
+            epg_channel_id: None,
+            epg_reference_ts: None,
+            upstream_user_agent: None,
+        };
+        StreamInfo::new(StreamInfoParams {
+            uid: 0,
+            meter_uid: 0,
+            username: "viewer",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            provider: "provider_1".intern(),
+            stream_channel: channel,
+            user_agent: String::new(),
+            country_code: None,
+            session_token: None,
+        })
+    }
+
+    #[test]
+    fn maintenance_reason_gets_own_event_type() {
+        let record = StreamHistoryRecord::from_connect_failed(
+            &test_info(),
+            ConnectFailureReason::Maintenance,
+            7,
+            FailureStage::Admission,
+            None,
+        );
+        assert_eq!(record.event_type, shared::model::StreamHistoryEventType::MaintenanceRejected);
+        assert_eq!(record.event_type.to_string(), "maintenance_rejected");
+        assert_eq!(record.connect_failure_reason, Some(ConnectFailureReason::Maintenance));
+        assert_eq!(record.failure_stage, Some(FailureStage::Admission));
+        assert_eq!(record.api_username.as_deref(), Some("viewer"));
+        assert_eq!(record.virtual_id, Some(42));
+    }
+
+    #[test]
+    fn provider_reason_keeps_connect_failed_event_type() {
+        let record = StreamHistoryRecord::from_connect_failed(
+            &test_info(),
+            ConnectFailureReason::ProviderError,
+            8,
+            FailureStage::ProviderOpen,
+            None,
+        );
+        assert_eq!(record.event_type.to_string(), "connect_failed");
+        assert_eq!(record.connect_failure_reason, Some(ConnectFailureReason::ProviderError));
     }
 }
