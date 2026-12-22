@@ -1,9 +1,7 @@
 use super::{hls_canonical_manifest_path, HlsEntryMasterPlaylistResponse};
 use crate::{
     api::{
-        api_utils::{
-            log_maintenance_stream_served, record_connect_failed_attempt, try_unwrap_body, ConnectFailedAttempt,
-        },
+        api_utils::{record_connect_failed_attempt, try_unwrap_body, ConnectFailedAttempt},
         model::{
             hls_cache::initial_strip::{
                 materialize_initial_hls_strip_view, HlsInitialStripOutcome, HlsInitialStripSkipReason,
@@ -71,9 +69,6 @@ pub(crate) async fn hls_admission_failure_manifest_response(
     req_headers: &HeaderMap,
     reason: ConnectFailureReason,
 ) -> axum::response::Response {
-    if reason == ConnectFailureReason::Maintenance {
-        log_maintenance_stream_served(&user.username, &stream_channel.title, stream_channel.virtual_id);
-    }
     record_connect_failed_attempt(ConnectFailedAttempt {
         app_state,
         fingerprint,

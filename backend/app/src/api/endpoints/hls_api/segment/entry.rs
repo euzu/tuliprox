@@ -14,9 +14,8 @@ use crate::{
         api_utils::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
             failover_group::record_member_failure, get_hls_playback_ttl_secs, group_playback_settings,
-            is_running_playback, log_maintenance_stream_served, record_connect_failed_attempt,
-            resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt,
-            GroupSelectionRequest,
+            is_running_playback, record_connect_failed_attempt, resolve_stalker_stream_for_account,
+            select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt, GroupSelectionRequest,
         },
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
@@ -203,7 +202,6 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 reason: ConnectFailureReason::Maintenance,
                 failure_stage: FailureStage::Admission,
             });
-            log_maintenance_stream_served(&user.username, "Unknown", virtual_id);
         }
         return hls_custom_video_manifest_response(
             app_state,

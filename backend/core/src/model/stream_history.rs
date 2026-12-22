@@ -83,6 +83,15 @@ pub struct DisconnectQos {
 }
 
 impl StreamHistoryRecord {
+    /// Whether this record is a maintenance answer. Records written before maintenance had its
+    /// own event type appear as a failed connect with the maintenance reason.
+    #[must_use]
+    pub fn is_maintenance_rejection(&self) -> bool {
+        self.event_type == StreamHistoryEventType::MaintenanceRejected
+            || (self.event_type == StreamHistoryEventType::ConnectFailed
+                && self.connect_failure_reason == Some(ConnectFailureReason::Maintenance))
+    }
+
     fn build_stream_identity_key(info: &StreamInfo) -> Option<String> {
         if info.channel.input_name.is_empty() {
             return None;

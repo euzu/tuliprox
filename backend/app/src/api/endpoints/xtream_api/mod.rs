@@ -948,6 +948,7 @@ async fn xtream_player_api_stream_with_query(
                 &input,
                 req_headers,
                 playback_ext == HLS_EXT,
+                is_head,
             )
             .await;
         }

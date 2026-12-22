@@ -205,8 +205,7 @@ pub fn fold_record_into_bucket(bucket: &mut QosSnapshotDailyBucket, record: &Str
                 Some(bucket.last_success_ts.map_or(record.event_ts_utc, |ts| ts.max(record.event_ts_utc)));
         }
         StreamHistoryEventType::ConnectFailed => {
-            // Records written before maintenance had its own event type still carry this shape.
-            if record.connect_failure_reason == Some(ConnectFailureReason::Maintenance) {
+            if record.is_maintenance_rejection() {
                 return;
             }
             bucket.connect_failed_count = bucket.connect_failed_count.saturating_add(1);
@@ -449,7 +448,8 @@ fn aggregate_reader_entries<R: io::Read>(
 ) -> io::Result<()> {
     for record in reader {
         let record = record?;
-        if record.partition_day_utc != day_utc {
+        // A maintenance answer says nothing about the stream; it must not create an entry.
+        if record.partition_day_utc != day_utc || record.is_maintenance_rejection() {
             continue;
         }
         let Some(stream_identity_key) = record.stream_identity_key.clone() else {
@@ -608,8 +608,8 @@ struct HistoryDayFile {
 #[cfg(test)]
 mod tests {
     use super::{
-        compact_if_due, compaction_is_due, fold_record_into_bucket, history_day_revision, qos_aggregation_is_enabled,
-        rebuild_windows, run_aggregation_once,
+        aggregate_day_entries, compact_if_due, compaction_is_due, fold_record_into_bucket, history_day_revision,
+        qos_aggregation_is_enabled, rebuild_windows, run_aggregation_once,
     };
     use shared::{
         model::{ConnectFailureReason, DisconnectReason, FailureStage, PlaylistItemType, StreamHistoryEventType},
@@ -748,6 +748,22 @@ mod tests {
         assert_eq!(bucket.connect_failed_count, 1);
         assert_eq!(bucket.startup_capacity_failure_count, 1);
         assert_eq!(bucket.last_failure_ts, Some(failed.event_ts_utc));
+    }
+
+    #[test]
+    fn maintenance_records_create_no_day_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rejected = base_record(StreamHistoryEventType::MaintenanceRejected);
+        rejected.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+        let mut legacy = base_record(StreamHistoryEventType::ConnectFailed);
+        legacy.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+        let day = rejected.partition_day_utc.clone();
+
+        write_pending_history_records(dir.path(), &[rejected.clone(), legacy]);
+        assert_eq!(aggregate_day_entries(dir.path(), &day).expect("entries").len(), 0);
+
+        write_pending_history_records(dir.path(), &[rejected, base_record(StreamHistoryEventType::Connect)]);
+        assert_eq!(aggregate_day_entries(dir.path(), &day).expect("entries").len(), 1);
     }
 
     #[test]

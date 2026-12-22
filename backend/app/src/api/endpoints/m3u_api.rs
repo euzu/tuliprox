@@ -664,6 +664,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 &input,
                 req_headers,
                 extension == HLS_EXT,
+                is_head,
             )
             .await,
             FailureClass::Stream,

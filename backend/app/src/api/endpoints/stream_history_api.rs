@@ -18,7 +18,7 @@ use axum::{
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use shared::model::{
-    ConnectFailureReason, PageRequestDto, PagedResponseDto, QosSnapshotRecordDto, SearchMode, StreamHistoryEventType,
+    PageRequestDto, PagedResponseDto, QosSnapshotRecordDto, SearchMode, StreamHistoryEventType,
     StreamHistoryPageRequestDto, StreamHistoryProviderSummaryDto, StreamHistoryQueryRequestDto, StreamHistoryRecordDto,
     StreamHistorySearchField,
 };
@@ -708,14 +708,6 @@ async fn collect_records_iter(
     RecordFileIter::new(dir, time_range, filters).await
 }
 
-/// Whether a record is a maintenance answer. Records written before maintenance had its
-/// own event type still appear as a failed connect with the maintenance reason.
-fn is_maintenance_rejection(record: &StreamHistoryRecord) -> bool {
-    record.event_type == StreamHistoryEventType::MaintenanceRejected
-        || (record.event_type == StreamHistoryEventType::ConnectFailed
-            && record.connect_failure_reason == Some(ConnectFailureReason::Maintenance))
-}
-
 #[cfg(test)]
 // Test-only baseline implementation used to validate the iterator-based summary
 // path against a simpler whole-slice aggregation.
@@ -734,7 +726,7 @@ pub(crate) fn aggregate_provider_summaries(records: &[StreamHistoryRecord]) -> V
     let mut by_provider: std::collections::BTreeMap<Arc<str>, Acc> = std::collections::BTreeMap::new();
 
     for record in records {
-        if is_maintenance_rejection(record) {
+        if record.is_maintenance_rejection() {
             continue;
         }
         let provider_name = record.provider_name.clone().unwrap_or_else(|| Arc::from("unknown"));
@@ -787,7 +779,7 @@ pub fn aggregate_provider_summaries_from_iter<I: Iterator<Item = StreamHistoryRe
     let mut by_provider: std::collections::BTreeMap<Arc<str>, Acc> = std::collections::BTreeMap::new();
 
     for record in records {
-        if is_maintenance_rejection(&record) {
+        if record.is_maintenance_rejection() {
             continue;
         }
         let provider_name = record.provider_name.unwrap_or_else(|| Arc::from("unknown"));
@@ -889,6 +881,7 @@ fn load_qos_snapshot(storage_dir: &str, stream_identity_key: &str) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::ConnectFailureReason;
 
     #[tokio::test]
     async fn hls_origin_telemetry_route_reports_disabled_as_unavailable() {

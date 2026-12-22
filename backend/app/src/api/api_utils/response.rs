@@ -1,4 +1,4 @@
-use super::{log_maintenance_stream_served, record_connect_failed_attempt, try_unwrap_body, ConnectFailedAttempt};
+use super::{record_connect_failed_attempt, try_unwrap_body, ConnectFailedAttempt};
 use crate::{
     api::model::{create_custom_video_stream_response, AppState, CustomVideoStreamType, StreamAdmissionError},
     auth::Fingerprint,
@@ -36,9 +36,6 @@ pub(crate) fn admission_failure_response(
     req_headers: &HeaderMap,
     reason: ConnectFailureReason,
 ) -> axum::response::Response {
-    if reason == ConnectFailureReason::Maintenance {
-        log_maintenance_stream_served(&user.username, &stream_channel.title, stream_channel.virtual_id);
-    }
     record_connect_failed_attempt(ConnectFailedAttempt {
         app_state,
         fingerprint,
