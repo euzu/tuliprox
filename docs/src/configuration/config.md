@@ -88,7 +88,8 @@ Tuliprox updates config files on its own in a few cases: it moves users between 
 after `use_user_db` changed, moves old plans to `plans.yml`, assigns missing music ids, adds a `plugins:` section on
 the first start, migrates plugin settings and stores account changes (expiry dates, bans, renewed or new panel accounts)
 in `source.yml` or the alias CSV. A file that needs no change is never rewritten, and `${env:VAR}` references stay as
-written. Plans moved to `plans.yml` and users moved to the user database are stored with their resolved values.
+written. Plans moved to `plans.yml` and users moved to the user database are stored with their resolved values, and the
+credits reported by a panel replace the value of `panel_api.credits`.
 
 With `auto_write_config_files: false` only explicit saves write: the Web UI, the API and the setup wizard. Automatic
 changes apply in memory, the log names each file that was not updated, and the changes are gone after a restart.
@@ -99,11 +100,12 @@ alias CSV even when the option is off.
 
 What the option changes:
 
-* Expiry dates and bans reported by a provider without a `panel_api` are not saved, they are read again after a restart.
+* Expiry dates and bans reported by a provider without a `panel_api` are not saved. They are read again after
+  a restart, the expiry date at most once a day per account.
 * Accounts in `api-proxy.yml` without a `music_id` have no music state until an id is saved.
 * Users are not moved between `api-proxy.yml` and the user database. Until you move them, the entry in
   `api-proxy.yml` wins over a user database entry with the same name after a reload. Saving or deleting a user in the
-  Web UI or the API completes the move.
+  Web UI or the API completes the move and moves old plans to `plans.yml`.
 * Plugin settings stay on their old version until you save them.
 * A `config.yml` without a `plugins:` section keeps the plugins off.
 

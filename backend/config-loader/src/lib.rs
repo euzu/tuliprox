@@ -1193,7 +1193,25 @@ pub async fn save_api_proxy(
     backup_dir: &str,
     config: &ApiProxyConfigDto,
 ) -> Result<(), TuliproxError> {
+    move_legacy_plans(file_path, backup_dir).await?;
     write_config_file(file_path, backup_dir, config, "api-proxy.yml").await
+}
+
+/// `ApiProxyConfigDto` has no plans, so writing it would drop plans that are
+/// still in api-proxy.yml. They go to plans.yml first.
+async fn move_legacy_plans(api_proxy_file: &str, backup_dir: &str) -> Result<(), TuliproxError> {
+    let plans_path = plans_file_path(api_proxy_file);
+    if plans_path.exists() {
+        return Ok(());
+    }
+    let Some(plans) = read_legacy_api_proxy_plans(api_proxy_file, true) else {
+        return Ok(());
+    };
+    let mut plans = PlansConfigDto { plans };
+    plans
+        .prepare()
+        .map_err(|err| TuliproxError::ConfigApiProxy(format!("Plans in {api_proxy_file} are invalid: {err}")))?;
+    save_plans(&plans_path.to_string_lossy(), backup_dir, &plans).await
 }
 
 /// Path of the standalone plans file, sibling to api-proxy.yml.
@@ -1252,7 +1270,9 @@ async fn apply_authoritative_plans(config: &AppConfig, api_proxy: &mut ApiProxyC
     match read_plans_file(&plans_path_str, resolve_env) {
         Ok(Some(plans_dto)) => install_plans(api_proxy, &plans_dto),
         Ok(None) => {
-            if let Some(legacy_plans) = read_legacy_api_proxy_plans(config, resolve_env) {
+            if let Some(legacy_plans) =
+                read_legacy_api_proxy_plans(&config.paths.load().api_proxy_file_path, resolve_env)
+            {
                 // Validated on every read mode: an invalid plans.yml would drop all plans on the next start.
                 let mut migrated = PlansConfigDto { plans: legacy_plans };
                 if let Err(err) = migrated.prepare() {
@@ -1299,17 +1319,13 @@ fn install_plans(api_proxy: &mut ApiProxyConfig, plans: &PlansConfigDto) {
 }
 
 /// Read legacy plans still embedded in api-proxy.yml (pre plans.yml split).
-fn read_legacy_api_proxy_plans(config: &AppConfig, resolve_env: bool) -> Option<Vec<UserPlanDto>> {
+fn read_legacy_api_proxy_plans(api_proxy_file: &str, resolve_env: bool) -> Option<Vec<UserPlanDto>> {
     #[derive(serde::Deserialize)]
     struct LegacyApiProxyPlans {
         #[serde(default)]
         plans: Vec<UserPlanDto>,
     }
-    let api_proxy_file = {
-        let paths = config.paths.load();
-        paths.api_proxy_file_path.clone()
-    };
-    let file = open_file(&PathBuf::from(api_proxy_file.as_str())).ok()?;
+    let file = open_file(Path::new(api_proxy_file)).ok()?;
     let parsed: Result<LegacyApiProxyPlans, _> = shared::utils::yaml_from_reader(config_file_reader(file, resolve_env));
     match parsed {
         Ok(dto) if !dto.plans.is_empty() => Some(dto.plans),
@@ -1738,38 +1754,91 @@ async fn add_stored_users_to_file(
     save_api_proxy(api_proxy_file, &backup_dir, &dto).await
 }
 
-/// Saves the accounts of an API change to the store that owns them and takes
-/// them out of the other store. While automatic writes are off a move can be
-/// open, and a deleted user or an old password would come back from there on
-/// the next load. The caller holds the api-proxy file lock and publishes
-/// `api_proxy` only after this succeeded.
+/// Saves the accounts of an API change to the store that owns them.
+///
+/// While automatic writes are off, loaded accounts can still sit in the other
+/// store, and a deleted user or an old password would come back from there on
+/// the next load. That open move is finished first with the unchanged accounts,
+/// so the edit itself is a single write and a failure before it changes no
+/// account. The caller holds the api-proxy file lock and publishes `api_proxy`
+/// only after this succeeded.
 pub async fn save_api_users(cfg: &AppConfig, api_proxy: &ApiProxyConfig) -> Result<(), TuliproxError> {
     let api_proxy_file = cfg.paths.load().api_proxy_file_path.clone();
     let backup_dir = cfg.config.load().get_backup_dir().into_owned();
     let live = cfg.api_proxy.load_full();
-    let live_users = live.as_deref().map(|live| live.user.as_slice()).unwrap_or_default();
     if api_proxy.use_user_db {
-        // Read first: a file that cannot be read stops the save before anything is stored.
-        let file = read_api_proxy_file(&api_proxy_file, false)?;
-        store_api_user(cfg, &api_proxy.user).await.map_err(|err| TuliproxError::ConfigApiProxy(err.to_string()))?;
-        if let Some(mut dto) = file {
-            if remove_live_users(&mut dto.user, live_users) {
-                save_api_proxy(&api_proxy_file, &backup_dir, &dto).await?;
-            }
+        if let Some(live) = live.as_deref() {
+            finish_move_to_user_db(cfg, live, &api_proxy_file, &backup_dir).await?;
         }
+        store_api_user(cfg, &api_proxy.user).await.map_err(|err| TuliproxError::ConfigApiProxy(err.to_string()))?;
         return Ok(());
     }
-    save_api_proxy(&api_proxy_file, &backup_dir, &ApiProxyConfigDto::from(api_proxy)).await?;
-    let stored = read_stored_users(cfg).await;
-    // Users of an unreadable db were never loaded, so the file does not have them.
-    if stored.db_exists && stored.load_error.is_none() {
-        let user_db_path = get_api_user_db_path(cfg);
-        backup_api_user_db_file(cfg, &user_db_path).await;
-        fs::remove_file(&user_db_path).await.map_err(|err| {
-            TuliproxError::ConfigApiProxy(format!("Failed to remove user db {}: {err}", user_db_path.display()))
-        })?;
+    finish_move_to_file(cfg, live.as_deref(), &api_proxy_file, &backup_dir).await?;
+    save_api_proxy(&api_proxy_file, &backup_dir, &ApiProxyConfigDto::from(api_proxy)).await
+}
+
+/// `try_exists` that reports a store it cannot look at instead of calling it absent.
+async fn store_exists(path: &Path) -> Result<bool, TuliproxError> {
+    fs::try_exists(path)
+        .await
+        .map_err(|err| TuliproxError::ConfigApiProxy(format!("Can't access {}: {err}", path.display())))
+}
+
+async fn finish_move_to_user_db(
+    cfg: &AppConfig,
+    live: &ApiProxyConfig,
+    api_proxy_file: &str,
+    backup_dir: &str,
+) -> Result<(), TuliproxError> {
+    if !store_exists(Path::new(api_proxy_file)).await? {
+        return Ok(());
     }
-    Ok(())
+    let mut dto = read_api_proxy_file(api_proxy_file, false)?
+        .ok_or_else(|| TuliproxError::ConfigApiProxy(format!("Can't open {api_proxy_file}")))?;
+    if !remove_live_users(&mut dto.user, &live.user) {
+        return Ok(());
+    }
+    merge_api_user(cfg, &live.user).await.map_err(|err| TuliproxError::ConfigApiProxy(err.to_string()))?;
+    save_api_proxy(api_proxy_file, backup_dir, &dto).await
+}
+
+async fn finish_move_to_file(
+    cfg: &AppConfig,
+    live: Option<&ApiProxyConfig>,
+    api_proxy_file: &str,
+    backup_dir: &str,
+) -> Result<(), TuliproxError> {
+    let user_db_path = get_api_user_db_path(cfg);
+    if !store_exists(&user_db_path).await? {
+        return Ok(());
+    }
+    let stored = read_stored_users(cfg).await;
+    if let Some(message) = stored.load_error {
+        return Err(TuliproxError::ConfigApiProxy(message));
+    }
+    // A db that was unreadable at the last load can hold accounts nobody has seen yet.
+    let loaded: HashSet<(&str, &str)> = live
+        .iter()
+        .flat_map(|live| &live.user)
+        .flat_map(|target| target.credentials.iter().map(|user| (target.target.as_str(), user.username.as_str())))
+        .collect();
+    let all_loaded = stored
+        .users
+        .iter()
+        .all(|target| target.credentials.iter().all(|user| loaded.contains(&(&target.target, &user.username))));
+    if !all_loaded {
+        return Err(TuliproxError::ConfigApiProxy(format!(
+            "{} holds users that are not loaded, reload the configuration first",
+            user_db_path.display()
+        )));
+    }
+    if let Some(live) = live {
+        save_api_proxy(api_proxy_file, backup_dir, &ApiProxyConfigDto::from(live)).await?;
+    }
+    backup_api_user_db_file(cfg, &user_db_path).await;
+    fs::remove_file(&user_db_path).await.map_err(|err| {
+        TuliproxError::ConfigApiProxy(format!("Failed to remove user db {}: {err}", user_db_path.display()))
+    })
 }
 
 /// Removes the loaded users from the file users. An entry added or changed in
@@ -3349,6 +3418,76 @@ plans:
         assert_eq!(users, vec![("alice", None), ("bob", None)]);
         assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), ALICE_YAML);
         assert!(tuliprox_repository::get_api_user_db_path(&app_config).exists());
+    }
+
+    fn user_names(users: &[tuliprox_core::model::TargetUser]) -> Vec<&str> {
+        users.iter().flat_map(|target| &target.credentials).map(|user| user.username.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn saving_users_keeps_plans_that_are_still_in_the_api_proxy_file() {
+        for use_user_db in [true, false] {
+            let dir = tempdir().expect("temp dir");
+            let yaml =
+                format!("use_user_db: {use_user_db}\nplans:\n  - name: gold\n    max_connections: 3\n{ALICE_YAML}");
+            let (_, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+            disable_auto_write(&app_config);
+            let mut api_proxy = super::read_api_proxy_config(&app_config, true).await.expect("load").expect("found");
+            app_config.set_api_proxy(api_proxy.clone()).expect("publish");
+            assert!(!dir.path().join("plans.yml").exists());
+
+            api_proxy.user.clear();
+            super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+            let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+            assert_eq!(loaded.plans.iter().map(|plan| plan.name.as_str()).collect::<Vec<_>>(), ["gold"]);
+            assert!(user_names(&loaded.user).is_empty(), "use_user_db={use_user_db}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_users_is_refused_when_the_user_db_was_not_loaded() {
+        for readable in [true, false] {
+            let dir = tempdir().expect("temp dir");
+            let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+            disable_auto_write(&app_config);
+            let mut api_proxy = super::read_api_proxy_config(&app_config, true).await.expect("load").expect("found");
+            app_config.set_api_proxy(api_proxy.clone()).expect("publish");
+            let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+            if readable {
+                let db_users = vec![tuliprox_core::model::TargetUser {
+                    target: "default".to_string(),
+                    credentials: vec![std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music"))],
+                }];
+                tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+            } else {
+                tokio::fs::create_dir_all(&db_path).await.expect("unreadable user db");
+            }
+
+            api_proxy.user.clear();
+            super::save_api_users(&app_config, &api_proxy).await.expect_err("refused");
+
+            assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), ALICE_YAML);
+            assert!(db_path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_users_to_the_db_is_refused_when_the_file_cannot_be_read() {
+        let dir = tempdir().expect("temp dir");
+        let (proxy_path, app_config) =
+            seed_proxy_and_sources(dir.path(), &format!("use_user_db: true\n{ALICE_YAML}")).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = super::read_api_proxy_config(&app_config, true).await.expect("load").expect("found");
+        app_config.set_api_proxy(api_proxy.clone()).expect("publish");
+        tuliprox_repository::store_api_user(&app_config, &api_proxy.user).await.expect("seed user db");
+        tokio::fs::write(&proxy_path, "user: [").await.expect("break api-proxy.yml");
+
+        api_proxy.user.clear();
+        super::save_api_users(&app_config, &api_proxy).await.expect_err("refused");
+
+        let stored = tuliprox_repository::load_api_user(&app_config).await.expect("user db");
+        assert_eq!(user_names(&stored), ["alice"]);
     }
 
     fn disable_auto_write(app_config: &tuliprox_core::model::AppConfig) {
