@@ -132,3 +132,12 @@ fn member_archive_icon_only_for_members_with_archive() {
     assert_eq!(member_archive_icon(&with_archive), Some("Clock"));
     assert_eq!(member_archive_icon(&member("a", "2")), None);
 }
+
+#[test]
+fn move_menu_leaves_out_entries_without_effect() {
+    let ids = |index, last| move_options(index, last).map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(ids(0, 2), ["down", "last"]);
+    assert_eq!(ids(1, 2), ["up", "down", "first", "last"]);
+    assert_eq!(ids(2, 2), ["up", "first"]);
+    assert_eq!(ids(0, 0), Vec::<&str>::new());
+}

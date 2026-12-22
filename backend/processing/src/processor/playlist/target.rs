@@ -1610,8 +1610,17 @@ async fn record_unchanged_target_analytics(
     target_name: &str,
     analytics_input: &TargetAnalyticsInput,
 ) {
-    let (empty_analytics, empty_csv) = compute_target_analytics(&config.storage_dir, analytics_input, &[], &[]);
-    persist_target_analytics(config, target_name, empty_analytics, &empty_csv, TargetAnalyticsOutcome::Unchanged).await;
+    let (empty_analytics, empty_csv, empty_catchup_csv) =
+        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[]);
+    persist_target_analytics(
+        config,
+        target_name,
+        empty_analytics,
+        &empty_csv,
+        &empty_catchup_csv,
+        TargetAnalyticsOutcome::Unchanged,
+    )
+    .await;
 }
 
 pub(super) async fn finalize_prepared_target_with_tmdb<
@@ -1791,7 +1800,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     retain_epg_referenced_by_groups(&finalized_base, &mut new_epg);
 
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
-    let (analytics_dto, unmapped_csv) =
+    let (analytics_dto, unmapped_csv, catchup_without_epg_csv) =
         compute_target_analytics(&config.storage_dir, &prepared.analytics_input, watch_playlist, &new_epg);
 
     let movie_channels = target.movie_guide_channels();
@@ -1819,6 +1828,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                     &target.name,
                     analytics_dto,
                     &unmapped_csv,
+                    &catchup_without_epg_csv,
                     TargetAnalyticsOutcome::Failed,
                 )
                 .await;
@@ -2015,7 +2025,8 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         }
     };
     let outcome = if result.is_ok() { TargetAnalyticsOutcome::Published } else { TargetAnalyticsOutcome::Failed };
-    persist_target_analytics(&config, &target.name, analytics_dto, &unmapped_csv, outcome).await;
+    persist_target_analytics(&config, &target.name, analytics_dto, &unmapped_csv, &catchup_without_epg_csv, outcome)
+        .await;
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
     if result.is_ok() && process_watch(&ctx.config, &ctx.events, target, watch_playlist).await {
         step.tick("group watches");
