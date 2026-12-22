@@ -1,4 +1,4 @@
-use super::StreamProperties;
+use super::{tmdb_ids_compatible, StreamProperties};
 use crate::{
     model::{PlaylistEntry, XtreamVideoInfo},
     utils::{
@@ -156,6 +156,24 @@ impl VideoStreamProperties {
         // A TMDB score belongs to its TMDB id: it is kept only when this record has the same id.
         if self.tmdb_rating.is_none() && self.tmdb.is_some() && self.tmdb == other.tmdb {
             self.tmdb_rating = other.tmdb_rating;
+        }
+        self.fill_genre_from(other);
+    }
+
+    /// Genre of the movie, `None` when it is missing or blank.
+    #[must_use]
+    pub fn filled_genre(&self) -> Option<&Arc<str>> {
+        self.details.as_ref().and_then(|details| details.genre.as_ref()).filter(|genre| !genre.trim().is_empty())
+    }
+
+    /// Takes the genre of `other` when this record has none and both can be the same movie. Missing details stay
+    /// missing: their presence means that the provider info was read.
+    pub fn fill_genre_from(&mut self, other: &Self) {
+        if self.filled_genre().is_some() || !tmdb_ids_compatible(self.tmdb, other.tmdb) {
+            return;
+        }
+        if let (Some(details), Some(genre)) = (self.details.as_mut(), other.filled_genre()) {
+            details.genre = Some(Arc::clone(genre));
         }
     }
 

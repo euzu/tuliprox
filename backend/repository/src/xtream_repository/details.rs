@@ -101,7 +101,8 @@ where
         })?;
         scanned_count = scanned_count.saturating_add(1);
         if let Some(old_props) = old_item.additional_properties.as_ref() {
-            if old_props.has_details() {
+            // The TMDB facts of a series are stored beside its details and are kept without them too.
+            if old_props.has_details() || matches!(old_props, StreamProperties::Series(_)) {
                 let staging_item = before_operation(DetailPreservationOperation::Query)
                     .and_then(|()| staging_tree.query(&old_item.provider_id).map_err(BPlusTreeError::to_io))
                     .map_err(|error| {
@@ -232,6 +233,8 @@ pub fn merge_preserved_stream_properties(
                 s_new.release_date.clone_from(&s_old.release_date);
                 changed = true;
             }
+
+            changed |= s_new.fill_genre_from(s_old);
 
             changed
         }

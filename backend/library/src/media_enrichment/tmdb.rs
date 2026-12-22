@@ -7,8 +7,12 @@ use shared::utils::parse_imdb_id;
 pub fn supplied_facts_from_metadata(metadata: &MediaMetadata) -> SuppliedMediaFacts {
     let kind = if metadata.is_movie() { MediaItemKind::Movie } else { MediaItemKind::Series };
     let imdb_id = metadata.imdb_id().and_then(parse_imdb_id);
-    let tmdb_rating = (*metadata.source() == MetadataSource::Tmdb).then(|| metadata.rating()).flatten();
-    SuppliedMediaFacts::new(kind, metadata.tmdb_id(), imdb_id, None, metadata.year()).with_tmdb_rating(tmdb_rating)
+    let from_tmdb = *metadata.source() == MetadataSource::Tmdb;
+    let tmdb_rating = from_tmdb.then(|| metadata.rating()).flatten();
+    let genres = from_tmdb.then(|| metadata.genres().cloned()).flatten();
+    SuppliedMediaFacts::new(kind, metadata.tmdb_id(), imdb_id, None, metadata.year())
+        .with_tmdb_rating(tmdb_rating)
+        .with_genre(genres)
 }
 
 #[cfg(test)]
@@ -100,6 +104,45 @@ mod tests {
                 ..MovieMetadata::default()
             });
             assert_eq!(supplied_facts_from_metadata(&meta).tmdb_rating, None);
+        }
+    }
+
+    #[test]
+    fn maps_tmdb_genres_joined_only_for_tmdb_source() {
+        let movie = MediaMetadata::Movie(MovieMetadata {
+            tmdb_id: Some(603),
+            genres: Some(vec!["Science Fiction".to_string(), "Action".to_string()]),
+            source: MetadataSource::Tmdb,
+            ..MovieMetadata::default()
+        });
+        assert_eq!(supplied_facts_from_metadata(&movie).genre.as_deref(), Some("Science Fiction, Action"));
+
+        let series = MediaMetadata::Series(SeriesMetadata {
+            tmdb_id: Some(1396),
+            genres: Some(vec!["Drama".to_string(), "Crime".to_string()]),
+            source: MetadataSource::Tmdb,
+            ..SeriesMetadata::default()
+        });
+        assert_eq!(supplied_facts_from_metadata(&series).genre.as_deref(), Some("Drama, Crime"));
+
+        for non_tmdb in [MetadataSource::KodiNfo, MetadataSource::FilenameParsed, MetadataSource::Manual] {
+            let meta = MediaMetadata::Movie(MovieMetadata {
+                tmdb_id: Some(603),
+                genres: Some(vec!["Action".to_string()]),
+                source: non_tmdb,
+                ..MovieMetadata::default()
+            });
+            assert_eq!(supplied_facts_from_metadata(&meta).genre, None);
+        }
+
+        for genres in [None, Some(vec![]), Some(vec!["".to_string(), " ".to_string()])] {
+            let meta = MediaMetadata::Series(SeriesMetadata {
+                tmdb_id: Some(1396),
+                genres,
+                source: MetadataSource::Tmdb,
+                ..SeriesMetadata::default()
+            });
+            assert_eq!(supplied_facts_from_metadata(&meta).genre, None);
         }
     }
 }

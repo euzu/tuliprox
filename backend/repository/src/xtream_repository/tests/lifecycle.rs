@@ -29,6 +29,29 @@ fn merge_preserves_missing_series_tmdb_and_release_date() {
 }
 
 #[test]
+fn merge_keeps_the_series_genre_only_for_the_same_series_without_an_own_genre() {
+    let series = |tmdb, genre: &str| {
+        StreamProperties::Series(Box::new(SeriesStreamProperties {
+            tmdb,
+            genre: Some(genre.into()),
+            ..SeriesStreamProperties::default()
+        }))
+    };
+    let old_props = series(Some(1396), "Drama, Crime");
+
+    for (tmdb, own, expected) in [
+        (Some(1396), "", "Drama, Crime"),
+        (None, " ", "Drama, Crime"),
+        (Some(1396), "Comedy", "Comedy"),
+        (Some(1), "", ""),
+    ] {
+        let mut new_props = series(tmdb, own);
+        merge_preserved_stream_properties(&mut new_props, &old_props);
+        assert_eq!(new_props.genre().map(AsRef::as_ref), Some(expected), "tmdb={tmdb:?} own={own:?}");
+    }
+}
+
+#[test]
 fn merge_preserves_missing_video_year() {
     let mut new_props =
         StreamProperties::Video(Box::new(VideoStreamProperties { year: None, ..VideoStreamProperties::default() }));

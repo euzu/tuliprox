@@ -188,6 +188,7 @@ impl StalkerRetryFixture {
             &entry_path,
             super::super::HlsRequestStage::Entry,
             None,
+            false,
         )
         .await
         .into_response()

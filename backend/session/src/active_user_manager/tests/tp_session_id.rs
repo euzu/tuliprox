@@ -633,6 +633,20 @@ async fn reopened_archive_is_not_ended_by_a_parallel_request() {
 }
 
 #[tokio::test]
+async fn archive_whose_reopening_failed_is_ended_after_the_grace() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+    manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), ARCHIVE_CLASSIC).await;
+    manager.connections.write().await.by_key.get_mut(USERNAME).unwrap().sessions[0].archive_reopened_at =
+        Some(current_time_secs().saturating_sub(super::ARCHIVE_REOPEN_GRACE_SECS));
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        vec![ARCHIVE_CLASSIC.to_string()]
+    );
+}
+
+#[tokio::test]
 async fn refreshed_session_is_no_direct_archive_until_marked_again() {
     let manager = test_manager();
     closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;

@@ -578,6 +578,10 @@ reverse_proxy:
   * successful connect
   * startup failure (`connect_failed`)
   * disconnect
+  * maintenance refusal (`maintenance_rejected`): a request answered with the maintenance stream because the
+    input is in maintenance mode. These records carry the `maintenance` startup failure reason, are shown as
+    "Maintenance mode" in the stream history view, and do not count as provider failures in QoS aggregation
+    or provider statistics.
 * Recorded QoS metadata includes:
   * disconnect reason
   * startup failure reason

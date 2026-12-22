@@ -1209,6 +1209,7 @@ pub(in crate::api::endpoints::hls_api::tests) async fn publication_fixture_with_
         &entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();

@@ -62,6 +62,7 @@ impl ActiveUserManager {
             change_signal: SessionChangeSignal::new(params.change_wakes),
             media_started: Arc::new(AtomicBool::new(false)),
             direct_archive: false,
+            archive_reopened_at: None,
             user_agent_stream_index: None,
             addr: *params.addr,
             client_ip: params.client_ip.to_string(),
@@ -194,6 +195,7 @@ impl ActiveUserManager {
                 session.ts = current_time_secs();
                 session.socket_bound = socket_bound;
                 session.direct_archive = false;
+                session.archive_reopened_at = None;
                 if !client_ip.is_empty() {
                     session.client_ip = client_ip.to_string();
                 }
@@ -477,6 +479,7 @@ impl ActiveUserManager {
             .and_then(|data| data.sessions.iter_mut().find(|session| session.token == token))
         {
             session.direct_archive = true;
+            session.archive_reopened_at = None;
         }
     }
 

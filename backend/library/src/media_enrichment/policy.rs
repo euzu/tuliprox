@@ -21,8 +21,9 @@ impl MissingFactEnrichmentPolicy {
         missing_tmdb_id: bool,
         missing_release_date: bool,
         missing_tmdb_rating: bool,
+        missing_genre: bool,
     ) -> bool {
-        (self.missing_facts_enabled && (missing_tmdb_id || missing_release_date))
+        (self.missing_facts_enabled && (missing_tmdb_id || missing_release_date || missing_genre))
             || (self.tmdb_rating_enabled && missing_tmdb_rating)
     }
 
@@ -31,14 +32,15 @@ impl MissingFactEnrichmentPolicy {
         self.missing_facts_enabled && missing_release_date
     }
 
-    /// Returns true when the TMDB supplier may contribute identity, temporal, or rating facts.
+    /// Returns true when the TMDB supplier may contribute identity, temporal, genre, or rating facts.
     pub fn should_try_tmdb_supplier(
         &self,
         missing_tmdb_id: bool,
         missing_release_date: bool,
         missing_tmdb_rating: bool,
+        missing_genre: bool,
     ) -> bool {
-        self.should_resolve_missing_facts(missing_tmdb_id, missing_release_date, missing_tmdb_rating)
+        self.should_resolve_missing_facts(missing_tmdb_id, missing_release_date, missing_tmdb_rating, missing_genre)
     }
 
     /// Returns whether calls to the TMDB supplier are allowed by the policy.
@@ -53,29 +55,47 @@ mod tests {
     fn disables_missing_fact_resolution_when_policy_is_off() {
         let policy = MissingFactEnrichmentPolicy::fill_missing(false);
 
-        assert!(!policy.should_resolve_missing_facts(true, true, true));
+        assert!(!policy.should_resolve_missing_facts(true, true, true, true));
         assert!(!policy.should_try_parsed_title_supplier(true));
-        assert!(!policy.should_try_tmdb_supplier(true, true, true));
+        assert!(!policy.should_try_tmdb_supplier(true, true, true, true));
     }
 
     #[test]
     fn allows_suppliers_only_for_missing_fact_families() {
         let policy = MissingFactEnrichmentPolicy::fill_missing(true);
 
-        assert!(policy.should_resolve_missing_facts(true, false, false));
-        assert!(policy.should_resolve_missing_facts(false, true, false));
-        assert!(!policy.should_resolve_missing_facts(false, false, true));
+        assert!(policy.should_resolve_missing_facts(true, false, false, false));
+        assert!(policy.should_resolve_missing_facts(false, true, false, false));
+        assert!(!policy.should_resolve_missing_facts(false, false, true, false));
         assert!(policy.should_try_parsed_title_supplier(true));
         assert!(!policy.should_try_parsed_title_supplier(false));
-        assert!(policy.should_try_tmdb_supplier(true, false, false));
-        assert!(policy.should_try_tmdb_supplier(false, true, false));
-        assert!(!policy.should_try_tmdb_supplier(false, false, true));
+        assert!(policy.should_try_tmdb_supplier(true, false, false, false));
+        assert!(policy.should_try_tmdb_supplier(false, true, false, false));
+        assert!(!policy.should_try_tmdb_supplier(false, false, true, false));
 
         let with_rating = MissingFactEnrichmentPolicy::fill_missing(false).with_tmdb_rating(true);
-        assert!(with_rating.should_resolve_missing_facts(false, false, true));
-        assert!(!with_rating.should_resolve_missing_facts(true, true, false));
+        assert!(with_rating.should_resolve_missing_facts(false, false, true, false));
+        assert!(!with_rating.should_resolve_missing_facts(true, true, false, false));
         assert!(!with_rating.should_try_parsed_title_supplier(true));
-        assert!(with_rating.should_try_tmdb_supplier(false, false, true));
-        assert!(!with_rating.should_try_tmdb_supplier(false, false, false));
+        assert!(with_rating.should_try_tmdb_supplier(false, false, true, false));
+        assert!(!with_rating.should_try_tmdb_supplier(false, false, false, false));
+    }
+
+    #[test]
+    fn allows_lookup_for_missing_genre_like_a_missing_release_date() {
+        let policy = MissingFactEnrichmentPolicy::fill_missing(true);
+        assert!(policy.should_resolve_missing_facts(false, false, false, true));
+        assert!(policy.should_try_tmdb_supplier(false, false, false, true));
+        assert!(!policy.should_resolve_missing_facts(false, false, false, false));
+        assert!(!policy.should_try_tmdb_supplier(false, false, false, false));
+
+        // Genre rides the missing-facts family, not the rating switch.
+        let rating_only = MissingFactEnrichmentPolicy::fill_missing(false).with_tmdb_rating(true);
+        assert!(!rating_only.should_resolve_missing_facts(false, false, false, true));
+        assert!(!rating_only.should_try_tmdb_supplier(false, false, false, true));
+
+        let off = MissingFactEnrichmentPolicy::fill_missing(false);
+        assert!(!off.should_resolve_missing_facts(false, false, false, true));
+        assert!(!off.should_try_tmdb_supplier(false, false, false, true));
     }
 }

@@ -2,6 +2,9 @@ use crate::utils::Internable;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Whether two records can describe the same title: a genre belongs to the `TMDB` id that supplied it.
+fn tmdb_ids_compatible(a: Option<u32>, b: Option<u32>) -> bool { a.is_none() || b.is_none() || a == b }
+
 /// Archive availability and duration of a live channel.
 ///
 /// One rule for every reader: an archive is advertised when the live properties carry
