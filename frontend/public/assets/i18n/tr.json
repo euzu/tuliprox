@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
       "MAPPING": "List of mapping IDs to apply to this target.",
+      "RENAME": "Yeniden adlandırma kuralları liste sırasına göre art arda çalışır. Her kural seçilen alanda düzenli ifadesiyle eşleşen metni değiştirir. Değiştirmede $1 gibi yakalama grupları kullanılabilir. !NAME! gibi şablon yer tutucuları kural çalıştırılmadan önce çözülür.",
       "NAME": "Human readable name for this entry. Used for selective processing via -t CLI arg.",
       "USE_MEMORY_CACHE": "If enabled, the playlist is cached in RAM to reduce disk overhead (increases memory usage).",
       "WATCH": "List of group patterns to monitor. Each pattern is a regular expression matched against the group name (e.g. ^Sport.* or (?i)event). Each entry reports channel changes, new groups and/or removed groups. Notifications are sent via configured messaging."
@@ -930,7 +931,11 @@
       "FILTER": "Global filter expression applied to the target before creating explicit outputs.",
       "FORCE_REDIRECT": "Forces streams directly to the proxy or the provider instead of resolving individually.",
       "PROCESSING_ORDER": "Determines the priority or the sequence in which target channels are matched and listed.",
-      "FAILOVER_GROUPS_LINK": "Bu hedefe ait kanallara göre önceden filtrelenmiş failover grupları yönetim görünümünü açar."
+      "FAILOVER_GROUPS_LINK": "Bu hedefe ait kanallara göre önceden filtrelenmiş failover grupları yönetim görünümünü açar.",
+      "RENAME_FIELD": "Bu kuralın yeniden yazdığı alan. Yeni kurallar için yalnızca rename değiştirebilen alanlar sunulur; başka bir alanla mevcut bir kural görünür kalır.",
+      "RENAME_PATTERN": "Geçerli alan değeriyle karşılaştırılan düzenli ifade. !NAME! gibi şablon yer tutucuları içerebilir. Boş veya geçersiz bir desen kaydedilemez.",
+      "RENAME_NEW_NAME": "Eşleşen metnin yerine geçecek metin. Desendeki yakalama gruplarına $1, $2 vb. başvurulabilir.",
+      "RENAME_SAMPLE_TEXT": "Seçilen alanın kurallarının metni nasıl yeniden yazacağını önizlemek için buraya metin yazın."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Telegram Bot API token. Obtain this from @BotFather.",
@@ -2201,6 +2206,13 @@
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
     "RENAME_SETTINGS": "Rename Settings",
+    "ADD_RENAME_RULE": "Yeniden adlandırma kuralı ekle",
+    "EDIT_RENAME_RULE": "Yeniden adlandırma kuralını düzenle",
+    "SAMPLE_TEXT": "Örnek metin",
+    "SAMPLE_RESULT": "Sonuç",
+    "UNKNOWN_MAPPING": "bilinmiyor",
+    "RENAME_PATTERN_EMPTY": "Desen boş olamaz.",
+    "RENAME_PATTERN_INVALID": "Geçersiz desen:",
     "REPEAT_PASSWORD": "Repeat Password",
     "RESOLVE": "Resolve",
     "RESOLVE_SERIES": "Resolve Series",

@@ -2076,6 +2076,10 @@ In above example, every group beginning with `DE` is renamed to start with `1.`,
 
 This can be useful for players that ignore provider order and perform their own alphabetical sorting.
 
+> **Web UI:** The source editor target form has a Rename page with these rules as a table.
+> You can add, edit, delete and reorder rules there and preview them on sample text while typing.
+> Rules for fields that rename cannot change stay visible and are kept on save.
+>
 > **Note:** The effective value that `rename` sees depends on `processing_order`.
 > If mapping runs before renaming, your rename pattern must match the already mapped value rather than the original
 > source value.
@@ -2101,6 +2105,10 @@ mapping:
 | `mapping` | List of Strings |    No    |         | Ordered list of mapping IDs to apply. Each referenced mapping can perform deep transformations on the playlist structure, metadata, grouping, or labels, making this one of the most powerful target-level processing stages in Tuliprox. |
 
 To define a new mapping IDs see details in chapter [Mapper DSL & Logic](./mapping-dsl.md).
+
+> **Web UI:** The source editor mapping page picks IDs from the loaded mappings and keeps the
+> chosen order, since mappings run in list order. An ID that no longer exists stays listed,
+> marked as unknown, and is kept on save. Without any loaded mappings, IDs stay free text.
 
 ---
 

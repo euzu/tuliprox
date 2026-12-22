@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
       "MAPPING": "List of mapping IDs to apply to this target.",
+      "RENAME": "Rename rules run one after another in list order. Each rule replaces the text matched by its regular expression in the chosen field. The replacement can use capture groups such as $1. Template placeholders such as !NAME! are resolved before the rule runs.",
       "NAME": "Human readable name for this entry. Used for selective processing via -t CLI arg.",
       "USE_MEMORY_CACHE": "If enabled, the playlist is cached in RAM to reduce disk overhead (increases memory usage).",
       "WATCH": "List of group patterns to monitor. Each pattern is a regular expression matched against the group name (e.g. ^Sport.* or (?i)event). Each entry reports channel changes, new groups and/or removed groups. Notifications are sent via configured messaging."
@@ -937,7 +938,11 @@
       "FILTER": "Global filter expression applied to the target before creating explicit outputs.",
       "FORCE_REDIRECT": "Forces streams directly to the proxy or the provider instead of resolving individually.",
       "PROCESSING_ORDER": "Determines the priority or the sequence in which target channels are matched and listed.",
-      "FAILOVER_GROUPS_LINK": "Opens the failover groups management view prefiltered to channels belonging to this target."
+      "FAILOVER_GROUPS_LINK": "Opens the failover groups management view prefiltered to channels belonging to this target.",
+      "RENAME_FIELD": "The field this rule rewrites. Only fields that rename can change are offered for new rules; an existing rule with another field stays visible.",
+      "RENAME_PATTERN": "Regular expression matched against the current field value. It may contain template placeholders such as !NAME!. An empty or invalid pattern cannot be saved.",
+      "RENAME_NEW_NAME": "Replacement text for the matched text. Capture groups from the pattern can be referenced as $1, $2 and so on.",
+      "RENAME_SAMPLE_TEXT": "Type text here to preview how the rules for the chosen field rewrite it."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Telegram Bot API token. Obtain this from @BotFather.",
@@ -2208,6 +2213,13 @@
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
     "RENAME_SETTINGS": "Rename Settings",
+    "ADD_RENAME_RULE": "Add rename rule",
+    "EDIT_RENAME_RULE": "Edit rename rule",
+    "SAMPLE_TEXT": "Sample text",
+    "SAMPLE_RESULT": "Result",
+    "UNKNOWN_MAPPING": "unknown",
+    "RENAME_PATTERN_EMPTY": "The pattern must not be empty.",
+    "RENAME_PATTERN_INVALID": "Invalid pattern:",
     "REPEAT_PASSWORD": "Repeat Password",
     "RESOLVE": "Resolve",
     "RESOLVE_SERIES": "Resolve Series",
