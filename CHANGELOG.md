@@ -48,6 +48,8 @@
   to free a slot.
 - Failover group members now show resolution, codec, and bitrate from stored probe data when no
   runtime probe is available.
+- **Failover group editor.** Member and rule row actions gain *Move to last place*. Members with catch-up now
+  show a clock icon at their title.
 - Dashboard active failover streams now show the group channel title; the active source still names
   the playing member.
 - Paused failover group members can be re-enabled from the member table row actions.
