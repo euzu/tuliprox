@@ -5,21 +5,27 @@
 //! index without touching the file system.
 
 mod build;
+mod position_set;
+mod track_tags;
 
 pub use build::{track_id, view_album_search_texts, view_track_search_texts};
+pub use position_set::PositionSet;
 
 #[cfg(test)]
 mod tests;
 
 use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
 use shared::{model::LibraryContentType, utils::deunicode_string};
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
 };
+use track_tags::TrackTagStore;
 
 /// One configured scan directory the builder treats as a folder root.
 /// Only enabled directories reach the builder.
@@ -59,7 +65,7 @@ pub enum MusicCover {
 }
 
 /// Replay gain values of one track. Gains are decibels, peaks linear.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct MusicReplayGain {
     pub track_gain: Option<f32>,
     pub track_peak: Option<f32>,
@@ -72,7 +78,6 @@ pub struct MusicReplayGain {
 pub struct MusicTrack {
     pub id: Arc<str>,
     pub title: Arc<str>,
-    pub title_sort: Option<Arc<str>>,
     pub artist_ids: Vec<usize>,
     pub album_artist_ids: Vec<usize>,
     pub album_id: usize,
@@ -80,8 +85,6 @@ pub struct MusicTrack {
     /// from the first track, so a per-target view reads the first
     /// visible track's tag instead.
     pub album_name: Arc<str>,
-    /// Album sort tag of this track file, when it carries one.
-    pub album_sort_name: Option<Arc<str>>,
     pub disc: Option<u32>,
     pub track_number: Option<u32>,
     pub year: Option<u32>,
@@ -92,18 +95,29 @@ pub struct MusicTrack {
     pub created: i64,
     pub compilation: bool,
     pub music_folder_id: Option<u32>,
-    pub disc_subtitle: Option<Arc<str>>,
-    pub mb_track_id: Option<Arc<str>>,
-    pub mb_recording_id: Option<Arc<str>>,
     pub size_bytes: u64,
     pub suffix: Arc<str>,
     pub content_type: Arc<str>,
     pub bit_rate_kbps: Option<u32>,
+    /// Album sort tag of this track file, when it carries one.
+    pub album_sort_name: Option<Arc<str>>,
+    pub disc_subtitle: Option<Arc<str>>,
+}
+
+/// The tags of a track that no list is sorted or grouped by. They
+/// stay on disk; read them through [`MusicIndex::track_tags`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MusicTrackTags {
+    pub title_sort: Option<Arc<str>>,
+    pub mb_track_id: Option<Arc<str>>,
+    pub mb_recording_id: Option<Arc<str>>,
     pub replay_gain: Option<MusicReplayGain>,
     pub bpm: Option<u32>,
     pub isrc: Vec<Arc<str>>,
     pub comment: Option<Arc<str>>,
-    pub lyrics: Option<Arc<str>>,
+    /// Catalog entry that holds the embedded lyrics, when the file has
+    /// some. The text stays on disk and is read per request.
+    pub lyrics_entry: Option<Arc<str>>,
     pub lyrics_path: Option<Arc<str>>,
 }
 
@@ -225,9 +239,9 @@ pub struct AlbumListQuery<'a> {
 /// page never shrinks below the requested size for hidden entries.
 #[derive(Debug, Clone, Copy)]
 pub struct VisibleSets<'a> {
-    pub tracks: &'a HashSet<usize>,
-    pub albums: &'a HashSet<usize>,
-    pub artists: &'a HashSet<usize>,
+    pub tracks: &'a PositionSet,
+    pub albums: &'a PositionSet,
+    pub artists: &'a PositionSet,
     /// Per-view album search texts parallel to the index albums.
     /// `None` reads the global album search texts.
     pub album_search: Option<&'a [Arc<str>]>,
@@ -301,6 +315,7 @@ pub struct MusicIndex {
     genres: Vec<MusicGenre>,
     folders: Vec<MusicFolder>,
     folder_root_dirs: Vec<usize>,
+    track_tags: Arc<TrackTagStore>,
     track_by_id: HashMap<Arc<str>, usize>,
     album_by_id: HashMap<Arc<str>, usize>,
     artist_by_id: HashMap<Arc<str>, usize>,
@@ -374,6 +389,24 @@ impl MusicIndex {
     #[must_use]
     pub fn tracks(&self) -> &[MusicTrack] { &self.tracks }
 
+    /// The rarely needed tags of one track of this index.
+    #[must_use]
+    pub fn track_tags(&self, track: &MusicTrack) -> MusicTrackTags {
+        self.track_by_id
+            .get(&track.id)
+            .and_then(|position| u32::try_from(*position).ok())
+            .map_or_else(MusicTrackTags::default, |position| self.track_tags.get(position))
+    }
+
+    /// Moves the track tags from memory into a file in `dir`. After
+    /// an error they stay in memory and the index works as before.
+    pub fn page_out_track_tags(&mut self, dir: &Path) -> std::io::Result<()> {
+        if let Some(store) = self.track_tags.page_out(dir)? {
+            self.track_tags = Arc::new(store);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn albums(&self) -> &[MusicAlbum] { &self.albums }
 
@@ -417,6 +450,15 @@ impl MusicIndex {
 
     #[must_use]
     pub fn track(&self, id: &str) -> Option<&MusicTrack> { self.track_by_id.get(id).map(|index| &self.tracks[*index]) }
+
+    #[must_use]
+    pub fn album_position(&self, id: &str) -> Option<usize> { self.album_by_id.get(id).copied() }
+
+    #[must_use]
+    pub fn artist_position(&self, id: &str) -> Option<usize> { self.artist_by_id.get(id).copied() }
+
+    #[must_use]
+    pub fn dir_position(&self, id: &str) -> Option<usize> { self.dir_by_id.get(id).copied() }
 
     #[must_use]
     pub fn album(&self, id: &str) -> Option<&MusicAlbum> { self.album_by_id.get(id).map(|index| &self.albums[*index]) }
@@ -532,7 +574,7 @@ impl MusicIndex {
                 Some(visible) => visible
                     .tracks
                     .iter()
-                    .filter_map(|index| self.tracks.get(*index))
+                    .filter_map(|index| self.tracks.get(index))
                     .filter(|track| in_folder(track))
                     .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
                     .collect(),
@@ -554,7 +596,7 @@ impl MusicIndex {
             (Some(visible), Some(folder_id)) => visible
                 .tracks
                 .iter()
-                .filter_map(|index| self.tracks.get(*index))
+                .filter_map(|index| self.tracks.get(index))
                 .filter(|track| track.music_folder_id == Some(folder_id))
                 .map(|track| track.album_id)
                 .collect(),
@@ -571,11 +613,7 @@ impl MusicIndex {
     /// one visible track. The folder filter reads the visible
     /// tracks, never the folders hidden tracks add globally.
     #[must_use]
-    pub fn album_list_filtered(
-        &self,
-        query: AlbumListQuery<'_>,
-        visible_tracks: Option<&HashSet<usize>>,
-    ) -> Vec<usize> {
+    pub fn album_list_filtered(&self, query: AlbumListQuery<'_>, visible_tracks: Option<&PositionSet>) -> Vec<usize> {
         let Some(visible_tracks) = visible_tracks else {
             let items: Vec<(usize, &MusicAlbum)> =
                 (0..self.albums.len()).map(|index| (index, &self.albums[index])).collect();
@@ -583,7 +621,7 @@ impl MusicIndex {
         };
         let folder_albums: HashSet<usize> = visible_tracks
             .iter()
-            .filter_map(|index| self.tracks.get(*index))
+            .filter_map(|index| self.tracks.get(index))
             .filter(|track| query.music_folder_id.is_none_or(|folder_id| track.music_folder_id == Some(folder_id)))
             .map(|track| track.album_id)
             .collect();
@@ -599,13 +637,12 @@ impl MusicIndex {
     /// values (year, genres, folders, created, album artist), so a
     /// hidden track never shapes the answer.
     #[must_use]
-    pub fn album_list_view(&self, query: AlbumListQuery<'_>, view_albums: &[Option<MusicAlbum>]) -> Vec<usize> {
-        let items: Vec<(usize, &MusicAlbum)> = view_albums
-            .iter()
-            .enumerate()
-            .filter_map(|(index, album)| album.as_ref().map(|album| (index, album)))
-            .collect();
-        self.album_list_items(query, items)
+    pub fn album_list_view<'a>(
+        &self,
+        query: AlbumListQuery<'_>,
+        view_albums: impl Iterator<Item = (usize, &'a MusicAlbum)>,
+    ) -> Vec<usize> {
+        self.album_list_items(query, view_albums.collect())
     }
 
     fn album_list_items(&self, query: AlbumListQuery<'_>, mut items: Vec<(usize, &MusicAlbum)>) -> Vec<usize> {
@@ -690,7 +727,7 @@ impl MusicIndex {
         to_year: Option<u32>,
         music_folder_id: Option<u32>,
         seed: u64,
-        visible_tracks: Option<&HashSet<usize>>,
+        visible_tracks: Option<&PositionSet>,
     ) -> Vec<usize> {
         let genre_id = genre.and_then(|name| self.genre_index(name));
         if genre.is_some() && genre_id.is_none() {
@@ -699,7 +736,7 @@ impl MusicIndex {
 
         let mut items: Vec<usize> = (0..self.tracks.len())
             .filter(|index| {
-                visible_tracks.is_none_or(|visible| visible.contains(index)) && {
+                visible_tracks.is_none_or(|visible| visible.contains(*index)) && {
                     let track = &self.tracks[*index];
                     Self::folder_matches(track.music_folder_id, music_folder_id)
                         && year_matches(track.year, from_year, to_year)
@@ -726,14 +763,14 @@ impl MusicIndex {
         count: usize,
         offset: usize,
         music_folder_id: Option<u32>,
-        visible_tracks: Option<&HashSet<usize>>,
+        visible_tracks: Option<&PositionSet>,
     ) -> Vec<usize> {
         let Some(genre_id) = self.genre_index(genre) else {
             return Vec::new();
         };
         let mut items: Vec<usize> = (0..self.tracks.len())
             .filter(|index| {
-                visible_tracks.is_none_or(|visible| visible.contains(index)) && {
+                visible_tracks.is_none_or(|visible| visible.contains(*index)) && {
                     let track = &self.tracks[*index];
                     Self::folder_matches(track.music_folder_id, music_folder_id) && track.genre_ids.contains(&genre_id)
                 }
@@ -767,7 +804,7 @@ impl MusicIndex {
             .iter()
             .enumerate()
             .filter(|(_, haystack)| search_matches(haystack, &words))
-            .filter(|(index, _)| visible.is_none_or(|visible| visible.artists.contains(index)))
+            .filter(|(index, _)| visible.is_none_or(|visible| visible.artists.contains(*index)))
             .filter(|(index, _)| {
                 folder.is_none_or(|folder_id| {
                     folder_artists.contains(index)
@@ -794,7 +831,7 @@ impl MusicIndex {
                     &words,
                 )
             })
-            .filter(|(index, _)| visible.is_none_or(|visible| visible.albums.contains(index)))
+            .filter(|(index, _)| visible.is_none_or(|visible| visible.albums.contains(*index)))
             .filter(|(index, _)| {
                 if visible.is_some() && folder.is_some() {
                     folder_albums.contains(index)
@@ -821,7 +858,7 @@ impl MusicIndex {
                     &words,
                 )
             })
-            .filter(|(index, _)| visible.is_none_or(|visible| visible.tracks.contains(index)))
+            .filter(|(index, _)| visible.is_none_or(|visible| visible.tracks.contains(*index)))
             .filter(|(index, _)| Self::folder_matches(self.tracks[*index].music_folder_id, folder))
             .map(|(index, _)| index)
             .collect();

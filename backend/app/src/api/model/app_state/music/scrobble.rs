@@ -125,7 +125,12 @@ fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent, connection_ids: (u64, 
         album_artist: album.and_then(|album| artist_name(album.album_artist_id)).filter(|name| !name.is_empty()),
         track_number: track.track_number,
         duration_secs: track.duration_secs,
-        recording_mbid: track.mb_recording_id.as_deref().map(ToString::to_string).filter(|mbid| !mbid.is_empty()),
+        recording_mbid: index
+            .track_tags(track)
+            .mb_recording_id
+            .as_deref()
+            .map(ToString::to_string)
+            .filter(|mbid| !mbid.is_empty()),
         release_mbid: album
             .and_then(|album| album.mb_album_id.as_deref())
             .map(ToString::to_string)

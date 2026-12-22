@@ -399,7 +399,7 @@ pub(in crate::api::endpoints) async fn intern_save_config_api_proxy(
     api_proxy: &ApiProxyConfigDto,
     file_path: &str,
 ) -> Option<TuliproxError> {
-    match crate::config_loader::save_api_proxy(file_path, backup_dir, api_proxy).await {
+    match crate::config_loader::save_api_proxy_preserving_env(file_path, backup_dir, api_proxy).await {
         Ok(()) => {}
         Err(err) => {
             error!("Failed to save api-proxy.yml {err}");

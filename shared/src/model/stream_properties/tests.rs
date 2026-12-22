@@ -1162,3 +1162,35 @@ fn copy_imdb_fields_keeps_tmdb_rating_only_for_a_compatible_tmdb_id() {
     changed_series.copy_imdb_fields_from(&previous_series);
     assert_eq!(changed_series.tmdb_rating, None);
 }
+
+#[test]
+fn info_of_a_target_item_never_takes_its_genre() {
+    let details = VideoStreamDetailProperties { genre: Some("Mapped".intern()), ..Default::default() };
+    let mapped = VideoStreamProperties { details: Some(details), ..VideoStreamProperties::default() };
+    let mut item = existing_video_item();
+    item.additional_properties = Some(StreamProperties::Video(Box::new(mapped)));
+    let props = VideoStreamProperties::from_info(&sample_video_info(""), &item);
+    assert_eq!(props.filled_genre(), None);
+
+    let mapped = SeriesStreamProperties { genre: Some("Mapped".intern()), ..SeriesStreamProperties::default() };
+    let mut fetched = SeriesStreamProperties::default();
+    fetched.copy_imdb_fields_from(&mapped);
+    assert_eq!(fetched.filled_genre(), None);
+}
+
+#[test]
+fn a_zero_tmdb_id_counts_as_missing_for_the_genre() {
+    let stored =
+        SeriesStreamProperties { tmdb: Some(1396), genre: Some("Drama".intern()), ..SeriesStreamProperties::default() };
+    let mut zero = SeriesStreamProperties { tmdb: Some(0), ..SeriesStreamProperties::default() };
+    assert!(zero.fill_genre_from(&stored));
+    assert_eq!(zero.genre.as_deref(), Some("Drama"));
+    let mut other = SeriesStreamProperties { tmdb: Some(7), ..SeriesStreamProperties::default() };
+    assert!(!other.fill_genre_from(&stored));
+
+    let details = VideoStreamDetailProperties { genre: Some("Action".intern()), ..Default::default() };
+    let stored = VideoStreamProperties { tmdb: Some(603), details: Some(details), ..Default::default() };
+    let mut without_details = VideoStreamProperties::default();
+    without_details.fill_genre_from(&stored);
+    assert!(without_details.details.is_none(), "missing details stay missing");
+}

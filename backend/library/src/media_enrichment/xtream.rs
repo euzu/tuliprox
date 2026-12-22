@@ -138,6 +138,11 @@ pub fn apply_fact_patch_to_video(properties: &mut VideoStreamProperties, patch: 
         }
     }
 
+    if let Some(genre) = patch.genre.as_deref().filter(|_| properties.filled_genre().is_none()) {
+        properties.details.get_or_insert_default().genre = Some(Arc::from(genre));
+        changed = true;
+    }
+
     changed
 }
 
@@ -175,6 +180,11 @@ pub fn apply_fact_patch_to_series(properties: &mut SeriesStreamProperties, patch
         }
     }
 
+    if let Some(genre) = patch.genre.as_deref().filter(|_| properties.filled_genre().is_none()) {
+        properties.genre = Some(Arc::from(genre));
+        changed = true;
+    }
+
     changed
 }
 
@@ -183,11 +193,17 @@ fn video_current_facts(properties: &VideoStreamProperties) -> MediaItemFacts {
         properties.tmdb,
         properties.imdb,
         properties.details.as_ref().and_then(|details| details.release_date.as_ref()).map(Arc::clone),
+        properties.details.as_ref().and_then(|details| details.genre.as_ref()).map(Arc::clone),
     )
 }
 
 fn series_current_facts(properties: &SeriesStreamProperties) -> MediaItemFacts {
-    MediaItemFacts::series(properties.tmdb, properties.imdb, properties.release_date.as_ref().map(Arc::clone))
+    MediaItemFacts::series(
+        properties.tmdb,
+        properties.imdb,
+        properties.release_date.as_ref().map(Arc::clone),
+        properties.genre.as_ref().map(Arc::clone),
+    )
 }
 
 #[cfg(test)]
@@ -209,6 +225,7 @@ mod tests {
             imdb_id: None,
             release_date: Some("2000-01-01".to_string()),
             tmdb_rating: None,
+            genre: None,
         };
 
         assert!(!apply_fact_patch_to_video(&mut properties, &patch));
@@ -277,6 +294,7 @@ mod tests {
             imdb_id: None,
             release_date: Some("1999-01-01".to_string()),
             tmdb_rating: None,
+            genre: None,
         };
 
         assert!(apply_fact_patch_to_video(&mut properties, &patch));
@@ -296,6 +314,7 @@ mod tests {
             imdb_id: None,
             release_date: Some("2009-01-01".to_string()),
             tmdb_rating: None,
+            genre: None,
         };
 
         assert!(!apply_fact_patch_to_series(&mut properties, &patch));
@@ -344,8 +363,13 @@ mod tests {
     #[test]
     fn applies_imdb_id_from_a_metadata_patch() {
         let mut video = VideoStreamProperties::default();
-        let patch =
-            MediaFactPatch { tmdb_id: Some(603), imdb_id: Some(133_093), release_date: None, tmdb_rating: None };
+        let patch = MediaFactPatch {
+            genre: None,
+            tmdb_id: Some(603),
+            imdb_id: Some(133_093),
+            release_date: None,
+            tmdb_rating: None,
+        };
         assert!(apply_fact_patch_to_video(&mut video, &patch));
         assert_eq!(video.imdb, Some(133_093));
 
@@ -380,6 +404,7 @@ mod tests {
             imdb_id: None,
             release_date: Some("2008-01-01".to_string()),
             tmdb_rating: None,
+            genre: None,
         };
 
         assert!(apply_fact_patch_to_series(&mut properties, &patch));
@@ -454,13 +479,25 @@ mod tests {
     #[test]
     fn zero_tmdb_id_is_replaced_together_with_its_rating() {
         let mut video = VideoStreamProperties { tmdb: Some(0), ..VideoStreamProperties::default() };
-        let patch = MediaFactPatch { tmdb_id: Some(603), imdb_id: None, release_date: None, tmdb_rating: Some(8.2) };
+        let patch = MediaFactPatch {
+            genre: None,
+            tmdb_id: Some(603),
+            imdb_id: None,
+            release_date: None,
+            tmdb_rating: Some(8.2),
+        };
         assert!(apply_fact_patch_to_video(&mut video, &patch));
         assert_eq!(video.tmdb, Some(603));
         assert_eq!(video.tmdb_rating, Some(8.2));
 
         let mut series = SeriesStreamProperties { tmdb: Some(0), ..SeriesStreamProperties::default() };
-        let patch = MediaFactPatch { tmdb_id: Some(1396), imdb_id: None, release_date: None, tmdb_rating: Some(9.3) };
+        let patch = MediaFactPatch {
+            genre: None,
+            tmdb_id: Some(1396),
+            imdb_id: None,
+            release_date: None,
+            tmdb_rating: Some(9.3),
+        };
         assert!(apply_fact_patch_to_series(&mut series, &patch));
         assert_eq!(series.tmdb, Some(1396));
         assert_eq!(series.tmdb_rating, Some(9.3));
@@ -470,15 +507,113 @@ mod tests {
     fn new_tmdb_id_without_rating_drops_the_previous_rating() {
         let mut video =
             VideoStreamProperties { tmdb: Some(0), tmdb_rating: Some(8.4), ..VideoStreamProperties::default() };
-        let patch = MediaFactPatch { tmdb_id: Some(603), imdb_id: None, release_date: None, tmdb_rating: None };
+        let patch =
+            MediaFactPatch { genre: None, tmdb_id: Some(603), imdb_id: None, release_date: None, tmdb_rating: None };
         assert!(apply_fact_patch_to_video(&mut video, &patch));
         assert_eq!(video.tmdb, Some(603));
         assert_eq!(video.tmdb_rating, None);
 
         let mut series = SeriesStreamProperties { tmdb_rating: Some(8.4), ..SeriesStreamProperties::default() };
-        let patch = MediaFactPatch { tmdb_id: Some(1396), imdb_id: None, release_date: None, tmdb_rating: None };
+        let patch =
+            MediaFactPatch { genre: None, tmdb_id: Some(1396), imdb_id: None, release_date: None, tmdb_rating: None };
         assert!(apply_fact_patch_to_series(&mut series, &patch));
         assert_eq!(series.tmdb, Some(1396));
         assert_eq!(series.tmdb_rating, None);
+    }
+
+    #[test]
+    fn applies_genre_patch_to_missing_and_blank_genre_without_overwriting() {
+        let patch = MediaFactPatch { genre: Some("Science Fiction, Action".to_string()), ..MediaFactPatch::default() };
+
+        // No details yet: the patch creates them with the genre.
+        let mut video = VideoStreamProperties { tmdb: Some(603), ..VideoStreamProperties::default() };
+        assert!(apply_fact_patch_to_video(&mut video, &patch));
+        assert_eq!(
+            video.details.as_ref().and_then(|details| details.genre.as_deref()),
+            Some("Science Fiction, Action")
+        );
+        // A second update with the same patch changes nothing.
+        assert!(!apply_fact_patch_to_video(&mut video, &patch));
+        assert_eq!(
+            video.details.as_ref().and_then(|details| details.genre.as_deref()),
+            Some("Science Fiction, Action")
+        );
+
+        // Blank genre counts as missing.
+        let mut blank = VideoStreamProperties {
+            tmdb: Some(603),
+            details: Some(VideoStreamDetailProperties {
+                genre: Some("  ".into()),
+                ..VideoStreamDetailProperties::default()
+            }),
+            ..VideoStreamProperties::default()
+        };
+        assert!(apply_fact_patch_to_video(&mut blank, &patch));
+        assert_eq!(
+            blank.details.as_ref().and_then(|details| details.genre.as_deref()),
+            Some("Science Fiction, Action")
+        );
+
+        // A present genre is never overwritten.
+        let mut present = VideoStreamProperties {
+            tmdb: Some(603),
+            details: Some(VideoStreamDetailProperties {
+                genre: Some("Drama".into()),
+                ..VideoStreamDetailProperties::default()
+            }),
+            ..VideoStreamProperties::default()
+        };
+        assert!(!apply_fact_patch_to_video(&mut present, &patch));
+        assert_eq!(present.details.as_ref().and_then(|details| details.genre.as_deref()), Some("Drama"));
+
+        let series_patch = MediaFactPatch { genre: Some("Drama, Crime".to_string()), ..MediaFactPatch::default() };
+        let mut series = SeriesStreamProperties { tmdb: Some(1396), ..SeriesStreamProperties::default() };
+        assert!(apply_fact_patch_to_series(&mut series, &series_patch));
+        assert_eq!(series.genre.as_deref(), Some("Drama, Crime"));
+        assert!(!apply_fact_patch_to_series(&mut series, &series_patch));
+
+        let mut blank_series =
+            SeriesStreamProperties { tmdb: Some(1396), genre: Some("".into()), ..SeriesStreamProperties::default() };
+        assert!(apply_fact_patch_to_series(&mut blank_series, &series_patch));
+        assert_eq!(blank_series.genre.as_deref(), Some("Drama, Crime"));
+
+        series.genre = Some("Comedy".into());
+        assert!(!apply_fact_patch_to_series(&mut series, &series_patch));
+        assert_eq!(series.genre.as_deref(), Some("Comedy"));
+    }
+
+    #[test]
+    fn genre_from_tmdb_metadata_reaches_the_patches_and_no_genre_at_tmdb_changes_nothing() {
+        let video = VideoStreamProperties { tmdb: Some(603), ..VideoStreamProperties::default() };
+        let movie = crate::library::MediaMetadata::Movie(crate::library::MovieMetadata {
+            tmdb_id: Some(603),
+            genres: Some(vec!["Science Fiction".to_string(), "Action".to_string()]),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::MovieMetadata::default()
+        });
+        let patch = video_fact_patch_from_metadata(&video, &movie);
+        assert_eq!(patch.genre.as_deref(), Some("Science Fiction, Action"));
+
+        let series = SeriesStreamProperties { tmdb: Some(1396), ..SeriesStreamProperties::default() };
+        let show = crate::library::MediaMetadata::Series(crate::library::SeriesMetadata {
+            tmdb_id: Some(1396),
+            genres: Some(vec!["Drama".to_string(), "Crime".to_string()]),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::SeriesMetadata::default()
+        });
+        let patch = series_fact_patch_from_metadata(&series, &show);
+        assert_eq!(patch.genre.as_deref(), Some("Drama, Crime"));
+
+        // No genre at TMDB: the patch stays empty and applying it reports no change.
+        let no_genre = crate::library::MediaMetadata::Movie(crate::library::MovieMetadata {
+            tmdb_id: Some(603),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::MovieMetadata::default()
+        });
+        let empty_patch = video_fact_patch_from_metadata(&video, &no_genre);
+        assert_eq!(empty_patch.genre, None);
+        assert!(empty_patch.is_empty());
+        let mut unchanged = video.clone();
+        assert!(!apply_fact_patch_to_video(&mut unchanged, &empty_patch));
     }
 }

@@ -114,6 +114,7 @@ pub(crate) fn apply_resolved_vod_properties(pli: &mut PlaylistItem, updated_prop
     let mut in_memory_props = updated_props.clone();
     if let Some(StreamProperties::Video(current)) = pli.header.additional_properties.as_ref() {
         in_memory_props.copy_imdb_fields_from(current);
+        in_memory_props.fill_genre_from(current);
         if in_memory_props.year.is_none() {
             in_memory_props.year = current.year;
         }
@@ -173,7 +174,11 @@ fn video_properties_from_provider_info(
 ) -> Result<VideoStreamProperties, serde_json::Error> {
     let info = serde_json::from_str::<XtreamVideoInfo>(content)?;
     Ok(if let Some(existing) = existing_item {
-        VideoStreamProperties::from_info(&info, existing)
+        let mut props = VideoStreamProperties::from_info(&info, existing);
+        if let Some(StreamProperties::Video(stored)) = existing.additional_properties.as_ref() {
+            props.fill_genre_from(stored);
+        }
+        props
     } else {
         VideoStreamProperties::from_info_without_existing(&info)
     })
@@ -460,11 +465,15 @@ fn check_resolve_tmdb(
         if let Some(StreamProperties::Video(video_stream_props)) = pli.header.additional_properties.as_ref() {
             let has_tmdb = video_stream_props.tmdb.is_some();
             let has_date = video_stream_props.details.as_ref().and_then(|d| d.release_date.as_ref()).is_some();
+            let has_genre = video_stream_props.filled_genre().is_some();
             if !has_tmdb {
                 reasons.set(ResolveReason::Tmdb);
             }
             if !has_date {
                 reasons.set(ResolveReason::Date);
+            }
+            if !has_genre {
+                reasons.set(ResolveReason::Genre);
             }
             if resolve_tmdb_rating && video_stream_props.tmdb_rating.is_none() {
                 reasons.set(ResolveReason::TmdbRating);
@@ -572,8 +581,10 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
     db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
 ) -> Result<Option<VideoStreamProperties>, TuliproxError> {
     let fetch_info = reasons.contains(ResolveReason::Info);
-    let resolve_missing_facts =
-        fetch_info || reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
+    let resolve_missing_facts = fetch_info
+        || reasons.contains(ResolveReason::Tmdb)
+        || reasons.contains(ResolveReason::Date)
+        || reasons.contains(ResolveReason::Genre);
     let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
     let route = ctx.route_for(input)?;
@@ -607,7 +618,7 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
 /// * `save` - If true, persists changes to the input database immediately (Instant strategy).
 ///   If false, returns the properties so the caller can batch persist them (Bundled strategy).
 /// * `fetch_info` - If true, fetches details from Provider API. If false, uses existing/dummy data.
-/// * `resolve_missing_facts` - If true, resolves missing TMDB/date facts from available titles.
+/// * `resolve_missing_facts` - If true, resolves missing TMDB/date/genre facts from available titles.
 /// * `db_query` - Optional pre-opened DB handle to avoid re-opening file.
 /// * `plugins` - runs `enrich-metadata` after the provider fetch and the TMDB fact patch and before
 ///   persistence, non-fatally (see [`enrich_resolved_metadata`]). Both callers reach it through the
@@ -776,12 +787,15 @@ pub async fn update_vod_metadata<P: PluginHost>(
     let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
         .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
 
-    // 2. Resolve missing TMDB/date/rating facts if allowed for this input
+    // 2. Resolve missing TMDB/date/rating/genre facts if allowed for this input
     let missing_tmdb = properties.tmdb.is_none();
     let missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
     let missing_tmdb_rating = properties.tmdb_rating.is_none();
+    let missing_genre = properties.filled_genre().is_none();
 
-    if missing_fact_policy.should_resolve_missing_facts(missing_tmdb, missing_date, missing_tmdb_rating) {
+    if missing_fact_policy
+        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
+    {
         // Try local parsing first
         if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
             let local_patch = {
@@ -805,7 +819,9 @@ pub async fn update_vod_metadata<P: PluginHost>(
         // Re-check missing date after local parse
         let still_missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
 
-        if missing_fact_policy.should_try_tmdb_supplier(missing_tmdb, still_missing_date, missing_tmdb_rating) {
+        if missing_fact_policy
+            .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
+        {
             let config = app_config.config.load();
             let library_config = config.library.as_ref();
             let metadata_update_config = config.metadata_update.as_ref();
@@ -860,7 +876,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
         let has_tmdb = properties.tmdb.is_some();
         let has_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_some();
         let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
-        out.store(has_tmdb && has_date && has_rating, Ordering::Relaxed);
+        let has_genre = !(resolve_missing_facts && has_resolve_tmdb) || properties.filled_genre().is_some();
+        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
     }
 
     // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
@@ -1479,6 +1496,7 @@ mod enrich_metadata_tests {
                     tmdb: Some(603),
                     details: Some(VideoStreamDetailProperties {
                         release_date: Some("1999-03-31".into()),
+                        genre: Some("Action".into()),
                         ..Default::default()
                     }),
                     tmdb_rating: None,
@@ -1510,6 +1528,7 @@ mod enrich_metadata_tests {
                     tmdb: Some(603),
                     details: Some(VideoStreamDetailProperties {
                         release_date: Some("1999-03-31".into()),
+                        genre: Some("Action".into()),
                         ..Default::default()
                     }),
                     tmdb_rating: Some(8.2),
@@ -1521,6 +1540,56 @@ mod enrich_metadata_tests {
         let mut reasons_present = ResolveReasonSet::default();
         check_resolve_tmdb(&opts, true, true, &item_with_rating, &mut reasons_present);
         assert!(reasons_present.is_empty());
+    }
+
+    #[test]
+    fn check_resolve_tmdb_queues_genre_only_when_enabled_and_missing() {
+        let mut opts = ResolveOptions::default();
+        opts.flags.set(ResolveOptionsFlags::TmdbMissing);
+
+        let make_item = |genre: Option<Arc<str>>| PlaylistItem {
+            header: PlaylistItemHeader {
+                title: "The Matrix".intern(),
+                xtream_cluster: XtreamCluster::Video,
+                item_type: PlaylistItemType::Video,
+                additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                    tmdb: Some(603),
+                    details: Some(VideoStreamDetailProperties {
+                        release_date: Some("1999-03-31".into()),
+                        genre,
+                        ..Default::default()
+                    }),
+                    tmdb_rating: Some(8.2),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            },
+        };
+
+        // Missing genre queues a TMDB lookup on its own, like a missing date.
+        let mut reasons = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, true, true, &make_item(None), &mut reasons);
+        assert!(reasons.contains(ResolveReason::Genre));
+        assert!(reasons.has_tmdb_reason());
+        assert!(!reasons.contains(ResolveReason::Tmdb));
+        assert!(!reasons.contains(ResolveReason::Date));
+        assert!(!reasons.contains(ResolveReason::TmdbRating));
+        assert!(!reasons.contains(ResolveReason::Info));
+
+        // Blank genre counts as missing.
+        let mut blank_reasons = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, true, true, &make_item(Some("  ".into())), &mut blank_reasons);
+        assert!(blank_reasons.contains(ResolveReason::Genre));
+
+        // Present genre queues nothing, so no second lookup happens.
+        let mut present_reasons = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, true, true, &make_item(Some("Action".into())), &mut present_reasons);
+        assert!(present_reasons.is_empty());
+
+        // Without resolve_tmdb nothing is queued.
+        let mut disabled_reasons = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, false, true, &make_item(None), &mut disabled_reasons);
+        assert!(disabled_reasons.is_empty());
     }
 }
 
@@ -1667,6 +1736,33 @@ mod provider_info_tests {
         let properties = video_properties_from_provider_info(&content, None).expect("provider answer parses");
 
         assert_eq!(properties.details.as_ref().and_then(|details| details.release_date.as_deref()), Some("2020"));
+    }
+
+    #[test]
+    fn provider_info_without_genre_keeps_the_genre_filled_on_the_existing_item() {
+        let existing = video_item(StreamProperties::Video(Box::new(shared::model::VideoStreamProperties {
+            tmdb: Some(603),
+            details: Some(shared::model::VideoStreamDetailProperties {
+                genre: Some("Science Fiction, Action".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+
+        // The provider sends no genre: the filled genre survives the update.
+        let properties =
+            video_properties_from_provider_info(&provider_vod_info(None, None), Some(&existing)).expect("parses");
+        assert_eq!(properties.tmdb, Some(603));
+        assert_eq!(
+            properties.details.as_ref().and_then(|details| details.genre.as_deref()),
+            Some("Science Fiction, Action")
+        );
+
+        // A genre the provider sends later wins over the filled one.
+        let mut info: Value = serde_json::from_str(&provider_vod_info(None, None)).expect("fixture parses");
+        info["info"]["genre"] = json!("Drama");
+        let properties = video_properties_from_provider_info(&info.to_string(), Some(&existing)).expect("parses");
+        assert_eq!(properties.details.as_ref().and_then(|details| details.genre.as_deref()), Some("Drama"));
     }
 }
 

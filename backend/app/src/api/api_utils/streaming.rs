@@ -76,7 +76,7 @@ pub(crate) fn resolve_request_url_for_logging<'a>(input: &ConfigInput, stream_ur
 
 pub(crate) fn record_connect_failed_attempt(attempt: ConnectFailedAttempt<'_>) {
     if attempt.reason == shared::model::ConnectFailureReason::Maintenance {
-        super::maintenance::log_maintenance_stream_served(
+        super::maintenance::log_maintenance_refusal(
             &attempt.user.username,
             &attempt.stream_channel.title,
             attempt.stream_channel.virtual_id,

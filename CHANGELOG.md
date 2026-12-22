@@ -10,11 +10,22 @@
 - **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
   stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of
+- **Music user state memory.** Per-user Subsonic state now unloads after five idle minutes (a sweep checks every
+  60 seconds, flushing changed records first, and the next access reloads from disk), playlists store one header
+  record plus one record per entry so edits and disk listings touch only headers and changed entries, the disk
+  listing cache holds at most 256 user files, and per-user caps are now 200 playlists of 5000 entries, 50000
+  starred items, ratings and play stats, a 5000-entry queue, 1000 bookmarks and 1500 recent plays. See
+  [Music API](docs/src/configuration/music-api.md).
+
+- **Maintenance refusals are recognisable in the log and in the stream history.** Each refused
+  playback writes one info log line with user and channel; credentials in it are masked while
+  `sanitize_sensitive_info` is on. The stream history records these answers as `maintenance_rejected` instead of
   `connect_failed`, shows them as "Maintenance mode" in the Web UI history table (also findable through the
   event search), and QoS aggregation and provider statistics no longer count them as provider failures.
   Older history files stay readable. Catch-up of a failover group skips members in maintenance. See
   [Stream History](docs/src/configuration/reverse-proxy.md#7-stream-history-stream_history).
 
+- Movies and series without a genre now get it from TMDB when `resolve_tmdb` is on.
 - **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
   playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
   type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those
@@ -37,6 +48,10 @@
 - `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
 - Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
   their values.
+- Creating, changing, moving or deleting a user, and saving the api-proxy config in the Web UI, no longer replace
+  `${env:VAR}` references in `api-proxy.yml` with their values.
+- With `use_user_db`, saving the api-proxy config in the Web UI no longer writes the accounts of the user database to
+  `api-proxy.yml`.
 - Starting another channel or seeking right after closing a catch-up stream no longer waits for the old slot. When the
   same player starts a new playback, a closed catch-up that was delivered as one body (not HLS) gives up its user
   connection and its provider slot at once.
@@ -60,6 +75,12 @@
 - **24/7 TV channels are available.** A `tv_channel` input turns matching local library entries into
   continuous live channels with a schedule, served as HLS or MPEG-TS. See
   [TV Channels](docs/src/configuration/tv-channels.md).
+- The music index needs less memory. Embedded lyrics and rarely used tags (sort title, MusicBrainz ids, ISRC,
+  ReplayGain, BPM, comment) are read from disk when a client asks for them. The view of a target shares unchanged
+  albums, artists and folders with the index and unloads after five idle minutes.
+- Idle TV channels release their schedule and video facts after five minutes and resume the stored schedule.
+- Idle TV catalog snapshots now expire after their TTL, and idle radio stations release their playout and
+  runtime after the idle stop; the next watch or listen reloads them.
 - **Shared and failover group live starts are instant again.** A fresh shared MPEG-TS stream and the first member of
   a failover group now start at the first keyframe at once, without holding the provider start-up burst back; the
   player buffers the burst. Member switches inside a running group keep the live edge trim, so the delay behind live

@@ -6,7 +6,7 @@
 //! from the embedded text. Sidecar reads cap at 1 MiB.
 
 use super::{
-    media::checked_track_file,
+    media::{checked_track_file, storage_for},
     response::{SubsonicError, SubsonicResult},
     SubsonicRequest,
 };
@@ -16,7 +16,10 @@ use serde_json::Value;
 use shared::utils::deunicode_string;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
-use tuliprox_library::library::music_index::{MusicIndex, MusicTrack};
+use tuliprox_library::library::{
+    music_index::{MusicIndex, MusicTrack, MusicTrackTags},
+    MediaMetadata,
+};
 
 const LYRICS_READ_CAP: u64 = 1024 * 1024;
 const UNKNOWN_LANG: &str = "xxx";
@@ -171,24 +174,37 @@ async fn read_capped(file: &tokio::fs::File) -> Option<String> {
 /// it passes the same scan root check as a stream file and reads
 /// through the checked handle; a sidecar outside the roots reads
 /// as no lyrics.
-pub(crate) async fn sidecar_lrc(state: &Arc<AppState>, track: &MusicTrack) -> Option<ParsedLrc> {
-    let path = track.lyrics_path.as_ref()?;
+pub(crate) async fn sidecar_lrc(state: &Arc<AppState>, tags: &MusicTrackTags) -> Option<ParsedLrc> {
+    let path = tags.lyrics_path.as_ref()?;
     let checked = checked_track_file(state, path.as_ref()).await?;
     let text = read_capped(&checked.file).await?;
     let parsed = parse_lrc(&text);
     (!parsed.lines.is_empty()).then_some(parsed)
 }
 
+/// Embedded lyrics of one track, read from its catalog entry. An
+/// entry that is gone or belongs to another file by now reads as no
+/// lyrics.
+pub(crate) async fn embedded_lyrics(
+    state: &Arc<AppState>,
+    track: &MusicTrack,
+    tags: &MusicTrackTags,
+) -> Option<String> {
+    let entry = storage_for(state).load_by_uuid(tags.lyrics_entry.as_deref()?).await?;
+    if entry.file_path != *track.path {
+        return None;
+    }
+    let MediaMetadata::Music(metadata) = entry.metadata else { return None };
+    metadata.lyrics.map(|text| text.trim().to_string()).filter(|text| !text.is_empty())
+}
+
 /// Plain lyrics text of one track: embedded text first, else the
 /// sidecar lines without timestamps, repeats collapsed.
-async fn plain_lyrics(state: &Arc<AppState>, track: &MusicTrack) -> Option<String> {
-    if let Some(embedded) = track.lyrics.as_ref() {
-        let text = embedded.trim_end_matches(['\r', '\n']);
-        if !text.trim().is_empty() {
-            return Some(text.to_string());
-        }
+async fn plain_lyrics(state: &Arc<AppState>, track: &MusicTrack, tags: &MusicTrackTags) -> Option<String> {
+    if let Some(embedded) = embedded_lyrics(state, track, tags).await {
+        return Some(embedded);
     }
-    let parsed = sidecar_lrc(state, track).await?;
+    let parsed = sidecar_lrc(state, tags).await?;
     let mut values: Vec<&str> = Vec::new();
     for line in &parsed.lines {
         if values.last() != Some(&line.value.as_str()) {
@@ -220,7 +236,7 @@ pub async fn get_lyrics(req: SubsonicRequest) -> SubsonicResult<Value> {
     let mut body = LyricsBody::default();
     if !artist.trim().is_empty() || !title.trim().is_empty() {
         if let Some(track) = find_track(&req.view, artist, title) {
-            if let Some(value) = plain_lyrics(&req.state, track).await {
+            if let Some(value) = plain_lyrics(&req.state, track, &req.index.track_tags(track)).await {
                 body = LyricsBody {
                     artist: primary_artist(&req.index, track),
                     title: Some(track.title.to_string()),
@@ -275,8 +291,9 @@ struct LyricsLine {
 pub async fn get_lyrics_by_song_id(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
     let track = req.require_visible_track(id)?.clone();
+    let tags = req.index.track_tags(&track);
     let mut entries: Vec<StructuredLyrics> = Vec::new();
-    if let Some(parsed) = sidecar_lrc(&req.state, &track).await {
+    if let Some(parsed) = sidecar_lrc(&req.state, &tags).await {
         entries.push(StructuredLyrics {
             display_artist: parsed.artist.clone().or_else(|| primary_artist(&req.index, &track)).unwrap_or_default(),
             display_title: parsed.title.clone().unwrap_or_else(|| track.title.to_string()),
@@ -290,7 +307,7 @@ pub async fn get_lyrics_by_song_id(req: SubsonicRequest) -> SubsonicResult<Value
                 .collect(),
         });
     }
-    if let Some(embedded) = track.lyrics.as_ref().filter(|text| !text.trim().is_empty()) {
+    if let Some(embedded) = embedded_lyrics(&req.state, &track, &tags).await {
         entries.push(StructuredLyrics {
             display_artist: primary_artist(&req.index, &track).unwrap_or_default(),
             display_title: track.title.to_string(),
@@ -302,6 +319,20 @@ pub async fn get_lyrics_by_song_id(req: SubsonicRequest) -> SubsonicResult<Value
     }
     let payload = LyricsListPayload { lyrics_list: LyricsListBody { structured_lyrics: entries } };
     serde_json::to_value(payload).map_err(SubsonicError::from)
+}
+
+/// Writes the catalog entries of a test index to the storage of `state`.
+#[cfg(test)]
+pub(crate) fn store_test_entries(state: &Arc<AppState>, entries: &[tuliprox_library::library::MetadataCacheEntry]) {
+    let config = state.app_config.config.load();
+    let library =
+        tuliprox_library::library::resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir)
+            .join("library");
+    std::fs::create_dir_all(&library).expect("catalog dir");
+    for entry in entries {
+        let json = serde_json::to_vec(entry).expect("catalog entry json");
+        std::fs::write(library.join(format!("{}.json", entry.uuid)), json).expect("catalog entry write");
+    }
 }
 
 #[cfg(test)]

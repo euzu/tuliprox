@@ -5,6 +5,7 @@ use arc_swap::{ArcSwap, ArcSwapAny};
 use chrono::Local;
 use log::{error, info, warn};
 use serde::Serialize;
+use serde_json::Value;
 use shared::{
     concat_string,
     defaults::{generate_default_access_secret, generate_default_encrypt_secret, TEMPLATE_FILE},
@@ -1197,6 +1198,170 @@ pub async fn save_api_proxy(
     write_config_file(file_path, backup_dir, config, "api-proxy.yml").await
 }
 
+/// Saves the wanted config while keeping the `${env:VAR}` references of
+/// unchanged values as written in the file. A missing file is written as
+/// wanted; a file that exists but cannot be read or parsed is an error
+/// and stays untouched. While the user db owns the accounts, the
+/// accounts in the file stay as they are.
+pub async fn save_api_proxy_preserving_env(
+    file_path: &str,
+    backup_dir: &str,
+    wanted: &ApiProxyConfigDto,
+) -> Result<(), TuliproxError> {
+    let mut wanted = wanted.clone();
+    let config = if let Some((raw, resolved)) = read_api_proxy_raw_and_resolved(file_path)? {
+        if wanted.use_user_db {
+            wanted.user.clone_from(&resolved.user);
+        }
+        config_for_write(&raw, &resolved, &wanted)?
+    } else {
+        if wanted.use_user_db {
+            wanted.user.clear();
+        }
+        to_json(&wanted)?
+    };
+    move_legacy_plans(file_path, backup_dir).await?;
+    write_config_file(file_path, backup_dir, &config, "api-proxy.yml").await
+}
+
+/// Reads the api-proxy file once and parses it as written and with env
+/// references resolved. The two results pair up by position. The file as
+/// written stays untyped, because a reference can stand for a number.
+/// `Ok(None)` only when the file does not exist.
+fn read_api_proxy_raw_and_resolved(api_proxy_file: &str) -> Result<Option<(Value, ApiProxyConfigDto)>, TuliproxError> {
+    let content = match std::fs::read(api_proxy_file) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(TuliproxError::Config(format!("can't read api-proxy-config file: {err}"))),
+    };
+    let raw: Value = shared::utils::yaml_from_reader(utils::file_reader(std::io::Cursor::new(content.as_slice())))
+        .map_err(|err| TuliproxError::Config(format!("can't read api-proxy-config file: {err}")))?;
+    let resolved: ApiProxyConfigDto = shared::utils::yaml_from_reader(utils::EnvResolvingReader::new(
+        utils::file_reader(std::io::Cursor::new(content.as_slice())),
+    ))
+    // The parser quotes the text around an error, which holds resolved secrets here.
+    .map_err(|_| {
+        TuliproxError::Config("can't read api-proxy-config file with its environment variables resolved".to_string())
+    })?;
+    Ok(Some((raw, resolved)))
+}
+
+fn to_json(config: &ApiProxyConfigDto) -> Result<Value, TuliproxError> {
+    serde_json::to_value(config).map_err(|err| TuliproxError::Config(format!("Could not serialize config: {err}")))
+}
+
+/// The prepared form used for comparisons: defaults and normalization
+/// applied. A DTO that fails validation still compares by these values.
+fn prepared_json(dto: &ApiProxyConfigDto) -> Result<Value, TuliproxError> {
+    let mut prepared = dto.clone();
+    let _ = prepared.prepare();
+    to_json(&prepared)
+}
+
+fn has_env_reference(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("${env:"),
+        Value::Array(items) => items.iter().any(has_env_reference),
+        Value::Object(fields) => fields.values().any(has_env_reference),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Puts the env references of `raw` back into `target` for every field
+/// whose wanted value still equals the resolved one. List entries pair up
+/// by value, so an edit of one entry keeps the references of the others.
+fn keep_env_references(target: &mut Value, raw: &Value, resolved: &Value, wanted: &Value, skip: &[&str]) {
+    if let (Some(target), Some(raw), Some(resolved), Some(wanted)) =
+        (target.as_array_mut(), raw.as_array(), resolved.as_array(), wanted.as_array())
+    {
+        // Normalization can drop entries, then the positions no longer match.
+        if raw.len() == resolved.len() && target.len() == wanted.len() {
+            for (target, wanted) in target.iter_mut().zip(wanted) {
+                let unchanged = resolved.iter().position(|resolved| resolved == wanted);
+                if let Some(raw) = unchanged.map(|position| &raw[position]).filter(|raw| has_env_reference(raw)) {
+                    target.clone_from(raw);
+                }
+            }
+        }
+        return;
+    }
+    let (Some(target), Some(raw)) = (target.as_object_mut(), raw.as_object()) else { return };
+    for (key, raw_value) in raw {
+        if skip.contains(&key.as_str()) || !has_env_reference(raw_value) {
+            continue;
+        }
+        match (resolved.get(key), wanted.get(key)) {
+            (resolved, wanted) if resolved == wanted => {
+                target.insert(key.clone(), raw_value.clone());
+            }
+            (Some(resolved), Some(wanted)) => {
+                if let Some(target) = target.get_mut(key) {
+                    keep_env_references(target, raw_value, resolved, wanted, &[]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn json_items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+fn json_items_mut<'a>(value: &'a mut Value, key: &str) -> &'a mut [Value] {
+    value.get_mut(key).and_then(Value::as_array_mut).map_or(&mut [], Vec::as_mut_slice)
+}
+
+fn json_name<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or_default() }
+
+/// Builds the config to write: the wanted config with the env references
+/// of the file. `raw` is the file as written, `resolved` the same file with
+/// the references resolved. Servers and accounts pair up by name, which is
+/// unique in the whole file. A target can be listed more than once.
+fn config_for_write(
+    raw: &Value,
+    resolved: &ApiProxyConfigDto,
+    wanted: &ApiProxyConfigDto,
+) -> Result<Value, TuliproxError> {
+    let mut result = to_json(wanted)?;
+    let resolved = prepared_json(resolved)?;
+    let wanted = prepared_json(wanted)?;
+    keep_env_references(&mut result, raw, &resolved, &wanted, &["server", "user", "plans"]);
+
+    let servers: HashMap<&str, (&Value, &Value)> = json_items(&resolved, "server")
+        .iter()
+        .zip(json_items(raw, "server"))
+        .map(|(server, raw)| (json_name(server, "name"), (raw, server)))
+        .collect();
+    for (target, wanted) in json_items_mut(&mut result, "server").iter_mut().zip(json_items(&wanted, "server")) {
+        if let Some((raw, resolved)) = servers.get(json_name(wanted, "name")) {
+            keep_env_references(target, raw, resolved, wanted, &[]);
+        }
+    }
+
+    let blocks: Vec<(&Value, &Value)> = json_items(raw, "user").iter().zip(json_items(&resolved, "user")).collect();
+    let accounts: HashMap<&str, (&Value, &Value)> = blocks
+        .iter()
+        .flat_map(|(raw, block)| json_items(raw, "credentials").iter().zip(json_items(block, "credentials")))
+        .map(|(raw, account)| (json_name(account, "username"), (raw, account)))
+        .collect();
+    for (index, (target, wanted)) in
+        json_items_mut(&mut result, "user").iter_mut().zip(json_items(&wanted, "user")).enumerate()
+    {
+        let same_name = |(_, block): &&(&Value, &Value)| block.get("target") == wanted.get("target");
+        if let Some((raw, resolved)) = blocks.get(index).filter(same_name).or_else(|| blocks.iter().find(same_name)) {
+            keep_env_references(target, raw, resolved, wanted, &["credentials"]);
+        }
+        for (target, wanted) in json_items_mut(target, "credentials").iter_mut().zip(json_items(wanted, "credentials"))
+        {
+            if let Some((raw, resolved)) = accounts.get(json_name(wanted, "username")) {
+                keep_env_references(target, raw, resolved, wanted, &[]);
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// `ApiProxyConfigDto` has no plans, so writing it would drop plans that are
 /// still in api-proxy.yml. They go to plans.yml first.
 async fn move_legacy_plans(api_proxy_file: &str, backup_dir: &str) -> Result<(), TuliproxError> {
@@ -1774,7 +1939,7 @@ pub async fn save_api_users(cfg: &AppConfig, api_proxy: &ApiProxyConfig) -> Resu
         return Ok(());
     }
     finish_move_to_file(cfg, live.as_deref(), &api_proxy_file, &backup_dir).await?;
-    save_api_proxy(&api_proxy_file, &backup_dir, &ApiProxyConfigDto::from(api_proxy)).await
+    save_api_proxy_preserving_env(&api_proxy_file, &backup_dir, &ApiProxyConfigDto::from(api_proxy)).await
 }
 
 /// `try_exists` that reports a store it cannot look at instead of calling it absent.
@@ -1833,7 +1998,7 @@ async fn finish_move_to_file(
         )));
     }
     if let Some(live) = live {
-        save_api_proxy(api_proxy_file, backup_dir, &ApiProxyConfigDto::from(live)).await?;
+        save_api_proxy_preserving_env(api_proxy_file, backup_dir, &ApiProxyConfigDto::from(live)).await?;
     }
     backup_api_user_db_file(cfg, &user_db_path).await;
     fs::remove_file(&user_db_path).await.map_err(|err| {
@@ -3424,6 +3589,24 @@ plans:
         users.iter().flat_map(|target| &target.credentials).map(|user| user.username.as_str()).collect()
     }
 
+    fn accounts_of(users: &[tuliprox_core::model::TargetUser]) -> Vec<(String, String, String)> {
+        users
+            .iter()
+            .flat_map(|target| {
+                target
+                    .credentials
+                    .iter()
+                    .map(|cred| (target.target.clone(), cred.username.clone(), cred.password.clone()))
+            })
+            .collect()
+    }
+
+    async fn loaded_api_proxy(app_config: &tuliprox_core::model::AppConfig) -> tuliprox_core::model::ApiProxyConfig {
+        let api_proxy = super::read_api_proxy_config(app_config, true).await.expect("load").expect("found");
+        app_config.set_api_proxy(api_proxy.clone()).expect("publish");
+        api_proxy
+    }
+
     #[tokio::test]
     async fn saving_users_keeps_plans_that_are_still_in_the_api_proxy_file() {
         for use_user_db in [true, false] {
@@ -3443,6 +3626,299 @@ plans:
             assert_eq!(loaded.plans.iter().map(|plan| plan.name.as_str()).collect::<Vec<_>>(), ["gold"]);
             assert!(user_names(&loaded.user).is_empty(), "use_user_db={use_user_db}");
         }
+    }
+
+    #[tokio::test]
+    async fn saving_a_new_user_keeps_the_env_reference_of_another_user() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_CREATE_PW", "create-secret-value");
+        let yaml = ALICE_YAML.replace("alicepass", "${env:TULIPROX_TEST_SAVE_CREATE_PW}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        api_proxy.user[0].credentials.push(std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music")));
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_CREATE_PW}"), "env reference lost: {text}");
+        assert!(!text.contains("create-secret-value"), "secret written to the file: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(
+            accounts_of(&loaded.user),
+            vec![
+                ("default".to_string(), "alice".to_string(), "create-secret-value".to_string()),
+                ("default".to_string(), "bob".to_string(), "bobpass".to_string()),
+            ]
+        );
+        std::env::remove_var("TULIPROX_TEST_SAVE_CREATE_PW");
+    }
+
+    #[tokio::test]
+    async fn saving_another_field_keeps_the_env_reference_of_the_password() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_UPDATE_PW", "update-secret-value");
+        let yaml = ALICE_YAML.replace("alicepass", "${env:TULIPROX_TEST_SAVE_UPDATE_PW}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        std::sync::Arc::make_mut(&mut api_proxy.user[0].credentials[0]).comment = Some("a note".to_string());
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_UPDATE_PW}"), "env reference lost: {text}");
+        assert!(text.contains("a note"), "change not written: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(
+            accounts_of(&loaded.user),
+            vec![("default".to_string(), "alice".to_string(), "update-secret-value".to_string())]
+        );
+        assert_eq!(loaded.user[0].credentials[0].comment.as_deref(), Some("a note"));
+        std::env::remove_var("TULIPROX_TEST_SAVE_UPDATE_PW");
+    }
+
+    #[tokio::test]
+    async fn changing_the_referenced_password_writes_the_new_value() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_CHANGE_PW", "change-old-secret");
+        let yaml = ALICE_YAML.replace("alicepass", "${env:TULIPROX_TEST_SAVE_CHANGE_PW}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        std::sync::Arc::make_mut(&mut api_proxy.user[0].credentials[0]).password = "brand-new-pass".to_string();
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("brand-new-pass"), "new password not written: {text}");
+        assert!(!text.contains("${env:TULIPROX_TEST_SAVE_CHANGE_PW}"), "old reference kept: {text}");
+        assert!(!text.contains("change-old-secret"), "old secret written to the file: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(
+            accounts_of(&loaded.user),
+            vec![("default".to_string(), "alice".to_string(), "brand-new-pass".to_string())]
+        );
+        std::env::remove_var("TULIPROX_TEST_SAVE_CHANGE_PW");
+    }
+
+    #[tokio::test]
+    async fn moving_a_user_to_another_target_keeps_the_env_reference() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_MOVE_PW", "move-secret-value");
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: \"${env:TULIPROX_TEST_SAVE_MOVE_PW}\"\n        subsonic_password: alice-music\n  - target: other\n    credentials:\n      - username: bob\n        password: bobpass\n        subsonic_password: bob-music\n";
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        let alice = api_proxy.user[0].credentials.remove(0);
+        api_proxy.user[1].credentials.push(alice);
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_MOVE_PW}"), "env reference lost: {text}");
+        assert!(!text.contains("move-secret-value"), "secret written to the file: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(
+            accounts_of(&loaded.user),
+            vec![
+                ("other".to_string(), "bob".to_string(), "bobpass".to_string()),
+                ("other".to_string(), "alice".to_string(), "move-secret-value".to_string()),
+            ]
+        );
+        std::env::remove_var("TULIPROX_TEST_SAVE_MOVE_PW");
+    }
+
+    #[tokio::test]
+    async fn saving_users_keeps_every_block_of_a_target_that_is_listed_twice() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_TWICE_PW", "twice-secret-value");
+        let yaml = format!(
+            "{ALICE_YAML}  - target: default\n    credentials:\n      - username: bob\n        password: \"${{env:TULIPROX_TEST_SAVE_TWICE_PW}}\"\n        subsonic_password: bob-music\n"
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let api_proxy = loaded_api_proxy(&app_config).await;
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_TWICE_PW}"), "env reference lost: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(
+            accounts_of(&loaded.user),
+            vec![
+                ("default".to_string(), "alice".to_string(), "alicepass".to_string()),
+                ("default".to_string(), "bob".to_string(), "twice-secret-value".to_string()),
+            ]
+        );
+        std::env::remove_var("TULIPROX_TEST_SAVE_TWICE_PW");
+    }
+
+    #[tokio::test]
+    async fn an_env_reference_for_a_number_survives_a_save() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_NUMBER", "7");
+        let yaml = format!("{ALICE_YAML}        max_connections: ${{env:TULIPROX_TEST_SAVE_NUMBER}}\n");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        std::sync::Arc::make_mut(&mut api_proxy.user[0].credentials[0]).comment = Some("a note".to_string());
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_NUMBER}"), "env reference lost: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(loaded.user[0].credentials[0].max_connections, 7);
+        assert_eq!(loaded.user[0].credentials[0].comment.as_deref(), Some("a note"));
+        std::env::remove_var("TULIPROX_TEST_SAVE_NUMBER");
+    }
+
+    #[tokio::test]
+    async fn adding_a_list_entry_keeps_the_env_reference_of_the_others() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_CIDR", "192.168.7.0/24");
+        let yaml = format!(
+            "{ALICE_YAML}        network_access:\n          allowed_networks:\n            - ${{env:TULIPROX_TEST_SAVE_CIDR}}\n"
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let live = loaded_api_proxy(&app_config).await;
+        let mut wanted = shared::model::ApiProxyConfigDto::from(&live);
+        let networks = wanted.user[0].credentials[0]
+            .network_access
+            .as_mut()
+            .and_then(|access| access.allowed_networks.as_mut())
+            .expect("networks");
+        networks.insert(0, "10.0.0.0/8".to_string());
+
+        super::save_api_proxy_preserving_env(&proxy_path.to_string_lossy(), &dir.path().to_string_lossy(), &wanted)
+            .await
+            .expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("10.0.0.0/8"), "{text}");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_CIDR}"), "{text}");
+        assert!(!text.contains("192.168.7.0/24"), "{text}");
+        std::env::remove_var("TULIPROX_TEST_SAVE_CIDR");
+    }
+
+    #[tokio::test]
+    async fn a_parse_error_of_the_resolved_file_never_shows_the_secret() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_YAML_PW", "[leaked-secret");
+        let yaml = ALICE_YAML.replace("alicepass", "${env:TULIPROX_TEST_SAVE_YAML_PW}");
+        let path = dir.path().join("api-proxy.yml");
+        tokio::fs::write(&path, &yaml).await.expect("api-proxy.yml");
+        let path = path.to_string_lossy();
+        let backup_dir = dir.path().to_string_lossy();
+
+        let err =
+            super::save_api_proxy_preserving_env(&path, &backup_dir, &shared::model::ApiProxyConfigDto::default())
+                .await
+                .expect_err("refused");
+
+        assert!(!err.to_string().contains("leaked-secret"), "secret in the error: {err}");
+        assert_eq!(tokio::fs::read_to_string(path.as_ref()).await.expect("api-proxy.yml"), yaml);
+        std::env::remove_var("TULIPROX_TEST_SAVE_YAML_PW");
+    }
+
+    #[tokio::test]
+    async fn a_config_save_writes_no_account_of_the_user_db_to_the_file() {
+        let dir = tempdir().expect("temp dir");
+        let backup_dir = dir.path().to_string_lossy();
+        let wanted = shared::model::ApiProxyConfigDto {
+            use_user_db: true,
+            user: vec![shared::model::TargetUserDto {
+                target: "default".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "dbuser".to_string(),
+                    password: "db-secret".to_string(),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        std::env::set_var("TULIPROX_TEST_SAVE_FILE_PW", "alicepass");
+        let file_yaml = ALICE_YAML.replace("alicepass", "${env:TULIPROX_TEST_SAVE_FILE_PW}");
+        for (name, existing) in [("missing.yml", None), ("existing.yml", Some(file_yaml.as_str()))] {
+            let path = dir.path().join(name);
+            if let Some(yaml) = existing {
+                tokio::fs::write(&path, yaml).await.expect("api-proxy.yml");
+            }
+
+            super::save_api_proxy_preserving_env(&path.to_string_lossy(), &backup_dir, &wanted).await.expect("save");
+
+            let text = tokio::fs::read_to_string(&path).await.expect("api-proxy.yml");
+            assert!(!text.contains("db-secret"), "{name}: {text}");
+            assert_eq!(text.contains("${env:TULIPROX_TEST_SAVE_FILE_PW}"), existing.is_some(), "{name}: {text}");
+            assert!(!text.contains("alicepass"), "{name}: {text}");
+        }
+        std::env::remove_var("TULIPROX_TEST_SAVE_FILE_PW");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_user_keeps_the_env_reference_of_the_rest() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_DELETE_PW", "delete-secret-value");
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: \"${env:TULIPROX_TEST_SAVE_DELETE_PW}\"\n        subsonic_password: alice-music\n      - username: bob\n        password: bobpass\n        subsonic_password: bob-music\n";
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        api_proxy.user[0].credentials.retain(|cred| cred.username != "bob");
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_DELETE_PW}"), "env reference lost: {text}");
+        assert!(!text.contains("delete-secret-value"), "secret written to the file: {text}");
+        assert!(!text.contains("bobpass"), "deleted user kept: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(
+            accounts_of(&loaded.user),
+            vec![("default".to_string(), "alice".to_string(), "delete-secret-value".to_string())]
+        );
+        std::env::remove_var("TULIPROX_TEST_SAVE_DELETE_PW");
+    }
+
+    #[tokio::test]
+    async fn saving_users_keeps_the_env_reference_of_an_untouched_server() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_SERVER_HOST", "proxy.internal.example");
+        let yaml = ALICE_YAML.replace("host: localhost", "host: \"${env:TULIPROX_TEST_SAVE_SERVER_HOST}\"");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        api_proxy.user[0].credentials.push(std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music")));
+
+        super::save_api_users(&app_config, &api_proxy).await.expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_SERVER_HOST}"), "env reference lost: {text}");
+        assert!(!text.contains("proxy.internal.example"), "resolved host written to the file: {text}");
+        let loaded = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        assert_eq!(loaded.server[0].host, "proxy.internal.example");
+        assert_eq!(user_names(&loaded.user), ["alice", "bob"]);
+        std::env::remove_var("TULIPROX_TEST_SAVE_SERVER_HOST");
+    }
+
+    #[tokio::test]
+    async fn saving_users_is_refused_when_the_api_proxy_file_cannot_be_read() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_BROKEN_PW", "broken-secret-value");
+        let yaml = ALICE_YAML.replace("alicepass", "${env:TULIPROX_TEST_SAVE_BROKEN_PW}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let mut api_proxy = loaded_api_proxy(&app_config).await;
+        api_proxy.user[0].credentials.push(std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music")));
+        tokio::fs::write(&proxy_path, "user: [").await.expect("break api-proxy.yml");
+
+        let err = super::save_api_users(&app_config, &api_proxy).await.expect_err("refused");
+
+        assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), "user: [");
+        assert!(!err.to_string().contains("broken-secret-value"), "secret in the error: {err}");
+        std::env::remove_var("TULIPROX_TEST_SAVE_BROKEN_PW");
     }
 
     #[tokio::test]

@@ -433,6 +433,9 @@ info.for_each((k, v) => {
 })
 ```
 
+Movies and series without a genre get one from TMDB when `resolve_tmdb` is on.
+Several TMDB genres are joined with a comma, so the example above splits them as well.
+
 ## 2.2 Counters (Sequential Numbering) (`counter`)
 
 Many IPTV players sort by channel number (`tvg-chno`). Counters allow sequential numbering of channels *after* they have

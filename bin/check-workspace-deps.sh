@@ -150,6 +150,7 @@ normal tuliprox-parser -> tuliprox-core
 normal tuliprox-messaging -> shared
 normal tuliprox-messaging -> tuliprox-core
 normal tuliprox-library -> shared
+normal tuliprox-library -> tuliprox-btree
 normal tuliprox-library -> tuliprox-core
 normal tuliprox-core -> shared
 normal tuliprox-core -> tuliprox-mpegts
