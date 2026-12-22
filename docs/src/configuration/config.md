@@ -85,9 +85,10 @@ trust to complete discovery. Trakt, metadata and playback clients retain this fl
 #### Automatic config file writes
 
 Tuliprox updates config files on its own in a few cases: it moves users between `api-proxy.yml` and the user database
-after `use_user_db` changed, moves old plans to `plans.yml`, assigns missing music ids, migrates plugin settings and
-stores account changes (expiry dates, bans, renewed or new panel accounts) in `source.yml` or the alias CSV. A file
-that needs no change is never rewritten, and `${env:VAR}` references stay as written.
+after `use_user_db` changed, moves old plans to `plans.yml`, assigns missing music ids, adds a `plugins:` section on
+the first start, migrates plugin settings and stores account changes (expiry dates, bans, renewed or new panel accounts)
+in `source.yml` or the alias CSV. A file that needs no change is never rewritten, and `${env:VAR}` references stay as
+written. Only plans moved to `plans.yml` are stored with their resolved values.
 
 With `auto_write_config_files: false` only explicit saves write: the Web UI, the API and the setup wizard. Automatic
 changes apply in memory, the log names each file that was not updated, and the changes are gone after a restart.
@@ -103,6 +104,7 @@ What the option changes:
 * Users are not moved between `api-proxy.yml` and the user database. Until you move them, the entry in
   `api-proxy.yml` wins over a user database entry with the same name after a reload.
 * Plugin settings stay on their old version until you save them.
+* A `config.yml` without a `plugins:` section keeps the plugins off.
 
 #### ⚠️ Important: `config_hot_reload` & Bind-Mounts
 

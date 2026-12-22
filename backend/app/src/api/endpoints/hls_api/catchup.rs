@@ -289,6 +289,7 @@ pub(super) async fn hls_api_stream_leaked_relative(
     session_stream_url: String,
     relative_path: String,
     request_query: Option<&str>,
+    is_head: bool,
 ) -> axum::response::Response {
     if let Err(e) = app_state.check_network_access(&user, &fingerprint) {
         return e.into_player_response(app_state.app_config.get_auth_error_status());
@@ -344,7 +345,7 @@ pub(super) async fn hls_api_stream_leaked_relative(
         &session,
         stream_channel,
         crate::api::api_utils::ForceStreamRequestContext {
-            is_head: false,
+            is_head,
             req_headers: &req_headers,
             input: &input,
             user: &user,

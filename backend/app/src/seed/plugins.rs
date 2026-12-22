@@ -12,11 +12,21 @@ const PLUGINS_SECTION: &str = "# WebAssembly plugins. Added on the first start s
 # set `enabled: false` to turn the plugin system off.\n\
 plugins:\n  enabled: true\n";
 
-/// A top-level `plugins` key, quoted or not. Comments and nested keys do not count.
-fn has_plugins_section(text: &str) -> bool {
-    text.lines().any(|line| {
-        !line.starts_with([' ', '\t', '#', '-'])
-            && line.split_once(':').is_some_and(|(key, _)| key.trim_end().trim_matches(['"', '\'']) == "plugins")
+/// The rest of the line of a top-level key, quoted or not. Comments and nested keys do not count.
+fn top_level_value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().filter(|line| !line.starts_with([' ', '\t', '#', '-'])).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim_end().trim_matches(['"', '\'']) == name).then_some(value)
+    })
+}
+
+fn has_plugins_section(text: &str) -> bool { top_level_value(text, "plugins").is_some() }
+
+/// The config is not loaded yet, so the option is read from the text.
+fn auto_write_disabled(text: &str) -> bool {
+    top_level_value(text, "auto_write_config_files").is_some_and(|value| {
+        let value = value.split(" #").next().unwrap_or_default().trim().trim_matches(['"', '\'']);
+        crate::utils::resolve_env_var(value).trim().eq_ignore_ascii_case("false")
     })
 }
 
@@ -45,6 +55,10 @@ pub async fn ensure_section(config_file_path: &str) {
     let Some(addition) = missing_section(&text) else {
         return;
     };
+    if auto_write_disabled(&text) {
+        info!("{config_file_path} has no `plugins:` section and automatic writes are off, plugins stay off");
+        return;
+    }
     let appended = async {
         let mut file = tokio::fs::OpenOptions::new().append(true).open(path).await?;
         file.write_all(addition.as_bytes()).await?;
@@ -88,6 +102,18 @@ mod tests {
         assert!(missing_section("api:\n  port: 1").unwrap().starts_with("\n\n#"));
         assert!(missing_section("api:\n  port: 1\n\n").unwrap().starts_with("# "));
         assert!(missing_section("").unwrap().starts_with("# "));
+    }
+
+    #[tokio::test]
+    async fn leaves_the_file_alone_when_automatic_writes_are_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        for (value, written) in [("false", false), ("false # read-only", false), ("true", true)] {
+            let text = format!("auto_write_config_files: {value}\napi:\n  port: 1\n");
+            std::fs::write(&path, &text).unwrap();
+            ensure_section(path.to_str().unwrap()).await;
+            assert_eq!(std::fs::read_to_string(&path).unwrap() != text, written, "{value}");
+        }
     }
 
     #[tokio::test]

@@ -433,17 +433,17 @@ pub(crate) async fn resolve_target_shared_lookup_key(
 /// Admits the user session, allocates a provider connection and builds the client stream response.
 ///
 /// # Panics
-/// Releases the unbound reservation of a failed open. A HEAD probe without its
-/// own placeholder version would release an existing session unfenced, so it
-/// leaves the reservation alone: the probe opened nothing.
-pub(super) async fn release_unbound_unless_head_probe(
+/// Releases the unbound reservation of a failed open. `keep_session` is set for
+/// a HEAD probe that found an existing session: the probe opened nothing, so
+/// the reservation is not its own to release.
+pub(super) async fn release_unbound_unless_kept(
     app_state: &Arc<AppState>,
     username: &str,
     session_token: &str,
     placeholder_transition_version: Option<u64>,
-    is_head: bool,
+    keep_session: bool,
 ) {
-    if is_head && placeholder_transition_version.is_none() {
+    if keep_session {
         return;
     }
     app_state
@@ -556,6 +556,8 @@ pub(crate) async fn stream_response_with_provider_handle(
         playback_id,
     )
     .await;
+    // The version is no proof of ownership: an activation also bumps it on a session it only reuses.
+    let keep_session = is_head && !activation.placeholder_created;
     let grace_mode = activation.grace_mode.or(grace_mode);
     connection_permission = activation.admission.permission();
     connection_kind = activation.admission.kind().unwrap_or(connection_kind);
@@ -591,7 +593,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 activation.placeholder_identity,
                 playback_id,
                 is_free_join,
-                is_head,
+                keep_session,
             )
             .await
             {
@@ -617,7 +619,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 activation.placeholder_identity,
                 playback_id,
                 is_free_join,
-                is_head,
+                keep_session,
             )
             .await
             {
@@ -632,12 +634,12 @@ pub(crate) async fn stream_response_with_provider_handle(
     };
 
     if join_shared {
-        release_unbound_unless_head_probe(
+        release_unbound_unless_kept(
             app_state,
             &user.username,
             session_token,
             activation.placeholder_transition_version,
-            is_head,
+            keep_session,
         )
         .await;
         let response = crate::api::model::fallback_status_response(
@@ -667,7 +669,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             activation.placeholder_transition_version,
             activation.admission.is_reentry_suppressed(),
             fingerprint,
-            is_head,
+            keep_session,
         )
         .await;
         return StreamPlaybackOutcome::failure(response, FailureClass::Capacity);
@@ -719,12 +721,12 @@ pub(crate) async fn stream_response_with_provider_handle(
         }
 
         if !passed {
-            release_unbound_unless_head_probe(
+            release_unbound_unless_kept(
                 app_state,
                 &user.username,
                 session_token,
                 activation.placeholder_transition_version,
-                is_head,
+                keep_session,
             )
             .await;
             record_connect_failed_attempt(ConnectFailedAttempt {
@@ -764,7 +766,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 activation.placeholder_identity,
                 playback_id,
                 false,
-                is_head,
+                keep_session,
             )
             .await
             {
@@ -834,12 +836,12 @@ pub(crate) async fn stream_response_with_provider_handle(
             {
                 Ok(stream_details) => stream_details,
                 Err(err) => {
-                    release_unbound_unless_head_probe(
+                    release_unbound_unless_kept(
                         app_state,
                         &user.username,
                         session_token,
                         activation.placeholder_transition_version,
-                        is_head,
+                        keep_session,
                     )
                     .await;
                     error!("Failed to stream: {err}");
@@ -922,12 +924,12 @@ pub(crate) async fn stream_response_with_provider_handle(
             }
 
             let Some(mut opened) = opened else {
-                release_unbound_unless_head_probe(
+                release_unbound_unless_kept(
                     app_state,
                     &user.username,
                     session_token,
                     activation.placeholder_transition_version,
-                    is_head,
+                    keep_session,
                 )
                 .await;
                 if maintenance_only {
@@ -1028,8 +1030,6 @@ pub(crate) async fn stream_response_with_provider_handle(
     };
 
     if item_type == PlaylistItemType::Catchup {
-        // A HEAD probe without its own placeholder must not end the session it found.
-        let keep_session = is_head && placeholder_identity.is_none();
         if let Some(provider_stream) = stream_details.stream.take() {
             let probe_deadline = Duration::from_millis(app_state.hls.proxy.origin_manifest_timeout_ms().max(1));
             match probe_catchup_payload(provider_stream, probe_deadline).await {
@@ -1139,12 +1139,12 @@ pub(crate) async fn stream_response_with_provider_handle(
             {
                 Ok(cleanup) => Some(cleanup),
                 Err(reason) => {
-                    release_unbound_unless_head_probe(
+                    release_unbound_unless_kept(
                         app_state,
                         &user.username,
                         session_token,
                         activation.placeholder_transition_version,
-                        is_head,
+                        keep_session,
                     )
                     .await;
                     return StreamPlaybackOutcome::failure(
@@ -1486,12 +1486,12 @@ pub(crate) async fn stream_response_with_provider_handle(
         };
     }
     app_state.connection_manager.release_managed_provider_handle(stream_details.provider_handle);
-    release_unbound_unless_head_probe(
+    release_unbound_unless_kept(
         app_state,
         &user.username,
         session_token,
         activation.placeholder_transition_version,
-        is_head,
+        keep_session,
     )
     .await;
     if stream_details.custom_reason == Some(ProviderStreamCustomReason::ProviderExhausted) {
@@ -1643,9 +1643,9 @@ pub(crate) async fn release_reservation_and_exhausted_response(
     placeholder_version: Option<u64>,
     is_reentry_suppressed: bool,
     fingerprint: &Fingerprint,
-    is_head: bool,
+    keep_session: bool,
 ) -> axum::response::Response {
-    release_unbound_unless_head_probe(app_state, &user.username, session_token, placeholder_version, is_head).await;
+    release_unbound_unless_kept(app_state, &user.username, session_token, placeholder_version, keep_session).await;
     if is_reentry_suppressed {
         reentry_suppressed_response()
     } else {
@@ -1713,10 +1713,12 @@ mod tests {
         };
         let before = version().await.expect("session");
 
-        release_unbound_unless_head_probe(&app_state, "api_user", token, None, true).await;
+        release_unbound_unless_kept(&app_state, "api_user", token, None, true).await;
+        assert_eq!(version().await, Some(before));
+        release_unbound_unless_kept(&app_state, "api_user", token, Some(before), true).await;
         assert_eq!(version().await, Some(before));
 
-        release_unbound_unless_head_probe(&app_state, "api_user", token, None, false).await;
+        release_unbound_unless_kept(&app_state, "api_user", token, None, false).await;
         assert_eq!(version().await, Some(before + 1));
     }
 

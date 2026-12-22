@@ -1599,7 +1599,7 @@ fn add_stored_users(file_users: &mut Vec<TargetUserDto>, candidate: &[TargetUser
                 changed = true;
                 continue;
             };
-            let has_id = file_credential.music_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+            let has_id = file_credential.music_id.as_deref().is_some_and(|id| !resolve_env_var(id).trim().is_empty());
             if !has_id && credential.normalized_music_id().is_some() {
                 file_credential.music_id.clone_from(&credential.music_id);
                 changed = true;
@@ -3157,6 +3157,25 @@ plans:
         let raw = super::read_api_proxy_file(&proxy_path.to_string_lossy(), false).expect("raw read").expect("found");
         assert_eq!(raw.server[0].host, "${env:TULIPROX_TEST_PROXY_HOST_41C7}");
         assert!(raw.user.is_empty(), "the users live in the db now: {:?}", raw.user);
+    }
+
+    #[tokio::test]
+    async fn an_empty_env_music_id_is_replaced_by_the_stored_one() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_MUSIC_ID_41C7", "");
+        let yaml = format!("{ALICE_YAML}        music_id: \"${{env:TULIPROX_TEST_MUSIC_ID_41C7}}\"\n");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "default".to_string(),
+            credentials: vec![std::sync::Arc::new(db_credential_with_music_id("alice", "alicepass", "db-alice-id"))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+
+        super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+
+        let raw = super::read_api_proxy_file(&proxy_path.to_string_lossy(), false).expect("raw read").expect("found");
+        assert_eq!(raw.user[0].credentials[0].music_id.as_deref(), Some("db-alice-id"));
+        assert!(!tuliprox_repository::get_api_user_db_path(&app_config).exists());
     }
 
     #[tokio::test]
