@@ -480,6 +480,7 @@
       "STRIP": "Términos a ignorar durante la coincidencia inteligente de EPG (p. ej. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
+      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada, 0 descarga en cada actualización.",
       "LOGO_OVERRIDE": "Reemplaza los logotipos de la lista de reproducción/proveedor con iconos de esta fuente EPG XMLTV.",
       "PRIORITY": "Determina qué fuente EPG se prefiere si varias fuentes proporcionan datos para el mismo canal.",
       "URL": "La URL del archivo EPG XMLTV."

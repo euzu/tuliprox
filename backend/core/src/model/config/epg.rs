@@ -41,6 +41,8 @@ pub struct EpgSource {
     pub channel_title: Option<Arc<str>>,
     pub match_names: Vec<Arc<str>>,
     pub ics: Option<IcsEpgSourceConfig>,
+    /// Overrides the cache duration of the input when set.
+    pub cache_duration_seconds: Option<u64>,
 }
 
 macros::from_impl!(EpgSource);
@@ -55,6 +57,7 @@ impl From<&EpgSourceDto> for EpgSource {
             channel_title: dto.channel_title.as_deref().map(Internable::intern),
             match_names: dto.match_names.iter().map(|name| name.as_str().intern()).collect(),
             ics: dto.ics.as_ref().map(IcsEpgSourceConfig::from),
+            cache_duration_seconds: dto.cache_duration_seconds,
         }
     }
 }
