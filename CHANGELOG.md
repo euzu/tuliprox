@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Per-user M3U category order.** The category order tab of the Web UI bouquet editor has an Xtream/M3U switch. The
+  M3U order (provider, A-Z, Z-A, or drag and drop) sorts the groups of the user's M3U playlist, whatever type their
+  items have. The HDHomeRun lineup keeps the provider order.
+
 - **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
   stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of

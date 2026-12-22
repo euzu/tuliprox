@@ -2381,7 +2381,9 @@ async fn xtream_player_api_handle_content_action(
         };
 
     if categories.len() > 1 {
-        if let Some(order) = user_get_category_order(&app_state.app_config, &user.username, cluster).await {
+        if let Some(order) =
+            user_get_category_order(&app_state.app_config, &user.username, TargetType::Xtream, cluster).await
+        {
             order.sort_by_name(&mut categories, |category| category.category_name.as_str());
         }
     }
