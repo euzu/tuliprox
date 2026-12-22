@@ -3950,6 +3950,19 @@ impl SubsonicUserState {
         }
     }
 
+    /// One public playlist of another owner. The disk read declines
+    /// when the owner loads meanwhile; the loaded state answers then.
+    pub async fn public_playlist_of(&self, owner: &str, playlist_id: &str) -> Option<PlaylistData> {
+        if let Some((found_owner, playlist)) = self.disk_playlist(playlist_id).await {
+            return (found_owner == owner && playlist.public).then_some(playlist);
+        }
+        let key = self.key_for_username(owner)?;
+        if !self.is_loaded(&key) {
+            return None;
+        }
+        self.playlist_by_id(&key, playlist_id).await.ok().flatten().filter(|playlist| playlist.public)
+    }
+
     /// The one playlist of one key with the given id, cloned under
     /// its lock. `None` when the key holds no such playlist.
     pub async fn playlist_by_id(&self, key: &str, playlist_id: &str) -> Result<Option<PlaylistData>, UserStateError> {
@@ -6575,7 +6588,10 @@ mod tests {
         let (owner, playlist) = store.disk_playlist("pl-1").await.expect("the unloaded owner serves from disk");
         assert_eq!(owner, "alice");
         assert!(playlist.public);
+        assert!(store.public_playlist_of("alice", "pl-1").await.is_some(), "unloaded owner");
+        assert!(store.public_playlist_of("bob", "pl-1").await.is_none(), "another owner");
         store.snapshot("music:alice").await.expect("load");
+        assert!(store.public_playlist_of("alice", "pl-1").await.is_some(), "the owner loaded meanwhile");
         store
             .update("music:alice", |data| {
                 for playlist in &mut data.playlists {
@@ -6589,6 +6605,7 @@ mod tests {
             .await
             .expect("turn private in memory");
         assert!(store.disk_playlist("pl-1").await.is_none(), "a loaded owner never serves its disk copy");
+        assert!(store.public_playlist_of("alice", "pl-1").await.is_none(), "private in memory");
     }
 
     #[test]

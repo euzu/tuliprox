@@ -256,11 +256,8 @@ async fn other_public_playlists(state: &AppState, view: &MusicView, name: &str) 
                 // read rechecks owner and visibility, so a
                 // playlist that turned private meanwhile never
                 // lists under another owner.
-                match store.disk_playlist(&header.id).await {
-                    Some((found_owner, playlist)) if found_owner == listing.username && playlist.public => {
-                        result.push(playlist_wire(view, &playlist, &listing.username));
-                    }
-                    _ => {}
+                if let Some(playlist) = store.public_playlist_of(&listing.username, &header.id).await {
+                    result.push(playlist_wire(view, &playlist, &listing.username));
                 }
             }
         }
@@ -275,7 +272,10 @@ pub(crate) async fn playlist_owner(state: &AppState, playlist_id: &str) -> Optio
     // The disk fallback only serves owners whose state is not loaded.
     // A loaded owner without the playlist is authoritative: its disk
     // copy can lag the in-memory state.
-    let (owner, playlist) = state.subsonic_users.disk_playlist(playlist_id).await?;
+    let Some((owner, playlist)) = state.subsonic_users.disk_playlist(playlist_id).await else {
+        // The disk read declines when the owner loads meanwhile.
+        return state.subsonic_users.find_playlist_owner(playlist_id);
+    };
     let key = state.subsonic_users.key_for_username(&owner)?;
     if state.subsonic_users.is_loaded(&key) {
         return None;
