@@ -1540,6 +1540,7 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
     }
+    super::lyrics::store_test_entries(&state, &entries);
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
     write_visible_tracks(&state, &index);
@@ -3345,7 +3346,9 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     let primed = state.subsonic_users.disk_snapshots_cached().await;
     for (owner, key) in [("bob", "music:bob-id"), ("carol", "music:carol-id")] {
         assert!(
-            primed.iter().any(|(name, data)| name == owner && data.playlists.iter().any(|playlist| playlist.public)),
+            primed
+                .iter()
+                .any(|listing| listing.username == owner && listing.playlists.iter().any(|header| header.public)),
             "primed listing holds {owner} public copy: {primed:?}"
         );
         assert!(!state.subsonic_users.is_loaded(key), "{owner} is not loaded in the fixture store");
@@ -3432,8 +3435,8 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     state.subsonic_users.inject_disk_listing_for_test(primed);
     let at_boundary = state.subsonic_users.disk_snapshots_cached().await;
     assert!(
-        at_boundary.iter().any(|(name, data)| name == "bob"
-            && data.playlists.iter().any(|playlist| playlist.id == "pl-bob" && playlist.public)),
+        at_boundary.iter().any(|listing| listing.username == "bob"
+            && listing.playlists.iter().any(|header| header.id == "pl-bob" && header.public)),
         "the listing at the handler boundary still holds bob public copy: {at_boundary:?}"
     );
     hold.release();
@@ -3455,6 +3458,121 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     assert!(ids.contains(&"pl-carol"), "the injected listing reaches the handler through carol: {body}");
     assert!(!ids.contains(&"pl-bob"), "the use-time filter drops the loaded owner stale copy: {body}");
     assert_eq!(ids, vec!["pl-carol"], "only the unloaded owner public playlist lists: {body}");
+}
+
+#[tokio::test]
+async fn get_playlists_never_lists_a_disk_playlist_that_turned_private() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let alpha = fixture.track_id("Alpha Song");
+    let seed_dir = dir.path().to_path_buf();
+    let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
+    seed_store.seed_accounts_for_test(&[("bob", Some("bob-id")), ("carol", Some("carol-id"))]);
+    for (owner, key, id, name) in
+        [("bob", "music:bob-id", "pl-bob", "BobPublic"), ("carol", "music:carol-id", "pl-carol", "CarolPublic")]
+    {
+        seed_store
+            .update(key, |data| {
+                data.username = owner.to_string();
+                let order = data.next_playlist_order;
+                data.next_playlist_order = data.next_playlist_order.saturating_add(1);
+                data.upsert_playlist(crate::api::model::PlaylistData {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec![alpha.clone()],
+                    source_url: None,
+                    order,
+                    revision: 0,
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed owner");
+        seed_store.flush_user(key).await.expect("flush owner");
+    }
+    let primed = state.subsonic_users.disk_snapshots_cached().await;
+    for owner in ["bob", "carol"] {
+        assert!(
+            primed
+                .iter()
+                .any(|listing| listing.username == owner && listing.playlists.iter().any(|header| header.public)),
+            "primed listing holds {owner} public copy: {primed:?}"
+        );
+        assert!(!state.subsonic_users.is_loaded(&format!("music:{owner}-id")), "{owner} stays unloaded");
+    }
+    // Bob turns the playlist private on disk after the listing
+    // was primed, so the primed header still reads public.
+    let seed_dir = dir.path().to_path_buf();
+    let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
+    seed_store.seed_accounts_for_test(&[("bob", Some("bob-id")), ("carol", Some("carol-id"))]);
+    seed_store
+        .update("music:bob-id", |data| {
+            for playlist in &mut data.playlists {
+                if playlist.id == "pl-bob" {
+                    playlist.public = false;
+                }
+            }
+            data.touch_playlist("pl-bob");
+            Ok(())
+        })
+        .await
+        .expect("bob turns private");
+    seed_store.flush_user("music:bob-id").await.expect("flush private");
+    drop(seed_store);
+    state.subsonic_users.inject_disk_listing_for_test(primed);
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
+    let value: Value = serde_json::from_str(&body).expect("json body");
+    let listed = value["subsonic-response"]["playlists"]["playlist"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<&str> = listed.iter().filter_map(|playlist| playlist["id"].as_str()).collect();
+    assert!(ids.contains(&"pl-carol"), "the public control playlist lists: {body}");
+    assert!(!ids.contains(&"pl-bob"), "a playlist that turned private never lists: {body}");
+}
+
+#[tokio::test]
+async fn starred_rating_and_play_caps_reject_one_past_the_limit() {
+    let (state, fixture) = state_with_fixture();
+    let alpha = fixture.track_id("Alpha Song");
+    let auth = auth_query("alice", "musicpass");
+    let key = "music:alice-id";
+    state
+        .subsonic_users
+        .update(key, |data| {
+            for index in 0..50_000 {
+                data.starred.insert(format!("seed-star-{index}"), 1);
+                data.ratings.insert(format!("seed-rating-{index}"), 3);
+                data.plays.insert(format!("seed-play-{index}"), crate::api::model::PlayStat::default());
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed caps");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "star past the cap fails: {body}");
+    assert!(body.contains("starred limit of 50000 reached"), "the limit message reaches the client: {body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "rating past the cap fails: {body}");
+    assert!(body.contains("rating limit of 50000 reached"), "the limit message reaches the client: {body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&submission=true&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed", "a play past the cap fails: {body}");
+    assert!(body.contains("play stats limit of 50000 reached"), "the limit message reaches the client: {body}");
+
+    let data = state.subsonic_users.snapshot(key).await.expect("snapshot");
+    assert_eq!(data.starred.len(), 50_000);
+    assert!(!data.starred.contains_key(&alpha), "no star lands past the cap");
+    assert_eq!(data.ratings.len(), 50_000);
+    assert!(!data.ratings.contains_key(&alpha), "no rating lands past the cap");
+    assert_eq!(data.plays.len(), 50_000);
+    assert!(!data.plays.contains_key(&alpha), "no play counts past the cap");
 }
 
 #[tokio::test]
@@ -6294,4 +6412,360 @@ async fn music_view_evicts_target_caches_after_music_output_removed() {
     assert_eq!(view.index().track_count(), 0, "disabled target serves the empty view");
     assert_eq!(state.music_views.cached_views(), 1, "only the shared empty view stays cached");
     assert_eq!(state.music_target_catalogs.cached_targets(), 0, "disabled target keeps no catalog");
+}
+
+const FIXED_T0: i64 = 1_700_000_000_000;
+const FIXED_T1: i64 = 1_700_000_060_000;
+const FIXED_T2: i64 = 1_700_000_120_000;
+const FIXED_T0_ISO: &str = "2023-11-14T22:13:20Z";
+const FIXED_T1_ISO: &str = "2023-11-14T22:14:20Z";
+const FIXED_T2_ISO: &str = "2023-11-14T22:15:20Z";
+
+fn annotated(mut value: Value, starred: &str, played: &str, rating: i64, average: f64, plays: i64) -> Value {
+    let object = value.as_object_mut().expect("entry object");
+    object.insert("starred".to_string(), json!(starred));
+    object.insert("played".to_string(), json!(played));
+    object.insert("userRating".to_string(), json!(rating));
+    object.insert("averageRating".to_string(), json!(average));
+    object.insert("playCount".to_string(), json!(plays));
+    value
+}
+
+fn fixed_playlist(id: &str, name: &str, public: bool, entries: Vec<String>) -> crate::api::model::PlaylistData {
+    crate::api::model::PlaylistData {
+        id: id.to_string(),
+        name: name.to_string(),
+        comment: Some("note".to_string()),
+        public,
+        created_ms: FIXED_T0,
+        changed_ms: FIXED_T1,
+        entries,
+        source_url: None,
+        order: 0,
+        revision: 1,
+    }
+}
+
+#[tokio::test]
+async fn projection_get_playlists_matches_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let zoo = fixture.track_id("Zoo Song");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.upsert_playlist(fixed_playlist("pl-fixed-1", "Mine", false, vec![alpha.clone(), beta.clone()]));
+            Ok(())
+        })
+        .await
+        .expect("seed alice playlist");
+    state
+        .subsonic_users
+        .update("music:bob-id", |data| {
+            data.upsert_playlist(fixed_playlist("pl-bob-1", "Bobs", true, vec![zoo.clone()]));
+            Ok(())
+        })
+        .await
+        .expect("seed bob playlist");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["playlists"],
+        json!({"playlist": [
+            {"id": "pl-fixed-1", "name": "Mine", "comment": "note", "owner": "alice", "public": false,
+             "songCount": 2, "duration": 380, "created": FIXED_T0_ISO, "changed": FIXED_T1_ISO},
+            {"id": "pl-bob-1", "name": "Bobs", "comment": "note", "owner": "bob", "public": true,
+             "songCount": 1, "duration": 120, "created": FIXED_T0_ISO, "changed": FIXED_T1_ISO},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn projection_get_playlist_own_and_public_match_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let bob = auth_query("bob", "bobpass");
+    let alpha = fixture.track_id("Alpha Song");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.upsert_playlist(fixed_playlist("pl-fixed-1", "Mine", true, vec![alpha.clone()]));
+            data.set_starred(alpha.clone(), FIXED_T0);
+            data.set_rating(alpha.clone(), 4);
+            data.record_play(&alpha, FIXED_T1);
+            data.record_play(&alpha, FIXED_T1);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    state
+        .subsonic_users
+        .update("music:bob-id", |data| {
+            data.set_rating(alpha.clone(), 1);
+            Ok(())
+        })
+        .await
+        .expect("seed bob rating");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-fixed-1&{auth}"), None).await;
+    let playlist = payload_of(&body)["playlist"].clone();
+    assert_eq!(playlist["songCount"], 1);
+    assert_eq!(playlist["entry"][0], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 4, 4.0, 2));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-fixed-1&{bob}"), None).await;
+    let entry = payload_of(&body)["playlist"]["entry"][0].clone();
+    assert_eq!(entry["id"], alpha);
+    assert_eq!(entry["userRating"], 1);
+    assert!(entry.get("starred").is_none() && entry.get("playCount").is_none(), "{entry}");
+}
+
+#[tokio::test]
+async fn projection_starred_lists_match_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let hits = fixture.album_id("Hits");
+    let artist_a = fixture.artist_id("Artist A");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.set_starred(alpha.clone(), FIXED_T0);
+            data.set_starred(hits.clone(), FIXED_T2);
+            data.set_starred(artist_a.clone(), FIXED_T1);
+            data.set_rating(alpha.clone(), 4);
+            data.record_play(&alpha, FIXED_T1);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred?f=json&{auth}"), None).await;
+    let starred = payload_of(&body)["starred"].clone();
+    assert_eq!(ids_at(&starred["song"]), vec![alpha.clone()]);
+    assert_eq!(ids_at(&starred["album"]), vec![hits.clone()]);
+    assert_eq!(ids_at(&starred["artist"]), vec![artist_a.clone()]);
+    assert_eq!(starred["song"][0], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 4, 4.0, 1));
+    assert_eq!(starred["album"][0]["starred"], FIXED_T2_ISO);
+    assert_eq!(starred["artist"][0]["starred"], FIXED_T1_ISO);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    let starred2 = payload_of(&body)["starred2"].clone();
+    assert_eq!(ids_at(&starred2["song"]), vec![alpha.clone()]);
+    assert_eq!(ids_at(&starred2["album"]), vec![hits.clone()]);
+    assert_eq!(ids_at(&starred2["artist"]), vec![artist_a.clone()]);
+    assert_eq!(starred2["song"][0]["userRating"], 4);
+    assert_eq!(starred2["song"][0]["playCount"], 1);
+}
+
+#[tokio::test]
+async fn projection_now_playing_matches_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let bob = auth_query("bob", "bobpass");
+    let alpha = fixture.track_id("Alpha Song");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.set_starred(alpha.clone(), FIXED_T0);
+            data.set_rating(alpha.clone(), 5);
+            data.record_play(&alpha, FIXED_T1);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&submission=false&c=PhoneApp&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(entry["id"], alpha);
+    assert_eq!(entry["username"], "alice");
+    assert_eq!(entry["playerName"], "PhoneApp");
+    assert_eq!(entry["starred"], FIXED_T0_ISO);
+    assert_eq!(entry["played"], FIXED_T1_ISO);
+    assert_eq!(entry["userRating"], 5);
+    assert_eq!(entry["playCount"], 1);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
+    let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(entry["id"], alpha);
+    assert!(entry.get("starred").is_none() && entry.get("userRating").is_none(), "{entry}");
+}
+
+#[tokio::test]
+async fn projection_play_queue_matches_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.set_starred(alpha.clone(), FIXED_T0);
+            data.set_rating(alpha.clone(), 3);
+            data.record_play(&alpha, FIXED_T1);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueue?f=json&id={alpha}&id={beta}&current={beta}&position=1500&c=Tester&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    let queue = payload_of(&body)["playQueue"].clone();
+    assert_eq!(queue["current"], beta);
+    assert_eq!(queue["position"], 1500);
+    assert_eq!(queue["username"], "alice");
+    assert_eq!(queue["changedBy"], "Tester");
+    assert_eq!(queue["entry"][0], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 3, 3.0, 1));
+    assert_eq!(queue["entry"][1]["id"], beta);
+    assert!(queue["entry"][1].get("userRating").is_none(), "{queue}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    let by_index = payload_of(&body)["playQueueByIndex"].clone();
+    assert_eq!(by_index["currentIndex"], 1);
+    assert_eq!(by_index["position"], 1500);
+    assert_eq!(by_index["entry"][0]["userRating"], 3);
+    assert_eq!(by_index["entry"][0]["playCount"], 1);
+}
+
+#[tokio::test]
+async fn projection_bookmarks_match_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.upsert_bookmark(beta.clone(), 2000, "second".to_string(), FIXED_T2);
+            data.upsert_bookmark(alpha.clone(), 1000, "first".to_string(), FIXED_T0);
+            data.set_rating(alpha.clone(), 2);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
+    let bookmarks = payload_of(&body)["bookmarks"]["bookmark"].clone();
+    assert_eq!(bookmarks.as_array().expect("bookmark list").len(), 2);
+    assert_eq!(bookmarks[0]["entry"]["id"], alpha);
+    assert_eq!(bookmarks[0]["entry"]["bookmarkPosition"], 1000);
+    assert_eq!(bookmarks[0]["entry"]["userRating"], 2);
+    assert_eq!(bookmarks[0]["position"], 1000);
+    assert_eq!(bookmarks[0]["username"], "alice");
+    assert_eq!(bookmarks[0]["comment"], "first");
+    assert_eq!(bookmarks[0]["created"], FIXED_T0_ISO);
+    assert_eq!(bookmarks[0]["changed"], FIXED_T0_ISO);
+    assert_eq!(bookmarks[1]["entry"]["id"], beta);
+    assert_eq!(bookmarks[1]["comment"], "second");
+    assert_eq!(bookmarks[1]["created"], FIXED_T2_ISO);
+}
+
+#[tokio::test]
+async fn projection_browsing_annotations_match_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let hits = fixture.album_id("Hits");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.set_starred(alpha.clone(), FIXED_T0);
+            data.set_starred(hits.clone(), FIXED_T2);
+            data.set_rating(alpha.clone(), 4);
+            data.set_rating(hits.clone(), 5);
+            data.record_play(&alpha, FIXED_T1);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["song"], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 4, 4.0, 1));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList?f=json&type=frequent&{auth}"), None).await;
+    let albums = payload_of(&body)["albumList"]["album"].clone();
+    assert_eq!(albums.as_array().expect("album list").len(), 1);
+    assert_eq!(albums[0]["id"], hits);
+    assert_eq!(albums[0]["starred"], FIXED_T2_ISO);
+    assert_eq!(albums[0]["userRating"], 5);
+    assert_eq!(albums[0]["playCount"], 1);
+    assert_eq!(albums[0]["played"], FIXED_T1_ISO);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=starred&{auth}"), None).await;
+    let albums2 = payload_of(&body)["albumList2"]["album"].clone();
+    assert_eq!(albums2[0]["id"], hits);
+    assert_eq!(albums2[0]["userRating"], 5);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/search3?f=json&query=Alpha&songCount=5&{auth}"), None).await;
+    let songs = payload_of(&body)["searchResult3"]["song"].clone();
+    assert_eq!(ids_at(&songs), vec![alpha.clone()]);
+    assert_eq!(songs[0], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 4, 4.0, 1));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id={hits}&{auth}"), None).await;
+    let directory = payload_of(&body)["directory"].clone();
+    assert_eq!(directory["id"], hits);
+    assert_eq!(directory["starred"], FIXED_T2_ISO);
+    assert_eq!(directory["userRating"], 5);
+    assert_eq!(directory["playCount"], 1);
+    assert_eq!(directory["child"][0], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 4, 4.0, 1));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={hits}&{auth}"), None).await;
+    let album = payload_of(&body)["album"].clone();
+    assert_eq!(album["userRating"], 5);
+    assert_eq!(album["song"][0]["playCount"], 1);
+}
+
+#[tokio::test]
+async fn projection_create_playlist_answer_matches_fixed_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    state
+        .subsonic_users
+        .update("music:alice-id", |data| {
+            data.set_starred(alpha.clone(), FIXED_T0);
+            data.set_rating(alpha.clone(), 4);
+            data.record_play(&alpha, FIXED_T1);
+            Ok(())
+        })
+        .await
+        .expect("seed alice state");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&name=Fixed&songId={alpha}&songId={beta}&{auth}"),
+        None,
+    )
+    .await;
+    let playlist = payload_of(&body)["playlist"].clone();
+    let playlist_id = playlist["id"].as_str().expect("playlist id").to_string();
+    assert_eq!(playlist["name"], "Fixed");
+    assert_eq!(playlist["owner"], "alice");
+    assert_eq!(playlist["public"], false);
+    assert_eq!(playlist["songCount"], 2);
+    assert_eq!(playlist["duration"], 380);
+    assert_eq!(playlist["entry"][0], annotated(expected_alpha(&fixture), FIXED_T0_ISO, FIXED_T1_ISO, 4, 4.0, 1));
+    assert_eq!(playlist["entry"][1]["id"], beta);
+    assert!(playlist["entry"][1].get("userRating").is_none(), "{playlist}");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&playlistId={playlist_id}&songId={beta}&{auth}"),
+        None,
+    )
+    .await;
+    let replaced = payload_of(&body)["playlist"].clone();
+    assert_eq!(ids_at(&replaced["entry"]), vec![beta.clone()]);
+    assert_eq!(replaced["songCount"], 1);
+    assert!(replaced["entry"][0].get("userRating").is_none(), "{replaced}");
 }

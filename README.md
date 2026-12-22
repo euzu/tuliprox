@@ -242,7 +242,7 @@ One instance can serve several virtual endpoints with different access per user.
 
 - **Per-user targets and profiles** - assign each account a processed target and advertise different
   LAN/public server profiles, proxy modes, and output clusters (live, VOD, and series independently).
-- **Categories and limits** - bouquet whitelist or blacklist per user, Xtream category order (provider,
+- **Categories and limits** - bouquet whitelist or blacklist per user, Xtream and M3U category order (provider,
   A-Z, Z-A, or drag and drop), normal and soft connection limits, and connection priorities.
 - **Plans** - reusable tiers for capabilities, cluster access, connection limits, and enforced filters;
   users live in versionable configuration or the integrated user database, applied without a restart.

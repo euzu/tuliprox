@@ -215,21 +215,18 @@ fn provider_state_input(app_state: &AppState) -> Arc<ConfigInput> {
 }
 
 #[test]
-fn maintenance_served_log_line_names_user_channel_and_reason_without_credentials() {
-    use crate::api::api_utils::maintenance::maintenance_served_log_line;
+fn maintenance_refusal_log_line_names_user_channel_and_reason_without_credentials() {
+    use crate::api::api_utils::maintenance::maintenance_refusal_log_line;
 
     let _sanitize = crate::api::model::lock_sanitize_flag(true);
 
-    let line = maintenance_served_log_line("viewer", "Channel One", 42);
-    assert_eq!(
-        line,
-        "Maintenance mode: serving maintenance stream to user viewer for channel 'Channel One' (virtual_id 42)"
-    );
+    let line = maintenance_refusal_log_line("viewer", "Channel One", 42);
+    assert_eq!(line, "Maintenance mode: refused playback for user viewer on channel 'Channel One' (virtual_id 42)");
 
-    let credential_line = maintenance_served_log_line("viewer", "http://example/live/myuser/mypass/15373.ts", 15373);
+    let credential_line = maintenance_refusal_log_line("viewer", "http://example/live/myuser/mypass/15373.ts", 15373);
     assert_eq!(
         credential_line,
-        "Maintenance mode: serving maintenance stream to user viewer for channel 'http://***/live/***/15373.ts' (virtual_id 15373)"
+        "Maintenance mode: refused playback for user viewer on channel 'http://***/live/***/15373.ts' (virtual_id 15373)"
     );
     assert!(!credential_line.contains("mypass"));
 }

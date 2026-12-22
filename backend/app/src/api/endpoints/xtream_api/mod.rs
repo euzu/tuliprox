@@ -233,12 +233,19 @@ pub(in crate::api) fn get_xtream_player_api_stream_url(
     }
 }
 
-async fn get_user_info(user: &ProxyUserCredentials, app_state: &AppState) -> Option<XtreamAuthorizationResponse> {
+async fn get_user_info(
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    app_state: &AppState,
+) -> Option<XtreamAuthorizationResponse> {
     let server_info = app_state.app_config.get_user_server_info(user)?;
     let active_connections = app_state.active_users.user_connections(&user.username).await;
 
     let config = app_state.app_config.config.load();
     let player_api_path = crate::api::auth_middleware::player_api_path(&config, user);
+
+    let inputs_exp_date =
+        user.exp_date_from_inputs.then(|| app_state.app_config.target_inputs_exp_date(&target.name)).flatten();
 
     Some(XtreamAuthorizationResponse::new(
         &server_info,
@@ -246,11 +253,16 @@ async fn get_user_info(user: &ProxyUserCredentials, app_state: &AppState) -> Opt
         active_connections,
         config.user_access_control,
         player_api_path,
+        inputs_exp_date,
     ))
 }
 
-async fn account_info_response(user: &ProxyUserCredentials, app_state: &AppState) -> axum::response::Response {
-    let Some(info) = get_user_info(user, app_state).await else {
+async fn account_info_response(
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    app_state: &AppState,
+) -> axum::response::Response {
+    let Some(info) = get_user_info(user, target, app_state).await else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let player_api_path = info.server_info.player_api_path.clone();
@@ -2318,7 +2330,7 @@ async fn category_list_etag(
     let category_file = get_collection_path(&storage, xtream_cluster_category_collection(cluster));
     let mut files = vec![category_file.clone()];
     files.extend(list_etag::bouquet_files(&app_state.app_config, &user.username, TargetType::Xtream, cluster));
-    files.extend(list_etag::category_order_file(&app_state.app_config, &user.username));
+    files.extend(list_etag::category_order_file(&app_state.app_config, &user.username, TargetType::Xtream));
     if check_streams {
         files.extend(list_etag::database_files(&xtream_get_file_path(&storage, cluster)));
     }
@@ -2431,7 +2443,9 @@ async fn xtream_player_api_handle_content_action(
         };
 
     if categories.len() > 1 {
-        if let Some(order) = user_get_category_order(&app_state.app_config, &user.username, cluster).await {
+        if let Some(order) =
+            user_get_category_order(&app_state.app_config, &user.username, TargetType::Xtream, cluster).await
+        {
             order.sort_by_name(&mut categories, |category| category.category_name.as_str());
         }
     }
@@ -2768,12 +2782,12 @@ async fn xtream_player_api_inner(
         return e.into_player_response(auth_status);
     }
     if !target.has_output(TargetType::Xtream) {
-        return account_info_response(&user, app_state).await;
+        return account_info_response(&user, &target, app_state).await;
     }
 
     let action = api_req.action.trim();
     if action.is_empty() {
-        return account_info_response(&user, app_state).await;
+        return account_info_response(&user, &target, app_state).await;
     }
 
     if user.permission_denied(&app_state.app_config) {
@@ -2790,7 +2804,7 @@ async fn xtream_player_api_inner(
 
     match action {
         crate::model::XC_ACTION_GET_ACCOUNT_INFO => {
-            return account_info_response(&user, app_state).await;
+            return account_info_response(&user, &target, app_state).await;
         }
         crate::model::XC_ACTION_GET_SERIES_INFO => {
             skip_json_response_if_flag_set!(
@@ -3004,7 +3018,7 @@ async fn xtream_player_api_inner(
             }
             Err(err) => {
                 error!("Failed response for xtream target: {} action: {} error: {}", target.name, action, err);
-                account_info_response(&user, app_state).await
+                account_info_response(&user, &target, app_state).await
             }
         },
         None => match recording_vod_documents {

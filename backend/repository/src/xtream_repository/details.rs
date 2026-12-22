@@ -4,8 +4,8 @@ use log::error;
 use shared::{
     error::TuliproxError,
     model::{
-        ClusterFlags, LiveStreamProperties, SeriesStreamProperties, StreamProperties, VideoStreamProperties,
-        XtreamCluster, XtreamPlaylistItem,
+        known_tmdb_id, tmdb_ids_compatible, ClusterFlags, LiveStreamProperties, SeriesStreamProperties,
+        StreamProperties, VideoStreamProperties, XtreamCluster, XtreamPlaylistItem,
     },
 };
 use std::{collections::HashMap, io, io::Error, path::Path, sync::Arc};
@@ -90,6 +90,8 @@ where
         })?;
 
     let mut pending_updates: Vec<(u32, XtreamPlaylistItem)> = Vec::with_capacity(BATCH_SIZE);
+    // Stays open between two batches, because opening the file for every item is slow.
+    let mut staging_reader: Option<BPlusTreeQuery<u32, XtreamPlaylistItem>> = None;
     let mut scanned_count = 0usize;
     let mut updated_count = 0usize;
     for entry in published_tree.iter() {
@@ -101,9 +103,16 @@ where
         })?;
         scanned_count = scanned_count.saturating_add(1);
         if let Some(old_props) = old_item.additional_properties.as_ref() {
-            if old_props.has_details() {
+            // The TMDB facts of a series are stored beside its details and are kept without them too.
+            if old_props.has_details() || matches!(old_props, StreamProperties::Series(_)) {
                 let staging_item = before_operation(DetailPreservationOperation::Query)
-                    .and_then(|()| staging_tree.query(&old_item.provider_id).map_err(BPlusTreeError::to_io))
+                    .and_then(|()| {
+                        let reader = match &mut staging_reader {
+                            Some(reader) => reader,
+                            None => staging_reader.insert(BPlusTreeQuery::try_new(staging_path)?),
+                        };
+                        reader.query(&old_item.provider_id).map_err(BPlusTreeError::to_io)
+                    })
                     .map_err(|error| {
                         TuliproxError::RepositoryXtream(format!(
                             "Failed to query staging Xtream tree {} for provider {}: {error}",
@@ -116,6 +125,7 @@ where
                         if merge_preserved_stream_properties(new_props, old_props) {
                             pending_updates.push((new_item.provider_id, new_item));
                             if pending_updates.len() >= BATCH_SIZE {
+                                staging_reader = None;
                                 updated_count = updated_count.saturating_add(write_preserved_detail_batch(
                                     &mut staging_tree,
                                     staging_path,
@@ -130,6 +140,7 @@ where
         }
     }
 
+    drop(staging_reader);
     updated_count = updated_count.saturating_add(write_preserved_detail_batch(
         &mut staging_tree,
         staging_path,
@@ -197,18 +208,19 @@ pub fn merge_preserved_stream_properties(
     match (new_stream_props, old_stream_props) {
         (StreamProperties::Video(v_new), StreamProperties::Video(v_old)) => {
             let mut changed = false;
+            let same_title = tmdb_ids_compatible(v_new.tmdb, v_old.tmdb);
 
             if preserve_info_details && v_old.details.is_some() && v_new.details != v_old.details {
                 v_new.details.clone_from(&v_old.details);
                 changed = true;
             }
 
-            if v_new.tmdb.is_none() && v_old.tmdb.is_some() {
+            if known_tmdb_id(v_new.tmdb).is_none() && known_tmdb_id(v_old.tmdb).is_some() {
                 v_new.tmdb = v_old.tmdb;
                 changed = true;
             }
 
-            if v_new.year.is_none() && v_old.year.is_some() {
+            if same_title && v_new.year.is_none() && v_old.year.is_some() {
                 v_new.year = v_old.year;
                 changed = true;
             }
@@ -217,21 +229,24 @@ pub fn merge_preserved_stream_properties(
         }
         (StreamProperties::Series(s_new), StreamProperties::Series(s_old)) => {
             let mut changed = false;
+            let same_title = tmdb_ids_compatible(s_new.tmdb, s_old.tmdb);
 
             if preserve_info_details && s_old.details.is_some() && s_new.details != s_old.details {
                 s_new.details.clone_from(&s_old.details);
                 changed = true;
             }
 
-            if s_new.tmdb.is_none() && s_old.tmdb.is_some() {
+            if known_tmdb_id(s_new.tmdb).is_none() && known_tmdb_id(s_old.tmdb).is_some() {
                 s_new.tmdb = s_old.tmdb;
                 changed = true;
             }
 
-            if s_new.release_date.is_none() && s_old.release_date.is_some() {
+            if same_title && s_new.release_date.is_none() && s_old.release_date.is_some() {
                 s_new.release_date.clone_from(&s_old.release_date);
                 changed = true;
             }
+
+            changed |= s_new.fill_genre_from(s_old);
 
             changed
         }
@@ -255,7 +270,7 @@ async fn persist_input_info(
     cluster: XtreamCluster,
     input_name: &str,
     provider_id: u32,
-    props: StreamProperties,
+    mut props: StreamProperties,
 ) -> Result<(), Error> {
     let xtream_path = xtream_get_file_path(storage_path, cluster);
     if xtream_path.exists() {
@@ -270,6 +285,19 @@ async fn persist_input_info(
                 })?;
             match tree.query(&provider_id) {
                 Ok(Some(mut pli)) => {
+                    // The provider info of a client request can lack the TMDB id and the genre that TMDB
+                    // supplied before. The genre stays valid only together with the id it belongs to.
+                    match (&mut props, pli.additional_properties.as_ref()) {
+                        (StreamProperties::Video(new), Some(StreamProperties::Video(stored))) => {
+                            new.tmdb = known_tmdb_id(new.tmdb).or(known_tmdb_id(stored.tmdb));
+                            new.fill_genre_from(stored);
+                        }
+                        (StreamProperties::Series(new), Some(StreamProperties::Series(stored))) => {
+                            new.tmdb = known_tmdb_id(new.tmdb).or(known_tmdb_id(stored.tmdb));
+                            new.fill_genre_from(stored);
+                        }
+                        _ => {}
+                    }
                     pli.additional_properties = Some(props);
                     tree.update(&provider_id, pli).map_err(|err| {
                         Error::other(format!("failed to write {cluster} info for input {input_name_owned}: {err}"))

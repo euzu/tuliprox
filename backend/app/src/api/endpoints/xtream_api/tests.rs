@@ -3795,6 +3795,75 @@ mod player_api_account_info {
     }
 
     #[tokio::test]
+    async fn account_info_shows_the_first_expiry_of_the_target_inputs_only_when_switched_on() {
+        let dir = tempdir().expect("temp dir");
+        let app_state = create_test_app_state(Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Config::default()
+        });
+        let input = |id, name: &str, exp_date| {
+            Arc::new(crate::model::ConfigInput {
+                id,
+                name: name.into(),
+                enabled: true,
+                exp_date: Some(exp_date),
+                ..Default::default()
+            })
+        };
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![
+                input(1, "a", 4_000_000_200),
+                input(2, "b", 4_000_000_100),
+                input(3, "other-target", 4_000_000_000),
+            ],
+            sources: vec![crate::model::ConfigSource {
+                inputs: vec!["a".into(), "b".into()],
+                targets: vec![Arc::new(ConfigTarget { name: "main".to_string(), ..short_epg_target() })],
+            }],
+            ..SourcesConfig::default()
+        }));
+        let fingerprint =
+            Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:5001".parse().expect("addr"));
+
+        let mut shown = Vec::new();
+        for exp_date_from_inputs in [true, false] {
+            let api_proxy = ApiProxyConfigDto {
+                server: vec![ApiProxyServerInfoDto {
+                    name: "default".to_string(),
+                    protocol: "http".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: Some("8901".to_string()),
+                    timezone: "UTC".to_string(),
+                    message: String::new(),
+                    path: None,
+                }],
+                user: vec![TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "pass".to_string(),
+                        exp_date_from_inputs,
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            };
+            app_state.app_config.set_api_proxy((&api_proxy).into()).expect("set api proxy");
+            let request = UserApiRequest {
+                username: "alice".to_string(),
+                password: "pass".to_string(),
+                ..UserApiRequest::default()
+            };
+            let response = xtream_player_api(&fingerprint, request, &app_state).await.into_response();
+            let text = response_body_text(response).await.expect("body text");
+            let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
+            shown.push(body["user_info"]["exp_date"].as_str().expect("exp_date").to_string());
+        }
+        assert_eq!(shown[0], "4000000100");
+        assert_ne!(shown[1], "4000000100");
+    }
+
+    #[tokio::test]
     async fn account_info_player_api_path_with_ui_path() {
         let body = player_api_account_info_response(
             true,       // web_ui_enabled

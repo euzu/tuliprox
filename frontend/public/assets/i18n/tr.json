@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
       "MAPPING": "List of mapping IDs to apply to this target.",
+      "RENAME": "Yeniden adlandırma kuralları liste sırasına göre art arda çalışır. Her kural seçilen alanda düzenli ifadesiyle eşleşen metni değiştirir. Değiştirmede $1 gibi yakalama grupları kullanılabilir. !NAME! gibi şablon yer tutucuları kural çalıştırılmadan önce çözülür.",
       "NAME": "Human readable name for this entry. Used for selective processing via -t CLI arg.",
       "USE_MEMORY_CACHE": "If enabled, the playlist is cached in RAM to reduce disk overhead (increases memory usage).",
       "WATCH": "List of group patterns to monitor. Each pattern is a regular expression matched against the group name (e.g. ^Sport.* or (?i)event). Each entry reports channel changes, new groups and/or removed groups. Notifications are sent via configured messaging."
@@ -488,6 +489,7 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
+      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa girişin önbellek süresi geçerlidir, 0 her güncellemede indirir.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
       "URL": "The URL of the XMLTV EPG file."
@@ -790,6 +792,7 @@
       "SERVER": "Target proxy server address or definition.",
       "STATUS": "The active or disabled state of the user proxy credential.",
       "TOKEN": "Unique API token that can be used instead of username/password.",
+      "EXP_DATE_FROM_INPUTS": "Oynatıcılar hedefin arkasındaki sağlayıcı hesaplarının bitiş tarihini gösterir: girişler arasındaki en erken tarih, her girişte en uzun süre geçerli hesap sayılır. Yalnızca görüneni değiştirir ve kullanıcının kendi bitiş tarihini asla uzatmaz.",
       "UI_ENABLED": "If true, this user can log into the simplified WebUI bouquet editor (default true).",
       "PLAYER_API_ENABLED": "Bu kullanıcı için Player API erişimini (/api/v1/me/*, MCP oynatıcı araçları) etkinleştirir veya devre dışı bırakır. Ayarlanmazsa plandan miras alınır veya Web UI erişimini (ui_enabled) takip eder.",
       "PRIORITY": "Connection priority assigned to this user proxy context. Default = 0, lowest priority = 127, highest priority = -128.",
@@ -930,7 +933,11 @@
       "FILTER": "Global filter expression applied to the target before creating explicit outputs.",
       "FORCE_REDIRECT": "Forces streams directly to the proxy or the provider instead of resolving individually.",
       "PROCESSING_ORDER": "Determines the priority or the sequence in which target channels are matched and listed.",
-      "FAILOVER_GROUPS_LINK": "Bu hedefe ait kanallara göre önceden filtrelenmiş failover grupları yönetim görünümünü açar."
+      "FAILOVER_GROUPS_LINK": "Bu hedefe ait kanallara göre önceden filtrelenmiş failover grupları yönetim görünümünü açar.",
+      "RENAME_FIELD": "Bu kuralın yeniden yazdığı alan. Yeni kurallar için yalnızca rename değiştirebilen alanlar sunulur; başka bir alanla mevcut bir kural görünür kalır.",
+      "RENAME_PATTERN": "Geçerli alan değeriyle karşılaştırılan düzenli ifade. !NAME! gibi şablon yer tutucuları içerebilir. Boş veya geçersiz bir desen kaydedilemez.",
+      "RENAME_NEW_NAME": "Eşleşen metnin yerine geçecek metin. Desendeki yakalama gruplarına $1, $2 vb. başvurulabilir.",
+      "RENAME_SAMPLE_TEXT": "Seçilen alanın kurallarının metni nasıl yeniden yazacağını önizlemek için buraya metin yazın."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Telegram Bot API token. Obtain this from @BotFather.",
@@ -1325,8 +1332,8 @@
     "COLLAPSE_ALIASES": "{name} takma adlarını daralt",
     "EXPAND_ALIASES": "{name} takma adlarını genişlet",
     "CATEGORY_FILTER": "Beyaz liste / kara liste",
-    "CATEGORY_ORDER": "Kategori sırası (Xtream)",
-    "CATEGORY_ORDER_HINT": "Xtream kategori listeleri için geçerlidir. Bu listelere göre sıralayan oynatıcılar sizin sıranızı gösterir; M3U listeleri sağlayıcı sırasını korur.",
+    "CATEGORY_ORDER": "Kategori sırası",
+    "CATEGORY_ORDER_HINT": "Xtream kategori listeleri ve M3U oynatma listesi için geçerlidir. Bu listelere göre sıralayan oynatıcılar sizin sıranızı gösterir; M3U oynatma listesi grupları için sizin sıranızı izler.",
     "CATEGORY_ORDER_PROVIDER": "Sağlayıcı sırası",
     "CATEGORY_ORDER_ASC": "A-Z",
     "CATEGORY_ORDER_DESC": "Z-A",
@@ -1601,6 +1608,7 @@
     "EXPLORER_VIRTUAL_GROUP_EDITED": "Düzenlenenler",
     "EXPLORER_VIRTUAL_GROUP_WITHOUT_EPG": "EPG'siz",
     "EXPORT_STYLE": "Export Style",
+    "EXP_DATE_FROM_INPUTS": "Bitiş tarihi girişlerden",
     "EXP_DATE": "Exp. date",
     "EXTENDED_ATTRIBUTES": "Extended Attributes",
     "EXTENSIONS": "Extensions",
@@ -2201,6 +2209,13 @@
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
     "RENAME_SETTINGS": "Rename Settings",
+    "ADD_RENAME_RULE": "Yeniden adlandırma kuralı ekle",
+    "EDIT_RENAME_RULE": "Yeniden adlandırma kuralını düzenle",
+    "SAMPLE_TEXT": "Örnek metin",
+    "SAMPLE_RESULT": "Sonuç",
+    "UNKNOWN_MAPPING": "bilinmiyor",
+    "RENAME_PATTERN_EMPTY": "Desen boş olamaz.",
+    "RENAME_PATTERN_INVALID": "Geçersiz desen:",
     "REPEAT_PASSWORD": "Repeat Password",
     "RESOLVE": "Resolve",
     "RESOLVE_SERIES": "Resolve Series",

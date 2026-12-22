@@ -34,6 +34,8 @@ url.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# Recording tests start a script in place of ffmpeg.
+tuliprox-channels = { workspace = true, features = ["test-support"] }
 blake3.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -744,5 +744,6 @@ pub(in crate::api::api_utils::tests) fn user_with_network_access(
         raw_player_features: None,
         subsonic_password: None,
         music_id: None,
+        exp_date_from_inputs: false,
     }
 }

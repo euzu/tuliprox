@@ -826,6 +826,8 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     // The subsonic token lives across config reloads and ends at shutdown.
     app_state.spawn_music_index_rescan_listener(&app_state.cancel_tokens.load().subsonic);
     app_state.spawn_music_target_catalog_listener(&app_state.cancel_tokens.load().subsonic);
+    app_state.spawn_music_view_sweep(&app_state.cancel_tokens.load().subsonic);
+    app_state.tv.spawn_idle_sweep(&app_state.cancel_tokens.load().subsonic);
     exec_provider_dns(&app_state.app_config, &cancel_token_provider_dns);
     exec_qos_aggregation_with_listener(
         &app_state.app_config,

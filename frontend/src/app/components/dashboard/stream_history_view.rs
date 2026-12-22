@@ -553,156 +553,163 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
         })
     };
 
-    let translate_for_table = translate.clone();
-    let table_def: Rc<TableDefinition<StreamHistoryRecordDto>> = use_memo(table_items.clone(), move |items| {
-        let translate = translate_for_table.clone();
-        let translate_for_cells = translate.clone();
-        TableDefinition {
-            table_id: "stream_history.records".into(),
-            columns: history_columns.clone(),
-            row_key: Callback::from(|(_, item): (usize, Rc<_>)| format!("{:p}", Rc::as_ptr(&item)).into()),
-            items: Some(items.clone()),
+    let table_def: Rc<TableDefinition<StreamHistoryRecordDto>> = use_memo(
+        (table_items.clone(), translate.clone()),
+        move |(items, translate)| {
+            let translate = translate.clone();
+            let translate_for_cells = translate.clone();
+            TableDefinition {
+                table_id: "stream_history.records".into(),
+                columns: history_columns.clone(),
+                row_key: Callback::from(|(_, item): (usize, Rc<_>)| format!("{:p}", Rc::as_ptr(&item)).into()),
+                items: Some(items.clone()),
 
-            on_sort: Callback::noop(),
-            render_header_cell: Callback::from(move |col: usize| {
-                let label = HistoryColumn::from_index(col)
-                    .map_or_else(String::new, |column| translate.t(column.header_label()));
-                html! { <span>{label}</span> }
-            }),
-            render_data_cell: Callback::from(move |(_, col, record): (usize, usize, Rc<StreamHistoryRecordDto>)| {
-                match HistoryColumn::from_index(col) {
-                    Some(HistoryColumn::Time) => {
-                        html! { <span class="tp__stream-history__cell--time">{format_ts(record.event_ts_utc)}</span> }
-                    }
-                    Some(HistoryColumn::Event) => {
-                        let is_connect = record.event_type == StreamHistoryEventType::Connect;
-                        let badge_class = if is_connect {
-                            "tp__stream-history__badge tp__stream-history__badge--connect"
-                        } else {
-                            "tp__stream-history__badge tp__stream-history__badge--disconnect"
-                        };
-                        let label = maintenance_rejected_label_key(record.event_type)
-                            .map_or_else(|| record.event_type.to_string(), |key| translate_for_cells.t(key));
-                        html! { <span class={badge_class}>{label}</span> }
-                    }
-                    Some(HistoryColumn::Username) => {
-                        html! { <span>{record.api_username.as_deref().unwrap_or("-")}</span> }
-                    }
-                    Some(HistoryColumn::Group) => {
-                        html! { <span class="tp__stream-history__cell--title">{record.group.as_deref().unwrap_or("-")}</span> }
-                    }
-                    Some(HistoryColumn::Title) => {
-                        html! { <span class="tp__stream-history__cell--title">{record.title.as_deref().unwrap_or("-")}</span> }
-                    }
-                    Some(HistoryColumn::Provider) => html! {
-                        <span>
-                            {
-                                match (record.provider_name.as_deref(), record.provider_id) {
-                                    (Some(name), Some(id)) => format!("{name} (#{id})"),
-                                    (Some(name), None) => name.to_string(),
-                                    (None, Some(id)) => format!("#{id}"),
-                                    (None, None) => String::from("-"),
+                on_sort: Callback::noop(),
+                render_header_cell: Callback::from(move |col: usize| {
+                    let label = HistoryColumn::from_index(col)
+                        .map_or_else(String::new, |column| translate.t(column.header_label()));
+                    html! { <span>{label}</span> }
+                }),
+                render_data_cell: Callback::from(
+                    move |(_, col, record): (usize, usize, Rc<StreamHistoryRecordDto>)| match HistoryColumn::from_index(
+                        col,
+                    ) {
+                        Some(HistoryColumn::Time) => {
+                            html! { <span class="tp__stream-history__cell--time">{format_ts(record.event_ts_utc)}</span> }
+                        }
+                        Some(HistoryColumn::Event) => {
+                            let is_connect = record.event_type == StreamHistoryEventType::Connect;
+                            let badge_class = if is_connect {
+                                "tp__stream-history__badge tp__stream-history__badge--connect"
+                            } else {
+                                "tp__stream-history__badge tp__stream-history__badge--disconnect"
+                            };
+                            let label = maintenance_rejected_label_key(record.event_type)
+                                .map_or_else(|| record.event_type.to_string(), |key| translate_for_cells.t(key));
+                            html! { <span class={badge_class}>{label}</span> }
+                        }
+                        Some(HistoryColumn::Username) => {
+                            html! { <span>{record.api_username.as_deref().unwrap_or("-")}</span> }
+                        }
+                        Some(HistoryColumn::Group) => {
+                            html! { <span class="tp__stream-history__cell--title">{record.group.as_deref().unwrap_or("-")}</span> }
+                        }
+                        Some(HistoryColumn::Title) => {
+                            html! { <span class="tp__stream-history__cell--title">{record.title.as_deref().unwrap_or("-")}</span> }
+                        }
+                        Some(HistoryColumn::Provider) => html! {
+                            <span>
+                                {
+                                    match (record.provider_name.as_deref(), record.provider_id) {
+                                        (Some(name), Some(id)) => format!("{name} (#{id})"),
+                                        (Some(name), None) => name.to_string(),
+                                        (None, Some(id)) => format!("#{id}"),
+                                        (None, None) => String::from("-"),
+                                    }
                                 }
-                            }
-                        </span>
-                    },
-                    Some(HistoryColumn::Duration) => html! {
-                        <span class="tp__stream-history__cell--mono">
-                            {record.session_duration.map(format_duration).unwrap_or_default()}
-                        </span>
-                    },
-                    Some(HistoryColumn::Bytes) => html! {
-                        <span class="tp__stream-history__cell--mono">
-                            {record.bytes_sent.map(format_bytes).unwrap_or_default()}
-                        </span>
-                    },
-                    Some(HistoryColumn::FirstByte) => html! {
-                        <span class="tp__stream-history__cell--mono">
-                            {record.first_byte_latency_ms.map(|v| v.to_string()).unwrap_or_default()}
-                        </span>
-                    },
-                    Some(HistoryColumn::UserAgent) => html! {
-                        <span class="tp__stream-history__cell--title">
-                        <RevealContent preview={record.user_agent.as_deref().map(|ua| html! {ua})}>{record.user_agent.as_deref()}</RevealContent>
-                        </span>
-                    },
-                    Some(HistoryColumn::Type) => html! {
-                        <span>
-                            {optional_record_text(record.item_type.as_ref().map(ToString::to_string))}
-                        </span>
-                    },
-                    Some(HistoryColumn::Container) => html! {
-                        <span>
-                            {optional_record_text_str(record.container.as_deref())}
-                        </span>
-                    },
-                    Some(HistoryColumn::Reason) => html! {
-                        <span>
-                            {
-                                match maintenance_rejected_label_key(record.event_type) {
-                                    Some(key) => translate_for_cells.t(key),
-                                    None => record
-                                        .disconnect_reason
-                                        .as_ref()
-                                        .map_or_else(|| String::from("-"), ToString::to_string)
-                                        .replace('_', " "),
+                            </span>
+                        },
+                        Some(HistoryColumn::Duration) => html! {
+                            <span class="tp__stream-history__cell--mono">
+                                {record.session_duration.map(format_duration).unwrap_or_default()}
+                            </span>
+                        },
+                        Some(HistoryColumn::Bytes) => html! {
+                            <span class="tp__stream-history__cell--mono">
+                                {record.bytes_sent.map(format_bytes).unwrap_or_default()}
+                            </span>
+                        },
+                        Some(HistoryColumn::FirstByte) => html! {
+                            <span class="tp__stream-history__cell--mono">
+                                {record.first_byte_latency_ms.map(|v| v.to_string()).unwrap_or_default()}
+                            </span>
+                        },
+                        Some(HistoryColumn::UserAgent) => html! {
+                            <span class="tp__stream-history__cell--title">
+                            <RevealContent preview={record.user_agent.as_deref().map(|ua| html! {ua})}>{record.user_agent.as_deref()}</RevealContent>
+                            </span>
+                        },
+                        Some(HistoryColumn::Type) => html! {
+                            <span>
+                                {optional_record_text(record.item_type.as_ref().map(ToString::to_string))}
+                            </span>
+                        },
+                        Some(HistoryColumn::Container) => html! {
+                            <span>
+                                {optional_record_text_str(record.container.as_deref())}
+                            </span>
+                        },
+                        Some(HistoryColumn::Reason) => html! {
+                            <span>
+                                {
+                                    match maintenance_rejected_label_key(record.event_type) {
+                                        Some(key) => translate_for_cells.t(key),
+                                        None => record
+                                            .disconnect_reason
+                                            .as_ref()
+                                            .map_or_else(|| String::from("-"), ToString::to_string)
+                                            .replace('_', " "),
+                                    }
                                 }
-                            }
-                        </span>
+                            </span>
+                        },
+                        Some(HistoryColumn::Ip) => html! {
+                            <span class="tp__stream-history__cell--ip">
+                                {record.source_addr.as_deref().unwrap_or("-")}
+                            </span>
+                        },
+                        Some(HistoryColumn::Country) => html! {
+                            <span class="tp__stream-history__cell--country">
+                                <Country country_code={record.country.clone()} />
+                            </span>
+                        },
+                        _ => html! {},
                     },
-                    Some(HistoryColumn::Ip) => html! {
-                        <span class="tp__stream-history__cell--ip">
-                            {record.source_addr.as_deref().unwrap_or("-")}
-                        </span>
-                    },
-                    Some(HistoryColumn::Country) => html! {
-                        <span class="tp__stream-history__cell--country">
-                            <Country country_code={record.country.clone()} />
-                        </span>
-                    },
-                    _ => html! {},
-                }
-            }),
-        }
-    });
-    let translate_for_summary = translate.clone();
-    let summary_table_def: Rc<TableDefinition<ProviderSummaryRow>> = use_memo(summary_rows.clone(), move |rows| {
-        let translate = translate_for_summary.clone();
-        TableDefinition {
-            table_id: "stream_history.providers".into(),
-            columns: provider_columns.clone(),
-            row_key: Callback::from(|(_, item): (usize, Rc<ProviderSummaryRow>)| item.provider_name.clone().into()),
-            items: Some(rows.clone()),
+                ),
+            }
+        },
+    );
+    let summary_table_def: Rc<TableDefinition<ProviderSummaryRow>> = use_memo(
+        (summary_rows.clone(), translate.clone()),
+        move |(rows, translate)| {
+            let translate = translate.clone();
+            TableDefinition {
+                table_id: "stream_history.providers".into(),
+                columns: provider_columns.clone(),
+                row_key: Callback::from(|(_, item): (usize, Rc<ProviderSummaryRow>)| item.provider_name.clone().into()),
+                items: Some(rows.clone()),
 
-            on_sort: Callback::noop(),
-            render_header_cell: Callback::from(move |col: usize| {
-                let label = ProviderSummaryColumn::from_index(col)
-                    .map_or_else(String::new, |column| translate.t(column.header_label()));
-                html! { <span>{label}</span> }
-            }),
-            render_data_cell: Callback::from(|(_, col, row): (usize, usize, Rc<ProviderSummaryRow>)| {
-                match ProviderSummaryColumn::from_index(col) {
-                    Some(ProviderSummaryColumn::Provider) => html! { <span>{row.provider_name.clone()}</span> },
-                    Some(ProviderSummaryColumn::Sessions) => html! { <span>{row.session_count}</span> },
-                    Some(ProviderSummaryColumn::Bytes) => html! { <span>{format_bytes(row.total_bytes_sent)}</span> },
-                    Some(ProviderSummaryColumn::Duration) => {
-                        html! { <span>{row.avg_session_duration_secs.map(format_duration).unwrap_or_default()}</span> }
+                on_sort: Callback::noop(),
+                render_header_cell: Callback::from(move |col: usize| {
+                    let label = ProviderSummaryColumn::from_index(col)
+                        .map_or_else(String::new, |column| translate.t(column.header_label()));
+                    html! { <span>{label}</span> }
+                }),
+                render_data_cell: Callback::from(|(_, col, row): (usize, usize, Rc<ProviderSummaryRow>)| {
+                    match ProviderSummaryColumn::from_index(col) {
+                        Some(ProviderSummaryColumn::Provider) => html! { <span>{row.provider_name.clone()}</span> },
+                        Some(ProviderSummaryColumn::Sessions) => html! { <span>{row.session_count}</span> },
+                        Some(ProviderSummaryColumn::Bytes) => {
+                            html! { <span>{format_bytes(row.total_bytes_sent)}</span> }
+                        }
+                        Some(ProviderSummaryColumn::Duration) => {
+                            html! { <span>{row.avg_session_duration_secs.map(format_duration).unwrap_or_default()}</span> }
+                        }
+                        Some(ProviderSummaryColumn::FirstByte) => {
+                            html! { <span>{row.avg_first_byte_latency_ms.map(|v| format!("{v} ms")).unwrap_or_default()}</span> }
+                        }
+                        Some(ProviderSummaryColumn::Disconnects) => html! { <span>{row.disconnect_count}</span> },
+                        _ => html! {},
                     }
-                    Some(ProviderSummaryColumn::FirstByte) => {
-                        html! { <span>{row.avg_first_byte_latency_ms.map(|v| format!("{v} ms")).unwrap_or_default()}</span> }
-                    }
-                    Some(ProviderSummaryColumn::Disconnects) => html! { <span>{row.disconnect_count}</span> },
-                    _ => html! {},
-                }
-            }),
-        }
-    });
-    let translate_for_qos_summary = translate.clone();
+                }),
+            }
+        },
+    );
     let handle_qos_select_for_table = handle_qos_select.clone();
     let qos_summary_table_def: Rc<TableDefinition<QosSummaryRow>> = use_memo(
-        qos_summary_rows_list.clone(),
-        move |rows| {
-            let translate = translate_for_qos_summary.clone();
+        (qos_summary_rows_list.clone(), translate.clone()),
+        move |(rows, translate)| {
+            let translate = translate.clone();
             let handle_qos_select = handle_qos_select_for_table.clone();
             TableDefinition {
                 table_id: "stream_history.qos_summary".into(),
@@ -755,42 +762,48 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
             }
         },
     );
-    let translate_for_qos_detail = translate.clone();
-    let qos_detail_table_def: Rc<TableDefinition<QosDetailRow>> = use_memo(qos_detail_rows_list.clone(), move |rows| {
-        let translate = translate_for_qos_detail.clone();
-        TableDefinition {
-            table_id: "stream_history.qos_details".into(),
-            columns: qos_detail_columns.clone(),
-            row_key: Callback::from(|(_, item): (usize, Rc<QosDetailRow>)| item.window_name.clone().into()),
-            items: Some(rows.clone()),
+    let qos_detail_table_def: Rc<TableDefinition<QosDetailRow>> = use_memo(
+        (qos_detail_rows_list.clone(), translate.clone()),
+        move |(rows, translate)| {
+            let translate = translate.clone();
+            TableDefinition {
+                table_id: "stream_history.qos_details".into(),
+                columns: qos_detail_columns.clone(),
+                row_key: Callback::from(|(_, item): (usize, Rc<QosDetailRow>)| item.window_name.clone().into()),
+                items: Some(rows.clone()),
 
-            on_sort: Callback::noop(),
-            render_header_cell: Callback::from(move |col: usize| {
-                let label = QosDetailColumn::from_index(col)
-                    .map_or_else(String::new, |column| translate.t(column.header_label()));
-                html! { <span>{label}</span> }
-            }),
-            render_data_cell: Callback::from(|(_, col, row): (usize, usize, Rc<QosDetailRow>)| {
-                match QosDetailColumn::from_index(col) {
-                    Some(QosDetailColumn::Window) => html! { <span>{row.window_name.clone()}</span> },
-                    Some(QosDetailColumn::Score) => {
-                        html! { <span>{format!("{} ({})", row.window.score, qos_score_label(row.window.score))}</span> }
+                on_sort: Callback::noop(),
+                render_header_cell: Callback::from(move |col: usize| {
+                    let label = QosDetailColumn::from_index(col)
+                        .map_or_else(String::new, |column| translate.t(column.header_label()));
+                    html! { <span>{label}</span> }
+                }),
+                render_data_cell: Callback::from(|(_, col, row): (usize, usize, Rc<QosDetailRow>)| {
+                    match QosDetailColumn::from_index(col) {
+                        Some(QosDetailColumn::Window) => html! { <span>{row.window_name.clone()}</span> },
+                        Some(QosDetailColumn::Score) => {
+                            html! { <span>{format!("{} ({})", row.window.score, qos_score_label(row.window.score))}</span> }
+                        }
+                        Some(QosDetailColumn::Confidence) => {
+                            html! { <span>{format!("{}%", row.window.confidence)}</span> }
+                        }
+                        Some(QosDetailColumn::Sessions) => html! { <span>{row.window.connect_count}</span> },
+                        Some(QosDetailColumn::ConnectFailed) => {
+                            html! { <span>{row.window.connect_failed_count}</span> }
+                        }
+                        Some(QosDetailColumn::RuntimeAborts) => html! { <span>{row.window.runtime_abort_count}</span> },
+                        Some(QosDetailColumn::FirstByte) => {
+                            html! { <span>{row.window.avg_first_byte_latency_ms.map(|v| format!("{v} ms")).unwrap_or_default()}</span> }
+                        }
+                        Some(QosDetailColumn::Duration) => {
+                            html! { <span>{row.window.avg_session_duration_secs.map(format_duration).unwrap_or_default()}</span> }
+                        }
+                        _ => html! {},
                     }
-                    Some(QosDetailColumn::Confidence) => html! { <span>{format!("{}%", row.window.confidence)}</span> },
-                    Some(QosDetailColumn::Sessions) => html! { <span>{row.window.connect_count}</span> },
-                    Some(QosDetailColumn::ConnectFailed) => html! { <span>{row.window.connect_failed_count}</span> },
-                    Some(QosDetailColumn::RuntimeAborts) => html! { <span>{row.window.runtime_abort_count}</span> },
-                    Some(QosDetailColumn::FirstByte) => {
-                        html! { <span>{row.window.avg_first_byte_latency_ms.map(|v| format!("{v} ms")).unwrap_or_default()}</span> }
-                    }
-                    Some(QosDetailColumn::Duration) => {
-                        html! { <span>{row.window.avg_session_duration_secs.map(format_duration).unwrap_or_default()}</span> }
-                    }
-                    _ => html! {},
-                }
-            }),
-        }
-    });
+                }),
+            }
+        },
+    );
 
     let history_content = if let Some(ref resp) = *paged_response {
         html! {

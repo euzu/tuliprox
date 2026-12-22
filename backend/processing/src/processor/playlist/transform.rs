@@ -180,7 +180,7 @@ pub(crate) fn exec_rename(pli: &mut PlaylistItem, rename: Option<&Vec<ConfigRena
             let result = pli;
             for r in renames {
                 let value = get_field_value(result, r.field);
-                let cap = r.pattern.replace_all(&value, &r.new_name);
+                let cap = shared::model::apply_rename_replacement(&r.pattern, &r.new_name, &value);
                 if log_enabled!(log::Level::Debug) && *value != *cap {
                     trace_if_enabled!("Renamed {}={value} to {cap}", &r.field);
                 }

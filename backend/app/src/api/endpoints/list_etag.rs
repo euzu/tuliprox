@@ -214,11 +214,11 @@ pub(crate) fn bouquet_files(
     ]
 }
 
-/// The category order file of one user, when the user has a storage path.
-pub(crate) fn category_order_file(app_config: &AppConfig, username: &str) -> Option<PathBuf> {
+/// The category order file of one user and output, when the user has a storage path.
+pub(crate) fn category_order_file(app_config: &AppConfig, username: &str, target: TargetType) -> Option<PathBuf> {
     let config = app_config.config.load();
     get_user_storage_path(&config, username)
-        .map(|storage_path| tuliprox_repository::user_get_category_order_path(&storage_path))
+        .map(|storage_path| tuliprox_repository::user_get_category_order_path(&storage_path, target))
 }
 
 /// The opaque part of one entity tag: the weak prefix and the quotes removed.

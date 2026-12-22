@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
       "MAPPING": "List of mapping IDs to apply to this target.",
+      "RENAME": "Rename rules run one after another in list order. Each rule replaces the text matched by its regular expression in the chosen field. The replacement can use capture groups such as $1. Template placeholders such as !NAME! are resolved before the rule runs.",
       "NAME": "Human readable name for this entry. Used for selective processing via -t CLI arg.",
       "USE_MEMORY_CACHE": "If enabled, the playlist is cached in RAM to reduce disk overhead (increases memory usage).",
       "WATCH": "List of group patterns to monitor. Each pattern is a regular expression matched against the group name (e.g. ^Sport.* or (?i)event). Each entry reports channel changes, new groups and/or removed groups. Notifications are sent via configured messaging."
@@ -488,6 +489,7 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
+      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input, 0 downloads on every update.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
       "URL": "The URL of the XMLTV EPG file."
@@ -797,6 +799,7 @@
       "SERVER": "Target proxy server address or definition.",
       "STATUS": "The active or disabled state of the user proxy credential.",
       "TOKEN": "Unique API token that can be used instead of username/password.",
+      "EXP_DATE_FROM_INPUTS": "Players show the expiry of the provider accounts behind the target: the earliest date over its inputs, each counted with its longest valid account. It only changes what is shown and never extends the user's own expiration date.",
       "UI_ENABLED": "If true, this user can log into the simplified WebUI bouquet editor (default true).",
       "PLAYER_API_ENABLED": "Enables or disables Player API access (/api/v1/me/*, MCP player tools) for this user. If unset, inherits from plan or follows Web UI access (ui_enabled).",
       "PRIORITY": "Connection priority assigned to this user proxy context. Default = 0, lowest priority = 127, highest priority = -128.",
@@ -937,7 +940,11 @@
       "FILTER": "Global filter expression applied to the target before creating explicit outputs.",
       "FORCE_REDIRECT": "Forces streams directly to the proxy or the provider instead of resolving individually.",
       "PROCESSING_ORDER": "Determines the priority or the sequence in which target channels are matched and listed.",
-      "FAILOVER_GROUPS_LINK": "Opens the failover groups management view prefiltered to channels belonging to this target."
+      "FAILOVER_GROUPS_LINK": "Opens the failover groups management view prefiltered to channels belonging to this target.",
+      "RENAME_FIELD": "The field this rule rewrites. Only fields that rename can change are offered for new rules; an existing rule with another field stays visible.",
+      "RENAME_PATTERN": "Regular expression matched against the current field value. It may contain template placeholders such as !NAME!. An empty or invalid pattern cannot be saved.",
+      "RENAME_NEW_NAME": "Replacement text for the matched text. Capture groups from the pattern can be referenced as $1, $2 and so on.",
+      "RENAME_SAMPLE_TEXT": "Type text here to preview how the rules for the chosen field rewrite it."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Telegram Bot API token. Obtain this from @BotFather.",
@@ -1325,8 +1332,8 @@
     "COLLAPSE_ALIASES": "Collapse aliases of {name}",
     "EXPAND_ALIASES": "Expand aliases of {name}",
     "CATEGORY_FILTER": "Whitelist / Blacklist",
-    "CATEGORY_ORDER": "Category order (Xtream)",
-    "CATEGORY_ORDER_HINT": "Applies to the Xtream category lists. Players that sort by these lists show your order; M3U playlists keep the provider order.",
+    "CATEGORY_ORDER": "Category order",
+    "CATEGORY_ORDER_HINT": "Applies to the Xtream category lists and the M3U playlist. Players that sort by the Xtream lists show your order; the M3U playlist follows your order for its groups.",
     "CATEGORY_ORDER_PROVIDER": "Provider order",
     "CATEGORY_ORDER_ASC": "A-Z",
     "CATEGORY_ORDER_DESC": "Z-A",
@@ -1606,6 +1613,7 @@
     "EXPLORER_VIRTUAL_GROUP_EDITED": "Edited",
     "EXPLORER_VIRTUAL_GROUP_WITHOUT_EPG": "Without EPG",
     "EXPORT_STYLE": "Export Style",
+    "EXP_DATE_FROM_INPUTS": "Expiry from Inputs",
     "EXP_DATE": "Exp. date",
     "EXTENDED_ATTRIBUTES": "Extended Attributes",
     "EXTENSIONS": "Extensions",
@@ -2208,6 +2216,13 @@
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
     "RENAME_SETTINGS": "Rename Settings",
+    "ADD_RENAME_RULE": "Add rename rule",
+    "EDIT_RENAME_RULE": "Edit rename rule",
+    "SAMPLE_TEXT": "Sample text",
+    "SAMPLE_RESULT": "Result",
+    "UNKNOWN_MAPPING": "unknown",
+    "RENAME_PATTERN_EMPTY": "The pattern must not be empty.",
+    "RENAME_PATTERN_INVALID": "Invalid pattern:",
     "REPEAT_PASSWORD": "Repeat Password",
     "RESOLVE": "Resolve",
     "RESOLVE_SERIES": "Resolve Series",

@@ -124,6 +124,8 @@ tuliprox-hls = { workspace = true, features = ["test-support"] }
 tuliprox-btree = { workspace = true, features = ["test-support"] }
 # HLS tests assert on the segment render/finalize counters.
 tuliprox-mpegts = { workspace = true, features = ["test-support"] }
+# Radio tests start a script in place of ffmpeg.
+tuliprox-channels = { workspace = true, features = ["test-support"] }
 # API tests build a GeoIp that answers a fixed country.
 tuliprox-repository = { workspace = true, features = ["test-support"] }
 # Failover group selection tests seed pending provider releases.

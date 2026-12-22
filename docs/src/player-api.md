@@ -964,6 +964,9 @@ curl -s "$BASE_URL/api/v1/user/playlist/bouquet" -H "Authorization: Bearer $TOKE
   "xtream_order": {
     "live": { "mode": "custom", "names": ["Sports", "News"] },
     "vod": { "mode": "asc" }
+  },
+  "m3u_order": {
+    "live": { "mode": "asc" }
   }
 }
 ```
@@ -983,9 +986,11 @@ For `m3u` only `live` is used: it holds the groups of all item types.
 
 `xtream_order` sets the order of the Xtream category lists per cluster: `{"mode":"asc"}` (A-Z),
 `{"mode":"desc"}` (Z-A), or `{"mode":"custom","names":[...]}` (listed categories first, other categories after them
-in provider order). A missing cluster keeps the provider order. On POST an omitted `xtream_order` keeps the stored
-order and `{}` removes it. Only clients that order by `get_live_categories`, `get_vod_categories`, and
-`get_series_categories` follow it; M3U playlists and stream lists keep the provider order.
+in provider order). `m3u_order` has the same shape and sorts the user's M3U playlist by group. Only its `live` entry is
+used, for the groups of all item types. A missing cluster keeps the provider order. On POST an omitted `xtream_order` or `m3u_order` keeps the
+stored order and `{}` removes it. Only clients that order by `get_live_categories`, `get_vod_categories`, and
+`get_series_categories` follow `xtream_order`; the M3U text playlist follows `m3u_order`, while the HDHomeRun
+lineup and stream lists keep the provider order.
 
 The route answers `200` on success, `403` when the user or target is not resolvable or the user is denied, and `500`
 when the bouquet cannot be written. A GET answers `500` when a stored bouquet or order file cannot be read. A GET that cannot resolve the user

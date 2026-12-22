@@ -375,6 +375,11 @@ async fn delete_config_api_proxy_user(
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
+            // The category order files live in the user storage directory, which the
+            // delete flow otherwise leaves behind; a recreated user must not inherit them.
+            if let Err(err) = tuliprox_repository::delete_user_category_orders(&app_state.app_config, &username).await {
+                error!("Failed to delete category orders of user {username}: {err}");
+            }
 
             let config = app_state.app_config.config.load();
             let rule_repo =
@@ -996,7 +1001,7 @@ mod tests {
             .collect();
         assert!(retired.is_empty(), "nothing was moved aside by the delete: {retired:?}");
         let snapshots = app_state.subsonic_users.disk_snapshots().await;
-        assert!(snapshots.iter().all(|(name, _)| name != "bob"), "no bob state lists after the delete");
+        assert!(snapshots.iter().all(|listing| listing.username != "bob"), "no bob state lists after the delete");
         Ok(())
     }
 

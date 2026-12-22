@@ -83,6 +83,7 @@ async fn m3u_api(
                 TargetType::M3u,
                 XtreamCluster::Live,
             ));
+            files.extend(list_etag::category_order_file(&app_state.app_config, &user.username, TargetType::M3u));
             let ctx = list_etag::ListFingerprint {
                 endpoint: "m3u",
                 action: "",
@@ -3173,6 +3174,27 @@ mod tests {
         .await
         .into_response();
         assert_eq!(posted.status(), StatusCode::OK);
+
+        let order_file = crate::api::endpoints::list_etag::category_order_file(
+            &app_state.app_config,
+            "alice",
+            shared::model::TargetType::M3u,
+        )
+        .expect("path");
+        std::fs::create_dir_all(order_file.parent().expect("user dir")).expect("user dir");
+        std::fs::write(&order_file, "{}").expect("order file");
+        let file = std::fs::File::options().write(true).open(&order_file).expect("open for times");
+        file.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3600)))
+            .expect("set times");
+        let reordered = m3u_api_get(
+            fingerprint(),
+            with_etag(Some(&etag)),
+            axum::extract::Query(request()),
+            axum::extract::State(Arc::clone(&app_state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(reordered.status(), StatusCode::OK, "a new category order is a new list");
 
         write_db(&database, "Channel Two");
         let changed = m3u_api_get(

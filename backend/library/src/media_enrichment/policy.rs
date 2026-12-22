@@ -15,15 +15,9 @@ impl MissingFactEnrichmentPolicy {
         self
     }
 
-    /// Returns true when at least one supported fact family is missing and the policy is enabled.
-    pub fn should_resolve_missing_facts(
-        &self,
-        missing_tmdb_id: bool,
-        missing_release_date: bool,
-        missing_tmdb_rating: bool,
-    ) -> bool {
-        (self.missing_facts_enabled && (missing_tmdb_id || missing_release_date))
-            || (self.tmdb_rating_enabled && missing_tmdb_rating)
+    /// Returns true when a fact is missing that the policy fills. `missing_fact` stands for id, release date or genre.
+    pub fn should_resolve_missing_facts(&self, missing_fact: bool, missing_tmdb_rating: bool) -> bool {
+        (self.missing_facts_enabled && missing_fact) || (self.tmdb_rating_enabled && missing_tmdb_rating)
     }
 
     /// Returns true when the local parsed-title supplier may contribute temporal facts.
@@ -31,14 +25,9 @@ impl MissingFactEnrichmentPolicy {
         self.missing_facts_enabled && missing_release_date
     }
 
-    /// Returns true when the TMDB supplier may contribute identity, temporal, or rating facts.
-    pub fn should_try_tmdb_supplier(
-        &self,
-        missing_tmdb_id: bool,
-        missing_release_date: bool,
-        missing_tmdb_rating: bool,
-    ) -> bool {
-        self.should_resolve_missing_facts(missing_tmdb_id, missing_release_date, missing_tmdb_rating)
+    /// Returns true when the TMDB supplier may contribute identity, temporal, genre, or rating facts.
+    pub fn should_try_tmdb_supplier(&self, missing_fact: bool, missing_tmdb_rating: bool) -> bool {
+        self.should_resolve_missing_facts(missing_fact, missing_tmdb_rating)
     }
 
     /// Returns whether calls to the TMDB supplier are allowed by the policy.
@@ -53,29 +42,27 @@ mod tests {
     fn disables_missing_fact_resolution_when_policy_is_off() {
         let policy = MissingFactEnrichmentPolicy::fill_missing(false);
 
-        assert!(!policy.should_resolve_missing_facts(true, true, true));
+        assert!(!policy.should_resolve_missing_facts(true, true));
         assert!(!policy.should_try_parsed_title_supplier(true));
-        assert!(!policy.should_try_tmdb_supplier(true, true, true));
+        assert!(!policy.should_try_tmdb_supplier(true, true));
     }
 
     #[test]
     fn allows_suppliers_only_for_missing_fact_families() {
         let policy = MissingFactEnrichmentPolicy::fill_missing(true);
 
-        assert!(policy.should_resolve_missing_facts(true, false, false));
-        assert!(policy.should_resolve_missing_facts(false, true, false));
-        assert!(!policy.should_resolve_missing_facts(false, false, true));
+        assert!(policy.should_resolve_missing_facts(true, false));
+        assert!(!policy.should_resolve_missing_facts(false, true));
         assert!(policy.should_try_parsed_title_supplier(true));
         assert!(!policy.should_try_parsed_title_supplier(false));
-        assert!(policy.should_try_tmdb_supplier(true, false, false));
-        assert!(policy.should_try_tmdb_supplier(false, true, false));
-        assert!(!policy.should_try_tmdb_supplier(false, false, true));
+        assert!(policy.should_try_tmdb_supplier(true, false));
+        assert!(!policy.should_try_tmdb_supplier(false, true));
 
         let with_rating = MissingFactEnrichmentPolicy::fill_missing(false).with_tmdb_rating(true);
-        assert!(with_rating.should_resolve_missing_facts(false, false, true));
-        assert!(!with_rating.should_resolve_missing_facts(true, true, false));
+        assert!(with_rating.should_resolve_missing_facts(false, true));
+        assert!(!with_rating.should_resolve_missing_facts(true, false));
         assert!(!with_rating.should_try_parsed_title_supplier(true));
-        assert!(with_rating.should_try_tmdb_supplier(false, false, true));
-        assert!(!with_rating.should_try_tmdb_supplier(false, false, false));
+        assert!(with_rating.should_try_tmdb_supplier(false, true));
+        assert!(!with_rating.should_try_tmdb_supplier(false, false));
     }
 }

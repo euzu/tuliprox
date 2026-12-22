@@ -281,8 +281,7 @@ fn search_ignores_accents_and_empty_query_pages_everything() {
 
 #[test]
 fn restricted_album_search_sorts_by_view_album_name() {
-    use super::VisibleSets;
-    use std::collections::HashSet;
+    use super::{PositionSet, VisibleSets};
     let entries =
         vec![track("/lib/a/01.mp3", "One", "Artist A", "Alpha"), track("/lib/b/01.mp3", "Two", "Artist B", "Beta")];
     let index = build(&entries, &[scan_dir("/lib")]);
@@ -294,9 +293,9 @@ fn restricted_album_search_sorts_by_view_album_name() {
     view_names[alpha] = Arc::from("Zeta");
     view_names[beta] = Arc::from("Gamma");
     let visible = VisibleSets {
-        tracks: &HashSet::from([0, 1]),
-        albums: &HashSet::from([alpha, beta]),
-        artists: &HashSet::from([0, 1]),
+        tracks: &PositionSet::from([0, 1]),
+        albums: &PositionSet::from([alpha, beta]),
+        artists: &PositionSet::from([0, 1]),
         album_search: None,
         track_search: None,
         album_names: Some(&view_names),
@@ -327,8 +326,7 @@ fn restricted_album_search_sorts_by_view_album_name() {
 
 #[test]
 fn search3_filtered_folder_filter_uses_visible_tracks_only() {
-    use super::VisibleSets;
-    use std::collections::HashSet;
+    use super::{PositionSet, VisibleSets};
     let entries =
         vec![track("/one/A/01.mp3", "One", "Artist", "Hits"), track("/two/A/01.mp3", "Two", "Artist", "Hits")];
     let index = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
@@ -337,9 +335,9 @@ fn search3_filtered_folder_filter_uses_visible_tracks_only() {
     let folder_one_track =
         index.tracks().iter().position(|track| track.path.as_ref() == "/one/A/01.mp3").expect("folder one track");
     let visible = VisibleSets {
-        tracks: &HashSet::from([folder_one_track]),
-        albums: &HashSet::from([0]),
-        artists: &HashSet::from([0]),
+        tracks: &PositionSet::from([folder_one_track]),
+        albums: &PositionSet::from([0]),
+        artists: &PositionSet::from([0]),
         album_search: None,
         track_search: None,
         album_names: None,
@@ -364,7 +362,7 @@ fn search3_filtered_folder_filter_uses_visible_tracks_only() {
 
 #[test]
 fn album_list_filtered_folder_filter_uses_visible_tracks_only() {
-    use std::collections::HashSet;
+    use super::PositionSet;
     let entries =
         vec![track("/one/A/01.mp3", "One", "Artist", "Hits"), track("/two/A/01.mp3", "Two", "Artist", "Hits")];
     let index = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
@@ -381,10 +379,10 @@ fn album_list_filtered_folder_filter_uses_visible_tracks_only() {
         genre: None,
         seed: 0,
     };
-    let albums = index.album_list_filtered(query, Some(&HashSet::from([folder_one_track])));
+    let albums = index.album_list_filtered(query, Some(&PositionSet::from([folder_one_track])));
     assert_eq!(albums.len(), 0);
     let query = AlbumListQuery { music_folder_id: Some(1), ..query };
-    let albums = index.album_list_filtered(query, Some(&HashSet::from([folder_one_track])));
+    let albums = index.album_list_filtered(query, Some(&PositionSet::from([folder_one_track])));
     assert_eq!(albums.len(), 1);
 }
 
@@ -1800,4 +1798,26 @@ fn unknown_artist_never_receives_deezer_artist_cover() {
     let index = MusicIndex::build_with_deezer(&entries, &[scan_dir("/lib")], ARTICLES, &deezer);
     let unknown = artist_named(&index, UNKNOWN_ARTIST);
     assert_eq!(unknown.cover, None);
+}
+
+#[test]
+fn view_search_texts_share_the_index_texts_of_fully_visible_entries() {
+    let entries =
+        vec![track("/lib/a/01.mp3", "One", "Artist A", "Alpha"), track("/lib/b/01.mp3", "Two", "Artist B", "Beta")];
+    let index = build(&entries, &[scan_dir("/lib")]);
+    let mut albums: Vec<Option<super::MusicAlbum>> = index.albums().iter().cloned().map(Some).collect();
+    let visible = super::PositionSet::from([0, 1]);
+
+    let texts = super::view_track_search_texts(&index, &albums, &visible);
+    assert!(texts.iter().zip(&index.track_search).all(|(view, global)| Arc::ptr_eq(view, global)));
+    let texts = super::view_album_search_texts(&index, &albums);
+    assert!(texts.iter().zip(&index.album_search).all(|(view, global)| Arc::ptr_eq(view, global)));
+
+    let renamed = index.tracks()[0].album_id;
+    if let Some(album) = &mut albums[renamed] {
+        album.name = Arc::from("Gamma");
+    }
+    let texts = super::view_track_search_texts(&index, &albums, &super::PositionSet::from([0]));
+    assert!(texts[0].contains("gamma"));
+    assert_eq!(texts[1].as_ref(), "");
 }

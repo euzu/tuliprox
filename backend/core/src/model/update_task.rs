@@ -7,24 +7,26 @@
 use shared::{create_bitset, model::PlaylistItemType};
 use std::sync::Arc;
 
-create_bitset!(u8, ResolveReason, Info, Tmdb, Date, Probe, MissingDetails, TmdbRating);
+create_bitset!(u8, ResolveReason, Info, Tmdb, Date, Probe, MissingDetails, TmdbRating, Genre);
 
 impl ResolveReasonSet {
-    /// Returns `true` when any `TMDB`-backed reason (`Tmdb`, `Date`, or `TmdbRating`) is set.
+    /// Returns `true` when any `TMDB`-backed reason (`Tmdb`, `Date`, `TmdbRating`, or `Genre`) is set.
     #[inline]
     #[must_use]
     pub fn has_tmdb_reason(self) -> bool {
         self.contains(ResolveReason::Tmdb)
             || self.contains(ResolveReason::Date)
             || self.contains(ResolveReason::TmdbRating)
+            || self.contains(ResolveReason::Genre)
     }
 
-    /// Clears all `TMDB`-backed reasons (`Tmdb`, `Date`, `TmdbRating`).
+    /// Clears all `TMDB`-backed reasons (`Tmdb`, `Date`, `TmdbRating`, `Genre`).
     #[inline]
     pub fn unset_tmdb_reasons(&mut self) {
         self.unset(ResolveReason::Tmdb);
         self.unset(ResolveReason::Date);
         self.unset(ResolveReason::TmdbRating);
+        self.unset(ResolveReason::Genre);
     }
 }
 

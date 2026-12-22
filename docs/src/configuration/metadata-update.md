@@ -8,7 +8,7 @@ Tuliprox utilizes three distinct mechanisms to ensure perfect library quality (e
 compatibility):
 
 1. **Resolve (Xtream API):** Fetching missing VOD details (Cast, Director, Plot) directly from the provider's API.
-2. **TMDB:** Supplementing missing Release Years and high-resolution Covers/Backdrops via The Movie Database.
+2. **TMDB:** Supplementing missing Genres, Release Years and high-resolution Covers/Backdrops via The Movie Database.
 3. **Probe (FFprobe):** Physically opening the stream to analyze the exact A/V codecs (HEVC, H264) and resolution.
 
 ## Top-level entries
