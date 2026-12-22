@@ -308,6 +308,144 @@
     }
   }
 
+  .tp__channel-order-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    min-height: 0;
+    flex: 1 1 auto;
+
+    .tp__channel-order-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--gap-small);
+      flex-wrap: wrap;
+
+      h2 {
+        margin: 0;
+        font-size: var(--font-size-md);
+        color: var(--theme-brand-text);
+      }
+    }
+
+    .tp__channel-order-search {
+      flex: 0 1 16rem;
+      min-width: 10rem;
+    }
+
+    .tp__channel-order-toolbar {
+      display: flex;
+      align-items: flex-end;
+      gap: var(--gap-small);
+      flex-wrap: wrap;
+      padding: var(--padding-mini) var(--padding-small);
+      background: var(--theme-brand-surface-soft);
+      border: 1px solid var(--theme-brand-border);
+      border-radius: var(--border-radius);
+
+      .tp__selection-count {
+        align-self: center;
+      }
+
+      .tp__input {
+        flex: 0 1 10rem;
+        width: 10rem;
+      }
+    }
+
+    .tp__channel-order-drag-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--gap-micro);
+
+      .tp__explorer-drag-handle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1.15rem;
+        height: 1.15rem;
+        flex-shrink: 0;
+        touch-action: none;
+        cursor: grab;
+        color: var(--theme-brand-explorer-text-secondary);
+        fill: currentColor;
+
+        &:active {
+          cursor: grabbing;
+        }
+
+        * {
+          cursor: inherit;
+        }
+      }
+    }
+
+    .tp__channel-order-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 1.15rem;
+      height: 1.15rem;
+      padding: 0 var(--padding-micro);
+      border-radius: 999px;
+      border: 1px solid var(--theme-brand-warning);
+      background: var(--theme-brand-warning-background);
+      color: var(--theme-brand-warning-strong);
+      font-size: var(--font-size-xs);
+      line-height: 1;
+    }
+
+    .tp__channel-order-row--dimmed {
+      opacity: 0.45;
+    }
+
+    .tp__channel-order-name {
+      color: var(--theme-brand-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tp__channel-order-position {
+      color: var(--theme-brand-explorer-text-secondary);
+      font-size: var(--font-size-sm);
+    }
+
+    .tp__channel-order-input {
+      color: var(--theme-brand-explorer-text-secondary);
+      font-size: var(--font-size-sm);
+    }
+
+    .tp__channel-order-unsavable {
+      color: var(--theme-brand-warning-strong);
+      font-size: var(--font-size-xs);
+    }
+
+    .tp__channel-order-footer {
+      position: sticky;
+      // Reaches over the padding of the scroll container, where rows would show below the footer.
+      bottom: calc(-1 * var(--padding-default));
+      z-index: 1;
+      // The surface color is translucent; the page color below hides the rows that scroll past.
+      background: linear-gradient(var(--theme-brand-surface-soft), var(--theme-brand-surface-soft)) var(--background-color);
+      border-top: 1px solid var(--theme-brand-border);
+      padding: var(--padding-mini) var(--padding-small);
+      margin-top: auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--gap-small);
+
+      .tp__dialog__toolbar-left,
+      .tp__dialog__toolbar-right {
+        display: flex;
+        align-items: center;
+        gap: var(--gap-small);
+      }
+    }
+  }
+
   .main {
     flex: 1 1 0;
     min-width: 0;

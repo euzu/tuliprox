@@ -9,7 +9,11 @@
   base and the Xtream view alike; unlisted channels keep the order the sort rules produced. Saving keeps entries of
   channels that are missing from the current playlist behind the entry they followed before, a concurrent change
   answers `409`, duplicate entries `422`, and an unreadable file is logged and ignored for one update instead of
-  failing it. See [Playlist Item Overrides](docs/src/configuration/playlist-overrides.md#125-group-order) and
+  failing it. In the Playlist Explorer, **Sort channels** opens the reorder view of the selected live group of a
+  target: drag and drop single or multiple selected channels, move to the top, the bottom or a position from the
+  row menu or the selection toolbar, reset the saved order, and a note naming how many channels cannot be saved
+  because their id is missing or duplicated. See
+  [Playlist Item Overrides](docs/src/configuration/playlist-overrides.md#125-group-order) and
   [source.yml sort](docs/src/configuration/source.md#325-sort).
 
 - **Provider expiry in the account info of a user.** With `exp_date_from_inputs: true` on a user, players show the

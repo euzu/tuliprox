@@ -712,6 +712,19 @@ revision from the last `GET`) and answers the merged stored order with the new r
 `404`, a stale `base_revision` or an unreadable file `409` (with the current revision), and invalid entries `422`
 with field errors.
 
+In a target view, users with the `playlist.write` permission get a **Sort channels** button in the Explorer toolbar
+when one live group is selected. It opens a reorder view of that group: channels of the saved order come first, then
+the rest in their current order. One channel or several selected channels (checkbox per row, checkbox for the visible
+page, Shift-select for a range) move together by drag and drop or by keyboard (grab with Space, move with the arrow
+keys, Escape cancels). The row menu and the selection toolbar also offer move to top, move to bottom and move to a
+position, which covers long distances and other pages; the table is paged and the drag works within the page. A
+search field only filters the visible rows (dragging is off while a filter is active; the menu moves still work).
+**Reset order** removes the saved order of the group after a confirmation. Groups with more than 10000 channels show
+a notice and cannot be reordered here. Channels without a stable id, or whose id occurs twice in the group, are
+shown but are left out of the save; a note names how many. Saving takes effect with the next playlist update. If the
+order changed on the server meanwhile, saving answers `409`: the view reloads the saved order, keeps your draft and
+tells you, so you can save again.
+
 ### 12.6 Bulk tools: numbering, rewriting, EPG match and hiding
 
 The bulk edit panel carries five tools over the current selection. Every tool writes ordinary per-item

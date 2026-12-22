@@ -1,4 +1,4 @@
-use super::{Table, TableDefinition};
+use super::{Table, TableDefinition, TableRowReorder};
 use crate::{app::components::AppIcon, i18n::use_translation};
 use shared::model::SortOrder;
 use std::rc::Rc;
@@ -95,6 +95,9 @@ pub struct PagedTableProps<T: PartialEq + Clone + 'static> {
     /// Controlled sort state (see `Table`).
     #[prop_or_default]
     pub controlled_sort: Option<Option<(usize, SortOrder)>>,
+    /// Enables pointer and keyboard row reordering on the page rows when provided (see `Table`).
+    #[prop_or_default]
+    pub row_reorder: Option<TableRowReorder>,
 }
 
 #[component]
@@ -113,6 +116,7 @@ pub fn PagedTable<T: PartialEq + Clone + 'static>(props: &PagedTableProps<T>) ->
         on_row_dblclick,
         selected_row_key,
         controlled_sort,
+        row_reorder,
     } = props.clone();
 
     let translate = use_translation();
@@ -165,7 +169,7 @@ pub fn PagedTable<T: PartialEq + Clone + 'static>(props: &PagedTableProps<T>) ->
 
     html! {
         <div class="tp__paged-table">
-            <Table<T> {definition} {on_row_click} {on_row_dblclick} {selected_row_key} {controlled_sort} />
+            <Table<T> {definition} {on_row_click} {on_row_dblclick} {selected_row_key} {controlled_sort} {row_reorder} />
             if total_items > 0 {
                 <div class="tp__paged-table__controls">
                     <div class="tp__paged-table__paging-info">
