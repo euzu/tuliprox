@@ -294,16 +294,18 @@ async fn live_categories_answer_304_and_a_category_order_change_answers_200() {
     assert_ne!(etag_of(&after_order), etag);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn the_304_answer_does_not_open_the_database() {
-    use std::os::unix::fs::PermissionsExt;
+async fn the_304_answer_does_not_read_the_database() {
     let env = env();
     let first = call(&env, crate::model::XC_ACTION_GET_LIVE_STREAMS, "alice", "pass", None, None, true).await;
     let etag = etag_of(&first);
-    std::fs::set_permissions(&env.live_db, std::fs::Permissions::from_mode(0o000)).expect("block db");
+    // Broken content under the old stamps: only an answer built from the database would notice it.
+    let metadata = std::fs::metadata(&env.live_db).expect("metadata");
+    let length = usize::try_from(metadata.len()).expect("length");
+    std::fs::write(&env.live_db, vec![0xFF_u8; length]).expect("break db");
+    let file = std::fs::File::options().write(true).open(&env.live_db).expect("open db");
+    file.set_modified(metadata.modified().expect("mtime")).expect("restore mtime");
     let second = call(&env, crate::model::XC_ACTION_GET_LIVE_STREAMS, "alice", "pass", None, Some(&etag), true).await;
-    std::fs::set_permissions(&env.live_db, std::fs::Permissions::from_mode(0o644)).expect("restore db");
     assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(response_body_text(second).await.expect("body text"), "");
 }

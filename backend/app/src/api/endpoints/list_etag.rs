@@ -122,7 +122,7 @@ fn feed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 fn feed_str(hasher: &mut blake3::Hasher, text: &str) { feed(hasher, text.as_bytes()); }
 
 /// The weak tag of one list, or `None` when no tag may be sent: the primary
-/// file is missing, a file changed just now, or a stamp cannot be read.
+/// file is missing, a file changed just now, or a file cannot be read.
 /// Take the fingerprint before the first read of the content it describes.
 pub(crate) async fn fingerprint(
     request: &ListRequest<'_>,
@@ -156,7 +156,7 @@ async fn fingerprint_at(
     let mut primary_seen = false;
     for path in files {
         feed_str(&mut hasher, &path.to_string_lossy());
-        match tokio::fs::metadata(path).await {
+        match readable_metadata(path).await {
             Ok(metadata) => {
                 if path == primary {
                     primary_seen = true;
@@ -175,6 +175,18 @@ async fn fingerprint_at(
     }
     primary_seen.then(|| format!("W/\"{}\"", hasher.finalize().to_hex()))
 }
+
+/// The metadata of a file that can be opened. A list built while one of its files is unreadable is a fallback,
+/// and the stamps stay the same once the file can be read again, so such a list must not get a tag.
+#[cfg(not(windows))]
+async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::File::open(path)?.metadata()).await?
+}
+
+/// On Windows an open handle would make a concurrent replacement of the file fail, so the file is not opened.
+#[cfg(windows)]
+async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> { tokio::fs::metadata(path).await }
 
 /// Feeds the modification time in nanoseconds into the hash. A file changed
 /// less than the recent window ago (or in the future) refuses the tag.
@@ -363,6 +375,26 @@ mod tests {
         let changed =
             fingerprint_at(0, &ctx, &files, &database, modified_again + Duration::from_secs(60)).await.expect("tag");
         assert_ne!(first, changed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_file_gets_no_tag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("live.db");
+        let bouquet = dir.path().join("bouquet.json");
+        std::fs::write(&database, "one").expect("write db");
+        std::fs::write(&bouquet, "[]").expect("write bouquet");
+        std::fs::set_permissions(&bouquet, std::fs::Permissions::from_mode(0o000)).expect("permissions");
+        if std::fs::File::open(&bouquet).is_ok() {
+            return; // Root reads every file.
+        }
+        let files = [database.clone(), bouquet];
+
+        let later = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(fingerprint_at(0, &test_fingerprint(), &files, &database, later).await, None);
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 - **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.
+  A changed template also takes effect in the target filters that use it.
 - **Mapper syntax errors carry a position.** The shared mapper parser now has a detailed variant that reports the
   line and column in the typed script text when one exists.
 

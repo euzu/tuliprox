@@ -257,6 +257,11 @@ impl ConfigFile {
 
     pub(crate) async fn load_mapping(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
         let prepared_templates = Self::load_prepared_global_templates(app_state).await?;
+        // A mapping file can define templates that the filters of the sources use. Those filters are compiled when
+        // the sources load, so they have to be loaded again as soon as templates exist or existed before.
+        if prepared_templates.is_some() || app_state.app_config.sources.load().templates.is_some() {
+            return Self::load_sources(app_state).await;
+        }
         Self::load_mapping_with_templates(app_state, prepared_templates.as_deref())?;
         Self::apply_user_filter_templates(app_state, prepared_templates)
     }

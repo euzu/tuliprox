@@ -669,6 +669,7 @@ mod tests {
     struct Setup {
         dir: tempfile::TempDir,
         router: Router<()>,
+        app_state: Arc<AppState>,
     }
 
     impl Setup {
@@ -720,7 +721,7 @@ mod tests {
         paths.template_file_path = Some(template_path.to_string_lossy().into_owned());
         app_state.app_config.paths.store(Arc::new(paths));
         let router = v1_api_mapping_files_register(Router::new()).with_state(Arc::clone(&app_state));
-        Setup { dir, router }
+        Setup { dir, router, app_state }
     }
 
     async fn call(
@@ -1082,6 +1083,33 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert!(body.contains("too large"), "unexpected body: {body}");
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn put_changing_an_inline_template_updates_the_target_filters_that_use_it() {
+        let sources = "inputs:\n  - name: feed\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - feed\n    targets:\n      - name: Main\n        filter: 'Group ~ \"!KEEP!\"'\n        output:\n          - type: m3u\n";
+        let with_template = |value: &str| {
+            format!("mappings:\n  templates:\n    - name: KEEP\n      value: '{value}'\n  mapping:\n    - id: sports\n")
+        };
+        let before = with_template("Sports");
+        let setup = setup(&[("a.yml", before.as_str())], sources, false);
+        ConfigFile::load_sources(&setup.app_state).await.expect("load sources");
+        let filter = || {
+            let sources = setup.app_state.app_config.sources.load();
+            format!("{:?}", sources.sources[0].targets[0].filter)
+        };
+        assert!(filter().contains("Sports"), "{}", filter());
+
+        let (status, body) = call(
+            setup.router.clone(),
+            Method::PUT,
+            "/config/mapping-files/a.yml",
+            Some(save_body(&with_template("News"), &hash_of_text(&before))),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(filter().contains("News") && !filter().contains("Sports"), "{}", filter());
     }
 
     #[tokio::test]

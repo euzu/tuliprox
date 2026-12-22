@@ -419,47 +419,37 @@ async fn serve_epg(
     });
 
     let (mut tx, rx) = tokio::io::duplex(8192);
-    tokio::spawn(async move {
+    let producer = tokio::spawn(async move {
         let icons =
             EpgIconOutput { options: &options, base_url: icon_base_url.as_deref(), catalogue: catalogue.as_ref() };
-        // Write the DOCTYPE verbatim; quick-xml escapes its quotes when written as text.
-        if let Err(err) = tx.write_all(XML_PREAMBLE.as_bytes()).await {
-            error!("EPG: Failed to write xml header {err}");
-            return;
+        let written: Result<(), String> = async {
+            // Write the DOCTYPE verbatim; quick-xml escapes its quotes when written as text.
+            tx.write_all(XML_PREAMBLE.as_bytes()).await.map_err(|err| format!("header write failed: {err}"))?;
+            tx.write_all(format!(r#"<tv generator-info-name="X" generator-info-url="{generator_info}">"#).as_bytes())
+                .await
+                .map_err(|err| format!("tv header write failed: {err}"))?;
+            let mut writer = Writer::new(&mut tx);
+            document::write_channels(&mut writer, headers, lowercase_display_names, &icons)
+                .await
+                .map_err(|err| format!("channel write failed: {err}"))?;
+            document::write_programmes(&mut writer, channels, &movies, &options.time_shift, &icons)
+                .await
+                .map_err(|err| format!("programme write failed: {err}"))?;
+            reader.await.map_err(|err| err.to_string()).flatten().map_err(|err| format!("read failed: {err}"))?;
+            tx.write_all(b"</tv>").await.map_err(|err| format!("tv close write failed: {err}"))?;
+            tx.shutdown().await.map_err(|err| format!("shutdown failed: {err}"))
         }
-        if let Err(err) = tx
-            .write_all(format!(r#"<tv generator-info-name="X" generator-info-url="{generator_info}">"#).as_bytes())
-            .await
-        {
-            error!("EPG: Failed to write xml tv header {err}");
-            return;
-        }
-
-        let mut writer = Writer::new(&mut tx);
-        if let Err(err) = document::write_channels(&mut writer, headers, lowercase_display_names, &icons).await {
-            error!("EPG channel write failed: {err}");
-            return;
-        }
-        if let Err(err) = document::write_programmes(&mut writer, channels, &movies, &options.time_shift, &icons).await
-        {
-            error!("EPG programme write failed: {err}");
-            return;
-        }
-        if let Err(err) = reader.await.map_err(|err| err.to_string()).flatten() {
-            error!("EPG read failed: {err}");
-            return;
-        }
-
-        if let Err(err) = tx.write_all(b"</tv>").await {
-            error!("EPG: Failed to write xml tv close {err}");
-        }
-
-        if let Err(e) = tx.shutdown().await {
-            error!("Failed to shutdown epg gzip encoder: {e}");
-        }
+        .await;
+        written.map_err(|err| {
+            error!("EPG {err}");
+            std::io::Error::other(err)
+        })
     });
 
-    let body_stream = ReaderStream::new(rx);
+    // A guide that breaks off ends the body with an error, so that no client keeps the part it got as complete.
+    let outcome = futures::stream::once(async move { producer.await.map_err(std::io::Error::other).flatten().err() })
+        .filter_map(|failure| failure.map(Err));
+    let body_stream = ReaderStream::new(rx).chain(outcome);
     let mut response = try_unwrap_body!(axum::response::Response::builder()
         .header(axum::http::header::CONTENT_TYPE, mime::TEXT_XML.to_string())
         .body(axum::body::Body::from_stream(coalesce_byte_stream(body_stream))));
@@ -1261,6 +1251,28 @@ mod tests {
         let body =
             axum::body::to_bytes(response.into_body(), 64 * 1024).await.expect("response body should be readable");
         String::from_utf8(body.to_vec()).expect("response body should be UTF-8")
+    }
+
+    #[tokio::test]
+    async fn a_guide_that_can_not_be_read_ends_the_body_with_an_error() {
+        let dir = tempdir().expect("temp dir");
+        let epg_path = dir.path().join("epg.db");
+        fs::write(&epg_path, "not a guide database").expect("write broken guide");
+        let app_state = create_test_app_state(Config::default());
+        let target = Arc::new(test_target_with_xtream_and_m3u());
+
+        let response = serve_epg(
+            &app_state,
+            TargetType::M3u,
+            &epg_path,
+            &ProxyUserCredentials::default(),
+            &target,
+            TargetType::M3u,
+            None,
+        )
+        .await;
+
+        assert!(axum::body::to_bytes(response.into_body(), 64 * 1024).await.is_err());
     }
 
     #[tokio::test]
