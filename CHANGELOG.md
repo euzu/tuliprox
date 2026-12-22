@@ -18,6 +18,9 @@
 - `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
 - Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
   their values.
+- Starting another channel or seeking right after closing a catch-up stream no longer waits for the old slot. When the
+  same player starts a new playback, a closed catch-up that was delivered as one body (not HLS) gives up its user
+  connection and its provider slot at once.
 
 - **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after
   the **Library** step, with the same fields as the Subsonic config page. Per-user scrobbling tokens and the

@@ -61,6 +61,7 @@ impl ActiveUserManager {
             binding_generation: 0,
             change_signal: SessionChangeSignal::new(params.change_wakes),
             media_started: Arc::new(AtomicBool::new(false)),
+            direct_archive: false,
             user_agent_stream_index: None,
             addr: *params.addr,
             client_ip: params.client_ip.to_string(),
@@ -192,6 +193,7 @@ impl ActiveUserManager {
                 }
                 session.ts = current_time_secs();
                 session.socket_bound = socket_bound;
+                session.direct_archive = false;
                 if !client_ip.is_empty() {
                     session.client_ip = client_ip.to_string();
                 }
@@ -464,6 +466,18 @@ impl ActiveUserManager {
             .iter()
             .find(|session| session.token == token)
             .map(|session| Arc::clone(&session.media_started))
+    }
+
+    /// Marks a catch-up session whose archive is delivered as one body.
+    pub async fn mark_direct_archive(&self, username: &str, token: &str) {
+        let mut users = self.write_connections().await;
+        if let Some(session) = users
+            .by_key
+            .get_mut(username)
+            .and_then(|data| data.sessions.iter_mut().find(|session| session.token == token))
+        {
+            session.direct_archive = true;
+        }
     }
 
     /// Session for target-scoped `virtual_id` and request token (used to recover leaked relative DVR segment paths).

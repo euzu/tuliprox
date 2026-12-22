@@ -208,6 +208,9 @@ pub struct UserSession {
     pub change_signal: SessionChangeSignal,
     /// Shared with the response body so media confirmation survives a released VOD lease.
     pub media_started: Arc<AtomicBool>,
+    /// The archive is delivered as one body, so a closed client connection means nobody is watching.
+    /// Stays false for HLS archives, which have no open connection between two segments.
+    pub direct_archive: bool,
     /// Stable suffix appended to upstream User-Agent headers for this playback session.
     pub user_agent_stream_index: Option<u64>,
     pub addr: SocketAddr,

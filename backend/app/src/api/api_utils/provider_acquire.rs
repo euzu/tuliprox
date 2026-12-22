@@ -1472,6 +1472,9 @@ pub(crate) async fn stream_response_with_provider_handle(
                             FailureClass::Capacity,
                         );
                     }
+                    if item_type == PlaylistItemType::Catchup {
+                        app_state.active_users.mark_direct_archive(&user.username, session_token).await;
+                    }
                 }
             }
 

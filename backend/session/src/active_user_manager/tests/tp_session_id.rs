@@ -1,7 +1,7 @@
 use super::{ActiveUserManager, CreateUserSessionParams, PlaybackLifecycle};
 use crate::ResolvedIdentity;
 use arc_swap::ArcSwapOption;
-use shared::model::UserConnectionPermission;
+use shared::{model::UserConnectionPermission, utils::current_time_secs};
 use std::{net::SocketAddr, sync::Arc};
 use tuliprox_core::model::{Config, Fingerprint, ProxyUserCredentials};
 use tuliprox_repository::GeoIp;
@@ -567,4 +567,84 @@ async fn peek_identity_records_no_binding() {
     let connections = manager.connections.read().await;
     let ids: Vec<&String> = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap().keys().collect();
     assert_eq!(ids, vec!["start-1"]);
+}
+
+const ARCHIVE_CLASSIC: &str = "catchup|198.51.100.1|agent-1|alice|42|timeshift/60/1";
+const ARCHIVE_ONE: &str = "catchup|tp:start-1|alice|42|timeshift/60/1";
+
+async fn closed_direct_archive(manager: &ActiveUserManager, token: &str) {
+    manager.create_user_session(params(&test_user(), &addr(), token, false)).await;
+    manager.mark_direct_archive(USERNAME, token).await;
+}
+
+#[tokio::test]
+async fn closed_archive_of_a_classic_client_survives_a_client_with_header_id() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(Some("start-2")), MASTER_TWO).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(session_tokens(&manager).await, vec![ARCHIVE_CLASSIC.to_string()]);
+
+    let ended = manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await;
+    assert_eq!(ended, vec![ARCHIVE_CLASSIC.to_string()]);
+    assert_eq!(session_tokens(&manager).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn header_less_request_ends_the_closed_archive_of_its_header_id_and_keeps_the_binding() {
+    let manager = test_manager();
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    closed_direct_archive(&manager, ARCHIVE_ONE).await;
+    // Watched for longer than a binding lives on its own.
+    *manager
+        .connections
+        .write()
+        .await
+        .tp_bindings
+        .get_mut(USERNAME)
+        .and_then(|by_key| by_key.get_mut(CLASSIC_KEY))
+        .and_then(|ids| ids.get_mut("start-1"))
+        .unwrap() = current_time_secs().saturating_sub(super::TP_BINDING_GRACE_SECS + 1);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+
+    let ended = manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), MASTER_ONE).await;
+
+    assert_eq!(ended, vec![ARCHIVE_ONE.to_string()]);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
+async fn reopened_archive_is_not_ended_by_a_parallel_request() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), ARCHIVE_CLASSIC).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(session_tokens(&manager).await, vec![ARCHIVE_CLASSIC.to_string()]);
+}
+
+#[tokio::test]
+async fn refreshed_session_is_no_direct_archive_until_marked_again() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+    manager.create_user_session(params(&test_user(), &addr(), ARCHIVE_CLASSIC, false)).await;
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        Vec::<String>::new()
+    );
+    manager.mark_direct_archive(USERNAME, ARCHIVE_CLASSIC).await;
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        vec![ARCHIVE_CLASSIC.to_string()]
+    );
 }
