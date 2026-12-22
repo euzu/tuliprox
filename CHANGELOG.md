@@ -7,9 +7,6 @@
   be previewed on sample text. The mapping page now picks IDs from the loaded mappings in order and keeps
   unknown IDs visible. See [source.md](docs/src/configuration/source.md).
 
-- **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
-  stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
-  credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of
 - **Music user state memory.** Per-user Subsonic state now unloads after five idle minutes (a sweep checks every
   60 seconds, flushing changed records first, and the next access reloads from disk), playlists store one header
   record plus one record per entry so edits and disk listings touch only headers and changed entries, the disk
