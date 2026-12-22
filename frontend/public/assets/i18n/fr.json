@@ -2733,7 +2733,7 @@
     "FAILOVER_GROUPS_HINT_REFRESH_PREVIEW": "Reconstruire l'aperçu des groupes à partir du brouillon actuel. Rien n'est écrit.",
     "FAILOVER_GROUPS_HINT_UNDO": "Annuler la dernière modification du brouillon.",
     "FAILOVER_GROUPS_HINT_DISCARD": "Ignorer toutes les modifications non enregistrées et revenir à l'état enregistré.",
-    "FAILOVER_GROUPS_HINT_SAVE": "Écrire les modifications dans le fichier de basculement. Si seuls l'ordre ou la politique ont changé, les nouveaux flux les utilisent immédiatement. L'entrée de la playlist (nom, logo, EPG) et toutes les autres modifications nécessitent une mise à jour de la playlist, à lancer avec Appliquer.",
+    "FAILOVER_GROUPS_HINT_SAVE": "Écrire les modifications dans le fichier de basculement. Si seuls l'ordre ou la politique ont changé, les nouveaux flux les utilisent immédiatement, ou dès qu'une mise à jour de la playlist en cours est terminée. L'entrée de la playlist (nom, logo, EPG), de nombreux groupes avec des règles et toutes les autres modifications nécessitent une mise à jour de la playlist, à lancer avec Appliquer.",
     "FAILOVER_GROUPS_HINT_SAVE_AND_APPLY": "Enregistrer les modifications et démarrer une mise à jour de playlist afin qu'elles apparaissent dans la playlist.",
     "FAILOVER_GROUPS_HINT_APPLY": "Démarrer une mise à jour de playlist (elle respecte le cache d'entrée) afin que les modifications enregistrées apparaissent dans la playlist.",
     "FAILOVER_GROUPS_UNDO": "Annuler",

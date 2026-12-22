@@ -28,7 +28,9 @@
   same player starts a new playback, a closed catch-up that was delivered as one body (not HLS) gives up its user
   connection and its provider slot at once.
 - Saving failover groups answers at once while a playlist update of the target is running. A new member order or policy
-  then takes effect as soon as the update is finished. The group editor redraws less when a large file is edited.
+  then takes effect as soon as the update is finished. Groups with dynamic member rules can still need a playlist
+  update, see [Hot reload](docs/src/configuration/failover-groups.md#hot-reload). The group editor redraws less when a
+  large file is edited.
 - The save button of the failover groups explains which changes apply at once and which need a playlist update.
 
 - **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after
