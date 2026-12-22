@@ -162,6 +162,7 @@ async fn hidden_candidates_are_numbered_against_the_view_before_the_persist_filt
         &mut chnos,
         &mut report,
         None,
+        None,
     )
     .await
     .expect("finalization succeeds");
@@ -179,6 +180,7 @@ async fn hidden_candidates_are_numbered_against_the_view_before_the_persist_filt
         PlaylistViewKind::Xtream,
         &mut xtream_chnos,
         &mut xtream_report,
+        None,
         None,
     )
     .await

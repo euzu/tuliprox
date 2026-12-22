@@ -1,7 +1,8 @@
 #![allow(clippy::wildcard_imports)]
 use super::{
     overrides::{
-        reapply_target_overrides_ext, regroup_moved_items, resolve_item_uuid, InputOverrideSet, TargetOverrideSet,
+        reapply_target_overrides_ext, regroup_moved_items, resolve_item_uuid, ChannelOrderSet, InputOverrideSet,
+        TargetOverrideSet,
     },
     *,
 };
@@ -597,6 +598,8 @@ pub(crate) struct PreparedTarget {
     pub(crate) catchup_loss: CatchupLossTracker,
     pub(crate) analytics_input: TargetAnalyticsInput,
     pub(crate) overrides: Arc<TargetOverrideSet>,
+    /// Saved channel order of the target; `None` for targets without one.
+    pub(crate) channel_order: Option<Arc<ChannelOrderSet>>,
 }
 
 async fn load_target_bouquet_filter<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -678,6 +681,8 @@ pub(crate) async fn prepare_playlist_for_target<
     let target_input_names: Vec<&str> = playlists.iter().map(|p| p.input.name.as_ref()).collect();
     let target_overrides =
         Arc::new(TargetOverrideSet::load_for_target(input_overrides, &ctx.config, target, &target_input_names).await);
+    let channel_order =
+        ChannelOrderSet::load_for_target(&ctx.config, &target.name, Arc::clone(&input_overrides.aliases)).await;
     let pipe = get_processing_pipe(target);
     let origins = playlists.iter().map(|fpl| fpl.input).collect::<Vec<_>>();
     let mut managed = reconcile_target_managed(
@@ -892,6 +897,7 @@ pub(crate) async fn prepare_playlist_for_target<
         catchup_loss,
         analytics_input,
         overrides: target_overrides,
+        channel_order,
     })
 }
 
@@ -1408,6 +1414,7 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
     chnos: &mut PluginChnos,
     report: &mut PluginRunReport,
     locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
+    channel_order: Option<&ChannelOrderSet>,
 ) -> Result<Vec<PlaylistGroup>, PluginAbort> {
     let view = view_kind.label();
     let mut playlist = flatten_groups(playlist);
@@ -1428,7 +1435,7 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
                     Some(plugin) => plugin_sort_keys(plugins, plugin.id(), &ctx, &playlist, report).await?,
                     None => None,
                 };
-                if sort_playlist(target, &mut playlist, keys.as_ref()) {
+                if sort_playlist(target, &mut playlist, keys.as_ref(), channel_order) {
                     step.tick(&finalization_step_label(view, "playlist sort"));
                     log_memory_snapshot(format!("target '{}' {view} after_playlist_sort", target.name).as_str());
                 }
@@ -1694,6 +1701,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
 ) -> (Result<(), Vec<TuliproxError>>, Vec<TuliproxError>) {
     let config = ctx.config.config.load_full();
     let target = &prepared.target;
+    let channel_order = prepared.channel_order;
     let mut new_playlist = prepared.playlist;
     let mut new_epg = prepared.epg;
     let hidden_eligible_items = prepared.hidden_eligible_items;
@@ -1813,6 +1821,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         &mut chnos,
         report,
         locked,
+        channel_order.as_deref(),
     )
     .await;
     let mut finalized_base = match finalized {
@@ -1833,6 +1842,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 &mut chnos,
                 report,
                 locked,
+                channel_order.as_deref(),
             )
             .await
             {
@@ -2797,6 +2807,7 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
         &mut PluginChnos::default(),
         &mut report,
         Some(&locked),
+        None,
     )
     .await
     .expect("no plugin to abort");

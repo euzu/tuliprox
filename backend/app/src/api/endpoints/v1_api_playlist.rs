@@ -56,6 +56,7 @@ mod epg_channel_candidate_tests;
 mod tests;
 
 mod analytics;
+mod channel_order;
 mod content;
 mod epg;
 pub(in crate::api::endpoints) mod epg_inspect;
@@ -99,6 +100,7 @@ use self::{
         playlist_analytics, playlist_analytics_catchup_loss_csv, playlist_analytics_catchup_without_epg_csv,
         playlist_analytics_unmapped_csv,
     },
+    channel_order::{playlist_channel_order, playlist_channel_order_save},
     content::{playlist_content, playlist_episode_item, playlist_series_info},
     epg::playlist_epg,
     epg_inspect::{get_target_epg_channel, query_target_epg_channels},

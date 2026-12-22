@@ -1,6 +1,6 @@
 use gloo_events::{EventListener, EventListenerOptions};
 use gloo_render::{request_animation_frame, AnimationFrame};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, PointerEvent};
 use yew::{
@@ -218,6 +218,153 @@ pub fn reorder_by_pointer(list: &Element, attr: &str, order: &[String], dragged:
     reorder_by_midpoints(order, &midpoints, dragged, y)
 }
 
+/// Returns the ids that move together when `grabbed` is dragged: the whole `selected` set in its
+/// current `order` when the grabbed row is selected, otherwise only the grabbed row.
+#[must_use]
+pub fn effective_drag_block(order: &[String], selected: Option<&HashSet<String>>, grabbed: &str) -> Vec<String> {
+    match selected {
+        Some(selected) if selected.contains(grabbed) => {
+            order.iter().filter(|id| selected.contains(*id)).cloned().collect()
+        }
+        _ => vec![grabbed.to_string()],
+    }
+}
+
+/// Moves `block` (kept in the given relative order) to insertion index `to` of `order` with the
+/// block removed. Returns `None` when the block is empty, is not a subset of `order`, `to` is out
+/// of bounds, or the result equals `order`.
+#[must_use]
+pub fn move_block(order: &[String], block: &[String], to: usize) -> Option<Vec<String>> {
+    if block.is_empty() {
+        return None;
+    }
+    let block_set: HashSet<&str> = block.iter().map(String::as_str).collect();
+    if block_set.len() != block.len() {
+        return None;
+    }
+    let mut remaining = Vec::with_capacity(order.len() - block.len().min(order.len()));
+    for id in order {
+        if !block_set.contains(id.as_str()) {
+            remaining.push(id.clone());
+        }
+    }
+    if remaining.len() + block.len() != order.len() || to > remaining.len() {
+        return None;
+    }
+    let mut next = Vec::with_capacity(order.len());
+    next.extend_from_slice(&remaining[..to]);
+    next.extend(block.iter().cloned());
+    next.extend_from_slice(&remaining[to..]);
+    (next != order).then_some(next)
+}
+
+/// Maps `midpoints` block placement to an insertion index in `order` with `block` removed,
+/// preserving unlisted items. Returns `None` when no non-block row is rendered.
+#[must_use]
+pub fn block_drop_insertion_in_order<S: AsRef<str>>(
+    order: &[String],
+    midpoints: &[(S, f64)],
+    block: &[String],
+    y: f64,
+) -> Option<usize> {
+    let block_set: HashSet<&str> = block.iter().map(String::as_str).collect();
+    let non_block: Vec<&str> =
+        midpoints.iter().map(|(id, _)| id.as_ref()).filter(|id| !block_set.contains(id)).collect();
+    if non_block.is_empty() {
+        return None;
+    }
+    let mut pos = 0;
+    for (id, mid_y) in midpoints {
+        if block_set.contains(id.as_ref()) {
+            continue;
+        }
+        if y <= *mid_y {
+            break;
+        }
+        pos += 1;
+    }
+    let in_remaining =
+        |target: &str| order.iter().filter(|id| !block_set.contains(id.as_str())).position(|id| id == target);
+    if let Some(before) = non_block.get(pos).copied() {
+        in_remaining(before)
+    } else {
+        in_remaining(non_block[non_block.len() - 1]).map(|idx| idx + 1)
+    }
+}
+
+/// Computes the next order for `block` at pointer `y` from row `midpoints`, or `None` when unchanged.
+#[must_use]
+pub fn reorder_block_by_midpoints<S: AsRef<str>>(
+    order: &[String],
+    midpoints: &[(S, f64)],
+    block: &[String],
+    y: f64,
+) -> Option<Vec<String>> {
+    let to = block_drop_insertion_in_order(order, midpoints, block, y)?;
+    move_block(order, block, to)
+}
+
+/// Computes the next order when moving `block` one step up or down among `shown` items, preserving
+/// unlisted items in `order`. The block lands directly before (up) or after (down) the nearest
+/// shown non-block row next to the block.
+#[must_use]
+pub fn keyboard_move_block_in_order<S: AsRef<str>>(
+    order: &[String],
+    shown: &[S],
+    block: &[String],
+    action: KeyboardReorderAction,
+) -> Option<Vec<String>> {
+    if block.is_empty() || matches!(action, KeyboardReorderAction::ToggleGrab | KeyboardReorderAction::Cancel) {
+        return None;
+    }
+    let block_set: HashSet<&str> = block.iter().map(String::as_str).collect();
+    let shown_block_positions: Vec<usize> =
+        shown.iter().enumerate().filter(|(_, id)| block_set.contains(id.as_ref())).map(|(pos, _)| pos).collect();
+    if shown_block_positions.is_empty() {
+        return None;
+    }
+    let remaining_index_of =
+        |target: &str| order.iter().filter(|id| !block_set.contains(id.as_str())).position(|id| id == target);
+    let insertion = match action {
+        KeyboardReorderAction::MoveUp => {
+            let first = shown_block_positions[0];
+            let neighbor = shown[..first].iter().rev().find(|id| !block_set.contains(id.as_ref()))?;
+            remaining_index_of(neighbor.as_ref())?
+        }
+        KeyboardReorderAction::MoveDown => {
+            let last = shown_block_positions[shown_block_positions.len() - 1];
+            let neighbor = shown[last + 1..].iter().find(|id| !block_set.contains(id.as_ref()))?;
+            remaining_index_of(neighbor.as_ref())? + 1
+        }
+        KeyboardReorderAction::ToggleGrab | KeyboardReorderAction::Cancel => return None,
+    };
+    move_block(order, block, insertion)
+}
+
+/// Moves `block` so its first item ends at 1-based `position` of the final order, clamped to the
+/// valid range. Returns `None` when the move is invalid or leaves `order` unchanged.
+#[must_use]
+pub fn move_block_to_position(order: &[String], block: &[String], position: usize) -> Option<Vec<String>> {
+    if block.is_empty() || block.len() > order.len() {
+        return None;
+    }
+    let remaining_len = order.len() - block.len();
+    let insertion = position.saturating_sub(1).min(remaining_len);
+    move_block(order, block, insertion)
+}
+
+/// Moves `block` to the start of `order`.
+#[must_use]
+pub fn move_block_to_top(order: &[String], block: &[String]) -> Option<Vec<String>> {
+    move_block_to_position(order, block, 1)
+}
+
+/// Moves `block` to the end of `order`.
+#[must_use]
+pub fn move_block_to_bottom(order: &[String], block: &[String]) -> Option<Vec<String>> {
+    move_block(order, block, order.len().saturating_sub(block.len()))
+}
+
 /// Optional configuration for [`use_pointer_reorder_with`].
 #[derive(Clone, Default)]
 pub struct PointerReorderOptions {
@@ -231,10 +378,14 @@ pub struct PointerReorderOptions {
     pub on_cancel: Option<Callback<()>>,
     /// Invoked after a keyboard `ArrowUp` or `ArrowDown` move changes the order, with `(moved_id, next_order)`.
     pub on_keyboard_move: Option<Callback<(String, Vec<String>)>>,
+    /// Selected row ids. When the grabbed row is part of the selection, the whole selection moves
+    /// as one block; otherwise only the grabbed row moves. `None` keeps the single-row behavior.
+    pub selected_ids: Option<Rc<HashSet<String>>>,
 }
 
 struct ActiveDrag {
     id: String,
+    block: Vec<String>,
     original: Vec<String>,
     row_drag: PointerRowDrag,
 }
@@ -280,13 +431,19 @@ fn apply_pointer_reorder(
     list: &Element,
     row_attr: &str,
     dragged: &str,
+    block: &[String],
     y: f64,
     live_ids: &Rc<RefCell<Rc<Vec<String>>>>,
     on_reorder: &Rc<RefCell<Callback<Vec<String>>>>,
 ) {
     let next = {
         let current = live_ids.borrow();
-        reorder_by_pointer(list, row_attr, &current, dragged, y)
+        if block.len() > 1 {
+            collect_row_midpoints(list, row_attr)
+                .and_then(|midpoints| reorder_block_by_midpoints(&current, &midpoints, block, y))
+        } else {
+            reorder_by_pointer(list, row_attr, &current, dragged, y)
+        }
     };
     if let Some(next) = next {
         emit_order_change(live_ids, on_reorder, next);
@@ -386,9 +543,12 @@ fn focus_row_handle(list: &Element, row_attr: &str, target_id: &str) {
             continue;
         };
         if row.get_attribute(row_attr).as_deref() == Some(target_id) {
-            if let Some(focusable) =
-                row.query_selector("button, [tabindex]").ok().flatten().and_then(|el| el.dyn_into::<HtmlElement>().ok())
-            {
+            // A row can start with other buttons, so a marked handle comes first.
+            let focusable = ["[data-reorder-handle]", "button, [tabindex]"]
+                .iter()
+                .find_map(|handle| row.query_selector(handle).ok().flatten())
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok());
+            if let Some(focusable) = focusable {
                 let _ = focusable.focus();
             }
             return;
@@ -440,19 +600,19 @@ fn start_pointer_frame_loop(
                     let scroll = drag.row_drag.scroll;
                     let should_update = drag.row_drag.dirty || scroll != 0;
                     drag.row_drag.dirty = false;
-                    should_update.then(|| (drag.id.clone(), drag.row_drag.current_y, scroll))
+                    should_update.then(|| (drag.id.clone(), drag.block.clone(), drag.row_drag.current_y, scroll))
                 } else {
                     None
                 }
             };
-            if let Some((id, current_y, scroll)) = step {
+            if let Some((id, block, current_y, scroll)) = step {
                 if scroll != 0 {
                     if let Some(scroll_el) = resolve_scroll_element(&latest_options, &list_ref) {
                         scroll_el.set_scroll_top(scroll_el.scroll_top() + scroll);
                     }
                 }
                 if let Some(list) = list_ref.cast::<HtmlElement>() {
-                    apply_pointer_reorder(&list, row_attr, &id, current_y, &live_ids, &on_reorder);
+                    apply_pointer_reorder(&list, row_attr, &id, &block, current_y, &live_ids, &on_reorder);
                     if let Some(drag) = controller.borrow_mut().drag.as_mut().filter(|drag| drag.row_drag.active) {
                         drag.row_drag.follow_pointer(&list);
                     }
@@ -519,12 +679,14 @@ impl PointerReorderHandle {
             if event.button() != 0 || !event.is_primary() || controller.borrow().drag.is_some() {
                 return;
             }
-            let original = {
+            let (original, block) = {
                 let current = live_ids.borrow();
                 if !current.iter().any(|candidate| candidate == &id) {
                     return;
                 }
-                (**current).clone()
+                let selected = latest_options.borrow().selected_ids.clone();
+                let block = effective_drag_block(&current, selected.as_deref(), &id);
+                ((**current).clone(), block)
             };
             event.prevent_default();
             if let Some(list) = list_ref.cast::<Element>() {
@@ -532,7 +694,7 @@ impl PointerReorderHandle {
             }
             let row = focus_handle_and_find_row(&event, row_attr);
             let row_drag = PointerRowDrag::start(event.pointer_id(), f64::from(event.client_y()), row);
-            controller.borrow_mut().drag = Some(ActiveDrag { id: id.clone(), original, row_drag });
+            controller.borrow_mut().drag = Some(ActiveDrag { id: id.clone(), block, original, row_drag });
             let on_start = latest_options.borrow().on_drag_start.clone();
             if let Some(cb) = on_start {
                 cb.emit(());
@@ -577,15 +739,18 @@ impl PointerReorderHandle {
                     pointer_loop.set(None);
                     dragging_state.set(None);
                 } else {
-                    let original = {
+                    let (original, block) = {
                         let current = live_ids.borrow();
                         if !current.iter().any(|candidate| candidate == &id) {
                             return;
                         }
-                        (**current).clone()
+                        let selected = latest_options.borrow().selected_ids.clone();
+                        let block = effective_drag_block(&current, selected.as_deref(), &id);
+                        ((**current).clone(), block)
                     };
                     controller.borrow_mut().drag = Some(ActiveDrag {
                         id: id.clone(),
+                        block,
                         original,
                         row_drag: PointerRowDrag { active: true, ..Default::default() },
                     });
@@ -605,6 +770,12 @@ impl PointerReorderHandle {
                 if is_keyboard_grab {
                     event.prevent_default();
                     event.stop_propagation();
+                    let block = controller
+                        .borrow()
+                        .drag
+                        .as_ref()
+                        .filter(|drag| drag.id == id)
+                        .map_or_else(Vec::new, |drag| drag.block.clone());
                     let next = rendered_row_ids(&list_ref, row_attr).and_then(|dom_ids| {
                         let current = live_ids.borrow();
                         let shown: Vec<&str> = current
@@ -612,7 +783,11 @@ impl PointerReorderHandle {
                             .map(String::as_str)
                             .filter(|candidate| dom_ids.iter().any(|dom_id| dom_id == candidate))
                             .collect();
-                        keyboard_move_in_order(&current, &shown, &id, action)
+                        if block.len() > 1 {
+                            keyboard_move_block_in_order(&current, &shown, &block, action)
+                        } else {
+                            keyboard_move_in_order(&current, &shown, &id, action)
+                        }
                     });
                     if let Some(next) = next {
                         *pending_focus.borrow_mut() = Some(id.clone());
@@ -847,6 +1022,7 @@ pub fn use_pointer_reorder_with(
                             &list,
                             row_attr,
                             &drag.id,
+                            &drag.block,
                             f64::from(event.client_y()),
                             &live_ids,
                             &latest_on_reorder,

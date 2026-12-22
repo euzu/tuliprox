@@ -2152,6 +2152,14 @@ Each sort rule supports the following entries:
 The Playlist Explorer can write a group order rule for you (`sequence` of anchored group names with
 `filter: Type = live|vod|series`); see [Group order](playlist-overrides.md#125-group-order).
 
+A saved channel order is applied after all of these rules, as the last step of the sort plan and
+after the group order is computed, so moving a channel inside its group never moves the group.
+Listed channels publish first in their saved order; channels without a saved entry keep the order
+the rules above produced. The saved order lives in its own file per target
+(`<config dir>/overrides/channel_order/<target>.yml`, percent-encoded like the override files) and
+covers every cluster. See [Group order](playlist-overrides.md#125-group-order) in the Playlist
+Explorer documentation for the file format and the REST endpoints.
+
 #### Sort Example
 
 ```yaml

@@ -10,21 +10,23 @@ use indexmap::IndexMap;
 use log::error;
 use shared::{
     model::{
-        EpgChannel, EpgChannelFilter, EpgGridRequest, EpgGridRow, EpgGroupInfo, EpgGroupsRequest,
-        EpgProposalRequestDto, EpgProposalsResponseDto, EpgSearchResultDto, EpgTv, FieldError, InputRefreshOverride,
-        InputRefreshPolicy, OperationRunAccepted, OverrideConflictDto, OverrideDiscardRequest, OverrideFieldErrorsDto,
-        OverrideFileDto, OverrideItemKind, OverrideOrphansDto, OverrideProvenanceDto, OverrideRevisionDto,
-        OverrideSaveRequest, OverrideScopeDto, PlaylistEpgRequest, PlaylistRequest, PlaylistUpdateRequestDto,
-        PlaylistUpdateViewSnapshotDto, PlaylistUrlResolveRequest, SeriesStreamProperties, StreamEpgItemRequest,
-        StreamEpgRequest, StreamEpgResponse, TargetAnalyticsResponseDto, TargetGroupCluster, TargetGroupOrderDto,
-        TargetGroupOrderSaveRequest, TargetGroupOrderSaveResponse, UiPlaylistCategories, UiPlaylistGroup,
-        UiPlaylistItem, XtreamCluster, XtreamSeriesInfoDoc,
+        ChannelOrderDto, ChannelOrderSaveRequest, ChannelOrderSaveResponse, EpgChannel, EpgChannelFilter,
+        EpgGridRequest, EpgGridRow, EpgGroupInfo, EpgGroupsRequest, EpgProposalRequestDto, EpgProposalsResponseDto,
+        EpgSearchResultDto, EpgTv, FieldError, InputRefreshOverride, InputRefreshPolicy, OperationRunAccepted,
+        OverrideConflictDto, OverrideDiscardRequest, OverrideFieldErrorsDto, OverrideFileDto, OverrideItemKind,
+        OverrideOrphansDto, OverrideProvenanceDto, OverrideRevisionDto, OverrideSaveRequest, OverrideScopeDto,
+        PlaylistEpgRequest, PlaylistRequest, PlaylistUpdateRequestDto, PlaylistUpdateViewSnapshotDto,
+        PlaylistUrlResolveRequest, SeriesStreamProperties, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse,
+        TargetAnalyticsResponseDto, TargetGroupCluster, TargetGroupOrderDto, TargetGroupOrderSaveRequest,
+        TargetGroupOrderSaveResponse, UiPlaylistCategories, UiPlaylistGroup, UiPlaylistItem, XtreamCluster,
+        XtreamSeriesInfoDoc,
     },
     utils::{concat_path_leading_slash, HEADER_IF_MATCH, HEADER_PLAYLIST_SCOPE_REVISION},
 };
 use std::rc::Rc;
 
 const GROUP_ORDER_ENDPOINT: &str = "group_order";
+const CHANNEL_ORDER_ENDPOINT: &str = "channel_order";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverrideSaveResult {
@@ -42,26 +44,60 @@ pub enum GroupOrderSaveResult {
     Err(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelOrderSaveResult {
+    Ok(ChannelOrderSaveResponse),
+    Conflict(String),
+    FieldErrors(Vec<FieldError>),
+    Err(String),
+}
+
 fn extract_raw_error_message(body: &str) -> String {
     serde_json::from_str::<ErrorInfo>(body).map_or_else(|_| body.trim().to_string(), |info| info.error)
 }
 
-fn parse_group_order_save_response(raw: &RawResponse) -> GroupOrderSaveResult {
+enum ParsedSave<T> {
+    Ok(T),
+    Conflict(String),
+    FieldErrors(Vec<FieldError>),
+    Err(String),
+}
+
+fn parse_playlist_save_response<T: serde::de::DeserializeOwned>(raw: &RawResponse) -> ParsedSave<T> {
     match raw.status {
-        200..=299 => serde_json::from_str::<TargetGroupOrderSaveResponse>(&raw.body)
-            .map_or_else(|err| GroupOrderSaveResult::Err(err.to_string()), GroupOrderSaveResult::Ok),
-        409 => GroupOrderSaveResult::Conflict(extract_raw_error_message(&raw.body)),
+        200..=299 => {
+            serde_json::from_str::<T>(&raw.body).map_or_else(|err| ParsedSave::Err(err.to_string()), ParsedSave::Ok)
+        }
+        409 => ParsedSave::Conflict(extract_raw_error_message(&raw.body)),
         422 => serde_json::from_str::<OverrideFieldErrorsDto>(&raw.body).map_or_else(
             |_| {
                 let message = extract_raw_error_message(&raw.body);
-                GroupOrderSaveResult::Err(if message.is_empty() { "422".to_string() } else { message })
+                ParsedSave::Err(if message.is_empty() { "422".to_string() } else { message })
             },
-            |errors| GroupOrderSaveResult::FieldErrors(errors.field_errors),
+            |errors| ParsedSave::FieldErrors(errors.field_errors),
         ),
         status => {
             let message = extract_raw_error_message(&raw.body);
-            GroupOrderSaveResult::Err(if message.is_empty() { format!("HTTP {status}") } else { message })
+            ParsedSave::Err(if message.is_empty() { format!("HTTP {status}") } else { message })
         }
+    }
+}
+
+fn parse_group_order_save_response(raw: &RawResponse) -> GroupOrderSaveResult {
+    match parse_playlist_save_response(raw) {
+        ParsedSave::Ok(value) => GroupOrderSaveResult::Ok(value),
+        ParsedSave::Conflict(message) => GroupOrderSaveResult::Conflict(message),
+        ParsedSave::FieldErrors(errors) => GroupOrderSaveResult::FieldErrors(errors),
+        ParsedSave::Err(message) => GroupOrderSaveResult::Err(message),
+    }
+}
+
+fn parse_channel_order_save_response(raw: &RawResponse) -> ChannelOrderSaveResult {
+    match parse_playlist_save_response(raw) {
+        ParsedSave::Ok(value) => ChannelOrderSaveResult::Ok(value),
+        ParsedSave::Conflict(message) => ChannelOrderSaveResult::Conflict(message),
+        ParsedSave::FieldErrors(errors) => ChannelOrderSaveResult::FieldErrors(errors),
+        ParsedSave::Err(message) => ChannelOrderSaveResult::Err(message),
     }
 }
 
@@ -102,6 +138,7 @@ pub struct PlaylistService {
     epg_proposals_path: String,
     overrides_orphans_path: String,
     group_order_path: String,
+    channel_order_path: String,
     imdb_update_api_path: String,
 }
 impl Default for PlaylistService {
@@ -135,6 +172,7 @@ impl PlaylistService {
             epg_proposals_path: api("epg/proposals"),
             overrides_orphans_path: api("overrides/orphans"),
             group_order_path: api(GROUP_ORDER_ENDPOINT),
+            channel_order_path: api(CHANNEL_ORDER_ENDPOINT),
             imdb_update_api_path: concat_path_leading_slash(base_href, "api/v1/imdb/update"),
         }
     }
@@ -638,6 +676,33 @@ impl PlaylistService {
         match request_put_raw(&self.group_order_path, request).await {
             Ok(raw) => parse_group_order_save_response(&raw),
             Err(err) => GroupOrderSaveResult::Err(err.to_string()),
+        }
+    }
+
+    pub fn channel_order_url(&self, target: &str, cluster: TargetGroupCluster, group: &str) -> String {
+        format!(
+            "{}?target={}&cluster={}&group={}",
+            self.channel_order_path,
+            shared::utils::percent_encode_unreserved(target),
+            cluster.as_str(),
+            shared::utils::percent_encode_unreserved(group),
+        )
+    }
+
+    pub async fn get_channel_order(
+        &self,
+        target: &str,
+        cluster: TargetGroupCluster,
+        group: &str,
+    ) -> Result<Option<ChannelOrderDto>, Error> {
+        let url = self.channel_order_url(target, cluster, group);
+        request_get(&url, None, None).await
+    }
+
+    pub async fn save_channel_order(&self, request: &ChannelOrderSaveRequest) -> ChannelOrderSaveResult {
+        match request_put_raw(&self.channel_order_path, request).await {
+            Ok(raw) => parse_channel_order_save_response(&raw),
+            Err(err) => ChannelOrderSaveResult::Err(err.to_string()),
         }
     }
 }
