@@ -1087,6 +1087,7 @@ async fn xtream_player_api_stream_with_query(
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
                 Some(&identity),
+                is_head,
             )
             .await
             .into_response();
@@ -1743,6 +1744,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
                 Some(&identity),
+                is_head,
             )
             .await
             .into_response();

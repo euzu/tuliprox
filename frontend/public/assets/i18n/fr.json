@@ -2354,6 +2354,7 @@
     "STREAM_HISTORY_DETAILS": "Détails",
     "STREAM_HISTORY_DISCONNECTS": "Déconnexions",
     "STREAM_HISTORY_CONNECT_FAILED": "Échecs de connexion",
+    "STREAM_HISTORY_MAINTENANCE_REJECTED": "Mode maintenance",
     "STREAM_HISTORY_RUNTIME_ABORTS": "Interruptions en cours d'exécution",
     "STREAM_HISTORY_FIRST_BYTE": "Premier octet",
     "STREAM_HISTORY_QOS_DETAIL": "Détail QoS",

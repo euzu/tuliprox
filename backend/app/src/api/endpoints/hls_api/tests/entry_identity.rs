@@ -196,6 +196,7 @@ async fn hls_cache_entry_master_playlist_uses_cache_when_target_hls_share_enable
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -258,6 +259,7 @@ async fn hls_cache_entry_shares_content_session_across_targets_but_keeps_distinc
         &super::super::build_virtual_hls_entry_path(&first_target, &input, &user, 1001),
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -278,6 +280,7 @@ async fn hls_cache_entry_shares_content_session_across_targets_but_keeps_distinc
         &super::super::build_virtual_hls_entry_path(&second_target, &input, &user, 9007),
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -338,6 +341,7 @@ async fn hls_cache_entry_uses_legacy_path_when_target_hls_share_disabled() {
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -1063,6 +1067,7 @@ async fn hls_entry_for_input_in_maintenance_opens_no_session() {
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -1071,6 +1076,64 @@ async fn hls_entry_for_input_in_maintenance_opens_no_session() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(app_state.hls.proxy.access_leases().read().await.is_empty(), "no lease for a maintenance input");
     assert_eq!(app_state.active_users.active_streams().await.len(), 0);
+}
+
+#[tokio::test]
+async fn hls_entry_for_input_in_maintenance_records_get_but_not_head() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    configure_default_test_server(&app_state);
+    let history_dir = tempfile::tempdir().expect("history dir");
+    app_state
+        .connection_manager
+        .reload_history_writer(Some(&crate::model::StreamHistoryConfig {
+            stream_history_enabled: true,
+            stream_history_directory: history_dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        }))
+        .await;
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let input = test_hls_input();
+    let target = test_hls_share_target(true);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
+    app_state.maintenance.add(&input.name, None, 1).await.expect("maintenance");
+    let writer = app_state.connection_manager.history_writer().load_full().expect("history writer");
+
+    for (is_head, expected) in [(true, 0), (false, 1)] {
+        let response = super::super::handle_hls_stream_request(
+            &test_fingerprint(),
+            &app_state,
+            &user,
+            &target,
+            None,
+            None,
+            "http://origin.example.com/live/user/pass/1001.m3u8",
+            None,
+            test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+            &input,
+            &HeaderMap::new(),
+            UserConnectionPermission::Allowed,
+            Some(ConnectionKind::Normal),
+            &original_hls_entry_path,
+            super::super::HlsRequestStage::Entry,
+            None,
+            is_head,
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let records = writer.get_current_batch().await.expect("history batch");
+        assert_eq!(records.len(), expected, "is_head={is_head}");
+        for record in records {
+            assert_eq!(record.event_type, shared::model::StreamHistoryEventType::MaintenanceRejected);
+            assert_eq!(record.api_username.as_deref(), Some("hls-user"));
+            assert_eq!(record.virtual_id, Some(1001));
+            assert_eq!(record.provider_name.as_deref(), Some(input.name.as_ref()));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1112,6 +1175,7 @@ async fn hls_entry_refresh_of_a_running_session_is_not_gated() {
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -1158,6 +1222,7 @@ async fn hls_entry_with_an_expired_session_is_gated() {
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -1281,6 +1346,7 @@ async fn hls_cache_fresh_entry_uses_the_route_entry_identity() {
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
         Some(&entry_identity),
+        false,
     )
     .await
     .into_response();

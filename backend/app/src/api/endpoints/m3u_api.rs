@@ -821,6 +821,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
                 Some(&identity),
+                is_head,
             )
             .await
             .into_response(),

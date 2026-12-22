@@ -2243,6 +2243,7 @@
     "STREAM_HISTORY_DETAILS": "Детали",
     "STREAM_HISTORY_DISCONNECTS": "Отключения",
     "STREAM_HISTORY_CONNECT_FAILED": "Сбой соединения",
+    "STREAM_HISTORY_MAINTENANCE_REJECTED": "Режим обслуживания",
     "STREAM_HISTORY_RUNTIME_ABORTS": "Аборты среды выполнения",
     "STREAM_HISTORY_FIRST_BYTE": "Первый байт",
     "STREAM_HISTORY_QOS_DETAIL": "Детали QoS",

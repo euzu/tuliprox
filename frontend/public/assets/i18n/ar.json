@@ -2257,6 +2257,7 @@
     "STREAM_HISTORY_DETAILS": "التفاصيل",
     "STREAM_HISTORY_DISCONNECTS": "الانقطاعات",
     "STREAM_HISTORY_CONNECT_FAILED": "فشل الاتصال",
+    "STREAM_HISTORY_MAINTENANCE_REJECTED": "وضع الصيانة",
     "STREAM_HISTORY_RUNTIME_ABORTS": "إلغاءات وقت التشغيل",
     "STREAM_HISTORY_FIRST_BYTE": "أول بايت",
     "STREAM_HISTORY_QOS_DETAIL": "تفاصيل QoS",

@@ -360,7 +360,9 @@ pub(crate) use self::{
         activate_local_file_stream, admit_local_file_connection, allowed_library_roots, apply_stream_throttle,
         library_path_open_nofollow, local_stream_response, local_stream_response_guarded, AllowedLibraryRoot,
     },
-    maintenance::{blocks_new_playback, is_running_playback, maintenance_rejection_response},
+    maintenance::{
+        blocks_new_playback, is_running_playback, log_maintenance_stream_served, maintenance_rejection_response,
+    },
     provider_acquire::{
         resolve_target_shared_lookup_key, should_apply_first_rap_start, stream_details_has_custom_video,
         stream_response_with_provider_handle, StreamPlaybackOutcome,

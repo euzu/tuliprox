@@ -205,6 +205,10 @@ pub fn fold_record_into_bucket(bucket: &mut QosSnapshotDailyBucket, record: &Str
                 Some(bucket.last_success_ts.map_or(record.event_ts_utc, |ts| ts.max(record.event_ts_utc)));
         }
         StreamHistoryEventType::ConnectFailed => {
+            // Records written before maintenance had its own event type still carry this shape.
+            if record.connect_failure_reason == Some(ConnectFailureReason::Maintenance) {
+                return;
+            }
             bucket.connect_failed_count = bucket.connect_failed_count.saturating_add(1);
             if matches!(
                 record.connect_failure_reason,
@@ -266,6 +270,9 @@ pub fn fold_record_into_bucket(bucket: &mut QosSnapshotDailyBucket, record: &Str
             bucket.last_failure_ts =
                 Some(bucket.last_failure_ts.map_or(record.event_ts_utc, |ts| ts.max(record.event_ts_utc)));
         }
+        // A maintenance answer never reached the provider; it counts as neither
+        // a connect nor a provider failure.
+        StreamHistoryEventType::MaintenanceRejected => {}
     }
 }
 
@@ -741,6 +748,38 @@ mod tests {
         assert_eq!(bucket.connect_failed_count, 1);
         assert_eq!(bucket.startup_capacity_failure_count, 1);
         assert_eq!(bucket.last_failure_ts, Some(failed.event_ts_utc));
+    }
+
+    #[test]
+    fn maintenance_connect_failed_is_not_counted_as_provider_failure() {
+        let mut bucket = QosSnapshotDailyBucket::default();
+
+        let mut failed = base_record(StreamHistoryEventType::ConnectFailed);
+        failed.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+        failed.failure_stage = Some(FailureStage::Admission);
+        fold_record_into_bucket(&mut bucket, &failed);
+
+        assert_eq!(bucket.connect_failed_count, 0);
+        assert_eq!(bucket.startup_capacity_failure_count, 0);
+        assert_eq!(bucket.provider_open_failure_count, 0);
+        assert_eq!(bucket.last_failure_ts, None);
+    }
+
+    #[test]
+    fn maintenance_rejected_event_is_not_counted_as_provider_failure() {
+        let mut bucket = QosSnapshotDailyBucket::default();
+
+        let mut rejected = base_record(StreamHistoryEventType::MaintenanceRejected);
+        rejected.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+        rejected.failure_stage = Some(FailureStage::Admission);
+        fold_record_into_bucket(&mut bucket, &rejected);
+
+        assert_eq!(bucket.connect_count, 0);
+        assert_eq!(bucket.connect_failed_count, 0);
+        assert_eq!(bucket.startup_capacity_failure_count, 0);
+        assert_eq!(bucket.provider_open_failure_count, 0);
+        assert_eq!(bucket.last_failure_ts, None);
+        assert_eq!(bucket.last_success_ts, None);
     }
 
     #[test]

@@ -15,7 +15,11 @@ use crate::{
     model::{ConfigInput, ProxyUserCredentials},
 };
 use axum::http::HeaderMap;
-use shared::model::{ConnectFailureReason, StreamChannel};
+use log::info;
+use shared::{
+    model::{ConnectFailureReason, StreamChannel},
+    utils::sanitize_sensitive_info,
+};
 use std::sync::Arc;
 
 /// A session that is counted against the user's connections is a running playback; a request
@@ -57,6 +61,19 @@ pub(crate) async fn maintenance_rejection_response(
         req_headers,
         ConnectFailureReason::Maintenance,
     )
+}
+
+/// The info line for one served maintenance stream. The channel title goes
+/// through the log sanitizer; no URL is logged.
+pub(super) fn maintenance_served_log_line(username: &str, title: &str, virtual_id: u32) -> String {
+    format!(
+        "Maintenance mode: serving maintenance stream to user {username} for channel '{}' (virtual_id {virtual_id})",
+        sanitize_sensitive_info(title)
+    )
+}
+
+pub(crate) fn log_maintenance_stream_served(username: &str, title: &str, virtual_id: u32) {
+    info!("{}", maintenance_served_log_line(username, title, virtual_id));
 }
 
 pub(crate) fn blocks_new_playback(

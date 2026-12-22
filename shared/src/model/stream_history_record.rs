@@ -12,6 +12,7 @@ pub enum StreamHistoryEventType {
     ConnectFailed,
     Disconnect,
     Failure,
+    MaintenanceRejected,
 }
 
 impl Display for StreamHistoryEventType {
@@ -21,6 +22,7 @@ impl Display for StreamHistoryEventType {
             StreamHistoryEventType::ConnectFailed => write!(f, "connect_failed"),
             StreamHistoryEventType::Disconnect => write!(f, "disconnect"),
             StreamHistoryEventType::Failure => write!(f, "failure"),
+            StreamHistoryEventType::MaintenanceRejected => write!(f, "maintenance_rejected"),
         }
     }
 }
@@ -149,4 +151,31 @@ pub struct StreamHistoryRecordDto {
     pub previous_session_id: Option<u64>,
     #[serde(default, with = "arc_str_option_serde")]
     pub target_name: Option<Arc<str>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamHistoryEventType;
+
+    #[test]
+    fn maintenance_rejected_serializes_as_snake_case() {
+        assert_eq!(StreamHistoryEventType::MaintenanceRejected.to_string(), "maintenance_rejected");
+        let encoded = serde_json::to_string(&StreamHistoryEventType::MaintenanceRejected).expect("encode");
+        assert_eq!(encoded, "\"maintenance_rejected\"");
+        let decoded: StreamHistoryEventType = serde_json::from_str("\"maintenance_rejected\"").expect("decode");
+        assert_eq!(decoded, StreamHistoryEventType::MaintenanceRejected);
+    }
+
+    #[test]
+    fn existing_event_types_still_decode_from_old_files() {
+        for (encoded, expected) in [
+            ("\"connect\"", StreamHistoryEventType::Connect),
+            ("\"connect_failed\"", StreamHistoryEventType::ConnectFailed),
+            ("\"disconnect\"", StreamHistoryEventType::Disconnect),
+            ("\"failure\"", StreamHistoryEventType::Failure),
+        ] {
+            let decoded: StreamHistoryEventType = serde_json::from_str(encoded).expect("decode old variant");
+            assert_eq!(decoded, expected);
+        }
+    }
 }

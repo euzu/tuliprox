@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
+  stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
+  credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of
+  `connect_failed`, shows them as "Maintenance mode" in the Web UI history table (also findable through the
+  event search), and QoS aggregation and provider statistics no longer count them as provider failures.
+  Older history files stay readable. See
+  [Stream History](docs/src/configuration/reverse-proxy.md#7-stream-history-stream_history).
+
 - **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
   playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
   type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those
