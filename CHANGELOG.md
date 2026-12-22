@@ -12,8 +12,9 @@
   [config.yml](docs/src/configuration/config.md#automatic-config-file-writes).
 - **`shared_burst_secs` per input and for failover groups.** `options.shared_burst_secs` on an input and
   `shared_burst_secs` in the failover group settings (global or per target) override
-  `reverse_proxy.stream.shared_burst_secs`, so a provider with bursty delivery can get a longer start delay than the
-  others. See [Shared Live Streams](docs/src/configuration/reverse-proxy.md#shared-live-streams).
+  `reverse_proxy.stream.shared_burst_secs`. A new viewer of a running shared stream then starts further behind live
+  only where the provider delivers in bursts, and a member switch aims for the same delay. A fresh start is unchanged.
+  See [Shared Live Streams](docs/src/configuration/reverse-proxy.md#shared-live-streams).
 - `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
 - Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
   their values.
