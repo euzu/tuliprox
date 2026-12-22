@@ -695,27 +695,28 @@ epg:
 
 #### EPG Source Parameters (`sources`)
 
-| Parameter           | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                          |
-| :------------------ | :----- | :------: | :------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`type`**          | Enum   |    No    | `xmltv` | Defines the source format. Supported values are `xmltv` and `ics`. Existing configurations without `type` are treated as `xmltv`.                                                                                      |
-| **`url`**           | String |   Yes    |         | The EPG source URL or local path. For XMLTV sources, use **`auto`** with Xtream inputs to automatically generate the native XMLTV URL using your credentials. For ICS sources, this points to an `.ics` calendar file. |
-| **`priority`**      | Int    |    No    | `0`     | Determines the lookup order. **Lower numbers have higher priority.** For example, `-2` is processed before `0`. Use negative numbers for primary sources.                                                              |
-| **`logo_override`** | Bool   |    No    | `false` | If set to `true`, channel logos from the provider are replaced by icons found in the EPG source. This mainly applies to XMLTV sources.                                                                                 |
-| **`channel_id`**    | String | ICS only |         | Required for `type: ics`. Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.                          |
-| **`channel_title`** | String |    No    |         | Optional display name for the generated ICS EPG channel. If omitted, `channel_id` is used as fallback. This value is also used as a Smart Match candidate.                                                             |
-| **`match_names`**   | List   |    No    | `[]`    | Optional additional names for matching the generated ICS channel to playlist entries. Useful when the playlist channel name differs from the calendar title, for example `F1`, `Formula One`, or `Formel 1`.           |
-| **`ics`**           | Object | ICS only |         | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                                                                   |
+| Parameter            | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                          |
+| :------------------- | :----- | :------: | :------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`type`**           | Enum   |    No    | `xmltv` | Defines the source format. Supported values are `xmltv` and `ics`. Existing configurations without `type` are treated as `xmltv`.                                                                                      |
+| **`url`**            | String |   Yes    |         | The EPG source URL or local path. For XMLTV sources, use **`auto`** with Xtream inputs to automatically generate the native XMLTV URL using your credentials. For ICS sources, this points to an `.ics` calendar file. |
+| **`priority`**       | Int    |    No    | `0`     | Determines the lookup order. **Lower numbers have higher priority.** For example, `-2` is processed before `0`. Use negative numbers for primary sources.                                                              |
+| **`logo_override`**  | Bool   |    No    | `false` | If set to `true`, channel logos from the provider are replaced by icons found in the EPG source. This mainly applies to XMLTV sources.                                                                                 |
+| **`channel_id`**     | String | ICS only |         | Required for `type: ics`. Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.                          |
+| **`channel_title`**  | String |    No    |         | Optional display name for the generated ICS EPG channel. If omitted, `channel_id` is used as fallback. This value is also used as a Smart Match candidate.                                                             |
+| **`match_names`**    | List   |    No    | `[]`    | Optional additional names for matching the generated ICS channel to playlist entries. Useful when the playlist channel name differs from the calendar title, for example `F1`, `Formula One`, or `Formel 1`.           |
+| **`cache_duration`** | String |    No    | input   | How long a downloaded file of this source is reused, for example `12h` or `2d`. Without a value the `cache_duration` of the input applies. `0` downloads on every update.                                              |
+| **`ics`**            | Object | ICS only |         | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                                                                   |
 
 #### Shared EPG downloads
 
 Within one playlist update, Tuliprox downloads each EPG source only once when several inputs use the same URL, source
 type, request method, headers and ICS size limit (for example one EPG service configured on many inputs). The other inputs get a
 hard link of the downloaded file in their own cache directory, or a copy when a hard link is not possible. The input
-`cache_duration` still applies first: an input with a fresh cached file does not download it again.
+or source `cache_duration` still applies first: an input with a fresh cached file does not download it again.
 
 Playlist updates share EPG downloads too, parallel or not: a run reuses a download of the same EPG source that
 another run finished in the last two minutes. Two manual updates started one after the other within two minutes get
-the same file. An input with `cache_duration: 0` can therefore get an EPG file that is up to two minutes old.
+the same file. An input or EPG source with `cache_duration: 0` can therefore get an EPG file that is up to two minutes old.
 
 #### XMLTV Sources
 

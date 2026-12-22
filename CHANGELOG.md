@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Own cache duration per EPG source.** `cache_duration` on an entry of `epg.sources` (for example `12h` or `2d`) sets
+  how long its downloaded file is reused, so a guide can be loaded less often than the playlist. Without a value the
+  `cache_duration` of the input applies. The value can be set in the EPG source editor of the Web UI.
+
 - **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
   stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of

@@ -18,6 +18,7 @@ fn local_epg_config(root: &Path, names: &[&str]) -> EpgConfig {
                 channel_title: None,
                 match_names: Vec::new(),
                 ics: None,
+                cache_duration_seconds: None,
             }
         })
         .collect();

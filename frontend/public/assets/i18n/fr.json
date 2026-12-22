@@ -488,6 +488,7 @@
       "STRIP": "Termes à ignorer lors de la correspondance intelligente EPG (par ex. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
+      "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : la durée de cache de l'entrée s'applique, 0 télécharge à chaque mise à jour.",
       "LOGO_OVERRIDE": "Remplace les logos de la playlist/du fournisseur par les icônes de cette source EPG XMLTV.",
       "PRIORITY": "Détermine quelle source EPG est préférée si plusieurs sources fournissent des données pour la même chaîne.",
       "URL": "L'URL du fichier EPG XMLTV."
