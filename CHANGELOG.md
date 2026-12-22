@@ -31,6 +31,7 @@
   then takes effect as soon as the update is finished. Groups with dynamic member rules can still need a playlist
   update, see [Hot reload](docs/src/configuration/failover-groups.md#hot-reload). The group editor redraws less when a
   large file is edited.
+- The country flag of active streams no longer stays missing after a browser refresh.
 - The save button of the failover groups explains which changes apply at once and which need a playlist update.
 
 - **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after

@@ -1,5 +1,7 @@
 use crate::{hooks::use_service_context, i18n::use_translation, utils::t_safe};
-use yew::{classes, component, html, AttrValue, Html, Properties};
+use std::{cell::Cell, rc::Rc};
+use wasm_bindgen_futures::spawn_local;
+use yew::{classes, component, hook, html, use_effect_with, use_force_update, AttrValue, Html, Properties};
 
 pub fn display_country_code(code: Option<&str>) -> Option<String> {
     let normalized = code?.trim().to_ascii_uppercase();
@@ -18,10 +20,34 @@ pub struct CountryProps {
     pub classes: Option<String>,
 }
 
+/// Renders the component again once the flags are loaded. They often arrive after the first streams of a page load,
+/// and a component with unchanged properties is not rendered again by its parent.
+#[hook]
+fn use_loaded_flags() {
+    let flags = use_service_context().flags.clone();
+    let update = use_force_update();
+    // Taken while rendering: the flags can arrive before the effect runs.
+    let rendered_with_flags = flags.is_loaded();
+    use_effect_with((), move |()| {
+        let unmounted = Rc::new(Cell::new(false));
+        if !rendered_with_flags {
+            let unmounted = Rc::clone(&unmounted);
+            spawn_local(async move {
+                flags.wait_loaded().await;
+                if !unmounted.get() {
+                    update.force_update();
+                }
+            });
+        }
+        move || unmounted.set(true)
+    });
+}
+
 #[component]
 pub fn Country(props: &CountryProps) -> Html {
     let translate = use_translation();
     let services = use_service_context();
+    use_loaded_flags();
 
     if let Some(code) = display_country_code(props.country_code.as_deref()).as_ref() {
         let country = t_safe(&translate, &format!("COUNTRY.{code}")).unwrap_or_else(|| code.clone());
