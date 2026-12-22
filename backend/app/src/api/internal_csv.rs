@@ -1,8 +1,12 @@
 use crate::{
     api::{
         model::AppState,
-        source_yml_patch::{merge_runtime_document, runtime_patch_document},
+        source_yml_patch::{
+            apply_runtime_source_patches, merge_runtime_document, runtime_patch_document, SourcesYmlPatch,
+        },
     },
+    config_loader::auto_write_allowed,
+    model::ConfigInput,
     repository::{self, AliasExpDateSortOrder},
 };
 use shared::{
@@ -96,6 +100,43 @@ fn parse_csv(input_type: InputType, content: &[u8]) -> Result<Vec<ConfigInputAli
         .map_err(|err| TuliproxError::ConfigInput(err.to_string()))
 }
 
+fn may_write_csv(app_state: &AppState, csv_path: &Path) -> bool {
+    auto_write_allowed(&app_state.app_config, csv_path, "provider account changes")
+}
+
+fn has_account(input: &ConfigInput, name: &str) -> bool {
+    input.name.as_ref() == name || input.aliases.iter().flatten().any(|alias| alias.name.as_ref() == name)
+}
+
+/// Applies an account change to the inputs that load `csv_path`, in the running config only.
+fn patch_runtime_accounts(
+    app_state: &AppState,
+    csv_path: &Path,
+    renewed_account: Option<&Arc<str>>,
+    patch: impl Fn(&ConfigInput) -> SourcesYmlPatch,
+) -> Result<bool, TuliproxError> {
+    let before = app_state.app_config.sources.load_full();
+    let patches: Vec<SourcesYmlPatch> = before
+        .inputs
+        .iter()
+        .filter(|input| {
+            input.t_batch_url.as_ref().and_then(|url| repository::get_csv_file_path(url).ok()).as_deref()
+                == Some(csv_path)
+        })
+        .filter(|input| renewed_account.is_none_or(|name| has_account(input, name)))
+        .map(|input| patch(input))
+        .collect();
+    if patches.is_empty() {
+        return Err(TuliproxError::ConfigInput(format!("No matching account of {} is loaded", csv_path.display())));
+    }
+    apply_runtime_source_patches(&app_state.app_config, &patches)?;
+    if let Some(name) = renewed_account {
+        app_state.active_provider.reset_account_health(name);
+    }
+    app_state.active_provider.update_config(&app_state.app_config);
+    Ok(!Arc::ptr_eq(&before, &app_state.app_config.sources.load_full()))
+}
+
 /// Runs a repository CSV mutation under the caller's write lock and mirrors the result into the
 /// runtime sources. Backups are taken by the repository only when the file actually changes.
 async fn mutate_csv<T, F: Future<Output = Result<T, TuliproxError>>>(
@@ -135,6 +176,25 @@ pub(crate) async fn csv_patch_batch_append(
     password: &str,
     exp_date: Option<i64>,
 ) -> Result<(), TuliproxError> {
+    if !may_write_csv(app_state, csv_path) {
+        let url = if input_type == InputType::M3uBatch {
+            let base = url::Url::parse(base_url).map_err(|err| TuliproxError::ConfigInput(err.to_string()))?;
+            repository::build_m3u_url(&base, Some(username), Some(password))
+                .map_err(|err| TuliproxError::ConfigInput(err.to_string()))?
+                .to_string()
+        } else {
+            base_url.to_string()
+        };
+        return patch_runtime_accounts(app_state, csv_path, None, |input| SourcesYmlPatch::AddAlias {
+            input_name: Arc::clone(&input.name),
+            alias_name: Arc::from(alias_name),
+            base_url: url.clone(),
+            username: username.to_string(),
+            password: password.to_string(),
+            exp_date,
+        })
+        .map(|_| ());
+    }
     let backup_dir = backup_dir(app_state);
     mutate_csv(
         app_state,
@@ -167,6 +227,16 @@ pub(crate) async fn csv_patch_batch_update_exp_date(
     password: &str,
     exp_date: i64,
 ) -> Result<(), TuliproxError> {
+    if !may_write_csv(app_state, csv_path) {
+        return patch_runtime_accounts(app_state, csv_path, Some(account_name), |input| {
+            SourcesYmlPatch::UpdatePanelAccountExpiry {
+                input_name: Arc::clone(&input.name),
+                account_name: Arc::clone(account_name),
+                exp_date,
+            }
+        })
+        .map(|_| ());
+    }
     let backup_dir = backup_dir(app_state);
     mutate_csv(
         app_state,
@@ -200,6 +270,28 @@ pub(crate) async fn csv_patch_batch_update_credentials(
     new_password: &str,
     exp_date: Option<i64>,
 ) -> Result<(), TuliproxError> {
+    if !may_write_csv(app_state, csv_path) {
+        return patch_runtime_accounts(app_state, csv_path, Some(account_name), |input| {
+            let (username, password) = (new_username.to_string(), new_password.to_string());
+            if input.name == *account_name {
+                SourcesYmlPatch::UpdateRootCredentials {
+                    input_name: Arc::clone(&input.name),
+                    username,
+                    password,
+                    exp_date,
+                }
+            } else {
+                SourcesYmlPatch::UpdateAliasCredentials {
+                    input_name: Arc::clone(&input.name),
+                    alias_name: Arc::clone(account_name),
+                    username,
+                    password,
+                    exp_date,
+                }
+            }
+        })
+        .map(|_| ());
+    }
     let backup_dir = backup_dir(app_state);
     mutate_csv(
         app_state,
@@ -247,6 +339,11 @@ pub(crate) async fn csv_patch_batch_remove_expired(
     input_type: InputType,
     csv_path: &Path,
 ) -> Result<bool, TuliproxError> {
+    if !may_write_csv(app_state, csv_path) {
+        return patch_runtime_accounts(app_state, csv_path, None, |input| SourcesYmlPatch::RemoveExpiredAliases {
+            input_name: Arc::clone(&input.name),
+        });
+    }
     let backup_dir = backup_dir(app_state);
     let mutation = repository::csv_patch_batch_remove_expired(input_type, csv_path, &backup_dir);
     mutate_csv(app_state, guard, input_type, csv_path, mutation, None).await
@@ -259,6 +356,12 @@ pub(crate) async fn csv_patch_batch_sort_by_exp_date(
     csv_path: &Path,
     order: AliasExpDateSortOrder,
 ) -> Result<bool, TuliproxError> {
+    if !may_write_csv(app_state, csv_path) {
+        return patch_runtime_accounts(app_state, csv_path, None, |input| SourcesYmlPatch::SortAliases {
+            input_name: Arc::clone(&input.name),
+            order,
+        });
+    }
     let backup_dir = backup_dir(app_state);
     let mutation = repository::csv_patch_batch_sort_by_exp_date(input_type, csv_path, order, &backup_dir);
     mutate_csv(app_state, guard, input_type, csv_path, mutation, None).await

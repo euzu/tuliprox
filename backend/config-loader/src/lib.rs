@@ -19,9 +19,8 @@ use shared::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    io::ErrorKind,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
 use tokio::fs;
 use tuliprox_core::{
@@ -1260,6 +1259,10 @@ async fn apply_authoritative_plans(config: &AppConfig, api_proxy: &mut ApiProxyC
                     error!("Legacy plans in api-proxy.yml were not migrated: {err}");
                     return;
                 }
+                if !auto_write_allowed(config, &plans_path, "user plans from api-proxy.yml") {
+                    install_plans(api_proxy, &migrated);
+                    return;
+                }
                 let backup_dir = {
                     let cfg = config.config.load();
                     cfg.get_backup_dir().to_string()
@@ -1275,6 +1278,20 @@ async fn apply_authoritative_plans(config: &AppConfig, api_proxy: &mut ApiProxyC
         }
         Err(err) => error!("{err}"),
     }
+}
+
+/// Whether a migration or background task may update `file` on its own.
+/// Explicit saves do not ask. A refused `change` is logged once per file.
+pub fn auto_write_allowed(config: &AppConfig, file: &Path, change: &'static str) -> bool {
+    static REPORTED: LazyLock<Mutex<HashSet<(PathBuf, &'static str)>>> = LazyLock::new(Mutex::default);
+    if !config.config.load().config_auto_write_disabled {
+        return true;
+    }
+    let first = REPORTED.lock().unwrap_or_else(PoisonError::into_inner).insert((file.to_path_buf(), change));
+    if first {
+        warn!("auto_write_config_files is off, {} was not updated: {change}", file.display());
+    }
+    false
 }
 
 fn install_plans(api_proxy: &mut ApiProxyConfig, plans: &PlansConfigDto) {
@@ -1563,43 +1580,38 @@ async fn persist_single_template(
 // Was a method on `ApiProxyConfig`, then briefly a repository module. It writes
 // the api-proxy config file, so it belongs with the rest of the configuration
 // bootstrap; living in `repository` made that layer call back into this one.
-fn serialize_api_proxy_config(config: &ApiProxyConfigDto) -> Result<String, String> {
-    let mut serialized = String::new();
-    let options = serde_saphyr::ser_options! {prefer_block_scalars: false};
-    serde_saphyr::to_fmt_writer_with_options(&mut serialized, config, options)
-        .map_err(|err| format!("Could not serialize api proxy config: {err}"))?;
-    Ok(serialized)
-}
 
-async fn api_proxy_file_would_change(api_proxy_file: &str, config: &ApiProxyConfigDto) -> Result<bool, String> {
-    let serialized = serialize_api_proxy_config(config)?;
-    match tokio::fs::read_to_string(api_proxy_file).await {
-        Ok(existing) => Ok(existing != serialized),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
-        Err(err) => Err(format!("Could not read api proxy file {api_proxy_file}: {err}")),
-    }
-}
-
-async fn backfill_output_clusters_to_file(api_proxy: &ApiProxyConfig, cfg: &AppConfig, errors: &mut Vec<String>) {
-    if api_proxy.user.is_empty() {
-        return;
-    }
-    let paths = ArcSwap::load(&cfg.paths);
-    let api_proxy_file = paths.api_proxy_file_path.as_str();
-    let dto = ApiProxyConfigDto::from(api_proxy);
-    match api_proxy_file_would_change(api_proxy_file, &dto).await {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(err) => {
-            errors.push(err);
-            return;
+/// Adds the accounts and music ids that `candidate` took from the user DB to
+/// the file users and returns whether anything changed. `candidate` starts
+/// with the file users in file order, so entries match by position; names can
+/// be env references here.
+fn add_stored_users(file_users: &mut Vec<TargetUserDto>, candidate: &[TargetUser]) -> bool {
+    let mut changed = false;
+    for (index, target) in candidate.iter().enumerate() {
+        let Some(file_target) = file_users.get_mut(index) else {
+            file_users.push(TargetUserDto::from(target));
+            changed = true;
+            continue;
+        };
+        for (index, credential) in target.credentials.iter().enumerate() {
+            let Some(file_credential) = file_target.credentials.get_mut(index) else {
+                file_target.credentials.push(credential.as_ref().into());
+                changed = true;
+                continue;
+            };
+            let has_id = file_credential.music_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+            if !has_id && credential.normalized_music_id().is_some() {
+                file_credential.music_id.clone_from(&credential.music_id);
+                changed = true;
+            }
         }
     }
-    let config = ArcSwap::load(&cfg.config);
-    let backup_dir = config.get_backup_dir();
-    if let Err(err) = save_api_proxy(api_proxy_file, backup_dir.as_ref(), &dto).await {
-        errors.push(format!("Error saving api proxy file: {err}"));
-    }
+    changed
+}
+
+fn same_user_layout(file_users: &[TargetUserDto], users: &[TargetUser]) -> bool {
+    file_users.len() == users.len()
+        && file_users.iter().zip(users).all(|(file, user)| file.credentials.len() == user.credentials.len())
 }
 
 // we have the option to store user in the config file or in the user_db
@@ -1637,7 +1649,9 @@ async fn migrate_api_user_loaded(
     if api_proxy.use_user_db {
         // we have user defined in config file.
         // we migrate them to the db and delete them from the config file
-        if !&api_proxy.user.is_empty() {
+        if !api_proxy.user.is_empty()
+            && auto_write_allowed(cfg, Path::new(api_proxy_file), "move of the users to the user db")
+        {
             if let Err(err) = merge_api_user(cfg, &api_proxy.user).await {
                 errors.push(err.to_string());
                 let mut users = stored_users.users.clone();
@@ -1645,49 +1659,73 @@ async fn migrate_api_user_loaded(
                 api_proxy.user = users;
                 return false;
             }
-            let config = ArcSwap::load(&cfg.config);
-            let backup_dir = config.get_backup_dir();
-            api_proxy.user = vec![];
-            if let Err(err) =
-                save_api_proxy(api_proxy_file, backup_dir.as_ref(), &ApiProxyConfigDto::from(&*api_proxy)).await
-            {
+            if let Err(err) = remove_users_from_file(api_proxy, cfg, api_proxy_file).await {
                 errors.push(format!("Error saving api proxy file: {err}"));
             }
         }
         let mut candidate = candidate;
         api_proxy.resolve_target_users(&mut candidate);
         api_proxy.user = candidate;
-    } else {
-        backfill_output_clusters_to_file(api_proxy, cfg, errors).await;
-        let user_db_path = get_api_user_db_path(cfg);
-        if stored_users.db_exists {
-            // we can't have user defined in db file.
-            // we need to load them and save them into the config file
-            let mut candidate = candidate;
-            api_proxy.resolve_target_users(&mut candidate);
-            api_proxy.user = candidate;
-
-            let config = ArcSwap::load(&cfg.config);
-            let backup_dir = config.get_backup_dir();
-            let dto = ApiProxyConfigDto::from(&*api_proxy);
-            match api_proxy_file_would_change(api_proxy_file, &dto).await {
-                Ok(true) => {
-                    if let Err(err) = save_api_proxy(api_proxy_file, backup_dir.as_ref(), &dto).await {
-                        errors.push(format!("Error saving api proxy file: {err}"));
-                    } else {
-                        backup_api_user_db_file(cfg, &user_db_path).await;
-                        let _ = tokio::fs::remove_file(&user_db_path).await;
-                    }
-                }
-                Ok(false) => {
+    } else if stored_users.db_exists {
+        // we can't have user defined in db file.
+        // we need to load them and save them into the config file
+        let mut candidate = candidate;
+        api_proxy.resolve_target_users(&mut candidate);
+        if auto_write_allowed(cfg, Path::new(api_proxy_file), "move of the user db users to the file") {
+            match add_stored_users_to_file(api_proxy, cfg, api_proxy_file, &candidate).await {
+                Ok(()) => {
+                    let user_db_path = get_api_user_db_path(cfg);
                     backup_api_user_db_file(cfg, &user_db_path).await;
                     let _ = tokio::fs::remove_file(&user_db_path).await;
                 }
-                Err(err) => errors.push(err),
+                Err(err) => errors.push(format!("Error saving api proxy file: {err}")),
             }
         }
+        api_proxy.user = candidate;
     }
     true
+}
+
+/// Reads api-proxy.yml without resolving `${env:VAR}`, so a migration changes
+/// only its own fields. Fails when the users are not the loaded ones anymore.
+fn read_file_users_as_written(
+    api_proxy_file: &str,
+    loaded: &ApiProxyConfig,
+) -> Result<ApiProxyConfigDto, TuliproxError> {
+    let dto = read_api_proxy_file(api_proxy_file, false)?
+        .ok_or_else(|| TuliproxError::ConfigApiProxy(format!("{api_proxy_file} is missing")))?;
+    if !same_user_layout(&dto.user, &loaded.user) {
+        return Err(TuliproxError::ConfigApiProxy(format!("{api_proxy_file} changed while its users were loaded")));
+    }
+    Ok(dto)
+}
+
+// Both writers below run without taking the api-proxy file lock: a reload
+// already holds it around the whole read, and at startup nothing else writes.
+async fn remove_users_from_file(
+    api_proxy: &ApiProxyConfig,
+    cfg: &AppConfig,
+    api_proxy_file: &str,
+) -> Result<(), TuliproxError> {
+    let mut dto = read_file_users_as_written(api_proxy_file, api_proxy)?;
+    dto.user = Vec::new();
+    let backup_dir = cfg.config.load().get_backup_dir().into_owned();
+    save_api_proxy(api_proxy_file, &backup_dir, &dto).await
+}
+
+/// `api_proxy.user` still holds the file users, `candidate` the merged list.
+async fn add_stored_users_to_file(
+    api_proxy: &ApiProxyConfig,
+    cfg: &AppConfig,
+    api_proxy_file: &str,
+    candidate: &[TargetUser],
+) -> Result<(), TuliproxError> {
+    let mut dto = read_file_users_as_written(api_proxy_file, api_proxy)?;
+    if !add_stored_users(&mut dto.user, candidate) {
+        return Ok(());
+    }
+    let backup_dir = cfg.config.load().get_backup_dir().into_owned();
+    save_api_proxy(api_proxy_file, &backup_dir, &dto).await
 }
 
 /// Startup id migration: every account without a music id gets a
@@ -1703,6 +1741,17 @@ async fn migrate_api_user_loaded(
 /// stay without an id until the next restart or an API save.
 async fn migrate_music_ids(cfg: &AppConfig, api_proxy: &mut ApiProxyConfig) {
     use tuliprox_core::model::generate_music_id;
+
+    // An id that is not stored would differ after every restart and leave
+    // orphaned music state behind, so these accounts get none.
+    let missing_id = api_proxy.user.iter().flat_map(|t| &t.credentials).any(|u| u.normalized_music_id().is_none());
+    let users_in_file = !api_proxy.use_user_db || !file_exists_async(&get_api_user_db_path(cfg)).await;
+    if users_in_file && missing_id {
+        let api_proxy_file = cfg.paths.load().api_proxy_file_path.clone();
+        if !auto_write_allowed(cfg, Path::new(&api_proxy_file), "music ids, accounts without one have no music state") {
+            return;
+        }
+    }
 
     let mut taken: HashSet<String> = HashSet::new();
     for target_user in &api_proxy.user {
@@ -1801,6 +1850,7 @@ async fn persist_music_ids_to_yaml(
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("api-proxy file {api_proxy_file} is missing"))?;
     let mut applied: Vec<(String, String, String)> = Vec::new();
+    let mut changed = false;
     for (target, username, music_id) in planned {
         // Several blocks can carry the same target with different
         // usernames; the credential lives in exactly one of them.
@@ -1818,11 +1868,14 @@ async fn persist_music_ids_to_yaml(
             existing
         } else {
             credential.music_id = Some(music_id.clone());
+            changed = true;
             music_id.clone()
         };
         applied.push((target.clone(), username.clone(), final_id));
     }
-    save_api_proxy(&api_proxy_file, backup_dir.as_ref(), &dto).await.map_err(|err| err.to_string())?;
+    if changed {
+        save_api_proxy(&api_proxy_file, backup_dir.as_ref(), &dto).await.map_err(|err| err.to_string())?;
+    }
     Ok(applied)
 }
 
@@ -2411,17 +2464,46 @@ sources:
 
         let mut errors = Vec::new();
         // 1. Migrate into user_db
+        let proxy_file = config_dir.join("api-proxy.yml").to_string_lossy().to_string();
+        let backup_dir = config_dir.join("backup").to_string_lossy().to_string();
+        let written = shared::model::ApiProxyConfigDto::from(&api_proxy);
+        super::save_api_proxy(&proxy_file, &backup_dir, &written).await.expect("write api-proxy.yml");
         super::migrate_api_user(&mut api_proxy, &app_config, &mut errors).await;
         assert!(errors.is_empty(), "migrate to db errors: {errors:?}");
         assert_eq!(api_proxy.user.len(), 1);
         assert_eq!(api_proxy.user[0].credentials[0].raw_player_features, Some(player_features.clone()));
 
-        // 2. Switch use_user_db to false and migrate back to config file
-        api_proxy.use_user_db = false;
+        let mut raw = super::read_api_proxy_file(&proxy_file, false).expect("raw read").expect("found");
+        assert!(raw.user.is_empty(), "the users moved to the db: {:?}", raw.user);
+
+        // 2. Switch use_user_db to false in the file and migrate back, as a reload does
+        raw.use_user_db = false;
+        super::save_api_proxy(&proxy_file, &backup_dir, &raw).await.expect("write api-proxy.yml");
+        let mut api_proxy = tuliprox_core::model::ApiProxyConfig::from(&raw);
         super::migrate_api_user(&mut api_proxy, &app_config, &mut errors).await;
         assert!(errors.is_empty(), "migrate to config errors: {errors:?}");
         assert_eq!(api_proxy.user.len(), 1);
         assert_eq!(api_proxy.user[0].credentials[0].raw_player_features, Some(player_features.clone()));
+        let raw = super::read_api_proxy_file(&proxy_file, false).expect("raw read").expect("found");
+        assert_eq!(raw.user.len(), 1);
+        assert_eq!(raw.user[0].credentials[0].username, "tester");
+        assert_eq!(raw.user[0].credentials[0].player_features, Some(player_features));
+        assert!(!tuliprox_repository::get_api_user_db_path(&app_config).exists());
+    }
+
+    #[tokio::test]
+    async fn missing_api_proxy_file_never_drops_the_user_db() {
+        let dir = tempdir().expect("temp dir");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        let mut api_proxy = super::read_api_proxy(&app_config, true).await.expect("read").expect("found");
+        tuliprox_repository::store_api_user(&app_config, &api_proxy.user).await.expect("seed user db");
+        tokio::fs::remove_file(&proxy_path).await.expect("remove api-proxy.yml");
+
+        let mut errors = Vec::new();
+        super::migrate_api_user(&mut api_proxy, &app_config, &mut errors).await;
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(tuliprox_repository::get_api_user_db_path(&app_config).exists());
     }
 
     fn test_app_config_with_proxy(api_proxy_path: &Path) -> tuliprox_core::model::AppConfig {
@@ -3016,6 +3098,159 @@ plans:
         assert!(username_file.exists(), "the username-keyed file stays in place after a persist failure");
         let yaml_after = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
         assert!(!yaml_after.contains("music_id"), "no id reached the file: {yaml_after}");
+    }
+
+    const HAND_FORMATTED_YAML: &str = "# my users\nuser:\n  - target: 'default'\n    credentials:\n      # the boss\n      - password: \"alicepass\"\n        username: alice\n        music_id: \"0123456789abcdef0123456789abcdef\"\n\nserver:\n    - {name: default, protocol: http, host: localhost, port: 8901, timezone: UTC, message: '', path: /}\n";
+
+    #[tokio::test]
+    async fn hand_formatted_api_proxy_is_not_rewritten_on_load() {
+        let dir = tempdir().expect("temp dir");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), HAND_FORMATTED_YAML).await;
+
+        for _ in 0..2 {
+            super::read_api_proxy_config_at_startup(&app_config, true).await.expect("startup read").expect("found");
+            super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+        }
+
+        let after = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert_eq!(after, HAND_FORMATTED_YAML);
+    }
+
+    #[tokio::test]
+    async fn env_reference_in_api_proxy_survives_a_load() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_PROXY_LOAD_PASS_41C7", "resolved-secret");
+        let yaml = HAND_FORMATTED_YAML.replace("alicepass", "${env:TULIPROX_TEST_PROXY_LOAD_PASS_41C7}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+
+        let api_proxy = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+
+        assert_eq!(api_proxy.user[0].credentials[0].password, "resolved-secret");
+        let after = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert_eq!(after, yaml);
+    }
+
+    #[tokio::test]
+    async fn users_moved_to_the_db_keep_env_references_in_the_file() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_PROXY_HOST_41C7", "resolved.example");
+        let yaml = format!(
+            "use_user_db: true\n{}",
+            HAND_FORMATTED_YAML.replace("host: localhost", "host: \"${env:TULIPROX_TEST_PROXY_HOST_41C7}\"")
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+
+        let api_proxy = super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+
+        assert_eq!(api_proxy.server[0].host, "resolved.example");
+        assert_eq!(api_proxy.user[0].credentials[0].username, "alice");
+        let raw = super::read_api_proxy_file(&proxy_path.to_string_lossy(), false).expect("raw read").expect("found");
+        assert_eq!(raw.server[0].host, "${env:TULIPROX_TEST_PROXY_HOST_41C7}");
+        assert!(raw.user.is_empty(), "the users live in the db now: {:?}", raw.user);
+    }
+
+    #[tokio::test]
+    async fn users_moved_to_the_file_keep_existing_entries_as_written() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_PROXY_USER_41C7", "alice");
+        std::env::set_var("TULIPROX_TEST_PROXY_PASS_41C7", "resolved-secret");
+        let yaml = ALICE_YAML
+            .replace("username: alice", "username: ${env:TULIPROX_TEST_PROXY_USER_41C7}")
+            .replace("alicepass", "${env:TULIPROX_TEST_PROXY_PASS_41C7}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        let db_users = vec![
+            tuliprox_core::model::TargetUser {
+                target: "default".to_string(),
+                credentials: vec![
+                    std::sync::Arc::new(db_credential_with_music_id("alice", "dbpass", "db-alice-id")),
+                    std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music")),
+                ],
+            },
+            tuliprox_core::model::TargetUser {
+                target: "other".to_string(),
+                credentials: vec![std::sync::Arc::new(db_credential("carol", "carolpass", "carol-music"))],
+            },
+        ];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+        let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+
+        super::read_api_proxy_config(&app_config, true).await.expect("reload").expect("found");
+
+        let raw = super::read_api_proxy_file(&proxy_path.to_string_lossy(), false).expect("raw read").expect("found");
+        let written: Vec<(&str, &str, &str, Option<&str>)> = raw
+            .user
+            .iter()
+            .flat_map(|target| {
+                target.credentials.iter().map(|cred| {
+                    (target.target.as_str(), cred.username.as_str(), cred.password.as_str(), cred.music_id.as_deref())
+                })
+            })
+            .collect();
+        assert_eq!(
+            written,
+            vec![
+                (
+                    "default",
+                    "${env:TULIPROX_TEST_PROXY_USER_41C7}",
+                    "${env:TULIPROX_TEST_PROXY_PASS_41C7}",
+                    Some("db-alice-id")
+                ),
+                ("default", "bob", "bobpass", None),
+                ("other", "carol", "carolpass", None),
+            ]
+        );
+        assert!(!db_path.exists(), "the db is gone once the file holds its users");
+
+        let first = tokio::fs::read(&proxy_path).await.expect("api-proxy.yml");
+        super::read_api_proxy_config(&app_config, true).await.expect("second reload").expect("found");
+        assert_eq!(tokio::fs::read(&proxy_path).await.expect("api-proxy.yml"), first);
+    }
+
+    #[tokio::test]
+    async fn disabled_auto_write_keeps_the_files_and_migrates_in_memory() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = format!("use_user_db: true\nplans:\n  - name: gold\n    max_connections: 3\n{ALICE_YAML}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+
+        let api_proxy =
+            super::read_api_proxy_config_at_startup(&app_config, true).await.expect("startup read").expect("found");
+
+        assert_eq!(api_proxy.user[0].credentials[0].username, "alice");
+        assert_eq!(api_proxy.plans.iter().map(|plan| plan.name.as_str()).collect::<Vec<_>>(), vec!["gold"]);
+        assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), yaml);
+        assert!(!dir.path().join("plans.yml").exists());
+        assert!(!tuliprox_repository::get_api_user_db_path(&app_config).exists());
+    }
+
+    #[tokio::test]
+    async fn disabled_auto_write_keeps_the_user_db_and_assigns_no_music_id() {
+        let dir = tempdir().expect("temp dir");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        disable_auto_write(&app_config);
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "default".to_string(),
+            credentials: vec![std::sync::Arc::new(db_credential("bob", "bobpass", "bob-music"))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+
+        let api_proxy =
+            super::read_api_proxy_config_at_startup(&app_config, true).await.expect("startup read").expect("found");
+
+        let users: Vec<(&str, Option<&str>)> = api_proxy.user[0]
+            .credentials
+            .iter()
+            .map(|cred| (cred.username.as_str(), cred.music_id.as_deref()))
+            .collect();
+        assert_eq!(users, vec![("alice", None), ("bob", None)]);
+        assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), ALICE_YAML);
+        assert!(tuliprox_repository::get_api_user_db_path(&app_config).exists());
+    }
+
+    fn disable_auto_write(app_config: &tuliprox_core::model::AppConfig) {
+        let mut config = (**app_config.config.load()).clone();
+        config.config_auto_write_disabled = true;
+        app_config.config.store(std::sync::Arc::new(config));
     }
 
     #[tokio::test]

@@ -93,6 +93,8 @@ pub struct ConfigDto {
     pub config_hot_reload: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disk_based_processing: bool,
+    #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
+    pub auto_write_config_files: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub accept_insecure_ssl_certificates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +156,7 @@ impl Default for ConfigDto {
             update_on_boot: false,
             config_hot_reload: false,
             disk_based_processing: false,
+            auto_write_config_files: true,
             accept_insecure_ssl_certificates: false,
             web_ui: None,
             messaging: None,
@@ -230,6 +233,8 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             config_hot_reload: bool,
             #[serde(default)]
             disk_based_processing: bool,
+            #[serde(default = "default_as_true")]
+            auto_write_config_files: bool,
             #[serde(default)]
             accept_insecure_ssl_certificates: bool,
             #[serde(default)]
@@ -289,6 +294,7 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             update_on_boot: raw.update_on_boot,
             config_hot_reload: raw.config_hot_reload,
             disk_based_processing: raw.disk_based_processing,
+            auto_write_config_files: raw.auto_write_config_files,
             accept_insecure_ssl_certificates: raw.accept_insecure_ssl_certificates,
             web_ui: raw.web_ui,
             messaging: raw.messaging,

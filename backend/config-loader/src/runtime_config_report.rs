@@ -96,6 +96,7 @@ fn runtime_config_to_dto(config: &Config) -> ConfigDto {
         update_on_boot: config.update_on_boot,
         config_hot_reload: config.config_hot_reload,
         disk_based_processing: config.disk_based_processing,
+        auto_write_config_files: !config.config_auto_write_disabled,
         accept_insecure_ssl_certificates: config.accept_insecure_ssl_certificates,
         web_ui: config.web_ui.as_ref().map(shared::model::WebUiConfigDto::from),
         messaging: config.messaging.as_ref().map(shared::model::MessagingConfigDto::from),

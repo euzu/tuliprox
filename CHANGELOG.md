@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Option to turn off automatic config file writes.** With `auto_write_config_files: false` in `config.yml` (switch in
+  the main config of the Web UI) only explicit saves change config files. Migrations and provider account updates then
+  apply in memory. See [config.yml](docs/src/configuration/config.md#automatic-config-file-writes).
+- `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
+- Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
+  their values.
+
 - **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after
   the **Library** step, with the same fields as the Subsonic config page. Per-user scrobbling tokens and the
   failover group, panel, and job settings stay out of the wizard. See

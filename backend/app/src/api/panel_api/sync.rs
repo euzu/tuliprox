@@ -53,7 +53,9 @@ pub(super) fn refresh_internal_sources(app_state: &Arc<AppState>) {
 }
 
 pub(super) fn should_reload_sources_after_internal_write(app_state: &AppState) -> bool {
-    !app_state.app_config.config.load().config_hot_reload
+    // Without automatic writes the file stays unchanged and the watcher never fires.
+    let config = app_state.app_config.config.load();
+    !config.config_hot_reload || config.config_auto_write_disabled
 }
 
 pub(super) fn resolve_batch_alias_path(batch_url: Option<&str>) -> Result<Option<PathBuf>, TuliproxError> {

@@ -4,6 +4,7 @@ use crate::{
         model::AppState,
         source_yml_patch::{apply_runtime_source_patches, execute_source_yml_patches_locked, SourcesYmlPatch},
     },
+    config_loader::auto_write_allowed,
     model::{ConfigInput, SourcesConfig},
     repository::{get_csv_file_path, BatchAccountStateUpdate},
 };
@@ -195,7 +196,9 @@ async fn persist_group(
         return;
     }
     // `Some(matched)` for CSV; the CSV mutation already rebuilds the lineup when it changes the file.
-    let (written, refreshed) = if batch.is_some() {
+    let (written, refreshed) = if !auto_write_allowed(&app_state.app_config, path, "provider account changes") {
+        (Ok(None), false)
+    } else if batch.is_some() {
         match csv_patch_batch_update_account_states(app_state, &guard, InputType::XtreamBatch, path, &csv_updates).await
         {
             Ok(receipt) => (Ok(Some(receipt.matched)), receipt.changed),
@@ -420,6 +423,72 @@ alias;user2;pass2;http://provider;1;\n";
             .await
             .map(|_| ())
         }
+    }
+
+    fn disable_auto_write(app: &AppState) {
+        let mut config = (**app.app_config.config.load()).clone();
+        config.config_auto_write_disabled = true;
+        app.app_config.config.store(Arc::new(config));
+    }
+
+    #[tokio::test]
+    async fn disabled_auto_write_applies_account_changes_in_memory_only() -> Result<(), Box<dyn std::error::Error>> {
+        for batch in [false, true] {
+            let (_dir, app, path) = fixture(batch).await?;
+            disable_auto_write(&app);
+            let original = tokio::fs::read_to_string(&path).await?;
+
+            // The added account exists in memory only, the renewal after it must still find it.
+            if batch {
+                let guard = app.app_config.file_locks.write_lock(&path).await;
+                crate::api::internal_csv::csv_patch_batch_append(
+                    &app,
+                    &guard,
+                    &path,
+                    InputType::XtreamBatch,
+                    "added",
+                    "http://provider",
+                    "user3",
+                    "pass3",
+                    None,
+                )
+                .await?;
+            } else {
+                crate::api::source_yml_patch::execute_account_source_patches(
+                    &app,
+                    &path,
+                    &[SourcesYmlPatch::AddAlias {
+                        input_name: Arc::from("root"),
+                        alias_name: Arc::from("added"),
+                        base_url: "http://provider".to_string(),
+                        username: "user3".to_string(),
+                        password: "pass3".to_string(),
+                        exp_date: None,
+                    }],
+                )
+                .await?;
+            }
+            renew(&app, &path, batch, "added", ("user3", "pass3")).await?;
+            renew(&app, &path, batch, "root", ("user", "pass")).await?;
+
+            let sources = app.app_config.sources.load_full();
+            let input = &sources.inputs[0];
+            assert_eq!(input.exp_date, Some(2_000_000_000), "batch={batch}");
+            let aliases: Vec<(&str, Option<&str>, Option<i64>)> = input
+                .aliases
+                .iter()
+                .flatten()
+                .map(|alias| (alias.name.as_ref(), alias.username.as_deref(), alias.exp_date))
+                .collect();
+            assert_eq!(aliases, vec![("added", Some("user3"), Some(2_000_000_000))], "batch={batch}");
+
+            let observation = banned();
+            app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
+            assert!(persist_observation(&app, &observation).await?, "batch={batch}");
+            assert!(app.app_config.sources.load().inputs[0].account_disabled, "batch={batch}");
+            assert_eq!(tokio::fs::read_to_string(&path).await?, original, "batch={batch}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
