@@ -3846,14 +3846,11 @@ mod tests {
     /// named by `TULIPROX_TEST_ENCODER_GATE` appears, then exits.
     #[cfg(unix)]
     fn gated_encoder_script(dir: &std::path::Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("gated-encoder.sh");
-        std::fs::write(
+        tuliprox_channels::test_support::write_executable_script(
             &script,
             "#!/bin/sh\nwhile [ ! -e \"$TULIPROX_TEST_ENCODER_GATE\" ]; do sleep 0.02; done\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         script
     }
 

@@ -387,9 +387,9 @@ async fn scheduler_starts_a_due_live_capture_while_another_capture_is_running() 
         .await?;
         let script = counting_ffmpeg(dir.path(), &dir.path().join("spawns.log"));
         let write_initial = if has_data { "printf recorded > \"$output\"" } else { ":" };
-        std::fs::write(&script, format!(
+        crate::recording::write_test_script(&script, &format!(
             "#!/bin/sh\nfor arg in \"$@\"; do output=\"$arg\"; done\ncase \"$output\" in\n*immediate.ts.partial) {write_initial}; touch \"$output.ready\"; read -r control ;;\n*) printf recorded > \"$output\" ;;\nesac\nexit 0\n"
-        ))?;
+        ));
         let stub = StubCapacity::with_room();
         let capacity: Arc<dyn RecordingCapacityPort> = stub.clone();
         let config = RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() });

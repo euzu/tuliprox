@@ -2985,12 +2985,12 @@ mod tests {
         );
         assert_eq!(live_names(&app), vec!["music".to_string()], "the rollback restores the previous live scan roots");
 
-        // Wait for the rollback build itself: it runs over the
-        // restored music root, so the jazz track stays invisible
-        // and no later timestamp change can be mistaken for it.
+        // The failed reload may publish an index over the jazz root
+        // before the rollback build runs over the restored music root,
+        // so wait for a new index without the jazz track.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if app.music_index.built_at_ms() != built_before {
+            if app.music_index.built_at_ms() != built_before && app.music_index.load().track(&jazz_track_id).is_none() {
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "the rollback rebuild runs");

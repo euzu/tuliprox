@@ -8,6 +8,11 @@ description = "Shared scheduled-channel core: collections, enumerators, playout,
 [lints]
 workspace = true
 
+[features]
+# Exposes the script helper to the tests of dependent crates. Enable it from
+# `[dev-dependencies]` only.
+test-support = []
+
 [dependencies]
 bytes.workspace = true
 chrono.workspace = true
