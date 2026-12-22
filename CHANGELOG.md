@@ -8,7 +8,8 @@
   [Sessions, HLS, Catchup and Reconnects](docs/src/configuration/connection-handling-sessions-and-reconnects.md).
 - **Option to turn off automatic config file writes.** With `auto_write_config_files: false` in `config.yml` (switch in
   the main config of the Web UI) only explicit saves change config files. Migrations and provider account states then
-  apply in memory. Accounts bought or renewed through a panel API are always saved. See [config.yml](docs/src/configuration/config.md#automatic-config-file-writes).
+  apply in memory. For inputs with a `panel_api` accounts and their reported states are always saved. See
+  [config.yml](docs/src/configuration/config.md#automatic-config-file-writes).
 - `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
 - Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
   their values.

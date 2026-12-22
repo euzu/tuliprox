@@ -12,21 +12,25 @@ const PLUGINS_SECTION: &str = "# WebAssembly plugins. Added on the first start s
 # set `enabled: false` to turn the plugin system off.\n\
 plugins:\n  enabled: true\n";
 
-/// The rest of the line of a top-level key, quoted or not. Comments and nested keys do not count.
-fn top_level_value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.lines().filter(|line| !line.starts_with([' ', '\t', '#', '-'])).find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        (key.trim_end().trim_matches(['"', '\'']) == name).then_some(value)
+/// A top-level `plugins` key, quoted or not. Comments and nested keys do not count.
+fn has_plugins_section(text: &str) -> bool {
+    text.lines().any(|line| {
+        !line.starts_with([' ', '\t', '#', '-'])
+            && line.split_once(':').is_some_and(|(key, _)| key.trim_end().trim_matches(['"', '\'']) == "plugins")
     })
 }
 
-fn has_plugins_section(text: &str) -> bool { top_level_value(text, "plugins").is_some() }
-
-/// The config is not loaded yet, so the option is read from the text.
-fn auto_write_disabled(text: &str) -> bool {
-    top_level_value(text, "auto_write_config_files").is_some_and(|value| {
-        let value = value.split(" #").next().unwrap_or_default().trim().trim_matches(['"', '\'']);
-        crate::utils::resolve_env_var(value).trim().eq_ignore_ascii_case("false")
+/// The config is not loaded yet, so only this option is read from the file.
+/// A file that does not parse is not changed either.
+fn auto_write_allowed(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct WriteOption {
+        #[serde(default = "shared::defaults::default_as_true")]
+        auto_write_config_files: bool,
+    }
+    std::fs::File::open(path).is_ok_and(|file| {
+        shared::utils::yaml_from_reader::<_, WriteOption>(crate::utils::config_file_reader(file, true))
+            .is_ok_and(|option| option.auto_write_config_files)
     })
 }
 
@@ -55,8 +59,8 @@ pub async fn ensure_section(config_file_path: &str) {
     let Some(addition) = missing_section(&text) else {
         return;
     };
-    if auto_write_disabled(&text) {
-        info!("{config_file_path} has no `plugins:` section and automatic writes are off, plugins stay off");
+    if !auto_write_allowed(path) {
+        info!("{config_file_path} has no `plugins:` section and is not updated, plugins stay off");
         return;
     }
     let appended = async {
@@ -108,7 +112,13 @@ mod tests {
     async fn leaves_the_file_alone_when_automatic_writes_are_off() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yml");
-        for (value, written) in [("false", false), ("false # read-only", false), ("true", true)] {
+        for (value, written) in [
+            ("false", false),
+            ("false # read-only", false),
+            ("false\t# tab", false),
+            ("\n  false", false),
+            ("true", true),
+        ] {
             let text = format!("auto_write_config_files: {value}\napi:\n  port: 1\n");
             std::fs::write(&path, &text).unwrap();
             ensure_section(path.to_str().unwrap()).await;

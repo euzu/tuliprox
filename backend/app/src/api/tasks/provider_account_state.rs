@@ -192,15 +192,14 @@ async fn persist_group(
                 disable: observation.is_persistent_block(),
             });
         }
-        accepted.push(observation);
+        accepted.push((observation, to_file));
     }
     if accepted.is_empty() {
         return;
     }
-    let names = || accepted.iter().map(|observation| Arc::clone(&observation.name));
     // Runtime exclusions survive failed writes. Each CAS also checks the identity.
     if let Err(err) = apply_runtime_source_patches(&app_state.app_config, &patches) {
-        report.fail(names(), err);
+        report.fail(accepted.iter().map(|(observation, _)| Arc::clone(&observation.name)), err);
         return;
     }
     // `Some(matched)` for CSV; the CSV mutation already rebuilds the lineup when it changes the file.
@@ -221,10 +220,16 @@ async fn persist_group(
     if !refreshed {
         app_state.active_provider.update_config(&app_state.app_config);
     }
+    // Accounts that are only kept in memory are done, whatever happened to the file.
+    let (to_file, runtime_only): (Vec<_>, Vec<_>) = accepted.into_iter().partition(|(_, to_file)| *to_file);
+    for (observation, _) in runtime_only {
+        app_state.active_provider.acknowledge_account_observation(observation);
+        report.persisted.push(Arc::clone(&observation.name));
+    }
     match written {
-        Err(err) => report.fail(names(), err),
+        Err(err) => report.fail(to_file.iter().map(|(observation, _)| Arc::clone(&observation.name)), err),
         Ok(matched) => {
-            for observation in accepted {
+            for (observation, _) in to_file {
                 if matched.as_ref().is_some_and(|matched| !matched.contains(&observation.identity)) {
                     report.fail(
                         [Arc::clone(&observation.name)],
@@ -466,6 +471,40 @@ alias;user2;pass2;http://provider;1;\n";
             let unchanged = tokio::fs::read_to_string(&path).await? == original;
             assert_eq!(unchanged, !panel, "batch={batch} panel={panel}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_panel_save_does_not_keep_runtime_only_accounts_pending() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_dir, app, path) = fixture(false).await?;
+        disable_auto_write(&app);
+        app.app_config.sources.rcu(|sources| {
+            let mut next = (**sources).clone();
+            let mut other = (*next.inputs[0]).clone();
+            other.id = 2;
+            other.name = Arc::from("other");
+            other.username = Some("user2".to_string());
+            other.password = Some("pass2".to_string());
+            Arc::make_mut(&mut next.inputs[0]).panel_api =
+                Some(crate::model::PanelApiConfig::from(&shared::model::PanelApiConfigDto::default()));
+            next.inputs.push(Arc::new(other));
+            next
+        });
+        app.active_provider.update_config(&app.app_config);
+        tokio::fs::write(&path, "inputs: [").await?;
+
+        let other = ProviderAccountObservation { name: Arc::from("other"), ..banned_alias() };
+        let observations = [banned(), other];
+        for observation in &observations {
+            app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
+        }
+        let report = persist_observations(&app, &observations).await;
+
+        assert_eq!(report.failed.iter().map(|(name, _)| name.to_string()).collect::<Vec<_>>(), ["root"]);
+        assert!(app.active_provider.is_observation_pending(&observations[0]));
+        assert!(!app.active_provider.is_observation_pending(&observations[1]));
+        assert!(app.app_config.sources.load().inputs.iter().all(|input| input.account_disabled));
         Ok(())
     }
 

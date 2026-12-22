@@ -36,7 +36,7 @@ use tuliprox_core::{
 };
 use tuliprox_repository::{
     backup_api_user_db_file, csv_read_inputs, csv_write_inputs, get_api_user_db_path, is_csv_file, load_api_user,
-    load_failover_overrides, merge_api_user,
+    load_failover_overrides, merge_api_user, store_api_user,
 };
 use url::Url;
 
@@ -1736,6 +1736,65 @@ async fn add_stored_users_to_file(
     }
     let backup_dir = cfg.config.load().get_backup_dir().into_owned();
     save_api_proxy(api_proxy_file, &backup_dir, &dto).await
+}
+
+/// Saves the accounts of an API change to the store that owns them and takes
+/// them out of the other store. While automatic writes are off a move can be
+/// open, and a deleted user or an old password would come back from there on
+/// the next load. The caller holds the api-proxy file lock and publishes
+/// `api_proxy` only after this succeeded.
+pub async fn save_api_users(cfg: &AppConfig, api_proxy: &ApiProxyConfig) -> Result<(), TuliproxError> {
+    let api_proxy_file = cfg.paths.load().api_proxy_file_path.clone();
+    let backup_dir = cfg.config.load().get_backup_dir().into_owned();
+    let live = cfg.api_proxy.load_full();
+    let live_users = live.as_deref().map(|live| live.user.as_slice()).unwrap_or_default();
+    if api_proxy.use_user_db {
+        // Read first: a file that cannot be read stops the save before anything is stored.
+        let file = read_api_proxy_file(&api_proxy_file, false)?;
+        store_api_user(cfg, &api_proxy.user).await.map_err(|err| TuliproxError::ConfigApiProxy(err.to_string()))?;
+        if let Some(mut dto) = file {
+            if remove_live_users(&mut dto.user, live_users) {
+                save_api_proxy(&api_proxy_file, &backup_dir, &dto).await?;
+            }
+        }
+        return Ok(());
+    }
+    save_api_proxy(&api_proxy_file, &backup_dir, &ApiProxyConfigDto::from(api_proxy)).await?;
+    let stored = read_stored_users(cfg).await;
+    // Users of an unreadable db were never loaded, so the file does not have them.
+    if stored.db_exists && stored.load_error.is_none() {
+        let user_db_path = get_api_user_db_path(cfg);
+        backup_api_user_db_file(cfg, &user_db_path).await;
+        fs::remove_file(&user_db_path).await.map_err(|err| {
+            TuliproxError::ConfigApiProxy(format!("Failed to remove user db {}: {err}", user_db_path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Removes the loaded users from the file users. An entry added or changed in
+/// the file since the last load stays. Returns whether anything was removed.
+fn remove_live_users(file_users: &mut Vec<TargetUserDto>, live_users: &[TargetUser]) -> bool {
+    let live: HashSet<(&str, &str, &str)> = live_users
+        .iter()
+        .flat_map(|target| {
+            target.credentials.iter().map(|user| (target.target.trim(), user.username.trim(), user.password.trim()))
+        })
+        .collect();
+    let mut removed = false;
+    for target in file_users.iter_mut() {
+        let name = resolve_env_var(&target.target);
+        target.credentials.retain(|user| {
+            let (username, password) = (resolve_env_var(&user.username), resolve_env_var(&user.password));
+            let keep = !live.contains(&(name.trim(), username.trim(), password.trim()));
+            removed |= !keep;
+            keep
+        });
+    }
+    if removed {
+        file_users.retain(|target| !target.credentials.is_empty());
+    }
+    removed
 }
 
 /// Startup id migration: every account without a music id gets a
