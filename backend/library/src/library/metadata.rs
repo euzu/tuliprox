@@ -404,6 +404,14 @@ impl MediaMetadata {
         }
     }
 
+    pub fn genres(&self) -> Option<&Vec<String>> {
+        match self {
+            MediaMetadata::Movie(m) => m.genres.as_ref(),
+            MediaMetadata::Series(s) => s.genres.as_ref(),
+            MediaMetadata::Music(_) => None,
+        }
+    }
+
     pub fn poster(&self) -> Option<&str> {
         match self {
             MediaMetadata::Movie(m) => m.poster.as_deref().or(m.fanart.as_deref()),

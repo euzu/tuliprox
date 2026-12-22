@@ -4,8 +4,12 @@ use super::{
     preserve_details_with_injected_operation_failure, write_detail_preservation_fixture, write_single_item,
     DetailPreservationOperation, PreserveDetailsOutcome,
 };
+use crate::bplustree::BPlusTreeQuery;
 use shared::{
-    model::{CatchupProperties, LiveStreamProperties, SeriesStreamProperties, StreamProperties, VideoStreamProperties},
+    model::{
+        CatchupProperties, LiveStreamProperties, PlaylistItemType, SeriesStreamProperties, StreamProperties,
+        VideoStreamProperties, XtreamCluster, XtreamPlaylistItem,
+    },
     utils::Internable,
 };
 use tempfile::tempdir;
@@ -351,4 +355,39 @@ fn preserve_details_for_disk_cluster_fills_only_missing_live_probe_fields() {
     assert_eq!(merged.audio, Some("{\"codec_name\":\"aac\"}".intern()));
     assert_eq!(merged.last_probed_timestamp, Some(1_800_000_000));
     assert_eq!(merged.last_success_timestamp, Some(1_700_000_100));
+}
+
+#[test]
+fn series_facts_from_tmdb_survive_a_refresh_without_series_details() {
+    let dir = tempdir().expect("temp dir should be created");
+    let old_path = dir.path().join("old_series.db");
+    let tmp_path = dir.path().join("tmp_series.db");
+    let series = |properties| XtreamPlaylistItem {
+        item_type: PlaylistItemType::SeriesInfo,
+        xtream_cluster: XtreamCluster::Series,
+        additional_properties: Some(StreamProperties::Series(Box::new(properties))),
+        ..make_live_item(400, None, None, None, None, 0)
+    };
+    write_single_item(
+        &old_path,
+        &series(SeriesStreamProperties {
+            tmdb: Some(1396),
+            release_date: Some("2008-01-20".into()),
+            genre: Some("Drama, Crime".into()),
+            ..SeriesStreamProperties::default()
+        }),
+    );
+    write_single_item(&tmp_path, &series(SeriesStreamProperties::default()));
+
+    preserve_details_input_xtream_playlist_cluster_to_disk(&old_path, &tmp_path).expect("merge should succeed");
+
+    let merged = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&tmp_path)
+        .expect("open merged tree")
+        .query_zero_copy(&400)
+        .expect("query")
+        .expect("item");
+    let Some(StreamProperties::Series(merged)) = merged.additional_properties else { panic!("series properties") };
+    assert_eq!(merged.tmdb, Some(1396));
+    assert_eq!(merged.release_date.as_deref(), Some("2008-01-20"));
+    assert_eq!(merged.genre.as_deref(), Some("Drama, Crime"));
 }

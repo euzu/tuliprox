@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Movies and series without a genre now get it from TMDB when `resolve_tmdb` is on.
 - **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
   playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
   type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those

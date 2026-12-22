@@ -1,3 +1,4 @@
+use super::tmdb_ids_compatible;
 use crate::{
     model::{info_doc_utils::InfoDocUtils, PlaylistEntry, StreamProperties, XtreamSeriesInfo, XtreamSeriesInfoDoc},
     utils::{
@@ -353,6 +354,22 @@ impl SeriesStreamProperties {
         if self.tmdb_rating.is_none() && self.tmdb.is_some() && self.tmdb == other.tmdb {
             self.tmdb_rating = other.tmdb_rating;
         }
+        self.fill_genre_from(other);
+    }
+
+    /// Genre of the series, `None` when it is missing or blank.
+    #[must_use]
+    pub fn filled_genre(&self) -> Option<&Arc<str>> { self.genre.as_ref().filter(|genre| !genre.trim().is_empty()) }
+
+    /// Takes the genre of `other` when this record has none and both can be the same series. Returns whether the
+    /// genre changed.
+    pub fn fill_genre_from(&mut self, other: &Self) -> bool {
+        if self.filled_genre().is_some() || !tmdb_ids_compatible(self.tmdb, other.tmdb) {
+            return false;
+        }
+        let Some(genre) = other.filled_genre() else { return false };
+        self.genre = Some(Arc::clone(genre));
+        true
     }
 
     pub(super) fn from_info_base(info: &XtreamSeriesInfo, series_id: u32) -> SeriesStreamProperties {
