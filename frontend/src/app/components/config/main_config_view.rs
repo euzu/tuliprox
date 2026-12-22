@@ -17,6 +17,7 @@ use yew::prelude::*;
 
 const LABEL_UPDATE_ON_BOOT: &str = "LABEL.UPDATE_ON_BOOT";
 const LABEL_CONFIG_HOT_RELOAD: &str = "LABEL.CONFIG_HOT_RELOAD";
+const LABEL_AUTO_WRITE_CONFIG_FILES: &str = "LABEL.AUTO_WRITE_CONFIG_FILES";
 const LABEL_USER_ACCESS_CONTROL: &str = "LABEL.USER_ACCESS_CONTROL";
 const LABEL_PROCESS_PARALLEL: &str = "LABEL.PROCESS_PARALLEL";
 const LABEL_DISK_BASED_PROCESSING: &str = "LABEL.DISK_BASED_PROCESSING";
@@ -43,6 +44,7 @@ generate_form_reducer!(
     fields {
         UpdateOnBoot => update_on_boot: bool,
         ConfigHotReload => config_hot_reload: bool,
+        AutoWriteConfigFiles => auto_write_config_files: bool,
         UserAccessControl => user_access_control: bool,
         AcceptInsecureSslCertificates => accept_insecure_ssl_certificates: bool,
         ProcessParallel => process_parallel: bool,
@@ -105,6 +107,7 @@ pub fn MainConfigView() -> Html {
             <>
                 { config_field_bool!(form_state.form, translate.t(LABEL_UPDATE_ON_BOOT), update_on_boot) }
                 { config_field_bool!(form_state.form, translate.t(LABEL_CONFIG_HOT_RELOAD), config_hot_reload) }
+                { config_field_bool!(form_state.form, translate.t(LABEL_AUTO_WRITE_CONFIG_FILES), auto_write_config_files) }
                 { config_field_bool!(form_state.form, translate.t(LABEL_USER_ACCESS_CONTROL), user_access_control) }
                 { config_field_bool!(form_state.form, translate.t(LABEL_ACCEPT_INSECURE_SSL_CERTIFICATES), accept_insecure_ssl_certificates) }
                 { config_field_bool!(form_state.form, translate.t(LABEL_PROCESS_PARALLEL), process_parallel) }
@@ -133,6 +136,7 @@ pub fn MainConfigView() -> Html {
             <>
                 { edit_field_bool!(form_state, translate.t(LABEL_UPDATE_ON_BOOT), update_on_boot, MainConfigFormAction::UpdateOnBoot) }
                 { edit_field_bool!(form_state, translate.t(LABEL_CONFIG_HOT_RELOAD), config_hot_reload, MainConfigFormAction::ConfigHotReload) }
+                { edit_field_bool!(form_state, translate.t(LABEL_AUTO_WRITE_CONFIG_FILES), auto_write_config_files, MainConfigFormAction::AutoWriteConfigFiles) }
                 { edit_field_bool!(form_state, translate.t(LABEL_USER_ACCESS_CONTROL), user_access_control, MainConfigFormAction::UserAccessControl) }
                 { edit_field_bool!(form_state, translate.t(LABEL_ACCEPT_INSECURE_SSL_CERTIFICATES), accept_insecure_ssl_certificates, MainConfigFormAction::AcceptInsecureSslCertificates) }
                 { edit_field_bool!(form_state, translate.t(LABEL_PROCESS_PARALLEL), process_parallel, MainConfigFormAction::ProcessParallel) }

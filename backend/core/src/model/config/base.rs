@@ -109,6 +109,8 @@ pub struct Config {
     pub update_on_boot: bool,
     pub config_hot_reload: bool,
     pub disk_based_processing: bool,
+    /// Inverse of `auto_write_config_files`, so the derived default keeps automatic writes on.
+    pub config_auto_write_disabled: bool,
     pub accept_insecure_ssl_certificates: bool,
     pub web_ui: Option<WebUiConfig>,
     pub messaging: Option<MessagingConfig>,
@@ -465,6 +467,7 @@ impl From<&ConfigDto> for Config {
             sleep_timer_mins: dto.sleep_timer_mins,
             update_on_boot: dto.update_on_boot,
             config_hot_reload: dto.config_hot_reload,
+            config_auto_write_disabled: !dto.auto_write_config_files,
             accept_insecure_ssl_certificates: dto.accept_insecure_ssl_certificates,
             web_ui: dto.web_ui.as_ref().map(Into::into),
             messaging: dto.messaging.as_ref().map(Into::into),

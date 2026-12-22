@@ -261,9 +261,16 @@ pub(crate) async fn migrate_stored_settings(plugins: &AppPlugins, app_config: &A
     if !system.settings_migration_pending(&current) {
         return;
     }
-    let _install = system.install_lock().await;
     let file_path = app_config.paths.load().config_file_path.clone();
+    let _install = system.install_lock().await;
     let _lock = app_config.file_locks.write_lock(std::path::Path::new(&file_path)).await;
+    if !crate::config_loader::auto_write_allowed(
+        app_config,
+        std::path::Path::new(&file_path),
+        "migrated plugin settings",
+    ) {
+        return;
+    }
     // The config may have changed while this waited for the locks.
     let Some(current) = app_config.plugins.load_full() else {
         return;

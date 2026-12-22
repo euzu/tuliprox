@@ -110,7 +110,7 @@ pub fn compare_alias_exp_date_with_order(
 
 pub fn is_csv_file(url: &str) -> bool { url.to_lowercase().ends_with(CSV_EXTENSION) }
 
-fn build_m3u_url(base: &Url, username: Option<&str>, password: Option<&str>) -> Result<Url, url::ParseError> {
+pub fn build_m3u_url(base: &Url, username: Option<&str>, password: Option<&str>) -> Result<Url, url::ParseError> {
     let base_origin = base.origin().ascii_serialization();
     let mut url = base_origin.parse::<Url>()?.join("get.php")?;
     {
