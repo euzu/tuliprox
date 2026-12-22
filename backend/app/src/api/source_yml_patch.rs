@@ -8,7 +8,6 @@
 
 use crate::{
     config_loader::{
-        auto_write_allowed,
         source_patch::{
             apply_scalar_edits, build_alias_addition_edit, build_alias_removal_edits, build_alias_sequence_edit,
             build_alias_sort_edit, build_field_insertion_edit, comment_starts_in, detect_newline, find_input,
@@ -2432,15 +2431,6 @@ async fn execute_source_yml_patches_inner(
     patches: &[SourcesYmlPatch],
     _guard: &crate::utils::FileWriteGuard,
 ) -> Result<bool, TargetGroupOrderPatchError> {
-    // A group order comes from an explicit save in the Explorer, everything else is automatic.
-    if !patches.iter().any(SourcesYmlPatch::is_target_group_order)
-        && !auto_write_allowed(app_config, sources_path, "provider account changes")
-    {
-        let before = app_config.sources.load_full();
-        apply_runtime_source_patches(app_config, patches)?;
-        return Ok(!Arc::ptr_eq(&before, &app_config.sources.load_full()));
-    }
-
     // Read and fingerprint the exact bytes that the transaction is based on.
     let original_bytes = tokio::fs::read(sources_path)
         .await

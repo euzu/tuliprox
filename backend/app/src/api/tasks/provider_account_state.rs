@@ -159,6 +159,9 @@ async fn persist_group(
     let mut patches = Vec::with_capacity(group.len());
     let mut csv_updates = Vec::new();
     let mut accepted = Vec::with_capacity(group.len());
+    let auto_write = auto_write_allowed(&app_state.app_config, path, "provider account states");
+    // Accounts of a panel cost money, their state always goes to the file.
+    let mut file_patches = Vec::with_capacity(group.len());
     for &observation in group {
         let Some(account) = resolve_account(&sources, observation, batch) else {
             app_state.active_provider.acknowledge_account_observation(observation);
@@ -169,11 +172,16 @@ async fn persist_group(
             continue;
         }
         notify_account_transition(app_state, observation, account.username, account.exp_date, account.disabled);
-        patches.push(SourcesYmlPatch::SetObservedAccount {
+        let state_patch = SourcesYmlPatch::SetObservedAccount {
             input_name: Arc::clone(&account.input.name),
             observation: observation.clone(),
-        });
-        if batch.is_some() {
+        };
+        let to_file = auto_write || account.input.panel_api.is_some();
+        if to_file {
+            file_patches.push(state_patch.clone());
+        }
+        patches.push(state_patch);
+        if to_file && batch.is_some() {
             csv_updates.push(BatchAccountStateUpdate {
                 identity: observation.identity,
                 account_name: Arc::clone(&observation.name),
@@ -196,7 +204,7 @@ async fn persist_group(
         return;
     }
     // `Some(matched)` for CSV; the CSV mutation already rebuilds the lineup when it changes the file.
-    let (written, refreshed) = if !auto_write_allowed(&app_state.app_config, path, "provider account changes") {
+    let (written, refreshed) = if file_patches.is_empty() {
         (Ok(None), false)
     } else if batch.is_some() {
         match csv_patch_batch_update_account_states(app_state, &guard, InputType::XtreamBatch, path, &csv_updates).await
@@ -205,7 +213,10 @@ async fn persist_group(
             Err(err) => (Err(err), false),
         }
     } else {
-        (execute_source_yml_patches_locked(&app_state.app_config, path, &patches, &guard).await.map(|_| None), false)
+        (
+            execute_source_yml_patches_locked(&app_state.app_config, path, &file_patches, &guard).await.map(|_| None),
+            false,
+        )
     };
     if !refreshed {
         app_state.active_provider.update_config(&app_state.app_config);
@@ -432,13 +443,39 @@ alias;user2;pass2;http://provider;1;\n";
     }
 
     #[tokio::test]
-    async fn disabled_auto_write_applies_account_changes_in_memory_only() -> Result<(), Box<dyn std::error::Error>> {
+    async fn disabled_auto_write_saves_account_states_only_for_panel_inputs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (batch, panel) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_dir, app, path) = fixture(batch).await?;
+            disable_auto_write(&app);
+            app.app_config.sources.rcu(|sources| {
+                let mut next = (**sources).clone();
+                if let Some(input) = next.inputs.first_mut() {
+                    Arc::make_mut(input).panel_api =
+                        panel.then(|| crate::model::PanelApiConfig::from(&shared::model::PanelApiConfigDto::default()));
+                }
+                next
+            });
+            let original = tokio::fs::read_to_string(&path).await?;
+
+            let observation = banned();
+            app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
+            assert!(persist_observation(&app, &observation).await?, "batch={batch} panel={panel}");
+
+            assert!(app.app_config.sources.load().inputs[0].account_disabled, "batch={batch} panel={panel}");
+            let unchanged = tokio::fs::read_to_string(&path).await? == original;
+            assert_eq!(unchanged, !panel, "batch={batch} panel={panel}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_auto_write_still_saves_accounts_bought_or_renewed_at_the_panel(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         for batch in [false, true] {
             let (_dir, app, path) = fixture(batch).await?;
             disable_auto_write(&app);
-            let original = tokio::fs::read_to_string(&path).await?;
 
-            // The added account exists in memory only, the renewal after it must still find it.
             if batch {
                 let guard = app.app_config.file_locks.write_lock(&path).await;
                 crate::api::internal_csv::csv_patch_batch_append(
@@ -468,73 +505,15 @@ alias;user2;pass2;http://provider;1;\n";
                 )
                 .await?;
             }
+            let content = tokio::fs::read_to_string(&path).await?;
+            assert!(content.contains("user3") && content.contains("pass3"), "batch={batch}: {content}");
+            let renewed_date = |content: &str| content.contains("2000000000") || content.contains("2033-05-18");
+            assert!(!renewed_date(&content), "batch={batch}: {content}");
+
             renew(&app, &path, batch, "added", ("user3", "pass3")).await?;
-            renew(&app, &path, batch, "root", ("user", "pass")).await?;
-
-            let sources = app.app_config.sources.load_full();
-            let input = &sources.inputs[0];
-            assert_eq!(input.exp_date, Some(2_000_000_000), "batch={batch}");
-            let aliases: Vec<(&str, Option<&str>, Option<i64>)> = input
-                .aliases
-                .iter()
-                .flatten()
-                .map(|alias| (alias.name.as_ref(), alias.username.as_deref(), alias.exp_date))
-                .collect();
-            assert_eq!(aliases, vec![("added", Some("user3"), Some(2_000_000_000))], "batch={batch}");
-
-            let observation = banned();
-            app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
-            assert!(persist_observation(&app, &observation).await?, "batch={batch}");
-            assert!(app.app_config.sources.load().inputs[0].account_disabled, "batch={batch}");
-            assert_eq!(tokio::fs::read_to_string(&path).await?, original, "batch={batch}");
+            let content = tokio::fs::read_to_string(&path).await?;
+            assert!(renewed_date(&content), "batch={batch}: {content}");
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn disabled_auto_write_renews_a_banned_root_and_retires_an_expired_one(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let (_dir, app, path) = fixture(true).await?;
-        disable_auto_write(&app);
-        let observation = banned();
-        app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
-        assert!(persist_observation(&app, &observation).await?);
-        assert!(app.app_config.sources.load().inputs[0].account_disabled);
-
-        // The panel renewed the account but kept its credentials.
-        let guard = app.app_config.file_locks.write_lock(&path).await;
-        let root: Arc<str> = Arc::from("root");
-        crate::api::internal_csv::csv_patch_batch_update_credentials(
-            &app,
-            &guard,
-            InputType::XtreamBatch,
-            &path,
-            &root,
-            "user",
-            "pass",
-            "user",
-            "pass",
-            None,
-        )
-        .await?;
-        assert!(!app.app_config.sources.load().inputs[0].account_disabled);
-
-        crate::api::internal_csv::csv_patch_batch_update_exp_date(
-            &app,
-            &guard,
-            InputType::XtreamBatch,
-            &path,
-            &root,
-            "user",
-            "pass",
-            1_000,
-        )
-        .await?;
-        assert!(
-            crate::api::internal_csv::csv_patch_batch_remove_expired(&app, &guard, InputType::XtreamBatch, &path)
-                .await?
-        );
-        assert!(app.app_config.sources.load().inputs[0].account_disabled);
         Ok(())
     }
 

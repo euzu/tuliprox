@@ -644,7 +644,7 @@
     "MAIN_CONFIG": {
       "ACCEPT_INSECURE_SSL_CERTIFICATES": "Si está habilitado, se omite la validación de certificados SSL para todas las solicitudes salientes.",
       "BACKUP_DIR": "Directorio del sistema de archivos utilizado para las copias de seguridad de la configuración.",
-      "AUTO_WRITE_CONFIG_FILES": "Si está desactivado, Tuliprox solo modifica los archivos de configuración al guardar. Las migraciones y los cambios de cuentas del proveedor o del panel se aplican solo en memoria y se pierden al reiniciar.",
+      "AUTO_WRITE_CONFIG_FILES": "Si está desactivado, Tuliprox solo modifica los archivos de configuración al guardar. Las migraciones y los estados de cuenta del proveedor se aplican solo en memoria y se pierden al reiniciar. Las cuentas compradas o renovadas mediante una API de panel siempre se guardan.",
       "CONFIG_HOT_RELOAD": "Si es verdadero, los archivos de configuración se recargan automáticamente al cambiar.",
       "CONNECT_TIMEOUT_SECS": "Tiempo de espera máximo de conexión en segundos.",
       "INTERNER_GC_INTERVAL_SECS": "Intervalo en segundos entre las comprobaciones de recolección de basura del interner de cadenas en segundo plano.",

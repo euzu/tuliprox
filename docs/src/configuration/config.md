@@ -90,10 +90,15 @@ stores account changes (expiry dates, bans, renewed or new panel accounts) in `s
 that needs no change is never rewritten, and `${env:VAR}` references stay as written.
 
 With `auto_write_config_files: false` only explicit saves write: the Web UI, the API and the setup wizard. Automatic
-changes apply in memory, the log names each file that was not updated, and the changes are gone after a restart:
+changes apply in memory, the log names each file that was not updated, and the changes are gone after a restart.
 
-* Accounts created through a panel API are lost on restart or on a reload of `source.yml`, and the panel may create
-  (and charge for) new ones. Disable provisioning or keep automatic writes on when you use an alias pool.
+**Exception:** accounts of an input with a `panel_api` are always saved. They are bought or renewed at the provider and
+cost money, so new accounts, new credentials, expiry dates and the cleanup of expired accounts go to `source.yml` or the
+alias CSV even when the option is off.
+
+What the option changes:
+
+* Expiry dates and bans reported by a provider without a `panel_api` are not saved, they are read again after a restart.
 * Accounts in `api-proxy.yml` without a `music_id` have no music state until an id is saved.
 * Users are not moved between `api-proxy.yml` and the user database. Until you move them, the entry in
   `api-proxy.yml` wins over a user database entry with the same name after a reload.
