@@ -1,12 +1,12 @@
 use super::{
     get_target_epg_channel, imdb_update, list_playlist_sources, playlist_analytics,
-    playlist_analytics_catchup_without_epg_csv, playlist_analytics_unmapped_csv, playlist_content_live,
-    playlist_content_series, playlist_content_vod, playlist_epg, playlist_epg_proposals, playlist_epg_search,
-    playlist_episode_item, playlist_filter_preview, playlist_group_order, playlist_group_order_save,
-    playlist_override_item, playlist_overrides_discard, playlist_overrides_get, playlist_overrides_orphans,
-    playlist_overrides_save, playlist_recording_stream, playlist_resolve_url, playlist_resource, playlist_series_info,
-    playlist_update, playlist_update_status_protected, playlist_update_status_response, playlist_webplayer_stream,
-    query_playlist_items, query_target_epg_channels,
+    playlist_analytics_catchup_loss_csv, playlist_analytics_catchup_without_epg_csv, playlist_analytics_unmapped_csv,
+    playlist_content_live, playlist_content_series, playlist_content_vod, playlist_epg, playlist_epg_proposals,
+    playlist_epg_search, playlist_episode_item, playlist_filter_preview, playlist_group_order,
+    playlist_group_order_save, playlist_override_item, playlist_overrides_discard, playlist_overrides_get,
+    playlist_overrides_orphans, playlist_overrides_save, playlist_recording_stream, playlist_resolve_url,
+    playlist_resource, playlist_series_info, playlist_update, playlist_update_status_protected,
+    playlist_update_status_response, playlist_webplayer_stream, query_playlist_items, query_target_epg_channels,
 };
 use crate::api::{
     auth_middleware::permission_layer,
@@ -28,6 +28,10 @@ pub fn v1_api_playlist_register_protected(router: Router<Arc<AppState>>) -> axum
         .route(
             "/playlist/analytics/{target_id}/catchup-without-epg.csv",
             axum::routing::get(playlist_analytics_catchup_without_epg_csv),
+        )
+        .route(
+            "/playlist/analytics/{target_id}/catchup-loss.csv",
+            axum::routing::get(playlist_analytics_catchup_loss_csv),
         )
         .route("/playlist/epg", axum::routing::post(playlist_epg))
         .route("/playlist/epg/stream", axum::routing::post(stream_epg_api))
@@ -77,6 +81,7 @@ pub fn v1_api_playlist_register_with_permissions(
             "/analytics/{target_id}/catchup-without-epg.csv",
             axum::routing::get(playlist_analytics_catchup_without_epg_csv),
         )
+        .route("/analytics/{target_id}/catchup-loss.csv", axum::routing::get(playlist_analytics_catchup_loss_csv))
         .route("/sources", axum::routing::get(list_playlist_sources))
         .route("/items", axum::routing::get(query_playlist_items))
         .route("/epg/channels", axum::routing::get(query_target_epg_channels))

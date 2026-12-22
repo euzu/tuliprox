@@ -2,12 +2,12 @@ use crate::{
     app::components::{
         make_translated_header_callback,
         playlist::stats::{bar_row::BarRow, kpi_card::KpiCard},
-        Card, NoContent, Table, TableDefinition,
+        Card, NoContent, Table, TableDefinition, TextButton,
     },
     i18n::use_translation,
     model::{format_days_tenths, format_number, percent, t_fmt},
 };
-use shared::model::{CatchupGroupAnalytics, GroupCount, TargetAnalyticsDto};
+use shared::model::{CatchupGroupAnalytics, CatchupOutputAnalytics, GroupCount, TargetAnalyticsDto};
 use std::rc::Rc;
 use yew::prelude::*;
 
@@ -24,10 +24,20 @@ crate::app::components::define_table_columns! {
 
 const DASH: &str = "—";
 
+crate::app::components::define_table_columns! {
+    enum CatchupOutputColumn {
+        Output => ("output", "LABEL.PLAYLIST_STATS_CATCHUP_OUTPUT_HEADER") { can_hide: false },
+        Status => ("status", "LABEL.PLAYLIST_STATS_CATCHUP_OUTPUT_STATUS_HEADER"),
+        Carried => ("carried", "LABEL.PLAYLIST_STATS_CATCHUP_OUTPUT_CARRIED_HEADER"),
+        Dropped => ("dropped", "LABEL.PLAYLIST_STATS_CATCHUP_OUTPUT_DROPPED_HEADER"),
+    }
+}
+
 #[derive(Clone, PartialEq, Properties)]
 pub struct CatchupPanelProps {
     pub analytics: Rc<TargetAnalyticsDto>,
     pub on_export_catchup_csv: Callback<()>,
+    pub on_export_catchup_loss_csv: Callback<()>,
 }
 
 fn count_meta(translate: &impl crate::model::Translator, count: usize, total: usize) -> Html {
@@ -94,6 +104,79 @@ fn group_cell(col: usize, group: &CatchupGroupAnalytics) -> Html {
     html! { <span class="tp__playlist-stats__table-number">{text}</span> }
 }
 
+#[derive(Clone, PartialEq, Properties)]
+struct CatchupOutputsTableProps {
+    analytics: Rc<TargetAnalyticsDto>,
+}
+
+#[component]
+fn CatchupOutputsTable(props: &CatchupOutputsTableProps) -> Html {
+    let translate = use_translation();
+    let render_header_cell = make_translated_header_callback(translate.clone(), |index| {
+        CatchupOutputColumn::from_index(index).map(CatchupOutputColumn::header_label)
+    });
+    let definition = use_memo((Rc::clone(&props.analytics), translate.clone()), move |(analytics, translate)| {
+        let outputs =
+            analytics.catchup.iter().flat_map(|catchup| catchup.outputs.iter().cloned().map(Rc::new)).collect();
+        let translate_cell = translate.clone();
+        Rc::new(TableDefinition::<CatchupOutputAnalytics> {
+            table_id: "playlist.stats.catchup.outputs".into(),
+            columns: Rc::new(CatchupOutputColumn::columns()),
+            row_key: Callback::from(|(index, item): (usize, Rc<CatchupOutputAnalytics>)| {
+                format!("{index}-{}", item.output).into()
+            }),
+            items: Some(Rc::new(outputs)),
+            on_sort: Callback::noop(),
+            render_header_cell,
+            render_data_cell: Callback::from(move |(_, col, output): (usize, usize, Rc<CatchupOutputAnalytics>)| {
+                output_cell(col, &output, &translate_cell)
+            }),
+        })
+    });
+    html! { <Table<CatchupOutputAnalytics> definition={(*definition).clone()} /> }
+}
+
+fn output_cell(col: usize, output: &CatchupOutputAnalytics, translate: &crate::i18n::YewI18n) -> Html {
+    match CatchupOutputColumn::from_index(col) {
+        Some(CatchupOutputColumn::Output) => html! { <span>{output.output.to_string()}</span> },
+        Some(CatchupOutputColumn::Status) => {
+            let key = if output.status == "supported" {
+                "LABEL.PLAYLIST_STATS_CATCHUP_OUTPUT_SUPPORTED"
+            } else {
+                "LABEL.PLAYLIST_STATS_CATCHUP_OUTPUT_NOT_SUPPORTED"
+            };
+            html! { <span>{translate.t(key)}</span> }
+        }
+        Some(CatchupOutputColumn::Carried) => {
+            html! { <span class="tp__playlist-stats__table-number">{format_number(output.carried)}</span> }
+        }
+        Some(CatchupOutputColumn::Dropped) => {
+            html! { <span class="tp__playlist-stats__table-number">{format_number(output.dropped)}</span> }
+        }
+        None => Html::default(),
+    }
+}
+
+fn loss_reason_label(translate: &crate::i18n::YewI18n, key: &str) -> String {
+    let label_key = match key {
+        "filter:removed_by_filter" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_FILTER",
+        "mapping:removed_by_mapping" | "after_epg_mapping:removed_by_mapping" => {
+            "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_MAPPING_REMOVED"
+        }
+        "mapping:catchup_removed_by_mapping" | "after_epg_mapping:catchup_removed_by_mapping" => {
+            "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_MAPPING_CATCHUP"
+        }
+        "duplicate:duplicate" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_DUPLICATE",
+        "bouquet:bouquet_rejected" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_BOUQUET",
+        "hidden:hidden_override" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_HIDDEN",
+        "override:catchup_removed_by_override" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_OVERRIDE",
+        "plugin:removed_by_plugin" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_PLUGIN",
+        "persist_filter:removed_by_persist_filter" => "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_PERSIST_FILTER",
+        _ => return key.to_string(),
+    };
+    translate.t(label_key)
+}
+
 #[component]
 pub fn CatchupPanel(props: &CatchupPanelProps) -> Html {
     let translate = use_translation();
@@ -109,7 +192,109 @@ pub fn CatchupPanel(props: &CatchupPanelProps) -> Html {
         </div>
     };
 
-    if catchup.channels == 0 {
+    let on_loss_export = {
+        let cb = props.on_export_catchup_loss_csv.clone();
+        Callback::from(move |_: String| cb.emit(()))
+    };
+    let loss_section = if catchup.loss_input > 0 || (catchup.channels > 0 && !catchup.outputs.is_empty()) {
+        let mut stages = [
+            ("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_AFTER_FILTER", catchup.loss_after_filter),
+            ("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_AFTER_MAPPING", catchup.loss_after_mapping),
+        ];
+        // The processing order can map first, and the later stage has fewer channels left.
+        stages.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let funnel_rows = [
+            ("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_INPUT", catchup.loss_input),
+            stages[0],
+            stages[1],
+            // Not `catchup.channels`: that also has favourite copies and catch-up a mapping added.
+            (
+                "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_PUBLISHED",
+                catchup.loss_input.saturating_sub(catchup.loss_total + catchup.loss_merged_failover),
+            ),
+        ];
+        html! {
+            <>
+                if catchup.loss_input > 0 {
+                    <div class="tp__playlist-stats__live-groups">
+                        <span class="tp__playlist-stats__live-groups-title">
+                            {translate.t("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_TITLE")}
+                        </span>
+                        <span class="tp__playlist-stats__hint">
+                            {translate.t("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_SUBTITLE")}
+                        </span>
+                        <div class="tp__playlist-stats__bar-section">
+                        { for funnel_rows.iter().map(|(key, count)| {
+                            html! {
+                                <BarRow
+                                    label={translate.t(key)}
+                                    meta={count_meta(&translate, *count, catchup.loss_input)}
+                                    percent={percent(*count, catchup.loss_input)}
+                                    color_var="--playlist-stats-catchup-color"
+                                />
+                            }
+                        })}
+                        </div>
+                        if catchup.loss_merged_failover > 0 {
+                            <span class="tp__playlist-stats__hint">
+                                { t_fmt(&translate, "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_MERGED", &[("count", &catchup.loss_merged_failover.to_string())]) }
+                            </span>
+                        }
+                    </div>
+                    <div class="tp__playlist-stats__live-groups">
+                        if !catchup.loss_by_reason.is_empty() {
+                            <span class="tp__playlist-stats__live-groups-title">
+                                {translate.t("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_REASON_TITLE")}
+                            </span>
+                            <div class="tp__playlist-stats__bar-section">
+                            { for catchup.loss_by_reason.iter().map(|gc| {
+                                html! {
+                                    <BarRow
+                                        label={loss_reason_label(&translate, &gc.name)}
+                                        meta={count_meta(&translate, gc.count, catchup.loss_input)}
+                                        percent={percent(gc.count, catchup.loss_input)}
+                                        color_var="--playlist-stats-warn-color"
+                                    />
+                                }
+                            })}
+                            </div>
+                        } else if catchup.loss_total == 0 {
+                            <span class="tp__playlist-stats__hint">
+                                {translate.t("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_NONE")}
+                            </span>
+                        }
+                        if catchup.loss_total > 0 {
+                            <div class="tp__playlist-stats__actions">
+                                <TextButton
+                                    name="playlist_stats_catchup_loss_export"
+                                    icon="Download"
+                                    title={translate.t("LABEL.PLAYLIST_STATS_EXPORT_CATCHUP_LOSS_CSV")}
+                                    onclick={on_loss_export}
+                                />
+                            </div>
+                        }
+                        if catchup.loss_truncated > 0 {
+                            <span class="tp__playlist-stats__hint">
+                                { t_fmt(&translate, "LABEL.PLAYLIST_STATS_CATCHUP_LOSS_TRUNCATED", &[("count", &catchup.loss_truncated.to_string())]) }
+                            </span>
+                        }
+                    </div>
+                }
+                if !catchup.outputs.is_empty() {
+                    <div class="tp__playlist-stats__live-groups">
+                        <span class="tp__playlist-stats__live-groups-title">
+                            {translate.t("LABEL.PLAYLIST_STATS_CATCHUP_OUTPUTS_TITLE")}
+                        </span>
+                        <CatchupOutputsTable analytics={Rc::clone(&props.analytics)} />
+                    </div>
+                }
+            </>
+        }
+    } else {
+        Html::default()
+    };
+
+    if catchup.channels == 0 && catchup.loss_input == 0 {
         return html! {
             <Card class="tp__playlist-stats__panel-card">
                 {header}
@@ -117,6 +302,15 @@ pub fn CatchupPanel(props: &CatchupPanelProps) -> Html {
                     text={translate.t("LABEL.PLAYLIST_STATS_CATCHUP_EMPTY")}
                     hint={translate.t("LABEL.PLAYLIST_STATS_CATCHUP_EMPTY_HINT")}
                 />
+            </Card>
+        };
+    }
+
+    if catchup.channels == 0 {
+        return html! {
+            <Card class="tp__playlist-stats__panel-card">
+                {header}
+                {loss_section}
             </Card>
         };
     }
@@ -251,6 +445,7 @@ pub fn CatchupPanel(props: &CatchupPanelProps) -> Html {
                     }
                 </div>
             }
+            {loss_section}
         </Card>
     }
 }

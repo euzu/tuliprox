@@ -209,6 +209,14 @@ impl PlaylistService {
         Self::catchup_without_epg_csv_url_from_base(&get_base_href(), target_id)
     }
 
+    pub fn catchup_loss_csv_url_from_base(base_href: &str, target_id: u16) -> String {
+        concat_path_leading_slash(base_href, &format!("api/v1/playlist/analytics/{target_id}/catchup-loss.csv"))
+    }
+
+    pub fn catchup_loss_csv_url(&self, target_id: u16) -> String {
+        Self::catchup_loss_csv_url_from_base(&get_base_href(), target_id)
+    }
+
     pub async fn download_unmapped_csv(&self, target_id: u16, target_name: &str, revision: &str) -> Result<(), Error> {
         self.download_analytics_csv(self.unmapped_csv_url(target_id), target_id, target_name, revision, "unmapped.csv")
             .await
@@ -226,6 +234,22 @@ impl PlaylistService {
             target_name,
             revision,
             "catchup-without-epg.csv",
+        )
+        .await
+    }
+
+    pub async fn download_catchup_loss_csv(
+        &self,
+        target_id: u16,
+        target_name: &str,
+        revision: &str,
+    ) -> Result<(), Error> {
+        self.download_analytics_csv(
+            self.catchup_loss_csv_url(target_id),
+            target_id,
+            target_name,
+            revision,
+            "catchup-loss.csv",
         )
         .await
     }

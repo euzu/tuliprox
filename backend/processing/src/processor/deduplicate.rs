@@ -131,11 +131,14 @@ fn plugin_keepers(keepers: &[usize], members: usize) -> Option<Vec<usize>> {
 /// order, the member indices to keep. An empty entry, an entry naming no valid
 /// member, or a list of the wrong length falls back to `config.keep`
 /// (`BestQuality` for a plugin).
+///
+/// `on_removed` sees every removed channel.
 pub(in crate::processor) fn deduplicate_playlist(
     config: &DeduplicateConfig,
     playlist: &mut Vec<PlaylistGroup>,
     keepers: Option<&PluginKeepers>,
     skip: &HashSet<UUIDType>,
+    mut on_removed: impl FnMut(&PlaylistItem),
 ) -> usize {
     let sets = group_duplicates(config, playlist, skip);
     let keepers = keepers.filter(|keepers| {
@@ -179,10 +182,14 @@ pub(in crate::processor) fn deduplicate_playlist(
     for (group_idx, group) in playlist.iter_mut().enumerate() {
         let before = group.channels.len();
         let mut channel_idx = 0usize;
-        group.channels.retain(|_| {
+        group.channels.retain(|item| {
             let idx = channel_idx;
             channel_idx += 1;
-            !losers.contains(&(group_idx, idx))
+            let keep = !losers.contains(&(group_idx, idx));
+            if !keep {
+                on_removed(item);
+            }
+            keep
         });
         removed += before - group.channels.len();
         emptied_by_dedup[group_idx] = before > 0 && group.channels.is_empty();
@@ -235,7 +242,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 2);
         let titles: Vec<_> = playlist[0].channels.iter().map(|c| c.header.title.to_string()).collect();
         assert_eq!(titles, vec!["News [FHD]", "Sports HD"]);
@@ -251,7 +258,7 @@ mod tests {
             match_as_ascii: false,
         };
 
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
 
         // Target-wide curation evaluates only this surviving winner.
         assert_eq!(removed, 1);
@@ -268,7 +275,7 @@ mod tests {
             keep: DeduplicateKeep::First,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 1);
         assert_eq!(playlist[0].channels[0].header.title.as_ref(), "News HD");
     }
@@ -285,7 +292,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 1);
         // "A" was emptied by dedup and dropped, the already-empty group survives
         assert_eq!(playlist.len(), 2);
@@ -304,7 +311,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: true,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 1);
         assert_eq!(playlist[0].channels[0].header.title.as_ref(), "Cafe FHD");
 
@@ -315,7 +322,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        assert_eq!(deduplicate_playlist(&config, &mut playlist, None, &HashSet::new()), 0);
+        assert_eq!(deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {}), 0);
     }
 
     fn plugin_config() -> DeduplicateConfig {
@@ -344,7 +351,7 @@ mod tests {
         let mut playlist = vec![make_group("G", vec![make_item("News HD"), make_item("News [FHD]")])];
         // the host would keep the FHD one (index 1); the plugin keeps the first
         let keepers: PluginKeepers = vec![vec![0]];
-        assert_eq!(deduplicate_playlist(&plugin_config(), &mut playlist, Some(&keepers), &HashSet::new()), 1);
+        assert_eq!(deduplicate_playlist(&plugin_config(), &mut playlist, Some(&keepers), &HashSet::new(), |_| {}), 1);
         assert_eq!(playlist[0].channels[0].header.title.as_ref(), "News HD");
     }
 
@@ -352,7 +359,10 @@ mod tests {
     fn empty_or_invalid_plugin_keepers_fall_back_to_the_host_keep() {
         for keepers in [vec![vec![]], vec![vec![7]], vec![vec![0], vec![0]]] {
             let mut playlist = vec![make_group("G", vec![make_item("News HD"), make_item("News [FHD]")])];
-            assert_eq!(deduplicate_playlist(&plugin_config(), &mut playlist, Some(&keepers), &HashSet::new()), 1);
+            assert_eq!(
+                deduplicate_playlist(&plugin_config(), &mut playlist, Some(&keepers), &HashSet::new(), |_| {}),
+                1
+            );
             assert_eq!(playlist[0].channels[0].header.title.as_ref(), "News [FHD]");
         }
     }
@@ -361,7 +371,7 @@ mod tests {
     fn a_plugin_may_keep_several_members() {
         let mut playlist = vec![make_group("G", vec![make_item("News HD"), make_item("News"), make_item("News 4K")])];
         let keepers: PluginKeepers = vec![vec![2, 0]];
-        assert_eq!(deduplicate_playlist(&plugin_config(), &mut playlist, Some(&keepers), &HashSet::new()), 1);
+        assert_eq!(deduplicate_playlist(&plugin_config(), &mut playlist, Some(&keepers), &HashSet::new(), |_| {}), 1);
         let titles: Vec<_> = playlist[0].channels.iter().map(|c| c.header.title.to_string()).collect();
         assert_eq!(titles, vec!["News HD", "News 4K"], "survivors keep playlist order");
     }
@@ -372,7 +382,7 @@ mod tests {
         let excluded = make_item("ZDF UHD");
         let skip: HashSet<UUIDType> = [group_item.header.uuid].into_iter().collect();
         let mut playlist = vec![make_group("News", vec![group_item, excluded])];
-        let removed = deduplicate_playlist(&DeduplicateConfig::default(), &mut playlist, None, &skip);
+        let removed = deduplicate_playlist(&DeduplicateConfig::default(), &mut playlist, None, &skip, |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist[0].channels.len(), 2);
     }
@@ -407,7 +417,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 1);
         assert_eq!(playlist[0].channels.len(), 1);
         assert_eq!(playlist[0].channels[0].header.title.as_ref(), "Matrix 3 [4K]");
@@ -424,7 +434,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist.len(), 2);
         assert_eq!(playlist[0].channels.len(), 1);
@@ -447,7 +457,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist[0].channels.len(), 4);
     }
@@ -482,7 +492,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 2);
         let group0_titles: Vec<_> = playlist[0].channels.iter().map(|c| c.header.title.to_string()).collect();
         assert_eq!(group0_titles, vec!["Dune [4K]", "Total Recall HD", "Total Recall [FHD]", "Local Special FHD"]);
@@ -498,7 +508,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist[0].channels.len(), 2);
     }
@@ -561,7 +571,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist[0].channels.len(), 4);
     }
@@ -582,7 +592,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist[0].channels.len(), 4);
     }
@@ -598,7 +608,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 1);
         assert_eq!(playlist[0].channels.len(), 1);
         assert_eq!(playlist[0].channels[0].header.title.as_ref(), "Breaking Bad [4K]");
@@ -615,7 +625,7 @@ mod tests {
             keep: DeduplicateKeep::BestQuality,
             match_as_ascii: false,
         };
-        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new());
+        let removed = deduplicate_playlist(&config, &mut playlist, None, &HashSet::new(), |_| {});
         assert_eq!(removed, 0);
         assert_eq!(playlist[0].channels.len(), 2);
     }

@@ -2,7 +2,10 @@
 use super::*;
 use shared::{
     foundation::{NoPluginCalls, PluginCallBatch, PluginCallDecisions},
-    model::{HookCtx, ItemOverride, PlaylistEntry, PluginAbort, PluginHook, PluginHost, PluginRunReport},
+    model::{
+        archive_info, GroupCount, HookCtx, ItemOverride, PlaylistEntry, PluginAbort, PluginHook, PluginHost,
+        PluginRunReport,
+    },
 };
 
 pub(crate) fn retain_playlist_items(
@@ -173,6 +176,243 @@ impl PipelineOutcome {
     }
 }
 
+/// Affected channels kept for the catch-up loss list. Losses past the
+/// cap still count in the totals but leave no row.
+pub(crate) const CATCHUP_LOSS_LIST_LIMIT: usize = 500;
+
+/// Whether a live item currently advertises catch-up, by the same rule
+/// the published output uses.
+pub(crate) fn live_item_has_catchup(item: &PlaylistItem) -> bool {
+    item.header.xtream_cluster == XtreamCluster::Live
+        && archive_info(item.header.additional_properties.as_ref(), item.header.time_shift.as_ref()).0
+}
+
+/// Channels left after one stage. The inputs of a target run one after another, so an input that
+/// is already mapped must not lower the filter count of the next one.
+#[derive(Default)]
+struct StageCount {
+    earlier_inputs: usize,
+    current: Option<usize>,
+}
+
+impl StageCount {
+    /// `left` counts when the stage did not run for the current input.
+    fn total(&self, left: usize) -> usize { self.earlier_inputs + self.current.unwrap_or(left) }
+
+    fn close_input(&mut self, left: usize) {
+        self.earlier_inputs = self.total(left);
+        self.current = None;
+    }
+}
+
+/// Catch-up losses of one target run, counted inside the passes that
+/// already visit the items: the pre-pipe gate, each transform stage at
+/// its border in the configured processing order, and later the failover merge and the persist filter. Inactive until
+/// the first catch-up item is seen, so targets without catch-up pay no
+/// per-stage checks beyond the input gate.
+#[derive(Default)]
+pub(crate) struct CatchupLossTracker {
+    active: bool,
+    input: usize,
+    survivors: usize,
+    /// Survivors of the inputs before the current one.
+    earlier_survivors: usize,
+    after_filter: StageCount,
+    after_mapping: StageCount,
+    merged_failover: usize,
+    total_losses: usize,
+    losses: Vec<CatchupLossRow>,
+    by_reason: HashMap<String, usize>,
+    hidden_uuids: HashSet<UUIDType>,
+    /// Favourite rows added during processing. They never entered at the input, so losing one is no loss.
+    copies: HashSet<UUIDType>,
+}
+
+struct CountedChannel {
+    uuid: UUIDType,
+    name: Arc<str>,
+    group: Arc<str>,
+    input: Arc<str>,
+}
+
+/// One live channel that had catch-up at the input and lost the channel or the catch-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchupLossRow {
+    pub name: String,
+    pub group: String,
+    pub input: String,
+    pub stage: String,
+    pub reason: String,
+}
+
+/// The loss counters of one target run, ready for the analytics DTO.
+pub struct CatchupLossSummary {
+    pub input: usize,
+    pub after_filter: usize,
+    pub after_mapping: usize,
+    pub merged_failover: usize,
+    pub total: usize,
+    pub truncated: usize,
+    pub losses: Vec<CatchupLossRow>,
+    pub by_reason: Vec<GroupCount>,
+}
+
+impl CatchupLossTracker {
+    pub(crate) fn new() -> Self { Self::default() }
+
+    pub(crate) fn is_active(&self) -> bool { self.active }
+
+    /// Closes the counts of the previous input and starts the next one.
+    pub(crate) fn begin_input(&mut self, hidden: HashSet<UUIDType>) {
+        let left = self.current_left();
+        self.after_filter.close_input(left);
+        self.after_mapping.close_input(left);
+        self.earlier_survivors = self.survivors;
+        self.hidden_uuids = hidden;
+    }
+
+    /// The hidden channels of the last input are gone after its pipeline.
+    pub(crate) fn end_inputs(&mut self) { self.hidden_uuids = HashSet::new(); }
+
+    /// Whether losing this channel now would be a loss: it has catch-up and was counted at the input.
+    pub(crate) fn counts(&self, item: &PlaylistItem) -> bool {
+        self.active && live_item_has_catchup(item) && !self.is_hidden_item(item) && !self.is_copy(item)
+    }
+
+    fn is_copy(&self, item: &PlaylistItem) -> bool {
+        // A favourite of a group channel gets a new uuid with the failover group; the group uuid tells it apart.
+        item.header.failover_group_uuid.is_some_and(|group| group != item.header.uuid)
+            || (!self.copies.is_empty() && resolve_item_uuid(item).is_some_and(|uuid| self.copies.contains(&uuid)))
+    }
+
+    pub(crate) fn note_copy(&mut self, uuid: UUIDType) {
+        if self.active {
+            self.copies.insert(uuid);
+        }
+    }
+
+    fn is_hidden_item(&self, item: &PlaylistItem) -> bool {
+        !self.hidden_uuids.is_empty() && resolve_item_uuid(item).is_some_and(|uuid| self.hidden_uuids.contains(&uuid))
+    }
+
+    /// Counts one item entering the pipeline. Only live items that
+    /// carry catch-up right now enter the funnel. A hidden channel is
+    /// lost right here, whatever the later stages would do with it.
+    pub(crate) fn note_input_item(&mut self, item: &PlaylistItem) {
+        if !live_item_has_catchup(item) {
+            return;
+        }
+        self.active = true;
+        self.input += 1;
+        self.survivors += 1;
+        if self.is_hidden_item(item) {
+            self.record_loss_item(item, "hidden", "hidden_override");
+        }
+    }
+
+    /// Counts an input channel whose catch-up an override switched off.
+    fn note_input_without_catchup(&mut self, item: &PlaylistItem) {
+        self.active = true;
+        self.input += 1;
+        self.survivors += 1;
+        self.record_loss_item(item, "override", "catchup_removed_by_override");
+    }
+
+    /// Visible channels of the current input that still have catch-up.
+    fn current_left(&self) -> usize { self.survivors.saturating_sub(self.earlier_survivors) }
+
+    pub(crate) fn snapshot_after_filter(&mut self) { self.after_filter.current = Some(self.current_left()); }
+
+    pub(crate) fn snapshot_after_mapping(&mut self) { self.after_mapping.current = Some(self.current_left()); }
+
+    pub(crate) fn record_loss_item(&mut self, item: &PlaylistItem, stage: &str, reason: &str) {
+        self.record_loss_fields(&item.header.name, &item.header.group, &item.header.input_name, stage, reason);
+    }
+
+    pub(crate) fn record_loss_fields(&mut self, name: &str, group: &str, input: &str, stage: &str, reason: &str) {
+        self.survivors = self.survivors.saturating_sub(1);
+        self.total_losses += 1;
+        *self.by_reason.entry(format!("{stage}:{reason}")).or_default() += 1;
+        if self.losses.len() < CATCHUP_LOSS_LIST_LIMIT {
+            self.losses.push(CatchupLossRow {
+                name: name.to_string(),
+                group: group.to_string(),
+                input: input.to_string(),
+                stage: stage.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// The counted channels a plugin hook is about to see.
+    fn channels_with_catchup(&self, items: &[PlaylistItem]) -> Vec<CountedChannel> {
+        if !self.active {
+            return Vec::new();
+        }
+        items
+            .iter()
+            .filter(|item| self.counts(item))
+            .filter_map(|item| {
+                Some(CountedChannel {
+                    uuid: resolve_item_uuid(item)?,
+                    name: Arc::clone(&item.header.name),
+                    group: Arc::clone(&item.header.group),
+                    input: Arc::clone(&item.header.input_name),
+                })
+            })
+            .collect()
+    }
+
+    /// Records the channels a plugin hook removed or left without catch-up.
+    fn record_plugin_losses(&mut self, before: Vec<CountedChannel>, items: &[PlaylistItem]) {
+        if before.is_empty() {
+            return;
+        }
+        // Counted, not only present: several lines can share one uuid.
+        let mut left: HashMap<UUIDType, usize> = HashMap::new();
+        for uuid in items.iter().filter(|item| live_item_has_catchup(item)).filter_map(resolve_item_uuid) {
+            *left.entry(uuid).or_default() += 1;
+        }
+        for channel in before {
+            match left.get_mut(&channel.uuid) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => {
+                    self.record_loss_fields(
+                        &channel.name,
+                        &channel.group,
+                        &channel.input,
+                        "plugin",
+                        "removed_by_plugin",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Failover grouping folds members into one published channel.
+    /// That is a merge, not a loss, so it only shrinks the funnel.
+    pub(crate) fn record_failover_merge(&mut self, merged: usize) {
+        self.survivors = self.survivors.saturating_sub(merged);
+        self.merged_failover += merged;
+    }
+
+    pub(crate) fn summary(&self) -> CatchupLossSummary {
+        let mut by_reason: Vec<GroupCount> =
+            self.by_reason.iter().map(|(name, count)| GroupCount { name: name.clone(), count: *count }).collect();
+        by_reason.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        CatchupLossSummary {
+            input: self.input,
+            after_filter: self.after_filter.total(self.current_left()),
+            after_mapping: self.after_mapping.total(self.current_left()),
+            merged_failover: self.merged_failover,
+            total: self.total_losses,
+            truncated: self.total_losses.saturating_sub(self.losses.len()),
+            losses: self.losses.clone(),
+            by_reason,
+        }
+    }
+}
+
 pub(crate) fn exec_rename(pli: &mut PlaylistItem, rename: Option<&Vec<ConfigRename>>) -> usize {
     let mut changed_fields = 0;
     if let Some(renames) = rename {
@@ -312,13 +552,23 @@ pub(crate) fn map_playlist_at_stage(
     stage: MappingStage,
     duplicates: Option<&mut HashSet<UUIDType>>,
 ) -> Option<Vec<PlaylistGroup>> {
+    map_playlist_at_stage_with_loss_tracker(source, target, stage, duplicates, None)
+}
+
+pub(crate) fn map_playlist_at_stage_with_loss_tracker(
+    source: &mut PlaylistSource,
+    target: &ConfigTarget,
+    stage: MappingStage,
+    duplicates: Option<&mut HashSet<UUIDType>>,
+    catchup_loss: Option<&mut CatchupLossTracker>,
+) -> Option<Vec<PlaylistGroup>> {
     let mapping_binding = target.mapping.load();
     let mappings = mapping_binding.as_ref()?;
     if mappings.for_stage(stage).is_empty() {
         return None;
     }
     let items = source.into_items().collect::<Vec<_>>();
-    let (mapped_items, _outcome) = map_items_with_mappings_at_stage(items, mappings, stage, duplicates);
+    let (mapped_items, _outcome) = map_items_with_mappings_at_stage(items, mappings, stage, duplicates, catchup_loss);
     Some(group_mapped_items(mapped_items))
 }
 
@@ -331,11 +581,19 @@ pub(crate) fn map_items_at_stage(
     target: &ConfigTarget,
     stage: MappingStage,
     duplicates: Option<&mut HashSet<UUIDType>>,
+    catchup_loss: Option<&mut CatchupLossTracker>,
 ) -> Option<(Vec<PlaylistItem>, MappingStageOutcome)> {
     let mapping_binding = target.mapping.load();
     let mappings = mapping_binding.as_ref()?;
     (!mappings.for_stage(stage).is_empty())
-        .then(|| map_items_with_mappings_at_stage(mapped_items, mappings, stage, duplicates))
+        .then(|| map_items_with_mappings_at_stage(mapped_items, mappings, stage, duplicates, catchup_loss))
+}
+
+fn mapping_stage_label(stage: MappingStage) -> &'static str {
+    match stage {
+        MappingStage::Processing => "mapping",
+        MappingStage::AfterEpg => "after_epg_mapping",
+    }
 }
 
 fn map_items_with_mappings_at_stage(
@@ -343,7 +601,9 @@ fn map_items_with_mappings_at_stage(
     mappings: &tuliprox_core::model::CompiledTargetMappings,
     stage: MappingStage,
     duplicates: Option<&mut HashSet<UUIDType>>,
+    mut catchup_loss: Option<&mut CatchupLossTracker>,
 ) -> (Vec<PlaylistItem>, MappingStageOutcome) {
+    let stage_label = mapping_stage_label(stage);
     let valid_mappings = mappings.for_stage(stage);
     let original_ids = if duplicates.is_some() {
         Some(mapped_items.iter().map(|item| *item.header.get_uuid()).collect::<HashSet<_>>())
@@ -355,6 +615,14 @@ fn map_items_with_mappings_at_stage(
         let mut next_items = Vec::with_capacity(mapped_items.len());
         for channel in mapped_items {
             let source = resolve_item_uuid(&channel);
+            let had_catchup = catchup_loss.as_deref().is_some_and(|tracker| tracker.counts(&channel));
+            let lost_fields = had_catchup.then(|| {
+                (
+                    Arc::clone(&channel.header.name),
+                    Arc::clone(&channel.header.group),
+                    Arc::clone(&channel.header.input_name),
+                )
+            });
             let outcome = map_channel(channel, mapping);
             stage_outcome.record(&mapping.id, &outcome);
             if let Some(source) = source {
@@ -363,7 +631,21 @@ fn map_items_with_mappings_at_stage(
                 );
             }
             if let Some(channel) = outcome.channel {
+                if had_catchup && !live_item_has_catchup(&channel) {
+                    if let Some(tracker) = catchup_loss.as_deref_mut() {
+                        tracker.record_loss_item(&channel, stage_label, "catchup_removed_by_mapping");
+                    }
+                }
                 next_items.push(channel);
+            } else if let (Some(tracker), Some((name, group, input))) =
+                (catchup_loss.as_deref_mut(), lost_fields.as_ref())
+            {
+                tracker.record_loss_fields(name, group, input, stage_label, "removed_by_mapping");
+            }
+            if let Some(tracker) = catchup_loss.as_deref_mut() {
+                for uuid in outcome.virtual_items.iter().filter_map(resolve_item_uuid) {
+                    tracker.note_copy(uuid);
+                }
             }
             next_items.extend(outcome.virtual_items);
         }
@@ -476,11 +758,18 @@ pub(crate) struct TransformBuffer<'a> {
     pub(crate) grouping: GroupingPolicy,
     pub(crate) managed: ManagedStageItems,
     pub(crate) locked: Option<&'a HashMap<UUIDType, Arc<ItemOverride>>>,
+    pub(crate) catchup_loss: Option<&'a mut CatchupLossTracker>,
 }
 
 impl<'a> TransformBuffer<'a> {
     pub(crate) fn new(items: Vec<PlaylistItem>, locked: Option<&'a HashMap<UUIDType, Arc<ItemOverride>>>) -> Self {
-        Self { items, grouping: GroupingPolicy::ExactCategory, locked, managed: ManagedStageItems::default() }
+        Self {
+            items,
+            grouping: GroupingPolicy::ExactCategory,
+            locked,
+            managed: ManagedStageItems::default(),
+            catchup_loss: None,
+        }
     }
 
     pub(crate) fn apply_filter(&mut self, target: &ConfigTarget) -> FilterOutcome {
@@ -498,11 +787,19 @@ impl<'a> TransformBuffer<'a> {
     ) -> FilterOutcome {
         let mut outcome = FilterOutcome::default();
         let mut index = 0;
+        let mut catchup_loss = self.catchup_loss.as_deref_mut();
         self.items.retain(|item| {
             let provider = ValueProvider { pli: item, match_as_ascii: false };
             let keep =
                 target.filter.processing.as_ref().is_none_or(|filter| filter.filter_with(&provider, decisions, index));
             index += 1;
+            if !keep {
+                if let Some(tracker) = catchup_loss.as_deref_mut() {
+                    if tracker.counts(item) {
+                        tracker.record_loss_item(item, "filter", "removed_by_filter");
+                    }
+                }
+            }
             outcome.record(keep)
         });
         self.normalize_filter_grouping();
@@ -562,7 +859,7 @@ impl<'a> TransformBuffer<'a> {
             return None;
         }
         let items = std::mem::take(&mut self.items);
-        let (items, outcome) = map_items_at_stage(items, target, stage, None)
+        let (items, outcome) = map_items_at_stage(items, target, stage, None, self.catchup_loss.as_deref_mut())
             .expect("mapping stage applicability was checked before consuming the buffer");
         self.items = items;
         self.grouping = GroupingPolicy::ExactSequential;
@@ -609,7 +906,11 @@ impl<'a> TransformBuffer<'a> {
         report: &mut PluginRunReport,
     ) -> Result<(), PluginAbort> {
         let mut run = PluginRunReport::default();
+        let before = self.catchup_loss.as_deref().map(|tracker| tracker.channels_with_catchup(&self.items));
         plugins.on_stage(hook, ctx, &mut self.items, &mut run).await?;
+        if let (Some(tracker), Some(before)) = (self.catchup_loss.as_deref_mut(), before) {
+            tracker.record_plugin_losses(before, &self.items);
+        }
         if run.hooks.iter().any(|stats| stats.modified > 0) {
             self.reorder_for_grouping();
         }
@@ -663,6 +964,9 @@ fn apply_stage(
             } else {
                 buffer.normalize_filter_grouping();
             }
+            if let Some(tracker) = buffer.catchup_loss.as_deref_mut() {
+                tracker.snapshot_after_filter();
+            }
         }
         TransformStage::Rename => {
             outcome.rename = buffer.apply_rename(target);
@@ -671,15 +975,14 @@ fn apply_stage(
         TransformStage::Map => {
             outcome.mapping = buffer.apply_mapping(target, MappingStage::Processing);
             buffer.reapply_locked();
+            if let Some(tracker) = buffer.catchup_loss.as_deref_mut() {
+                tracker.snapshot_after_mapping();
+            }
         }
     }
 }
 
-/// Runs the target's transform stages over one input's items, awaiting plugin
-/// stage hooks between them.
-///
-/// The stages themselves stay synchronous; only the loop is async. With
-/// [`NoPlugins`] `wants` is constant `false`, so no hook future is ever built.
+#[cfg(test)]
 pub(crate) async fn execute_pipeline_on_items<P: PluginHost>(
     items: Vec<PlaylistItem>,
     target: &ConfigTarget,
@@ -688,8 +991,29 @@ pub(crate) async fn execute_pipeline_on_items<P: PluginHost>(
     plugins: &P,
     locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
 ) -> Result<(Vec<PlaylistGroup>, PipelineOutcome), PluginAbort> {
+    execute_pipeline_on_items_with_loss_tracker(items, target, input, pipe, plugins, locked, None).await
+}
+
+/// Runs the target's transform stages over one input's items, awaiting plugin
+/// stage hooks between them.
+///
+/// The stages themselves stay synchronous; only the loop is async. With
+/// [`NoPlugins`] `wants` is constant `false`, so no hook future is ever built.
+///
+/// Catch-up losses are counted at the stage borders. The caller counts the input items first.
+pub(crate) async fn execute_pipeline_on_items_with_loss_tracker<P: PluginHost>(
+    items: Vec<PlaylistItem>,
+    target: &ConfigTarget,
+    input: &str,
+    pipe: &[TransformStage],
+    plugins: &P,
+    locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
+    catchup_loss: Option<&mut CatchupLossTracker>,
+) -> Result<(Vec<PlaylistGroup>, PipelineOutcome), PluginAbort> {
     let ctx = HookCtx::new(&target.name).with_input(input);
-    run_stages(TransformBuffer::new(items, locked), target, pipe, plugins, &ctx, true).await
+    let mut buffer = TransformBuffer::new(items, locked);
+    buffer.catchup_loss = catchup_loss;
+    run_stages(buffer, target, pipe, plugins, &ctx, true).await
 }
 
 /// The stage loop of both async pipelines. Stage hooks run only when
@@ -707,6 +1031,11 @@ async fn run_stages<P: PluginHost>(
     let mut outcome = PipelineOutcome::default();
     for &stage in pipe {
         if stage == TransformStage::Filter {
+            if let Some(tracker) = buffer.catchup_loss.as_deref_mut() {
+                for item in &buffer.managed.before {
+                    tracker.note_input_item(item);
+                }
+            }
             buffer.items.append(&mut buffer.managed.before);
         }
         let (before, after) = stage_hook_pair(stage);
@@ -721,9 +1050,21 @@ async fn run_stages<P: PluginHost>(
         apply_stage(&mut buffer, &mut outcome, target, stage, filter_calls.as_ref());
         if stage_hooks && plugins.wants(after, &target.name) {
             buffer.run_playlist_hook(plugins, after, ctx, &mut outcome.plugins).await?;
+            if stage == TransformStage::Map {
+                if let Some(tracker) = buffer.catchup_loss.as_deref_mut() {
+                    tracker.snapshot_after_mapping();
+                }
+            }
         }
         // Inventory hooks see only the filtered provider view; injected channels enter afterwards.
         if stage == TransformStage::Filter {
+            if let Some(tracker) = buffer.catchup_loss.as_deref_mut() {
+                for item in &buffer.managed.after {
+                    tracker.note_input_item(item);
+                }
+                // Channels added behind the filter are part of what is left after it.
+                tracker.snapshot_after_filter();
+            }
             buffer.items.append(&mut buffer.managed.after);
         }
     }
@@ -742,7 +1083,7 @@ const fn stage_hook_pair(stage: TransformStage) -> (PluginHook, PluginHook) {
 
 /// The stage pipeline for already-grouped items, such as resolved series
 /// episodes. Deliberately hook-free and synchronous: stage hooks fire once per
-/// input in [`execute_pipeline_on_items`], not again for every episode list.
+/// input in [`execute_pipeline_on_items_with_loss_tracker`], not again for every episode list.
 pub(crate) fn execute_pipeline_on_groups(
     groups: Vec<PlaylistGroup>,
     target: &ConfigTarget,
@@ -798,7 +1139,7 @@ pub(crate) async fn execute_pipe<'a, P: PluginHost>(
     plugins: &P,
     overrides: Option<&TargetOverrideSet>,
 ) -> Result<(FetchedPlaylist<'a>, PipelineOutcome), TuliproxError> {
-    execute_pipe_with_insertions(
+    execute_pipe_with_insertions_and_loss_tracker(
         target,
         pipe,
         fpl,
@@ -809,6 +1150,36 @@ pub(crate) async fn execute_pipe<'a, P: PluginHost>(
         overrides,
         ManagedStageItems::default(),
         &ImdbRatingRuntime::default(),
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_pipe_with_loss_tracker<'a, P: PluginHost>(
+    target: &ConfigTarget,
+    pipe: &ProcessingPipe,
+    fpl: &mut FetchedPlaylist<'a>,
+    duplicates: &mut HashSet<UUIDType>,
+    consume_source: bool,
+    bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
+    plugins: &P,
+    overrides: Option<&TargetOverrideSet>,
+    catchup_loss: &mut CatchupLossTracker,
+) -> Result<(FetchedPlaylist<'a>, PipelineOutcome), TuliproxError> {
+    execute_pipe_with_insertions_and_loss_tracker(
+        target,
+        pipe,
+        fpl,
+        duplicates,
+        consume_source,
+        bouquet_filter,
+        plugins,
+        overrides,
+        ManagedStageItems::default(),
+        &ImdbRatingRuntime::default(),
+        Some(catchup_loss),
     )
     .await
 }
@@ -928,9 +1299,39 @@ fn apply_managed_overrides(
     (applied, ambiguous)
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
+    target: &ConfigTarget,
+    pipe: &ProcessingPipe,
+    fpl: &mut FetchedPlaylist<'a>,
+    duplicates: &mut HashSet<UUIDType>,
+    consume_source: bool,
+    bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
+    plugins: &P,
+    overrides: Option<&TargetOverrideSet>,
+    managed: ManagedStageItems,
+    imdb: &ImdbRatingRuntime,
+) -> Result<(FetchedPlaylist<'a>, PipelineOutcome), TuliproxError> {
+    execute_pipe_with_insertions_and_loss_tracker(
+        target,
+        pipe,
+        fpl,
+        duplicates,
+        consume_source,
+        bouquet_filter,
+        plugins,
+        overrides,
+        managed,
+        imdb,
+        None,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
+pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginHost>(
     target: &ConfigTarget,
     pipe: &ProcessingPipe,
     fpl: &mut FetchedPlaylist<'a>,
@@ -941,6 +1342,7 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     overrides: Option<&TargetOverrideSet>,
     mut managed: ManagedStageItems,
     imdb: &ImdbRatingRuntime,
+    mut catchup_loss: Option<&mut CatchupLossTracker>,
 ) -> Result<(FetchedPlaylist<'a>, PipelineOutcome), TuliproxError> {
     let target_managed_epg = std::mem::take(&mut managed.epg);
     let mut source = if consume_source {
@@ -973,8 +1375,18 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     let total_items = items.len();
 
     let managed_total = managed.before.len() + managed.after.len();
+    // An override can switch the catch-up of a channel off, so remember which ones had it.
+    let had_catchup_before_overrides: Vec<bool> =
+        if catchup_loss.is_some() && overrides.is_some_and(|set| set.has_overrides_for(fpl.input.name.as_ref())) {
+            items.iter().map(live_item_has_catchup).collect()
+        } else {
+            Vec::new()
+        };
     let (applied_count, ambiguous_count, hidden_uuids, hidden_carried_items) =
         apply_input_overrides(&mut items, &mut managed, overrides, fpl.input.name.as_ref());
+    if let Some(tracker) = catchup_loss.as_deref_mut() {
+        tracker.begin_input(hidden_uuids.clone());
+    }
     let hidden_count = hidden_carried_items;
     // Hidden managed items ride their insertion points below; only
     // a visible managed item keeps the input from counting as
@@ -987,7 +1399,19 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     // hidden ones ride the same pipeline and are partitioned out
     // below instead of being gated a second time here.
 
+    let mut had_catchup_before_overrides = had_catchup_before_overrides.into_iter();
     items.retain_mut(|item| {
+        let had_before = had_catchup_before_overrides.next().unwrap_or(false);
+        let had_catchup = catchup_loss.is_some() && live_item_has_catchup(item);
+        if had_catchup {
+            if let Some(tracker) = catchup_loss.as_deref_mut() {
+                tracker.note_input_item(item);
+            }
+        } else if had_before {
+            if let Some(tracker) = catchup_loss.as_deref_mut() {
+                tracker.note_input_without_catchup(item);
+            }
+        }
         // Hidden items ride the pipeline like visible ones and are
         // partitioned out of the groups afterwards, so eligibility
         // sees the original batch. They still pass the bouquet
@@ -997,10 +1421,20 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
             return bouquet_filter.is_none_or(|filter| filter.allows(item.header.xtream_cluster, &item.header.group));
         }
         if bouquet_filter.is_some_and(|filter| !filter.allows(item.header.xtream_cluster, &item.header.group)) {
+            if had_catchup {
+                if let Some(tracker) = catchup_loss.as_deref_mut() {
+                    tracker.record_loss_item(item, "bouquet", "bouquet_rejected");
+                }
+            }
             rejected += 1;
             return false;
         }
         if deduplicate_memory && !duplicates.insert(item.get_uuid()) {
+            if had_catchup {
+                if let Some(tracker) = catchup_loss.as_deref_mut() {
+                    tracker.record_loss_item(item, "duplicate", "duplicate");
+                }
+            }
             duplicates_removed += 1;
             return false;
         }
@@ -1049,10 +1483,20 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     // Owned copy: a lock guard must not be held across the plugin hooks' await points.
     let locked_owned = overrides.map(|set| set.target_locked().clone());
     let result = if managed.is_empty() {
-        execute_pipeline_on_items(items, target, &fpl.input.name, pipe, plugins, locked_owned.as_ref()).await
+        execute_pipeline_on_items_with_loss_tracker(
+            items,
+            target,
+            &fpl.input.name,
+            pipe,
+            plugins,
+            locked_owned.as_ref(),
+            catchup_loss.as_deref_mut(),
+        )
+        .await
     } else {
         let mut buffer = TransformBuffer::new(items, locked_owned.as_ref());
         buffer.managed = managed;
+        buffer.catchup_loss = catchup_loss;
         run_stages(buffer, target, pipe, plugins, &HookCtx::new(&target.name).with_input(&fpl.input.name), true).await
     };
     let (mut groups, mut outcome) = result.map_err(|abort| TuliproxError::Plugin(abort.to_string()))?;

@@ -20,6 +20,8 @@ mod curation_publication;
 
 mod mapping_stage;
 
+mod catchup_loss;
+
 mod curation_effect_gate;
 
 mod sampling_trigger;

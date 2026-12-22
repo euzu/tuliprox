@@ -182,3 +182,18 @@ pub(super) async fn playlist_analytics_catchup_without_epg_csv(
     )
     .await
 }
+
+pub(super) async fn playlist_analytics_catchup_loss_csv(
+    State(app_state): State<Arc<AppState>>,
+    Path(target_id): Path<u16>,
+    headers: HeaderMap,
+) -> Response {
+    serve_target_analytics_csv(
+        &app_state,
+        &headers,
+        target_id,
+        tuliprox_repository::get_target_analytics_catchup_loss_file_path,
+        "catchup-loss.csv",
+    )
+    .await
+}

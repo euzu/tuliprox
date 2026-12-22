@@ -99,6 +99,10 @@ pub fn get_target_analytics_catchup_without_epg_file_path(target_path: &Path) ->
     target_path.join(storage_const::TARGET_ANALYTICS_CATCHUP_WITHOUT_EPG_FILE)
 }
 
+pub fn get_target_analytics_catchup_loss_file_path(target_path: &Path) -> PathBuf {
+    target_path.join(storage_const::TARGET_ANALYTICS_CATCHUP_LOSS_FILE)
+}
+
 pub async fn save_target_analytics(
     target_storage_path: &Path,
     analytics: &shared::model::TargetAnalyticsDto,
@@ -328,6 +332,17 @@ pub async fn save_target_analytics_catchup_without_epg_csv(
     tuliprox_core::utils::write_text_file_atomic(&file_path, csv_content).await.map_err(|e| {
         TuliproxError::RepositoryStorage(format!("Failed to write catch-up without EPG CSV atomically: {e}"))
     })?;
+    Ok(())
+}
+
+pub async fn save_target_analytics_catchup_loss_csv(
+    target_storage_path: &Path,
+    csv_content: &str,
+) -> Result<(), TuliproxError> {
+    let file_path = get_target_analytics_catchup_loss_file_path(target_storage_path);
+    tuliprox_core::utils::write_text_file_atomic(&file_path, csv_content)
+        .await
+        .map_err(|e| TuliproxError::RepositoryStorage(format!("Failed to write catch-up loss CSV atomically: {e}")))?;
     Ok(())
 }
 

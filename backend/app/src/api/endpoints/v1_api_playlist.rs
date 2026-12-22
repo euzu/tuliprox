@@ -95,7 +95,10 @@ pub(in crate::api) use self::update::imdb_update_result_to_response;
 #[cfg(test)]
 use self::update::read_playlist_update_input_status;
 use self::{
-    analytics::{playlist_analytics, playlist_analytics_catchup_without_epg_csv, playlist_analytics_unmapped_csv},
+    analytics::{
+        playlist_analytics, playlist_analytics_catchup_loss_csv, playlist_analytics_catchup_without_epg_csv,
+        playlist_analytics_unmapped_csv,
+    },
     content::{playlist_content, playlist_episode_item, playlist_series_info},
     epg::playlist_epg,
     epg_inspect::{get_target_epg_channel, query_target_epg_channels},

@@ -83,6 +83,19 @@ A failover group is one published channel and counts once.
 - **By group**: Up to 50 groups with live count, catch-up count and share, deepest archive, and catch-up
   channels with EPG. Groups past the cap are reported as a single omitted count.
 - **Export catch-up without EPG**: Downloads the catch-up channels that have no guide data as CSV.
+- **Where catch-up is lost**: For live channels that had catch-up at the input, the panel shows how many remain
+  after the filters and after the mappings, how many are published, and the stage breakdown of the losses
+  (filter, mapping, duplicate, bouquet, hidden override, catch-up switched off by an override, plugin, persist
+  filter). A channel counts as lost either
+  because it was removed or because it stayed but lost its catch-up; a mapping that removes catch-up on
+  purpose shows up here as information, not as an error. Failover group members folded into one published
+  channel are reported as merged, not as a loss. Losses are counted at the real stage borders of the
+  configured processing order inside the passes that run anyway; the affected-channel list is capped at
+  500 rows and both the page and the CSV say when the list was cut.
+- **Catch-up per output**: One row per configured output with `Supported` or `Not supported` status and the
+  carried and dropped counts of published catch-up channels. HDHomeRun and STRM do not carry catch-up.
+- **Export catch-up losses**: Downloads the affected channels as CSV with one row per loss
+  (`name,group,input,stage,reason`); a closing `list_truncated` row reports losses past the list cap.
 
 ### 2.6 All Targets Table
 
@@ -125,6 +138,7 @@ Analytics data is persisted during target finalization:
 | `<storage_dir>/<target_name>/analytics.json` | JSON snapshot of `TargetAnalyticsDto`, written atomically via temporary file and rename. |
 | `<storage_dir>/<target_name>/analytics_unmapped.csv` | RFC 4180 CSV export of unmapped live channels with header `group,name,epg_channel_id,input`. |
 | `<storage_dir>/<target_name>/analytics_catchup_without_epg.csv` | RFC 4180 CSV export of catch-up channels without EPG with header `group,name,epg_channel_id,input,type,days`. The `days` field is empty when the channel states no depth. |
+| `<storage_dir>/<target_name>/analytics_catchup_loss.csv` | RFC 4180 CSV export of live channels that had catch-up at the input and lost the channel or the catch-up during processing, with header `name,group,input,stage,reason`. The list holds at most 500 rows; losses past the cap leave one closing `list_truncated` row. |
 | `<storage_dir>/input_<input_name>/status.json` | Input status file containing `epg_sources` with sanitized source labels, fetch timestamps, and errors. |
 
 Writing analytics is non-blocking: storage write errors are logged as warnings and do not fail target publication.
@@ -157,3 +171,14 @@ Streams the stored CSV file of live channels without guide data for the given ta
   `Content-Disposition: attachment; filename="{sanitized_target_name}-unmapped.csv"`; when sanitizing leaves an empty
   name, the file is named `target-{target_id}-unmapped.csv`.
 - **Status Codes**: `200 OK` on success, `404 Not Found` if no unmapped CSV exists.
+
+### `GET /api/v1/playlist/analytics/{target_id}/catchup-loss.csv`
+
+Streams the stored CSV file of live channels that had catch-up at the input and lost the channel or the
+catch-up during processing for the given target ID.
+
+- **Permission**: `playlist.read`
+- **Response**: `text/csv; charset=utf-8` stream with
+  `Content-Disposition: attachment; filename="{sanitized_target_name}-catchup-loss.csv"`; when sanitizing leaves an empty
+  name, the file is named `target-{target_id}-catchup-loss.csv`.
+- **Status Codes**: `200 OK` on success, `404 Not Found` if no catch-up loss CSV exists.

@@ -18,6 +18,14 @@
   [Stream History](docs/src/configuration/reverse-proxy.md#7-stream-history-stream_history).
 
 - Movies and series without a genre now get it from TMDB when `resolve_tmdb` is on.
+- **Catch-up loss funnel on the playlist statistics page.** Each target now shows where catch-up is lost while
+  the target is built: how many live channels with catch-up remain after the filters and after the mappings,
+  how many are published, and the losses by stage (filter, mapping, duplicate, bouquet, hidden override,
+  persist filter), split into channels that were removed and channels that stayed but lost their catch-up.
+  A mapping that removes catch-up on purpose is shown as information, not as an error. Failover group
+  members folded into one published channel count as merged, not lost. A per-output table reports carried,
+  dropped, and not-supported status (HDHomeRun and STRM do not carry catch-up), and the affected channels
+  download as CSV. The channel list is capped at 500 rows; the page and the CSV mark the cut.
 - **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
   playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
   type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those

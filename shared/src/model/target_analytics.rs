@@ -64,6 +64,28 @@ pub struct CatchupGroupAnalytics {
     pub catchup_with_epg: usize,
 }
 
+/// Catch-up status of one configured output. `status` is `supported` for
+/// formats that can carry catch-up and `not_supported` for the rest.
+/// `carried` and `dropped` count published catch-up channels by whether
+/// the output filter kept them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchupOutputAnalytics {
+    #[serde(default = "default_catchup_output_type")]
+    pub output: TargetType,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub carried: usize,
+    #[serde(default)]
+    pub dropped: usize,
+}
+
+const fn default_catchup_output_type() -> TargetType { TargetType::M3u }
+
+impl Default for CatchupOutputAnalytics {
+    fn default() -> Self { Self { output: TargetType::M3u, status: String::new(), carried: 0, dropped: 0 } }
+}
+
 /// Catch-up counters for one target. Averages and medians are stored as
 /// tenths of a day so the DTO stays `Eq`. They are `None` when no catch-up
 /// channel states a depth.
@@ -90,6 +112,24 @@ pub struct CatchupAnalytics {
     #[serde(default)]
     pub groups: Vec<CatchupGroupAnalytics>,
     pub groups_omitted: usize,
+    // Catch-up loss tracking. Appended last and defaulted, so snapshots
+    // written before this section existed still decode: all zero or empty.
+    #[serde(default)]
+    pub loss_input: usize,
+    #[serde(default)]
+    pub loss_after_filter: usize,
+    #[serde(default)]
+    pub loss_after_mapping: usize,
+    #[serde(default)]
+    pub loss_merged_failover: usize,
+    #[serde(default)]
+    pub loss_total: usize,
+    #[serde(default)]
+    pub loss_truncated: usize,
+    #[serde(default)]
+    pub loss_by_reason: Vec<GroupCount>,
+    #[serde(default)]
+    pub outputs: Vec<CatchupOutputAnalytics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +222,27 @@ mod tests {
                     catchup_with_epg: 18,
                 }],
                 groups_omitted: 0,
+                loss_input: 30,
+                loss_after_filter: 27,
+                loss_after_mapping: 25,
+                loss_merged_failover: 2,
+                loss_total: 5,
+                loss_truncated: 0,
+                loss_by_reason: vec![GroupCount { name: "filter:removed_by_filter".to_string(), count: 3 }],
+                outputs: vec![
+                    CatchupOutputAnalytics {
+                        output: TargetType::M3u,
+                        status: "supported".to_string(),
+                        carried: 20,
+                        dropped: 5,
+                    },
+                    CatchupOutputAnalytics {
+                        output: TargetType::HdHomeRun,
+                        status: "not_supported".to_string(),
+                        carried: 0,
+                        dropped: 25,
+                    },
+                ],
             }),
             top_live_groups: vec![
                 GroupCount { name: "Sports".to_string(), count: 50 },
@@ -261,5 +322,63 @@ mod tests {
         assert_eq!(entry_decoded.outputs, Vec::<TargetType>::new());
         assert_eq!(entry_decoded.next_scheduled, None);
         assert_eq!(entry_decoded.analytics, None);
+    }
+
+    #[test]
+    fn test_old_catchup_snapshot_without_loss_fields() {
+        let old_json = r#"{
+            "success": true,
+            "updated_at": 1700000000,
+            "took_secs": 2,
+            "live": {"count": 10, "groups": 2, "input_count": 10},
+            "vod": {"count": 0, "groups": 0, "input_count": 0},
+            "series": {"count": 0, "groups": 0, "input_count": 0},
+            "catchup": {
+                "channels": 4,
+                "without_epg": 1,
+                "days_1": 1,
+                "days_2_3": 1,
+                "days_4_6": 1,
+                "days_7": 1,
+                "days_8_plus": 0,
+                "unknown_depth": 0,
+                "groups_omitted": 0
+            }
+        }"#;
+
+        let decoded: TargetAnalyticsDto = serde_json::from_str(old_json).expect("deserialize old snapshot");
+        let catchup = decoded.catchup.expect("catchup present");
+        assert_eq!(catchup.channels, 4);
+        assert_eq!(catchup.loss_input, 0);
+        assert_eq!(catchup.loss_after_filter, 0);
+        assert_eq!(catchup.loss_after_mapping, 0);
+        assert_eq!(catchup.loss_merged_failover, 0);
+        assert_eq!(catchup.loss_total, 0);
+        assert_eq!(catchup.loss_truncated, 0);
+        assert_eq!(catchup.loss_by_reason, Vec::<GroupCount>::new());
+        assert_eq!(catchup.outputs, Vec::<CatchupOutputAnalytics>::new());
+    }
+
+    #[test]
+    fn test_old_positional_record_without_loss_fields() {
+        // Positional records hold one slot per field in declaration order.
+        // A record written before the loss section has 15 slots.
+        let current = CatchupAnalytics {
+            channels: 9,
+            loss_input: 12,
+            loss_after_filter: 11,
+            loss_after_mapping: 10,
+            ..Default::default()
+        };
+        let encoded = rmp_serde::to_vec(&current).expect("encode current record");
+        let fields: Vec<serde_json::Value> = rmp_serde::from_slice(&encoded).expect("decode fields");
+        assert_eq!(fields.len(), 23);
+        let old_bytes = rmp_serde::to_vec(&fields[..15]).expect("encode old record");
+        let decoded: CatchupAnalytics = rmp_serde::from_slice(&old_bytes).expect("decode old record");
+        assert_eq!(decoded.channels, 9);
+        assert_eq!(decoded.loss_input, 0);
+        assert_eq!(decoded.loss_after_filter, 0);
+        assert_eq!(decoded.loss_after_mapping, 0);
+        assert_eq!(decoded.outputs, Vec::<CatchupOutputAnalytics>::new());
     }
 }
