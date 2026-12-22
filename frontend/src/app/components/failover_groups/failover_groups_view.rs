@@ -31,7 +31,7 @@ use shared::model::{
     FailoverGroupTargetStatusDto, FailoverGroupTargetsDto, FailoverTargetState, OverrideValidationError,
     PlaylistUpdateRunStateEvent, PlaylistUpdateState, SearchRequest,
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
@@ -276,6 +276,9 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         let deps = (target.clone(), editor.preview_seq, ready, refresh.0, applied);
         use_effect_with(deps, move |(target, seq, ready, _, applied)| {
             let seq = *seq;
+            // The same sequence is requested again when the applied state changes; only the newest answer counts.
+            let outdated = Rc::new(Cell::new(false));
+            let is_outdated = Rc::clone(&outdated);
             let timer = ready.then(|| {
                 let target = target.clone();
                 let applied = applied.clone();
@@ -287,7 +290,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                         } else {
                             FailoverService::preview(&target, &draft).await
                         };
-                        if *latest_seq.borrow() != seq {
+                        if is_outdated.get() || *latest_seq.borrow() != seq {
                             return;
                         }
                         match outcome {
@@ -307,7 +310,10 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                     });
                 })
             });
-            move || drop(timer)
+            move || {
+                outdated.set(true);
+                drop(timer);
+            }
         });
     }
 
@@ -583,9 +589,11 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         let dispatcher = editor.dispatcher();
         let refresh = refresh.dispatcher();
         let latest_seq = latest_seq.clone();
+        let on_targets_changed = props.on_targets_changed.clone();
         Callback::from(move |_: String| {
             dispatcher.dispatch(FailoverGroupsEditorAction::PreviewRequested(*latest_seq.borrow() + 1));
             refresh.dispatch(());
+            on_targets_changed.emit(());
         })
     };
     let on_undo = {
@@ -847,13 +855,20 @@ pub fn FailoverGroupsView() -> Html {
         let targets = targets.clone();
         let services = services.clone();
         use_effect_with(tick.0, move |_| {
+            // Only the newest request may set the status, answers can arrive out of order.
+            let outdated = Rc::new(Cell::new(false));
+            let is_outdated = Rc::clone(&outdated);
             spawn_local(async move {
-                match FailoverService::fetch_targets().await {
+                let answer = FailoverService::fetch_targets().await;
+                if is_outdated.get() {
+                    return;
+                }
+                match answer {
                     Ok(found) => targets.set(Some(Rc::new(found))),
                     Err(err) => services.toastr.error(err.to_string()),
                 }
             });
-            || ()
+            move || outdated.set(true)
         });
     }
     {

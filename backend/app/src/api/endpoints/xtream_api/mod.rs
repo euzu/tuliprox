@@ -522,7 +522,7 @@ async fn xtream_player_api_stream_with_query(
                     .split_once('/')
                     .and_then(|(_, start)| crate::iptv::m3u::parse_xtream_bridge_start(start).ok())
                     .unwrap_or_else(|| chrono::Utc::now().timestamp());
-                let order = archive_member_order(app_state, &target, group, start_ts);
+                let order = archive_member_order(app_state, &target, group, start_ts, user.is_recording_proxy_user());
                 if order.is_empty() {
                     return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
                 }
@@ -948,6 +948,7 @@ async fn xtream_player_api_stream_with_query(
                 &input,
                 req_headers,
                 playback_ext == HLS_EXT,
+                is_head,
             )
             .await;
         }
@@ -1087,6 +1088,7 @@ async fn xtream_player_api_stream_with_query(
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
                 Some(&identity),
+                is_head,
             )
             .await
             .into_response();
@@ -1743,6 +1745,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
                 Some(&identity),
+                is_head,
             )
             .await
             .into_response();
@@ -2551,7 +2554,7 @@ async fn xtream_get_catchup_response(
         } else {
             crate::iptv::m3u::parse_xtream_bridge_start(start_time).unwrap_or_else(|_| chrono::Utc::now().timestamp())
         };
-        let order = archive_member_order(app_state, target, group, start_ts);
+        let order = archive_member_order(app_state, target, group, start_ts, user.is_recording_proxy_user());
         if let Some(&best_idx) = order.first() {
             pli = member_to_xtream_item(group, best_idx);
         }

@@ -373,6 +373,27 @@ mod tests {
     }
 
     #[test]
+    fn stream_history_maintenance_record_round_trips_on_disk() {
+        let info = sample_stream_info();
+
+        let original = StreamHistoryRecord::from_connect_failed(
+            &info,
+            ConnectFailureReason::Maintenance,
+            78,
+            FailureStage::Admission,
+            None,
+        );
+        assert_eq!(original.event_type, StreamHistoryEventType::MaintenanceRejected);
+
+        let bytes = serialize_named(&original).expect("serialize");
+        let decoded: StreamHistoryRecord = deserialize_named(&bytes).expect("deserialize");
+        assert_eq!(decoded.event_type, StreamHistoryEventType::MaintenanceRejected);
+        assert_eq!(decoded.connect_failure_reason, Some(ConnectFailureReason::Maintenance));
+        assert_eq!(decoded.session_id, original.session_id);
+        assert_eq!(decoded.failure_stage, Some(FailureStage::Admission));
+    }
+
+    #[test]
     fn stream_history_from_connect_failed_captures_failure_stage() {
         let info = sample_stream_info();
 

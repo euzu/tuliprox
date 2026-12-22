@@ -3,7 +3,7 @@ use super::{
     observability::DivergenceSnapshot, url_host_key, ActiveUserManager, CreateUserSessionParams, DeferredWakes,
     GraceResolutionFence, PendingProviderReason, PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle,
     PromotionAction, SessionChangeSignal, SessionIdentity, SocketRegistration, UserConnectionData, UserConnections,
-    UserSession, NEXT_SESSION_INCARNATION,
+    UserSession, ARCHIVE_REOPEN_GRACE_SECS, NEXT_SESSION_INCARNATION,
 };
 use crate::active_provider_manager::ConnectionKind;
 use log::{debug, warn};
@@ -95,6 +95,7 @@ impl Default for UserSession {
             change_signal: SessionChangeSignal::default(),
             media_started: Arc::new(AtomicBool::new(false)),
             direct_archive: false,
+            archive_reopened_at: None,
             user_agent_stream_index: None,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             client_ip: String::new(),
@@ -1213,8 +1214,8 @@ impl ActiveUserManager {
     /// `session_token`, and returns their tokens. They only wait for a reconnect, which the client gave up
     /// by starting another playback. Sessions of other clients of the same user keep their wait.
     ///
-    /// The session of `session_token` itself is being opened again. It loses its mark until the new answer
-    /// is known, so a parallel request does not end it in between.
+    /// The session of `session_token` itself is being opened again. A parallel request does not end it for
+    /// `ARCHIVE_REOPEN_GRACE_SECS`; after a failed open it counts as closed again.
     pub(crate) async fn end_abandoned_direct_archives(
         &self,
         username: &str,
@@ -1232,8 +1233,10 @@ impl ActiveUserManager {
         let tp_id = tp_id_in_token(session_token).map(str::to_string);
         let client = tp_id.as_ref().map_or_else(|| fingerprint.classic_component(false), |id| format!("tp:{id}"));
         let owners = [format!("catchup|{client}|{username}|"), format!("m3u-catchup|{client}|{username}|")];
+        let now = current_time_secs();
         let abandoned = |data: &UserConnectionData, session: &UserSession| {
             session.direct_archive
+                && session.archive_reopened_at.is_none_or(|at| now.saturating_sub(at) >= ARCHIVE_REOPEN_GRACE_SECS)
                 && session.token != session_token
                 && !session.lifecycle.is_counted()
                 && owners.iter().any(|owner| session.token.starts_with(owner.as_str()))
@@ -1251,7 +1254,7 @@ impl ActiveUserManager {
                 .get_mut(username)
                 .and_then(|data| data.sessions.iter_mut().find(|session| session.token == session_token))
             {
-                session.direct_archive = false;
+                session.archive_reopened_at = session.direct_archive.then_some(now);
             }
             while let Some((index, token)) = users.by_key.get(username).and_then(|data| {
                 let index = data.sessions.iter().position(|session| abandoned(data, session))?;
@@ -1262,7 +1265,7 @@ impl ActiveUserManager {
             if !removed.is_empty() {
                 // The removed session kept the binding alive; the one that replaces it is not inserted yet.
                 for id in &preserved_ids {
-                    users.refresh_tp_binding(username, &fingerprint.key, id, current_time_secs());
+                    users.refresh_tp_binding(username, &fingerprint.key, id, now);
                 }
             }
         }

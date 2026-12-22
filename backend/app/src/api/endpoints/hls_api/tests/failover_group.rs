@@ -150,6 +150,7 @@ async fn stalker_group_member_refresh_resolves_its_own_link_instead_of_replaying
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::Entry,
         None,
+        false,
     )
     .await
     .into_response();
@@ -1202,6 +1203,13 @@ async fn member_handoff_concurrent_notifications_cause_one_switch() {
     assert_eq!(session.origin_source.input_name.as_ref(), "korath", "exactly one switch must land on korath");
     assert!(session.origin_account_binding.as_ref().is_some_and(tuliprox_hls::api::HlsOriginAccountBinding::is_active));
     drop(session);
+    // A manifest refresh of the new member holds a connection while it runs.
+    for _ in 0..100 {
+        if env.app_state.active_provider.get_provider_connections_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         env.app_state.active_provider.get_provider_connections_count(),
         0,
@@ -2025,6 +2033,7 @@ async fn legacy_removed_bound_member_does_not_panic() {
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::LegacyVariant,
         None,
+        false,
     )
     .await
     .into_response();
@@ -2112,6 +2121,7 @@ async fn manifest_success_with_rebound_session_does_not_commit_stale_failover_st
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::LegacyVariant,
         None,
+        false,
     )
     .await
     .into_response();
@@ -2216,6 +2226,7 @@ async fn same_provider_member_switch_away_and_back_rejects_a_pre_switch_manifest
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::LegacyVariant,
         None,
+        false,
     )
     .await
     .into_response();
