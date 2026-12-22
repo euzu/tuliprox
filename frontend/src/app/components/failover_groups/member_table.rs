@@ -217,6 +217,18 @@ pub struct MemberTableProps {
     pub on_re_enable: Callback<ChannelMemberRefDto>,
 }
 
+/// Menu entries that change the place of the member at `index`; the ones without effect are left out.
+fn move_options(index: usize, last: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
+    [
+        (index > 0, "up", "LABEL.FAILOVER_GROUPS_MOVE_UP"),
+        (index < last, "down", "LABEL.FAILOVER_GROUPS_MOVE_DOWN"),
+        (index > 0, "first", "LABEL.FAILOVER_GROUPS_MOVE_FIRST"),
+        (index < last, "last", "LABEL.FAILOVER_GROUPS_MOVE_LAST"),
+    ]
+    .into_iter()
+    .filter_map(|(applies, id, key)| applies.then_some((id, key)))
+}
+
 #[component]
 pub fn MemberTable(props: &MemberTableProps) -> Html {
     let translate = use_translation();
@@ -520,10 +532,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                         opts.push(("re_enable", "LABEL.FAILOVER_GROUPS_RE_ENABLE_MEMBER"));
                                     }
                                     if can_reorder {
-                                        opts.push(("up", "LABEL.FAILOVER_GROUPS_MOVE_UP"));
-                                        opts.push(("down", "LABEL.FAILOVER_GROUPS_MOVE_DOWN"));
-                                        opts.push(("first", "LABEL.FAILOVER_GROUPS_MOVE_FIRST"));
-                                        opts.push(("last", "LABEL.FAILOVER_GROUPS_MOVE_LAST"));
+                                        opts.extend(move_options(index, last));
                                     }
                                     if !is_dynamic {
                                         opts.push(("move_to", "LABEL.FAILOVER_GROUPS_MOVE_TO"));

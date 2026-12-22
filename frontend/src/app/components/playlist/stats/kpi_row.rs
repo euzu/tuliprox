@@ -109,7 +109,7 @@ pub fn KpiRow(props: &KpiRowProps) -> Html {
         let days_str = days.to_string();
         t_fmt(&translate, "LABEL.PLAYLIST_STATS_ARCHIVE_DAYS", &[("days", &days_str)])
     } else {
-        translate.t("LABEL.PLAYLIST_STATS_ARCHIVE_NONE")
+        translate.t("LABEL.PLAYLIST_STATS_CATCHUP_DEPTH_UNKNOWN")
     };
     let kpi_catchup = html! {
         <KpiCard
