@@ -15,10 +15,6 @@
   how long its downloaded file is reused, so a guide can be loaded less often than the playlist. Without a value the
   `cache_duration` of the input applies. The value can be set in the EPG source editor of the Web UI.
 
-- **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
-  stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
-  credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of
-
 - **Rename rules and mapping picker in the target form.** The source editor target form gains a Rename
   page: rules can be added, edited, deleted and reordered as a table, are checked while typing, and can
   be previewed on sample text. The mapping page now picks IDs from the loaded mappings in order and keeps
