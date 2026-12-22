@@ -553,8 +553,9 @@ impl ActiveUserManager {
         });
         let version = session.transition_version;
         let identity = session.identity();
-        connection_data.add_session(session);
+        let dropped_tokens = connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
+        user_connections.prune_tp_bindings_for_removed(username, &dropped_tokens, &[]);
         let pending_generation =
             user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
         (version, identity, divergence_snapshot, true, pending_generation)
@@ -601,7 +602,8 @@ impl ActiveUserManager {
                     }
                 }
                 debug_if_enabled!(
-                    "Updated session {token} for {username} address {} -> {}",
+                    "Updated session {} for {username} address {} -> {}",
+                    tuliprox_core::model::session_token_for_log(token),
                     sanitize_sensitive_info(&previous_addr.to_string()),
                     sanitize_sensitive_info(&addr.to_string())
                 );
@@ -645,7 +647,8 @@ impl ActiveUserManager {
             }
         }
         debug_if_enabled!(
-            "Updated session {token} for {username} provider binding {} -> {}",
+            "Updated session {} for {username} provider binding {} -> {}",
+            tuliprox_core::model::session_token_for_log(token),
             sanitize_sensitive_info(&previous_provider),
             sanitize_sensitive_info(provider)
         );
@@ -982,7 +985,11 @@ impl ActiveUserManager {
         if connection_changed {
             self.log_active_user().await;
         }
-        debug!("GraceActive expired for session {token} in {username}, released {} streams", removed_streams.len());
+        debug!(
+            "GraceActive expired for session {} in {username}, released {} streams",
+            tuliprox_core::model::session_token_for_log(token),
+            removed_streams.len()
+        );
     }
 
     /// Terminates the session and all associated streams for a playback.
@@ -1102,6 +1109,7 @@ impl ActiveUserManager {
         let promotions = Self::collect_promotions_after_capacity_release(connection_data);
         let divergence = Self::collect_divergence_snapshot(connection_data, username);
         connections.pending_member_bindings.remove(&session_token);
+        connections.prune_tp_bindings_for_removed(username, std::slice::from_ref(&session_token), &[]);
         SessionRemovalPublish { connection_changed, removed_streams, promotions, divergence }
     }
 
@@ -1122,7 +1130,8 @@ impl ActiveUserManager {
             self.emit_promotion_update(username, action).await;
         }
         debug!(
-            "Terminated session {session_token} for user {username}, released {} streams",
+            "Terminated session {} for user {username}, released {} streams",
+            tuliprox_core::model::session_token_for_log(session_token),
             publish.removed_streams.len()
         );
     }
@@ -1251,6 +1260,7 @@ impl ActiveUserManager {
             let promotions = Self::collect_promotions_after_capacity_release(connection_data);
 
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
+            user_connections.prune_tp_bindings_for_removed(username, &tokens_to_remove, &[]);
             user_connections.mark_sessions_ended(tokens_to_remove);
             drop(user_connections);
             self.log_divergence_snapshot(divergence_snapshot).await;

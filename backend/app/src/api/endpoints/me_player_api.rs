@@ -3896,6 +3896,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         )
         .await;
         assert!(outcome1.is_success());
@@ -3922,6 +3923,7 @@ mod tests {
             None,
             false,
             true, // dedicated requested, but Carol's source_switch is false!
+            false,
         )
         .await;
         assert!(outcome2.is_success());
@@ -3948,6 +3950,7 @@ mod tests {
             None,
             false,
             true, // dedicated requested and Alice's source_switch is true!
+            false,
         )
         .await;
         assert!(

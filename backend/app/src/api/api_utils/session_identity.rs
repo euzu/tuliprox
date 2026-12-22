@@ -15,18 +15,14 @@ use shared::{
 };
 use smallvec::SmallVec;
 use std::{net::SocketAddr, sync::Arc};
+use tuliprox_session::ResolvedIdentity;
 
 pub(crate) const HEADER_TULIPROX_PLAYBACK_ID: &str = "X-Tuliprox-Playback-Id";
 pub(crate) const HEADER_PLAYBACK_SESSION_ID: &str = "X-Playback-Session-Id";
-const MAX_PLAYBACK_ID_LEN: usize = 128;
 
 fn parse_valid_playback_id_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let value = headers.get(name)?;
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_PLAYBACK_ID_LEN || !bytes.iter().all(u8::is_ascii_graphic) {
-        return None;
-    }
-    std::str::from_utf8(bytes).ok()
+    let value = headers.get(name)?.to_str().ok()?;
+    tuliprox_core::model::validate_client_id(value)
 }
 
 /// Extracts a client-generated playback identifier from `X-Tuliprox-Playback-Id`,
@@ -72,10 +68,12 @@ pub(crate) async fn resolve_guarded_admission(
     app_state: &AppState,
     user: &ProxyUserCredentials,
     fingerprint: &Fingerprint,
+    identity: &ResolvedIdentity,
     virtual_id: u32,
     req_headers: &HeaderMap,
 ) -> GuardedAdmission {
-    let playback_session_token = create_session_fingerprint(fingerprint, &user.username, virtual_id, false);
+    let playback_session_token =
+        create_session_fingerprint_with_identity(identity, fingerprint, &user.username, virtual_id, false);
     let transition_guard =
         app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
     let user_session =
@@ -95,6 +93,24 @@ pub(crate) async fn resolve_guarded_admission(
     )
     .await;
     GuardedAdmission { playback_session_token, transition_guard, admission, grace_mode, request_class }
+}
+
+/// Drops header bindings of users missing from the published api-proxy
+/// config, so a user removed from the config leaves nothing behind for a
+/// later user with the same name.
+pub(crate) async fn sync_tp_bindings_with_config(app_state: &Arc<AppState>) {
+    if let Some(api_proxy) = app_state.app_config.api_proxy.load().as_ref() {
+        let mut usernames: std::collections::HashSet<String> = api_proxy
+            .user
+            .iter()
+            .flat_map(|target_user| target_user.credentials.iter())
+            .map(|user| user.username.clone())
+            .collect();
+        // Internal users never appear in the config but hold sessions too.
+        usernames.insert("api_user".to_string());
+        usernames.insert(tuliprox_core::model::RECORDING_PROXY_USERNAME.to_string());
+        app_state.active_users.retain_tp_binding_users(&usernames).await;
+    }
 }
 
 pub(crate) fn get_hls_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
@@ -149,13 +165,85 @@ pub fn create_session_fingerprint_u64(
     virtual_id: u64,
     socket_bound: bool,
 ) -> String {
-    if socket_bound {
-        concat_string!(&fingerprint.addr.to_string(), "|", username, "|", &virtual_id.to_string())
-    } else {
-        concat_string!(&fingerprint.key, "|", username, "|", &virtual_id.to_string())
+    concat_string!(&fingerprint.master_component(socket_bound), "|", username, "|", &virtual_id.to_string())
+}
+
+/// The classic fingerprint token for the same identity, ignoring any header session id.
+#[cfg(test)]
+pub fn create_classic_session_fingerprint(
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u32,
+    socket_bound: bool,
+) -> String {
+    create_classic_session_fingerprint_u64(fingerprint, username, u64::from(virtual_id), socket_bound)
+}
+
+pub fn create_classic_session_fingerprint_u64(
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u64,
+    socket_bound: bool,
+) -> String {
+    concat_string!(&fingerprint.classic_component(socket_bound), "|", username, "|", &virtual_id.to_string())
+}
+
+/// The socket-aware identity component built from a resolved identity:
+/// a header identity keeps `tp:<id>` plus the peer address, the classic
+/// identity becomes the peer address itself.
+fn identity_component(identity: &ResolvedIdentity, fingerprint: &Fingerprint, socket_bound: bool) -> String {
+    if !socket_bound {
+        return identity.component();
+    }
+    match identity {
+        ResolvedIdentity::Tp(id) => format!("tp:{id}@{}", fingerprint.addr),
+        ResolvedIdentity::Classic(_) => fingerprint.addr.to_string(),
     }
 }
 
+/// Builds a session token from the identity resolved at route entry
+/// (a header identity or the classic fingerprint key) instead of the
+/// fingerprint alone.
+pub fn create_session_fingerprint_with_identity(
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u32,
+    socket_bound: bool,
+) -> String {
+    create_session_fingerprint_u64_with_identity(identity, fingerprint, username, u64::from(virtual_id), socket_bound)
+}
+
+pub fn create_session_fingerprint_u64_with_identity(
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u64,
+    socket_bound: bool,
+) -> String {
+    concat_string!(
+        &identity_component(identity, fingerprint, socket_bound),
+        "|",
+        username,
+        "|",
+        &virtual_id.to_string()
+    )
+}
+
+pub(crate) fn create_playback_session_fingerprint_with_identity(
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u32,
+    item_type: PlaylistItemType,
+    extension: Option<&str>,
+) -> String {
+    let session_bound = is_session_based_playback(item_type, extension);
+    let socket_bound = !session_bound && is_socket_bound_playback_session(item_type, extension);
+    create_session_fingerprint_with_identity(identity, fingerprint, username, virtual_id, socket_bound)
+}
+
+#[cfg(test)]
 pub(crate) fn create_playback_session_fingerprint(
     fingerprint: &Fingerprint,
     username: &str,
@@ -194,4 +282,19 @@ pub(super) fn session_reacquire_cleanup_addrs(
         }
     }
     addrs.into_vec()
+}
+
+/// The identity a caller resolved at route entry, or a fresh one when it
+/// passed none. HEAD requests peek and record no binding.
+pub(crate) async fn resolve_attempt_identity(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    fingerprint: &Fingerprint,
+    is_head: bool,
+    attempt_identity: Option<&ResolvedIdentity>,
+) -> ResolvedIdentity {
+    match attempt_identity {
+        Some(identity) => identity.clone(),
+        None => app_state.active_users.request_identity(&user.username, fingerprint, is_head).await,
+    }
 }

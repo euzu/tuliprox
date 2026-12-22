@@ -194,26 +194,59 @@ pub(in crate::api) fn user_allows_playlist_filter(
 
 /// Checks that a sealed session token belongs to the requesting user, `virtual_id` and user agent.
 /// Only the client IP may differ: that is the identity change the sealed token survives.
+/// A header token carries no client identity: it matches only a request that
+/// carries the same header id. Classic hints match as before.
 pub(super) fn hls_session_hint_matches_requester(
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,
     hint: &str,
 ) -> bool {
-    fn without_client_ip(identity: &str) -> Option<&str> { identity.split_once('|').map(|(_, rest)| rest) }
-
-    let current =
-        create_playback_session_fingerprint(fingerprint, username, virtual_id, PlaylistItemType::LiveHls, None);
-    let Some(current_identity) = without_client_ip(&current) else {
+    fn without_first_component(identity: &str) -> Option<&str> { identity.split_once('|').map(|(_, rest)| rest) }
+    fn tp_hint_id(base: &str) -> Option<&str> {
+        base.strip_prefix("tp:").map(|rest| rest.split(['|', '@']).next().unwrap_or_default())
+    }
+    let Some((_, user_agent)) = fingerprint.key.split_once('|') else {
         return false;
     };
+    let classic_identity = format!("{user_agent}|{username}|{virtual_id}");
+    let tp_identity = format!("{username}|{virtual_id}");
+
     if let Some(catchup) = hint.strip_prefix("m3u-catchup|") {
-        return without_client_ip(catchup)
-            .and_then(|rest| rest.strip_prefix(current_identity))
-            .is_some_and(|archive| archive.starts_with('|'));
+        let hint_is_tp = catchup.starts_with("tp:");
+        let Some(rest) = without_first_component(catchup) else {
+            return false;
+        };
+        let archive_at = |identity: &str| rest.strip_prefix(identity).is_some_and(|archive| archive.starts_with('|'));
+        // A tp hint never matches via the classic identity
+        if !hint_is_tp && archive_at(&classic_identity) {
+            return true;
+        }
+        return hint_is_tp
+            && archive_at(&tp_identity)
+            && match &fingerprint.tp_session_id {
+                None => false,
+                Some(id) => tp_hint_id(catchup) == Some(id.as_ref()),
+            };
     }
-    is_live_hls_session_token(hint)
-        && hint.rsplit_once("|hls|").and_then(|(base, _)| without_client_ip(base)) == Some(current_identity)
+    if !is_live_hls_session_token(hint) {
+        return false;
+    }
+    let Some((base, _)) = hint.rsplit_once("|hls|") else {
+        return false;
+    };
+    let Some(hint_identity) = without_first_component(base) else {
+        return false;
+    };
+    if !base.starts_with("tp:") && hint_identity == classic_identity {
+        return true;
+    }
+    base.starts_with("tp:")
+        && hint_identity == tp_identity
+        && match &fingerprint.tp_session_id {
+            None => false,
+            Some(id) => tp_hint_id(base) == Some(id.as_ref()),
+        }
 }
 
 /// Live HLS session token `<base>|hls|<random16>`, as created by `hls_entry_user_session_token`.
@@ -310,6 +343,7 @@ pub(super) async fn recreate_hls_session_from_token(
     input: &Arc<ConfigInput>,
     virtual_id: u32,
     decoded: &HlsResourceToken,
+    is_head: bool,
 ) -> axum::response::Response {
     let (Some(HlsResourceKind::Manifest(HlsManifestSource::Entry)), Some(hint)) =
         (decoded.kind, decoded.session_token.as_deref())
@@ -336,7 +370,10 @@ pub(super) async fn recreate_hls_session_from_token(
     // Only an expired session comes back; an evicted, kicked or terminated one stays ended,
     // otherwise two devices over the connection limit would keep evicting each other.
     if app_state.active_users.is_session_ended(hint).await {
-        debug_if_enabled!("HLS session recreate refused for ended session {}", sanitize_sensitive_info(hint));
+        debug_if_enabled!(
+            "HLS session recreate refused for ended session {}",
+            tuliprox_core::model::session_token_for_log(hint)
+        );
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -394,6 +431,7 @@ pub(super) async fn recreate_hls_session_from_token(
         Ok(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(status) => return status.into_response(),
     };
+    let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
     // The lease, and with it the binding tag, can outlive the user session.
     app_state.hls.playlist_handoff.remove_session(hint);
     let original_hls_entry_path = build_virtual_hls_entry_path(target, input, user, virtual_id);
@@ -417,6 +455,7 @@ pub(super) async fn recreate_hls_session_from_token(
             origin_provider: decoded.origin_provider.as_deref(),
             origin_member_vid: decoded.origin_member_vid,
         },
+        Some(&identity),
     )
     .await
     .into_response()
@@ -477,5 +516,54 @@ mod tests {
         user.t_filter = Some(Arc::new(filter_allow));
         let allowed = hls_recreate_content_allowed(&env.app_state, &user, &m3u_target, member_vid, false).await;
         assert_eq!(allowed, Some(true));
+    }
+    fn hint_fingerprint(key: &str, ip: &str, addr: &str, tp: Option<&str>) -> Fingerprint {
+        let addr: std::net::SocketAddr = addr.parse().unwrap();
+        Fingerprint::new(key.to_string(), ip.to_string(), addr).with_tp_session_id(tp.map(std::sync::Arc::from))
+    }
+
+    #[test]
+    fn classic_sealed_hint_matches_same_user_agent_from_other_ip_only() {
+        let hint = "203.0.113.7|agent-a|alice|42|hls|0123456789abcdef";
+        let same_ua_other_ip = hint_fingerprint("198.51.100.9|agent-a", "198.51.100.9", "198.51.100.9:5000", None);
+        let other_ua = hint_fingerprint("203.0.113.7|agent-b", "203.0.113.7", "203.0.113.7:5000", None);
+
+        assert!(hls_session_hint_matches_requester(&same_ua_other_ip, "alice", 42, hint));
+        assert!(!hls_session_hint_matches_requester(&other_ua, "alice", 42, hint));
+        assert!(!hls_session_hint_matches_requester(&same_ua_other_ip, "alice", 43, hint));
+        assert!(!hls_session_hint_matches_requester(&same_ua_other_ip, "bob", 42, hint));
+    }
+
+    #[test]
+    fn tp_sealed_hint_matches_only_the_same_header_id() {
+        let hint = "tp:start-1|alice|42|hls|0123456789abcdef";
+        let same_header_other_identity =
+            hint_fingerprint("198.51.100.9|agent-b", "198.51.100.9", "198.51.100.9:6000", Some("start-1"));
+        let header_less = hint_fingerprint("203.0.113.7|agent-a", "203.0.113.7", "203.0.113.7:5000", None);
+        let other_header = hint_fingerprint("203.0.113.7|agent-a", "203.0.113.7", "203.0.113.7:5000", Some("start-2"));
+
+        assert!(hls_session_hint_matches_requester(&same_header_other_identity, "alice", 42, hint));
+        assert!(!hls_session_hint_matches_requester(&header_less, "alice", 42, hint));
+        assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, hint));
+        assert!(!hls_session_hint_matches_requester(&header_less, "alice", 43, hint));
+        assert!(!hls_session_hint_matches_requester(&header_less, "bob", 42, hint));
+    }
+
+    #[test]
+    fn tp_hint_never_matches_via_classic_identity() {
+        let other_header = hint_fingerprint("203.0.113.7|agent-a", "203.0.113.7", "203.0.113.7:5000", Some("start-2"));
+        let live_hint = "tp:start-1|agent-a|alice|42|hls|0123456789abcdef";
+        let catchup_hint = "m3u-catchup|tp:start-1|agent-a|alice|42|archive|1";
+
+        assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, live_hint));
+        assert!(!hls_session_hint_matches_requester(&other_header, "alice", 42, catchup_hint));
+    }
+
+    #[test]
+    fn tp_sealed_hint_never_matches_classic_identity_of_other_user() {
+        let hint = "tp:start-1|alice|42|hls|0123456789abcdef";
+        let other_user = hint_fingerprint("203.0.113.7|agent-a", "203.0.113.7", "203.0.113.7:5000", Some("start-1"));
+
+        assert!(!hls_session_hint_matches_requester(&other_user, "bob", 42, hint));
     }
 }

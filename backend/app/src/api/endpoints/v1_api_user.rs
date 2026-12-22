@@ -4,16 +4,14 @@ use crate::{
         model::AppState,
         panel_api::{sync_panel_api_alias_pool_for_target, target_has_alias_pool_min},
     },
+    config_loader::save_api_users,
     model::{ApiProxyConfig, ProxyUserCredentials, TargetUser},
-    repository::store_api_user,
 };
 use axum::{response::IntoResponse, Router};
+use log::error;
 use serde_json::json;
 use shared::{
-    model::{
-        permission::Permission, ApiProxyConfigDto, EventMessage, ProxyUserCredentialsDto, UserLifecycleEvent,
-        UserLifecycleState,
-    },
+    model::{permission::Permission, EventMessage, ProxyUserCredentialsDto, UserLifecycleEvent, UserLifecycleState},
     utils::mask_credentials,
 };
 use std::{path::Path, sync::Arc};
@@ -222,25 +220,10 @@ async fn save_config_api_proxy_user(
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
-    if new_api_proxy.use_user_db {
-        if let Err(err) = store_api_user(&app_state.app_config, &new_api_proxy.user).await {
-            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
-                .into_response();
-        }
-    } else {
-        let config = app_state.app_config.config.load();
-        let backup_dir = config.get_backup_dir();
-        let paths = app_state.app_config.paths.load();
-        if let Some(err) = crate::api::endpoints::v1_api_config::intern_save_config_api_proxy(
-            backup_dir.as_ref(),
-            &ApiProxyConfigDto::from(&*new_api_proxy),
-            paths.api_proxy_file_path.as_str(),
-        )
-        .await
-        {
-            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
-                .into_response();
-        }
+    if let Err(err) = save_api_users(&app_state.app_config, &new_api_proxy).await {
+        error!("Failed to save user {}: {err}", new_user.username);
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+            .into_response();
     }
 
     // Update state after successful save
@@ -251,6 +234,12 @@ async fn save_config_api_proxy_user(
     // Point the music state store at the published accounts. State
     // files of accounts that are not published stay on disk.
     app_state.subsonic_users.sync_accounts(&new_api_proxy);
+    crate::api::api_utils::sync_tp_bindings_with_config(&app_state).await;
+    if !is_update {
+        // A request of a deleted user with the same name may have bound an
+        // id after the delete; the new user starts without it.
+        app_state.active_users.clear_user_tp_bindings(new_user.username.as_str()).await;
+    }
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
     app_state.event_manager.send_event(EventMessage::UserLifecycle(UserLifecycleEvent::new(
@@ -335,28 +324,9 @@ async fn delete_config_api_proxy_user(
                 return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
-            let persist_result = if new_api_proxy.use_user_db {
-                store_api_user(&app_state.app_config, &new_api_proxy.user)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string())
-            } else {
-                let config = app_state.app_config.config.load();
-                let backup_dir = config.get_backup_dir();
-                let paths = app_state.app_config.paths.load();
-                match crate::api::endpoints::v1_api_config::intern_save_config_api_proxy(
-                    backup_dir.as_ref(),
-                    &ApiProxyConfigDto::from(&*new_api_proxy),
-                    paths.api_proxy_file_path.as_str(),
-                )
-                .await
-                {
-                    Some(err) => Err(err.to_string()),
-                    None => Ok(()),
-                }
-            };
-            if let Err(err) = persist_result {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err})))
+            if let Err(err) = save_api_users(&app_state.app_config, &new_api_proxy).await {
+                error!("Failed to delete user {username}: {err}");
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
             // The candidate passed validation above, so the publish
@@ -379,6 +349,9 @@ async fn delete_config_api_proxy_user(
             // A password change does not reach this path and keeps
             // the state.
             app_state.subsonic_users.sync_accounts(&new_api_proxy);
+            // The deleted username leaves its header bindings behind unless
+            // they go here; a recreated user must not inherit them.
+            app_state.active_users.clear_user_tp_bindings(&username).await;
             if let Some(key) = &deleted_music_key {
                 let still_used = new_api_proxy
                     .user
@@ -769,6 +742,67 @@ mod tests {
             .expect("recreated user is live")
             .as_ref()
             .clone())
+    }
+
+    /// With automatic writes off a user can still be in the other store. A deleted
+    /// user or an old password must not come back from there on the next load.
+    #[tokio::test]
+    async fn saved_users_do_not_come_back_from_the_other_store() -> Result<(), Box<dyn std::error::Error>> {
+        for use_user_db in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let (app_state, writer) = bob_delete_test_state(&dir, "stores-test", false)?;
+            {
+                let mut cfg = (**app_state.app_config.config.load()).clone();
+                cfg.config_auto_write_disabled = true;
+                app_state.app_config.config.store(Arc::new(cfg));
+            }
+            let path = dir.path().join("api-proxy.yml");
+            let sources = dir.path().join("source.yml");
+            std::fs::write(&sources, "inputs: []\nsources: []\n")?;
+            app_state.app_config.paths.rcu(|paths| {
+                let mut next = (**paths).clone();
+                next.sources_file_path = sources.to_string_lossy().into_owned();
+                next
+            });
+            let server = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n";
+            let user = |name: &str| format!("      - username: {name}\n        password: pass\n");
+            let users = format!("user:\n  - target: main\n    credentials:\n{}{}", user("bob"), user("carol"));
+            std::fs::write(&path, format!("use_user_db: false\n{server}{users}"))?;
+            let load = || async {
+                crate::config_loader::read_api_proxy(&app_state.app_config, true).await.map(Option::unwrap_or_default)
+            };
+            if !use_user_db {
+                let loaded = load().await?;
+                crate::repository::store_api_user(&app_state.app_config, &loaded.user).await?;
+            }
+            let file_users = if use_user_db { users } else { "user: []\n".to_string() };
+            std::fs::write(&path, format!("use_user_db: {use_user_db}\n{server}{file_users}"))?;
+            app_state.app_config.set_api_proxy(load().await?)?;
+
+            let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+            let carol = serde_json::json!({"username": "carol", "password": "changed"});
+            for (method, uri, body) in
+                [("DELETE", "/user/main/bob", Body::empty()), ("PUT", "/user/main", Body::from(carol.to_string()))]
+            {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(body)?;
+                assert_eq!(router.clone().oneshot(request).await?.status(), StatusCode::OK, "{method} {use_user_db}");
+            }
+
+            let reloaded = load().await?;
+            let users: Vec<(&str, &str)> = reloaded
+                .user
+                .iter()
+                .flat_map(|target| &target.credentials)
+                .map(|user| (user.username.as_str(), user.password.as_str()))
+                .collect();
+            assert_eq!(users, [("carol", "changed")], "use_user_db={use_user_db}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

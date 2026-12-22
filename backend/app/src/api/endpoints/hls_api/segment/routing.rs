@@ -10,8 +10,8 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            create_api_proxy_user, create_m3u_catchup_session_key, create_playback_session_fingerprint,
-            create_recording_proxy_user, create_session_fingerprint, force_hls_resource_response,
+            create_api_proxy_user, create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity,
+            create_recording_proxy_user, create_session_fingerprint_with_identity, force_hls_resource_response,
             get_hls_session_ttl_secs, input_for_user, local_stream_response, try_option_bad_request,
         },
         model::{AppState, CustomVideoStreamType},
@@ -39,6 +39,7 @@ use std::sync::Arc;
 use tuliprox_repository::target_stream_item::{
     classify_virtual_id, member_to_m3u_item, member_to_xtream_item, ResolvedStreamTarget,
 };
+use tuliprox_session::ResolvedIdentity;
 
 pub(in crate::api::endpoints::hls_api) fn hls_stream_context_or_unavailable(
     item: &impl PlaylistEntry,
@@ -200,6 +201,7 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stream_channel(
 }
 
 pub(in crate::api::endpoints::hls_api) fn hls_entry_user_session_token(
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     virtual_id: u32,
@@ -214,9 +216,16 @@ pub(in crate::api::endpoints::hls_api) fn hls_entry_user_session_token(
         return hint.to_string();
     }
     if let Some(timestamp) = archive_reference {
-        return create_m3u_catchup_session_key(fingerprint, username, virtual_id, &format!("archive|{timestamp}|0"));
+        return create_m3u_catchup_session_key(identity, username, virtual_id, &format!("archive|{timestamp}|0"));
     }
-    let base = create_playback_session_fingerprint(fingerprint, username, virtual_id, PlaylistItemType::LiveHls, None);
+    let base = create_playback_session_fingerprint_with_identity(
+        identity,
+        fingerprint,
+        username,
+        virtual_id,
+        PlaylistItemType::LiveHls,
+        None,
+    );
     format!("{base}|hls|{}", generate_random_string(16))
 }
 
@@ -260,10 +269,15 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
         let Some(decoded_hls_token) = get_hls_session_token_and_url_from_token(&encrypt_secret, token) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        let lookup_session_token = decoded_hls_token
-            .session_token
-            .clone()
-            .unwrap_or_else(|| create_session_fingerprint(&fingerprint, &user.username, params.stream_id, false));
+        let lookup_session_token = if let Some(token) = &decoded_hls_token.session_token {
+            token.clone()
+        } else {
+            let identity = app_state
+                .active_users
+                .request_identity(&user.username, &fingerprint, method == axum::http::Method::HEAD)
+                .await;
+            create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, params.stream_id, false)
+        };
         let Some(input) = app_state.app_config.get_input_by_id(params.input_id) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -306,6 +320,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream(
             decoded_hls_token.url,
             relative_path.to_string(),
             raw_query.as_deref(),
+            method == axum::http::Method::HEAD,
         )
         .await;
     }
@@ -390,10 +405,18 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
     }
     // Manifest vs. media is decided once from the token kind; legacy tokens use the URL heuristic.
     let is_manifest = decoded_hls_token.is_manifest();
-    let lookup_session_token = decoded_hls_token
-        .session_token
-        .clone()
-        .unwrap_or_else(|| create_session_fingerprint(&fingerprint, &user.username, virtual_id, false));
+    let (lookup_identity, lookup_session_token) = if let Some(token) = &decoded_hls_token.session_token {
+        // A HEAD probe still passes an identity to the HLS entry, but peeked:
+        // it must not record a binding for a request that takes no slot.
+        let identity =
+            if is_head { Some(app_state.active_users.peek_identity(&user.username, &fingerprint).await) } else { None };
+        (identity, token.clone())
+    } else {
+        let identity = app_state.active_users.request_identity(&user.username, &fingerprint, is_head).await;
+        let token =
+            create_session_fingerprint_with_identity(&identity, &fingerprint, &user.username, virtual_id, false);
+        (Some(identity), token)
+    };
     let mut user_session =
         app_state.active_users.get_and_update_user_session(&user.username, &lookup_session_token).await;
     if !legacy_hls_route_allowed_with_cache(
@@ -590,6 +613,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
                 connection_kind,
                 &original_hls_entry_path,
                 manifest_stage,
+                lookup_identity.as_ref(),
             )
             .await
             .into_response();
@@ -640,6 +664,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
             session,
             stream_channel,
             crate::api::api_utils::ForceStreamRequestContext {
+                is_head,
                 req_headers: &req_headers,
                 input: &input,
                 user: &user,
@@ -660,6 +685,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
             &input,
             virtual_id,
             &decoded_hls_token,
+            is_head,
         )
         .await
     }

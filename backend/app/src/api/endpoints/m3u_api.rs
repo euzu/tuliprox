@@ -2,7 +2,7 @@ use crate::{
     api::{
         api_utils::{
             admission_failure_response, archive_member_order, blocks_new_playback, coalesce_byte_stream,
-            create_m3u_catchup_session_key, create_playback_session_fingerprint, evaluate_free_join,
+            create_m3u_catchup_session_key, create_playback_session_fingerprint_with_identity, evaluate_free_join,
             failover_group::{handle_stream_failure_for_group, resolve_playback_source},
             force_provider_stream_response, get_session_reservation_ttl_secs, get_user_target,
             get_user_target_by_credentials, is_running_playback, is_seekable_media_request, is_session_based_playback,
@@ -43,13 +43,16 @@ use shared::{
     error::TuliproxError,
     model::{
         CatchupProperties, ConnectFailureReason, FieldGetAccessor, PlaylistEntry, PlaylistItemType, StreamProperties,
-        TargetType, UserConnectionPermission,
+        TargetType, UserConnectionPermission, VirtualId,
     },
     utils::{concat_path, extract_extension_from_url, sanitize_sensitive_info},
 };
 use std::{borrow::Cow, sync::Arc};
-use tuliprox_repository::target_stream_item::{classify_virtual_id, member_to_m3u_item, ResolvedStreamTarget};
-use tuliprox_session::failover_group::FailureClass;
+use tuliprox_repository::{
+    target_stream_item::{classify_virtual_id, member_to_m3u_item, ResolvedStreamTarget},
+    FailoverGroupRecord,
+};
+use tuliprox_session::{failover_group::FailureClass, ResolvedIdentity};
 
 async fn m3u_api(
     user: Arc<ProxyUserCredentials>,
@@ -159,6 +162,7 @@ fn effective_playback_extension<'a>(
 }
 
 pub(crate) fn m3u_stream_session_key(
+    identity: &ResolvedIdentity,
     fingerprint: &Fingerprint,
     username: &str,
     session_vid: u32,
@@ -169,10 +173,39 @@ pub(crate) fn m3u_stream_session_key(
     let effective_stream_ext = effective_playback_extension(pli.item_type, &pli.url, stream_ext);
     let extension = effective_stream_ext.unwrap_or_default();
     if pli.item_type == PlaylistItemType::Catchup {
-        create_m3u_catchup_session_key(fingerprint, username, session_vid, archive_discriminator.unwrap_or("live"))
+        create_m3u_catchup_session_key(identity, username, session_vid, archive_discriminator.unwrap_or("live"))
     } else {
-        create_playback_session_fingerprint(fingerprint, username, session_vid, pli.item_type, Some(extension))
+        create_playback_session_fingerprint_with_identity(
+            identity,
+            fingerprint,
+            username,
+            session_vid,
+            pli.item_type,
+            Some(extension),
+        )
     }
+}
+
+/// Runs the failure cleanup of one playback attempt with the identity the
+/// attempt resolved at route entry. Re-resolving here could pick up a
+/// binding recorded by a concurrent request and remove that playback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_m3u_attempt_failure(
+    app_state: &Arc<AppState>,
+    username: &str,
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    session_vid: u32,
+    pli: &shared::model::M3uPlaylistItem,
+    stream_ext: Option<&str>,
+    archive_discriminator: Option<&str>,
+    failure_class: Option<FailureClass>,
+    group: Option<&FailoverGroupRecord>,
+    member_vid: VirtualId,
+) {
+    let session_key =
+        m3u_stream_session_key(identity, fingerprint, username, session_vid, pli, stream_ext, archive_discriminator);
+    handle_stream_failure_for_group(app_state, username, &session_key, failure_class, group, member_vid).await;
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -191,6 +224,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
     resolved_target: Option<ResolvedStreamTarget>,
     join_shared: bool,
     is_head: bool,
+    attempt_identity: Option<&ResolvedIdentity>,
 ) -> StreamPlaybackOutcome {
     m3u_api_stream_loaded_dedicated(
         user,
@@ -208,6 +242,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
         join_shared,
         false,
         is_head,
+        attempt_identity,
     )
     .await
 }
@@ -229,6 +264,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     join_shared: bool,
     dedicated: bool,
     is_head: bool,
+    attempt_identity: Option<&ResolvedIdentity>,
 ) -> StreamPlaybackOutcome {
     let target_name = &target.name;
     if !target.has_output(TargetType::M3u) {
@@ -339,10 +375,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 FailureClass::Stream,
             );
         }
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
+                .await;
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
             fingerprint,
+            &identity,
             virtual_id.get(),
             req_headers,
         )
@@ -380,10 +420,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 tv_entry_head_response(app_state, &channel_id, is_hls_request).await.into_response(),
             );
         }
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
+                .await;
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
             fingerprint,
+            &identity,
             virtual_id.get(),
             req_headers,
         )
@@ -417,10 +461,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     }
 
     if pli.item_type.is_local() {
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
+                .await;
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
             fingerprint,
+            &identity,
             virtual_id.get(),
             req_headers,
         )
@@ -490,8 +538,17 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     let effective_stream_ext = effective_playback_extension(pli.item_type, &pli.url, stream_ext);
     let extension = effective_stream_ext.unwrap_or_default();
     let session_vid = resolved_target.group().map_or(virtual_id.get(), |g| g.group_vid.get());
-    let session_key =
-        m3u_stream_session_key(fingerprint, &user.username, session_vid, &pli, stream_ext, archive_discriminator);
+    let identity =
+        crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity).await;
+    let session_key = m3u_stream_session_key(
+        &identity,
+        fingerprint,
+        &user.username,
+        session_vid,
+        &pli,
+        stream_ext,
+        archive_discriminator,
+    );
     let eviction_reentry_guard = if pli.item_type == PlaylistItemType::Catchup
         || !crate::api::api_utils::is_socket_bound_playback_session(pli.item_type, Some(extension))
     {
@@ -572,6 +629,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                     session,
                     stream_channel,
                     crate::api::api_utils::ForceStreamRequestContext {
+                        is_head,
                         req_headers,
                         input: &input,
                         user: &user,
@@ -762,6 +820,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 Some(connection_kind),
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
+                Some(&identity),
             )
             .await
             .into_response(),
@@ -823,6 +882,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         join_shared,
         may_free_join,
         dedicated,
+        is_head,
     )
     .await
 }
@@ -1214,6 +1274,7 @@ async fn m3u_api_stream(
             None,
             false,
             is_head,
+            None,
         )
         .await
         .into_response();
@@ -1293,6 +1354,7 @@ async fn m3u_api_stream(
         false,
         dedicated,
         is_head,
+        None,
     )
     .await
     .into_response()
@@ -1421,6 +1483,7 @@ async fn m3u_api_stream_nested(
         false,
         dedicated,
         is_head,
+        None,
     )
     .await
     .into_response()
@@ -1489,6 +1552,10 @@ async fn m3u_api_catchup(
         vec![pli]
     };
 
+    // Resolved once here: every candidate attempt and its failure cleanup
+    // use this identity, even if a concurrent header request binds meanwhile.
+    let identity =
+        app_state.active_users.request_identity(&user.username, &fingerprint, method == axum::http::Method::HEAD).await;
     let num_candidates = candidates.len();
     let mut last_response = None;
     for (cand_idx, cand_pli) in candidates.into_iter().enumerate() {
@@ -1536,6 +1603,7 @@ async fn m3u_api_catchup(
             Some(classified.clone()),
             false,
             method == axum::http::Method::HEAD,
+            Some(&identity),
         )
         .await;
 
@@ -1543,18 +1611,22 @@ async fn m3u_api_catchup(
             return outcome.into_response();
         }
 
-        let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
-        let session_key =
-            create_m3u_catchup_session_key(&fingerprint, &user.username, session_vid, &archive_discriminator);
-        handle_stream_failure_for_group(
-            &app_state,
-            &user.username,
-            session_key.as_str(),
-            outcome.failure_class,
-            classified.group().map(|g| &**g),
-            cand_pli.virtual_id,
-        )
-        .await;
+        // A failed HEAD probe stays read-only: no binding, no failure handling.
+        if method != axum::http::Method::HEAD {
+            let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
+            let session_key =
+                create_m3u_catchup_session_key(&identity, &user.username, session_vid, &archive_discriminator);
+            handle_stream_failure_for_group(
+                &app_state,
+                &user.username,
+                session_key.as_str(),
+                outcome.failure_class,
+                classified.group().map(|g| &**g),
+                cand_pli.virtual_id,
+            )
+            .await;
+            app_state.active_users.rebind_identity(&user.username, &fingerprint, &identity).await;
+        }
         last_response = Some(outcome.into_response());
     }
 

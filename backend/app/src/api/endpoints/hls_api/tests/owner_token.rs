@@ -167,6 +167,7 @@ impl OwnerTokenFixture {
             Some(ConnectionKind::Normal),
             &entry_path,
             super::super::HlsRequestStage::Entry,
+            None,
         )
         .await
         .into_response()
@@ -190,6 +191,7 @@ impl OwnerTokenFixture {
             Some(ConnectionKind::Normal),
             &entry_path,
             super::super::HlsRequestStage::Entry,
+            None,
         )
         .await
         .into_response()

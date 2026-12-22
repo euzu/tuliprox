@@ -1,7 +1,7 @@
 use super::{
-    decide_connection_kind, ActiveUserManager, AdmissionRejectionReason, ConnectionAdmission, CreateUserSessionParams,
-    PendingProviderWakeSource, PlaybackLifecycle, PromotionAction, SessionIdentity, UserConnectionCounts,
-    UserConnectionData, UserSession, USER_CON_TTL,
+    connections::tp_id_in_token, decide_connection_kind, ActiveUserManager, AdmissionRejectionReason,
+    ConnectionAdmission, CreateUserSessionParams, PendingProviderWakeSource, PlaybackLifecycle, PromotionAction,
+    SessionIdentity, UserConnectionCounts, UserConnectionData, UserSession, USER_CON_TTL,
 };
 use crate::active_provider_manager::{ConnectionKind, ProviderReleaseSnapshot};
 use jsonwebtoken::get_current_timestamp;
@@ -911,6 +911,16 @@ impl ActiveUserManager {
             }
             if !matched_session_tokens.is_empty() {
                 user_connections.mark_sessions_ended(matched_session_tokens.iter().cloned());
+                // The incoming request recorded its binding before this call; a replaced
+                // session with the same header id must not prune it. Its session insert
+                // (the placeholder below, or the caller afterwards) follows this prune.
+                let preserved_ids: Vec<String> =
+                    [session_token, placeholder.as_ref().map(|params| params.session_token)]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|token| tp_id_in_token(token).map(str::to_string))
+                        .collect();
+                user_connections.prune_tp_bindings_for_removed(username, &matched_session_tokens, &preserved_ids);
             }
 
             let (mut placeholder_info, placeholder_pending_generation) =
@@ -1147,8 +1157,12 @@ impl ActiveUserManager {
             if clear_pending_binding {
                 user_connections.pending_member_bindings.remove(session_token);
             }
+            if remove_session_if_unbound {
+                user_connections.prune_tp_bindings_for_removed(username, &[session_token.to_string()], &[]);
+            }
             if user_removed {
                 user_connections.by_key.remove(username);
+                user_connections.retain_live_tp_bindings(username, current_time_secs());
             }
 
             (connection_changed, user_removed, promotions, divergence_snapshot)
@@ -1198,6 +1212,7 @@ impl ActiveUserManager {
 
             if user_removed {
                 user_connections.by_key.remove(username);
+                user_connections.retain_live_tp_bindings(username, current_time_secs());
             }
 
             (connection_changed, user_removed, promotions, divergence_snapshot, removed_streams)

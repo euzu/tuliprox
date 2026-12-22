@@ -16,11 +16,14 @@ use std::{
 };
 
 impl UserConnectionData {
-    pub(super) fn gc(&mut self) {
-        if self.sessions.len() > USER_SESSION_LIMIT {
-            self.sessions.sort_by_key(|e| std::cmp::Reverse(e.ts));
-            self.sessions.truncate(USER_SESSION_LIMIT);
+    /// Drops the oldest sessions past the per-user limit and returns their
+    /// tokens, so callers can prune state keyed by the removed sessions.
+    pub(super) fn gc(&mut self) -> Vec<String> {
+        if self.sessions.len() <= USER_SESSION_LIMIT {
+            return Vec::new();
         }
+        self.sessions.sort_by_key(|e| std::cmp::Reverse(e.ts));
+        self.sessions.drain(USER_SESSION_LIMIT..).map(|session| session.token).collect()
     }
 }
 
@@ -286,6 +289,7 @@ impl ActiveUserManager {
 
                 if remove_user {
                     user_connections.by_key.remove(&entry.username);
+                    user_connections.retain_live_tp_bindings(&entry.username, current_time_secs());
                 }
             }
         } // locks released here
@@ -353,6 +357,12 @@ impl ActiveUserManager {
                     user_connections.by_key.retain(|_k, v| {
                         v.connections > 0 || !v.streams.is_empty() || now.saturating_sub(v.ts) < USER_CON_TTL
                     });
+                    // Prune header bindings that are not alive; a fresh binding
+                    // within the creation grace stays until its session lands.
+                    let binding_users: Vec<String> = user_connections.tp_bindings.keys().cloned().collect();
+                    for username in &binding_users {
+                        user_connections.retain_live_tp_bindings(username, now);
+                    }
                     let UserConnections { ref by_key, ref mut key_by_addr, .. } = *user_connections;
                     key_by_addr.retain(|addr, registration| {
                         registration.usernames.retain(|u| {

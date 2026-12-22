@@ -71,6 +71,7 @@ pub(in crate::api::api_utils::tests) async fn forced_legacy_hls_test_response(
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: request_headers,
             input: &input,
             user: &user,

@@ -11,6 +11,7 @@ mod request_claims;
 mod sessions;
 mod socket_activity;
 mod support;
+mod tp_session_id;
 
 use self::support::{
     assert_connection_ownership_invariants, assert_no_real_connection_slots, assert_preserved_session_is_uncounted,

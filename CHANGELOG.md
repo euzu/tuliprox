@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Client session header.** Clients can send `X-TP-Session-Id` with an id generated once per app start. The id is
+  the master session identity and stays stable across IP and user-agent changes, while the classic fingerprint
+  remains the fallback for header-less requests; non-IP `X-Real-IP` or `X-Forwarded-For` values are ignored. See
+  [Sessions, HLS, Catchup and Reconnects](docs/src/configuration/connection-handling-sessions-and-reconnects.md).
+- **Option to turn off automatic config file writes.** With `auto_write_config_files: false` in `config.yml` (switch in
+  the main config of the Web UI) only explicit saves change config files. Migrations and provider account states then
+  apply in memory. For inputs with a `panel_api` accounts and their reported states are always saved. See
+  [config.yml](docs/src/configuration/config.md#automatic-config-file-writes).
+- `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
+- Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
+  their values.
+
 - **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after
   the **Library** step, with the same fields as the Subsonic config page. Per-user scrobbling tokens and the
   failover group, panel, and job settings stay out of the wizard. See

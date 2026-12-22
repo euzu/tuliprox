@@ -83,6 +83,7 @@ async fn direct_ts_eof_before_first_byte_releases_slot_without_idle_lease() {
         &session,
         channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -175,6 +176,7 @@ async fn direct_ts_abort_while_waiting_for_first_byte_releases_exact_request() {
         &session,
         channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -270,6 +272,7 @@ async fn provider_error_after_first_byte_finishes_only_matching_request() {
         &session_fail,
         channel_fail,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input_fail,
             user: &user,
@@ -287,6 +290,7 @@ async fn provider_error_after_first_byte_finishes_only_matching_request() {
         &session_ok,
         channel_ok,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input_ok,
             user: &user,
@@ -436,6 +440,7 @@ async fn no_first_byte_failure_allows_next_request_to_prefer_provider_a() {
         &session_1,
         channel_1,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -472,6 +477,7 @@ async fn no_first_byte_failure_allows_next_request_to_prefer_provider_a() {
         &session_2,
         channel_2,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -564,6 +570,7 @@ async fn parallel_vod_abort_preserves_sibling_claim_and_provider_stickiness() {
         &first_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &first_headers,
             input: &input,
             user: &user,
@@ -583,6 +590,7 @@ async fn parallel_vod_abort_preserves_sibling_claim_and_provider_stickiness() {
         &second_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &second_headers,
             input: &input,
             user: &user,
@@ -618,6 +626,7 @@ async fn parallel_vod_abort_preserves_sibling_claim_and_provider_stickiness() {
         &third_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &third_headers,
             input: &input,
             user: &user,
@@ -727,6 +736,7 @@ async fn parallel_series_abort_then_seek_reuses_account_without_stale_claim() {
         &first_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &first_headers,
             input: &input,
             user: &user,
@@ -746,6 +756,7 @@ async fn parallel_series_abort_then_seek_reuses_account_without_stale_claim() {
         &second_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &second_headers,
             input: &input,
             user: &user,
@@ -781,6 +792,7 @@ async fn parallel_series_abort_then_seek_reuses_account_without_stale_claim() {
         &third_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &third_headers,
             input: &input,
             user: &user,
@@ -1037,6 +1049,7 @@ async fn shared_proxy_clients_keep_independent_bodies_and_cleanup() {
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();
@@ -1057,6 +1070,7 @@ async fn shared_proxy_clients_keep_independent_bodies_and_cleanup() {
         crate::api::model::ConnectionKind::Normal,
         false,
         None,
+        false,
         false,
         false,
     )
@@ -1149,6 +1163,7 @@ async fn shared_start_abort_does_not_leak_meter_registration() {
         crate::api::model::ConnectionKind::Normal,
         false,
         None,
+        false,
         false,
         false,
     )

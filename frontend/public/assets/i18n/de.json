@@ -652,6 +652,7 @@
     "MAIN_CONFIG": {
       "ACCEPT_INSECURE_SSL_CERTIFICATES": "If enabled, SSL certificate validation is skipped for all outgoing requests.",
       "BACKUP_DIR": "Filesystem directory used for configuration backups.",
+      "AUTO_WRITE_CONFIG_FILES": "Wenn deaktiviert, ändert Tuliprox Config-Dateien nur beim Speichern. Migrationen und Kontostatus vom Provider werden dann nicht gespeichert. Über eine Panel-API gekaufte oder verlängerte Konten werden immer gespeichert.",
       "CONFIG_HOT_RELOAD": "If true, config files are reloaded automatically on change.",
       "CONNECT_TIMEOUT_SECS": "Maximum connect timeout in seconds.",
       "INTERNER_GC_INTERVAL_SECS": "Interval in seconds between background string interner garbage-collection checks.",
@@ -1454,6 +1455,7 @@
     "COMMENT": "Comment",
     "CONFIG": "Config",
     "CONFIGURATION": "Configuration",
+    "AUTO_WRITE_CONFIG_FILES": "Config-Dateien automatisch schreiben",
     "CONFIG_HOT_RELOAD": "Config Hot Reload",
     "CONNECT_TIMEOUT_SECS": "Connect Timeout (secs)",
     "INTERNER_GC_INTERVAL_SECS": "Interner GC Interval (secs)",

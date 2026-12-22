@@ -22,6 +22,7 @@ use shared::{
 };
 use std::{sync::Arc, time::Duration};
 use tuliprox_hls::api::MAX_HLS_MANIFEST_BYTES;
+use tuliprox_session::ResolvedIdentity;
 use url::Url;
 
 pub(super) enum CatchupPayload {
@@ -45,6 +46,7 @@ pub(super) struct DetectedCatchupHlsResponseParams<'a> {
     pub(super) playback_id: Option<&'a str>,
     pub(super) placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     pub(super) bound_member: Option<&'a tuliprox_session::MemberBinding>,
+    pub(super) keep_session: bool,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -67,23 +69,51 @@ pub(super) async fn detected_catchup_hls_response(
         playback_id,
         placeholder_identity,
         bound_member,
+        keep_session,
     } = params;
-
     let Some(provider) = stream_details.provider_name.clone() else {
-        cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;
+        cleanup_failed_detected_catchup_hls(
+            app_state,
+            &mut stream_details,
+            &user.username,
+            session_token,
+            keep_session,
+        )
+        .await;
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let Some(server_info) = app_state.app_config.get_user_server_info(user) else {
-        cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;
+        cleanup_failed_detected_catchup_hls(
+            app_state,
+            &mut stream_details,
+            &user.username,
+            session_token,
+            keep_session,
+        )
+        .await;
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let Ok(content) = std::str::from_utf8(&manifest) else {
-        cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;
+        cleanup_failed_detected_catchup_hls(
+            app_state,
+            &mut stream_details,
+            &user.username,
+            session_token,
+            keep_session,
+        )
+        .await;
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let playlist_kind = classify_hls_playlist(content);
     if playlist_kind == HlsPlaylistKind::Invalid {
-        cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;
+        cleanup_failed_detected_catchup_hls(
+            app_state,
+            &mut stream_details,
+            &user.username,
+            session_token,
+            keep_session,
+        )
+        .await;
         return StatusCode::BAD_GATEWAY.into_response();
     }
 
@@ -219,8 +249,12 @@ pub(super) async fn cleanup_failed_detected_catchup_hls(
     stream_details: &mut StreamDetails,
     username: &str,
     session_token: &str,
+    keep_session: bool,
 ) {
     app_state.connection_manager.release_managed_provider_handle(stream_details.provider_handle.take());
+    if keep_session {
+        return;
+    }
     app_state.active_users.terminate_session(username, session_token).await;
     app_state.active_provider.clear_provider_reservation(session_token);
 }
@@ -270,14 +304,14 @@ pub(crate) fn get_catchup_session_ttl_secs(app_state: &Arc<AppState>) -> u64 {
 }
 
 pub fn create_catchup_session_key(
-    fingerprint: &Fingerprint,
+    identity: &ResolvedIdentity,
     username: &str,
     virtual_id: u32,
     archive_discriminator: &str,
 ) -> String {
     concat_string!(
         "catchup|",
-        &fingerprint.key,
+        &identity.component(),
         "|",
         username,
         "|",
@@ -288,14 +322,14 @@ pub fn create_catchup_session_key(
 }
 
 pub fn create_m3u_catchup_session_key(
-    fingerprint: &Fingerprint,
+    identity: &ResolvedIdentity,
     username: &str,
     virtual_id: u32,
     archive_discriminator: &str,
 ) -> String {
     concat_string!(
         "m3u-catchup|",
-        &fingerprint.key,
+        &identity.component(),
         "|",
         username,
         "|",

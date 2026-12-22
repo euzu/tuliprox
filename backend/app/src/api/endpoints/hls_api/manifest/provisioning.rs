@@ -8,9 +8,10 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            connection_priority_for_kind, create_m3u_catchup_session_key, create_playback_session_fingerprint,
-            failover_group::SelectionMode, get_hls_session_ttl_secs, resolve_playback_request_admission,
-            resolve_stalker_stream_for_account, select_provider_stream_url, EvictionReentryGuard,
+            connection_priority_for_kind, create_m3u_catchup_session_key,
+            create_playback_session_fingerprint_with_identity, failover_group::SelectionMode, get_hls_session_ttl_secs,
+            resolve_playback_request_admission, resolve_stalker_stream_for_account, select_provider_stream_url,
+            EvictionReentryGuard,
         },
         model::{
             hls_custom_video_manifest_response_with_virtual_id, hls_provisioning_discontinuity_sequence,
@@ -156,6 +157,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
     input: &ConfigInput,
     stream_identity: &HlsEntryStreamIdentity,
     ready_redirect_path: &str,
+    is_head: bool,
 ) -> bool {
     let virtual_id = stream_identity.virtual_id();
     let normalized_redirect_url = normalize_archive_redirect_url(ready_redirect_path);
@@ -163,9 +165,11 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
     let is_live = archive_reference.is_none()
         && hls_playback_kind(archive_reference, ready_redirect_path, None) == PlaybackKind::LiveHls;
     let playback_kind = if is_live { PlaybackKind::LiveHls } else { PlaybackKind::Catchup };
+    let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
     let session_token = archive_reference.map_or_else(
         || {
-            create_playback_session_fingerprint(
+            create_playback_session_fingerprint_with_identity(
+                &identity,
                 fingerprint,
                 &user.username,
                 virtual_id,
@@ -174,7 +178,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
             )
         },
         |timestamp| {
-            create_m3u_catchup_session_key(fingerprint, &user.username, virtual_id, &format!("archive|{timestamp}|0"))
+            create_m3u_catchup_session_key(&identity, &user.username, virtual_id, &format!("archive|{timestamp}|0"))
         },
     );
     let (connection_admission, _, _) = resolve_playback_request_admission(
@@ -411,6 +415,7 @@ pub(in crate::api) async fn hls_panel_provisioning_poll_manifest_response(
     stream_identity: &HlsEntryStreamIdentity,
     original_hls_entry_path: &str,
     server_path: Option<&str>,
+    is_head: bool,
 ) -> axum::response::Response {
     hls_panel_provisioning_poll_response(
         app_state,
@@ -422,6 +427,7 @@ pub(in crate::api) async fn hls_panel_provisioning_poll_manifest_response(
         original_hls_entry_path,
         server_path,
         HlsProvisioningPollResponseKind::Legacy,
+        is_head,
     )
     .await
 }
@@ -449,6 +455,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_panel_provisioning_poll_resp
     ready_redirect_path: &str,
     server_path: Option<&str>,
     response_kind: HlsProvisioningPollResponseKind,
+    is_head: bool,
 ) -> axum::response::Response {
     let virtual_id = stream_identity.virtual_id();
     let now_ms = current_time_millis();
@@ -464,6 +471,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_panel_provisioning_poll_resp
         input,
         stream_identity,
         ready_redirect_path,
+        is_head,
     )
     .await
     {
@@ -969,6 +977,7 @@ mod tests {
             &solis_input,
             &stream_identity,
             "",
+            false,
         )
         .await;
 
@@ -1004,6 +1013,7 @@ mod tests {
             &korath_input,
             &stream_identity,
             "",
+            false,
         )
         .await;
         assert!(live_reserved, "live request should succeed via group failover to solis");
@@ -1019,6 +1029,7 @@ mod tests {
             &korath_input,
             &stream_identity,
             &archive_path,
+            false,
         )
         .await;
         assert!(
@@ -1074,6 +1085,7 @@ mod tests {
             &korath_input,
             &stream_identity,
             "",
+            false,
         )
         .await;
         assert!(live_reserved, "live request should succeed via group selection on solis");
@@ -1093,6 +1105,7 @@ mod tests {
             &korath_input,
             &stream_identity,
             &archive_path,
+            false,
         )
         .await;
         assert!(

@@ -149,6 +149,7 @@ async fn stalker_group_member_refresh_resolves_its_own_link_instead_of_replaying
         Some(ConnectionKind::Normal),
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -2023,6 +2024,7 @@ async fn legacy_removed_bound_member_does_not_panic() {
         Some(ConnectionKind::Normal),
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::LegacyVariant,
+        None,
     )
     .await
     .into_response();
@@ -2109,6 +2111,7 @@ async fn manifest_success_with_rebound_session_does_not_commit_stale_failover_st
         Some(ConnectionKind::Normal),
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::LegacyVariant,
+        None,
     )
     .await
     .into_response();
@@ -2212,6 +2215,7 @@ async fn same_provider_member_switch_away_and_back_rejects_a_pre_switch_manifest
         Some(ConnectionKind::Normal),
         "/live/viewer/secret/1.m3u8",
         super::super::HlsRequestStage::LegacyVariant,
+        None,
     )
     .await
     .into_response();

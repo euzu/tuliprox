@@ -74,12 +74,21 @@ fn session_token_recovers_archive_epg_reference_when_media_url_lost_markers() {
 #[test]
 fn append_catchup_session_hint_keeps_m3u_catchup_token_without_shared_hls_cache() {
     let fingerprint = test_fingerprint();
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
     let hint = "m3u-catchup|fp|alice|42|deadbeef";
-    let token = super::super::hls_entry_user_session_token(&fingerprint, "alice", 42, Some(hint), Some(1_717_200_000));
+    let token = super::super::hls_entry_user_session_token(
+        &identity,
+        &fingerprint,
+        "alice",
+        42,
+        Some(hint),
+        Some(1_717_200_000),
+    );
     assert_eq!(token, hint);
     assert!(super::super::is_m3u_catchup_session_token(&token));
 
-    let from_archive = super::super::hls_entry_user_session_token(&fingerprint, "alice", 42, None, Some(1_717_200_000));
+    let from_archive =
+        super::super::hls_entry_user_session_token(&identity, &fingerprint, "alice", 42, None, Some(1_717_200_000));
     assert!(from_archive.contains("|archive|1717200000|0"));
     assert!(super::super::is_m3u_catchup_session_token(&from_archive));
     assert!(super::super::is_m3u_catchup_session_token("m3u-catchup|fp|alice|42|timeshift_abs|1717200000|0"));
@@ -133,9 +142,16 @@ fn archive_epg_reference_supports_contextual_start_aliases() {
 #[test]
 fn hls_cache_session_tokens_separate_live_and_archive_playback() {
     let fingerprint = test_fingerprint();
-    let live = super::super::create_hls_cache_user_session_token(&fingerprint, "user", 31, None, None);
-    let archive =
-        super::super::create_hls_cache_user_session_token(&fingerprint, "user", 31, None, Some(1_784_898_000));
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
+    let live = super::super::create_hls_cache_user_session_token(&identity, &fingerprint, "user", 31, None, None);
+    let archive = super::super::create_hls_cache_user_session_token(
+        &identity,
+        &fingerprint,
+        "user",
+        31,
+        None,
+        Some(1_784_898_000),
+    );
 
     assert!(!super::super::is_m3u_catchup_session_token(&live));
     assert!(super::super::is_m3u_catchup_session_token(&archive));
@@ -145,8 +161,10 @@ fn hls_cache_session_tokens_separate_live_and_archive_playback() {
 #[test]
 fn hls_cache_session_token_preserves_existing_m3u_catchup_identity() {
     let fingerprint = test_fingerprint();
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
     let existing = "m3u-catchup|fp|user|31|archive|1784898000|3600";
     let token = super::super::create_hls_cache_user_session_token(
+        &identity,
         &fingerprint,
         "user",
         31,
@@ -251,6 +269,7 @@ async fn hls_cache_archive_entry_uses_distinct_identity_and_preserves_origin() -
         Some(ConnectionKind::Normal),
         &super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345),
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();

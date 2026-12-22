@@ -898,6 +898,7 @@ async fn replace_placeholder_cancel_after_return_removes_placeholder_via_caller_
 /// drops the effect nobody else can rebuild, because the old
 /// session and stream rows are already gone from the table.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn replace_returns_effect_before_divergence_log_awaits() {
     let config = Config::default();
     let geoip = Arc::new(ArcSwapOption::<GeoIp>::default());

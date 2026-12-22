@@ -56,6 +56,7 @@ async fn http_provider_lease_load_test() {
             &session,
             channel,
             ForceStreamRequestContext {
+                is_head: false,
                 req_headers: &HeaderMap::new(),
                 input: &input,
                 user: &load_test_user(&format!("warmup-user-{index}")),
@@ -107,6 +108,7 @@ async fn http_provider_lease_load_test() {
                             &session,
                             channel,
                             ForceStreamRequestContext {
+                                is_head: false,
                                 req_headers: &HeaderMap::new(),
                                 input: &input,
                                 user: &user,
@@ -238,6 +240,7 @@ async fn http_provider_lease_load_test_negative_control_detects_payload_corrupti
         &session,
         channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,

@@ -169,6 +169,7 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
         &session_w1_1,
         make_catchup_channel("w1"),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &h1,
             input: &input,
             user: &user,
@@ -186,6 +187,7 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
         &session_w1_2,
         make_catchup_channel("w1"),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &h2,
             input: &input,
             user: &user,
@@ -213,6 +215,7 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
         &session_w2,
         channel_w2,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &h_w2,
             input: &input,
             user: &user,
@@ -261,11 +264,12 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
 fn catchup_session_key_is_sticky_only_within_the_same_archive_window() {
     let addr: SocketAddr = "127.0.0.1:55181".parse().unwrap_or_else(|_| unreachable!());
     let fingerprint = Fingerprint::new("10.0.0.8|player".to_string(), "10.0.0.8".to_string(), addr);
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
 
-    let first = create_catchup_session_key(&fingerprint, "user1", 7004, "/timeshift/3600/1700000000/");
-    let same = create_catchup_session_key(&fingerprint, "user1", 7004, "timeshift/3600/1700000000");
-    let seeked = create_catchup_session_key(&fingerprint, "user1", 7004, "timeshift/3600/1700000300");
-    let resized = create_catchup_session_key(&fingerprint, "user1", 7004, "timeshift/1800/1700000000");
+    let first = create_catchup_session_key(&identity, "user1", 7004, "/timeshift/3600/1700000000/");
+    let same = create_catchup_session_key(&identity, "user1", 7004, "timeshift/3600/1700000000");
+    let seeked = create_catchup_session_key(&identity, "user1", 7004, "timeshift/3600/1700000300");
+    let resized = create_catchup_session_key(&identity, "user1", 7004, "timeshift/1800/1700000000");
 
     assert_eq!(first, same, "cosmetic path separators must not break provider stickiness");
     assert_ne!(first, seeked, "seeking must identify the new archive window");
@@ -394,6 +398,7 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
         playback_id: Some("pb-catchup"),
         placeholder_identity: Some(stale_identity),
         bound_member: None,
+        keep_session: false,
     })
     .await;
 

@@ -11,8 +11,9 @@ use std::sync::Arc;
 #[test]
 fn live_hls_entry_tokens_are_unique_but_share_a_stable_provider_owner() {
     let fingerprint = test_fingerprint();
-    let first = super::super::hls_entry_user_session_token(&fingerprint, "alice", 42, None, None);
-    let second = super::super::hls_entry_user_session_token(&fingerprint, "alice", 42, None, None);
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
+    let first = super::super::hls_entry_user_session_token(&identity, &fingerprint, "alice", 42, None, None);
+    let second = super::super::hls_entry_user_session_token(&identity, &fingerprint, "alice", 42, None, None);
 
     assert_ne!(first, second);
     assert!(first.contains("|hls|"));
@@ -22,8 +23,8 @@ fn live_hls_entry_tokens_are_unique_but_share_a_stable_provider_owner() {
     assert_ne!(first_lease.owner, second_lease.owner);
     assert_eq!(first_lease.provider_owner(), second_lease.provider_owner());
     assert_ne!(first_lease.request_id, second_lease.request_id);
-    let other_channel = super::super::hls_entry_user_session_token(&fingerprint, "alice", 43, None, None);
-    let other_user = super::super::hls_entry_user_session_token(&fingerprint, "bob", 42, None, None);
+    let other_channel = super::super::hls_entry_user_session_token(&identity, &fingerprint, "alice", 43, None, None);
+    let other_user = super::super::hls_entry_user_session_token(&identity, &fingerprint, "bob", 42, None, None);
     assert_ne!(
         first_lease.provider_owner(),
         tuliprox_session::PlaybackLeaseRef::new(&other_channel, first_lease.kind).provider_owner()

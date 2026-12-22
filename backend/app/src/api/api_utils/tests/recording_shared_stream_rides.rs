@@ -518,6 +518,7 @@ async fn test_reverse_recording_running_with_own_connection_viewer_joins_without
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();

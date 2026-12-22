@@ -1,7 +1,8 @@
 use super::{
-    allows_provider_pool_failover, create_playback_session_fingerprint, create_session_fingerprint,
-    create_test_app_state, create_test_fingerprint, create_test_live_channel, get_session_reservation_ttl_secs,
-    is_session_based_playback, is_socket_bound_playback_session,
+    allows_provider_pool_failover, create_catchup_session_key, create_classic_session_fingerprint,
+    create_m3u_catchup_session_key, create_playback_session_fingerprint, create_session_fingerprint,
+    create_session_fingerprint_with_identity, create_test_app_state, create_test_fingerprint, create_test_live_channel,
+    get_session_reservation_ttl_secs, is_session_based_playback, is_socket_bound_playback_session,
 };
 use crate::{auth::Fingerprint, model::ProxyUserCredentials};
 use shared::{
@@ -9,7 +10,12 @@ use shared::{
     model::{PlaylistItemType, UserConnectionPermission},
     utils::Internable,
 };
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
+use tuliprox_session::ResolvedIdentity;
+
+fn tp_identity(id: &str) -> ResolvedIdentity { ResolvedIdentity::Tp(id.to_string()) }
+
+fn classic_identity(key: &str) -> ResolvedIdentity { ResolvedIdentity::Classic(key.to_string()) }
 
 #[tokio::test]
 async fn test_get_session_reservation_ttl_secs_uses_hls_ttl_for_live_dash() {
@@ -267,4 +273,180 @@ fn socket_bound_playback_session_matches_only_plain_live_playback() {
     assert!(!is_socket_bound_playback_session(PlaylistItemType::Video, None));
     assert!(!is_socket_bound_playback_session(PlaylistItemType::Series, None));
     assert!(!is_socket_bound_playback_session(PlaylistItemType::Catchup, None));
+}
+
+fn fingerprint_with(key: &str, ip: &str, addr: SocketAddr, tp: Option<&str>) -> Fingerprint {
+    Fingerprint::new(key.to_string(), ip.to_string(), addr).with_tp_session_id(tp.map(Arc::from))
+}
+
+#[test]
+fn header_token_is_stable_across_user_agent_and_ip_change() {
+    let first: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let second: SocketAddr = "198.51.100.9:6000".parse().unwrap();
+    let first_fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", first, Some("start-1"));
+    let second_fp = fingerprint_with("198.51.100.9|agent-b", "198.51.100.9", second, Some("start-1"));
+
+    assert_eq!(create_session_fingerprint(&first_fp, "alice", 42, false), "tp:start-1|alice|42");
+    assert_eq!(
+        create_session_fingerprint(&first_fp, "alice", 42, false),
+        create_session_fingerprint(&second_fp, "alice", 42, false)
+    );
+    assert_ne!(
+        create_classic_session_fingerprint(&first_fp, "alice", 42, false),
+        create_classic_session_fingerprint(&second_fp, "alice", 42, false)
+    );
+    assert_eq!(create_classic_session_fingerprint(&first_fp, "alice", 42, false), "203.0.113.7|agent-a|alice|42");
+}
+
+#[test]
+fn fingerprint_only_tokens_are_byte_identical_to_classic_form() {
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
+
+    assert_eq!(create_session_fingerprint(&fp, "alice", 42, false), "203.0.113.7|agent-a|alice|42");
+    assert_eq!(create_session_fingerprint(&fp, "alice", 42, true), "203.0.113.7:5000|alice|42");
+    assert_eq!(
+        create_catchup_session_key(&classic_identity(&fp.key), "alice", 42, "/timeshift/3600/1700000000/"),
+        "catchup|203.0.113.7|agent-a|alice|42|timeshift/3600/1700000000"
+    );
+}
+
+#[test]
+fn socket_bound_header_token_keeps_address_component() {
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, Some("start-1"));
+
+    assert_eq!(create_session_fingerprint(&fp, "alice", 42, true), "tp:start-1@203.0.113.7:5000|alice|42");
+    assert_eq!(create_classic_session_fingerprint(&fp, "alice", 42, true), "203.0.113.7:5000|alice|42");
+}
+
+#[test]
+fn catchup_keys_use_identity_after_prefix() {
+    assert_eq!(
+        create_catchup_session_key(&tp_identity("start-1"), "alice", 42, "/timeshift/3600/1700000000/"),
+        "catchup|tp:start-1|alice|42|timeshift/3600/1700000000"
+    );
+    assert_eq!(
+        create_m3u_catchup_session_key(&tp_identity("start-1"), "alice", 42, "archive|1700000000|0"),
+        "m3u-catchup|tp:start-1|alice|42|archive|1700000000|0"
+    );
+}
+
+#[test]
+fn identity_builders_keep_socket_address_and_classic_form() {
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
+
+    assert_eq!(
+        create_session_fingerprint_with_identity(&tp_identity("start-1"), &fp, "alice", 42, true),
+        "tp:start-1@203.0.113.7:5000|alice|42"
+    );
+    assert_eq!(
+        create_session_fingerprint_with_identity(&tp_identity("start-1"), &fp, "alice", 42, false),
+        "tp:start-1|alice|42"
+    );
+    assert_eq!(
+        create_session_fingerprint_with_identity(&classic_identity(&fp.key), &fp, "alice", 42, true),
+        "203.0.113.7:5000|alice|42"
+    );
+    assert_eq!(
+        create_session_fingerprint_with_identity(&classic_identity(&fp.key), &fp, "alice", 42, false),
+        "203.0.113.7|agent-a|alice|42"
+    );
+}
+
+#[tokio::test]
+async fn forwarded_ip_starting_with_tp_is_ignored_when_resolved() {
+    use axum::http::{HeaderMap, HeaderValue};
+
+    let app_state = create_test_app_state();
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("agent-a"));
+    headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
+    let fp = Fingerprint::from_headers_and_addr(&headers, addr);
+    assert_eq!(fp.client_ip, "203.0.113.7");
+    assert_eq!(fp.key, "203.0.113.7|agent-a");
+
+    let identity = app_state.active_users.resolve_identity("alice", &fp).await;
+    assert_eq!(identity, classic_identity("203.0.113.7|agent-a"));
+    assert_eq!(
+        create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, true),
+        "203.0.113.7:5000|alice|42"
+    );
+    assert_eq!(
+        create_session_fingerprint_with_identity(&identity, &fp, "alice", 42, false),
+        "203.0.113.7|agent-a|alice|42"
+    );
+}
+
+#[tokio::test]
+async fn attempt_failure_cleanup_removes_only_the_attempt_session() {
+    use crate::api::endpoints::m3u_api::{handle_m3u_attempt_failure, m3u_stream_session_key};
+    use shared::model::VirtualId;
+    use std::net::SocketAddr;
+
+    let app_state = create_test_app_state();
+    let addr: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+    let fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, None);
+    let header_fp = fingerprint_with("203.0.113.7|agent-a", "203.0.113.7", addr, Some("start-1"));
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    let pli = shared::model::M3uPlaylistItem::from(&shared::model::PlaylistItem {
+        header: shared::model::PlaylistItemHeader {
+            url: "http://provider.example/live/42.ts".intern(),
+            item_type: PlaylistItemType::Live,
+            ..Default::default()
+        },
+    });
+    let attempt_identity = classic_identity(&fp.key);
+    let classic_token = m3u_stream_session_key(&attempt_identity, &fp, "alice", 42, &pli, None, None);
+    let tp_token = m3u_stream_session_key(&tp_identity("start-1"), &fp, "alice", 42, &pli, None, None);
+    assert_ne!(classic_token, tp_token);
+
+    for token in [&classic_token, &tp_token] {
+        assert_eq!(
+            app_state
+                .active_users
+                .create_user_session(crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token: token,
+                    virtual_id: 42,
+                    provider: "provider-a",
+                    stream_url: "http://provider.example/live/42.ts",
+                    addr: &addr,
+                    client_ip: "203.0.113.7",
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                })
+                .await,
+            *token
+        );
+    }
+    // A concurrent header request binds the header id after the attempt
+    // resolved its Classic identity and started its playback.
+    assert_eq!(app_state.active_users.resolve_identity("alice", &header_fp).await, tp_identity("start-1"));
+
+    handle_m3u_attempt_failure(
+        &app_state,
+        "alice",
+        &attempt_identity,
+        &fp,
+        42,
+        &pli,
+        None,
+        None,
+        Some(tuliprox_session::failover_group::FailureClass::Stream),
+        None,
+        VirtualId::new(42),
+    )
+    .await;
+
+    assert_eq!(
+        app_state.active_users.get_user_session("alice", &classic_token).await.map(|session| session.token),
+        None
+    );
+    let survivor = app_state.active_users.get_user_session("alice", &tp_token).await.expect("tp session survives");
+    assert_eq!(survivor.token, tp_token);
 }

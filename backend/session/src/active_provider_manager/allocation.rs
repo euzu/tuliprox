@@ -339,7 +339,7 @@ impl ActiveProviderManager {
             log::debug!(
                 "Provider admission rejected: reason=ReservedForOther conflict=provider-capacity account={} owner={} active_connections={current_connections} limit={max_connections} idle_foreign_reserved_slots={idle_foreign_reservations}",
                 sanitize_sensitive_info(provider_name.as_ref()),
-                sanitize_sensitive_info(session_owner.unwrap_or("<none>")),
+                session_owner.map_or_else(|| "<none>".to_string(), tuliprox_core::model::session_token_for_log),
             );
         }
         blocked
@@ -537,7 +537,7 @@ impl ActiveProviderManager {
             debug_if_enabled!(
                 "Playback lease began: provider={} owner={} kind={} request_id={} lease_id={} generation={} state=starting",
                 sanitize_sensitive_info(&provider_name),
-                sanitize_sensitive_info(lease.provider_owner()),
+                tuliprox_core::model::session_token_for_log(lease.provider_owner()),
                 lease.kind,
                 lease.request_id,
                 id,

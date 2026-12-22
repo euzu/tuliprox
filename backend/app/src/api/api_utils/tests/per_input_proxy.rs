@@ -333,6 +333,7 @@ async fn playlist_download_routes_via_the_assigned_proxy() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn streaming_path_routes_via_the_assigned_proxy() {
     const STREAM_BYTES: &[u8] = b"stream-data";
     let (origin_addr, origin_reqs, origin_task) = spawn_counting_http_server("video/mp2t", STREAM_BYTES).await;
@@ -412,6 +413,7 @@ async fn streaming_path_routes_via_the_assigned_proxy() {
             &session,
             stream_channel,
             ForceStreamRequestContext {
+                is_head: false,
                 req_headers: &HeaderMap::new(),
                 input: &input,
                 user: &user,
@@ -748,6 +750,7 @@ async fn streaming_failover_to_second_alias_routes_via_its_proxy() {
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -835,6 +838,7 @@ async fn provider_stream_redirect_keeps_the_assigned_proxy() {
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -1022,6 +1026,7 @@ async fn provider_scheme_stream_url_on_http_input_routes_via_provider_proxy() {
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -1089,6 +1094,7 @@ async fn run_stalker_stream_request(
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input,
             user: &user,

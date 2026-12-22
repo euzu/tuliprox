@@ -26,6 +26,7 @@ use shared::{
     utils::Internable,
 };
 use std::sync::Arc;
+use tuliprox_session::ResolvedIdentity;
 
 #[test]
 fn virtual_hls_entry_path_uses_single_manifest_extension() {
@@ -194,6 +195,7 @@ async fn hls_cache_entry_master_playlist_uses_cache_when_target_hls_share_enable
         Some(ConnectionKind::Normal),
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -255,6 +257,7 @@ async fn hls_cache_entry_shares_content_session_across_targets_but_keeps_distinc
         Some(ConnectionKind::Normal),
         &super::super::build_virtual_hls_entry_path(&first_target, &input, &user, 1001),
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -274,6 +277,7 @@ async fn hls_cache_entry_shares_content_session_across_targets_but_keeps_distinc
         Some(ConnectionKind::Normal),
         &super::super::build_virtual_hls_entry_path(&second_target, &input, &user, 9007),
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -333,6 +337,7 @@ async fn hls_cache_entry_uses_legacy_path_when_target_hls_share_disabled() {
         Some(ConnectionKind::Normal),
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -727,6 +732,7 @@ async fn hls_virtual_entry_reservation_uses_input_stream_id_for_shared_session_o
             &input,
             &stream_identity,
             "",
+            false,
         )
         .await
     );
@@ -1056,6 +1062,7 @@ async fn hls_entry_for_input_in_maintenance_opens_no_session() {
         Some(ConnectionKind::Normal),
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -1104,6 +1111,7 @@ async fn hls_entry_refresh_of_a_running_session_is_not_gated() {
         Some(ConnectionKind::Normal),
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -1149,6 +1157,7 @@ async fn hls_entry_with_an_expired_session_is_gated() {
         Some(ConnectionKind::Normal),
         &original_hls_entry_path,
         super::super::HlsRequestStage::Entry,
+        None,
     )
     .await
     .into_response();
@@ -1231,4 +1240,61 @@ async fn tv_token_head_with_foreign_session_is_forbidden() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN, "HEAD on a TV token must validate the sealed session");
+}
+
+#[tokio::test]
+async fn hls_cache_fresh_entry_uses_the_route_entry_identity() {
+    let app_state = test_app_state();
+    enable_hls_cache(&app_state);
+    configure_default_test_server(&app_state);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "hls-user".to_string();
+    user.password = "hls-pass".to_string();
+    let input = test_hls_input();
+    let target = test_hls_share_target(true);
+    let original_hls_entry_path = super::super::build_virtual_hls_entry_path(&target, &input, &user, 1001);
+    let fp = test_fingerprint();
+    let header_fp = crate::auth::Fingerprint::new(fp.key.clone(), fp.client_ip.clone(), fp.addr)
+        .with_tp_session_id(Some(Arc::from("start-1")));
+    // A concurrent header request bound the id after this attempt resolved
+    // its Classic identity at route entry.
+    assert_eq!(
+        app_state.active_users.resolve_identity(&user.username, &header_fp).await,
+        ResolvedIdentity::Tp("start-1".to_string())
+    );
+    let entry_identity = ResolvedIdentity::Classic(fp.key.clone());
+
+    let response = super::super::handle_hls_stream_request(
+        &fp,
+        &app_state,
+        &user,
+        &target,
+        None,
+        None,
+        "http://origin.example.com/live/user/pass/1001.m3u8",
+        None,
+        test_hls_entry_stream_context(1001, "80510", Some(2_500_000)),
+        &input,
+        &HeaderMap::new(),
+        UserConnectionPermission::Allowed,
+        Some(ConnectionKind::Normal),
+        &original_hls_entry_path,
+        super::super::HlsRequestStage::Entry,
+        Some(&entry_identity),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let variant_uri = single_variant_uri(response).await;
+    let proxy_session_id = ProxySessionId(proxy_session_id_from_variant_uri(&variant_uri).to_string());
+    let access_lease_id = HlsAccessLeaseId(access_lease_id_from_variant_uri(&variant_uri).to_string());
+    let session_token = access_lease_session_token(&app_state, &proxy_session_id, &access_lease_id).await;
+    let expected_prefix = format!("{}|hls-user|1001|hls|", fp.key);
+    assert!(
+        session_token.starts_with(&expected_prefix),
+        "session token {session_token} must use the route entry Classic identity"
+    );
+    assert_eq!(session_token.len(), expected_prefix.len() + 43);
+    assert_eq!(&session_token[expected_prefix.len() + 16..expected_prefix.len() + 27], "|hls-cache|");
 }

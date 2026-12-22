@@ -20,7 +20,7 @@ use crate::{
     api::{
         api_utils::{
             activate_local_file_stream, admit_local_file_connection, allowed_library_roots, apply_stream_throttle,
-            create_session_fingerprint_u64, library_path_open_nofollow, local_stream_response_guarded,
+            create_session_fingerprint_u64_with_identity, library_path_open_nofollow, local_stream_response_guarded,
             mark_response_as_uncompressed, resolve_playback_request_admission, AllowedLibraryRoot,
             EvictionReentryGuard, PlaybackRequestClass,
         },
@@ -53,6 +53,7 @@ use tuliprox_core::utils::{
     network::request::parse_range,
 };
 use tuliprox_library::library::music_index::{MusicCover, MusicTrack};
+use tuliprox_session::ResolvedIdentity;
 
 /// Stream request parameters that steer the serving decision.
 pub struct StreamRequestParams {
@@ -352,8 +353,13 @@ fn head_raw_response(req: &SubsonicRequest, track: &MusicTrack, file_size: u64, 
 
 /// Playback session token of one track stream. The raw and the
 /// transcoded paths share it, so both take the same transition guard.
-fn track_session_token(fingerprint: &Fingerprint, username: &str, track: &MusicTrack) -> String {
-    create_session_fingerprint_u64(fingerprint, username, track_hash64(track), false)
+fn track_session_token(
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    username: &str,
+    track: &MusicTrack,
+) -> String {
+    create_session_fingerprint_u64_with_identity(identity, fingerprint, username, track_hash64(track), false)
 }
 
 /// 64-bit FNV-1a hash of the track path for the session token. The
@@ -410,10 +416,13 @@ async fn track_stream_setup(
     track: &MusicTrack,
     user: &SubsonicUser,
     checked_path: &Path,
+    identity: &ResolvedIdentity,
 ) -> Result<TrackStreamSetup, Box<Response>> {
     let credentials = &user.credentials;
     let virtual_id = track_virtual_id(track);
-    let token = track_session_token(&req.fingerprint, &user.username, track);
+    // The caller resolved the identity before the transition gate; reusing
+    // it keeps admission on the token the gate was taken for.
+    let token = track_session_token(identity, &req.fingerprint, &user.username, track);
     let user_session = req.state.active_users.get_and_update_user_session(&user.username, &token).await;
     let (admission, grace_mode, request_class) = resolve_playback_request_admission(
         &req.state.admission_ctx(),
@@ -473,9 +482,10 @@ async fn serve_track_file(
     // Take the transition guard before admission, like the transcode
     // path, and hand it to the local stream path so admission and
     // activation stay inside one guard hold.
-    let session_token = track_session_token(&req.fingerprint, &user.username, track);
+    let identity = req.state.active_users.resolve_identity(&user.username, &req.fingerprint).await;
+    let session_token = track_session_token(&identity, &req.fingerprint, &user.username, track);
     let transition_guard = acquire_track_transition(&req.state, &user.username, &session_token).await;
-    let setup = match track_stream_setup(req, track, user, checked_path).await {
+    let setup = match track_stream_setup(req, track, user, checked_path, &identity).await {
         Ok(setup) => setup,
         Err(response) => return *response,
     };
@@ -663,7 +673,8 @@ async fn serve_transcoded(
 ) -> Response {
     let source_path = checked_file.path.clone();
     let credentials = &user.credentials;
-    let token = track_session_token(&req.fingerprint, &user.username, track);
+    let identity = req.state.active_users.resolve_identity(&user.username, &req.fingerprint).await;
+    let token = track_session_token(&identity, &req.fingerprint, &user.username, track);
     // One deadline covers the transition guard and the permit wait,
     // so the two waits cannot stack past TRANSCODE_WAIT.
     let deadline = tokio::time::Instant::now() + TRANSCODE_WAIT;
@@ -695,7 +706,7 @@ async fn serve_transcoded(
     let Some(permit) = permit else {
         return transcode_busy_response();
     };
-    let setup = match track_stream_setup(req, track, user, &source_path).await {
+    let setup = match track_stream_setup(req, track, user, &source_path, &identity).await {
         Ok(setup) => setup,
         Err(response) => return *response,
     };
@@ -1613,7 +1624,8 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
         );
         let track = plan_track("flac", Some(900));
-        let token = track_session_token(&fingerprint, "alice", &track);
+        let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
+        let token = track_session_token(&identity, &fingerprint, "alice", &track);
         assert_eq!(
             token,
             crate::api::api_utils::create_session_fingerprint_u64(
@@ -1980,7 +1992,8 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
         );
         let track = plan_track("flac", Some(900));
-        let token = track_session_token(&fingerprint, "alice", &track);
+        let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
+        let token = track_session_token(&identity, &fingerprint, "alice", &track);
         let first = acquire_track_transition(&state, "alice", &token).await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         assert!(acquire_track_transition_at(&state, "alice", &token, deadline).await.is_none());
@@ -2006,15 +2019,94 @@ mod tests {
             &HeaderMap::new(),
             std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
         );
+        let identity = tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone());
         let mut first = plan_track("flac", Some(900));
         first.path = Arc::from("/music/track-522789.flac");
         let mut second = plan_track("flac", Some(900));
         second.path = Arc::from("/music/track-739192.flac");
         assert_eq!(track_virtual_id(&first), track_virtual_id(&second));
         assert_ne!(
-            track_session_token(&fingerprint, "alice", &first),
-            track_session_token(&fingerprint, "alice", &second)
+            track_session_token(&identity, &fingerprint, "alice", &first),
+            track_session_token(&identity, &fingerprint, "alice", &second)
         );
+    }
+
+    #[tokio::test]
+    async fn track_stream_setup_uses_the_identity_resolved_before_the_gate() {
+        use super::super::auth::SubsonicUser;
+        use crate::model::{ConfigTarget, ProxyUserCredentials};
+        use shared::model::ClusterFlags;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let fingerprint = crate::auth::Fingerprint::from_headers_and_addr(
+            &HeaderMap::new(),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+        );
+        let req = super::super::SubsonicRequest {
+            state: Arc::clone(&state),
+            params: super::super::params::SubsonicParams::from_query_and_body(Some("id=tr-1"), None),
+            web_adapter: false,
+            user: None,
+            index: Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
+            view: crate::api::model::MusicView::build(
+                Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
+                Arc::new(crate::api::model::TargetMusicSet::default()),
+            ),
+            headers: HeaderMap::new(),
+            fingerprint: fingerprint.clone(),
+            method: axum::http::Method::GET,
+        };
+        let mut credentials = ProxyUserCredentials::default();
+        credentials.username = "alice".to_string();
+        credentials.max_connections = 5;
+        credentials.output_clusters = ClusterFlags::all();
+        let user = SubsonicUser {
+            username: "alice".to_string(),
+            credentials: Arc::new(credentials),
+            target: Arc::new(ConfigTarget {
+                managed_channels: Vec::new(),
+                curation: None,
+                id: 1,
+                enabled: true,
+                name: "main".to_string(),
+                options: None,
+                sort: None,
+                filter: shared::foundation::Filter::default().into(),
+                output: Vec::new(),
+                rename: None,
+                mapping_ids: None,
+                mapping: Arc::new(arc_swap::ArcSwapOption::new(None)),
+                favourites: None,
+                processing_order: shared::model::ProcessingOrder::default(),
+                execution_plan: crate::model::TargetExecutionPlan::default(),
+                watch: None,
+                use_memory_cache: true,
+            }),
+            key: "alice".to_string(),
+            epoch: 0,
+        };
+        let track = plan_track("mp3", Some(128));
+
+        // The request resolves header-less before its transition gate...
+        let identity = req.state.active_users.resolve_identity("alice", &fingerprint).await;
+        assert_eq!(identity, tuliprox_session::ResolvedIdentity::Classic(fingerprint.key.clone()));
+        // ...a header request binds an id while this request waits...
+        let with_header = fingerprint.clone().with_tp_session_id(Some(Arc::from("start-1")));
+        assert_eq!(
+            req.state.active_users.resolve_identity("alice", &with_header).await,
+            tuliprox_session::ResolvedIdentity::Tp("start-1".to_string())
+        );
+        // ...and the setup still builds the token of the resolved identity.
+        let expected = track_session_token(&identity, &fingerprint, "alice", &track);
+        let setup = super::track_stream_setup(&req, &track, &user, std::path::Path::new("/music/song.mp3"), &identity)
+            .await
+            .expect("setup resolves");
+        assert_eq!(setup.token, expected);
     }
 
     #[tokio::test]

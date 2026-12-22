@@ -913,9 +913,10 @@ fn m3u_timeshift_resolver_distinguishes_time_windows() {
     assert_ne!(first.url, second.url);
     assert_ne!(first.discriminator, second.discriminator);
     let fp = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:0".parse().unwrap());
+    let identity = tuliprox_session::ResolvedIdentity::Classic(fp.key.clone());
     assert_ne!(
-        crate::api::api_utils::create_m3u_catchup_session_key(&fp, "alice", 100, &first.discriminator),
-        crate::api::api_utils::create_m3u_catchup_session_key(&fp, "alice", 100, &second.discriminator),
+        crate::api::api_utils::create_m3u_catchup_session_key(&identity, "alice", 100, &first.discriminator),
+        crate::api::api_utils::create_m3u_catchup_session_key(&identity, "alice", 100, &second.discriminator),
     );
 }
 
@@ -1833,6 +1834,128 @@ async fn xtream_token_tv_sessions_are_keyed_by_the_proxy_username() {
             .await
             .is_some(),
         "the recording session is stored under the recording token"
+    );
+}
+
+#[tokio::test]
+async fn xtream_internal_tv_head_records_no_header_binding() {
+    use super::{xtream_player_api_stream_with_resolved_target, InternalPlaybackSource};
+    use tuliprox_session::ResolvedIdentity;
+
+    let dir = tempdir().expect("temp dir");
+    let (app_state, target, _input, _instances) = tv_channel_xtream_test_state(&dir).await;
+    let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:12345".parse().unwrap())
+        .with_tp_session_id(Some(Arc::from("head-1")));
+
+    let response = xtream_player_api_stream_with_resolved_target(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        Arc::clone(&target),
+        InternalPlaybackSource::WebUi,
+        ApiStreamRequest::from(ApiStreamContext::Live, "", "", "100.ts", ""),
+        None,
+        false,
+        None,
+        true,
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let plain = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:12345".parse().unwrap());
+    assert_eq!(
+        app_state.active_users.resolve_identity("api_user", &plain).await,
+        ResolvedIdentity::Classic("fp".to_string())
+    );
+}
+
+#[tokio::test]
+async fn xtream_internal_head_maintenance_failure_keeps_live_session() {
+    use super::{xtream_player_api_stream_with_resolved_target, InternalPlaybackSource};
+    use tuliprox_session::ResolvedIdentity;
+
+    let dir = tempdir().expect("temp dir");
+    let config = Config {
+        storage_dir: dir.path().to_string_lossy().into_owned(),
+        user_access_control: true,
+        ..Config::default()
+    };
+    let app_state = create_test_app_state(config);
+    let target = Arc::new(short_epg_target());
+    let mut item = short_epg_live_item();
+    item.provider_id = 100;
+    item.input_name = "provider_a".intern();
+    item.url = "http://127.0.0.1:1/live/user/pass/100.ts".intern();
+    let input = ConfigInput {
+        id: 1,
+        name: "provider_a".intern(),
+        input_type: InputType::Xtream,
+        url: "http://127.0.0.1:1".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        enabled: true,
+        max_connections: 5,
+        ..ConfigInput::default()
+    };
+    cache_xtream_test_item(&app_state, &target, item, Some(input)).await;
+    app_state.maintenance.add("provider_a", None, 1).await.expect("maintenance");
+
+    let addr: std::net::SocketAddr = "127.0.0.1:55403".parse().expect("addr");
+    let fingerprint = Fingerprint::new("127.0.0.1|agent-1".to_string(), "127.0.0.1".to_string(), addr)
+        .with_tp_session_id(Some(Arc::from("head-1")));
+    let identity = ResolvedIdentity::Tp("head-1".to_string());
+    let session_key = crate::api::api_utils::create_playback_session_fingerprint_with_identity(
+        &identity,
+        &fingerprint,
+        "api_user",
+        100,
+        PlaylistItemType::Live,
+        Some(".ts"),
+    );
+    let user = crate::api::api_utils::create_api_proxy_user(&app_state);
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: &session_key,
+            virtual_id: 100,
+            provider: "provider_a",
+            stream_url: "http://127.0.0.1:1/live/user/pass/100.ts",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: true,
+        })
+        .await;
+    assert_eq!(
+        app_state.active_users.get_user_session("api_user", &session_key).await.map(|session| session.token),
+        Some(session_key.clone())
+    );
+
+    let response = xtream_player_api_stream_with_resolved_target(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        Arc::clone(&target),
+        InternalPlaybackSource::WebUi,
+        ApiStreamRequest::from(ApiStreamContext::Live, "", "", "100.ts", ""),
+        None,
+        false,
+        None,
+        true,
+    )
+    .await
+    .into_response();
+
+    // No maintenance video is configured, so the maintenance rejection answers with the
+    // default custom stream error status.
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        app_state.active_users.get_user_session("api_user", &session_key).await.map(|session| session.token),
+        Some(session_key),
+        "a failed HEAD probe must not terminate the live session"
     );
 }
 
@@ -4133,4 +4256,106 @@ async fn xtream_categories_follow_the_user_category_order() {
 
     save_user_bouquet(&state.app_config, &target.name, "alice", &save_order(None)).await.expect("save");
     assert_eq!(names(fetch_live_categories(&state, &target, None, &user).await), ["b", "C", "A"]);
+}
+
+#[tokio::test]
+async fn xtream_seek_without_header_resolves_to_the_header_session() {
+    let (origin_url, _hits, _targets) = spawn_m3u_timeshift_test_origin("200 OK", "media-body").await;
+    let dir = tempdir().expect("temp dir");
+    let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+    let app_state = create_test_app_state(config);
+
+    let api_proxy_dto = shared::model::ApiProxyConfigDto {
+        server: vec![shared::model::ApiProxyServerInfoDto {
+            name: "default".to_string(),
+            protocol: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: Some("8901".to_string()),
+            timezone: "UTC".to_string(),
+            message: "test".to_string(),
+            path: None,
+        }],
+        ..Default::default()
+    };
+    app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&api_proxy_dto)).expect("set api proxy");
+
+    let mut item = short_epg_live_item();
+    item.xtream_cluster = XtreamCluster::Video;
+    item.item_type = PlaylistItemType::Video;
+    item.url = "provider://cdn/movie.ts".intern();
+    let target = Arc::new(short_epg_target());
+    let profile = Arc::new(crate::model::ConfigProvider::from(&shared::model::ConfigProviderDto {
+        name: "cdn".into(),
+        urls: vec![origin_url.into()],
+        provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::RestartFromFirst,
+        dns: None,
+    }));
+    let input = ConfigInput {
+        name: "local".intern(),
+        input_type: InputType::M3u,
+        url: "http://playlist.example.com/list.m3u".to_string(),
+        enabled: true,
+        max_connections: 5,
+        playback_provider: Some("cdn".into()),
+        provider_configs: Some(vec![profile]),
+        ..ConfigInput::default()
+    };
+    cache_xtream_test_item(&app_state, &target, item, Some(input)).await;
+    app_state.active_provider.update_config(&app_state.app_config);
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    user.password = "secret".to_string();
+    user.max_connections = 5;
+    user.output_clusters = ClusterFlags::all();
+    user.proxy = shared::model::ProxyType::Reverse(None);
+    let user = Arc::new(user);
+
+    let addr = "127.0.0.1:55111".parse::<std::net::SocketAddr>().expect("addr");
+    let header_fingerprint = Fingerprint::new("127.0.0.1|agent".to_string(), "127.0.0.1".to_string(), addr)
+        .with_tp_session_id(Some("s1".into()));
+    let plain_fingerprint = Fingerprint::new("127.0.0.1|agent".to_string(), "127.0.0.1".to_string(), addr);
+    let master_token = crate::api::api_utils::create_session_fingerprint(&header_fingerprint, "alice", 100, false);
+    let classic_token = crate::api::api_utils::create_session_fingerprint(&plain_fingerprint, "alice", 100, false);
+    assert_ne!(master_token, classic_token);
+
+    let first = xtream_player_api_stream(
+        &header_fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Live, "alice", "secret", "100.ts", ""),
+        Some((Arc::clone(&user), Arc::clone(&target))),
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(first.status(), axum::http::StatusCode::OK);
+    assert!(
+        app_state.active_users.get_user_session("alice", &master_token).await.is_some(),
+        "header request stores its session under the master token"
+    );
+
+    let mut seek_headers = HeaderMap::new();
+    seek_headers.insert("range", axum::http::HeaderValue::from_static("bytes=0-100"));
+    let second = xtream_player_api_stream(
+        &plain_fingerprint,
+        &seek_headers,
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Live, "alice", "secret", "100.ts", ""),
+        Some((user, target)),
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(second.status(), axum::http::StatusCode::OK);
+    assert!(
+        app_state.active_users.get_user_session("alice", &master_token).await.is_some(),
+        "header-less seek resolves to the header session"
+    );
+    assert!(
+        app_state.active_users.get_user_session("alice", &classic_token).await.is_none(),
+        "header-less seek creates no classic session"
+    );
 }

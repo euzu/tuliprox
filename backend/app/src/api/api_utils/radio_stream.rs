@@ -8,7 +8,7 @@
 //! and the subscription.
 
 use super::{
-    activate_local_file_stream, admit_local_file_connection, create_session_fingerprint_u64,
+    activate_local_file_stream, admit_local_file_connection, create_session_fingerprint_u64_with_identity,
     mark_response_as_uncompressed, resolve_playback_request_admission, EvictionReentryGuard,
 };
 use crate::{
@@ -32,6 +32,7 @@ use shared::{
 };
 use std::sync::Arc;
 use tuliprox_channels::{audio::icy::DEFAULT_METAINT, CodecKind, FanoutError, IcyInterleaver};
+use tuliprox_session::ResolvedIdentity;
 
 /// Resolves the station id of a playlist item, when the item is a
 /// station item. The decision never reads the mappable `url`: a
@@ -307,7 +308,12 @@ pub(crate) async fn radio_head_info_for_station(
     radio_head_info_for_id(state, &station.id).await
 }
 
-fn station_session_token(fingerprint: &Fingerprint, username: &str, station: &VisibleRadioStation) -> String {
+fn station_session_token(
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    username: &str,
+    station: &VisibleRadioStation,
+) -> String {
     let key_id = if station.virtual_id != 0 {
         u64::from(station.virtual_id)
     } else {
@@ -318,7 +324,7 @@ fn station_session_token(fingerprint: &Fingerprint, username: &str, station: &Vi
         }
         hash
     };
-    create_session_fingerprint_u64(fingerprint, username, key_id, false)
+    create_session_fingerprint_u64_with_identity(identity, fingerprint, username, key_id, false)
 }
 
 /// Serves `HEAD` or `GET` for a visible radio station outside the IPTV
@@ -368,7 +374,8 @@ pub(crate) async fn serve_visible_radio_station(
             ..ConfigInput::default()
         })
     });
-    let session_token = station_session_token(fingerprint, &credentials.username, station);
+    let identity = state.active_users.resolve_identity(&credentials.username, fingerprint).await;
+    let session_token = station_session_token(&identity, fingerprint, &credentials.username, station);
     let transition_guard = state.active_users.acquire_playback_transition(&credentials.username, &session_token).await;
     let user_session = state.active_users.get_and_update_user_session(&credentials.username, &session_token).await;
     if !radio_station_request_valid(state, &input, &station.id).await {
@@ -487,9 +494,10 @@ mod tests {
             xtream_item: None,
             m3u_item: None,
         };
+        let identity = ResolvedIdentity::Classic(fp.key.clone());
         assert_ne!(
-            station_session_token(&fp, "alice", &jazz),
-            station_session_token(&fp, "alice", &blues),
+            station_session_token(&identity, &fp, "alice", &jazz),
+            station_session_token(&identity, &fp, "alice", &blues),
             "distinct subsonic-only stations must not collide on virtual_id 0"
         );
     }
@@ -629,6 +637,7 @@ mod tests {
             Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
             false,
             true,
+            None,
         )
         .await;
         assert_eq!(outcome.response.status(), StatusCode::OK);
@@ -804,6 +813,7 @@ mod tests {
             Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
             false,
             false,
+            None,
         )
         .await;
         assert_eq!(outcome.response.status(), StatusCode::OK);
@@ -962,6 +972,7 @@ mod tests {
             Some(tuliprox_repository::target_stream_item::ResolvedStreamTarget::Item),
             false,
             false,
+            None,
         )
         .await;
         assert_eq!(outcome.response.status(), StatusCode::NOT_FOUND, "a disabled radio input answers 404");

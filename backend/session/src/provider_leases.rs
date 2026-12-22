@@ -1102,7 +1102,7 @@ impl ProviderLeaseTable {
                     debug!(
                         "Provider lease expired: provider={} owner={} state={} kind={} lease_id={} request_id={}",
                         sanitize_sensitive_info(&lease.provider_name),
-                        sanitize_sensitive_info(&lease.owner),
+                        tuliprox_core::model::session_token_for_log(&lease.owner),
                         lease.state.as_log_state(),
                         lease.kind,
                         lease.id,

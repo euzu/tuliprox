@@ -2,12 +2,11 @@ use super::build_webplayer_recording_url;
 use crate::{
     api::{
         api_utils::{
-            create_api_proxy_user,
-            failover_group::{handle_stream_failure_for_group, resolve_playback_source},
-            separate_number_and_remainder, try_option_bad_request, try_result_bad_request,
+            create_api_proxy_user, failover_group::resolve_playback_source, separate_number_and_remainder,
+            try_option_bad_request, try_result_bad_request,
         },
         endpoints::{
-            m3u_api::m3u_api_stream_loaded,
+            m3u_api::{handle_m3u_attempt_failure, m3u_api_stream_loaded},
             xtream_api::{xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest},
         },
         model::AppState,
@@ -109,6 +108,10 @@ pub(super) async fn playlist_webplayer_stream(
     let is_live = ctxt != ApiStreamContext::Timeshift && pli.item_type != PlaylistItemType::Catchup;
     let source = resolve_playback_source(&resolved_target, is_live, &input, &pli.t_stream_url, None);
     let user = Arc::new(create_api_proxy_user(&app_state));
+    // Resolved once here: the playback attempt and its failure cleanup use
+    // this identity, even if a concurrent header request binds meanwhile.
+    // A HEAD probe resolves without recording a binding.
+    let identity = app_state.active_users.request_identity(&user.username, &fingerprint, is_head).await;
 
     let outcome = m3u_api_stream_loaded(
         user.clone(),
@@ -125,23 +128,22 @@ pub(super) async fn playlist_webplayer_stream(
         Some(resolved_target.clone()),
         false,
         is_head,
+        Some(&identity),
     )
     .await;
 
-    if !outcome.is_success() {
+    // A failed HEAD probe stays read-only: no binding, no failure handling.
+    if !outcome.is_success() && !is_head {
         let session_vid = resolved_target.group().map_or(pli.virtual_id.get(), |g| g.group_vid.get());
-        let session_key = crate::api::endpoints::m3u_api::m3u_stream_session_key(
-            &fingerprint,
+        handle_m3u_attempt_failure(
+            &app_state,
             &user.username,
+            &identity,
+            &fingerprint,
             session_vid,
             &pli,
             stream_ext,
             None,
-        );
-        handle_stream_failure_for_group(
-            &app_state,
-            &user.username,
-            &session_key,
             outcome.failure_class,
             resolved_target.group().map(|g| &**g),
             pli.virtual_id,
