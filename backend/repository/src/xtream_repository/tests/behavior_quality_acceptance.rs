@@ -513,6 +513,31 @@ async fn pipeline_transparency_disk_quality_preserves_accepted_publish_facts() {
 }
 
 #[tokio::test]
+async fn provider_info_without_a_genre_keeps_the_stored_one() {
+    let directory = tempdir().expect("series genre directory");
+    let app_config = app_config_in(directory.path());
+    let input = disk_test_input("series-genre");
+    let provider_id = 30_000;
+    publish_test_cluster(&app_config, &input, XtreamCluster::Series, 0, "series", 1, provider_id).await;
+    let storage_path = get_input_storage_path(&input.name, directory.path().to_string_lossy().as_ref())
+        .await
+        .expect("series genre storage");
+    let active_path = super::super::xtream_get_file_path(&storage_path, XtreamCluster::Series);
+    for (genre, expected) in [(Some("Drama"), "Drama"), (Some(" "), "Drama"), (None, "Drama"), (Some("Crime"), "Crime")]
+    {
+        let props = SeriesStreamProperties {
+            series_id: provider_id,
+            genre: genre.map(Into::into),
+            ..SeriesStreamProperties::default()
+        };
+        persists_input_series_info(&app_config, &storage_path, XtreamCluster::Series, &input.name, provider_id, &props)
+            .await
+            .expect("series info should persist");
+        assert_eq!(read_series_props(&active_path, provider_id).genre.as_deref(), Some(expected), "{genre:?}");
+    }
+}
+
+#[tokio::test]
 async fn disk_series_quality_compares_catalog_rows_and_ignores_embedded_episode_details() {
     let directory = tempdir().expect("series population directory");
     let app_config = app_config_in(directory.path());

@@ -452,8 +452,11 @@ listeners join in the new format.
 Playlists, stars, ratings, play counts, the play queue and bookmarks are stored per user in one B+Tree database file
 each: `<storage_dir>/subsonic/users/<hash>.db`, where `<hash>` is the hex BLAKE3 hash of the account state key
 `music:<music_id>`. Only accounts with a `music_id` have music state. The state is kept
-in memory while the server runs; a flush writes only the records that changed, debounced about 2 seconds behind the
-last change and flushed on shutdown. A first creation builds the complete state in a staging file beside the
+in memory while it is touched; a sweep task checks every 60 seconds and unloads a state that no read or write touched
+for five minutes, flushing its changed records first, and the next access loads it again from disk. A flush writes
+only the records that changed (one playlist edit writes its header plus the entry records it touched), debounced
+about 2 seconds behind the last change and flushed on shutdown. A first creation builds the complete state in a
+staging file beside the
 database and moves that complete file onto the final name without replacing an existing file, then syncs the
 containing directories of the storage directory, `subsonic`, `users` and the database itself before the flush
 counts as written. The chain starts at the configured storage directory and syncs on every creation, whether the
@@ -487,8 +490,9 @@ into the final name, so no partial database can appear there. Older JSON state f
 file also holds the scrobbling credentials, treat `storage_dir` as confidential. The users directory and
 every database and write-ahead log file in it are owner-only (`0700`/`0600`) from creation.
 
-Limits per user: 1000 playlists with at most 10000 entries each (names up to 256 characters, comments up to 1024),
-a play queue of at most 5000 entries, and at most 1000 bookmarks. Ratings run from 0 to 5; 0 clears the rating. A
+Limits per user: 200 playlists with at most 5000 entries each (names up to 256 characters, comments up to 1024),
+at most 50000 starred items, 50000 ratings and 50000 play stats, a play queue of at most 5000 entries, at most 1000
+bookmarks, and the 1500 most recent counted plays. Ratings run from 0 to 5; 0 clears the rating. A
 playlist with `public: true` is visible to other music users in `getPlaylists` and `getPlaylist`. Play counts grow
 only on a scrobble submission (`submission=true`, the default); `submission=false` only sets the now-playing entry.
 One `scrobble` call carries at most 500 track ids; a larger batch answers a generic error and counts nothing.
@@ -866,10 +870,10 @@ and the read `view_revision` on every positional batch: omitting `view_revision`
 unprotected, and a catalog change that hides an earlier track then lets `remove_at` position 0 remove the
 next visible track instead.
 Duplicate occurrences of one track stay independently editable by
-position while the revision matches. An `append_source` whose visible tracks would pass the 10000-entry
+position while the revision matches. An `append_source` whose visible tracks would pass the 5000-entry
 limit answers `400 { "error": "limit" }` instead of truncating. A position outside the visible entries answers
 `400 { "error": "invalid_position" }`, a track id outside the user's target answers 404, and a batch whose
-result would pass the 10000-entry limit (or the 256-character name or 1024-character comment limit) answers
+result would pass the 5000-entry limit (or the 256-character name or 1024-character comment limit) answers
 400 with no change: a rejected batch keeps the old name, public flag, comment and entries. The answer carries
 the playlist header only (`id`, `name`, `comment`, `owner`, `public`, `song_count`, `duration_secs`,
 `created_ms`, `changed_ms`, `cover_url`, `source_url`, `revision`, `view_revision`), never the track list; the Web UI applies the header

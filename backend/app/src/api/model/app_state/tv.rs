@@ -882,12 +882,18 @@ struct TvViewer {
     pending_ts: u32,
 }
 
+/// How long the schedule of a channel stays loaded without a request.
+const IDLE_RELEASE_AFTER: Duration = Duration::from_mins(5);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+
 struct TvInner {
     channel: TvChannelConfig,
     runtime: Option<Arc<dyn TvRuntime>>,
     builder: Option<TvRuntimeBuilder>,
     limiter: Option<TranscodeLimiter>,
     playout: Option<SharedTvPlayout>,
+    /// Last watch, status or guide request that read the schedule.
+    last_used: tokio::time::Instant,
     shared_videos: Arc<std::sync::RwLock<Arc<HashMap<String, TvVideoInfo>>>>,
     shared_schedule: Arc<std::sync::RwLock<TvScheduleFacts>>,
     pending_rebuild: bool,
@@ -968,6 +974,7 @@ impl TvChannel {
                 builder: None,
                 limiter: None,
                 playout: None,
+                last_used: tokio::time::Instant::now(),
                 shared_videos: Arc::new(std::sync::RwLock::new(Arc::new(HashMap::new()))),
                 shared_schedule: Arc::new(std::sync::RwLock::new(TvScheduleFacts {
                     specs: Vec::new(),
@@ -1249,7 +1256,8 @@ impl TvChannel {
         expected_directories: &[String],
     ) -> Option<(String, u64, Option<u64>)> {
         let (channel, shared_schedule, previous, generation) = {
-            let inner = self.inner.lock().await;
+            let mut inner = self.inner.lock().await;
+            inner.last_used = tokio::time::Instant::now();
             if inner.stopped {
                 return None;
             }
@@ -1422,6 +1430,54 @@ impl TvChannel {
     }
 
     pub async fn viewer_count(&self) -> usize { self.inner.lock().await.viewers.len() }
+
+    /// Releases the playout, the schedule facts and the runtime of
+    /// a channel nobody used for a while. The next request loads
+    /// the playout from disk like after a restart, which also
+    /// resolves the schedule facts again. A playout that is not on
+    /// disk stays, and so does everything of a `KeepRunning`
+    /// channel. The runtime goes with the playout it reads from.
+    async fn release_idle(&self) {
+        // A held gate is a watch or a handoff in progress.
+        let Ok(_gate) = self.handoff_gate.try_lock() else { return };
+        let runtime = {
+            let mut inner = self.inner.lock().await;
+            // The idle time starts when the last viewer is gone.
+            if !inner.viewers.is_empty() || !inner.ts_holders.is_empty() {
+                inner.last_used = tokio::time::Instant::now();
+                return;
+            }
+            if inner.last_used.elapsed() < IDLE_RELEASE_AFTER
+                || inner.stopped
+                || inner.storage_dir.is_empty()
+                || inner.channel.idle == TvIdle::KeepRunning
+            {
+                return;
+            }
+            if inner
+                .playout
+                .as_ref()
+                .is_some_and(|playout| playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty())
+            {
+                return;
+            }
+            if let Some(runtime) = inner.runtime.as_ref() {
+                let state = runtime.status().await.state;
+                if !matches!(state, SupervisorRuntimeState::Idle | SupervisorRuntimeState::Error) {
+                    return;
+                }
+            }
+            inner.playout = None;
+            *inner.shared_videos.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::default();
+            *inner.shared_schedule.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                TvScheduleFacts::default();
+            inner.runtime_generation = inner.runtime_generation.saturating_add(1);
+            inner.runtime.take()
+        };
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+    }
 
     /// Drops every viewer idle longer than `ttl` and unsubscribes
     /// it from the current runtime.
@@ -2814,10 +2870,15 @@ type CatalogCache =
 pub struct TvRegistry {
     channels: Mutex<HashMap<String, Arc<TvChannel>>>,
     limiter: Mutex<TranscodeLimiter>,
-    catalogs: Mutex<CatalogCache>,
+    /// Per-input catalog snapshots. A snapshot stays resident for
+    /// `CATALOG_TTL` after it is stored; the expiry timer armed at
+    /// store time drops it then. Invalidation and shutdown clear
+    /// every snapshot at once.
+    catalogs: Arc<Mutex<CatalogCache>>,
     /// Bumped by every invalidation. A scan that started before
-    /// the bump never repopulates the cache afterwards.
-    catalog_generation: Mutex<u64>,
+    /// the bump never repopulates the cache afterwards. The
+    /// counter itself stays resident for the registry lifetime.
+    catalog_generation: Arc<Mutex<u64>>,
     /// Serializes sync against shutdown so a reload landing during
     /// teardown cannot re-register drained channels.
     lifecycle_lock: Mutex<()>,
@@ -2834,8 +2895,8 @@ impl TvRegistry {
         Self {
             channels: Mutex::new(HashMap::new()),
             limiter: Mutex::new(TranscodeLimiter::new(permits)),
-            catalogs: Mutex::new(HashMap::new()),
-            catalog_generation: Mutex::new(0),
+            catalogs: Arc::new(Mutex::new(HashMap::new())),
+            catalog_generation: Arc::new(Mutex::new(0)),
             lifecycle_lock: Mutex::new(()),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             storage_dir: Mutex::new(String::new()),
@@ -2848,6 +2909,26 @@ impl TvRegistry {
             published.clone_from(&config.storage_dir);
         }
         registry
+    }
+
+    /// Releases idle channels until the token cancels.
+    pub(crate) fn spawn_idle_sweep(self: &Arc<Self>, cancel_token: &tokio_util::sync::CancellationToken) {
+        let registry = Arc::clone(self);
+        let cancel_token = cancel_token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            loop {
+                tokio::select! {
+                    () = cancel_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        let channels: Vec<Arc<TvChannel>> = registry.channels.lock().await.values().cloned().collect();
+                        for channel in channels {
+                            channel.release_idle().await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     async fn limiter(&self) -> TranscodeLimiter { self.limiter.lock().await.clone() }
@@ -2917,9 +2998,33 @@ impl TvRegistry {
         if *current != generation {
             return false;
         }
-        let mut catalogs = self.catalogs.lock().await;
-        catalogs.retain(|_, (at, _, _)| at.elapsed() < CATALOG_TTL);
-        catalogs.insert(key, (tokio::time::Instant::now(), entries, videos));
+        let stored_at = tokio::time::Instant::now();
+        {
+            let mut catalogs = self.catalogs.lock().await;
+            catalogs.retain(|_, (at, _, _)| at.elapsed() < CATALOG_TTL);
+            catalogs.insert(key.clone(), (stored_at, entries, videos));
+        }
+        drop(current);
+        // Arm the TTL expiry at store time: an idle server must
+        // not hold catalog snapshots between watches, and no later
+        // call is guaranteed to run the expiry check. The timer
+        // drops only the snapshot it was armed for, fenced on the
+        // generation and the store instant, so a newer snapshot
+        // under the same key keeps its own timer.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let catalogs = Arc::clone(&self.catalogs);
+            let catalog_generation = Arc::clone(&self.catalog_generation);
+            handle.spawn(async move {
+                tokio::time::sleep_until(stored_at + CATALOG_TTL).await;
+                if *catalog_generation.lock().await != generation {
+                    return;
+                }
+                let mut catalogs = catalogs.lock().await;
+                if catalogs.get(&key).is_some_and(|(at, _, _)| *at == stored_at) {
+                    catalogs.remove(&key);
+                }
+            });
+        }
         true
     }
 
@@ -3040,18 +3145,18 @@ impl TvRegistry {
         futures::future::join_all(removed.iter().map(|channel| channel.remove_playout_file(&storage_dir))).await;
         let mut channels = self.channels.lock().await;
         for (id, (input_name, config, directories)) in desired {
-            match channels.get(&id) {
-                Some(existing) => {
-                    let existing = Arc::clone(existing);
-                    drop(channels);
-                    existing.apply_config(config).await;
-                    existing.note_directories(&directories).await;
-                    existing.note_storage_dir(&storage_dir).await;
-                    channels = self.channels.lock().await;
-                }
-                None => {
-                    channels.insert(id.clone(), Arc::new(TvChannel::new(id, input_name, config, directories)));
-                }
+            if let Some(existing) = channels.get(&id) {
+                let existing = Arc::clone(existing);
+                drop(channels);
+                existing.apply_config(config).await;
+                existing.note_directories(&directories).await;
+                existing.note_storage_dir(&storage_dir).await;
+                channels = self.channels.lock().await;
+            } else {
+                let channel = TvChannel::new(id.clone(), input_name, config, directories);
+                // Without its root a playout is never marked as saved.
+                channel.note_storage_dir(&storage_dir).await;
+                channels.insert(id, Arc::new(channel));
             }
         }
     }
@@ -4190,6 +4295,43 @@ mod tests {
         assert_eq!(err, TvWatchError::Timeout);
         assert_eq!(err.retry_after_secs(), 5);
         assert_eq!(instances.pipeline(0).starts(), 1, "pipeline started, segments never arrived");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_channel_releases_its_schedule_and_resumes_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        channel.inner.lock().await.storage_dir.clone_from(&storage);
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+        let videos = Arc::new(video_infos(&entries));
+        let first = channel.ensure_playout(&storage, &entries, &videos, false, 0, &[]).await.expect("item on air");
+
+        tokio::time::advance(IDLE_RELEASE_AFTER / 2).await;
+        channel.release_idle().await;
+        assert!(channel.inner.lock().await.playout.is_some(), "still inside the idle time");
+
+        let viewer = TvViewer { last_seen: tokio::time::Instant::now(), hls_joined: true, pending_ts: 0 };
+        channel.inner.lock().await.viewers.insert("viewer-s1".to_string(), viewer);
+        tokio::time::advance(IDLE_RELEASE_AFTER).await;
+        channel.release_idle().await;
+        assert!(channel.inner.lock().await.playout.is_some(), "a viewer keeps the schedule");
+
+        channel.inner.lock().await.viewers.clear();
+        channel.release_idle().await;
+        assert!(channel.inner.lock().await.playout.is_some(), "the idle time starts after the last viewer");
+        tokio::time::advance(IDLE_RELEASE_AFTER).await;
+        channel.release_idle().await;
+        {
+            let inner = channel.inner.lock().await;
+            assert!(inner.playout.is_none());
+            assert!(inner.shared_videos.read().unwrap().is_empty());
+            assert_eq!(inner.shared_schedule.read().unwrap().collections.len(), 0);
+        }
+
+        let resumed = channel.ensure_playout(&storage, &entries, &videos, false, 0, &[]).await.expect("item on air");
+        assert_eq!((&resumed.0, resumed.2), (&first.0, first.2), "the stored playout goes on");
+        assert_ne!(channel.inner.lock().await.shared_schedule.read().unwrap().collections.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5590,6 +5732,11 @@ mod tests {
         state.app_config.sources.store(sources_with(flood_channel()));
         state.tv.sync(&state).await;
         let channel = state.tv.channel("test-tv::Prime").await.expect("channel registered");
+        assert_eq!(
+            channel.inner.lock().await.storage_dir,
+            temp_a.path().to_string_lossy(),
+            "known from the first sync"
+        );
         let instances = FakeTvInstances::new(temp_a.path().join("fake-origin"), 2);
         channel.inner.lock().await.builder = Some(instances.builder());
         let target = TvPlaylistTarget {
@@ -6106,6 +6253,85 @@ mod tests {
             .await;
         assert!(stored);
         assert_eq!(registry.catalogs.lock().await.get(&("test-tv".to_string(), Vec::new())).unwrap().1.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tv_catalog_snapshot_expires_after_ttl_without_access() {
+        let registry = TvRegistry::new(4);
+        let generation = *registry.catalog_generation.lock().await;
+        let key = ("test-tv".to_string(), Vec::new());
+        let stored = registry
+            .store_catalog_if_current(
+                generation,
+                key.clone(),
+                Arc::new(vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)]),
+                Arc::new(HashMap::new()),
+            )
+            .await;
+        assert!(stored);
+        assert_eq!(registry.catalogs.lock().await.get(&key).unwrap().1.len(), 1);
+        tokio::time::advance(CATALOG_TTL + Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            if !registry.catalogs.lock().await.contains_key(&key) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            registry.catalogs.lock().await.len(),
+            0,
+            "the expiry timer armed at store time drops the snapshot at TTL with no access"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tv_newer_catalog_survives_the_earlier_snapshot_expiry_timer() {
+        let registry = TvRegistry::new(4);
+        let generation = *registry.catalog_generation.lock().await;
+        let key = ("test-tv".to_string(), Vec::new());
+        let first = registry
+            .store_catalog_if_current(
+                generation,
+                key.clone(),
+                Arc::new(vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)]),
+                Arc::new(HashMap::new()),
+            )
+            .await;
+        assert!(first);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let second = registry
+            .store_catalog_if_current(
+                generation,
+                key.clone(),
+                Arc::new(vec![
+                    fake_entry("movie-1", "/media/movie.mp4", 3_600_000),
+                    fake_entry("movie-2", "/media/movie2.mp4", 3_600_000),
+                ]),
+                Arc::new(HashMap::new()),
+            )
+            .await;
+        assert!(second);
+        // Past the first snapshot deadline, before the second one.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            registry.catalogs.lock().await.get(&key).unwrap().1.len(),
+            2,
+            "a newer catalog stored after the timer armed survives the earlier timer"
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        for _ in 0..100 {
+            if !registry.catalogs.lock().await.contains_key(&key) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.catalogs.lock().await.len(), 0, "the second snapshot expires at its own TTL");
     }
 
     #[tokio::test]

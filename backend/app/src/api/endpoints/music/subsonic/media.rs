@@ -1011,7 +1011,7 @@ fn choose_cover(headers: &HeaderMap, scaled: Option<(Vec<u8>, String)>, source_e
     }
 }
 
-fn storage_for(state: &Arc<AppState>) -> MetadataStorage {
+pub(super) fn storage_for(state: &Arc<AppState>) -> MetadataStorage {
     let config = state.app_config.config.load();
     let path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
     MetadataStorage::new(path)
@@ -1366,12 +1366,10 @@ mod tests {
         MusicTrack {
             id: Arc::from("tr-1"),
             title: Arc::from("Title"),
-            title_sort: None,
             artist_ids: Vec::new(),
             album_artist_ids: Vec::new(),
             album_id: 0,
             album_name: Arc::from("Album"),
-            album_sort_name: None,
             disc: None,
             track_number: None,
             year: None,
@@ -1382,19 +1380,12 @@ mod tests {
             created: 0,
             compilation: false,
             music_folder_id: None,
-            disc_subtitle: None,
-            mb_track_id: None,
-            mb_recording_id: None,
             size_bytes: 0,
             suffix: Arc::from(suffix),
             content_type: Arc::from("audio/flac"),
             bit_rate_kbps,
-            replay_gain: None,
-            bpm: None,
-            isrc: Vec::new(),
-            comment: None,
-            lyrics: None,
-            lyrics_path: None,
+            album_sort_name: None,
+            disc_subtitle: None,
         }
     }
 

@@ -472,8 +472,7 @@ enum ListenStep {
         offset_ms: u64,
         start_utc_ms: Option<u64>,
         station_name: String,
-        publish_generation: u64,
-        pin: Option<PendingStartPin>,
+        pin: PendingStartPin,
     },
 }
 
@@ -490,10 +489,23 @@ enum BoundaryPhase {
 
 struct StationInner {
     station: RadioStationConfig,
+    /// The live pipeline handle. It stays resident while the
+    /// station plays and through the idle grace; the idle release
+    /// drops it after the supervisor stop. A `KeepRunning` station
+    /// keeps it resident by design.
     runtime: Option<Arc<dyn StationRuntime>>,
     builder: Option<RuntimeBuilder>,
     limiter: Option<TranscodeLimiter>,
+    /// The in-memory schedule. It stays resident while the
+    /// station plays and through the idle grace; the idle release
+    /// drops it after the supervisor stop. The next listen
+    /// reloads the persisted playout through `ensure_playout`.
     playout: Option<SharedPlayout>,
+    /// The paused occurrence a `PauseOnIdle` station resumes. The
+    /// idle release captures it from the runtime it drops; the
+    /// next cold listen copies it and clears this slot once the
+    /// fresh runtime is installed. One tuple per station.
+    paused_cursor: Option<(String, u64, Option<u64>)>,
     #[cfg(test)]
     tracks: HashMap<String, RadioTrack>,
     publish_generation: u64,
@@ -574,20 +586,22 @@ impl Drop for HandoffGuard {
     }
 }
 
-/// Ownership of one pending cold start's place in
+/// Ownership of one pending listen's place in
 /// `StationInner::pending_starts`, taken before the shared track
 /// maps are published. Dropping it without an explicit release (a
 /// cancelled listen future) spawns the same rollback an error path
 /// runs, so the maps cannot leak behind a dead listen.
 struct PendingStartPin {
     station: std::sync::Weak<RadioStation>,
-    handle: tokio::runtime::Handle,
+    /// `None` in the pin of a spawned rollback: a rollback dropped by a
+    /// runtime shutdown must not spawn the next one.
+    handle: Option<tokio::runtime::Handle>,
     released: bool,
 }
 
 impl PendingStartPin {
     fn new(station: &Arc<RadioStation>) -> Self {
-        Self { station: Arc::downgrade(station), handle: tokio::runtime::Handle::current(), released: false }
+        Self { station: Arc::downgrade(station), handle: Some(tokio::runtime::Handle::current()), released: false }
     }
 }
 
@@ -596,13 +610,11 @@ impl Drop for PendingStartPin {
         if self.released {
             return;
         }
-        self.released = true;
-        let station = self.station.clone();
-        self.handle.spawn(async move {
-            if let Some(station) = station.upgrade() {
-                station.release_pending_start_count(true).await;
-            }
-        });
+        let (Some(handle), Some(station)) = (self.handle.take(), self.station.upgrade()) else {
+            return;
+        };
+        let mut pin = Self { station: self.station.clone(), handle: None, released: false };
+        handle.spawn(async move { station.release_pending_start(&mut pin, true).await });
     }
 }
 
@@ -661,6 +673,7 @@ impl RadioStation {
                 builder: None,
                 limiter: None,
                 playout: None,
+                paused_cursor: None,
                 #[cfg(test)]
                 tracks: HashMap::new(),
                 publish_generation: 0,
@@ -740,10 +753,12 @@ impl RadioStation {
         }
     }
 
-    /// Clears the shared track maps once the supervisor idle stop
-    /// landed for the runtime captured at the last release. A
-    /// newer publish, a replacement runtime, or a stopped station
-    /// fences the clear off.
+    /// Clears the shared track maps, the playout object, and the
+    /// runtime handle once the supervisor idle stop landed for
+    /// the runtime captured at the last release. A newer publish,
+    /// a replacement runtime, a running handoff, or a stopped
+    /// station fences the release off. A `KeepRunning` station
+    /// keeps its playout and runtime resident by design.
     async fn release_shared_maps_after_idle(
         station_ref: std::sync::Weak<RadioStation>,
         runtime: Arc<dyn StationRuntime>,
@@ -753,8 +768,14 @@ impl RadioStation {
         tokio::time::sleep(grace).await;
         for _ in 0..40 {
             let Some(station) = station_ref.upgrade() else { return };
+            // Cheap pre-check outside the lock. The reads under
+            // the lock decide: a listener can complete its start
+            // and subscribe between the pre-check and the lock.
+            if runtime.subscriber_count().await != 0 || runtime.is_running().await || runtime.is_starting().await {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
             let cleared = {
-                #[allow(unused_mut)]
                 let mut inner = station.inner.lock().await;
                 if inner.stopped
                     || inner.publish_generation != publish_generation
@@ -762,15 +783,55 @@ impl RadioStation {
                 {
                     return;
                 }
-                if runtime.subscriber_count().await == 0 && !runtime.is_running().await && !runtime.is_starting().await
+                if matches!(inner.station.idle, RadioIdle::KeepRunning)
+                    || inner.pending_starts > 0
+                    || *inner.handoff_in_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    || runtime.subscriber_count().await != 0
+                    || runtime.is_running().await
+                    || runtime.is_starting().await
                 {
-                    inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-                    inner.shared_candidates.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-                    #[cfg(test)]
-                    inner.tracks.clear();
-                    true
-                } else {
                     false
+                } else {
+                    // A dirty playout reaches disk before the drop,
+                    // through the snapshot save. The drop needs the
+                    // same playout object installed and unchanged
+                    // and still idle after the save; a mutation
+                    // landing during the save keeps the object
+                    // resident for the next retry.
+                    let mut ready = true;
+                    let dirty = inner.playout.as_ref().and_then(|shared| {
+                        let guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.is_dirty().then(|| (Arc::clone(shared), guard.mutation_generation(), guard.data()))
+                    });
+                    if let Some((shared, generation, data)) = dirty {
+                        match station.app_state().map(|state| state.app_config.config.load().storage_dir.clone()) {
+                            Some(storage_dir) => {
+                                station.save_playout_snapshot(&storage_dir, &shared, generation, &data).await;
+                                ready = inner.playout.as_ref().is_some_and(|current| Arc::ptr_eq(current, &shared))
+                                    && !shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty()
+                                    && runtime.subscriber_count().await == 0
+                                    && !runtime.is_running().await
+                                    && !runtime.is_starting().await;
+                            }
+                            None => ready = false,
+                        }
+                    }
+                    if ready {
+                        let paused_cursor = runtime.paused_position().await;
+                        inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                        inner.shared_candidates.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+                        #[cfg(test)]
+                        inner.tracks.clear();
+                        if matches!(inner.station.idle, RadioIdle::PauseOnIdle) {
+                            inner.paused_cursor = paused_cursor;
+                        }
+                        inner.playout = None;
+                        inner.runtime = None;
+                        inner.prune_predecessors();
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
             if cleared {
@@ -1603,7 +1664,14 @@ impl RadioStation {
                         )));
                     }
                     let mut paused_cursor: Option<(String, u64, Option<u64>)> = None;
-                    let mut step_pin: Option<PendingStartPin> = None;
+                    // Pin this listen before the lock is released: the
+                    // idle release must not detach the runtime while a
+                    // warm listen still waits to subscribe, a
+                    // concurrent listen failing must not clear the
+                    // published maps, and cancellation while this
+                    // listen waits rolls back here.
+                    inner.pending_starts += 1;
+                    let mut step_pin = PendingStartPin::new(self);
                     let (candidate_id, offset_ms, start_utc_ms) = if join_running {
                         let live = match inner.runtime.as_ref() {
                             Some(runtime) => runtime.current_position().await,
@@ -1624,15 +1692,9 @@ impl RadioStation {
                             }
                         }
                     } else {
-                        // Pin this cold start before the maps are
-                        // published: a concurrent listen failing
-                        // must not clear them, and cancellation
-                        // while this listen waits rolls back here.
-                        inner.pending_starts += 1;
-                        step_pin = Some(PendingStartPin::new(self));
                         paused_cursor = match inner.runtime.as_ref() {
                             Some(runtime) => runtime.paused_position().await,
-                            None => None,
+                            None => inner.paused_cursor.clone(),
                         };
                         let paused_start = paused_cursor.as_ref().and_then(|(_, _, start)| *start);
                         let (current, _rebuilt) =
@@ -1640,25 +1702,11 @@ impl RadioStation {
                         let Some(current) = current else {
                             // ensure_playout already published the maps;
                             // an unplayable collection must not leave
-                            // them behind for the process lifetime.
-                            // Another pending start may still need
-                            // them: the last pin to leave clears
-                            // instead (its drop rollback runs the
-                            // same release).
-                            if inner.pending_starts <= 1 {
-                                #[cfg(test)]
-                                inner.tracks.clear();
-                                inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-                                inner
-                                    .shared_candidates
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clear();
-                                if let Some(pin) = step_pin.as_mut() {
-                                    pin.released = true;
-                                    inner.pending_starts = inner.pending_starts.saturating_sub(1);
-                                }
-                            }
+                            // them behind for the process lifetime. The
+                            // last pin to leave an idle station clears
+                            // them.
+                            drop(inner);
+                            self.release_pending_start(&mut step_pin, true).await;
                             return Err(RadioListenError::EmptyCollection);
                         };
                         current
@@ -1700,6 +1748,10 @@ impl RadioStation {
                             old.fanout().close();
                             tokio::spawn(async move { old.stop().await });
                         }
+                        // Spend the stored paused cursor with this
+                        // install: the fresh runtime carries it, or
+                        // the refreshed schedule invalidated it.
+                        inner.paused_cursor = None;
                         inner.pending_rebuild = false;
                     }
                     let Some(runtime) = inner.runtime.clone() else {
@@ -1711,13 +1763,11 @@ impl RadioStation {
                         offset_ms,
                         start_utc_ms,
                         station_name: inner.station.name.to_string(),
-                        publish_generation: inner.publish_generation,
                         pin: step_pin,
                     }
                 }
             };
-            let (runtime, candidate_id, offset_ms, start_utc_ms, station_name, publish_generation, mut pin) = match step
-            {
+            let (runtime, candidate_id, offset_ms, start_utc_ms, station_name, mut pin) = match step {
                 ListenStep::WaitHandoff => {
                     let Some(remaining) = handoff_deadline.checked_duration_since(tokio::time::Instant::now()) else {
                         return Err(RadioListenError::Unavailable(
@@ -1732,23 +1782,12 @@ impl RadioStation {
                     let _ = tokio::time::timeout(remaining, notified).await;
                     continue;
                 }
-                ListenStep::Subscribe {
-                    runtime,
-                    candidate_id,
-                    offset_ms,
-                    start_utc_ms,
-                    station_name,
-                    publish_generation,
-                    pin,
-                } => (runtime, candidate_id, offset_ms, start_utc_ms, station_name, publish_generation, pin),
+                ListenStep::Subscribe { runtime, candidate_id, offset_ms, start_utc_ms, station_name, pin } => {
+                    (runtime, candidate_id, offset_ms, start_utc_ms, station_name, pin)
+                }
             };
             if !runtime.is_running().await && !runtime.is_starting().await && limiter.available() == 0 {
-                match pin.as_mut() {
-                    Some(pin) => self.release_pending_start(pin, true).await,
-                    None => {
-                        self.release_published_maps_on_failure(&runtime, publish_generation, expected_generation).await;
-                    }
-                }
+                self.release_pending_start(&mut pin, true).await;
                 return Err(RadioListenError::Saturated);
             }
             // Reserve before subscribing: the joined identity is
@@ -1764,70 +1803,40 @@ impl RadioStation {
             };
             match runtime.subscribe_at(&candidate_id, offset_ms, start_utc_ms).await {
                 Ok(()) => {
+                    // The guard owns the subscription before the next
+                    // await, so a cancelled listen still hands it back.
+                    let guard = ListenerGuard {
+                        station: Arc::downgrade(self),
+                        runtime: Arc::clone(&runtime),
+                        handle: tokio::runtime::Handle::current(),
+                    };
                     reservation.committed = true;
-                    if let Some(pin) = pin.as_mut() {
-                        self.release_pending_start(pin, false).await;
-                    }
                     let codec = runtime.codec();
                     let reader = runtime.fanout().subscribe_live();
-                    return Ok(RadioListener {
-                        reader,
-                        guard: ListenerGuard {
-                            station: Arc::downgrade(self),
-                            runtime: Arc::clone(&runtime),
-                            handle: tokio::runtime::Handle::current(),
-                        },
-                        codec,
-                        station_name,
-                    });
+                    self.release_pending_start(&mut pin, false).await;
+                    return Ok(RadioListener { reader, guard, codec, station_name });
                 }
                 Err(SupervisorError::Stopped) => {
                     if self.inner.lock().await.stopped {
-                        if let Some(pin) = pin.as_mut() {
-                            self.release_pending_start(pin, true).await;
-                        }
+                        self.release_pending_start(&mut pin, true).await;
                         return Err(RadioListenError::UnknownStation);
                     }
                     // A concurrent boundary rebuild retired `runtime` before `subscribe` ran; retry on the replacement.
                     stopped_retries += 1;
                     if stopped_retries > 3 {
-                        match pin.as_mut() {
-                            Some(pin) => self.release_pending_start(pin, true).await,
-                            None => {
-                                self.release_published_maps_on_failure(
-                                    &runtime,
-                                    publish_generation,
-                                    expected_generation,
-                                )
-                                .await;
-                            }
-                        }
+                        self.release_pending_start(&mut pin, true).await;
                         return Err(RadioListenError::Unavailable(
                             "radio pipeline boundary handoff in progress".to_string(),
                         ));
                     }
-                    if let Some(pin) = pin.as_mut() {
-                        self.release_pending_start(pin, false).await;
-                    }
+                    self.release_pending_start(&mut pin, false).await;
                 }
                 Err(SupervisorError::Backoff { retry_after }) => {
-                    match pin.as_mut() {
-                        Some(pin) => self.release_pending_start(pin, true).await,
-                        None => {
-                            self.release_published_maps_on_failure(&runtime, publish_generation, expected_generation)
-                                .await;
-                        }
-                    }
+                    self.release_pending_start(&mut pin, true).await;
                     return Err(RadioListenError::Backoff(retry_after.as_secs()));
                 }
                 Err(SupervisorError::Pipeline(err)) => {
-                    match pin.as_mut() {
-                        Some(pin) => self.release_pending_start(pin, true).await,
-                        None => {
-                            self.release_published_maps_on_failure(&runtime, publish_generation, expected_generation)
-                                .await;
-                        }
-                    }
+                    self.release_pending_start(&mut pin, true).await;
                     if err.0.contains("transcode limit saturated") {
                         return Err(RadioListenError::Saturated);
                     }
@@ -1837,22 +1846,13 @@ impl RadioStation {
         }
     }
 
-    /// Hands one pending cold start back. With `clear_if_last` the
+    /// Hands one pending listen back. With `clear_if_last` the
     /// last failed start to leave releases the shared track maps
     /// when the runtime sits idle, so a failed or cancelled cold
     /// listen cannot leak them for the process lifetime.
-    async fn release_pending_start(&self, pin: &mut PendingStartPin, clear_if_last: bool) {
-        if pin.released {
-            return;
-        }
-        pin.released = true;
-        self.release_pending_start_count(clear_if_last).await;
-    }
-
-    async fn release_pending_start_count(&self, clear_if_last: bool) {
+    async fn release_pending_start(self: &Arc<Self>, pin: &mut PendingStartPin, clear_if_last: bool) {
         let mut inner = self.inner.lock().await;
-        inner.pending_starts = inner.pending_starts.saturating_sub(1);
-        if !clear_if_last || inner.pending_starts > 0 {
+        if pin.released {
             return;
         }
         let idle = match inner.runtime.as_ref() {
@@ -1861,49 +1861,26 @@ impl RadioStation {
             }
             None => true,
         };
-        if !idle {
+        // No await from here on: a cancelled listen has either
+        // handed its pin back or its drop does it.
+        pin.released = true;
+        inner.pending_starts = inner.pending_starts.saturating_sub(1);
+        if !clear_if_last
+            || inner.pending_starts > 0
+            || !idle
+            || *inner.handoff_in_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return;
         }
         #[cfg(test)]
         inner.tracks.clear();
         inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         inner.shared_candidates.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        inner.publish_generation = inner.publish_generation.saturating_add(1);
-    }
-
-    /// Releases the track maps a joined listen published when its
-    /// admission failed before any listener guard existed: nothing
-    /// else would schedule the idle cleanup, so a saturated join
-    /// would keep one full station map per attempt. The publish
-    /// generation fences the clear: a concurrent listen that
-    /// republished since keeps its maps, and a running or
-    /// subscribed runtime keeps serving from them.
-    async fn release_published_maps_on_failure(
-        self: &Arc<Self>,
-        runtime: &Arc<dyn StationRuntime>,
-        publish_generation: u64,
-        expected_generation: Option<u64>,
-    ) {
-        let mut inner = self.inner.lock().await;
-        // A cold start is still pending on this station: its maps
-        // are the ones a later subscribe will play from.
-        if inner.pending_starts > 0 {
-            return;
+        // The failed start can have replaced the publish that an
+        // earlier idle release waits for.
+        if let Some(runtime) = inner.runtime.clone() {
+            tokio::spawn(Self::release_shared_maps_after_idle(Arc::downgrade(self), runtime, inner.publish_generation));
         }
-        if inner.publish_generation != publish_generation {
-            return;
-        }
-        if expected_generation.is_some_and(|expected| inner.config_generation != expected) {
-            return;
-        }
-        if runtime.is_running().await || runtime.is_starting().await || runtime.subscriber_count().await > 0 {
-            return;
-        }
-        #[cfg(test)]
-        inner.tracks.clear();
-        inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        inner.shared_candidates.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        inner.publish_generation = inner.publish_generation.saturating_add(1);
     }
 
     /// The candidate a running station reports: the active
@@ -2010,7 +1987,7 @@ impl RadioStation {
             let storage_dir = state.app_config.config.load().storage_dir.clone();
             let paused_start = match inner.runtime.as_ref() {
                 Some(runtime) => runtime.paused_position().await.and_then(|(_, _, start)| start),
-                None => None,
+                None => inner.paused_cursor.as_ref().and_then(|(_, _, start)| *start),
             };
             let (current, _rebuilt) =
                 self.ensure_playout(&mut inner, &storage_dir, &filtered, false, paused_start).await;
@@ -2069,6 +2046,7 @@ impl RadioStation {
             *inner.handoff_in_progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             inner.runtime = None;
             inner.runtime_predecessors.clear();
+            inner.paused_cursor = None;
             inner.pending_rebuild = false;
             // Clearing the runtime above fences the idle release
             // off, so drop any maps the refresh published here.
@@ -2487,6 +2465,7 @@ impl RadioStation {
         {
             let mut inner = self.inner.lock().await;
             inner.stopped = true;
+            inner.paused_cursor = None;
             #[cfg(test)]
             inner.tracks.clear();
         }
@@ -6967,6 +6946,429 @@ mod tests {
             "idle stop releases shared tracks for the process lifetime"
         );
         assert_eq!(inner.shared_candidates.read().unwrap().len(), 0, "idle stop releases shared candidates");
+    }
+
+    fn second_fake_track() -> RadioTrack {
+        let mut track = fake_track();
+        track.candidate_id = "track-2".to_string();
+        track.title = "Money".to_string();
+        track
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stop_drops_playout_and_runtime_and_next_listen_reloads_the_same_item() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let (station, instances) = fake_on_demand_station_with_instances(192, RadioFormat::Mp3).await;
+        let listener = station
+            .listen_on_tracks(vec![fake_track(), second_fake_track()], TranscodeLimiter::new(4), &storage)
+            .await
+            .unwrap();
+        let before = {
+            let inner = station.inner.lock().await;
+            let playout = inner.playout.as_ref().expect("playout installed");
+            let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.item_at(now_ms()).expect("current item").0.candidate_id.clone()
+        };
+        drop(listener);
+        for _ in 0..120 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            {
+                let inner = station.inner.lock().await;
+                if inner.runtime.is_none() && inner.playout.is_none() {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        {
+            let inner = station.inner.lock().await;
+            assert!(inner.runtime.is_none(), "idle stop drops the runtime handle");
+            assert!(inner.playout.is_none(), "idle stop drops the playout object");
+            assert_eq!(inner.shared_tracks.read().unwrap().len(), 0, "idle stop releases shared tracks");
+            assert_eq!(inner.shared_candidates.read().unwrap().len(), 0, "idle stop releases shared candidates");
+        }
+        assert_eq!(instances.count(), 1);
+        let listener = station
+            .listen_on_tracks(vec![fake_track(), second_fake_track()], TranscodeLimiter::new(4), &storage)
+            .await
+            .unwrap();
+        assert_eq!(instances.count(), 2, "the next listen builds a fresh runtime after the idle drop");
+        let after = {
+            let inner = station.inner.lock().await;
+            let playout = inner.playout.as_ref().expect("playout reloaded");
+            let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.item_at(now_ms()).expect("current item").0.candidate_id.clone()
+        };
+        assert_eq!(after, before, "the reloaded persisted playout resolves the same current item");
+        drop(listener);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_running_station_keeps_playout_and_runtime_after_last_listener() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let pipeline = FakePipeline::new();
+        let (station, _supervisor) = fake_station(pipeline, 192).await;
+        let listener = station.listen_on_tracks(vec![fake_track()], TranscodeLimiter::new(4), &storage).await.unwrap();
+        let runtime_before = station.inner.lock().await.runtime.clone().expect("runtime installed");
+        drop(listener);
+        for _ in 0..90 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        flush_tasks().await;
+        let inner = station.inner.lock().await;
+        assert!(inner.playout.is_some(), "KeepRunning keeps its playout object");
+        assert!(
+            inner.runtime.as_ref().is_some_and(|runtime| Arc::ptr_eq(runtime, &runtime_before)),
+            "KeepRunning keeps its runtime handle"
+        );
+        assert_eq!(inner.shared_tracks.read().unwrap().len(), 1, "KeepRunning keeps the published track map");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_on_idle_resumes_the_paused_occurrence_after_the_idle_drop() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let instances = FakeInstances::new();
+        let station = RadioStation::new(
+            "test-radio::Jazz".to_string(),
+            RadioStationConfig { idle: RadioIdle::PauseOnIdle, ..station_config_on_demand(192, RadioFormat::Mp3) },
+        );
+        station.inner.lock().await.builder = Some(instances.builder());
+        let station = Arc::new(station);
+        let listener = station.listen_on_tracks(vec![fake_track()], TranscodeLimiter::new(4), &storage).await.unwrap();
+        drop(listener);
+        let mut paused = None;
+        for _ in 0..120 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            paused = instances.supervisor(0).paused_position().await;
+            if paused.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let paused = paused.expect("paused cursor recorded at the idle stop");
+        for _ in 0..120 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if station.inner.lock().await.runtime.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(station.inner.lock().await.runtime.is_none(), "idle stop drops the runtime handle");
+        let listener = station.listen_on_tracks(vec![fake_track()], TranscodeLimiter::new(4), &storage).await.unwrap();
+        assert_eq!(instances.count(), 2, "the next listen builds a fresh runtime after the idle drop");
+        assert_eq!(
+            instances.pipeline(1).last_start(),
+            Some(paused),
+            "the fresh runtime starts at the paused occurrence carried across the drop"
+        );
+        drop(listener);
+    }
+
+    /// Test runtime with atomic idle state and a one-shot gate on
+    /// the first `is_starting` read. The gate holds the idle
+    /// release inside its pre-check while the test lands the
+    /// subscribe its later reads must observe.
+    struct IdleGateRuntime {
+        subscribers: std::sync::atomic::AtomicUsize,
+        running: std::sync::atomic::AtomicBool,
+        gate_armed: std::sync::atomic::AtomicBool,
+        gate_entered: std::sync::atomic::AtomicBool,
+        gate_open: std::sync::atomic::AtomicBool,
+        subscribe_held: std::sync::atomic::AtomicBool,
+        subscribe_entered: std::sync::atomic::AtomicBool,
+        fanout: RingFanout<Vec<u8>>,
+    }
+
+    impl IdleGateRuntime {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                subscribers: std::sync::atomic::AtomicUsize::new(0),
+                running: std::sync::atomic::AtomicBool::new(false),
+                gate_armed: std::sync::atomic::AtomicBool::new(true),
+                gate_entered: std::sync::atomic::AtomicBool::new(false),
+                gate_open: std::sync::atomic::AtomicBool::new(false),
+                subscribe_held: std::sync::atomic::AtomicBool::new(false),
+                subscribe_entered: std::sync::atomic::AtomicBool::new(false),
+                fanout: RingFanout::new(16),
+            })
+        }
+    }
+
+    impl StationRuntime for IdleGateRuntime {
+        fn subscribe<'a>(
+            &'a self,
+            _candidate_id: &'a str,
+            _offset_ms: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.subscribe_entered.store(true, Ordering::SeqCst);
+                // A sleep lets the paused test clock advance; a yield loop would hold it.
+                while self.subscribe_held.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                self.subscribers.fetch_add(1, Ordering::SeqCst);
+                self.running.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        fn unsubscribe(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                let _ = self
+                    .subscribers
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1)));
+            })
+        }
+
+        fn is_running(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            Box::pin(std::future::ready(self.running.load(Ordering::SeqCst)))
+        }
+
+        fn is_starting(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            Box::pin(async move {
+                if self.gate_armed.swap(false, Ordering::SeqCst) {
+                    self.gate_entered.store(true, Ordering::SeqCst);
+                    while !self.gate_open.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                false
+            })
+        }
+
+        fn subscriber_count(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + '_>> {
+            Box::pin(std::future::ready(self.subscribers.load(Ordering::SeqCst)))
+        }
+
+        fn seed_subscribers(
+            &self,
+            count: usize,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move { self.subscribers.store(count, Ordering::SeqCst) })
+        }
+
+        fn start_boundary<'a>(
+            &'a self,
+            _candidate_id: &'a str,
+            _offset_ms: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.running.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        fn mark_stopped(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move { self.running.store(false, Ordering::SeqCst) })
+        }
+
+        fn stop(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async move { self.running.store(false, Ordering::SeqCst) })
+        }
+
+        fn on_item_boundary<'a>(
+            &'a self,
+            _candidate_id: &'a str,
+            _offset_ms: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SupervisorError>> + Send + 'a>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn fanout(&self) -> RingFanout<Vec<u8>> { self.fanout.clone() }
+
+        fn codec(&self) -> CodecKind { CodecKind::Mp3 }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_release_keeps_runtime_and_playout_when_a_listener_subscribes_after_the_pre_check() {
+        let gate_runtime = IdleGateRuntime::new();
+        let runtime_dyn: Arc<dyn StationRuntime> = gate_runtime.clone();
+        let station = Arc::new(RadioStation::new(
+            "test-radio::Jazz".to_string(),
+            station_config_on_demand(192, RadioFormat::Mp3),
+        ));
+        let candidates = vec![PlayoutCandidate::new("track-1".to_string(), 3_600_000, "Time".to_string())];
+        let shared_playout: SharedPlayout = Arc::new(std::sync::Mutex::new(Playout::build(
+            &StaticResolver::new(candidates),
+            tuliprox_channels::AnyEnumerator::chronological(),
+            now_ms(),
+        )));
+        let publish_generation = {
+            let mut inner = station.inner.lock().await;
+            inner.runtime = Some(runtime_dyn.clone());
+            inner.playout = Some(shared_playout.clone());
+            inner.shared_tracks.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
+                "track-1".to_string(),
+                TrackInfo::new(PathBuf::from("/music/song.mp3"), "Time".to_string(), 3_600_000),
+            );
+            inner.publish_generation
+        };
+        let release = {
+            let station_ref = Arc::downgrade(&station);
+            let runtime = runtime_dyn.clone();
+            tokio::spawn(async move {
+                RadioStation::release_shared_maps_after_idle(station_ref, runtime, publish_generation).await;
+            })
+        };
+        for _ in 0..120 {
+            if gate_runtime.gate_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(gate_runtime.gate_entered.load(Ordering::SeqCst), "the release pre-check reaches the gated read");
+        // The listener completes its subscribe between the
+        // pre-check reads and the station lock.
+        gate_runtime.subscribers.store(1, Ordering::SeqCst);
+        gate_runtime.running.store(true, Ordering::SeqCst);
+        gate_runtime.gate_open.store(true, Ordering::SeqCst);
+        for _ in 0..120 {
+            if release.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(release.is_finished(), "the release loop ends after its retries");
+        let inner = station.inner.lock().await;
+        assert!(
+            inner.runtime.as_ref().is_some_and(|runtime| Arc::ptr_eq(runtime, &runtime_dyn)),
+            "the subscribed runtime stays installed"
+        );
+        assert!(
+            inner.playout.as_ref().is_some_and(|playout| Arc::ptr_eq(playout, &shared_playout)),
+            "the playout stays installed"
+        );
+        assert_eq!(inner.shared_tracks.read().unwrap().len(), 1, "the published tracks stay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_release_keeps_the_runtime_while_a_warm_listen_waits_to_subscribe() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let gate_runtime = IdleGateRuntime::new();
+        gate_runtime.gate_armed.store(false, Ordering::SeqCst);
+        gate_runtime.running.store(true, Ordering::SeqCst);
+        gate_runtime.subscribe_held.store(true, Ordering::SeqCst);
+        let runtime_dyn: Arc<dyn StationRuntime> = gate_runtime.clone();
+        let station = Arc::new(RadioStation::new(
+            "test-radio::Jazz".to_string(),
+            station_config_on_demand(192, RadioFormat::Mp3),
+        ));
+        let publish_generation = {
+            let mut inner = station.inner.lock().await;
+            inner.runtime = Some(runtime_dyn.clone());
+            inner.playout = Some(Arc::new(std::sync::Mutex::new(Playout::build(
+                &StaticResolver::new(vec![PlayoutCandidate::new("track-1".to_string(), 3_600_000, "Time".to_string())]),
+                tuliprox_channels::AnyEnumerator::chronological(),
+                now_ms(),
+            ))));
+            inner.publish_generation
+        };
+        let listen = {
+            let station = Arc::clone(&station);
+            tokio::spawn(async move {
+                station.listen_on_tracks(vec![fake_track()], TranscodeLimiter::new(4), &storage).await
+            })
+        };
+        for _ in 0..120 {
+            if gate_runtime.subscribe_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(gate_runtime.subscribe_entered.load(Ordering::SeqCst), "the warm listen reaches its subscribe");
+        // The idle timer stops the pipeline while the listen waits.
+        gate_runtime.running.store(false, Ordering::SeqCst);
+        RadioStation::release_shared_maps_after_idle(Arc::downgrade(&station), runtime_dyn.clone(), publish_generation)
+            .await;
+        assert!(
+            station.inner.lock().await.runtime.as_ref().is_some_and(|runtime| Arc::ptr_eq(runtime, &runtime_dyn)),
+            "the runtime stays installed for the waiting listen"
+        );
+        gate_runtime.subscribe_held.store(false, Ordering::SeqCst);
+        let listener = listen.await.expect("listen task").expect("listener");
+        let inner = station.inner.lock().await;
+        assert_eq!(inner.pending_starts, 0, "the listen hands its pin back");
+        assert!(inner.runtime.as_ref().is_some_and(|runtime| Arc::ptr_eq(runtime, &listener.guard.runtime)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_release_saves_a_dirty_playout_before_dropping_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let config = Config { storage_dir: storage.clone(), ..Config::default() };
+        let state = super::super::super::test_support::create_test_app_state(config);
+        let (station, instances) = fake_on_demand_station_with_instances(192, RadioFormat::Mp3).await;
+        station.set_app_state(Arc::downgrade(&state));
+        let tracks = vec![fake_track(), second_fake_track()];
+        let listener = station.listen_on_tracks(tracks.clone(), TranscodeLimiter::new(4), &storage).await.unwrap();
+        assert_eq!(instances.count(), 1);
+        let (saved_generation, saved_horizon_end) = {
+            let inner = station.inner.lock().await;
+            let playout = inner.playout.as_ref().expect("playout installed");
+            let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!guard.is_dirty(), "the listen persists its playout");
+            (guard.mutation_generation(), guard.horizon_end_ms().expect("saved horizon end"))
+        };
+        let (mutated_items, mutated_anchor, mutated_horizon_end, current_id) = {
+            let inner = station.inner.lock().await;
+            let playout = inner.playout.as_ref().expect("playout installed");
+            let mut guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let candidates: Vec<PlayoutCandidate> = tracks
+                .iter()
+                .map(|track| {
+                    PlayoutCandidate::new(track.candidate_id.clone(), track.duration_ms, track.title.clone())
+                        .with_group(track.album_artist.clone())
+                })
+                .collect();
+            assert!(
+                guard.ensure_horizon_from(&candidates, 0, now_ms().saturating_add(30 * 24 * 60 * 60 * 1000)),
+                "the extension mutates the schedule"
+            );
+            assert!(guard.is_dirty(), "the extension leaves unsaved mutations");
+            assert_eq!(guard.mutation_generation(), saved_generation.saturating_add(1));
+            (
+                guard.data().items,
+                guard.anchor_utc_ms(),
+                guard.horizon_end_ms().expect("mutated horizon end"),
+                guard.item_at(now_ms()).expect("current item").0.candidate_id.clone(),
+            )
+        };
+        assert!(mutated_horizon_end > saved_horizon_end, "the mutation extends the saved horizon");
+        drop(listener);
+        for _ in 0..120 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            {
+                let inner = station.inner.lock().await;
+                if inner.runtime.is_none() && inner.playout.is_none() {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        {
+            let inner = station.inner.lock().await;
+            assert!(inner.runtime.is_none(), "idle stop drops the runtime handle");
+            assert!(inner.playout.is_none(), "idle stop drops the saved playout object");
+        }
+        let listener = station.listen_on_tracks(tracks, TranscodeLimiter::new(4), &storage).await.unwrap();
+        assert_eq!(instances.count(), 2, "the next listen builds a fresh runtime after the idle drop");
+        let inner = station.inner.lock().await;
+        let playout = inner.playout.as_ref().expect("playout reloaded");
+        let guard = playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(guard.data().items, mutated_items, "the next listen resolves the mutated schedule");
+        assert_eq!(guard.anchor_utc_ms(), mutated_anchor);
+        assert_eq!(guard.horizon_end_ms(), Some(mutated_horizon_end));
+        assert_eq!(guard.item_at(now_ms()).expect("current item").0.candidate_id.as_str(), current_id.as_str());
+        drop(guard);
+        drop(inner);
+        drop(listener);
     }
 
     #[test]

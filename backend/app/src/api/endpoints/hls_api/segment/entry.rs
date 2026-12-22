@@ -169,34 +169,37 @@ pub(in crate::api) async fn handle_hls_stream_request(
     {
         // A HEAD probe serves no stream, so it leaves no trace in the history or the log.
         if !is_head {
-            let unknown: Arc<str> = Arc::from("Unknown");
-            record_connect_failed_attempt(ConnectFailedAttempt {
-                app_state,
-                fingerprint,
-                user,
-                stream_channel: StreamChannel {
+            let item_type =
+                if archive_reference.is_some() { PlaylistItemType::Catchup } else { PlaylistItemType::LiveHls };
+            let mut stream_channel = get_stream_channel(app_state, target, virtual_id).await.unwrap_or_else(|| {
+                let unknown: Arc<str> = Arc::from("Unknown");
+                StreamChannel {
                     target_id: target.id,
                     virtual_id,
                     group_virtual_id: None,
                     provider_id: 0,
                     input_name: Arc::clone(&input.name),
-                    item_type: if archive_reference.is_some() {
-                        PlaylistItemType::Catchup
-                    } else {
-                        PlaylistItemType::LiveHls
-                    },
+                    item_type,
                     cluster: XtreamCluster::Live,
                     group: Arc::clone(&unknown),
-                    title: Arc::clone(&unknown),
+                    title: unknown,
                     url: Arc::from(""),
                     shared: false,
                     shared_joined_existing: None,
                     shared_stream_id: None,
                     technical: None,
                     epg_channel_id: None,
-                    epg_reference_ts: archive_reference,
+                    epg_reference_ts: None,
                     upstream_user_agent: None,
-                },
+                }
+            });
+            stream_channel.item_type = item_type;
+            stream_channel.epg_reference_ts = archive_reference;
+            record_connect_failed_attempt(ConnectFailedAttempt {
+                app_state,
+                fingerprint,
+                user,
+                stream_channel,
                 provider_name: Arc::clone(&input.name),
                 req_headers,
                 reason: ConnectFailureReason::Maintenance,
@@ -2164,7 +2167,7 @@ async fn download_classified_hls_manifest(
 /// Stream channel of `virtual_id` in the target's Xtream output, else its M3U output.
 pub(in crate::api::endpoints::hls_api) async fn get_stream_channel(
     app_state: &Arc<AppState>,
-    target: &Arc<ConfigTarget>,
+    target: &ConfigTarget,
     virtual_id: u32,
 ) -> Option<StreamChannel> {
     if target.has_output(TargetType::Xtream) {
