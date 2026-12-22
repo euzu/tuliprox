@@ -911,6 +911,7 @@ async fn xtream_player_api_stream_with_query(
                     session,
                     stream_channel,
                     api_utils::ForceStreamRequestContext {
+                        is_head,
                         req_headers,
                         input: &input,
                         user: &user,
@@ -1129,6 +1130,7 @@ async fn xtream_player_api_stream_with_query(
             grace_mode,
             may_free_join,
             dedicated,
+            is_head,
         )
         .await;
 
@@ -1147,6 +1149,7 @@ async fn xtream_player_api_stream_with_query(
                 pli.virtual_id,
             )
             .await;
+            app_state.active_users.rebind_identity(&user.username, fingerprint, &identity).await;
         }
         last_response = Some(outcome.into_response());
     }

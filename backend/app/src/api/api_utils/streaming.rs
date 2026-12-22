@@ -960,10 +960,14 @@ pub(super) async fn force_stream_response(
             {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            app_state
-                .active_users
-                .release_unbound_session_reservation(&ctx.user.username, &user_session.token, None, false)
-                .await;
+            super::provider_acquire::release_unbound_unless_head_probe(
+                app_state,
+                &ctx.user.username,
+                &user_session.token,
+                None,
+                ctx.is_head,
+            )
+            .await;
             error!("Failed to stream: {err}");
             return stream_open_failure_status(&err).into_response();
         }
@@ -1092,10 +1096,14 @@ pub(super) async fn force_stream_response(
         {
             Ok(outcome) => outcome,
             Err(error) => {
-                app_state
-                    .active_users
-                    .release_unbound_session_reservation(&ctx.user.username, &user_session.token, None, false)
-                    .await;
+                super::provider_acquire::release_unbound_unless_head_probe(
+                    app_state,
+                    &ctx.user.username,
+                    &user_session.token,
+                    None,
+                    ctx.is_head,
+                )
+                .await;
                 return stream_admission_rejected_response(error, &ctx.user.username);
             }
         };
@@ -1160,10 +1168,14 @@ pub(super) async fn force_stream_response(
     }
 
     app_state.connection_manager.release_managed_provider_handle(stream_details.provider_handle);
-    app_state
-        .active_users
-        .release_unbound_session_reservation(&ctx.user.username, &user_session.token, None, false)
-        .await;
+    super::provider_acquire::release_unbound_unless_head_probe(
+        app_state,
+        &ctx.user.username,
+        &user_session.token,
+        None,
+        ctx.is_head,
+    )
+    .await;
     if let (Some(stream), stream_info) = create_channel_unavailable_stream(&app_state.app_config, &[], StatusCode::OK) {
         app_state
             .connection_manager
@@ -1214,7 +1226,7 @@ pub(crate) fn is_dedicated_requested(raw_query: Option<&str>) -> bool {
     raw_query.split('&').any(|pair| pair == "dedicated=1")
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(crate) async fn stream_response(
     fingerprint: &Fingerprint,
     app_state: &Arc<AppState>,
@@ -1232,6 +1244,7 @@ pub(crate) async fn stream_response(
     grace_mode: Option<crate::api::model::GraceMode>,
     is_free_join: bool,
     dedicated: bool,
+    is_head: bool,
 ) -> StreamPlaybackOutcome {
     stream_response_with_provider_handle(
         fingerprint,
@@ -1252,7 +1265,7 @@ pub(crate) async fn stream_response(
         false,
         is_free_join,
         dedicated,
-        false,
+        is_head,
     )
     .await
 }
@@ -1281,6 +1294,7 @@ pub(super) async fn try_shared_stream_response_if_any(
     placeholder_identity: Option<tuliprox_session::SessionIdentity>,
     playback_id: Option<&str>,
     is_free_join: bool,
+    is_head: bool,
 ) -> Option<impl IntoResponse> {
     let subscriber_id =
         tuliprox_core::model::SharedSubscriberId::from_stream_uid(app_state.connection_manager.next_stream_uid());
@@ -1306,15 +1320,14 @@ pub(super) async fn try_shared_stream_response_if_any(
         Ok(Some(subscription)) => subscription,
         Ok(None) => return None,
         Err(reason) => {
-            app_state
-                .active_users
-                .release_unbound_session_reservation(
-                    &user.username,
-                    session_token,
-                    placeholder_transition_version,
-                    placeholder_transition_version.is_some(),
-                )
-                .await;
+            super::provider_acquire::release_unbound_unless_head_probe(
+                app_state,
+                &user.username,
+                session_token,
+                placeholder_transition_version,
+                is_head,
+            )
+            .await;
             return Some(stream_admission_rejected_response(reason.into(), &user.username));
         }
     };
@@ -1415,15 +1428,14 @@ pub(super) async fn try_shared_stream_response_if_any(
                 outcome
             }
             Err(error) => {
-                app_state
-                    .active_users
-                    .release_unbound_session_reservation(
-                        &user.username,
-                        session_token,
-                        placeholder_transition_version,
-                        placeholder_transition_version.is_some(),
-                    )
-                    .await;
+                super::provider_acquire::release_unbound_unless_head_probe(
+                    app_state,
+                    &user.username,
+                    session_token,
+                    placeholder_transition_version,
+                    is_head,
+                )
+                .await;
                 return Some(stream_admission_rejected_response(error, &user.username));
             }
         };

@@ -176,6 +176,7 @@ pub struct ForceStreamRequestContext<'a> {
     pub user: &'a ProxyUserCredentials,
     pub session_reservation_ttl_secs: u64,
     pub(crate) content_representation: crate::api::model::ProviderContentRepresentationMode,
+    pub is_head: bool,
 }
 
 /// Upper bound a media object (segment, init, key) waits. It stays well below a typical

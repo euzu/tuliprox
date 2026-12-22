@@ -1609,9 +1609,19 @@ fn add_stored_users(file_users: &mut Vec<TargetUserDto>, candidate: &[TargetUser
     changed
 }
 
-fn same_user_layout(file_users: &[TargetUserDto], users: &[TargetUser]) -> bool {
+/// Whether the users as written in the file are the loaded ones, in the same order.
+fn same_users(file_users: &[TargetUserDto], users: &[TargetUser]) -> bool {
+    let same = |raw: &str, loaded: &str| resolve_env_var(raw).trim() == loaded.trim();
     file_users.len() == users.len()
-        && file_users.iter().zip(users).all(|(file, user)| file.credentials.len() == user.credentials.len())
+        && file_users.iter().zip(users).all(|(file, user)| {
+            same(&file.target, &user.target)
+                && file.credentials.len() == user.credentials.len()
+                && file
+                    .credentials
+                    .iter()
+                    .zip(&user.credentials)
+                    .all(|(file, user)| same(&file.username, &user.username) && same(&file.password, &user.password))
+        })
 }
 
 // we have the option to store user in the config file or in the user_db
@@ -1694,7 +1704,7 @@ fn read_file_users_as_written(
 ) -> Result<ApiProxyConfigDto, TuliproxError> {
     let dto = read_api_proxy_file(api_proxy_file, false)?
         .ok_or_else(|| TuliproxError::ConfigApiProxy(format!("{api_proxy_file} is missing")))?;
-    if !same_user_layout(&dto.user, &loaded.user) {
+    if !same_users(&dto.user, &loaded.user) {
         return Err(TuliproxError::ConfigApiProxy(format!("{api_proxy_file} changed while its users were loaded")));
     }
     Ok(dto)
@@ -3147,6 +3157,22 @@ plans:
         let raw = super::read_api_proxy_file(&proxy_path.to_string_lossy(), false).expect("raw read").expect("found");
         assert_eq!(raw.server[0].host, "${env:TULIPROX_TEST_PROXY_HOST_41C7}");
         assert!(raw.user.is_empty(), "the users live in the db now: {:?}", raw.user);
+    }
+
+    #[tokio::test]
+    async fn a_user_replaced_in_the_file_after_the_read_is_not_removed() {
+        let dir = tempdir().expect("temp dir");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        let mut api_proxy = super::read_api_proxy_config(&app_config, true).await.expect("read").expect("found");
+        let edited = ALICE_YAML.replace("alice", "bob");
+        tokio::fs::write(&proxy_path, &edited).await.expect("edit api-proxy.yml");
+
+        api_proxy.use_user_db = true;
+        let mut errors = Vec::new();
+        super::migrate_api_user(&mut api_proxy, &app_config, &mut errors).await;
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml"), edited);
     }
 
     #[tokio::test]

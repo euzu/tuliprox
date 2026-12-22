@@ -663,6 +663,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
             session,
             stream_channel,
             crate::api::api_utils::ForceStreamRequestContext {
+                is_head: false,
                 req_headers: &req_headers,
                 input: &input,
                 user: &user,

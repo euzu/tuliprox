@@ -65,6 +65,7 @@ async fn http_provider_lease_smoke_test() {
                         &session,
                         channel,
                         ForceStreamRequestContext {
+                            is_head: false,
                             req_headers: &HeaderMap::new(),
                             input: &input,
                             user: &user,
@@ -123,6 +124,7 @@ async fn http_provider_lease_downstream_smoke_test() {
             &session,
             channel,
             ForceStreamRequestContext {
+                is_head: false,
                 req_headers: &HeaderMap::new(),
                 input: &state.input,
                 user: &user,

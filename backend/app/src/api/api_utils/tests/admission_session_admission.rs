@@ -111,6 +111,7 @@ async fn shared_admission_rejection_does_not_leak_meter_registration() {
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();

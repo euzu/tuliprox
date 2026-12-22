@@ -530,6 +530,7 @@ fn apply_account_source_patch(
             if input.username.as_deref() != Some(username.as_str())
                 || input.password.as_deref() != Some(password.as_str())
                 || exp_date_changed
+                || (input.account_disabled && !manually_disabled)
             {
                 input.username = Some(username.clone());
                 input.password = Some(password.clone());

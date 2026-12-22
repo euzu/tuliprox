@@ -6,7 +6,7 @@ use crate::{
         },
     },
     config_loader::auto_write_allowed,
-    model::ConfigInput,
+    model::{is_input_expired, ConfigInput},
     repository::{self, AliasExpDateSortOrder},
 };
 use shared::{
@@ -113,7 +113,7 @@ fn patch_runtime_accounts(
     app_state: &AppState,
     csv_path: &Path,
     renewed_account: Option<&Arc<str>>,
-    patch: impl Fn(&ConfigInput) -> SourcesYmlPatch,
+    patches: impl Fn(&ConfigInput) -> Vec<SourcesYmlPatch>,
 ) -> Result<bool, TuliproxError> {
     let before = app_state.app_config.sources.load_full();
     let patches: Vec<SourcesYmlPatch> = before
@@ -124,7 +124,7 @@ fn patch_runtime_accounts(
                 == Some(csv_path)
         })
         .filter(|input| renewed_account.is_none_or(|name| has_account(input, name)))
-        .map(|input| patch(input))
+        .flat_map(|input| patches(input))
         .collect();
     if patches.is_empty() {
         return Err(TuliproxError::ConfigInput(format!("No matching account of {} is loaded", csv_path.display())));
@@ -185,13 +185,15 @@ pub(crate) async fn csv_patch_batch_append(
         } else {
             base_url.to_string()
         };
-        return patch_runtime_accounts(app_state, csv_path, None, |input| SourcesYmlPatch::AddAlias {
-            input_name: Arc::clone(&input.name),
-            alias_name: Arc::from(alias_name),
-            base_url: url.clone(),
-            username: username.to_string(),
-            password: password.to_string(),
-            exp_date,
+        return patch_runtime_accounts(app_state, csv_path, None, |input| {
+            vec![SourcesYmlPatch::AddAlias {
+                input_name: Arc::clone(&input.name),
+                alias_name: Arc::from(alias_name),
+                base_url: url.clone(),
+                username: username.to_string(),
+                password: password.to_string(),
+                exp_date,
+            }]
         })
         .map(|_| ());
     }
@@ -229,11 +231,11 @@ pub(crate) async fn csv_patch_batch_update_exp_date(
 ) -> Result<(), TuliproxError> {
     if !may_write_csv(app_state, csv_path) {
         return patch_runtime_accounts(app_state, csv_path, Some(account_name), |input| {
-            SourcesYmlPatch::UpdatePanelAccountExpiry {
+            vec![SourcesYmlPatch::UpdatePanelAccountExpiry {
                 input_name: Arc::clone(&input.name),
                 account_name: Arc::clone(account_name),
                 exp_date,
-            }
+            }]
         })
         .map(|_| ());
     }
@@ -273,7 +275,7 @@ pub(crate) async fn csv_patch_batch_update_credentials(
     if !may_write_csv(app_state, csv_path) {
         return patch_runtime_accounts(app_state, csv_path, Some(account_name), |input| {
             let (username, password) = (new_username.to_string(), new_password.to_string());
-            if input.name == *account_name {
+            vec![if input.name == *account_name {
                 SourcesYmlPatch::UpdateRootCredentials {
                     input_name: Arc::clone(&input.name),
                     username,
@@ -288,7 +290,7 @@ pub(crate) async fn csv_patch_batch_update_credentials(
                     password,
                     exp_date,
                 }
-            }
+            }]
         })
         .map(|_| ());
     }
@@ -340,8 +342,16 @@ pub(crate) async fn csv_patch_batch_remove_expired(
     csv_path: &Path,
 ) -> Result<bool, TuliproxError> {
     if !may_write_csv(app_state, csv_path) {
-        return patch_runtime_accounts(app_state, csv_path, None, |input| SourcesYmlPatch::RemoveExpiredAliases {
-            input_name: Arc::clone(&input.name),
+        return patch_runtime_accounts(app_state, csv_path, None, |input| {
+            let mut patches = vec![SourcesYmlPatch::RemoveExpiredAliases { input_name: Arc::clone(&input.name) }];
+            // The root account cannot be removed, so an expired one is taken out of use.
+            if is_input_expired(input.exp_date) {
+                patches.push(SourcesYmlPatch::SetAccountDisabled {
+                    input_name: Arc::clone(&input.name),
+                    account_name: Arc::clone(&input.name),
+                });
+            }
+            patches
         });
     }
     let backup_dir = backup_dir(app_state);
@@ -357,9 +367,8 @@ pub(crate) async fn csv_patch_batch_sort_by_exp_date(
     order: AliasExpDateSortOrder,
 ) -> Result<bool, TuliproxError> {
     if !may_write_csv(app_state, csv_path) {
-        return patch_runtime_accounts(app_state, csv_path, None, |input| SourcesYmlPatch::SortAliases {
-            input_name: Arc::clone(&input.name),
-            order,
+        return patch_runtime_accounts(app_state, csv_path, None, |input| {
+            vec![SourcesYmlPatch::SortAliases { input_name: Arc::clone(&input.name), order }]
         });
     }
     let backup_dir = backup_dir(app_state);

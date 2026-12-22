@@ -1006,6 +1006,7 @@ async fn overlapping_vod_range_requests_return_correct_account_bytes() {
         &first_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &first_headers,
             input: &input,
             user: &user,
@@ -1028,6 +1029,7 @@ async fn overlapping_vod_range_requests_return_correct_account_bytes() {
         &second_session,
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &second_headers,
             input: &input,
             user: &user,

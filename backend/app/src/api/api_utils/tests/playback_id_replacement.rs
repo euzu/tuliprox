@@ -762,6 +762,7 @@ async fn assert_concurrent_replacement_during_open_blocks_stale_stream(user_max_
             None,
             false,
             false,
+            false,
         )
         .await
         .into_response()

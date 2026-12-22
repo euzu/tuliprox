@@ -642,6 +642,7 @@ async fn group_member_bind_rejects_stale_binding_generation_and_releases_member_
             None,
             false,
             false,
+            false,
         )
         .await
         .into_response()

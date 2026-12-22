@@ -344,6 +344,7 @@ pub(super) async fn hls_api_stream_leaked_relative(
         &session,
         stream_channel,
         crate::api::api_utils::ForceStreamRequestContext {
+            is_head: false,
             req_headers: &req_headers,
             input: &input,
             user: &user,

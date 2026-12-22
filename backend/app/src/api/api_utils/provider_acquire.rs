@@ -436,7 +436,7 @@ pub(crate) async fn resolve_target_shared_lookup_key(
 /// Releases the unbound reservation of a failed open. A HEAD probe without its
 /// own placeholder version would release an existing session unfenced, so it
 /// leaves the reservation alone: the probe opened nothing.
-async fn release_unbound_unless_head_probe(
+pub(super) async fn release_unbound_unless_head_probe(
     app_state: &Arc<AppState>,
     username: &str,
     session_token: &str,
@@ -591,6 +591,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 activation.placeholder_identity,
                 playback_id,
                 is_free_join,
+                is_head,
             )
             .await
             {
@@ -616,6 +617,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 activation.placeholder_identity,
                 playback_id,
                 is_free_join,
+                is_head,
             )
             .await
             {
@@ -665,6 +667,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             activation.placeholder_transition_version,
             activation.admission.is_reentry_suppressed(),
             fingerprint,
+            is_head,
         )
         .await;
         return StreamPlaybackOutcome::failure(response, FailureClass::Capacity);
@@ -761,6 +764,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 activation.placeholder_identity,
                 playback_id,
                 false,
+                is_head,
             )
             .await
             {
@@ -1024,6 +1028,8 @@ pub(crate) async fn stream_response_with_provider_handle(
     };
 
     if item_type == PlaylistItemType::Catchup {
+        // A HEAD probe without its own placeholder must not end the session it found.
+        let keep_session = is_head && placeholder_identity.is_none();
         if let Some(provider_stream) = stream_details.stream.take() {
             let probe_deadline = Duration::from_millis(app_state.hls.proxy.origin_manifest_timeout_ms().max(1));
             match probe_catchup_payload(provider_stream, probe_deadline).await {
@@ -1046,14 +1052,21 @@ pub(crate) async fn stream_response_with_provider_handle(
                             playback_id,
                             placeholder_identity,
                             bound_member: bound_member.as_ref(),
+                            keep_session,
                         })
                         .await,
                     );
                 }
                 Err(err) => {
                     error!("Failed to inspect catch-up payload: {err}");
-                    cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token)
-                        .await;
+                    cleanup_failed_detected_catchup_hls(
+                        app_state,
+                        &mut stream_details,
+                        &user.username,
+                        session_token,
+                        keep_session,
+                    )
+                    .await;
                     return StreamPlaybackOutcome::failure(
                         StatusCode::BAD_GATEWAY.into_response(),
                         FailureClass::Transport,
@@ -1624,22 +1637,15 @@ async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_
 /// Releases an unbound session reservation and produces the standard exhausted response,
 /// either suppressing reentry or returning the user connections exhausted custom video.
 pub(crate) async fn release_reservation_and_exhausted_response(
-    app_state: &AppState,
+    app_state: &Arc<AppState>,
     user: &ProxyUserCredentials,
     session_token: &str,
     placeholder_version: Option<u64>,
     is_reentry_suppressed: bool,
     fingerprint: &Fingerprint,
+    is_head: bool,
 ) -> axum::response::Response {
-    app_state
-        .active_users
-        .release_unbound_session_reservation(
-            &user.username,
-            session_token,
-            placeholder_version,
-            placeholder_version.is_some(),
-        )
-        .await;
+    release_unbound_unless_head_probe(app_state, &user.username, session_token, placeholder_version, is_head).await;
     if is_reentry_suppressed {
         reentry_suppressed_response()
     } else {
@@ -1796,6 +1802,7 @@ mod tests {
             crate::api::model::ConnectionKind::Normal,
             false,
             None,
+            false,
             false,
             false,
         )

@@ -629,6 +629,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                     session,
                     stream_channel,
                     crate::api::api_utils::ForceStreamRequestContext {
+                        is_head,
                         req_headers,
                         input: &input,
                         user: &user,
@@ -1624,6 +1625,7 @@ async fn m3u_api_catchup(
                 cand_pli.virtual_id,
             )
             .await;
+            app_state.active_users.rebind_identity(&user.username, &fingerprint, &identity).await;
         }
         last_response = Some(outcome.into_response());
     }

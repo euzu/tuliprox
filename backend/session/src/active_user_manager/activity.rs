@@ -366,6 +366,15 @@ impl ActiveUserManager {
         }
     }
 
+    /// Records the header id of an already resolved request again. Ending a
+    /// failed attempt drops the id with its last session, and the next attempt
+    /// of the same request needs it for later requests without the header.
+    pub async fn rebind_identity(&self, username: &str, fingerprint: &Fingerprint, identity: &ResolvedIdentity) {
+        if let ResolvedIdentity::Tp(id) = identity {
+            self.write_connections().await.insert_tp_binding(username, &fingerprint.key, id, current_time_secs());
+        }
+    }
+
     /// Peeks for HEAD requests and resolves otherwise.
     pub async fn request_identity(&self, username: &str, fingerprint: &Fingerprint, is_head: bool) -> ResolvedIdentity {
         if is_head {

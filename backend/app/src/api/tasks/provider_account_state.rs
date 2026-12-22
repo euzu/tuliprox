@@ -492,6 +492,53 @@ alias;user2;pass2;http://provider;1;\n";
     }
 
     #[tokio::test]
+    async fn disabled_auto_write_renews_a_banned_root_and_retires_an_expired_one(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, app, path) = fixture(true).await?;
+        disable_auto_write(&app);
+        let observation = banned();
+        app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
+        assert!(persist_observation(&app, &observation).await?);
+        assert!(app.app_config.sources.load().inputs[0].account_disabled);
+
+        // The panel renewed the account but kept its credentials.
+        let guard = app.app_config.file_locks.write_lock(&path).await;
+        let root: Arc<str> = Arc::from("root");
+        crate::api::internal_csv::csv_patch_batch_update_credentials(
+            &app,
+            &guard,
+            InputType::XtreamBatch,
+            &path,
+            &root,
+            "user",
+            "pass",
+            "user",
+            "pass",
+            None,
+        )
+        .await?;
+        assert!(!app.app_config.sources.load().inputs[0].account_disabled);
+
+        crate::api::internal_csv::csv_patch_batch_update_exp_date(
+            &app,
+            &guard,
+            InputType::XtreamBatch,
+            &path,
+            &root,
+            "user",
+            "pass",
+            1_000,
+        )
+        .await?;
+        assert!(
+            crate::api::internal_csv::csv_patch_batch_remove_expired(&app, &guard, InputType::XtreamBatch, &path)
+                .await?
+        );
+        assert!(app.app_config.sources.load().inputs[0].account_disabled);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queued_ban_does_not_override_same_credential_renewal() -> Result<(), Box<dyn std::error::Error>> {
         for batch in [false, true] {
             let (_dir, app, path) = fixture(batch).await?;

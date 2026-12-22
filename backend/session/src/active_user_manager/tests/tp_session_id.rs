@@ -176,6 +176,25 @@ async fn sealed_hls_tp_session_is_found_by_sealed_token_without_header() {
 }
 
 #[tokio::test]
+async fn rebind_identity_restores_the_header_id_a_failed_attempt_dropped() {
+    let manager = test_manager();
+    let user = test_user();
+    let addr = addr();
+    let identity = manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await;
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+
+    assert!(manager.terminate_session(USERNAME, MASTER_ONE).await);
+    let classic = ResolvedIdentity::Classic(CLASSIC_KEY.to_string());
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic);
+
+    manager.rebind_identity(USERNAME, &fingerprint(None), &classic).await;
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic);
+
+    manager.rebind_identity(USERNAME, &fingerprint(None), &identity).await;
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
 async fn gc_prunes_bindings_when_no_live_session_carries_the_id() {
     use shared::utils::current_time_secs;
     use std::sync::atomic::Ordering;
