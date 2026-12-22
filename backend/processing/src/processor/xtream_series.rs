@@ -971,15 +971,6 @@ pub async fn update_series_metadata<P: PluginHost>(
         }
     }
 
-    // Report whether TMDB and release date are present (regardless of whether we updated them this call).
-    if let Some(out) = tmdb_and_date_present_out {
-        let has_tmdb = properties.tmdb.is_some();
-        let has_date = properties.release_date.is_some();
-        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
-        let has_genre = !(resolve_missing_facts && has_resolve_tmdb) || properties.filled_genre().is_some();
-        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
-    }
-
     // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
     if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
         let title = playlist_title.map_or_else(|| properties.name.to_string(), ToString::to_string);
@@ -987,6 +978,15 @@ pub async fn update_series_metadata<P: PluginHost>(
         if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
             properties_updated = true;
         }
+    }
+
+    // Report whether TMDB and release date are present (regardless of whether we updated them this call).
+    if let Some(out) = tmdb_and_date_present_out {
+        let has_tmdb = properties.tmdb.is_some();
+        let has_date = properties.release_date.is_some();
+        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
+        let has_genre = !(resolve_missing_facts && has_resolve_tmdb) || properties.filled_genre().is_some();
+        out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
     }
 
     // 4. Probe Episodes (if enabled)

@@ -1729,13 +1729,10 @@ async fn playlist_page_dto(
                 .ok()
                 .flatten()
         } else {
-            match state.subsonic_users.disk_playlist(&header.id).await {
-                Some((found_owner, playlist)) if found_owner == owner && playlist.public => {
-                    let summary = playlist_summary(view, &playlist.entries);
-                    Some((crate::api::model::PlaylistHeaderInfo::from_playlist(&playlist), summary))
-                }
-                _ => None,
-            }
+            state.subsonic_users.public_playlist_of(owner, &header.id).await.map(|playlist| {
+                let summary = playlist_summary(view, &playlist.entries);
+                (crate::api::model::PlaylistHeaderInfo::from_playlist(&playlist), summary)
+            })
         }
     };
     Ok(fresh.map(|(header, summary)| playlist_dto_from_header(view, &header, owner, &summary, ctx)))

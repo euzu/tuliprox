@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Whether two records can describe the same title: a genre belongs to the `TMDB` id that supplied it.
-fn tmdb_ids_compatible(a: Option<u32>, b: Option<u32>) -> bool {
+pub fn tmdb_ids_compatible(a: Option<u32>, b: Option<u32>) -> bool {
     let (a, b) = (known_tmdb_id(a), known_tmdb_id(b));
     a.is_none() || b.is_none() || a == b
 }

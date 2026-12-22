@@ -596,18 +596,25 @@ pub(crate) fn user_album_list_page(
 /// list parsing.
 async fn album_list_items(req: &SubsonicRequest) -> SubsonicResult<Vec<(&MusicAlbum, Annotations)>> {
     own_read(req, |_| ()).await?;
-    let indices = match album_list_request(req)? {
-        AlbumListRequest::Index(query) => req.view.album_list(query),
-        AlbumListRequest::User(kind, folder_id, offset, size) => {
-            own_read(req, |data| user_album_list_page(&req.view, &req.index, data, kind, folder_id, offset, size).1)
-                .await?
-        }
+    let annotated = |data: &UserStateData, indices: Vec<usize>| {
+        indices
+            .into_iter()
+            .filter_map(|id| req.view.album_by_index(id))
+            .map(|album| (album, album_annotations(data, &req.index, album)))
+            .collect::<Vec<_>>()
     };
-    let albums: Vec<&MusicAlbum> = indices.iter().filter_map(|id| req.view.album_by_index(*id)).collect();
-    let ann =
-        own_read(req, |data| albums.iter().map(|album| album_annotations(data, &req.index, album)).collect::<Vec<_>>())
-            .await?;
-    Ok(albums.into_iter().zip(ann).collect())
+    match album_list_request(req)? {
+        AlbumListRequest::Index(query) => {
+            let indices = req.view.album_list(query);
+            own_read(req, |data| annotated(data, indices)).await
+        }
+        AlbumListRequest::User(kind, folder_id, offset, size) => {
+            own_read(req, |data| {
+                annotated(data, user_album_list_page(&req.view, &req.index, data, kind, folder_id, offset, size).1)
+            })
+            .await
+        }
+    }
 }
 
 pub async fn get_album_list(req: SubsonicRequest) -> SubsonicResult<Value> {

@@ -871,6 +871,14 @@ pub async fn update_vod_metadata<P: PluginHost>(
         }
     }
 
+    // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
+    if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
+        let item = metadata_hook_item(input, XtreamCluster::Video, &id, &display_title, existing_item.as_ref());
+        if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
+            properties_updated = true;
+        }
+    }
+
     // Report whether TMDB data is present (regardless of whether we updated it this call).
     if let Some(out) = tmdb_resolved_out {
         let has_tmdb = properties.tmdb.is_some();
@@ -878,14 +886,6 @@ pub async fn update_vod_metadata<P: PluginHost>(
         let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
         let has_genre = !(resolve_missing_facts && has_resolve_tmdb) || properties.filled_genre().is_some();
         out.store(has_tmdb && has_date && has_rating && has_genre, Ordering::Relaxed);
-    }
-
-    // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
-    if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
-        let item = metadata_hook_item(input, XtreamCluster::Video, &id, &display_title, existing_item.as_ref());
-        if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
-            properties_updated = true;
-        }
     }
 
     // 4. Probe (if enabled globally in config)

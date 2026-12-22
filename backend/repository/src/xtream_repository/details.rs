@@ -4,8 +4,8 @@ use log::error;
 use shared::{
     error::TuliproxError,
     model::{
-        known_tmdb_id, ClusterFlags, LiveStreamProperties, SeriesStreamProperties, StreamProperties,
-        VideoStreamProperties, XtreamCluster, XtreamPlaylistItem,
+        known_tmdb_id, tmdb_ids_compatible, ClusterFlags, LiveStreamProperties, SeriesStreamProperties,
+        StreamProperties, VideoStreamProperties, XtreamCluster, XtreamPlaylistItem,
     },
 };
 use std::{collections::HashMap, io, io::Error, path::Path, sync::Arc};
@@ -208,6 +208,7 @@ pub fn merge_preserved_stream_properties(
     match (new_stream_props, old_stream_props) {
         (StreamProperties::Video(v_new), StreamProperties::Video(v_old)) => {
             let mut changed = false;
+            let same_title = tmdb_ids_compatible(v_new.tmdb, v_old.tmdb);
 
             if preserve_info_details && v_old.details.is_some() && v_new.details != v_old.details {
                 v_new.details.clone_from(&v_old.details);
@@ -219,7 +220,7 @@ pub fn merge_preserved_stream_properties(
                 changed = true;
             }
 
-            if v_new.year.is_none() && v_old.year.is_some() {
+            if same_title && v_new.year.is_none() && v_old.year.is_some() {
                 v_new.year = v_old.year;
                 changed = true;
             }
@@ -228,6 +229,7 @@ pub fn merge_preserved_stream_properties(
         }
         (StreamProperties::Series(s_new), StreamProperties::Series(s_old)) => {
             let mut changed = false;
+            let same_title = tmdb_ids_compatible(s_new.tmdb, s_old.tmdb);
 
             if preserve_info_details && s_old.details.is_some() && s_new.details != s_old.details {
                 s_new.details.clone_from(&s_old.details);
@@ -239,7 +241,7 @@ pub fn merge_preserved_stream_properties(
                 changed = true;
             }
 
-            if s_new.release_date.is_none() && s_old.release_date.is_some() {
+            if same_title && s_new.release_date.is_none() && s_old.release_date.is_some() {
                 s_new.release_date.clone_from(&s_old.release_date);
                 changed = true;
             }
@@ -283,12 +285,15 @@ async fn persist_input_info(
                 })?;
             match tree.query(&provider_id) {
                 Ok(Some(mut pli)) => {
-                    // The provider info of a client request can lack the genre that TMDB supplied before.
+                    // The provider info of a client request can lack the TMDB id and the genre that TMDB
+                    // supplied before. The genre stays valid only together with the id it belongs to.
                     match (&mut props, pli.additional_properties.as_ref()) {
                         (StreamProperties::Video(new), Some(StreamProperties::Video(stored))) => {
+                            new.tmdb = known_tmdb_id(new.tmdb).or(known_tmdb_id(stored.tmdb));
                             new.fill_genre_from(stored);
                         }
                         (StreamProperties::Series(new), Some(StreamProperties::Series(stored))) => {
+                            new.tmdb = known_tmdb_id(new.tmdb).or(known_tmdb_id(stored.tmdb));
                             new.fill_genre_from(stored);
                         }
                         _ => {}
