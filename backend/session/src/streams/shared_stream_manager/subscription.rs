@@ -71,6 +71,10 @@ impl SharedStreamState {
         self
     }
 
+    /// Seconds a new viewer of this stream starts behind live.
+    #[must_use]
+    pub fn burst_secs(&self) -> u64 { self.burst_duration.as_secs() }
+
     pub(super) fn increment_pending_joins(&self) { self.pending_joins.fetch_add(1, Ordering::AcqRel); }
 
     pub(super) fn decrement_pending_joins(&self) { self.pending_joins.fetch_sub(1, Ordering::AcqRel); }

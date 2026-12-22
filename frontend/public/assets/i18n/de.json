@@ -400,7 +400,8 @@
       "SKIP_LIVE": "Wenn aktiviert, werden Live-TV-Sender dieser Eingangsquelle beim Xtream- oder Stalker-Einlesen übersprungen. Standardmäßig `false`.",
       "SKIP_VOD": "Wenn aktiviert, werden Video-on-Demand-Filme dieser Eingangsquelle beim Xtream- oder Stalker-Einlesen übersprungen. Standardmäßig `false`.",
       "SKIP_SERIES": "Wenn aktiviert, werden Fernsehserien und Episoden-Streams dieser Eingangsquelle beim Xtream- oder Stalker-Einlesen übersprungen. Standardmäßig `false`.",
-      "STALKER_BULK_EPG": "Aktiviert den Massenabruf von EPG-Daten für Live-Sender während der Wiedergabelisten-Aktualisierung. Standardmäßig `false`. Beschleunigt das Einlesen des EPGs auf unterstützten Stalker-Portalen."
+      "STALKER_BULK_EPG": "Aktiviert den Massenabruf von EPG-Daten für Live-Sender während der Wiedergabelisten-Aktualisierung. Standardmäßig `false`. Beschleunigt das Einlesen des EPGs auf unterstützten Stalker-Portalen.",
+      "SHARED_BURST_SECS": "Shared-Burst-Sekunden für geteilte Live-MPEG-TS-Streams dieses Inputs. Überschreibt den globalen Reverse-Proxy-Wert. Leer: globaler Wert. 0: gesamten Burst-Puffer senden. Gilt für neu gestartete Streams. Bei Streams von Failover-Gruppen hat ein Wert in den Failover-Gruppen-Einstellungen Vorrang."
     },
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
@@ -1033,7 +1034,8 @@
       "EPG_CONFLICT": "split: Kanäle mit gleichem Namen, aber unterschiedlichen EPG-IDs bleiben getrennte Gruppen (verschiedene Sendungen). ignore: Sie werden trotzdem zusammengeführt.",
       "NAME_STRIP_QUALITY": "Entfernt Qualitätsbegriffe wie HD, FHD oder 4K aus dem Namen des zusammengeführten Kanals.",
       "POLICY": "auto: Die Quelle mit dem besten Verlauf und der besten Bildqualität spielt zuerst. priority: Quellen spielen in der Reihenfolge der Liste.",
-      "ALLOW_PROVIDER_GRACE": "Wenn ein Provider keine freie Verbindung hat, darf ein Start dessen Kulanzverbindung nutzen. Ein Wechsel während der Wiedergabe tut dies nie."
+      "ALLOW_PROVIDER_GRACE": "Wenn ein Provider keine freie Verbindung hat, darf ein Start dessen Kulanzverbindung nutzen. Ein Wechsel während der Wiedergabe tut dies nie.",
+      "SHARED_BURST_SECS": "Shared-Burst-Sekunden für Streams von Failover-Gruppen: wie weit ein neuer Zuschauer eines laufenden geteilten Streams hinter Live startet und der Zielwert nach einem Quellenwechsel. Überschreibt den Wert des Inputs und den globalen Reverse-Proxy-Wert. Leer: geerbter Wert. 0: gesamten Burst-Puffer senden und nach einem Wechsel nicht kürzen. Gilt für neu gestartete Streams."
     },
     "CHANNEL_MATCH_NORMALIZE": {
       "STRIP_REGEX": "Regulärer Ausdruck, der vor dem Vergleich aus Namen entfernt wird, zum Beispiel \"^[A-Z]{2}:\\s*\" für Länderpräfixe wie \"DE: \".",

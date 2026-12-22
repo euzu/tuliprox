@@ -274,13 +274,30 @@ where the playlist continues with a discontinuity (see
 
 For MPEG-TS, the first member at stream start begins at once at its first keyframe and passes its start-up burst to
 the player. On a switch, Tuliprox holds the new member until the provider's start-up burst is over and splices it in
-so that the player is again about `reverse_proxy.stream.shared_burst_secs` (default `10`)
+so that the player is again about [`shared_burst_secs`](#shared_burst_secs) (default `10`)
 seconds behind live, counting the media the player still has buffered from the previous member. When the player still
 has enough buffered, the new member waits for a fresh keyframe, so the delay stays near `shared_burst_secs` also with
 long keyframe intervals. The delay behind live therefore does not grow with each switch. The hold lasts at most
 4 seconds, or half of `no_data_timeout_secs` when that is shorter. With `shared_burst_secs: 0` the new member starts at
 its first keyframe and passes its whole start-up burst on
 (see [Start-up burst of the provider](reverse-proxy.md#start-up-burst-of-the-provider)).
+
+### `shared_burst_secs`
+
+How many seconds behind live a new viewer of a running shared group stream starts, and the target a member switch
+aims for. It replaces the `shared_burst_secs` option of the input and `reverse_proxy.stream.shared_burst_secs` for
+streams of failover groups.
+
+**Default:** not set. The option of the input the stream starts with applies, then the global value
+(see [Shared Live Streams](reverse-proxy.md#shared-live-streams)). **Can be overridden per target.**
+
+`0` sends the whole burst buffer to a new viewer and starts a switch at the first keyframe. A running stream keeps its
+value until it ends.
+
+```yaml
+failover_groups:
+  shared_burst_secs: 15
+```
 
 ### `failover.enabled`
 
@@ -433,6 +450,7 @@ missing one uses the global value. In the Web UI each override offers "Global (*
 | `policy`               | [`policy`](#policy)                             |
 | `allow_provider_grace` | [`allow_provider_grace`](#allow_provider_grace) |
 | `failover`             | [`failover.enabled`](#failoverenabled)          |
+| `shared_burst_secs`    | [`shared_burst_secs`](#shared_burst_secs)       |
 
 `match_normalize`, `start`, the failover timing and `circuit` exist only globally: the pause state belongs to the
 member and is shared by all targets, and the timing describes your providers, not a target.

@@ -18,8 +18,9 @@ use crate::{
         RangeSlider, Select, TitledCard, ToolAction,
     },
     config_field, config_field_bool, config_field_child, config_field_optional, config_field_optional_hide,
-    edit_field_bool, edit_field_exp_date, edit_field_number_i16, edit_field_number_option_u32, edit_field_number_u16,
-    edit_field_number_u32, edit_field_text, edit_field_text_option, html_if,
+    edit_field_bool, edit_field_exp_date, edit_field_number_i16, edit_field_number_option_u32,
+    edit_field_number_option_u64, edit_field_number_u16, edit_field_number_u32, edit_field_text,
+    edit_field_text_option, html_if,
     i18n::{use_translation, YewI18n},
     utils::content_cluster_presentation,
 };
@@ -490,6 +491,15 @@ pub(super) fn InputOptionsForm(props: &InputOptionsFormProps) -> Html {
                 }
                 if props.kind.supports_container_extension_sampling() {
                     { container_extension_sampling_options(&state, &translate, props.allow_write) }
+                }
+            </TitledCard>
+            <TitledCard title={translate.t("LABEL.SHARE_LIVE_STREAMS")}>
+                if props.allow_write {
+                    { edit_field_number_option_u64!(state, translate.t("LABEL.SHARED_BURST_SECS"), shared_burst_secs, ConfigInputOptionsFormAction::SharedBurstSecs) }
+                } else {
+                    { config_field_child!(translate.t("LABEL.SHARED_BURST_SECS"), "CONFIG_INPUT_OPTIONS.SHARED_BURST_SECS", {
+                        html! { <span class="tp__form-field__value">{state.form.shared_burst_secs.map(|secs| secs.to_string()).unwrap_or_default()}</span> }
+                    }) }
                 }
             </TitledCard>
             <TitledCard title={translate.t(LABEL_METADATA)}>

@@ -4,7 +4,7 @@ use crate::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
                 config_view_context::ConfigViewContext,
-                use_emit_config_form,
+                number_field_u64_props, use_emit_config_form,
             },
             input::Input,
             number_input::NumberInput,
@@ -242,6 +242,28 @@ pub fn FailoverGroupsConfigView() -> Html {
         )
     };
 
+    let shared_burst_secs = {
+        const LABEL: &str = "LABEL.SHARED_BURST_SECS";
+        const FIELD_ID: &str = "FAILOVER_GROUPS_CONFIG.SHARED_BURST_SECS";
+        let value = config.shared_burst_secs;
+        if edit_mode {
+            let apply = Rc::clone(&update);
+            let props = number_field_u64_props(
+                Some(translate.t(LABEL)),
+                "shared_burst_secs",
+                FIELD_ID.to_string(),
+                value,
+                None,
+                true,
+                Callback::from(move |value: Option<u64>| apply(&|config| config.shared_burst_secs = value)),
+            );
+            html! { <div class="tp__form-field tp__form-field__number"><NumberInput ..props /></div> }
+        } else {
+            let shown = value.map(|secs| secs.to_string()).unwrap_or_default();
+            field(LABEL, FIELD_ID, html! { <span class="tp__form-field__value">{ shown }</span> })
+        }
+    };
+
     let start = config.start;
     let failover = config.failover;
     let circuit = config.circuit;
@@ -303,6 +325,7 @@ pub fn FailoverGroupsConfigView() -> Html {
                         failover.max_switches_window_secs, 86_400, |config, value| config.failover.max_switches_window_secs = value) }
                     { enum_select!("LABEL.FAILOVER_GROUPS_AUDIO_LANGUAGE", "FAILOVER_GROUP_RUNTIME_CONFIG.AUDIO_LANGUAGE",
                         RuntimeAudioLanguage, failover.audio_language, |config, value| config.failover.audio_language = value) }
+                    { shared_burst_secs }
                 </Card>
                 <Card class="tp__config-view__card">
                     <h1>{ translate.t(LABEL_CIRCUIT) }</h1>

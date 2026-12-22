@@ -227,6 +227,9 @@ pub struct ConfigInputOptionsDto {
     /// Opt-in sampling of the provider's playback answer for Stalker VOD container extensions.
     #[serde(default, skip_serializing_if = "ContainerExtensionSamplingDto::is_disabled")]
     pub container_extension_sampling: ContainerExtensionSamplingDto,
+    /// `reverse_proxy.stream.shared_burst_secs` for shared streams of this input; unset uses the global value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_burst_secs: Option<u64>,
 }
 
 impl Default for ConfigInputOptionsDto {
@@ -261,6 +264,7 @@ impl Default for ConfigInputOptionsDto {
             stalker_bulk_epg: false,
             default_container_extension: None,
             container_extension_sampling: ContainerExtensionSamplingDto::default(),
+            shared_burst_secs: None,
         }
     }
 }
@@ -294,6 +298,7 @@ impl ConfigInputOptionsDto {
             && !self.stalker_bulk_epg
             && self.default_container_extension.as_ref().is_none_or(|s| s.trim().is_empty())
             && self.container_extension_sampling.is_disabled()
+            && self.shared_burst_secs.is_none()
     }
 
     pub fn clean(&mut self) {
@@ -325,6 +330,7 @@ impl ConfigInputOptionsDto {
         self.stalker_bulk_epg = false;
         self.default_container_extension = None;
         self.container_extension_sampling.clean();
+        self.shared_burst_secs = None;
     }
 }
 

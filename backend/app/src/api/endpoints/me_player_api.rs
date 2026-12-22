@@ -3846,6 +3846,7 @@ mod tests {
             subscriber_id,
             Vec::new(),
             1,
+            shared::defaults::default_shared_burst_secs(),
             Some(tuliprox_session::ManagedProviderHandle::new(
                 Arc::clone(&env.app_state.active_provider),
                 owner_handle,

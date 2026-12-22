@@ -400,7 +400,8 @@
       "SKIP_LIVE": "Lorsque activé, ignore les chaînes de télévision en direct provenant de cette source d'entrée lors de l'ingestion Xtream ou Stalker. Par défaut : `false`.",
       "SKIP_VOD": "Lorsque activé, ignore les films VOD provenant de cette source d'entrée lors de l'ingestion Xtream ou Stalker. Par défaut : `false`.",
       "SKIP_SERIES": "Lorsque activé, ignore les séries télévisées et les flux d'épisodes provenant de cette source d'entrée lors de l'ingestion Xtream ou Stalker. Par défaut : `false`.",
-      "STALKER_BULK_EPG": "Active la récupération en masse des données du guide électronique des programmes (EPG) pour les chaînes en direct lors de l'actualisation de la playlist. Par défaut : `false`. Accélère l'ingestion EPG sur les portails Stalker pris en charge."
+      "STALKER_BULK_EPG": "Active la récupération en masse des données du guide électronique des programmes (EPG) pour les chaînes en direct lors de l'actualisation de la playlist. Par défaut : `false`. Accélère l'ingestion EPG sur les portails Stalker pris en charge.",
+      "SHARED_BURST_SECS": "Secondes de rafale partagée pour les flux MPEG-TS en direct partagés de cette entrée. Remplace la valeur globale du reverse proxy. Vide : valeur globale. 0 : envoyer tout le tampon de rafale. S'applique aux flux nouvellement démarrés. Pour les flux de groupes de basculement, une valeur dans les paramètres des groupes est prioritaire."
     },
     "CONFIG_TARGET": {
       "ENABLED": "Si désactivé, le traitement de cette sortie cible est ignoré.",
@@ -1040,7 +1041,8 @@
       "EPG_CONFLICT": "split : les chaînes portant le même nom mais ayant des identifiants EPG différents restent dans des groupes distincts (programmes différents). ignore : elles sont regroupées malgré tout.",
       "NAME_STRIP_QUALITY": "Supprime les mentions de qualité telles que HD, FHD ou 4K du nom de la chaîne regroupée.",
       "POLICY": "auto : la source offrant le meilleur historique et la meilleure qualité d'image est lue en premier. priority : les sources sont lues dans l'ordre de la liste.",
-      "ALLOW_PROVIDER_GRACE": "Lorsqu'un fournisseur n'a aucune connexion libre, un démarrage peut utiliser sa connexion de grâce. Un basculement en cours de lecture ne le fait jamais."
+      "ALLOW_PROVIDER_GRACE": "Lorsqu'un fournisseur n'a aucune connexion libre, un démarrage peut utiliser sa connexion de grâce. Un basculement en cours de lecture ne le fait jamais.",
+      "SHARED_BURST_SECS": "Secondes de rafale partagée pour les flux des groupes de basculement : retard sur le direct d'un nouveau spectateur d'un flux partagé en cours, et cible après un changement de source. Remplace la valeur de l'entrée et la valeur globale du reverse proxy. Vide : valeur héritée. 0 : envoyer tout le tampon de rafale et ne pas raccourcir après un changement. S'applique aux flux nouvellement démarrés."
     },
     "CHANNEL_MATCH_NORMALIZE": {
       "STRIP_REGEX": "Expression régulière supprimée des noms avant comparaison, par exemple \"^[A-Z]{2}:\\s*\" pour les préfixes de pays comme \"DE: \".",

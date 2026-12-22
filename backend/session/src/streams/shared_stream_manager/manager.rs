@@ -502,6 +502,7 @@ impl SharedStreamManager {
         subscriber_id: SubscriberId,
         headers: Vec<(String, String)>,
         buffer_size: usize,
+        burst_secs: u64,
         mut provider_handle: Option<ManagedProviderHandle>,
         pending_cleanup: PendingSharedSubscriberCleanup,
         user_priority: i8,
@@ -565,7 +566,7 @@ impl SharedStreamManager {
                         stream.shared_subscriber_idle_timeout_secs
                     }),
                 )
-                .with_burst_secs(config.shared_burst_secs());
+                .with_burst_secs(burst_secs);
         shared_state.subscriber_max_duration =
             config.sleep_timer_mins.filter(|mins| *mins > 0).map(|mins| Duration::from_secs(u64::from(mins) * 60));
         let shared_state = Arc::new(shared_state);

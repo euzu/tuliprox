@@ -757,6 +757,16 @@ Raise `shared_burst_secs` when the stream keeps buffering (bursty delivery, VPN)
 steady connection. At high bitrates the 12 MB ring may hold less than 10 s, then the viewer starts at the oldest
 buffered keyframe (raise `shared_burst_buffer_mb` if needed).
 
+The value can be overridden where only some providers need it. The first one that is set applies:
+
+1. `shared_burst_secs` of the [failover group settings](failover-groups-settings.md#shared_burst_secs), the target
+   override before `config.yml` (streams of failover groups only)
+2. `options.shared_burst_secs` of the [input](source.md) that delivers the stream; for a group this is the input of the
+   member the stream starts with
+3. `reverse_proxy.stream.shared_burst_secs`
+
+A running stream keeps the value it started with, also after a member switch.
+
 #### Start-up burst of the provider
 
 Many providers send 15-25 seconds of media within the first one or two seconds of a new connection and then continue

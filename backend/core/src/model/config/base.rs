@@ -1,9 +1,9 @@
 use crate::{
     model::{
-        macros, ConfigApi, HdHomeRunConfig, HdHomeRunFlags, IpCheckConfig, LibraryConfig, LogConfig, McpConfig,
-        MessagingConfig, MetadataUpdateConfig, NamedProxyConfig, PluginsConfig, ProxyAssignments, ProxyConfig,
-        ProxySelection, RecordingConfig, ReverseProxyConfig, ReverseProxyDisabledHeaderConfig, ScheduleConfig,
-        SourcesConfig, SubsonicConfig, VideoConfig, WebUiConfig,
+        macros, ConfigApi, ConfigInput, HdHomeRunConfig, HdHomeRunFlags, IpCheckConfig, LibraryConfig, LogConfig,
+        McpConfig, MessagingConfig, MetadataUpdateConfig, NamedProxyConfig, PluginsConfig, ProxyAssignments,
+        ProxyConfig, ProxySelection, RecordingConfig, ReverseProxyConfig, ReverseProxyDisabledHeaderConfig,
+        ScheduleConfig, SourcesConfig, SubsonicConfig, VideoConfig, WebUiConfig,
     },
     utils,
     utils::get_default_path_for_home,
@@ -387,6 +387,15 @@ impl Config {
             .map_or_else(shared::defaults::default_shared_burst_secs, |stream| stream.shared_burst_secs)
     }
 
+    /// The `shared_burst_secs` of a stream `input` delivers: the failover group value, then the
+    /// input option, then the global value.
+    #[must_use]
+    pub fn resolve_shared_burst_secs(&self, group: Option<u64>, input: &ConfigInput) -> u64 {
+        group
+            .or_else(|| input.options.as_ref().and_then(|options| options.shared_burst_secs))
+            .unwrap_or_else(|| self.shared_burst_secs())
+    }
+
     pub fn get_hls_wrap_media_playlist(&self) -> bool {
         self.reverse_proxy.as_ref().and_then(|r| r.stream.as_ref()).is_none_or(|s| s.hls_wrap_media_playlist)
     }
@@ -489,6 +498,7 @@ impl From<&ConfigDto> for Config {
 #[cfg(test)]
 mod tests {
     use super::{resolve_recording_directory, resolve_storage_directory, Config, NamedProxyConfig, ProxyConfig};
+    use crate::model::{ConfigInput, ConfigInputOptions};
     use shared::model::{ConfigDto, GeoIpUnavailablePolicy, RecordingConfigDto, VideoConfigDto};
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -710,6 +720,36 @@ mod tests {
         };
         let config_custom = Config::from(&custom);
         assert_eq!(config_custom.shared_burst_secs(), 15);
+    }
+
+    #[test]
+    fn shared_burst_secs_resolves_group_then_input_then_global() {
+        let config = Config::from(&ConfigDto {
+            reverse_proxy: Some(shared::model::ReverseProxyConfigDto {
+                stream: Some(shared::model::StreamConfigDto { shared_burst_secs: 15, ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let input = |shared_burst_secs| ConfigInput {
+            options: Some(ConfigInputOptions { shared_burst_secs, ..ConfigInputOptions::defaults().clone() }),
+            ..ConfigInput::default()
+        };
+        for (group, input_secs, expected) in [
+            (None, None, 15),
+            (None, Some(7), 7),
+            (None, Some(0), 0),
+            (Some(4), None, 4),
+            (Some(4), Some(7), 4),
+            (Some(0), Some(7), 0),
+        ] {
+            assert_eq!(
+                config.resolve_shared_burst_secs(group, &input(input_secs)),
+                expected,
+                "group {group:?}, input {input_secs:?}"
+            );
+        }
+        assert_eq!(config.resolve_shared_burst_secs(None, &ConfigInput::default()), 15, "input without options");
     }
 
     #[test]

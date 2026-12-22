@@ -426,6 +426,7 @@ generate_form_reducer!(
       StalkerBulkEpg => stalker_bulk_epg: bool,
       DefaultContainerExtension => default_container_extension: Option<String>,
       ContainerExtensionSampling => container_extension_sampling: shared::model::ContainerExtensionSamplingDto,
+      SharedBurstSecs => shared_burst_secs: Option<u64>,
     }
 );
 

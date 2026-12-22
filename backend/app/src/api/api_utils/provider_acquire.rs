@@ -782,7 +782,7 @@ pub(crate) async fn stream_response_with_provider_handle(
     let mut bound_member: Option<tuliprox_session::MemberBinding> = None;
 
     // A group started on an MPEG-TS member can fail over at runtime.
-    let (mut stream_details, input, stream_url, mut stream_channel, group_runtime) = match &source {
+    let (mut stream_details, input, stream_url, mut stream_channel, group_runtime, group_burst_secs) = match &source {
         PlaybackSource::Single { input, stream_url } => {
             let session_state = app_state.active_users.get_and_update_user_session(&user.username, session_token).await;
             // A replayed session URL stays owned by the session account, even when the pin below is cleared.
@@ -851,7 +851,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     );
                 }
             };
-            (details, Arc::clone(input), Arc::<str>::from(*stream_url), stream_channel, None)
+            (details, Arc::clone(input), Arc::<str>::from(*stream_url), stream_channel, None, None)
         }
         PlaybackSource::Group { group, mode, prefer } => {
             let playback = group_playback_settings(app_state, target);
@@ -1025,7 +1025,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             let runtime =
                 (playback.failover.enabled && payload == ProbedPayload::Ts && item_type == PlaylistItemType::Live)
                     .then(|| (Arc::clone(group), index, playback));
-            (details, input, url, channel, runtime)
+            (details, input, url, channel, runtime, playback.shared_burst_secs)
         }
     };
 
@@ -1239,6 +1239,8 @@ pub(crate) async fn stream_response_with_provider_handle(
             }
         }
         let has_group_runtime = group_runtime.is_some();
+        // Resolved once, so the member switches and the shared stream use the same value.
+        let burst_secs = app_state.app_config.config.load().resolve_shared_burst_secs(group_burst_secs, &input);
         let has_provider_stream = stream_details.stream.is_some() && stream_details.custom_reason.is_none();
         let group_driver = group_runtime.filter(|_| has_provider_stream).map(|(group, index, playback)| {
             GroupFailoverDriver::new(
@@ -1259,6 +1261,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     shared_key: is_stream_shared.then(|| Arc::from(shared_lookup_key.as_ref())),
                 }),
                 index,
+                burst_secs,
             )
         });
         // A shared producer fails over inside the stream it feeds; a direct response through its
@@ -1351,6 +1354,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     shared_subscriber_id,
                     shared_headers,
                     stream_options.buffer_size_for_cluster(buffer_cluster),
+                    burst_secs,
                     provider_handle,
                     pending_shared_cleanup,
                     connection_priority_for_kind(user, connection_kind),

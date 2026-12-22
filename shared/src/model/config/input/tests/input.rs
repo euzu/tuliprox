@@ -128,6 +128,19 @@ fn config_input_options_default_container_extension_is_unset_by_default() {
 }
 
 #[test]
+fn shared_burst_secs_option_round_trips_and_cleans() {
+    assert!(!serde_json::to_string(&ConfigInputOptionsDto::default()).expect("serializes").contains("shared_burst"));
+    let json = r#"{"shared_burst_secs":0}"#;
+    let mut dto: ConfigInputOptionsDto = serde_json::from_str(json).expect("parses");
+    assert_eq!(dto.shared_burst_secs, Some(0));
+    assert_eq!(serde_json::to_string(&dto).expect("serializes"), json);
+    assert!(!dto.is_empty(), "0 is a setting of its own");
+    dto.clean();
+    assert_eq!(dto.shared_burst_secs, None);
+    assert!(dto.is_empty());
+}
+
+#[test]
 fn config_input_options_serializes_shared_skip_names() {
     let dto = ConfigInputOptionsDto {
         skip_live: true,
