@@ -265,10 +265,10 @@ impl IfNoneMatch {
     }
 }
 
-/// Parses an `If-None-Match` header: `*` or a comma-separated list of entity tags
-/// (split only outside quotes), each parsed with [`parse_etag`].
+/// Splits an entity-tag list header on commas outside quotes. Each part keeps
+/// its surrounding whitespace; callers trim before parsing.
 #[must_use]
-pub fn parse_if_none_match(raw: &str) -> Option<IfNoneMatch> {
+pub fn split_etag_list(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut start = 0usize;
@@ -283,6 +283,14 @@ pub fn parse_if_none_match(raw: &str) -> Option<IfNoneMatch> {
         }
     }
     parts.push(&raw[start..]);
+    parts
+}
+
+/// Parses an `If-None-Match` header: `*` or a comma-separated list of entity tags
+/// (split only outside quotes), each parsed with [`parse_etag`].
+#[must_use]
+pub fn parse_if_none_match(raw: &str) -> Option<IfNoneMatch> {
+    let parts = split_etag_list(raw);
 
     let mut versions = Vec::new();
     for part in parts {

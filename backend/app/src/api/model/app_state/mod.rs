@@ -124,6 +124,8 @@ pub struct AppState {
     /// the main task share this cell, so the second caller awaits
     /// the first run instead of running the sequence again.
     pub(crate) shutdown_once: tokio::sync::OnceCell<()>,
+    /// Configuration epoch of the list fingerprints, shared by every request.
+    pub(crate) list_etag: crate::api::endpoints::list_etag::ListEtagState,
 }
 
 impl AppState {

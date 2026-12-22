@@ -9,6 +9,7 @@ pub(in crate::api) mod hls_api;
 mod hls_terminal_response;
 mod jobs_api;
 mod library_api;
+pub(in crate::api) mod list_etag;
 pub(in crate::api) mod log_ws_api;
 pub(in crate::api) mod m3u_api;
 mod maintenance_api;

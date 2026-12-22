@@ -349,6 +349,7 @@ fn build_test_app_state(
         failover_switch_registry: Arc::default(),
         plugins,
         shutdown_once: tokio::sync::OnceCell::new(),
+        list_etag: crate::api::endpoints::list_etag::ListEtagState::default(),
     })
 }
 

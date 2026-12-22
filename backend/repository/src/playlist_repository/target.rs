@@ -32,7 +32,7 @@ pub(crate) async fn read_target_publication(
 // reader observes only playlist publications, including the interval before the cache swap.
 pub(super) fn guide_publication_path(target_path: &Path) -> PathBuf { target_path.join(".guide-publication") }
 
-pub(crate) async fn observe_guide_publication(
+pub async fn observe_guide_publication(
     app: &AppConfig,
     target: &ConfigTarget,
 ) -> Result<utils::FileReadVersion, TuliproxError> {

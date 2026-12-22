@@ -28,6 +28,7 @@ use crate::{
                 m3u_catchup_epg_reference_from_session_token, user_allows_entry_filter, user_allows_entry_output,
                 HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
             },
+            list_etag::{self, ListRequest},
             recording_api::AppRecordingVisibility,
             xmltv_api::{get_empty_epg_response, get_epg_path_for_target_by_type, serve_local_epg, LocalGuideArchive},
         },
@@ -46,8 +47,9 @@ use crate::{
         ProxyUserCredentials,
     },
     repository::{
-        get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path, user_get_bouquet_filter,
-        user_get_category_order, xtream_get_item_for_stream_id, xtream_load_rewrite_playlist,
+        get_collection_path, get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path,
+        user_get_bouquet_filter, user_get_category_order, xtream_cluster_category_collection, xtream_get_file_path,
+        xtream_get_item_for_stream_id, xtream_get_storage_path, xtream_load_rewrite_playlist,
         xtream_read_playlist_categories, BPlusTreeQuery, GroupMember, VirtualIdRecord,
     },
     utils::{
@@ -2308,26 +2310,74 @@ pub(super) fn should_check_category_streams(
         || (cluster == XtreamCluster::Video && app_config.vod_catalogue_sources(target_name).hides_any())
 }
 
+/// The tag of one category list. Take it before the first read of the category file or the streams.
+///
+/// The video categories with an appended recording entry depend on recording state outside these files and get
+/// no tag.
+async fn category_list_etag(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    user: &ProxyUserCredentials,
+    request: &ListRequest<'_>,
+    (action, cluster): (&str, XtreamCluster),
+    category_id: Option<u32>,
+    check_streams: bool,
+) -> Option<String> {
+    if cluster == XtreamCluster::Video && recording_vod_applies(app_state, user, target) {
+        return None;
+    }
+    let storage = xtream_get_storage_path(&app_state.app_config.config.load(), &target.name)?;
+    let category_file = get_collection_path(&storage, xtream_cluster_category_collection(cluster));
+    let mut files = vec![category_file.clone()];
+    files.extend(list_etag::bouquet_files(&app_state.app_config, &user.username, TargetType::Xtream, cluster));
+    files.extend(list_etag::category_order_file(&app_state.app_config, &user.username, TargetType::Xtream));
+    if check_streams {
+        files.extend(list_etag::database_files(&xtream_get_file_path(&storage, cluster)));
+    }
+    let ctx = list_etag::ListFingerprint {
+        endpoint: "xtream-categories",
+        action,
+        target: &target.name,
+        username: &user.username,
+        password: &user.password,
+        category_id: category_id.filter(|id| *id > 0),
+        content_type: "",
+        output: "",
+        sampled_extensions: 0,
+    };
+    list_etag::fingerprint(request, &ctx, &files, &category_file).await
+}
+
+fn category_action_cluster(action: &str) -> Option<XtreamCluster> {
+    match action {
+        crate::model::XC_ACTION_GET_LIVE_CATEGORIES => Some(XtreamCluster::Live),
+        crate::model::XC_ACTION_GET_VOD_CATEGORIES => Some(XtreamCluster::Video),
+        crate::model::XC_ACTION_GET_SERIES_CATEGORIES => Some(XtreamCluster::Series),
+        _ => None,
+    }
+}
+
 async fn xtream_player_api_handle_content_action(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
     action: &str,
     category_id: Option<u32>,
     user: &ProxyUserCredentials,
+    request: &ListRequest<'_>,
 ) -> Option<impl IntoResponse> {
-    let cluster = match action {
-        crate::model::XC_ACTION_GET_LIVE_CATEGORIES => XtreamCluster::Live,
-        crate::model::XC_ACTION_GET_VOD_CATEGORIES => XtreamCluster::Video,
-        crate::model::XC_ACTION_GET_SERIES_CATEGORIES => XtreamCluster::Series,
-        // we dont handle this action
-        _ => return None,
-    };
+    // we dont handle other actions
+    let cluster = category_action_cluster(action)?;
     if !user.allows_cluster(cluster) {
         return Some(api_utils::empty_json_list_response().into_response());
     }
     let config = app_state.app_config.config.load();
     let target_name = target.name.as_str();
     let check_streams = should_check_category_streams(&app_state.app_config, target_name, cluster, user);
+    let etag =
+        category_list_etag(app_state, target, user, request, (action, cluster), category_id, check_streams).await;
+    if let Some(etag) = etag.as_deref().filter(|etag| request.is_unchanged(etag)) {
+        return Some(list_etag::not_modified_response(etag, Some("application/json"), None).into_response());
+    }
     let _category_view = if check_streams {
         let Some(storage) = crate::repository::xtream_get_storage_path(&config, target_name) else {
             return Some(api_utils::empty_json_list_response().into_response());
@@ -2415,7 +2465,11 @@ async fn xtream_player_api_handle_content_action(
     if categories.is_empty() {
         return Some(api_utils::empty_json_list_response().into_response());
     }
-    Some(axum::Json(categories).into_response())
+    let mut response = axum::Json(categories).into_response();
+    if let Some(current) = etag.as_deref() {
+        list_etag::insert_list_headers(response.headers_mut(), current);
+    }
+    Some(response)
 }
 
 /// Whether a provider category list contains the reserved recording category ID.
@@ -2702,11 +2756,22 @@ macro_rules! skip_flag_optional {
     };
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 async fn xtream_player_api(
     fingerprint: &Fingerprint,
     api_req: UserApiRequest,
     app_state: &Arc<AppState>,
+) -> impl IntoResponse + Send {
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, None);
+    xtream_player_api_inner(fingerprint, api_req, app_state, &request).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn xtream_player_api_inner(
+    fingerprint: &Fingerprint,
+    api_req: UserApiRequest,
+    app_state: &Arc<AppState>,
+    request: &ListRequest<'_>,
 ) -> impl IntoResponse + Send {
     api_req.log_sanitized("xtream_player_api");
     let auth_status = app_state.app_config.get_auth_error_status();
@@ -2790,7 +2855,7 @@ async fn xtream_player_api(
     let category_id = api_req.category_id.trim().parse::<u32>().ok();
     // Handle general content actions
     if let Some(response) =
-        xtream_player_api_handle_content_action(app_state, &target, action, category_id, &user).await
+        xtream_player_api_handle_content_action(app_state, &target, action, category_id, &user, request).await
     {
         return response.into_response();
     }
@@ -2823,6 +2888,76 @@ async fn xtream_player_api(
                 empty_base, documents,
             )));
         }
+    }
+
+    // Fingerprint before the playlist is opened. A live listing with VOD
+    // replay depends on the guide and the clock, video and series listings
+    // from the memory cache can change through metadata resolve without
+    // the publication lock, and a listing with recordings depends on
+    // recording state: all three get no tag.
+    let stream_cluster = match action {
+        crate::model::XC_ACTION_GET_LIVE_STREAMS if !skip_live => Some(XtreamCluster::Live),
+        crate::model::XC_ACTION_GET_VOD_STREAMS if !skip_vod => Some(XtreamCluster::Video),
+        crate::model::XC_ACTION_GET_SERIES if !skip_series => Some(XtreamCluster::Series),
+        _ => None,
+    };
+    let replay_listing = stream_cluster == Some(XtreamCluster::Live)
+        && target.vod_catchup_channels().is_some()
+        && user.allows_cluster(XtreamCluster::Video);
+    let memory_unfenced =
+        target.use_memory_cache && matches!(stream_cluster, Some(XtreamCluster::Video | XtreamCluster::Series));
+    let stream_etag = match stream_cluster {
+        _ if replay_listing || memory_unfenced || recordings_listed => None,
+        Some(cluster) => {
+            let observe_publication = cluster == XtreamCluster::Live && target.use_memory_cache;
+            let publication = if observe_publication {
+                tuliprox_repository::observe_guide_publication(&app_state.app_config, &target).await.ok()
+            } else {
+                None
+            };
+            if observe_publication && publication.is_none() {
+                None
+            } else {
+                let etag = match xtream_get_storage_path(&app_state.app_config.config.load(), &target.name) {
+                    Some(storage) => {
+                        let database = xtream_get_file_path(&storage, cluster);
+                        let mut files = list_etag::database_files(&database).to_vec();
+                        files.extend(list_etag::bouquet_files(
+                            &app_state.app_config,
+                            &user.username,
+                            TargetType::Xtream,
+                            cluster,
+                        ));
+                        let ctx = list_etag::ListFingerprint {
+                            endpoint: "xtream-streams",
+                            action,
+                            target: &target.name,
+                            username: &user.username,
+                            password: &user.password,
+                            category_id: category_id.filter(|id| *id > 0),
+                            content_type: &api_req.content_type,
+                            output: "",
+                            sampled_extensions: if cluster == XtreamCluster::Video {
+                                shared::utils::sampled_container_extensions_generation()
+                            } else {
+                                0
+                            },
+                        };
+                        list_etag::fingerprint(request, &ctx, &files, &database).await
+                    }
+                    None => None,
+                };
+                // A publication that started during the fingerprint voids the tag.
+                match (etag, publication.as_ref()) {
+                    (Some(_), Some(version)) if !version.is_current() => None,
+                    (tag, _) => tag,
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(etag) = stream_etag.as_deref().filter(|etag| request.is_unchanged(etag)) {
+        return list_etag::not_modified_response(etag, Some("application/json"), None).into_response();
     }
 
     let result = match action {
@@ -2867,13 +3002,20 @@ async fn xtream_player_api(
 
     match result {
         Some(result_iter) => match result_iter {
-            Ok(xtream_iter) => match recording_vod_documents {
-                Some(documents) => xtream_json_entries_response(xtream_create_content_stream(AppendRecordingVod::new(
-                    xtream_iter,
-                    documents,
-                ))),
-                None => xtream_json_entries_response(xtream_create_content_stream(xtream_iter)),
-            },
+            Ok(xtream_iter) => {
+                if let Some(documents) = recording_vod_documents {
+                    xtream_json_entries_response(xtream_create_content_stream(AppendRecordingVod::new(
+                        xtream_iter,
+                        documents,
+                    )))
+                } else {
+                    let mut response = xtream_json_entries_response(xtream_create_content_stream(xtream_iter));
+                    if let Some(current) = stream_etag.as_deref() {
+                        list_etag::insert_list_headers(response.headers_mut(), current);
+                    }
+                    response
+                }
+            }
             Err(err) => {
                 error!("Failed response for xtream target: {} action: {} error: {}", target.name, action, err);
                 account_info_response(&user, &target, app_state).await
@@ -2926,10 +3068,12 @@ where
 
 async fn xtream_player_api_get(
     fingerprint: Fingerprint,
+    headers: HeaderMap,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
 ) -> impl IntoResponse + Send {
-    xtream_player_api(&fingerprint, api_req, &app_state).await
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&headers));
+    xtream_player_api_inner(&fingerprint, api_req, &app_state, &request).await
 }
 
 async fn xtream_player_api_post(
@@ -2937,7 +3081,8 @@ async fn xtream_player_api_post(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     UserApiRequestQueryOrBody(api_req): UserApiRequestQueryOrBody,
 ) -> impl IntoResponse + Send {
-    xtream_player_api(&fingerprint, api_req, &app_state).await
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, None);
+    xtream_player_api_inner(&fingerprint, api_req, &app_state, &request).await
 }
 
 macro_rules! register_xtream_api {

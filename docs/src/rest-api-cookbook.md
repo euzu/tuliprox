@@ -613,6 +613,21 @@ Requirements:
   Append the path to the URL used for `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept.
   M3U playlist downloads (`get.php`, `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path`
   response header and `#EXTM3U` attribute `x-tuliprox-player-api="<path>"`.
+- Playlist lists support conditional requests. Keep the `ETag` of a `200` list answer and send it back as
+  `If-None-Match`; an unchanged list then answers `304 Not Modified` with no body. This applies to the M3U
+  download, the Xtream stream and category lists, and the broadcast guide (`xmltv.php`). See
+  [Conditional list downloads](./player-api.md#conditional-list-downloads-etag) for the lists that stay
+  without a tag. Download a list and re-check it unchanged:
+
+```bash
+curl -s -D - -o playlist.m3u \
+    "http://localhost:8901/get.php?username=alice&password=secret" | grep -i '^etag:'
+
+# Re-check with the tag from the first answer; an unchanged list answers 304 with an empty body:
+curl -s -D - -H 'If-None-Match: W/"..."' -o /dev/null \
+    "http://localhost:8901/get.php?username=alice&password=secret" | head -n 1
+```
+
 - The token bears the subject `api:<username>`. Permissions and `player_features` are evaluated dynamically from the live
   configuration on every request; changing a plan or user setting takes effect immediately without needing a new token.
 

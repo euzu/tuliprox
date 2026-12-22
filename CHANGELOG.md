@@ -8,6 +8,16 @@
 - **Mapper syntax errors carry a position.** The shared mapper parser now has a detailed variant that reports the
   line and column in the typed script text when one exists.
 
+- **Playlist lists answer `304 Not Modified` when nothing changed.** The M3U download (`get.php`), the Xtream
+  stream and category lists, and the broadcast guide (`xmltv.php`) now carry a weak `ETag` and
+  `Cache-Control: private, no-cache`. A client that sends the tag back in `If-None-Match` gets a `304` without a
+  body after authentication, instead of downloading the whole list again. The tag is a fingerprint of the files
+  the list is built from plus the live configuration, so a playlist update, a guide update, or a changed user,
+  password, bouquet, category order, or configuration answers `200` with a new tag. Lists whose content depends
+  on the clock or on outside state (live lists with VOD replay, VOD lists with recordings, the Xtream guide view,
+  and video or series lists served from the memory cache) keep answering as before without a tag. See
+  [Conditional list downloads](docs/src/player-api.md#conditional-list-downloads-etag).
+
 - **Provider expiry in the account info of a user.** With `exp_date_from_inputs: true` on a user, players show the
   earliest expiry of the inputs behind the user's target. The date never extends the user's own `exp_date`. The switch
   is also in the user form of the Web UI. See
