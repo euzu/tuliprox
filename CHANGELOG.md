@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Playlist lists answer `304 Not Modified` when nothing changed.** The M3U download (`get.php`), the Xtream
+  stream and category lists, and the broadcast guide (`xmltv.php`) now carry a weak `ETag` and
+  `Cache-Control: private, no-cache`. A client that sends the tag back in `If-None-Match` gets a `304` without a
+  body after authentication, instead of downloading the whole list again. The tag is a fingerprint of the files
+  the list is built from plus the live configuration, so a playlist update, a guide update, or a changed user,
+  password, bouquet, category order, or configuration answers `200` with a new tag. Lists whose content depends
+  on the clock or on outside state (live lists with VOD replay, VOD lists with recordings, the Xtream guide view,
+  and video or series lists served from the memory cache) keep answering as before without a tag. See
+  [Conditional list downloads](docs/src/player-api.md#conditional-list-downloads-etag).
+
 - **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
   stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of

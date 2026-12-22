@@ -597,6 +597,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
         failover_switch_registry: Arc::default(),
         plugins: crate::api::model::AppPlugins::default(),
         shutdown_once: tokio::sync::OnceCell::new(),
+        list_etag: crate::api::endpoints::list_etag::ListEtagState::default(),
     })
 }
 

@@ -1,3 +1,4 @@
+mod list_etag;
 mod vod_catchup;
 
 use super::{
@@ -2343,6 +2344,7 @@ async fn filtered_xtream_categories_keep_one_generation_during_replacement() {
             crate::model::XC_ACTION_GET_LIVE_CATEGORIES,
             None,
             &user,
+            &crate::api::endpoints::list_etag::ListRequest::new(&state.list_etag, &state.app_config, None),
         )
         .await
         .unwrap()
@@ -4113,6 +4115,7 @@ async fn fetch_live_categories(
         crate::model::XC_ACTION_GET_LIVE_CATEGORIES,
         category_id,
         user,
+        &crate::api::endpoints::list_etag::ListRequest::new(&state.list_etag, &state.app_config, None),
     )
     .await
     .expect("categories action response")

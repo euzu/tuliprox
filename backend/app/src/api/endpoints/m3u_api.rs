@@ -20,6 +20,7 @@ use crate::{
                 hls_custom_video_manifest_response, m3u_archive_epg_reference_ts, user_allows_entry_filter,
                 user_allows_entry_output, HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
             },
+            list_etag::{self, ListRequest},
             xtream_api::{ApiStreamContext, ApiStreamRequest},
         },
         model::{AppState, UserApiRequest, UserApiRequestQueryOrBody},
@@ -43,7 +44,7 @@ use shared::{
     error::TuliproxError,
     model::{
         CatchupProperties, ConnectFailureReason, FieldGetAccessor, PlaylistEntry, PlaylistItemType, StreamProperties,
-        TargetType, UserConnectionPermission, VirtualId,
+        TargetType, UserConnectionPermission, VirtualId, XtreamCluster,
     },
     utils::{concat_path, extract_extension_from_url, sanitize_sensitive_info},
 };
@@ -59,10 +60,48 @@ async fn m3u_api(
     target: Arc<ConfigTarget>,
     app_state: &AppState,
     content_type: &str,
+    request: &ListRequest<'_>,
 ) -> impl IntoResponse + Send {
     let _guard = app_state.app_config.file_locks.write_lock_str(&user.username).await;
 
     let player_api_path = crate::api::auth_middleware::player_api_path(&app_state.app_config.config.load(), &user);
+
+    // The fingerprint is taken before the first read of the playlist: a list
+    // changed after this point is answered with the old tag or not at all.
+    // A database left behind by a removed M3U output describes no list.
+    let target_path = target
+        .has_output(TargetType::M3u)
+        .then(|| crate::repository::get_target_storage_path(&app_state.app_config.config.load(), &target.name))
+        .flatten();
+    let etag = match target_path {
+        Some(target_path) => {
+            let database = crate::repository::m3u_get_file_path_for_db(&target_path);
+            let mut files = list_etag::database_files(&database).to_vec();
+            files.extend(list_etag::bouquet_files(
+                &app_state.app_config,
+                &user.username,
+                TargetType::M3u,
+                XtreamCluster::Live,
+            ));
+            let ctx = list_etag::ListFingerprint {
+                endpoint: "m3u",
+                action: "",
+                target: &target.name,
+                username: &user.username,
+                password: &user.password,
+                category_id: None,
+                content_type,
+                output: "",
+                sampled_extensions: 0,
+            };
+            list_etag::fingerprint(request, &ctx, &files, &database).await
+        }
+        None => None,
+    };
+    if let Some(etag) = etag.as_deref().filter(|etag| request.is_unchanged(etag)) {
+        return list_etag::not_modified_response(etag, Some("text/plain; charset=utf-8"), player_api_path.as_deref())
+            .into_response();
+    }
 
     match m3u_load_rewrite_playlist(&app_state.app_config, &target, &user, player_api_path.clone()).await {
         Ok(m3u_iter) => {
@@ -89,7 +128,12 @@ async fn m3u_api(
                 builder =
                     builder.header(axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"playlist.m3u\"");
             }
-            try_unwrap_body!(builder.body(axum::body::Body::from_stream(coalesce_byte_stream(content_stream))))
+            let mut response =
+                try_unwrap_body!(builder.body(axum::body::Body::from_stream(coalesce_byte_stream(content_stream))));
+            if let Some(etag) = etag.as_deref() {
+                list_etag::insert_list_headers(response.headers_mut(), etag);
+            }
+            response
         }
         Err(err) => {
             error!("{}", sanitize_sensitive_info(&err.to_string()));
@@ -124,15 +168,17 @@ fn m3u_api_stream_network_auth(
 
 async fn m3u_api_get(
     fingerprint: Fingerprint,
+    headers: axum::http::HeaderMap,
     axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
 ) -> impl IntoResponse + Send {
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&headers));
     let auth_status = app_state.app_config.get_auth_error_status();
     let (user, target) = match m3u_api_with_auth(&fingerprint, &app_state, &api_req) {
         Ok(ctx) => ctx,
         Err(e) => return e.into_player_response(auth_status),
     };
-    m3u_api(user, target, &app_state, &api_req.content_type).await.into_response()
+    m3u_api(user, target, &app_state, &api_req.content_type, &request).await.into_response()
 }
 
 async fn m3u_api_post(
@@ -140,12 +186,13 @@ async fn m3u_api_post(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     UserApiRequestQueryOrBody(api_req): UserApiRequestQueryOrBody,
 ) -> impl IntoResponse + Send {
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, None);
     let auth_status = app_state.app_config.get_auth_error_status();
     let (user, target) = match m3u_api_with_auth(&fingerprint, &app_state, &api_req) {
         Ok(ctx) => ctx,
         Err(e) => return e.into_player_response(auth_status),
     };
-    m3u_api(user, target, &app_state, &api_req.content_type).await.into_response()
+    m3u_api(user, target, &app_state, &api_req.content_type, &request).await.into_response()
 }
 
 fn effective_playback_extension<'a>(
@@ -2925,5 +2972,222 @@ mod tests {
         proxy.user[0].credentials = vec![Arc::new(updated_user)];
         env.app_state.app_config.api_proxy.store(Some(Arc::new(proxy)));
         assert_m3u_routes(&router, None, extm3u_base).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn m3u_list_answers_304_for_an_unchanged_playlist_and_200_after_a_change() {
+        use super::{m3u_api_get, m3u_api_post};
+        use crate::{
+            api::model::{create_test_app_state, UserApiRequestQueryOrBody},
+            auth::Fingerprint,
+            model::{
+                ApiProxyConfig, Config, ConfigInput, ConfigSource, ConfigTarget, M3uTargetOutput, SourcesConfig,
+                TargetOutput,
+            },
+            repository::BPlusTree,
+        };
+        use axum::{
+            http::{header, HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+        };
+        use shared::model::{
+            ApiProxyConfigDto, ApiProxyServerInfoDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyUserCredentialsDto,
+            TargetUserDto,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage_dir = dir.path().join("storage");
+        let user_config_dir = dir.path().join("user_config");
+        std::fs::create_dir_all(&storage_dir).expect("storage dir");
+        std::fs::create_dir_all(&user_config_dir).expect("user config dir");
+        let config = Config {
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            user_config_dir: Some(user_config_dir.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let dto = ApiProxyConfigDto {
+            server: vec![ApiProxyServerInfoDto {
+                name: "default".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: Some("8901".to_string()),
+                timezone: "UTC".to_string(),
+                message: "test".to_string(),
+                path: None,
+            }],
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    max_connections: 10,
+                    player_features: Some(PlayerFeaturesDto {
+                        recording: Some(PlayerRecordingLevel::None),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&dto);
+        for target_user in &mut api_proxy.user {
+            for credential in &mut target_user.credentials {
+                Arc::make_mut(credential).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        app_state.app_config.set_api_proxy(api_proxy).expect("api proxy");
+
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".to_string(),
+            options: None,
+            sort: None,
+            filter: shared::foundation::Filter::default().into(),
+            output: vec![TargetOutput::M3u(M3uTargetOutput {
+                filename: None,
+                include_type_in_url: false,
+                mask_redirect_url: false,
+                filter: None,
+            })],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::new(arc_swap::ArcSwapOption::new(None)),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: crate::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        let input = Arc::new(ConfigInput { id: 1, name: "strong".intern(), enabled: true, ..ConfigInput::default() });
+        let sources = SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            sources: vec![ConfigSource { inputs: vec![Arc::clone(&input.name)], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        };
+        app_state.app_config.sources.store(Arc::new(sources));
+
+        let target_path = crate::repository::get_target_storage_path(&app_state.app_config.config.load(), "main")
+            .expect("target path");
+        std::fs::create_dir_all(&target_path).expect("target dir");
+        let database = crate::repository::m3u_get_file_path_for_db(&target_path);
+        let write_db = |database: &std::path::Path, name: &str| {
+            let item = M3uPlaylistItem {
+                virtual_id: VirtualId::new(100),
+                provider_id: "100".intern(),
+                name: name.intern(),
+                chno: 0,
+                logo: "".intern(),
+                logo_small: "".intern(),
+                group: "Sports".intern(),
+                title: name.intern(),
+                parent_code: "".intern(),
+                audio_track: "".intern(),
+                time_shift: "".intern(),
+                rec: "".intern(),
+                url: "http://provider.example/live.ts".intern(),
+                epg_channel_id: None,
+                input_name: "strong".intern(),
+                item_type: PlaylistItemType::Live,
+                t_stream_url: "".intern(),
+                t_resource_url: None,
+                t_catchup_source: None,
+                t_catchup_mode: None,
+                source_ordinal: 0,
+                additional_properties: None,
+                input_stream_id: "100".intern(),
+                upstream_user_agent: None,
+                input_url: "".intern(),
+            };
+            let mut tree = BPlusTree::new();
+            tree.insert(item.virtual_id.get(), item);
+            std::fs::create_dir_all(database.parent().expect("storage dir")).expect("storage dir");
+            tree.store(database).expect("store m3u db");
+            let file = std::fs::File::options().write(true).open(database).expect("open for times");
+            let times = std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3600));
+            file.set_times(times).expect("set times");
+        };
+        write_db(&database, "Channel One");
+
+        let request = || UserApiRequest {
+            username: "alice".to_string(),
+            password: "pass".to_string(),
+            ..UserApiRequest::default()
+        };
+        let fingerprint =
+            || Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:5001".parse().expect("addr"));
+        let with_etag = |etag: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(etag) = etag {
+                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(etag).expect("etag header"));
+            }
+            headers
+        };
+
+        let first = m3u_api_get(
+            fingerprint(),
+            HeaderMap::new(),
+            axum::extract::Query(request()),
+            axum::extract::State(Arc::clone(&app_state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag =
+            first.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).expect("etag header").to_string();
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "{etag}");
+        let body = axum::body::to_bytes(first.into_body(), usize::MAX).await.expect("body");
+        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
+        assert!(body.contains("#EXTM3U"), "{body}");
+        assert!(body.contains("Channel One"), "{body}");
+
+        let second = m3u_api_get(
+            fingerprint(),
+            with_etag(Some(&etag)),
+            axum::extract::Query(request()),
+            axum::extract::State(Arc::clone(&app_state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(second.headers().get(header::ETAG).and_then(|value| value.to_str().ok()), Some(etag.as_str()));
+        assert_eq!(
+            second.headers().get(header::CACHE_CONTROL).and_then(|value| value.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let empty = axum::body::to_bytes(second.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(empty.len(), 0);
+
+        let posted = m3u_api_post(
+            fingerprint(),
+            axum::extract::State(Arc::clone(&app_state)),
+            UserApiRequestQueryOrBody(request()),
+        )
+        .await
+        .into_response();
+        assert_eq!(posted.status(), StatusCode::OK);
+
+        write_db(&database, "Channel Two");
+        let changed = m3u_api_get(
+            fingerprint(),
+            with_etag(Some(&etag)),
+            axum::extract::Query(request()),
+            axum::extract::State(Arc::clone(&app_state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let new_etag =
+            changed.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).expect("etag header").to_string();
+        assert_ne!(new_etag, etag);
+        let body = axum::body::to_bytes(changed.into_body(), usize::MAX).await.expect("body");
+        assert!(String::from_utf8(body.to_vec()).expect("utf8 body").contains("Channel Two"));
     }
 }

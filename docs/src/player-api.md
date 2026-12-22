@@ -394,6 +394,53 @@ append `player_api_path` without a trailing slash (for `/`, append nothing). For
 `https://proxy.example.com/ui/auth/token`; behind a reverse proxy prefix,
 `https://host/tuliprox/get.php?...` yields `https://host/tuliprox/ui/auth/token`.
 
+#### Conditional list downloads (ETag)
+
+The playlist lists support conditional requests. A `200` answer carries a weak `ETag` (for example
+`ETag: W/"9f2c..."`) and `Cache-Control: private, no-cache`. Send the tag back unchanged:
+
+```http
+GET /get.php?username=alice&password=secret HTTP/1.1
+Host: proxy.example.com
+If-None-Match: W/"9f2c..."
+```
+
+When the list did not change, the server answers `304 Not Modified` with no body and the same `ETag`,
+`Cache-Control`, and (for M3U downloads) `X-Tuliprox-Player-Api-Path` headers. The check runs after
+authentication, network access, and permission checks, so a wrong password never gets a `304`. Only `GET`
+and `HEAD` can be answered with `304`; `POST` always downloads the list. `If-None-Match` accepts a list of
+tags, `*`, and weak or strong form; the comparison is weak.
+
+Covered lists:
+
+- M3U downloads (`get.php`, `apiget`, `m3u`);
+- Xtream `get_live_streams`, `get_vod_streams`, `get_series` and their category lists
+  (`get_live_categories`, `get_vod_categories`, `get_series_categories`);
+- the broadcast guide in `xmltv.php` (the M3U view, including `output=m3u`).
+
+The tag is a fingerprint of everything the list is built from: the playlist and guide database files
+(with their sorted index and write-ahead log), the category files, the user's bouquet and category order
+files, the target, user name, password, and body-changing parameters (`category_id`, `type`, `output`),
+plus the live configuration. A playlist update, a guide update, a changed bouquet or category order, a
+changed user or password, or a configuration change all produce a new tag. Every process start also
+invalidates all tags, so after a restart each client downloads its lists once more. A list read from a
+file that changed less than two seconds ago gets no tag on that answer.
+
+Not covered, because the body depends on the clock or on state outside the listed files. These answer
+without an `ETag`, exactly as before:
+
+- live lists with VOD replay (`get_live_streams` on a target with VOD catch-up channels);
+- VOD lists and VOD categories when recordings are listed for the user;
+- video and series lists of a target with `use_memory_cache: true` when they are served from RAM
+  (metadata resolve can change them without a playlist publication);
+- the Xtream guide view of `xmltv.php` (replay flags depend on the current time);
+- error answers, empty fallback answers, and `204`.
+
+One accepted shortcut: logo and icon links are classified through DNS (public links stay direct, private
+links are proxied). A changed DNS answer alone does not change the tag; the link is renewed with the next
+playlist update or restart. The tag is weak because the same list may be compressed or rewired by a
+reverse proxy.
+
 ### Feature capabilities
 
 Start every client with `GET /api/v1/me/capabilities` and derive the UI from the answer. Do not hard-code a plan.

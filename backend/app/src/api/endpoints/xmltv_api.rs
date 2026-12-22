@@ -5,6 +5,7 @@ use crate::{
             get_user_target_by_credentials, internal_server_error, resource_response,
             stream_json_or_bin_response_try_stream, try_unwrap_body, ResourceFetchPolicy,
         },
+        endpoints::list_etag::{self, ListRequest},
         model::{AppState, UserApiRequest, UserApiRequestQueryOrBody},
         static_headers::CT_XML,
     },
@@ -12,9 +13,9 @@ use crate::{
     model::{xtream_mapping_option_from_target_options, Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
     repository::{
         epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
-        get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
-        xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistIteratorReader, VodChannelArchive,
-        XtreamGuideMovies, XML_PREAMBLE,
+        get_target_storage_path, m3u_get_epg_file_path_for_target, m3u_get_file_path_for_db, open_playlist_reader,
+        storage_const, xtream_get_epg_file_path_for_target, xtream_get_file_path, xtream_get_storage_path,
+        PlaylistIteratorReader, VodChannelArchive, XtreamGuideMovies, XML_PREAMBLE,
     },
     utils,
     utils::{
@@ -33,7 +34,8 @@ use shared::{
     error::TuliproxError,
     model::{
         ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
-        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
+        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamCluster,
+        XtreamMappingFlags,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -375,6 +377,7 @@ async fn serve_epg(
     user: &ProxyUserCredentials,
     target: &Arc<ConfigTarget>,
     visibility_output: TargetType,
+    etag: Option<String>,
 ) -> axum::response::Response {
     if !file_exists_async(epg_path).await {
         return get_empty_epg_response();
@@ -457,9 +460,13 @@ async fn serve_epg(
     });
 
     let body_stream = ReaderStream::new(rx);
-    try_unwrap_body!(axum::response::Response::builder()
+    let mut response = try_unwrap_body!(axum::response::Response::builder()
         .header(axum::http::header::CONTENT_TYPE, mime::TEXT_XML.to_string())
-        .body(axum::body::Body::from_stream(coalesce_byte_stream(body_stream))))
+        .body(axum::body::Body::from_stream(coalesce_byte_stream(body_stream))));
+    if let Some(etag) = etag.as_deref() {
+        list_etag::insert_list_headers(response.headers_mut(), etag);
+    }
+    response
 }
 
 fn format_xmltv_time(ts: i64) -> String {
@@ -925,6 +932,7 @@ async fn xmltv_api(
     api_req: UserApiRequest,
     requested_output: Option<TargetType>,
     app_state: &Arc<AppState>,
+    request: &ListRequest<'_>,
 ) -> impl IntoResponse + Send {
     api_req.log_sanitized("xmltv_api");
     let auth_status = app_state.app_config.get_auth_error_status();
@@ -951,16 +959,66 @@ async fn xmltv_api(
     // Keep the Xtream-first content filter for legacy requests with no selected view.
     let visibility_output =
         if selected_output.is_none() && target.has_output(TargetType::Xtream) { TargetType::Xtream } else { output };
-    serve_epg(app_state, output, &epg_path, &user, &target, visibility_output).await
+
+    // Fingerprint before the guide is read. The Xtream view carries replay
+    // flags that depend on the clock and gets no tag; the broadcast view is
+    // a plain function of the guide and, with a content filter, of the
+    // playlist files that decide channel visibility.
+    let etag = if output == TargetType::M3u {
+        let mut files = list_etag::database_files(&epg_path).to_vec();
+        if user.t_filter.is_some() {
+            match visibility_output {
+                TargetType::M3u => {
+                    if let Some(target_path) = get_target_storage_path(config, &target.name) {
+                        let database = m3u_get_file_path_for_db(&target_path);
+                        files.extend(list_etag::database_files(&database));
+                    }
+                }
+                TargetType::Xtream => {
+                    if let Some(storage) = xtream_get_storage_path(config, &target.name) {
+                        for cluster in [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series] {
+                            let database = xtream_get_file_path(&storage, cluster);
+                            files.extend(list_etag::database_files(&database));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = list_etag::ListFingerprint {
+            endpoint: "xmltv",
+            action: "",
+            target: &target.name,
+            username: &user.username,
+            password: &user.password,
+            category_id: None,
+            content_type: &api_req.content_type,
+            output: match visibility_output {
+                TargetType::M3u => "m3u",
+                TargetType::Xtream => "xtream",
+                _ => "",
+            },
+            sampled_extensions: 0,
+        };
+        list_etag::fingerprint(request, &ctx, &files, &epg_path).await
+    } else {
+        None
+    };
+    if let Some(etag) = etag.as_deref().filter(|etag| request.is_unchanged(etag)) {
+        return list_etag::not_modified_response(etag, Some("text/xml"), None).into_response();
+    }
+    serve_epg(app_state, output, &epg_path, &user, &target, visibility_output, etag).await
 }
 
 async fn xmltv_api_get(
     fingerprint: Fingerprint,
+    headers: axum::http::HeaderMap,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
 ) -> impl IntoResponse + Send {
-    xmltv_api(&fingerprint, api_req, requested_xmltv_output(query.as_deref()), &app_state).await
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&headers));
+    xmltv_api(&fingerprint, api_req, requested_xmltv_output(query.as_deref()), &app_state, &request).await
 }
 
 async fn xmltv_api_post(
@@ -969,7 +1027,8 @@ async fn xmltv_api_post(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     UserApiRequestQueryOrBody(api_req): UserApiRequestQueryOrBody,
 ) -> impl IntoResponse + Send {
-    xmltv_api(&fingerprint, api_req, requested_xmltv_output(query.as_deref()), &app_state).await
+    let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, None);
+    xmltv_api(&fingerprint, api_req, requested_xmltv_output(query.as_deref()), &app_state, &request).await
 }
 
 async fn epg_api_resource(
@@ -1169,6 +1228,7 @@ mod tests {
         for channel in channels {
             tree.insert(Arc::clone(&channel.id), channel);
         }
+        std::fs::create_dir_all(path.parent().expect("storage dir")).expect("storage dir");
         tree.store(path).expect("test EPG DB should be written");
     }
 
@@ -1185,8 +1245,16 @@ mod tests {
         epg_path: &std::path::Path,
         target: &Arc<ConfigTarget>,
     ) -> axum::response::Response {
-        serve_epg(app_state, TargetType::Xtream, epg_path, &ProxyUserCredentials::default(), target, TargetType::Xtream)
-            .await
+        serve_epg(
+            app_state,
+            TargetType::Xtream,
+            epg_path,
+            &ProxyUserCredentials::default(),
+            target,
+            TargetType::Xtream,
+            None,
+        )
+        .await
     }
 
     async fn response_body_text(response: axum::response::Response) -> String {
@@ -2636,5 +2704,181 @@ mod tests {
         assert_eq!(json["epg_listings"][0]["epg_id"], "ch");
         assert_eq!(json["epg_listings"][0]["now_playing"], 1);
         assert_eq!(json["epg_listings"][0]["has_archive"], 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn broadcast_guide_answers_304_and_the_xtream_guide_gets_no_tag() {
+        use super::{xmltv_api, ListRequest};
+        use crate::{
+            api::model::UserApiRequest,
+            auth::Fingerprint,
+            model::{ApiProxyConfig, ConfigInput, ConfigSource, SourcesConfig},
+            repository::{
+                m3u_get_epg_file_path_for_target, xtream_get_epg_file_path_for_target, xtream_get_storage_path,
+            },
+        };
+        use axum::{
+            http::{header, HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+        };
+        use shared::model::{
+            ApiProxyConfigDto, ApiProxyServerInfoDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyUserCredentialsDto,
+            TargetUserDto,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().join("storage");
+        let user_config_dir = dir.path().join("user_config");
+        std::fs::create_dir_all(&storage_dir).expect("storage dir");
+        std::fs::create_dir_all(&user_config_dir).expect("user config dir");
+        let config = Config {
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            user_config_dir: Some(user_config_dir.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let dto = ApiProxyConfigDto {
+            server: vec![ApiProxyServerInfoDto {
+                name: "default".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: Some("8901".to_string()),
+                timezone: "UTC".to_string(),
+                message: "test".to_string(),
+                path: None,
+            }],
+            user: vec![TargetUserDto {
+                target: "mixed-target".to_string(),
+                credentials: vec![ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    max_connections: 10,
+                    player_features: Some(PlayerFeaturesDto {
+                        recording: Some(PlayerRecordingLevel::None),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&dto);
+        for target_user in &mut api_proxy.user {
+            for credential in &mut target_user.credentials {
+                Arc::make_mut(credential).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        app_state.app_config.set_api_proxy(api_proxy).expect("api proxy");
+
+        let target = Arc::new(test_target_with_xtream_and_m3u());
+        let input = Arc::new(ConfigInput { id: 1, name: "strong".intern(), enabled: true, ..ConfigInput::default() });
+        let sources = SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            sources: vec![ConfigSource { inputs: vec![Arc::clone(&input.name)], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        };
+        app_state.app_config.sources.store(Arc::new(sources));
+
+        let backdate = |path: &std::path::Path| {
+            let file = std::fs::File::options().write(true).open(path).expect("open for times");
+            let times = std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3600));
+            file.set_times(times).expect("set times");
+        };
+        let channel = |title: &str| EpgChannel {
+            id: "one.tv".intern(),
+            title: Some("One TV".intern()),
+            icon: None,
+            programmes: vec![EpgProgramme::new_all(100, 200, "one.tv".intern(), Some(title.intern()), None, None)],
+        };
+
+        let target_path = crate::repository::get_target_storage_path(&app_state.app_config.config.load(), &target.name)
+            .expect("target path");
+        std::fs::create_dir_all(&target_path).expect("target dir");
+        let m3u_guide = m3u_get_epg_file_path_for_target(&target_path);
+        write_test_epg_db(&m3u_guide, channel("Morning News"));
+        backdate(&m3u_guide);
+        let xtream_storage =
+            xtream_get_storage_path(&app_state.app_config.config.load(), &target.name).expect("xtream storage");
+        std::fs::create_dir_all(&xtream_storage).expect("xtream storage dir");
+        let xtream_guide = xtream_get_epg_file_path_for_target(&xtream_storage);
+        write_test_epg_db(&xtream_guide, channel("Morning News"));
+        backdate(&xtream_guide);
+
+        let fingerprint =
+            || Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:5001".parse().expect("addr"));
+        let request = || UserApiRequest {
+            username: "alice".to_string(),
+            password: "pass".to_string(),
+            ..UserApiRequest::default()
+        };
+        let with_etag = |etag: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(etag) = etag {
+                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(etag).expect("etag header"));
+            }
+            headers
+        };
+
+        let first = xmltv_api(
+            &fingerprint(),
+            request(),
+            Some(TargetType::M3u),
+            &app_state,
+            &ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&HeaderMap::new())),
+        )
+        .await
+        .into_response();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag =
+            first.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).expect("etag header").to_string();
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "{etag}");
+        let body = axum::body::to_bytes(first.into_body(), usize::MAX).await.expect("body");
+        assert!(String::from_utf8(body.to_vec()).expect("utf8 body").contains("Morning News"));
+
+        let second = xmltv_api(
+            &fingerprint(),
+            request(),
+            Some(TargetType::M3u),
+            &app_state,
+            &ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&with_etag(Some(&etag)))),
+        )
+        .await
+        .into_response();
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+        let empty = axum::body::to_bytes(second.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(empty.len(), 0);
+
+        write_test_epg_db(&m3u_guide, channel("Evening News"));
+        backdate(&m3u_guide);
+        let changed = xmltv_api(
+            &fingerprint(),
+            request(),
+            Some(TargetType::M3u),
+            &app_state,
+            &ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&with_etag(Some(&etag)))),
+        )
+        .await
+        .into_response();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let new_etag =
+            changed.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).expect("etag header").to_string();
+        assert_ne!(new_etag, etag);
+        let body = axum::body::to_bytes(changed.into_body(), usize::MAX).await.expect("body");
+        assert!(String::from_utf8(body.to_vec()).expect("utf8 body").contains("Evening News"));
+
+        let xtream_view = xmltv_api(
+            &fingerprint(),
+            request(),
+            Some(TargetType::Xtream),
+            &app_state,
+            &ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&HeaderMap::new())),
+        )
+        .await
+        .into_response();
+        assert_eq!(xtream_view.status(), StatusCode::OK);
+        assert_eq!(xtream_view.headers().get(header::ETAG), None);
     }
 }
