@@ -70,7 +70,10 @@ async fn live_timeout_keeps_the_transfer_cause_without_claiming_the_window_expir
     })
     .await?;
     let script = counting_ffmpeg(dir.path(), &dir.path().join("spawns.log"));
-    std::fs::write(&script, "#!/bin/sh\necho 'Error opening input files: Operation timed out' >&2\nexit 1\n")?;
+    crate::recording::write_test_script(
+        &script,
+        "#!/bin/sh\necho 'Error opening input files: Operation timed out' >&2\nexit 1\n",
+    );
     let stub = StubCapacity::with_room();
     let capacity: Arc<dyn RecordingCapacityPort> = Arc::clone(&stub) as Arc<dyn RecordingCapacityPort>;
     ensure_recording_worker_running(
@@ -360,7 +363,7 @@ async fn execution_failure_emits_recording_finished_failed_event_exactly_once() 
     })
     .await?;
     let script = counting_ffmpeg(dir.path(), &dir.path().join("spawns.log"));
-    std::fs::write(&script, "#!/bin/sh\nexit 1\n")?;
+    crate::recording::write_test_script(&script, "#!/bin/sh\nexit 1\n");
     let stub = StubCapacity::with_room();
     let capacity: Arc<dyn RecordingCapacityPort> = stub;
     let events = FinishedEventsSink::default();
@@ -404,10 +407,10 @@ async fn normal_completion_emits_recording_finished_completed_event_exactly_once
     })
     .await?;
     let script = counting_ffmpeg(dir.path(), &dir.path().join("spawns.log"));
-    std::fs::write(
+    crate::recording::write_test_script(
         &script,
         "#!/bin/sh\nfor arg in \"$@\"; do output=\"$arg\"; done\nprintf recorded > \"$output\"\nexit 0\n",
-    )?;
+    );
     let stub = StubCapacity::with_room();
     let capacity: Arc<dyn RecordingCapacityPort> = stub;
     let events = FinishedEventsSink::default();
