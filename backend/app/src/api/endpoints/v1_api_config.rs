@@ -39,7 +39,9 @@ use shared::{
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-fn file_revision_from_bytes(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
+pub(in crate::api::endpoints) fn file_revision_from_bytes(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
 
 /// Target-bouquet file updates derived from a sources configuration change.
 struct BouquetMutationBatch {

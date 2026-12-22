@@ -1081,6 +1081,85 @@ fn read_write_field_order_does_not_shadow_existing_fields() {
     }
 }
 
+fn typed_position(position: &MapperParsePosition) -> (usize, usize) {
+    match position {
+        MapperParsePosition::Typed(pos) => (pos.line, pos.column),
+        MapperParsePosition::Unknown => panic!("expected a typed position"),
+    }
+}
+
+#[test]
+fn parse_detailed_reports_position_on_first_line() {
+    let (_, position) = MapperScript::parse_detailed("@Name =", None).expect_err("incomplete assignment");
+    assert_eq!(typed_position(&position), (1, 8));
+}
+
+#[test]
+fn parse_detailed_reports_position_on_a_later_line() {
+    let script = "@Name = \"a\"\n@Group =";
+    let (_, position) = MapperScript::parse_detailed(script, None).expect_err("incomplete second assignment");
+    assert_eq!(typed_position(&position), (2, 9));
+}
+
+#[test]
+fn parse_detailed_reports_position_at_end_of_text() {
+    let script = "@Name = \"a\"\n@Group = \"b\"\n@Title =";
+    let (_, position) = MapperScript::parse_detailed(script, None).expect_err("incomplete last assignment");
+    assert_eq!(typed_position(&position), (3, 9));
+}
+
+#[test]
+fn parse_detailed_semantic_errors_have_no_typed_position() {
+    let (error, position) = MapperScript::parse_detailed("value = missing", None).expect_err("unknown identifier");
+    assert_eq!(position, MapperParsePosition::Unknown);
+    assert!(error.to_string().contains("unknown"), "unexpected message: {error}");
+}
+
+#[test]
+fn parse_detailed_keeps_position_before_template_expansion() {
+    let templates = vec![PatternTemplate {
+        name: "GROUP".to_string(),
+        value: TemplateValue::Single("\"News\"".to_string()),
+        placeholder: "!GROUP!".to_string(),
+    }];
+    // The error is on the line before the placeholder line, so expansion cannot move it.
+    let script = "@Name =\n@Group = !GROUP!";
+    let (_, position) =
+        MapperScript::parse_detailed(script, Some(&templates)).expect_err("incomplete first assignment");
+    assert_eq!(typed_position(&position), (1, 8));
+}
+
+#[test]
+fn parse_detailed_reports_no_typed_position_inside_expanded_text() {
+    let templates = vec![PatternTemplate {
+        name: "GROUP".to_string(),
+        value: TemplateValue::Single("\"News\"".to_string()),
+        placeholder: "!GROUP!".to_string(),
+    }];
+    // The placeholder expands to a quoted string, so the bare placeholder parses; the
+    // trailing incomplete assignment stays an error, but past the expansion its column
+    // in the typed text is not the column in the expanded text.
+    let script = "@Group = !GROUP!\n@Name =";
+    let (_, position) =
+        MapperScript::parse_detailed(script, Some(&templates)).expect_err("incomplete second assignment");
+    assert_eq!(position, MapperParsePosition::Unknown);
+}
+
+#[test]
+fn parse_detailed_parses_expanded_templates_like_the_backend() {
+    let templates = vec![PatternTemplate {
+        name: "GROUP".to_string(),
+        value: TemplateValue::Single("\"News\"".to_string()),
+        placeholder: "!GROUP!".to_string(),
+    }];
+    let script = MapperScript::parse_detailed("@Group = !GROUP!", Some(&templates)).expect("expanded script parses");
+    let mut channel = PlaylistItem { header: PlaylistItemHeader::default() };
+    let mut accessor =
+        ValueAccessor { pli: &mut channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+    script.eval(&mut accessor, Some(&templates));
+    assert_eq!(accessor.pli.header.group.as_ref(), "News");
+}
+
 /// The `.pest` file is the documentation copy of the `#[grammar_inline = ...]` block in `parser.rs`.
 #[test]
 fn mapper_pest_matches_inline_grammar() {

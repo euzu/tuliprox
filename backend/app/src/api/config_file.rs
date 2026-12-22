@@ -255,7 +255,7 @@ impl ConfigFile {
         Ok(())
     }
 
-    async fn load_mapping(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
+    pub(crate) async fn load_mapping(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
         let prepared_templates = Self::load_prepared_global_templates(app_state).await?;
         Self::load_mapping_with_templates(app_state, prepared_templates.as_deref())?;
         Self::apply_user_filter_templates(app_state, prepared_templates)
@@ -575,18 +575,23 @@ impl ConfigFile {
         // restart.
         tuliprox_messaging::channels::invalidate();
         tuliprox_messaging::render::invalidate_cache();
-        // A reload that publishes a config or sources snapshot takes
-        // the same lock as the config and sources saves, so a save
+        // A reload that publishes a config, sources or mapping snapshot takes
+        // the same lock as the saves of these files, so a save
         // (and its rollback) never interleaves with a newer watcher
         // publication. The save handlers call the load functions
         // directly while holding the lock, so they do not pass here.
-        let _save_lock =
-            if matches!(self, ConfigFile::Config | ConfigFile::Template | ConfigFile::Sources | ConfigFile::SourceFile)
-            {
-                Some(app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await)
-            } else {
-                None
-            };
+        let _save_lock = if matches!(
+            self,
+            ConfigFile::Config
+                | ConfigFile::Template
+                | ConfigFile::Sources
+                | ConfigFile::SourceFile
+                | ConfigFile::Mapping
+        ) {
+            Some(app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await)
+        } else {
+            None
+        };
         match self {
             ConfigFile::ApiProxy => {
                 ConfigFile::load_api_proxy(app_state).await?;

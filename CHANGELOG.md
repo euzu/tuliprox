@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
+  `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
+  (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.
+- **Mapper syntax errors carry a position.** The shared mapper parser now has a detailed variant that reports the
+  line and column in the typed script text when one exists.
+
 - **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
   stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of

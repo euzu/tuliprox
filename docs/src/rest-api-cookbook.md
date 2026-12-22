@@ -1264,6 +1264,18 @@ answers `504`. The routes never return tokens, passwords or URLs.
 | `POST` | `/api/v1/config/sources`                 | Save `source.yml`                        |
 | `GET`  | `/api/v1/config/apiproxy`                | Read `api-proxy.yml`                     |
 | `PUT`  | `/api/v1/config/apiproxy`                | Save `api-proxy.yml`                     |
+| `GET`  | `/api/v1/config/mapping-files`           | List mapping files (raw text and hash)   |
+| `PUT`  | `/api/v1/config/mapping-files/{name}`    | Save one mapping file (hash-checked)     |
+| `POST` | `/api/v1/config/mapping-files/check`     | Validate a mapping file without saving   |
+
+The mapping-file routes serve the files behind `mapping_path` (one file or a directory) in merge order.
+Each entry carries `name`, the raw `text` exactly as written (`${env:VAR}` references are never resolved),
+the blake3 `hash` of the raw bytes, and the `mapping_ids` the file defines. A save sends the new `text`
+plus the `hash` that was read; the server answers `409` with the current hash when the file changed in the
+meantime, and `400` with `error`, `file` and, when known, `line`/`column` when the complete set (YAML,
+templates, filters, mapper and Rhai scripts, stage conflicts, removal of an id a target still uses) does
+not validate. Nothing invalid reaches the disk; a valid save is written byte for byte (comments stay),
+backed up, and reloaded. Reading needs `config.read`, saving and checking need `config.write`.
 
 ### Personal settings (`me`)
 

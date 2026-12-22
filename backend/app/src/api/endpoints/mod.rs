@@ -47,6 +47,7 @@ mod tv_channels_api;
 mod user_api;
 pub(in crate::api) mod v1_api;
 mod v1_api_config;
+mod v1_api_mapping_files;
 pub(in crate::api) mod v1_api_playlist;
 pub(in crate::api) mod v1_api_user;
 mod vod_catchup;

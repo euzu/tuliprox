@@ -2,7 +2,11 @@ use super::{
     eval::to_number, AssignmentTarget, BuiltInFunction, ExprId, Expression, ForEachExpr, ForEachKey, MapCase,
     MapCaseKey, MapKey, MapperContext, MapperScript, MatchCase, MatchCaseKey, RegexSource, Statement,
 };
-use crate::{error::TuliproxError, foundation::mapper::EvalResult::Number, model::PatternTemplate};
+use crate::{
+    error::TuliproxError,
+    foundation::{apply_templates_to_pattern_single, mapper::EvalResult::Number, FilterParsePosition},
+    model::PatternTemplate,
+};
 use pest::{
     iterators::{Pair, Pairs},
     Parser,
@@ -64,6 +68,49 @@ main = { SOI ~ statements? ~ EOI }
 "##]
 struct MapperParser;
 
+/// Where a mapper syntax error sits in the text the user typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapperParsePosition {
+    /// 1-based line and column in the typed text.
+    Typed(FilterParsePosition),
+    /// No position in the typed text exists: a semantic error, or a syntax
+    /// error in or after text produced by template expansion.
+    Unknown,
+}
+
+/// Maps a position in `expanded` back to `typed` when both texts agree up to
+/// that position. Lines before the first differing line are identical in
+/// both texts; on the first differing line only a column inside the shared
+/// character prefix stays valid.
+fn map_typed_position(typed: &str, expanded: &str, position: FilterParsePosition) -> MapperParsePosition {
+    if expanded == typed {
+        return MapperParsePosition::Typed(position);
+    }
+    let error_line = position.line.saturating_sub(1);
+    let mut typed_lines = typed.split('\n');
+    let mut expanded_lines = expanded.split('\n');
+    for index in 0..=error_line {
+        let (Some(typed_line), Some(expanded_line)) = (typed_lines.next(), expanded_lines.next()) else {
+            return MapperParsePosition::Unknown;
+        };
+        if typed_line == expanded_line {
+            continue;
+        }
+        if index < error_line {
+            return MapperParsePosition::Unknown;
+        }
+        let shared_prefix =
+            typed_line.chars().zip(expanded_line.chars()).take_while(|(left, right)| left == right).count();
+        return if position.column <= shared_prefix {
+            MapperParsePosition::Typed(position)
+        } else {
+            MapperParsePosition::Unknown
+        };
+    }
+    // Every line up to the error is identical in both texts.
+    MapperParsePosition::Typed(position)
+}
+
 impl MapperScript {
     pub(super) fn validate(
         expressions: &[Expression],
@@ -85,17 +132,54 @@ impl MapperScript {
     }
 
     pub fn parse(input: &str, templates: Option<&[PatternTemplate]>) -> Result<Self, TuliproxError> {
-        let mut parsed = MapperParser::parse(Rule::main, input).map_err(|e| TuliproxError::Mapper(format!("{e}")))?;
-        let program_pair = parsed.next().unwrap();
+        Self::parse_impl(input, templates).map_err(|(error, _)| error)
+    }
+
+    /// Like [`Self::parse`], but `input` is the text the user typed: template
+    /// placeholders are expanded before parsing, as the backend does.
+    ///
+    /// A syntax error reports its position only when that position is also valid
+    /// in `input`. Expansion rewrites the text, so an error in or after an
+    /// expanded region has no typed position, and neither do semantic errors
+    /// from validation. Both cases report [`MapperParsePosition::Unknown`].
+    pub fn parse_detailed(
+        input: &str,
+        templates: Option<&[PatternTemplate]>,
+    ) -> Result<Self, (TuliproxError, MapperParsePosition)> {
+        let expanded = match templates {
+            Some(templates) if !templates.is_empty() => apply_templates_to_pattern_single(input, Some(templates))
+                .map_err(|error| (error, MapperParsePosition::Unknown))?,
+            _ => input.to_string(),
+        };
+        Self::parse_impl(&expanded, templates).map_err(|(error, position)| {
+            let mapped = position.map_or(MapperParsePosition::Unknown, |pos| map_typed_position(input, &expanded, pos));
+            (error, mapped)
+        })
+    }
+
+    fn parse_impl(
+        input: &str,
+        templates: Option<&[PatternTemplate]>,
+    ) -> Result<Self, (TuliproxError, Option<FilterParsePosition>)> {
+        let mut parsed = MapperParser::parse(Rule::main, input).map_err(|err| {
+            let position = match err.line_col {
+                pest::error::LineColLocation::Pos((line, column))
+                | pest::error::LineColLocation::Span((line, column), _) => FilterParsePosition { line, column },
+            };
+            (TuliproxError::Mapper(format!("{err}")), Some(position))
+        })?;
+        let program_pair =
+            parsed.next().ok_or_else(|| (TuliproxError::Mapper("empty parse tree".to_string()), None))?;
         let mut statements = Vec::new();
         let mut expressions = Vec::new();
         for stmt_pair in program_pair.into_inner() {
-            if let Some(stmt) = Self::parse_statement(stmt_pair, &mut expressions)? {
+            let stmt = Self::parse_statement(stmt_pair, &mut expressions).map_err(|error| (error, None))?;
+            if let Some(stmt) = stmt {
                 statements.push(stmt);
             }
         }
 
-        MapperScript::validate(&expressions, &statements, templates)?;
+        MapperScript::validate(&expressions, &statements, templates).map_err(|error| (error, None))?;
         Ok(Self { expressions, statements })
     }
     pub(super) fn parse_statement(
