@@ -6,7 +6,9 @@
 use crate::api::model::MusicView;
 use serde::Serialize;
 use std::path::Path;
-use tuliprox_library::library::music_index::{MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicIndex, MusicTrack};
+use tuliprox_library::library::music_index::{
+    MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicIndex, MusicTrack, MusicTrackTags,
+};
 
 fn is_empty_vec<T>(values: &[T]) -> bool { values.is_empty() }
 
@@ -537,7 +539,8 @@ fn disc_titles(album: &MusicAlbum) -> Vec<DiscTitle> {
 /// Song entry for one track. `coverArt` is the album id when the album
 /// has a cover, or the track id itself when the track carries a
 /// custom cover, and `path` stays relative to the music folder root.
-pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
+/// The tags [`add_track_tags`] reads are missing.
+fn track_child_untagged(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
     let album = &index.albums()[track.album_id];
     let mut child = Child::base(track.id.to_string(), false, track.title.to_string());
     child.parent = Some(album.id.to_string());
@@ -563,22 +566,11 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
     child.album_id = Some(album.id.to_string());
     child.artist_id = track.artist_ids.first().and_then(|id| index.artists().get(*id)).map(|a| a.id.to_string());
     child.media_type = Some("song".to_string());
-    child.sort_name = track.title_sort.as_ref().map(ToString::to_string);
-    child.music_brainz_id = track.mb_recording_id.as_ref().or(track.mb_track_id.as_ref()).map(ToString::to_string);
-    child.isrc = track.isrc.iter().map(ToString::to_string).collect();
     child.genres = genre_names(index, &track.genre_ids);
     child.artists = artist_refs(index, &track.artist_ids);
     child.display_artist = child.artist.clone();
     child.album_artists = artist_refs(index, &track.album_artist_ids);
     child.display_album_artist = artist_name(index, &track.album_artist_ids);
-    child.replay_gain = track.replay_gain.map(|gain| ReplayGain {
-        track_gain: gain.track_gain,
-        album_gain: gain.album_gain,
-        track_peak: gain.track_peak,
-        album_peak: gain.album_peak,
-    });
-    child.bpm = track.bpm;
-    child.comment = track.comment.as_ref().map(ToString::to_string);
     if let Some(annotations) = ann {
         annotations.apply_child(&mut child);
     }
@@ -588,9 +580,10 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
 /// Song entry for one visible track. The cover art id follows the
 /// view album, so a track never claims a cover that only invisible
 /// album tracks carry, except a visible track custom cover, which
-/// the track id itself names.
-pub fn track_child_view(view: &MusicView, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
-    let mut child = track_child(view.index(), track, ann);
+/// the track id itself names. The tags [`add_track_tags`] reads are
+/// missing, so this is safe under the user state lock.
+pub fn track_child_view_untagged(view: &MusicView, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
+    let mut child = track_child_untagged(view.index(), track, ann);
     child.cover_art = track_cover_id(track, view.album_cover_id(track.album_id));
     // The album label follows the view album, so a hidden track
     // never names the album of a visible one.
@@ -598,6 +591,43 @@ pub fn track_child_view(view: &MusicView, track: &MusicTrack, ann: Option<&Annot
         child.album = Some(album.name.to_string());
     }
     child
+}
+
+/// Song entry for one visible track with all tags.
+pub fn track_child_view(view: &MusicView, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
+    let mut child = track_child_view_untagged(view, track, ann);
+    apply_track_tags(&mut child, view.index().track_tags(track));
+    child
+}
+
+fn apply_track_tags(child: &mut Child, tags: MusicTrackTags) {
+    child.sort_name = tags.title_sort.map(|value| value.to_string());
+    child.music_brainz_id = tags.mb_recording_id.or(tags.mb_track_id).map(|value| value.to_string());
+    child.isrc = tags.isrc.iter().map(ToString::to_string).collect();
+    child.replay_gain = tags.replay_gain.map(|gain| ReplayGain {
+        track_gain: gain.track_gain,
+        album_gain: gain.album_gain,
+        track_peak: gain.track_peak,
+        album_peak: gain.album_peak,
+    });
+    child.bpm = tags.bpm;
+    child.comment = tags.comment.map(|value| value.to_string());
+}
+
+/// Entries tagged between two yields, because the tags are read from disk.
+const TAG_READ_BATCH: usize = 256;
+
+/// Adds the tags to the songs of an answer that was built under the
+/// user state lock. Entries that are no songs stay as they are.
+pub async fn add_track_tags(index: &MusicIndex, children: impl IntoIterator<Item = &mut Child>) {
+    for (position, child) in children.into_iter().enumerate() {
+        if position > 0 && position % TAG_READ_BATCH == 0 {
+            tokio::task::yield_now().await;
+        }
+        if let Some(track) = index.track(&child.id) {
+            apply_track_tags(child, index.track_tags(track));
+        }
+    }
 }
 
 /// Directory entry for one album, with the album artist as parent.
