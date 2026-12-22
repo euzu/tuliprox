@@ -1198,9 +1198,10 @@ fn archive_member_item(
     resolved_target: &ResolvedStreamTarget,
     pli: shared::model::M3uPlaylistItem,
     start_ts: i64,
+    bypass_maintenance: bool,
 ) -> shared::model::M3uPlaylistItem {
     if let Some(group) = resolved_target.group() {
-        let order = archive_member_order(app_state, target, group, start_ts);
+        let order = archive_member_order(app_state, target, group, start_ts, bypass_maintenance);
         if let Some(&best_idx) = order.first() {
             return member_to_m3u_item(group, best_idx);
         }
@@ -1310,7 +1311,8 @@ async fn m3u_api_stream(
             raw_query,
         )
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
-        let catchup_pli = archive_member_item(app_state, &target, &resolved_target, pli, start_ts);
+        let catchup_pli =
+            archive_member_item(app_state, &target, &resolved_target, pli, start_ts, user.is_recording_proxy_user());
         let input = try_option_bad_request!(
             app_state.app_config.get_input_by_name(&catchup_pli.input_name),
             true,
@@ -1411,7 +1413,9 @@ async fn m3u_api_stream_nested(
         None => None,
     };
     let pli = match archive_start_ts {
-        Some(start_ts) => archive_member_item(app_state, &target, &resolved_target, pli, start_ts),
+        Some(start_ts) => {
+            archive_member_item(app_state, &target, &resolved_target, pli, start_ts, user.is_recording_proxy_user())
+        }
         None => pli,
     };
     let input = try_option_bad_request!(
@@ -1545,7 +1549,7 @@ async fn m3u_api_catchup(
             raw_query.as_deref(),
         )
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
-        let order = archive_member_order(&app_state, &target, group, start_ts);
+        let order = archive_member_order(&app_state, &target, group, start_ts, user.is_recording_proxy_user());
         if order.is_empty() {
             return axum::http::StatusCode::NOT_FOUND.into_response();
         }
@@ -2646,8 +2650,14 @@ mod tests {
         let pli = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8");
         let start_ts = chrono::Utc::now().timestamp() - 3600;
 
-        let result =
-            super::archive_member_item(&env.app_state, &env.target, &ResolvedStreamTarget::Item, pli.clone(), start_ts);
+        let result = super::archive_member_item(
+            &env.app_state,
+            &env.target,
+            &ResolvedStreamTarget::Item,
+            pli.clone(),
+            start_ts,
+            false,
+        );
         assert_eq!(result.url, pli.url);
         assert_eq!(result.input_name, pli.input_name);
     }
@@ -2675,6 +2685,7 @@ mod tests {
             &ResolvedStreamTarget::Group(env.group_record.clone()),
             member_0_item,
             start_ts,
+            false,
         );
         assert_eq!(result.virtual_id, member_1_item.virtual_id);
         assert_eq!(result.input_name, member_1_item.input_name);

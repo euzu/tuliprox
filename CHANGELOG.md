@@ -7,7 +7,7 @@
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of
   `connect_failed`, shows them as "Maintenance mode" in the Web UI history table (also findable through the
   event search), and QoS aggregation and provider statistics no longer count them as provider failures.
-  Older history files stay readable. See
+  Older history files stay readable. Catch-up of a failover group skips members in maintenance. See
   [Stream History](docs/src/configuration/reverse-proxy.md#7-stream-history-stream_history).
 
 - **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive

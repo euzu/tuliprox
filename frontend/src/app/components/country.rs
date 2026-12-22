@@ -22,7 +22,7 @@ pub struct CountryProps {
 
 /// Renders the component again once the flags are loaded. They often arrive after the first streams of a page load,
 /// and a component with unchanged properties is not rendered again by its parent. The wait ends with the component:
-/// without GeoIP the flags are never loaded.
+/// without `GeoIP` the flags are never loaded.
 #[hook]
 fn use_loaded_flags(has_country: bool) {
     let flags = use_service_context().flags.clone();
