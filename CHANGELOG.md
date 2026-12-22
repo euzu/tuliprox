@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
+  playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
+  type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those
+  channels. The All Targets table gains a catch-up column. Catch-up counting now follows the published archive
+  rule, so M3U catch-up and timeshift channels count and channels switched off by mapping do not.
+
 - **Client session header.** Clients can send `X-TP-Session-Id` with an id generated once per app start. The id is
   the master session identity and stays stable across IP and user-agent changes, while the classic fingerprint
   remains the fallback for header-less requests; non-IP `X-Real-IP` or `X-Forwarded-For` values are ignored. See
@@ -48,6 +54,8 @@
   to free a slot.
 - Failover group members now show resolution, codec, and bitrate from stored probe data when no
   runtime probe is available.
+- **Failover group editor.** Member and rule row actions gain *Move to last place*. Members with catch-up now
+  show a clock icon at their title.
 - Dashboard active failover streams now show the group channel title; the active source still names
   the playing member.
 - Paused failover group members can be re-enabled from the member table row actions.

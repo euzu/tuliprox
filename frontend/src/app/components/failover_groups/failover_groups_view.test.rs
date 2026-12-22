@@ -10,7 +10,7 @@ use crate::app::components::failover_groups::{
     group_list::{origin_chip_class, origin_label_key, visible_rows, GroupFilter, GroupRow, RowState},
     member_table::{is_dynamic_member, member_action_op, member_reorder_disabled, member_rows, MemberAction},
     navigation::ChannelPreselect,
-    selector_table::{rule_editable, rule_status, RuleStatus, SelectorKind},
+    selector_table::{rule_action_op, rule_editable, rule_status, RuleAction, RuleStatus, SelectorKind},
 };
 use shared::model::{
     AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupDto, FailoverGroupListDto, FailoverGroupMemberDto,
@@ -246,6 +246,11 @@ fn member_actions_become_draft_operations() {
     );
     assert_eq!(member_action_op(&group, &refs, 0, MemberAction::First, &membership), None);
     assert_eq!(
+        member_action_op(&group, &refs, 1, MemberAction::Last, &membership),
+        Some(DraftOp::Reorder { group: group.clone(), from: 1, to: 2, current: refs.clone() })
+    );
+    assert_eq!(member_action_op(&group, &refs, 2, MemberAction::Last, &membership), None);
+    assert_eq!(
         member_action_op(&group, &refs, 0, MemberAction::MoveTo(2), &membership),
         Some(DraftOp::Reorder { group: group.clone(), from: 0, to: 2, current: refs.clone() })
     );
@@ -263,6 +268,16 @@ fn member_actions_become_draft_operations() {
         })
     );
     assert_eq!(member_action_op(&group, &refs, 5, MemberAction::Remove, &membership), None);
+}
+
+#[test]
+fn rule_move_last_becomes_reorder_to_end() {
+    assert_eq!(
+        rule_action_op("sport", 3, 0, RuleAction::Last),
+        Some(DraftOp::ReorderSelectors { group: "sport".to_string(), from: 0, to: 2 })
+    );
+    assert_eq!(rule_action_op("sport", 3, 2, RuleAction::Last), None);
+    assert_eq!(rule_action_op("sport", 1, 0, RuleAction::Last), None);
 }
 
 #[test]

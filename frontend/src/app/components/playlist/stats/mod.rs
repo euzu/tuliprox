@@ -1,4 +1,5 @@
 mod bar_row;
+mod catchup_panel;
 mod epg_coverage_panel;
 mod epg_coverage_ring;
 mod epg_source_list;
