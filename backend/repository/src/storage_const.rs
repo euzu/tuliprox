@@ -38,3 +38,4 @@ pub const FILE_FAILOVER_GROUPS_META: &str = "failover_groups.meta.json";
 pub const TARGET_ANALYTICS_FILE: &str = "analytics.json";
 pub const TARGET_MUSIC_TRACKS_FILE: &str = "music_tracks.json";
 pub const TARGET_ANALYTICS_UNMAPPED_FILE: &str = "analytics_unmapped.csv";
+pub const TARGET_ANALYTICS_CATCHUP_WITHOUT_EPG_FILE: &str = "analytics_catchup_without_epg.csv";
