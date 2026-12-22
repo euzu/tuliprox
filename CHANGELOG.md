@@ -24,6 +24,10 @@
 - `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
 - Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
   their values.
+- Creating, changing, moving or deleting a user, and saving the api-proxy config in the Web UI, no longer replace
+  `${env:VAR}` references in `api-proxy.yml` with their values.
+- With `use_user_db`, saving the api-proxy config in the Web UI no longer writes the accounts of the user database to
+  `api-proxy.yml`.
 - Starting another channel or seeking right after closing a catch-up stream no longer waits for the old slot. When the
   same player starts a new playback, a closed catch-up that was delivered as one body (not HLS) gives up its user
   connection and its provider slot at once.
