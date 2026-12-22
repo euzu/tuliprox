@@ -93,6 +93,10 @@ Catchup and archive playback often produce:
 
 That is why catchup usually needs a longer session TTL than HLS.
 
+One case ends earlier: the archive was delivered as one body, its connection is closed, and the same player starts
+another playback. The old session cannot come back into use then, so its user connection and provider slot are released
+before the new playback is admitted.
+
 ## What the session TTL does
 
 Tuliprox keeps session information for a limited time so that a short interruption does not immediately look like a completely new stream.

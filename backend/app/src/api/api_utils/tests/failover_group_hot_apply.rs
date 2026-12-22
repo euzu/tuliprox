@@ -477,6 +477,14 @@ fn entry(overrides: TargetFailoverOverridesDto, etag: &str) -> TargetOverridesEn
     }
 }
 
+/// Makes `next` the loaded section, like a save or a reload does, and applies it.
+async fn save_and_apply(env: &HotApplyEnv, next: &TargetOverridesEntry) -> bool {
+    let mut snapshot = (*env.app_state.app_config.failover.load_full()).clone();
+    snapshot.sections.insert(TARGET.into(), Arc::new(next.clone()));
+    env.app_state.app_config.failover.store(Arc::new(snapshot));
+    try_hot_apply(&env.app_state, TARGET, next).await
+}
+
 #[tokio::test]
 async fn hot_apply_updates_store_meta_and_cache_generation() {
     let applied = auto_section(auto_override(&[]));
@@ -486,7 +494,7 @@ async fn hot_apply_updates_store_meta_and_cache_generation() {
     let next = entry(auto_section(next_override), "etag-2");
 
     let generation = env.app_state.playlists.failover_group_generation(TARGET);
-    assert!(try_hot_apply(&env.app_state, TARGET, &next).await);
+    assert!(save_and_apply(&env, &next).await);
 
     let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[1, 3, 2]));
@@ -504,7 +512,7 @@ async fn hot_apply_updates_store_meta_and_cache_generation() {
     let mut after_override = auto_override(&[("a", "1"), ("b", "2"), ("c", "3")]);
     after_override.policy = Some(FailoverGroupPolicy::Priority);
     let after = entry(auto_section(after_override), "etag-3");
-    assert!(try_hot_apply(&env.app_state, TARGET, &after).await);
+    assert!(save_and_apply(&env, &after).await);
     let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[1, 2, 3]));
     let meta = FailoverGroupStore::read_meta(&env.target_path).expect("meta");
@@ -520,7 +528,7 @@ async fn structural_change_is_not_hot_applied() {
     let next = entry(auto_section(removal), "etag-2");
 
     let generation = env.app_state.playlists.failover_group_generation(TARGET);
-    assert!(!try_hot_apply(&env.app_state, TARGET, &next).await);
+    assert!(!save_and_apply(&env, &next).await);
 
     let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[1, 2, 3]));
@@ -537,7 +545,7 @@ async fn hot_apply_without_a_stored_applied_section_is_refused() {
     let meta = FailoverGroupMeta::default();
     FailoverGroupStore::write_meta(&env.target_path, &meta).expect("meta reset");
     let next = entry(auto_section(auto_override(&[("a", "1"), ("c", "3")])), "etag-2");
-    assert!(!try_hot_apply(&env.app_state, TARGET, &next).await);
+    assert!(!save_and_apply(&env, &next).await);
 }
 
 #[tokio::test]
@@ -601,7 +609,7 @@ async fn representative_change_is_hot_applied_and_listed_as_display_stale() {
     let env = env_with_store(&applied, "etag-1");
     let next = entry(auto_section(auto_override(&[("b", "2")])), "etag-2");
 
-    assert!(try_hot_apply(&env.app_state, TARGET, &next).await);
+    assert!(save_and_apply(&env, &next).await);
 
     let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[2, 1, 3]));
@@ -612,7 +620,7 @@ async fn representative_change_is_hot_applied_and_listed_as_display_stale() {
 
     // A later order-only change keeps the marker until a playlist update publishes the representative.
     let later = entry(auto_section(auto_override(&[("b", "2"), ("c", "3")])), "etag-3");
-    assert!(try_hot_apply(&env.app_state, TARGET, &later).await);
+    assert!(save_and_apply(&env, &later).await);
     let meta = FailoverGroupStore::read_meta(&env.target_path).expect("meta");
     assert_eq!(meta.display_stale_groups, ["zdf"]);
 }
@@ -623,7 +631,7 @@ async fn pinned_metadata_representative_change_leaves_the_store_not_display_stal
     let env = env_with_store(&applied, "etag-1");
     let next = entry(auto_section(pinned(auto_override(&[("b", "2")]))), "etag-2");
 
-    assert!(try_hot_apply(&env.app_state, TARGET, &next).await);
+    assert!(save_and_apply(&env, &next).await);
 
     let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[2, 1, 3]));

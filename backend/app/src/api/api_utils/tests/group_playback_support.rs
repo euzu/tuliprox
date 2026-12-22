@@ -633,6 +633,17 @@ impl GroupPlaybackEnv {
         self.router.clone().oneshot(req).await.expect("endpoint response")
     }
 
+    /// Live request with an own player identity (`user_agent`).
+    pub async fn get_xtream_live_as(&self, vid: u32, user_agent: &str) -> Response {
+        let mut req = Request::builder()
+            .uri(format!("/live/viewer/secret/{vid}.ts"))
+            .header("User-Agent", user_agent)
+            .body(Body::empty())
+            .expect("request builder");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12346))));
+        self.router.clone().oneshot(req).await.expect("endpoint response")
+    }
+
     pub async fn get_xtream_live_with_range(&self, vid: u32, range: &str) -> Response {
         let mut req = Request::builder()
             .uri(format!("/live/viewer/secret/{vid}.ts"))
@@ -727,6 +738,19 @@ impl GroupPlaybackEnv {
     pub async fn get_xtream_timeshift(&self, vid: u32, duration: &str, start: &str) -> Response {
         let uri = format!("/timeshift/viewer/secret/{duration}/{start}/{vid}.ts");
         let mut req = Request::builder().uri(uri).body(Body::empty()).expect("request builder");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+        self.router.clone().oneshot(req).await.expect("endpoint response")
+    }
+
+    pub async fn get_xtream_timeshift_with_range(
+        &self,
+        vid: u32,
+        duration: &str,
+        start: &str,
+        range: &str,
+    ) -> Response {
+        let uri = format!("/timeshift/viewer/secret/{duration}/{start}/{vid}.ts");
+        let mut req = Request::builder().uri(uri).header("Range", range).body(Body::empty()).expect("request builder");
         req.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
         self.router.clone().oneshot(req).await.expect("endpoint response")
     }
@@ -1350,7 +1374,7 @@ impl GroupPlaybackEnvBuilder {
                 xtream_cluster: XtreamCluster::Live,
                 failover_group_uuid: Some(group_uuid),
                 epg_channel_id: group_epg.clone(),
-                additional_properties: group_additional_props,
+                additional_properties: group_additional_props.clone(),
                 ..PlaylistItemHeader::default()
             },
         };
@@ -1368,6 +1392,7 @@ impl GroupPlaybackEnvBuilder {
                 input_name: Arc::from(representative_input.as_str()),
                 item_type: PlaylistItemType::Live,
                 xtream_cluster: XtreamCluster::Live,
+                additional_properties: group_additional_props,
                 ..PlaylistItemHeader::default()
             },
         };

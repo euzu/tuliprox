@@ -95,6 +95,10 @@ pub fn get_target_analytics_unmapped_file_path(target_path: &Path) -> PathBuf {
     target_path.join(storage_const::TARGET_ANALYTICS_UNMAPPED_FILE)
 }
 
+pub fn get_target_analytics_catchup_without_epg_file_path(target_path: &Path) -> PathBuf {
+    target_path.join(storage_const::TARGET_ANALYTICS_CATCHUP_WITHOUT_EPG_FILE)
+}
+
 pub async fn save_target_analytics(
     target_storage_path: &Path,
     analytics: &shared::model::TargetAnalyticsDto,
@@ -312,6 +316,17 @@ pub async fn save_target_analytics_unmapped_csv(
     let file_path = get_target_analytics_unmapped_file_path(target_storage_path);
     tuliprox_core::utils::write_text_file_atomic(&file_path, csv_content).await.map_err(|e| {
         TuliproxError::RepositoryStorage(format!("Failed to write unmapped channels CSV atomically: {e}"))
+    })?;
+    Ok(())
+}
+
+pub async fn save_target_analytics_catchup_without_epg_csv(
+    target_storage_path: &Path,
+    csv_content: &str,
+) -> Result<(), TuliproxError> {
+    let file_path = get_target_analytics_catchup_without_epg_file_path(target_storage_path);
+    tuliprox_core::utils::write_text_file_atomic(&file_path, csv_content).await.map_err(|e| {
+        TuliproxError::RepositoryStorage(format!("Failed to write catch-up without EPG CSV atomically: {e}"))
     })?;
     Ok(())
 }

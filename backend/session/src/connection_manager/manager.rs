@@ -24,7 +24,7 @@ use std::{
 use tokio::sync::{mpsc, Notify, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 use tuliprox_core::model::{
-    DisconnectQos, ProviderHandle, SharedSubscriberId, StreamHistoryConfig, StreamHistoryRecord,
+    DisconnectQos, Fingerprint, ProviderHandle, SharedSubscriberId, StreamHistoryConfig, StreamHistoryRecord,
 };
 use tuliprox_repository::StreamHistoryWriter;
 
@@ -387,6 +387,23 @@ impl ConnectionManager {
         self.user_manager.run_replacement_post_commit(username, post_commit).await;
         cleanup_guard.disarm();
         (admission, placeholder_info)
+    }
+
+    /// Gives the user connections and provider slots of closed catch-up streams back when their client starts
+    /// the playback of `session_token` instead of returning to them.
+    pub(crate) async fn release_abandoned_archives(
+        &self,
+        username: &str,
+        fingerprint: &Fingerprint,
+        session_token: &str,
+    ) {
+        let mut freed = false;
+        for token in self.user_manager.end_abandoned_direct_archives(username, fingerprint, session_token).await {
+            freed |= self.provider_manager.release_idle_playback_lease(&token);
+        }
+        if freed {
+            notify_capacity(self.capacity_notify.as_ref());
+        }
     }
 
     pub fn release_provider_handle(&self, provider_handle: Option<ProviderHandle>) {

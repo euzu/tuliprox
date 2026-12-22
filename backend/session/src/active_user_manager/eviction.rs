@@ -252,7 +252,7 @@ impl ActiveUserManager {
                             protected_addr,
                             ttl,
                         );
-                        publish = Some(Self::remove_session_locked(&mut connections, username, index));
+                        publish = Some(Self::remove_session_locked(&mut connections, username, index, &[]));
                         EvictionOutcome::Ended
                     }
                 }

@@ -34,7 +34,7 @@ fn loaded_replaces_draft_and_resets_edit_state() {
     overrides.excluded.push(member("9"));
     let state = dispatch(loaded_state(), add_op("zdf", "1"));
     let state = dispatch(state, FailoverGroupsEditorAction::Loaded(response("e2", overrides.clone())));
-    assert_eq!(state.draft, overrides);
+    assert_eq!(*state.draft, overrides);
     assert_eq!(state.undo.len(), 0);
     assert!(!state.dirty);
     assert_eq!(state.server.as_ref().and_then(|s| s.etag.as_deref()), Some("e2"));
@@ -115,7 +115,7 @@ fn stale_preview_response_is_ignored() {
     let fresh = FailoverGroupListDto { etag: Some("fresh".to_string()), ..Default::default() };
     let seq = state.preview_seq;
     let state = dispatch(state, FailoverGroupsEditorAction::PreviewLoaded(seq, fresh.clone()));
-    assert_eq!(state.preview, Some(fresh));
+    assert_eq!(state.preview.as_deref(), Some(&fresh));
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn external_change_reloads_when_clean() {
     let mut changed = TargetFailoverOverridesDto::new("Main TV");
     changed.excluded.push(member("7"));
     let state = dispatch(loaded_state(), FailoverGroupsEditorAction::ExternalChange(response("e2", changed.clone())));
-    assert_eq!(state.draft, changed);
+    assert_eq!(*state.draft, changed);
     assert!(!state.dirty);
     assert!(state.conflict.is_none());
     assert_eq!(state.server.as_ref().and_then(|s| s.etag.as_deref()), Some("e2"));
@@ -179,7 +179,7 @@ fn saved_makes_draft_the_server_state_and_keeps_later_edits_dirty() {
     let state = dispatch(state, FailoverGroupsEditorAction::Saved(result.clone(), saved.clone()));
     assert!(!state.dirty);
     assert!(state.conflict.is_none());
-    assert_eq!(state.server.as_ref().map(|s| s.overrides.clone()), Some(saved.clone()));
+    assert_eq!(state.server.as_ref().map(|s| s.overrides.clone()), Some((*saved).clone()));
     assert_eq!(state.server.as_ref().and_then(|s| s.etag.as_deref()), Some("e2"));
 
     let edited_during_save = dispatch(dispatch(loaded_state(), add_op("zdf", "1")), add_op("zdf", "2"));
@@ -297,7 +297,7 @@ fn failed_preview_keeps_the_previous_preview() {
     let state = dispatch(state, add_op("zdf", "1"));
     let seq = state.preview_seq;
     let state = dispatch(state, FailoverGroupsEditorAction::PreviewFailed(seq));
-    assert_eq!(state.preview, Some(preview));
+    assert_eq!(state.preview.as_deref(), Some(&preview));
     assert!(!state.preview_stale());
 }
 
@@ -328,7 +328,7 @@ fn own_save_does_not_raise_a_conflict() {
     let state = dispatch(state, add_op("zdf", "2"));
     let state = dispatch(state, FailoverGroupsEditorAction::SaveFinished);
     assert!(state.dirty);
-    let echo = dispatch(state.clone(), FailoverGroupsEditorAction::ExternalChange(response("e2", saved)));
+    let echo = dispatch(state.clone(), FailoverGroupsEditorAction::ExternalChange(response("e2", (*saved).clone())));
     assert_eq!(*echo, *state, "the notification of the own write changes nothing");
     assert!(echo.conflict.is_none());
 }
@@ -449,4 +449,15 @@ fn selector_ops_record_undo_steps_and_revert_cleanly() {
 
     let state = dispatch(state, FailoverGroupsEditorAction::Undo);
     assert_eq!(state.draft.groups[0].members.len(), 2);
+}
+
+#[test]
+fn a_reloaded_preview_for_the_same_draft_changes_the_version() {
+    let state = loaded_state();
+    let seq = state.preview_seq;
+    let first = dispatch(state, FailoverGroupsEditorAction::PreviewLoaded(seq, FailoverGroupListDto::default()));
+    let again =
+        dispatch(first.clone(), FailoverGroupsEditorAction::PreviewLoaded(seq, FailoverGroupListDto::default()));
+    assert_eq!((first.preview_seq, first.settled_seq), (again.preview_seq, again.settled_seq));
+    assert_eq!(again.preview_version, first.preview_version + 1);
 }

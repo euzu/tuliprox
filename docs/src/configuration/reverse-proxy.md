@@ -678,6 +678,10 @@ hopping. Tuliprox therefore keeps a logical, confirmed slot lease for the playba
   deadline and cancellation release only that operation's right, including direct transient response bodies. Polling and
   configuration changes cannot renew an operation's deadline. New work after normal expiry requires fresh admission.
 * Archive/Catchup playback uses the same confirmed-lease principle with `catchup_session_ttl_secs: 45`.
+* A closed catch-up stream that was delivered as one body (for example `.ts`) does not wait for the end of this time when
+  the same player starts another playback, such as a live channel or another position. Its user connection and its
+  provider slot are free at once. Other players still have to wait. HLS archives keep their reservation, because
+  between two segments a closed player looks the same as a playing one.
 * Provider errors, preemption, kicks and timeouts release the lease immediately rather than keeping the reconnect window.
 * `provider_affinity_ttl_secs: 120`: When a player pauses its requests longer than the reconnect window (for example
   while buffering), the lease expires but the playback still prefers the provider account that last delivered its

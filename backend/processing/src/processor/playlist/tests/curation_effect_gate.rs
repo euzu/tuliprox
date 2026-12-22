@@ -104,6 +104,8 @@ pub(super) fn file_snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>
                 let name = entry_path.file_name();
                 if name == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_FILE))
                     || name == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_UNMAPPED_FILE))
+                    || name
+                        == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_CATCHUP_WITHOUT_EPG_FILE))
                 {
                     continue;
                 }

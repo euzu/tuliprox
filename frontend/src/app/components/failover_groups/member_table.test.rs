@@ -1,5 +1,8 @@
 use super::*;
-use shared::model::{ChannelMemberRefDto, FailoverGroupMemberDto};
+use shared::model::{
+    AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupMemberDto, ManualFailoverGroupDto, MemberSelectorDto,
+    TargetFailoverOverridesDto,
+};
 
 fn member(input: &str, stream_id: &str) -> FailoverGroupMemberDto {
     FailoverGroupMemberDto {
@@ -66,4 +69,75 @@ fn reorder_move_indices_maps_single_moved_row_and_rejects_noop_or_mismatch() {
     assert_eq!(reorder_move_indices(&base, &keys(&[("a", "1"), ("b", "2")]), "a/1"), None);
     assert_eq!(reorder_move_indices(&base, &keys(&[("b", "2"), ("a", "1"), ("c", "3"), ("d", "4")]), "x/9"), None);
     assert_eq!(reorder_move_indices(&base, &keys(&[("b", "2"), ("a", "1"), ("d", "4"), ("c", "3")]), "a/1"), None);
+}
+
+fn refs_of(members: &[FailoverGroupMemberDto]) -> Vec<ChannelMemberRefDto> {
+    members.iter().map(|member| member.member_ref.clone()).collect()
+}
+
+fn selectors_of(refs: &[ChannelMemberRefDto]) -> Vec<MemberSelectorDto> {
+    refs.iter().cloned().map(MemberSelectorDto::from).collect()
+}
+
+#[test]
+fn move_last_on_manual_group_puts_member_at_end() {
+    let refs = refs_of(&[member("p", "1"), member("p", "2"), member("p", "3")]);
+    let group = GroupRef::Manual("sport".to_string());
+    let mut section = TargetFailoverOverridesDto::new("Main TV");
+    section.groups.push(ManualFailoverGroupDto {
+        id: "sport".to_string(),
+        name: "Sport".to_string(),
+        members: selectors_of(&refs),
+        ..Default::default()
+    });
+
+    let op = member_action_op(&group, &refs, 0, MemberAction::Last, &Membership::new()).expect("move last op");
+    assert_eq!(op, DraftOp::Reorder { group: group.clone(), from: 0, to: 2, current: refs.clone() });
+    op.apply(&mut section);
+    assert_eq!(section.groups[0].members, selectors_of(&[refs[1].clone(), refs[2].clone(), refs[0].clone()]));
+}
+
+#[test]
+fn move_last_on_auto_group_with_partial_order_puts_member_last_in_effective_order() {
+    // Visible order [b, a, c]: the stored order lists only b, the rest follows in catalog order.
+    let refs = refs_of(&[member("p", "2"), member("p", "1"), member("p", "3")]);
+    let group = GroupRef::Auto("zdf".to_string());
+    let mut section = TargetFailoverOverridesDto::new("Main TV");
+    section.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "zdf".to_string(),
+        order: selectors_of(&refs[..1]),
+        ..Default::default()
+    });
+
+    let op = member_action_op(&group, &refs, 1, MemberAction::Last, &Membership::new()).expect("move last op");
+    assert_eq!(op, DraftOp::Reorder { group: group.clone(), from: 1, to: 2, current: refs.clone() });
+    op.apply(&mut section);
+    // The full effective order is stored, so the moved member is last in the effective order.
+    assert_eq!(section.auto_overrides[0].order, selectors_of(&[refs[0].clone(), refs[2].clone(), refs[1].clone()]));
+}
+
+#[test]
+fn move_last_is_none_when_already_last_or_single_member() {
+    let refs = refs_of(&[member("p", "1"), member("p", "2"), member("p", "3")]);
+    let group = GroupRef::Auto("zdf".to_string());
+    assert_eq!(member_action_op(&group, &refs, 2, MemberAction::Last, &Membership::new()), None);
+    assert_eq!(member_action_op(&group, &refs[..1], 0, MemberAction::Last, &Membership::new()), None);
+    assert_eq!(member_action_op(&group, &[], 0, MemberAction::Last, &Membership::new()), None);
+}
+
+#[test]
+fn member_archive_icon_only_for_members_with_archive() {
+    let mut with_archive = member("a", "1");
+    with_archive.has_archive = true;
+    assert_eq!(member_archive_icon(&with_archive), Some("Clock"));
+    assert_eq!(member_archive_icon(&member("a", "2")), None);
+}
+
+#[test]
+fn move_menu_leaves_out_entries_without_effect() {
+    let ids = |index, last| move_options(index, last).map(|(id, _)| id).collect::<Vec<_>>();
+    assert_eq!(ids(0, 2), ["down", "last"]);
+    assert_eq!(ids(1, 2), ["up", "down", "first", "last"]);
+    assert_eq!(ids(2, 2), ["up", "first"]);
+    assert_eq!(ids(0, 0), Vec::<&str>::new());
 }

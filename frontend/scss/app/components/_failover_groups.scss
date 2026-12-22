@@ -382,6 +382,22 @@
     gap: var(--gap-micro);
   }
 
+  &__title {
+    display: inline-flex;
+    flex-flow: row nowrap;
+    align-items: center;
+    gap: var(--gap-micro);
+  }
+
+  &__archive {
+    display: inline-flex;
+    width: 1rem;
+    height: 1rem;
+    flex: 0 0 auto;
+    fill: var(--modest-text-color);
+    color: var(--modest-text-color);
+  }
+
   &__drag-handle {
     display: inline-flex;
     align-items: center;

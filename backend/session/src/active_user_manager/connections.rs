@@ -432,6 +432,15 @@ impl UserConnections {
         self.tp_id_has_live_session(username, id) || now.saturating_sub(last_seen) < TP_BINDING_GRACE_SECS
     }
 
+    /// Refreshes the last-seen of an existing binding.
+    pub(super) fn refresh_tp_binding(&mut self, username: &str, key: &str, id: &str, now: u64) {
+        if let Some(last_seen) =
+            self.tp_bindings.get_mut(username).and_then(|by_key| by_key.get_mut(key)).and_then(|ids| ids.get_mut(id))
+        {
+            *last_seen = now;
+        }
+    }
+
     /// Records one binding at `now`, refreshing its last-seen. Past the
     /// per-user cap the bindings with the oldest last-seen go first.
     pub(super) fn insert_tp_binding(&mut self, username: &str, key: &str, id: &str, now: u64) {

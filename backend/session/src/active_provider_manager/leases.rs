@@ -261,6 +261,19 @@ impl ActiveProviderManager {
         leases.release_owner(session_owner);
     }
 
+    /// Frees the slot that waits for a reconnect of `session_owner`. A lease that is in use again stays,
+    /// and so does the provider preference, so a later return still lands on the same account.
+    /// Answers whether a slot was freed.
+    pub(crate) fn release_idle_playback_lease(&self, session_owner: &str) -> bool {
+        let _transition = self.lock_capacity_transition();
+        let mut leases = self.write_leases();
+        let idle = leases.lease_of_owner(session_owner).is_some_and(|lease| lease.state.is_idle());
+        if idle {
+            leases.release_owner(session_owner);
+        }
+        idle
+    }
+
     /// Administrative end of the playback behind a session that was actually terminated
     /// (terminate endpoint, kick).
     ///

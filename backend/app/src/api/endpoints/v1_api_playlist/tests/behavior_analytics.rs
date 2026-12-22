@@ -11,7 +11,10 @@ use crate::{
         Config, ConfigSource, ConfigTarget, M3uTargetOutput, ScheduleConfig, SourcesConfig, TargetOutput,
         XtreamTargetFlagsSet, XtreamTargetOutput,
     },
-    repository::{ensure_target_storage_path, save_target_analytics, save_target_analytics_unmapped_csv},
+    repository::{
+        ensure_target_storage_path, save_target_analytics, save_target_analytics_catchup_without_epg_csv,
+        save_target_analytics_unmapped_csv,
+    },
 };
 use arc_swap::ArcSwapOption;
 use axum::{
@@ -24,7 +27,7 @@ use chrono::{DateTime, FixedOffset};
 use shared::{
     foundation::Filter,
     model::{
-        ClusterAnalytics, Permission, ProcessingOrder, ScheduleTaskType, TargetAnalyticsDto,
+        CatchupAnalytics, ClusterAnalytics, Permission, ProcessingOrder, ScheduleTaskType, TargetAnalyticsDto,
         TargetAnalyticsResponseDto, TargetType, UserId, WebAuthConfigDto, WebUiConfigDto, TARGET_ANALYTICS_VERSION,
     },
 };
@@ -152,6 +155,7 @@ async fn setup_fixture() -> Fixture {
         episodes_complete: false,
         catchup_channels: 5,
         catchup_max_days: Some(3),
+        catchup: Some(CatchupAnalytics { channels: 5, without_epg: 2, ..Default::default() }),
         top_live_groups: vec![],
         epg: None,
     };
@@ -159,6 +163,12 @@ async fn setup_fixture() -> Fixture {
     save_target_analytics_unmapped_csv(&alpha_path, "group,name,epg_channel_id,input\nNews,BBC One,bbc.one,p1\n")
         .await
         .expect("save alpha unmapped csv");
+    save_target_analytics_catchup_without_epg_csv(
+        &alpha_path,
+        "group,name,epg_channel_id,input,type,days\nNews,BBC One,,p1,xtream,3\n",
+    )
+    .await
+    .expect("save alpha catchup without epg csv");
 
     // Target 2: left empty (missing analytics and missing csv)
     let _ = ensure_target_storage_path(&cfg, "target-beta").await.expect("beta storage");
@@ -205,6 +215,9 @@ async fn playlist_analytics_lists_all_targets_with_analytics_and_schedules() {
     assert_eq!(alpha_analytics.version, TARGET_ANALYTICS_VERSION);
     assert!(alpha_analytics.success);
     assert_eq!(alpha_analytics.live.count, 42);
+    let alpha_catchup = alpha_analytics.catchup.as_ref().expect("alpha has catchup analytics");
+    assert_eq!(alpha_catchup.channels, 5);
+    assert_eq!(alpha_catchup.without_epg, 2);
 
     // Target 2: target-beta (missing file)
     let beta = &dto.targets[1];
@@ -257,9 +270,43 @@ async fn unmapped_csv_endpoint_returns_404_for_unknown_id_and_missing_file() {
 }
 
 #[tokio::test]
+async fn catchup_without_epg_csv_endpoint_returns_200_with_headers_and_body() {
+    let fixture = setup_fixture().await;
+    let response = fixture.get("/playlist/analytics/1/catchup-without-epg.csv").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    assert_eq!(
+        response.headers().get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"target-alpha-catchup-without-epg.csv\"")
+    );
+
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.expect("body");
+    let content = String::from_utf8(bytes.to_vec()).expect("utf-8");
+    assert_eq!(content, "group,name,epg_channel_id,input,type,days\nNews,BBC One,,p1,xtream,3\n");
+}
+
+#[tokio::test]
+async fn catchup_without_epg_csv_endpoint_returns_404_for_unknown_id_and_missing_file() {
+    let fixture = setup_fixture().await;
+
+    let response = fixture.get("/playlist/analytics/999/catchup-without-epg.csv").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Target 2 exists but the catch-up CSV does not exist
+    let response = fixture.get("/playlist/analytics/2/catchup-without-epg.csv").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn analytics_routes_require_playlist_read() {
     let fixture = setup_fixture().await;
-    for uri in ["/playlist/analytics", "/playlist/analytics/1/unmapped.csv"] {
+    for uri in
+        ["/playlist/analytics", "/playlist/analytics/1/unmapped.csv", "/playlist/analytics/1/catchup-without-epg.csv"]
+    {
         let response = fixture.call(uri, None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri} without token");
 

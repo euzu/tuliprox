@@ -1133,6 +1133,9 @@ pub(super) async fn force_stream_response(
                     socket_bound: user_session.socket_bound,
                 })
                 .await;
+            if item_type == PlaylistItemType::Catchup && !hls_resource {
+                app_state.active_users.mark_direct_archive(&ctx.user.username, &user_session.token).await;
+            }
             if !selected_provider_headers.is_empty() {
                 let cookie_origin =
                     provider_response.as_ref().and_then(|(_, _, url, _)| url.as_ref()).map_or(session_url, Url::as_str);

@@ -52,6 +52,46 @@ pub struct EpgAnalytics {
     pub missing_other: usize,
 }
 
+/// Per-group catch-up counters. `max_days` is `None` when no channel in the
+/// group states a depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CatchupGroupAnalytics {
+    pub name: String,
+    pub live_channels: usize,
+    pub catchup_channels: usize,
+    #[serde(default)]
+    pub max_days: Option<u32>,
+    pub catchup_with_epg: usize,
+}
+
+/// Catch-up counters for one target. Averages and medians are stored as
+/// tenths of a day so the DTO stays `Eq`. They are `None` when no catch-up
+/// channel states a depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CatchupAnalytics {
+    pub channels: usize,
+    pub without_epg: usize,
+    pub days_1: usize,
+    pub days_2_3: usize,
+    pub days_4_6: usize,
+    pub days_7: usize,
+    pub days_8_plus: usize,
+    pub unknown_depth: usize,
+    #[serde(default)]
+    pub avg_days_tenths: Option<u32>,
+    #[serde(default)]
+    pub median_days_tenths: Option<u32>,
+    #[serde(default)]
+    pub max_days: Option<u32>,
+    #[serde(default)]
+    pub by_type: Vec<GroupCount>,
+    #[serde(default)]
+    pub by_input: Vec<GroupCount>,
+    #[serde(default)]
+    pub groups: Vec<CatchupGroupAnalytics>,
+    pub groups_omitted: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetAnalyticsDto {
     #[serde(default = "default_analytics_version")]
@@ -73,6 +113,10 @@ pub struct TargetAnalyticsDto {
     pub catchup_channels: usize,
     #[serde(default)]
     pub catchup_max_days: Option<u32>,
+    /// Detailed catch-up counters. `None` on snapshots written before this
+    /// field existed: unknown, not zero.
+    #[serde(default)]
+    pub catchup: Option<CatchupAnalytics>,
     #[serde(default)]
     pub top_live_groups: Vec<GroupCount>,
     #[serde(default)]
@@ -116,6 +160,29 @@ mod tests {
             episodes_complete: true,
             catchup_channels: 25,
             catchup_max_days: Some(7),
+            catchup: Some(CatchupAnalytics {
+                channels: 25,
+                without_epg: 3,
+                days_1: 2,
+                days_2_3: 5,
+                days_4_6: 6,
+                days_7: 8,
+                days_8_plus: 3,
+                unknown_depth: 1,
+                avg_days_tenths: Some(52),
+                median_days_tenths: Some(60),
+                max_days: Some(14),
+                by_type: vec![GroupCount { name: "xtream".to_string(), count: 20 }],
+                by_input: vec![GroupCount { name: "provider1".to_string(), count: 25 }],
+                groups: vec![CatchupGroupAnalytics {
+                    name: "Sports".to_string(),
+                    live_channels: 50,
+                    catchup_channels: 20,
+                    max_days: Some(14),
+                    catchup_with_epg: 18,
+                }],
+                groups_omitted: 0,
+            }),
             top_live_groups: vec![
                 GroupCount { name: "Sports".to_string(), count: 50 },
                 GroupCount { name: "News".to_string(), count: 30 },
@@ -179,6 +246,7 @@ mod tests {
         assert!(!decoded.episodes_complete);
         assert_eq!(decoded.catchup_channels, 0);
         assert_eq!(decoded.catchup_max_days, None);
+        assert_eq!(decoded.catchup, None);
         assert_eq!(decoded.top_live_groups, Vec::<GroupCount>::new());
         assert_eq!(decoded.epg, None);
 
