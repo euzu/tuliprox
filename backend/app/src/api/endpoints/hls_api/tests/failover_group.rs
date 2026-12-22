@@ -1203,6 +1203,13 @@ async fn member_handoff_concurrent_notifications_cause_one_switch() {
     assert_eq!(session.origin_source.input_name.as_ref(), "korath", "exactly one switch must land on korath");
     assert!(session.origin_account_binding.as_ref().is_some_and(tuliprox_hls::api::HlsOriginAccountBinding::is_active));
     drop(session);
+    // A manifest refresh of the new member holds a connection while it runs.
+    for _ in 0..100 {
+        if env.app_state.active_provider.get_provider_connections_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         env.app_state.active_provider.get_provider_connections_count(),
         0,
