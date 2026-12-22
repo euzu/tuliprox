@@ -168,6 +168,7 @@ whose `plan` cannot be resolved or whose `filter` is invalid is refused regardle
 | `soft_connections`      | Int      |    No    | `0`        | Additional streams allowed *above* `max_connections`. The total concurrent allowance is `max_connections + soft_connections`, so `max_connections: 1` with `soft_connections: 1` permits two concurrent streams. Soft streams are preempted before normal ones. `0` = no extra allowance. **Requires** `user_access_control: true` in `config.yml` to be enforced.                                                                    |
 | `status`                | Enum     |    No    | `Active`   | Possible values: `Active`, `Trial`, `Expired`, `Banned`, `Disabled`, `Pending`. **Requires** `user_access_control: true` in `config.yml` to block non-active streaming.                                                                                                                                                                                                                                                               |
 | `exp_date`              | UnixTs   |    No    | `None`     | Locks the user out after this Unix timestamp. **Requires** `user_access_control: true` in `config.yml` to be enforced.                                                                                                                                                                                                                                                                                                                |
+| `exp_date_from_inputs`  | Bool     |    No    | `false`    | Shows the expiry of the provider accounts in the player's account info (see [Expiry from inputs](#expiry-from-inputs-exp_date_from_inputs) below).                                                                                                                                                                                                                                                                                    |
 | `ui_enabled`            | Bool     |    No    | `true`     | Allows this specific user to log into the Web UI to manage their own favorites/bouquets.                                                                                                                                                                                                                                                                                                                                              |
 | `priority`              | Int (i8) |    No    | `0`        | Stream preemption priority. Priority range: `-128` to `127`, where `-128` has the highest priority. Negative numbers are explicitly allowed for top-tier access. (see [user priority](#user-priorities-priority) below)                                                                                                                                                                                                               |
 | `network_access`        | Block    |    No    | `None`     | Per-user network/country access restrictions. Uses OR logic — matching ANY `allowed_networks` (CIDR) OR ANY `allowed_countries` grants access. Requires GeoIP for country checks. Client IP from `X-Real-IP` / `X-Forwarded-For`. See [Network Access Restrictions](#network-access-restrictions) below.                                                                                                                              |
@@ -176,6 +177,21 @@ whose `plan` cannot be resolved or whose `filter` is invalid is refused regardle
 | `player_features`       | Block    | No       | `None`     | Player API features and DVR permissions for this user (see [Player Features](#player-features-player_features)). Overrides plan settings field-by-field.                                                                                                                                                                                                                                                                              |
 | `subsonic_password`     | String   | No       | `None`     | Optional separate password for the music API only (see [Music API](./music-api.md)). When set, `/rest` accepts only this password for the user (by token, by `apiKey`, or by legacy `p=` when enabled) and the normal password fails there. It never grants IPTV access. When unset, the normal password works for music. A blank value counts as unset.                                                                              |
 | `music_id`              | String   | No       | `None`     | Stable per-account id that keys the account music state (see [Music API](<./music-api.md>)). Accounts created through the API or the Web UI get a generated one and keep it across updates and renames; delete plus recreate with the same username starts with empty music state. Two accounts must not share one explicit value. Without one, the state keeps the legacy username-derived file. A blank value counts as unset.      |
+
+---
+
+### Expiry from Inputs (`exp_date_from_inputs`)
+
+With `exp_date_from_inputs: true`, the Xtream account info of the user (`user_info.exp_date`) shows when the provider
+accounts behind the user's target expire. Tuliprox reads the known dates only and sends no provider request.
+
+- Every enabled input of the target counts with its account (or alias) that stays valid longest.
+- The earliest of these dates is shown.
+- Disabled inputs and accounts, expired accounts, and accounts without an `exp_date` do not count. Without any date the
+  answer is the same as without the option.
+- With `user_access_control: true`, an earlier `exp_date` of the user wins and stays enforced. The provider date is
+  only shown, it never locks the user out.
+- With `user_access_control: false`, the user's own `exp_date` is not shown, as before.
 
 ---
 

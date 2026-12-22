@@ -59,6 +59,9 @@ pub(crate) struct StoredProxyUserCredentials {
     // field decode with a missing trailing slot as None.
     #[serde(default)]
     pub music_id: Option<String>,
+    // Appended last as well; older rows decode as false.
+    #[serde(default)]
+    pub exp_date_from_inputs: bool,
 }
 
 /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
@@ -120,6 +123,7 @@ impl StoredProxyUserCredentials {
             player_features: proxy.raw_player_features.clone(),
             subsonic_password: normalize_subsonic_password(proxy.subsonic_password.as_ref()),
             music_id: normalize_music_id(proxy.music_id.as_ref()),
+            exp_date_from_inputs: proxy.exp_date_from_inputs,
         }
     }
 
@@ -164,6 +168,7 @@ impl StoredProxyUserCredentials {
             raw_player_features: stored.player_features.clone(),
             subsonic_password: normalize_subsonic_password(stored.subsonic_password.as_ref()),
             music_id: normalize_music_id(stored.music_id.as_ref()),
+            exp_date_from_inputs: stored.exp_date_from_inputs,
         }
     }
 }
@@ -778,6 +783,7 @@ mod tests {
             raw_player_features: None,
             subsonic_password: None,
             music_id: None,
+            exp_date_from_inputs: false,
         }
     }
 
@@ -786,6 +792,7 @@ mod tests {
         let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
         credential.subsonic_password = Some("pass-123".to_string());
         credential.music_id = Some("id-123".to_string());
+        credential.exp_date_from_inputs = true;
         let stored = StoredProxyUserCredentials::from(&credential, "target_a");
         assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(stored.music_id.as_deref(), Some("id-123"));
@@ -799,6 +806,7 @@ mod tests {
         let restored = StoredProxyUserCredentials::to(&decoded);
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(restored.music_id.as_deref(), Some("id-123"));
+        assert!(restored.exp_date_from_inputs);
     }
 
     #[test]
@@ -864,6 +872,7 @@ mod tests {
         let decoded: StoredProxyUserCredentials =
             rmp_serde::from_slice(&encoded).expect("decode legacy row without music_id");
         assert_eq!(decoded.music_id, None, "missing trailing field decodes as None");
+        assert!(!decoded.exp_date_from_inputs, "missing trailing field decodes as false");
         assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(decoded.username, "alice");
         assert_eq!(decoded.plan.as_deref(), Some("premium"));

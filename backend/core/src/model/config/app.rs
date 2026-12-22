@@ -447,6 +447,11 @@ impl AppConfig {
         None
     }
 
+    /// The first expiry among the target's enabled inputs, each counted with its longest valid account.
+    pub fn target_inputs_exp_date(&self, target_name: &str) -> Option<i64> {
+        self.get_inputs_for_target(target_name)?.iter().filter_map(|input| input.latest_valid_exp_date()).min()
+    }
+
     /// A cluster explicitly skipped by every target input is not served, even if its last
     /// database is still on disk. With no input configuration there is no explicit skip.
     pub fn skipped_playlist_clusters(&self, target_name: &str) -> ClusterFlags {

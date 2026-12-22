@@ -231,12 +231,19 @@ pub(in crate::api) fn get_xtream_player_api_stream_url(
     }
 }
 
-async fn get_user_info(user: &ProxyUserCredentials, app_state: &AppState) -> Option<XtreamAuthorizationResponse> {
+async fn get_user_info(
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    app_state: &AppState,
+) -> Option<XtreamAuthorizationResponse> {
     let server_info = app_state.app_config.get_user_server_info(user)?;
     let active_connections = app_state.active_users.user_connections(&user.username).await;
 
     let config = app_state.app_config.config.load();
     let player_api_path = crate::api::auth_middleware::player_api_path(&config, user);
+
+    let inputs_exp_date =
+        user.exp_date_from_inputs.then(|| app_state.app_config.target_inputs_exp_date(&target.name)).flatten();
 
     Some(XtreamAuthorizationResponse::new(
         &server_info,
@@ -244,11 +251,16 @@ async fn get_user_info(user: &ProxyUserCredentials, app_state: &AppState) -> Opt
         active_connections,
         config.user_access_control,
         player_api_path,
+        inputs_exp_date,
     ))
 }
 
-async fn account_info_response(user: &ProxyUserCredentials, app_state: &AppState) -> axum::response::Response {
-    let Some(info) = get_user_info(user, app_state).await else {
+async fn account_info_response(
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    app_state: &AppState,
+) -> axum::response::Response {
+    let Some(info) = get_user_info(user, target, app_state).await else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let player_api_path = info.server_info.player_api_path.clone();
@@ -2703,12 +2715,12 @@ async fn xtream_player_api(
         return e.into_player_response(auth_status);
     }
     if !target.has_output(TargetType::Xtream) {
-        return account_info_response(&user, app_state).await;
+        return account_info_response(&user, &target, app_state).await;
     }
 
     let action = api_req.action.trim();
     if action.is_empty() {
-        return account_info_response(&user, app_state).await;
+        return account_info_response(&user, &target, app_state).await;
     }
 
     if user.permission_denied(&app_state.app_config) {
@@ -2725,7 +2737,7 @@ async fn xtream_player_api(
 
     match action {
         crate::model::XC_ACTION_GET_ACCOUNT_INFO => {
-            return account_info_response(&user, app_state).await;
+            return account_info_response(&user, &target, app_state).await;
         }
         crate::model::XC_ACTION_GET_SERIES_INFO => {
             skip_json_response_if_flag_set!(
@@ -2862,7 +2874,7 @@ async fn xtream_player_api(
             },
             Err(err) => {
                 error!("Failed response for xtream target: {} action: {} error: {}", target.name, action, err);
-                account_info_response(&user, app_state).await
+                account_info_response(&user, &target, app_state).await
             }
         },
         None => match recording_vod_documents {

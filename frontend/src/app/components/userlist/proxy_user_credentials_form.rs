@@ -315,6 +315,7 @@ generate_form_reducer!(
         Status => status: Option<ProxyUserStatus>,
         OutputClusters => output_clusters: Option<ClusterFlags>,
         ExpDate => exp_date: Option<i64>,
+        ExpDateFromInputs => exp_date_from_inputs: bool,
         UiEnabled => ui_enabled: bool,
         EpgTimeshift => epg_timeshift: Option<String>,
         EpgRequestTimeshift => epg_request_timeshift: Option<String>,
@@ -1185,6 +1186,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 } else { html! {} }
             } else { html! {} } }
             { edit_field_date!(form_state,  translate.t("LABEL.EXP_DATE"), exp_date, UserFormAction::ExpDate) }
+            { edit_field_bool!(form_state, translate.t("LABEL.EXP_DATE_FROM_INPUTS"), exp_date_from_inputs, UserFormAction::ExpDateFromInputs) }
             <div>
                 { edit_field_number!(form_state,  translate.t("LABEL.MAX_CONNECTIONS"), max_connections, UserFormAction::MaxConnections) }
                 { if let Some(plan) = active_plan {

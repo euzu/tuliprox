@@ -1,5 +1,7 @@
 use crate::{
-    defaults::{default_as_true, default_user_priority, is_cluster_optional, is_default_user_priority, is_true},
+    defaults::{
+        default_as_true, default_user_priority, is_cluster_optional, is_default_user_priority, is_false, is_true,
+    },
     error::TuliproxError,
     model::{ClusterFlags, NetworkAccessDto, ProxyType, ProxyUserStatus, XtreamCluster},
     utils::{deserialize_timestamp, is_blank_optional_string},
@@ -72,6 +74,9 @@ pub struct ProxyUserCredentialsDto {
     /// no music state access.
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub music_id: Option<String>,
+    /// Show the earliest expiry of the target's inputs as the account expiry.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exp_date_from_inputs: bool,
 }
 
 impl ProxyUserCredentialsDto {
@@ -197,6 +202,7 @@ impl Default for ProxyUserCredentialsDto {
             player_features: None,
             subsonic_password: None,
             music_id: None,
+            exp_date_from_inputs: false,
         }
     }
 }

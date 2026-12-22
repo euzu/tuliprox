@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Provider expiry in the account info of a user.** With `exp_date_from_inputs: true` on a user, players show the
+  earliest expiry of the inputs behind the user's target. The date never extends the user's own `exp_date`. The switch
+  is also in the user form of the Web UI. See
+  [Expiry from inputs](docs/src/configuration/api-proxy.md#expiry-from-inputs-exp_date_from_inputs).
+
 - **Maintenance refusals are recognisable in the log and in the stream history.** Serving the maintenance
   stream now writes one info log line per served stream (user, channel, reason "maintenance mode", without
   credentials or URLs). The stream history records these answers as `maintenance_rejected` instead of
