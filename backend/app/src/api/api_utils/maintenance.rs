@@ -77,15 +77,15 @@ pub(crate) async fn maintenance_rejection_response(
 
 /// The info line for one served maintenance stream. The channel title goes
 /// through the log sanitizer; no URL is logged.
-pub(super) fn maintenance_served_log_line(username: &str, title: &str, virtual_id: u32) -> String {
+pub(super) fn maintenance_refusal_log_line(username: &str, title: &str, virtual_id: u32) -> String {
     format!(
-        "Maintenance mode: serving maintenance stream to user {username} for channel '{}' (virtual_id {virtual_id})",
+        "Maintenance mode: refused playback for user {username} on channel '{}' (virtual_id {virtual_id})",
         sanitize_sensitive_info(title)
     )
 }
 
-pub(super) fn log_maintenance_stream_served(username: &str, title: &str, virtual_id: u32) {
-    info!("{}", maintenance_served_log_line(username, title, virtual_id));
+pub(super) fn log_maintenance_refusal(username: &str, title: &str, virtual_id: u32) {
+    info!("{}", maintenance_refusal_log_line(username, title, virtual_id));
 }
 
 pub(crate) fn blocks_new_playback(

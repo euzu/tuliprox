@@ -247,3 +247,20 @@ fn ics_extreme_template_and_dummy_texts_are_rejected() {
     let err = source.prepare().unwrap_err();
     assert!(err.to_string().contains("ics.dummy.description"));
 }
+
+#[test]
+fn source_cache_duration_is_parsed_and_kept_apart_from_a_missing_value() {
+    let prepared = |value: Option<&str>| {
+        let mut source = EpgSourceDto {
+            url: "http://example.com/guide.xml".to_string(),
+            cache_duration: value.map(str::to_string),
+            ..EpgSourceDto::default()
+        };
+        source.prepare().map(|()| source.cache_duration_seconds)
+    };
+    assert_eq!(prepared(Some(" 12h ")).expect("hours"), Some(43_200));
+    assert_eq!(prepared(Some("0")).expect("zero"), Some(0));
+    assert_eq!(prepared(Some("  ")).expect("blank"), None);
+    assert_eq!(prepared(None).expect("missing"), None);
+    assert!(prepared(Some("soon")).is_err());
+}

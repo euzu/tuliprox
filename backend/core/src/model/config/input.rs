@@ -1582,6 +1582,15 @@ impl ConfigInput {
         std::iter::once(root).chain(aliases)
     }
 
+    /// Expiry of the account that stays valid longest. Disabled and expired accounts and accounts
+    /// without a date do not count.
+    pub fn latest_valid_exp_date(&self) -> Option<i64> {
+        self.account_slots()
+            .filter(|slot| slot.enabled && !is_input_expired(slot.exp_date))
+            .filter_map(|slot| slot.exp_date)
+            .max()
+    }
+
     /// Account used for playlist downloads: the root, or the first usable alias
     /// when the root is excluded or expired.
     pub fn playlist_account(&self) -> Option<Cow<'_, ConfigInput>> { self.playlist_accounts().next() }
@@ -2623,6 +2632,35 @@ mod tests {
         input.account_disabled = false;
         input.exp_date = Some(1);
         assert_eq!(names(&input), ["first", "second"]);
+    }
+
+    #[test]
+    fn latest_valid_exp_date_ignores_disabled_expired_and_undated_accounts() {
+        let alias = |id, enabled, exp_date| ConfigInputAlias {
+            exp_date,
+            enabled,
+            ..alias_account(id, &format!("alias-{id}"), "http://example.com", "user", "pass")
+        };
+        let mut input = ConfigInput {
+            enabled: true,
+            exp_date: Some(4_000_000_000),
+            aliases: Some(vec![
+                alias(1, true, Some(4_000_000_100)),
+                alias(2, false, Some(4_000_000_200)),
+                alias(3, true, None),
+                alias(4, true, Some(1)),
+            ]),
+            ..ConfigInput::default()
+        };
+        assert_eq!(input.latest_valid_exp_date(), Some(4_000_000_100));
+
+        input.aliases = None;
+        assert_eq!(input.latest_valid_exp_date(), Some(4_000_000_000));
+        input.exp_date = Some(1);
+        assert_eq!(input.latest_valid_exp_date(), None, "an expired account has no valid date");
+        input.exp_date = Some(4_000_000_000);
+        input.enabled = false;
+        assert_eq!(input.latest_valid_exp_date(), None, "a disabled input does not count");
     }
 
     fn alias_account(id: u16, name: &str, url: &str, username: &str, password: &str) -> ConfigInputAlias {

@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
       "MAPPING": "List of mapping IDs to apply to this target.",
+      "RENAME": "Umbenennungsregeln laufen in Listenreihenfolge nacheinander. Jede Regel ersetzt den Text, der auf ihren regulären Ausdruck im gewählten Feld passt. Die Ersetzung kann Fanggruppen wie $1 verwenden. Vorlagenplatzhalter wie !NAME! werden vor Ausführung der Regel aufgelöst.",
       "NAME": "Human readable name for this entry. Used for selective processing via -t CLI arg.",
       "USE_MEMORY_CACHE": "If enabled, the playlist is cached in RAM to reduce disk overhead (increases memory usage).",
       "WATCH": "List of group patterns to monitor. Each pattern is a regular expression matched against the group name (e.g. ^Sport.* or (?i)event). Each entry reports channel changes, new groups and/or removed groups. Notifications are sent via configured messaging."
@@ -488,6 +489,7 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
+      "CACHE_DURATION": "Wie lange der heruntergeladene Guide wiederverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, 0 lädt bei jedem Update neu.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
       "URL": "The URL of the XMLTV EPG file."
@@ -790,6 +792,7 @@
       "SERVER": "Target proxy server address or definition.",
       "STATUS": "The active or disabled state of the user proxy credential.",
       "TOKEN": "Unique API token that can be used instead of username/password.",
+      "EXP_DATE_FROM_INPUTS": "Player zeigen das Ablaufdatum der Anbieter-Konten hinter dem Target: das früheste Datum aller Inputs, je Input zählt das am längsten gültige Konto. Das ändert nur die Anzeige und verlängert nie das eigene Ablaufdatum des Benutzers.",
       "UI_ENABLED": "If true, this user can log into the simplified WebUI bouquet editor (default true).",
       "PLAYER_API_ENABLED": "Aktiviert oder deaktiviert den Player-API-Zugriff (/api/v1/me/*, MCP-Player-Tools) für diesen Benutzer. Falls nicht gesetzt, erbt er vom Plan oder folgt dem Web-UI-Zugriff (ui_enabled).",
       "PRIORITY": "Connection priority assigned to this user proxy context. Default = 0, lowest priority = 127, highest priority = -128.",
@@ -930,7 +933,11 @@
       "FILTER": "Global filter expression applied to the target before creating explicit outputs.",
       "FORCE_REDIRECT": "Forces streams directly to the proxy or the provider instead of resolving individually.",
       "PROCESSING_ORDER": "Determines the priority or the sequence in which target channels are matched and listed.",
-      "FAILOVER_GROUPS_LINK": "Öffnet die Failover-Gruppen-Verwaltungsansicht, vorgefiltert auf Kanäle dieses Ziels."
+      "FAILOVER_GROUPS_LINK": "Öffnet die Failover-Gruppen-Verwaltungsansicht, vorgefiltert auf Kanäle dieses Ziels.",
+      "RENAME_FIELD": "Das Feld, das diese Regel umschreibt. Für neue Regeln werden nur Felder angeboten, die rename ändern kann; eine vorhandene Regel mit einem anderen Feld bleibt sichtbar.",
+      "RENAME_PATTERN": "Regulärer Ausdruck, der gegen den aktuellen Feldwert geprüft wird. Er kann Vorlagenplatzhalter wie !NAME! enthalten. Ein leeres oder ungültiges Muster kann nicht gespeichert werden.",
+      "RENAME_NEW_NAME": "Ersetzungstext für den übereinstimmenden Text. Fanggruppen aus dem Muster können als $1, $2 usw. referenziert werden.",
+      "RENAME_SAMPLE_TEXT": "Geben Sie hier Text ein, um zu sehen, wie die Regeln für das gewählte Feld ihn umschreiben."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Telegram Bot API token. Obtain this from @BotFather.",
@@ -1325,8 +1332,8 @@
     "COLLAPSE_ALIASES": "Aliasse von {name} einklappen",
     "EXPAND_ALIASES": "Aliasse von {name} ausklappen",
     "CATEGORY_FILTER": "Whitelist / Blacklist",
-    "CATEGORY_ORDER": "Kategorie-Reihenfolge (Xtream)",
-    "CATEGORY_ORDER_HINT": "Gilt für die Xtream-Kategorielisten. Player, die nach diesen Listen sortieren, zeigen deine Reihenfolge; M3U-Playlisten behalten die Provider-Reihenfolge.",
+    "CATEGORY_ORDER": "Kategorie-Reihenfolge",
+    "CATEGORY_ORDER_HINT": "Gilt für die Xtream-Kategorielisten und die M3U-Playlist. Player, die nach diesen Listen sortieren, zeigen deine Reihenfolge; die M3U-Playlist folgt deiner Reihenfolge für ihre Gruppen.",
     "CATEGORY_ORDER_PROVIDER": "Provider-Reihenfolge",
     "CATEGORY_ORDER_ASC": "A-Z",
     "CATEGORY_ORDER_DESC": "Z-A",
@@ -1601,6 +1608,7 @@
     "EXPLORER_VIRTUAL_GROUP_EDITED": "Bearbeitet",
     "EXPLORER_VIRTUAL_GROUP_WITHOUT_EPG": "Ohne EPG",
     "EXPORT_STYLE": "Export Style",
+    "EXP_DATE_FROM_INPUTS": "Ablauf aus den Inputs",
     "EXP_DATE": "Exp. date",
     "EXTENDED_ATTRIBUTES": "Extended Attributes",
     "EXTENSIONS": "Extensions",
@@ -2201,6 +2209,13 @@
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
     "RENAME_SETTINGS": "Rename Settings",
+    "ADD_RENAME_RULE": "Umbenennungsregel hinzufügen",
+    "EDIT_RENAME_RULE": "Umbenennungsregel bearbeiten",
+    "SAMPLE_TEXT": "Beispieltext",
+    "SAMPLE_RESULT": "Ergebnis",
+    "UNKNOWN_MAPPING": "unbekannt",
+    "RENAME_PATTERN_EMPTY": "Das Muster darf nicht leer sein.",
+    "RENAME_PATTERN_INVALID": "Ungültiges Muster:",
     "REPEAT_PASSWORD": "Repeat Password",
     "RESOLVE": "Resolve",
     "RESOLVE_SERIES": "Resolve Series",

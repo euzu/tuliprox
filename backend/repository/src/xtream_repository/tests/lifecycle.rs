@@ -29,6 +29,50 @@ fn merge_preserves_missing_series_tmdb_and_release_date() {
 }
 
 #[test]
+fn merge_keeps_the_series_genre_only_for_the_same_series_without_an_own_genre() {
+    let series = |tmdb, genre: &str| {
+        StreamProperties::Series(Box::new(SeriesStreamProperties {
+            tmdb,
+            genre: Some(genre.into()),
+            ..SeriesStreamProperties::default()
+        }))
+    };
+    let old_props = series(Some(1396), "Drama, Crime");
+
+    for (tmdb, own, expected) in [
+        (Some(1396), "", "Drama, Crime"),
+        (None, " ", "Drama, Crime"),
+        (Some(1396), "Comedy", "Comedy"),
+        (Some(1), "", ""),
+    ] {
+        let mut new_props = series(tmdb, own);
+        merge_preserved_stream_properties(&mut new_props, &old_props);
+        assert_eq!(new_props.genre().map(AsRef::as_ref), Some(expected), "tmdb={tmdb:?} own={own:?}");
+    }
+}
+
+#[test]
+fn merge_drops_the_release_date_of_another_series() {
+    let series = |tmdb, date: Option<&str>| {
+        StreamProperties::Series(Box::new(SeriesStreamProperties {
+            tmdb,
+            release_date: date.map(Into::into),
+            ..SeriesStreamProperties::default()
+        }))
+    };
+    let old_props = series(Some(1396), Some("2008-01-20"));
+
+    for (tmdb, expected) in
+        [(Some(1), None), (Some(1396), Some("2008-01-20")), (Some(0), Some("2008-01-20")), (None, Some("2008-01-20"))]
+    {
+        let mut new_props = series(tmdb, None);
+        merge_preserved_stream_properties(&mut new_props, &old_props);
+        let StreamProperties::Series(merged) = new_props else { panic!("expected series properties") };
+        assert_eq!(merged.release_date.as_deref(), expected, "tmdb={tmdb:?}");
+    }
+}
+
+#[test]
 fn merge_preserves_missing_video_year() {
     let mut new_props =
         StreamProperties::Video(Box::new(VideoStreamProperties { year: None, ..VideoStreamProperties::default() }));

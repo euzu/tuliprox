@@ -1,0 +1,60 @@
+.tp__target-rename-editor {
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-small);
+
+  &__toolbar {
+    display: flex;
+    flex-flow: row;
+  }
+
+  &__actions {
+    display: flex;
+    flex-flow: row nowrap;
+  }
+
+  &__sample {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+    padding-top: var(--gap-small);
+    border-top: 1px solid var(--border-color);
+  }
+
+  &__dialog {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+    min-width: 20rem;
+  }
+
+  &__error {
+    color: var(--attention-color);
+    font-size: var(--font-size-md);
+  }
+}
+
+.tp__target-mapping-editor {
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-small);
+
+  &__list {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+  }
+
+  &__row {
+    display: flex;
+    flex-flow: row;
+    align-items: center;
+    gap: var(--gap-small);
+
+    > span {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+  }
+}

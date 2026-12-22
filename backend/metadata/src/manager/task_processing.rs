@@ -433,8 +433,10 @@ impl InputWorker {
         match task {
             UpdateTask::ResolveVod { id, reason, .. } => {
                 let fetch_info = reason.contains(ResolveReason::Info);
-                let resolve_tmdb =
-                    fetch_info || reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date);
+                let resolve_tmdb = fetch_info
+                    || reason.contains(ResolveReason::Tmdb)
+                    || reason.contains(ResolveReason::Date)
+                    || reason.contains(ResolveReason::Genre);
                 let resolve_tmdb_rating = reason.contains(ResolveReason::TmdbRating);
                 let will_probe = reason.contains(ResolveReason::Probe);
 
@@ -488,7 +490,9 @@ impl InputWorker {
             }
             UpdateTask::ResolveSeries { id, reason, .. } => {
                 let fetch_info = reason.contains(ResolveReason::Info);
-                let resolve_tmdb = reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date);
+                let resolve_tmdb = reason.contains(ResolveReason::Tmdb)
+                    || reason.contains(ResolveReason::Date)
+                    || reason.contains(ResolveReason::Genre);
                 let resolve_tmdb_rating = reason.contains(ResolveReason::TmdbRating);
                 let will_probe = reason.contains(ResolveReason::Probe);
                 let series_probe_settings = {

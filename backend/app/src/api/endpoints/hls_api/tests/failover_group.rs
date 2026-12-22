@@ -850,6 +850,25 @@ async fn hls_entry_probe_failure_writes_connect_failed_for_failed_member() {
 }
 
 #[tokio::test]
+async fn hls_entry_refused_by_maintenance_records_the_channel() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).hls().with_stream_history().build().await;
+    let channel = super::super::get_stream_channel(&env.app_state, &env.target, env.plain_vid).await.expect("channel");
+    env.app_state.maintenance.add(&channel.input_name, None, 1).await.expect("maintenance");
+
+    env.get_hls_manifest(env.plain_vid).await;
+
+    let writer = env.app_state.connection_manager.history_writer().load_full().expect("history writer enabled");
+    let records = writer.get_current_batch().await.expect("history batch");
+    let mut refusals = records.iter().filter(|record| record.event_type == StreamHistoryEventType::MaintenanceRejected);
+    let refused = refusals.next().expect("refusal record");
+    assert!(refusals.next().is_none(), "one refusal, one record");
+    assert_eq!(refused.title.as_deref(), Some(channel.title.as_ref()));
+    assert_eq!(refused.group.as_deref(), Some(channel.group.as_ref()));
+    assert_eq!(refused.virtual_id, Some(env.plain_vid));
+    assert_eq!(refused.provider_id, Some(channel.provider_id));
+}
+
+#[tokio::test]
 async fn legacy_hls_group_session_registers_selected_member_identity() {
     let env =
         GroupPlaybackEnv::new(&["solis", "korath"]).hls().with_qos("korath", 2, 95).with_stream_history().build().await;
