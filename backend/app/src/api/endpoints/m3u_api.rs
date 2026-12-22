@@ -43,12 +43,15 @@ use shared::{
     error::TuliproxError,
     model::{
         CatchupProperties, ConnectFailureReason, FieldGetAccessor, PlaylistEntry, PlaylistItemType, StreamProperties,
-        TargetType, UserConnectionPermission,
+        TargetType, UserConnectionPermission, VirtualId,
     },
     utils::{concat_path, extract_extension_from_url, sanitize_sensitive_info},
 };
 use std::{borrow::Cow, sync::Arc};
-use tuliprox_repository::target_stream_item::{classify_virtual_id, member_to_m3u_item, ResolvedStreamTarget};
+use tuliprox_repository::{
+    target_stream_item::{classify_virtual_id, member_to_m3u_item, ResolvedStreamTarget},
+    FailoverGroupRecord,
+};
 use tuliprox_session::{failover_group::FailureClass, ResolvedIdentity};
 
 async fn m3u_api(
@@ -183,6 +186,28 @@ pub(crate) fn m3u_stream_session_key(
     }
 }
 
+/// Runs the failure cleanup of one playback attempt with the identity the
+/// attempt resolved at route entry. Re-resolving here could pick up a
+/// binding recorded by a concurrent request and remove that playback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_m3u_attempt_failure(
+    app_state: &Arc<AppState>,
+    username: &str,
+    identity: &ResolvedIdentity,
+    fingerprint: &Fingerprint,
+    session_vid: u32,
+    pli: &shared::model::M3uPlaylistItem,
+    stream_ext: Option<&str>,
+    archive_discriminator: Option<&str>,
+    failure_class: Option<FailureClass>,
+    group: Option<&FailoverGroupRecord>,
+    member_vid: VirtualId,
+) {
+    let session_key =
+        m3u_stream_session_key(identity, fingerprint, username, session_vid, pli, stream_ext, archive_discriminator);
+    handle_stream_failure_for_group(app_state, username, &session_key, failure_class, group, member_vid).await;
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(in crate::api) async fn m3u_api_stream_loaded(
     user: Arc<ProxyUserCredentials>,
@@ -199,6 +224,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
     resolved_target: Option<ResolvedStreamTarget>,
     join_shared: bool,
     is_head: bool,
+    attempt_identity: Option<&ResolvedIdentity>,
 ) -> StreamPlaybackOutcome {
     m3u_api_stream_loaded_dedicated(
         user,
@@ -216,6 +242,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded(
         join_shared,
         false,
         is_head,
+        attempt_identity,
     )
     .await
 }
@@ -237,6 +264,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     join_shared: bool,
     dedicated: bool,
     is_head: bool,
+    attempt_identity: Option<&ResolvedIdentity>,
 ) -> StreamPlaybackOutcome {
     let target_name = &target.name;
     if !target.has_output(TargetType::M3u) {
@@ -347,10 +375,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 FailureClass::Stream,
             );
         }
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
+                .await;
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
             fingerprint,
+            &identity,
             virtual_id.get(),
             req_headers,
         )
@@ -388,10 +420,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 tv_entry_head_response(app_state, &channel_id, is_hls_request).await.into_response(),
             );
         }
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
+                .await;
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
             fingerprint,
+            &identity,
             virtual_id.get(),
             req_headers,
         )
@@ -425,10 +461,14 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     }
 
     if pli.item_type.is_local() {
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity)
+                .await;
         let guarded = crate::api::api_utils::resolve_guarded_admission(
             app_state,
             &user,
             fingerprint,
+            &identity,
             virtual_id.get(),
             req_headers,
         )
@@ -498,7 +538,8 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
     let effective_stream_ext = effective_playback_extension(pli.item_type, &pli.url, stream_ext);
     let extension = effective_stream_ext.unwrap_or_default();
     let session_vid = resolved_target.group().map_or(virtual_id.get(), |g| g.group_vid.get());
-    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+    let identity =
+        crate::api::api_utils::resolve_attempt_identity(app_state, &user, fingerprint, is_head, attempt_identity).await;
     let session_key = m3u_stream_session_key(
         &identity,
         fingerprint,
@@ -588,6 +629,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                     session,
                     stream_channel,
                     crate::api::api_utils::ForceStreamRequestContext {
+                        is_head,
                         req_headers,
                         input: &input,
                         user: &user,
@@ -622,6 +664,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 &input,
                 req_headers,
                 extension == HLS_EXT,
+                is_head,
             )
             .await,
             FailureClass::Stream,
@@ -778,6 +821,8 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
                 Some(connection_kind),
                 &original_hls_entry_path,
                 HlsRequestStage::Entry,
+                Some(&identity),
+                is_head,
             )
             .await
             .into_response(),
@@ -839,6 +884,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         join_shared,
         may_free_join,
         dedicated,
+        is_head,
     )
     .await
 }
@@ -1152,9 +1198,10 @@ fn archive_member_item(
     resolved_target: &ResolvedStreamTarget,
     pli: shared::model::M3uPlaylistItem,
     start_ts: i64,
+    bypass_maintenance: bool,
 ) -> shared::model::M3uPlaylistItem {
     if let Some(group) = resolved_target.group() {
-        let order = archive_member_order(app_state, target, group, start_ts);
+        let order = archive_member_order(app_state, target, group, start_ts, bypass_maintenance);
         if let Some(&best_idx) = order.first() {
             return member_to_m3u_item(group, best_idx);
         }
@@ -1230,6 +1277,7 @@ async fn m3u_api_stream(
             None,
             false,
             is_head,
+            None,
         )
         .await
         .into_response();
@@ -1263,7 +1311,8 @@ async fn m3u_api_stream(
             raw_query,
         )
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
-        let catchup_pli = archive_member_item(app_state, &target, &resolved_target, pli, start_ts);
+        let catchup_pli =
+            archive_member_item(app_state, &target, &resolved_target, pli, start_ts, user.is_recording_proxy_user());
         let input = try_option_bad_request!(
             app_state.app_config.get_input_by_name(&catchup_pli.input_name),
             true,
@@ -1309,6 +1358,7 @@ async fn m3u_api_stream(
         false,
         dedicated,
         is_head,
+        None,
     )
     .await
     .into_response()
@@ -1363,7 +1413,9 @@ async fn m3u_api_stream_nested(
         None => None,
     };
     let pli = match archive_start_ts {
-        Some(start_ts) => archive_member_item(app_state, &target, &resolved_target, pli, start_ts),
+        Some(start_ts) => {
+            archive_member_item(app_state, &target, &resolved_target, pli, start_ts, user.is_recording_proxy_user())
+        }
         None => pli,
     };
     let input = try_option_bad_request!(
@@ -1437,6 +1489,7 @@ async fn m3u_api_stream_nested(
         false,
         dedicated,
         is_head,
+        None,
     )
     .await
     .into_response()
@@ -1496,7 +1549,7 @@ async fn m3u_api_catchup(
             raw_query.as_deref(),
         )
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
-        let order = archive_member_order(&app_state, &target, group, start_ts);
+        let order = archive_member_order(&app_state, &target, group, start_ts, user.is_recording_proxy_user());
         if order.is_empty() {
             return axum::http::StatusCode::NOT_FOUND.into_response();
         }
@@ -1505,6 +1558,10 @@ async fn m3u_api_catchup(
         vec![pli]
     };
 
+    // Resolved once here: every candidate attempt and its failure cleanup
+    // use this identity, even if a concurrent header request binds meanwhile.
+    let identity =
+        app_state.active_users.request_identity(&user.username, &fingerprint, method == axum::http::Method::HEAD).await;
     let num_candidates = candidates.len();
     let mut last_response = None;
     for (cand_idx, cand_pli) in candidates.into_iter().enumerate() {
@@ -1552,6 +1609,7 @@ async fn m3u_api_catchup(
             Some(classified.clone()),
             false,
             method == axum::http::Method::HEAD,
+            Some(&identity),
         )
         .await;
 
@@ -1562,7 +1620,6 @@ async fn m3u_api_catchup(
         // A failed HEAD probe stays read-only: no binding, no failure handling.
         if method != axum::http::Method::HEAD {
             let session_vid = classified.group().map_or(cand_pli.virtual_id.get(), |g| g.group_vid.get());
-            let identity = app_state.active_users.resolve_identity(&user.username, &fingerprint).await;
             let session_key =
                 create_m3u_catchup_session_key(&identity, &user.username, session_vid, &archive_discriminator);
             handle_stream_failure_for_group(
@@ -1574,6 +1631,7 @@ async fn m3u_api_catchup(
                 cand_pli.virtual_id,
             )
             .await;
+            app_state.active_users.rebind_identity(&user.username, &fingerprint, &identity).await;
         }
         last_response = Some(outcome.into_response());
     }
@@ -2592,8 +2650,14 @@ mod tests {
         let pli = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8");
         let start_ts = chrono::Utc::now().timestamp() - 3600;
 
-        let result =
-            super::archive_member_item(&env.app_state, &env.target, &ResolvedStreamTarget::Item, pli.clone(), start_ts);
+        let result = super::archive_member_item(
+            &env.app_state,
+            &env.target,
+            &ResolvedStreamTarget::Item,
+            pli.clone(),
+            start_ts,
+            false,
+        );
         assert_eq!(result.url, pli.url);
         assert_eq!(result.input_name, pli.input_name);
     }
@@ -2621,6 +2685,7 @@ mod tests {
             &ResolvedStreamTarget::Group(env.group_record.clone()),
             member_0_item,
             start_ts,
+            false,
         );
         assert_eq!(result.virtual_id, member_1_item.virtual_id);
         assert_eq!(result.input_name, member_1_item.input_name);

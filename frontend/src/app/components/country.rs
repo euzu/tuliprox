@@ -1,5 +1,7 @@
 use crate::{hooks::use_service_context, i18n::use_translation, utils::t_safe};
-use yew::{classes, component, html, AttrValue, Html, Properties};
+use futures::future::abortable;
+use wasm_bindgen_futures::spawn_local;
+use yew::{classes, component, hook, html, use_effect_with, use_force_update, AttrValue, Html, Properties};
 
 pub fn display_country_code(code: Option<&str>) -> Option<String> {
     let normalized = code?.trim().to_ascii_uppercase();
@@ -18,12 +20,41 @@ pub struct CountryProps {
     pub classes: Option<String>,
 }
 
+/// Renders the component again once the flags are loaded. They often arrive after the first streams of a page load,
+/// and a component with unchanged properties is not rendered again by its parent. The wait ends with the component:
+/// without `GeoIP` the flags are never loaded.
+#[hook]
+fn use_loaded_flags(has_country: bool) {
+    let flags = use_service_context().flags.clone();
+    let update = use_force_update();
+    // Taken while rendering: the flags can arrive before the effect runs.
+    let waiting = has_country && !flags.is_loaded();
+    use_effect_with(waiting, move |waiting| {
+        let wait = waiting.then(|| {
+            let (loaded, handle) = abortable(async move { flags.wait_loaded().await });
+            spawn_local(async move {
+                if loaded.await.is_ok() {
+                    update.force_update();
+                }
+            });
+            handle
+        });
+        move || {
+            if let Some(handle) = wait {
+                handle.abort();
+            }
+        }
+    });
+}
+
 #[component]
 pub fn Country(props: &CountryProps) -> Html {
     let translate = use_translation();
     let services = use_service_context();
+    let country_code = display_country_code(props.country_code.as_deref());
+    use_loaded_flags(country_code.is_some());
 
-    if let Some(code) = display_country_code(props.country_code.as_deref()).as_ref() {
+    if let Some(code) = country_code.as_ref() {
         let country = t_safe(&translate, &format!("COUNTRY.{code}")).unwrap_or_else(|| code.clone());
         let flag_svg = services.flags.get_flag(code);
         return html! {

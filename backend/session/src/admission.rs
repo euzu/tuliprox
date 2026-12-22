@@ -239,6 +239,9 @@ pub async fn resolve_playback_request_admission_with_placeholder(
         );
     }
 
+    // Changing the channel after a closed catch-up must not wait for its reconnect window.
+    adm.connection_manager.release_abandoned_archives(&user.username, fingerprint, session_token).await;
+
     if !limits_enabled {
         if let Some(playback_id) = playback_id {
             let (admission, placeholder_info) = adm

@@ -420,6 +420,7 @@ async fn replace_playback_id_does_not_affect_other_users_and_preserves_shared_pr
         alice_sub,
         Vec::new(),
         1,
+        shared::defaults::default_shared_burst_secs(),
         Some(crate::ManagedProviderHandle::new(Arc::clone(&manager.provider_manager), origin_handle)),
         pending_a,
         0,

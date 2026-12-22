@@ -110,13 +110,15 @@ pub(super) async fn playlist_analytics(
     ([(HEADER_PLAYLIST_SCOPE_REVISION, revision)], Json(TargetAnalyticsResponseDto { targets: entries }))
 }
 
-pub(super) async fn playlist_analytics_unmapped_csv(
-    State(app_state): State<Arc<AppState>>,
-    Path(target_id): Path<u16>,
-    headers: HeaderMap,
+async fn serve_target_analytics_csv(
+    app_state: &Arc<AppState>,
+    headers: &HeaderMap,
+    target_id: u16,
+    file_path: fn(&std::path::Path) -> std::path::PathBuf,
+    filename_suffix: &str,
 ) -> Response {
     let (target_name, storage_path) = {
-        let sources = match app_state.playlist_sources_for_request(&headers) {
+        let sources = match app_state.playlist_sources_for_request(headers) {
             Ok(sources) => sources,
             Err(status) => return status.into_response(),
         };
@@ -129,7 +131,7 @@ pub(super) async fn playlist_analytics_unmapped_csv(
         };
         (target.name.clone(), storage_path)
     };
-    let csv_path = tuliprox_repository::get_target_analytics_unmapped_file_path(&storage_path);
+    let csv_path = file_path(&storage_path);
     let Ok(file) = tokio::fs::File::open(&csv_path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -138,7 +140,7 @@ pub(super) async fn playlist_analytics_unmapped_csv(
     if sanitized.is_empty() {
         sanitized = format!("target-{target_id}");
     }
-    let filename = format!("{sanitized}-unmapped.csv");
+    let filename = format!("{sanitized}-{filename_suffix}");
 
     let stream = ReaderStream::new(file);
     let body = axum::body::Body::from_stream(stream);
@@ -149,4 +151,34 @@ pub(super) async fn playlist_analytics_unmapped_csv(
         .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\""))
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(super) async fn playlist_analytics_unmapped_csv(
+    State(app_state): State<Arc<AppState>>,
+    Path(target_id): Path<u16>,
+    headers: HeaderMap,
+) -> Response {
+    serve_target_analytics_csv(
+        &app_state,
+        &headers,
+        target_id,
+        tuliprox_repository::get_target_analytics_unmapped_file_path,
+        "unmapped.csv",
+    )
+    .await
+}
+
+pub(super) async fn playlist_analytics_catchup_without_epg_csv(
+    State(app_state): State<Arc<AppState>>,
+    Path(target_id): Path<u16>,
+    headers: HeaderMap,
+) -> Response {
+    serve_target_analytics_csv(
+        &app_state,
+        &headers,
+        target_id,
+        tuliprox_repository::get_target_analytics_catchup_without_epg_file_path,
+        "catchup-without-epg.csv",
+    )
+    .await
 }

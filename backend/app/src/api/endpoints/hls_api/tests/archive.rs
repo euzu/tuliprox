@@ -269,6 +269,8 @@ async fn hls_cache_archive_entry_uses_distinct_identity_and_preserves_origin() -
         Some(ConnectionKind::Normal),
         &super::super::build_virtual_hls_entry_path(&target, &input, &user, 12345),
         super::super::HlsRequestStage::Entry,
+        None,
+        false,
     )
     .await
     .into_response();

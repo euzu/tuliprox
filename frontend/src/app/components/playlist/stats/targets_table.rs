@@ -2,8 +2,8 @@ use crate::{
     app::components::{make_translated_header_callback, Card, Table, TableDefinition},
     i18n::use_translation,
     model::{
-        classify_target_status, format_number, format_relative_time, percent, relative_time, TargetStatus,
-        UiTargetAnalyticsEntry,
+        classify_target_status, format_days_tenths, format_number, format_relative_time, percent, relative_time, t_fmt,
+        TargetStatus, UiTargetAnalyticsEntry,
     },
 };
 use shared::model::{EpgAnalytics, TargetType};
@@ -19,6 +19,7 @@ crate::app::components::define_table_columns! {
         Series => ("series", "LABEL.SERIES"),
         Episodes => ("episodes", "LABEL.PLAYLIST_STATS_EPISODES_HEADER"),
         Epg => ("epg", "LABEL.PLAYLIST_EPG"),
+        Catchup => ("catchup", "LABEL.PLAYLIST_STATS_CATCHUP_CHANNELS"),
         Updated => ("updated", "LABEL.PLAYLIST_STATS_LAST_UPDATE"),
         Status => ("status", "LABEL.STATUS"),
     }
@@ -120,6 +121,29 @@ pub fn TargetsTable(props: &TargetsTableProps) -> Html {
                         let status = classify_target_status(analytics, now as i64);
                         epg_cell(analytics.and_then(|a| a.epg.as_ref()), status)
                     }
+                    Some(TargetStatsColumn::Catchup) => {
+                        let (value, title) = analytics.and_then(|a| a.catchup.as_ref().map(|c| (a, c))).map_or_else(
+                            || (DASH.to_string(), None),
+                            |(a, c)| {
+                                let count = format_number(c.channels);
+                                let value = match percent(c.channels, a.live.count) {
+                                    Some(pct) => format!("{count} ({pct:.1}%)"),
+                                    None => count,
+                                };
+                                let avg = c.avg_days_tenths.map_or_else(|| DASH.to_string(), format_days_tenths);
+                                let without = format_number(c.without_epg);
+                                (
+                                    value,
+                                    Some(t_fmt(
+                                        &translate,
+                                        "LABEL.PLAYLIST_STATS_CATCHUP_TABLE_TOOLTIP",
+                                        &[("avg", &avg), ("count", &without)],
+                                    )),
+                                )
+                            },
+                        );
+                        number_cell(value, title)
+                    }
                     Some(TargetStatsColumn::Updated) => html! {
                         { analytics.map_or_else(
                             || DASH.to_string(),
@@ -140,19 +164,22 @@ pub fn TargetsTable(props: &TargetsTableProps) -> Html {
 
     let table_definition = {
         let columns = columns.clone();
-        use_memo((props.targets.clone(), props.selected_target_id, props.now), move |(targets, _, _)| {
-            Rc::new(TableDefinition::<UiTargetAnalyticsEntry> {
-                table_id: "playlist.stats.targets".into(),
-                columns: columns.clone(),
-                row_key: Callback::from(|(_, item): (usize, Rc<UiTargetAnalyticsEntry>)| {
-                    item.target_id.to_string().into()
-                }),
-                items: (!targets.is_empty()).then(|| targets.clone()),
-                on_sort: Callback::noop(),
-                render_header_cell,
-                render_data_cell,
-            })
-        })
+        use_memo(
+            (props.targets.clone(), props.selected_target_id, props.now, translate.clone()),
+            move |(targets, ..)| {
+                Rc::new(TableDefinition::<UiTargetAnalyticsEntry> {
+                    table_id: "playlist.stats.targets".into(),
+                    columns: columns.clone(),
+                    row_key: Callback::from(|(_, item): (usize, Rc<UiTargetAnalyticsEntry>)| {
+                        item.target_id.to_string().into()
+                    }),
+                    items: (!targets.is_empty()).then(|| targets.clone()),
+                    on_sort: Callback::noop(),
+                    render_header_cell,
+                    render_data_cell,
+                })
+            },
+        )
     };
 
     let on_row_click = {

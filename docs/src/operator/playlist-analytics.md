@@ -20,7 +20,7 @@ The viewer overlays manual item overrides on the stored playlist, so an item can
 
 ### Permissions
 
-- **`playlist.read`**: Required to open the Stats page, inspect target metrics, and download the unmapped channels CSV export.
+- **`playlist.read`**: Required to open the Stats page, inspect target metrics, and download the CSV exports (unmapped channels, catch-up without EPG).
 - **`playlist.write`**: Required to trigger the **Update now** action from the header.
 - **`web_ui.landing_page: playlist_stats`**: Can be configured in `config.yml` as the initial dashboard landing page.
 
@@ -67,7 +67,24 @@ The viewer overlays manual item overrides on the stored playlist, so an item can
 - **Missing EPG by group**: Distribution of unmapped live channels across the top 4 groups plus an aggregated "Other" bucket.
 - **Export unmapped channels**: Downloads `analytics_unmapped.csv` for the selected target.
 
-### 2.5 All Targets Table
+### 2.5 Catch-up Panel
+
+Below the input/output and EPG panels, one panel summarizes archive playback for the selected target.
+Snapshots written before this panel existed have no catch-up section, and the panel stays hidden for them.
+A channel counts as catch-up when the published output advertises an archive for it: Xtream `tv_archive`,
+M3U catch-up attributes, or a timeshift. Channels switched off by mapping or override never count.
+A failover group is one published channel and counts once.
+
+- **KPIs**: Catch-up channel count with share of live channels, average archive depth (median in the
+  subtext), longest archive, and catch-up channels without EPG.
+- **Archive depth**: Channel counts for 1, 2-3, 4-6, 7, and 8+ days, plus channels whose depth is unknown.
+- **By type / by input**: Catch-up counts by catch-up mode (`xtream`, `default`, `append`, `shift`,
+  `flussonic`, ...) and by source input.
+- **By group**: Up to 50 groups with live count, catch-up count and share, deepest archive, and catch-up
+  channels with EPG. Groups past the cap are reported as a single omitted count.
+- **Export catch-up without EPG**: Downloads the catch-up channels that have no guide data as CSV.
+
+### 2.6 All Targets Table
 
 An overview table summarizes metrics across every configured target:
 
@@ -80,6 +97,7 @@ An overview table summarizes metrics across every configured target:
 | **Series** | Series count. |
 | **Episodes** | Episode count when known, "N+" when partially resolved, otherwise "—". |
 | **EPG** | Visual coverage bar and percentage. |
+| **Catch-up** | Catch-up channel count with share of live channels. The tooltip shows average depth and the count without EPG. |
 | **Updated** | Relative timestamp of the last update run. |
 | **Status** | Operational status badge. |
 
@@ -106,6 +124,7 @@ Analytics data is persisted during target finalization:
 | :--- | :--- |
 | `<storage_dir>/<target_name>/analytics.json` | JSON snapshot of `TargetAnalyticsDto`, written atomically via temporary file and rename. |
 | `<storage_dir>/<target_name>/analytics_unmapped.csv` | RFC 4180 CSV export of unmapped live channels with header `group,name,epg_channel_id,input`. |
+| `<storage_dir>/<target_name>/analytics_catchup_without_epg.csv` | RFC 4180 CSV export of catch-up channels without EPG with header `group,name,epg_channel_id,input,type,days`. The `days` field is empty when the channel states no depth. |
 | `<storage_dir>/input_<input_name>/status.json` | Input status file containing `epg_sources` with sanitized source labels, fetch timestamps, and errors. |
 
 Writing analytics is non-blocking: storage write errors are logged as warnings and do not fail target publication.

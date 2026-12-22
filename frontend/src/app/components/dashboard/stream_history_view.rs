@@ -203,6 +203,10 @@ fn top_qos_snapshots(
     filtered
 }
 
+fn maintenance_rejected_label_key(event_type: StreamHistoryEventType) -> Option<&'static str> {
+    (event_type == StreamHistoryEventType::MaintenanceRejected).then_some("LABEL.STREAM_HISTORY_MAINTENANCE_REJECTED")
+}
+
 fn qos_score_label(score: u8) -> &'static str {
     match score {
         85..=u8::MAX => "strong",
@@ -552,6 +556,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
     let translate_for_table = translate.clone();
     let table_def: Rc<TableDefinition<StreamHistoryRecordDto>> = use_memo(table_items.clone(), move |items| {
         let translate = translate_for_table.clone();
+        let translate_for_cells = translate.clone();
         TableDefinition {
             table_id: "stream_history.records".into(),
             columns: history_columns.clone(),
@@ -564,7 +569,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
                     .map_or_else(String::new, |column| translate.t(column.header_label()));
                 html! { <span>{label}</span> }
             }),
-            render_data_cell: Callback::from(|(_, col, record): (usize, usize, Rc<StreamHistoryRecordDto>)| {
+            render_data_cell: Callback::from(move |(_, col, record): (usize, usize, Rc<StreamHistoryRecordDto>)| {
                 match HistoryColumn::from_index(col) {
                     Some(HistoryColumn::Time) => {
                         html! { <span class="tp__stream-history__cell--time">{format_ts(record.event_ts_utc)}</span> }
@@ -576,7 +581,9 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
                         } else {
                             "tp__stream-history__badge tp__stream-history__badge--disconnect"
                         };
-                        html! { <span class={badge_class}>{record.event_type.to_string()}</span> }
+                        let label = maintenance_rejected_label_key(record.event_type)
+                            .map_or_else(|| record.event_type.to_string(), |key| translate_for_cells.t(key));
+                        html! { <span class={badge_class}>{label}</span> }
                     }
                     Some(HistoryColumn::Username) => {
                         html! { <span>{record.api_username.as_deref().unwrap_or("-")}</span> }
@@ -631,7 +638,16 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
                     },
                     Some(HistoryColumn::Reason) => html! {
                         <span>
-                            {record.disconnect_reason.as_ref().map_or_else(|| String::from("-"), ToString::to_string).replace('_', " ")}
+                            {
+                                match maintenance_rejected_label_key(record.event_type) {
+                                    Some(key) => translate_for_cells.t(key),
+                                    None => record
+                                        .disconnect_reason
+                                        .as_ref()
+                                        .map_or_else(|| String::from("-"), ToString::to_string)
+                                        .replace('_', " "),
+                                }
+                            }
                         </span>
                     },
                     Some(HistoryColumn::Ip) => html! {
@@ -895,8 +911,8 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_latest_request, optional_record_text_str, provider_summary_rows, qos_detail_rows, qos_score_label,
-        stream_history_tab_ids, stream_history_table_items, top_qos_snapshots,
+        is_latest_request, maintenance_rejected_label_key, optional_record_text_str, provider_summary_rows,
+        qos_detail_rows, qos_score_label, stream_history_tab_ids, stream_history_table_items, top_qos_snapshots,
     };
     use shared::model::{
         PagedResponseDto, PlaylistItemType, QosSnapshotRecordDto, QosSnapshotWindowDto, SearchRequest,
@@ -1043,6 +1059,18 @@ mod tests {
         assert_eq!(qos_score_label(70), "good");
         assert_eq!(qos_score_label(50), "watch");
         assert_eq!(qos_score_label(10), "poor");
+    }
+
+    #[test]
+    fn maintenance_rejected_event_uses_translated_label_key() {
+        assert_eq!(
+            maintenance_rejected_label_key(StreamHistoryEventType::MaintenanceRejected),
+            Some("LABEL.STREAM_HISTORY_MAINTENANCE_REJECTED")
+        );
+        assert_eq!(maintenance_rejected_label_key(StreamHistoryEventType::ConnectFailed), None);
+        assert_eq!(maintenance_rejected_label_key(StreamHistoryEventType::Connect), None);
+        assert_eq!(maintenance_rejected_label_key(StreamHistoryEventType::Disconnect), None);
+        assert_eq!(maintenance_rejected_label_key(StreamHistoryEventType::Failure), None);
     }
 
     #[test]

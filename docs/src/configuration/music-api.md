@@ -200,7 +200,8 @@ lock button at the top right and save when you are done.
    (or keep "Auto"), then run a library scan as described in step 1.
 2. **API settings:** Settings > Config > tab "Subsonic music API". This tab holds the `subsonic:` block: "Enabled",
    "Legacy plaintext auth", "Ignored articles", "Transcoding", "Max. transcodes", and the ListenBrainz and Last.fm
-   sections for scrobbling.
+   sections for scrobbling. The first-run setup wizard has a **Subsonic** step directly after the **Library** step
+   with the same fields.
 3. **User access:** Settings > User, open a user with "Edit" in the row menu.
    * "Music API password" sets the optional `subsonic_password`. "Generate" creates a random password in the
      browser, "Clear" removes it. Save the user to apply it.

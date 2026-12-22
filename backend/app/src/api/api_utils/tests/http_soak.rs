@@ -160,6 +160,7 @@ async fn http_provider_lease_soak_test() {
                         &session,
                         channel,
                         ForceStreamRequestContext {
+                            is_head: false,
                             req_headers: &HeaderMap::new(),
                             input: &input,
                             user: &user,

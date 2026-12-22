@@ -212,6 +212,9 @@ pub struct FailoverGroupsConfig {
     pub start: FailoverGroupStartConfig,
     pub failover: FailoverGroupRuntimeConfig,
     pub circuit: FailoverGroupCircuitConfig,
+    /// Replaces `reverse_proxy.stream.shared_burst_secs` and the input value for group streams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_burst_secs: Option<u64>,
 }
 
 impl Default for FailoverGroupsConfig {
@@ -228,6 +231,7 @@ impl Default for FailoverGroupsConfig {
             start: FailoverGroupStartConfig::default(),
             failover: FailoverGroupRuntimeConfig::default(),
             circuit: FailoverGroupCircuitConfig::default(),
+            shared_burst_secs: None,
         }
     }
 }
@@ -238,6 +242,7 @@ pub struct FailoverGroupPlayback {
     pub start: FailoverGroupStartConfig,
     pub failover: FailoverGroupRuntimeConfig,
     pub allow_provider_grace: bool,
+    pub shared_burst_secs: Option<u64>,
 }
 
 impl FailoverGroupsConfig {
@@ -278,6 +283,7 @@ impl FailoverGroupsConfig {
         config.policy = target.policy.unwrap_or(config.policy);
         config.allow_provider_grace = target.allow_provider_grace.unwrap_or(config.allow_provider_grace);
         config.failover.enabled = target.failover.unwrap_or(config.failover.enabled);
+        config.shared_burst_secs = target.shared_burst_secs.or(config.shared_burst_secs);
         config
     }
 
@@ -291,6 +297,7 @@ impl FailoverGroupsConfig {
             allow_provider_grace: target
                 .and_then(|target| target.allow_provider_grace)
                 .unwrap_or(self.allow_provider_grace),
+            shared_burst_secs: target.and_then(|target| target.shared_burst_secs).or(self.shared_burst_secs),
         }
     }
 }
@@ -318,6 +325,8 @@ pub struct FailoverGroupsTargetConfig {
     /// Switching members while watching; `None` uses `failover.enabled` of `config.yml`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failover: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_burst_secs: Option<u64>,
 }
 
 impl FailoverGroupsTargetConfig {
@@ -435,6 +444,26 @@ mod tests {
             serde_json::from_str(r#"{"circuit":{"cooldown_secs":120,"cooldown_max_secs":60}}"#).expect("parses");
         cfg.prepare().expect("valid");
         assert_eq!(cfg.circuit.cooldown_max_secs, 120);
+    }
+
+    #[test]
+    fn shared_burst_secs_round_trips_and_target_wins() {
+        assert!(!serde_json::to_string(&FailoverGroupsConfig::default()).expect("serializes").contains("shared_burst"));
+        let global: FailoverGroupsConfig = serde_json::from_str(r#"{"shared_burst_secs":5}"#).expect("parses");
+        assert!(!global.is_default());
+        assert!(serde_json::to_string(&global).expect("serializes").contains(r#""shared_burst_secs":5"#));
+
+        let json = r#"{"enabled":true,"shared_burst_secs":0}"#;
+        let target: FailoverGroupsTargetConfig = serde_json::from_str(json).expect("parses");
+        assert_eq!(serde_json::to_string(&target).expect("serializes"), json);
+        let unset = FailoverGroupsTargetConfig { enabled: true, ..FailoverGroupsTargetConfig::default() };
+
+        assert_eq!(FailoverGroupsConfig::default().playback(Some(&unset)).shared_burst_secs, None);
+        assert_eq!(global.playback(None).shared_burst_secs, Some(5));
+        assert_eq!(global.playback(Some(&unset)).shared_burst_secs, Some(5));
+        assert_eq!(global.playback(Some(&target)).shared_burst_secs, Some(0));
+        assert_eq!(global.for_target(&unset).shared_burst_secs, Some(5));
+        assert_eq!(global.for_target(&target).shared_burst_secs, Some(0));
     }
 
     #[test]

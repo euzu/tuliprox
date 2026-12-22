@@ -176,6 +176,7 @@ pub struct ForceStreamRequestContext<'a> {
     pub user: &'a ProxyUserCredentials,
     pub session_reservation_ttl_secs: u64,
     pub(crate) content_representation: crate::api::model::ProviderContentRepresentationMode,
+    pub is_head: bool,
 }
 
 /// Upper bound a media object (segment, init, key) waits. It stays well below a typical
@@ -361,7 +362,7 @@ pub(crate) use self::{
     },
     maintenance::{blocks_new_playback, is_running_playback, maintenance_rejection_response},
     provider_acquire::{
-        resolve_target_shared_lookup_key, should_apply_live_edge_trim, stream_details_has_custom_video,
+        resolve_target_shared_lookup_key, should_apply_first_rap_start, stream_details_has_custom_video,
         stream_response_with_provider_handle, StreamPlaybackOutcome,
     },
     provider_urls::{lookup_account_m3u_stream_url, select_provider_stream_url},
@@ -379,7 +380,8 @@ pub(crate) use self::{
     session_identity::{
         create_playback_session_fingerprint_with_identity, effective_playback_id_for_user, get_hls_session_ttl_secs,
         get_session_reservation_ttl_secs, is_session_based_playback, is_socket_bound_playback_session,
-        resolve_guarded_admission, should_pin_provider_for_session, sync_tp_bindings_with_config,
+        resolve_attempt_identity, resolve_guarded_admission, should_pin_provider_for_session,
+        sync_tp_bindings_with_config,
     },
     stalker::{resolve_initial_stalker_playback_url, resolve_stalker_stream_for_account, stalker_stream_kind},
     strategy::{resolve_redirect_location, should_redirect_playback},

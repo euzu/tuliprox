@@ -51,6 +51,9 @@ impl FlagsService {
         fut.await;
     }
 
+    /// Resolves as soon as the flags can be read, at once when they are loaded already.
+    pub async fn wait_loaded(&self) { self.loaded_channel.signal().wait_for(true).await; }
+
     pub async fn ensure_loaded_from_assets(&self) -> Result<FlagsLoadState, Error> {
         if self.is_loaded() {
             return Ok(FlagsLoadState::Loaded);
@@ -99,3 +102,21 @@ impl PartialEq for FlagsService {
 }
 
 impl Eq for FlagsService {}
+
+#[cfg(test)]
+mod tests {
+    use super::FlagsService;
+    use futures::FutureExt;
+
+    #[test]
+    fn wait_loaded_resolves_only_after_the_flags_are_loaded() {
+        let service = FlagsService::new();
+        let mut waiting = std::pin::pin!(service.wait_loaded());
+        assert_eq!(waiting.as_mut().now_or_never(), None);
+
+        service.loaded_channel.set(true);
+
+        assert_eq!(waiting.as_mut().now_or_never(), Some(()));
+        assert_eq!(service.wait_loaded().now_or_never(), Some(()));
+    }
+}

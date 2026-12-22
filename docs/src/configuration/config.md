@@ -18,6 +18,7 @@ template_path: template.yml
 failover_path: null                    # auto-detect failover.yml or failover.d in the config directory
 update_on_boot: false
 config_hot_reload: false
+auto_write_config_files: true          # false: only explicit saves change config files
 accept_insecure_ssl_certificates: false
 sleep_timer_mins: null
 connect_timeout_secs: 10
@@ -62,6 +63,7 @@ failover_groups:
 | `failover_path`                       | String | No       | auto-detected          | Failover override files: a single file or a directory with `.yml` / `.yaml` files, relative to the config directory. Holds corrections of automatic failover groups and your own groups, see [Failover Groups](./failover-groups.md#corrections-and-own-groups-failover-files). Default: `failover.yml` if it exists, else directory `failover.d`, else `failover.yml` (created by the Web UI on first save). CLI: `--failover <PATH>`.                                                                                 |
 | `update_on_boot`                      | Bool   | No       | `false`                | Forces Tuliprox to immediately query all providers and rebuild all playlists upon startup. If `false`, the proxy serves the local DB cache from the last run until the scheduler triggers the next update.                                                                                                                                                                                                                                                                                                              |
 | `config_hot_reload`                   | Bool   | No       | `false`                | Spawns a filesystem watcher for `mapping.yml`, `api-proxy.yml`, templates and the [failover files](./failover-groups.md#hot-reload). Upon saving, mappings, user credentials and failover corrections become active *without* a server restart. Mapping, template and failover directories are watched for `.yml` and `.yaml` files. **(See Bind-Mount Note below)**                                                                                                                                                    |
+| `auto_write_config_files`             | Bool   | No       | `true`                 | Set to `false` to keep Tuliprox from changing config files on its own. See [Automatic config file writes](#automatic-config-file-writes).                                                                                                                                                                                                                                                                                                                                                                               |
 | `accept_insecure_ssl_certificates`    | Bool   | No       | `false`                | Set to `true` if your upstream provider uses expired, self-signed, or improperly configured HTTPS certificates. Otherwise, the HTTP client drops the connection securely.                                                                                                                                                                                                                                                                                                                                               |
 | `sleep_timer_mins`                    | Int    | No       | `null`                 | Automatic kill-switch for proxied streams. Forcibly terminates active stream connections after X minutes (Protects against users falling asleep with the TV on).                                                                                                                                                                                                                                                                                                                                                        |
 | `connect_timeout_secs`                | Int    | No       | `10`                   | Maximum time (in seconds) Tuliprox waits to establish the initial TCP connection to a provider. `0` disables the timeout and the connection attempt continues until the provider closes it or a network timeout occurs (Warning: risk of hanging threads!).                                                                                                                                                                                                                                                             |
@@ -79,6 +81,33 @@ certificates and hostnames, even with `accept_insecure_ssl_certificates: true`. 
 trust to complete discovery. Trakt, metadata and playback clients retain this flag's behavior.
 
 ---
+
+#### Automatic config file writes
+
+Tuliprox updates config files on its own in a few cases: it moves users between `api-proxy.yml` and the user database
+after `use_user_db` changed, moves old plans to `plans.yml`, assigns missing music ids, adds a `plugins:` section on
+the first start, migrates plugin settings and stores account changes (expiry dates, bans, renewed or new panel accounts)
+in `source.yml` or the alias CSV. A file that needs no change is never rewritten, and `${env:VAR}` references stay as
+written. Plans moved to `plans.yml` and users moved to the user database are stored with their resolved values, and the
+credits reported by a panel replace the value of `panel_api.credits`.
+
+With `auto_write_config_files: false` only explicit saves write: the Web UI, the API and the setup wizard. Automatic
+changes apply in memory, the log names each file that was not updated, and the changes are gone after a restart.
+
+**Exception:** accounts of an input with a `panel_api` are always saved. They are bought or renewed at the provider and
+cost money, so new accounts, new credentials, expiry dates, bans and the cleanup of expired accounts go to `source.yml` or the
+alias CSV even when the option is off.
+
+What the option changes:
+
+* Expiry dates and bans reported by a provider without a `panel_api` are not saved. They are read again after
+  a restart, the expiry date at most once a day per account.
+* Accounts in `api-proxy.yml` without a `music_id` have no music state until an id is saved.
+* Users are not moved between `api-proxy.yml` and the user database. Until you move them, the entry in
+  `api-proxy.yml` wins over a user database entry with the same name after a reload. Saving or deleting a user in the
+  Web UI or the API completes the move and moves old plans to `plans.yml`.
+* Plugin settings stay on their old version until you save them.
+* A `config.yml` without a `plugins:` section keeps the plugins off.
 
 #### ⚠️ Important: `config_hot_reload` & Bind-Mounts
 

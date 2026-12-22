@@ -398,6 +398,7 @@ fn build_hls_cvs_response_from_bytes(
 
 async fn cvs_provisioning_manifest_api(
     fingerprint: Fingerprint,
+    method: axum::http::Method,
     axum::extract::Path((username, password)): axum::extract::Path<(String, String)>,
     axum::extract::Query(query): axum::extract::Query<ProvisioningManifestQuery>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -423,6 +424,7 @@ async fn cvs_provisioning_manifest_api(
         source.stream_context.identity(),
         &original_hls_entry_path,
         server_path.as_deref(),
+        method == axum::http::Method::HEAD,
     )
     .await
 }

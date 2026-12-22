@@ -169,6 +169,7 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
         &session_w1_1,
         make_catchup_channel("w1"),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &h1,
             input: &input,
             user: &user,
@@ -186,6 +187,7 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
         &session_w1_2,
         make_catchup_channel("w1"),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &h2,
             input: &input,
             user: &user,
@@ -213,6 +215,7 @@ async fn catchup_abort_seek_and_window_change_preserve_correct_affinity() {
         &session_w2,
         channel_w2,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &h_w2,
             input: &input,
             user: &user,
@@ -395,6 +398,7 @@ async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reserva
         playback_id: Some("pb-catchup"),
         placeholder_identity: Some(stale_identity),
         bound_member: None,
+        keep_session: false,
     })
     .await;
 

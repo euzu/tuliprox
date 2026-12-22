@@ -351,9 +351,37 @@ async fn archive_member_order_ranks_capable_members_and_caps_by_max_attempts() {
         &env.target,
         &env.group_record,
         start_ts,
+        false,
     );
     // korath (index 1) has 7 days archive covering start_ts; solis (index 0) has none
     assert_eq!(order, vec![1]);
+}
+
+#[tokio::test]
+async fn archive_member_order_leaves_out_members_in_maintenance() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .without_plain_channel()
+        .with_member_archives(&[Some(7), Some(7)])
+        .build()
+        .await;
+    let start_ts = chrono::Utc::now().timestamp() - 3600;
+    let order = |bypass| {
+        crate::api::api_utils::failover_group::archive_member_order(
+            &env.app_state,
+            &env.target,
+            &env.group_record,
+            start_ts,
+            bypass,
+        )
+    };
+    assert_eq!(order(false), vec![0, 1]);
+
+    env.app_state.maintenance.add("solis", None, 1).await.expect("maintenance");
+    assert_eq!(order(false), vec![1]);
+    assert_eq!(order(true), vec![0, 1], "recordings play inputs in maintenance");
+
+    env.app_state.maintenance.add("korath", None, 1).await.expect("maintenance");
+    assert_eq!(order(false), vec![0], "one member answers with the maintenance stream");
 }
 
 #[tokio::test]
@@ -377,6 +405,69 @@ async fn timeshift_failover_skips_candidate_returning_custom_video_and_cleans_up
 
     // Finding 2: solis's session/lease was terminated before korath was opened; only korath's session remains.
     assert_eq!(env.active_session_vids("viewer").await, vec![env.group_vid]);
+}
+
+#[tokio::test]
+async fn xtream_timeshift_candidates_keep_the_entry_identity_after_first_cleanup() {
+    use crate::{api::api_utils::create_catchup_session_key, auth::Fingerprint, model::ProxyUserCredentials};
+    use tuliprox_session::ResolvedIdentity;
+
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .without_plain_channel()
+        .channel_unavailable_video()
+        .origin_status("solis", 503)
+        .with_member_archives(&[Some(7), Some(7)])
+        .build()
+        .await;
+
+    let start = (chrono::Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%d:%H-%M").to_string();
+    let action_path = format!("60/{start}");
+    let addr: SocketAddr = "127.0.0.1:12345".parse().expect("addr");
+    let tp_token =
+        create_catchup_session_key(&ResolvedIdentity::Tp("start-1".to_string()), "viewer", env.group_vid, &action_path);
+    let classic_token = create_catchup_session_key(
+        &ResolvedIdentity::Classic("127.0.0.1|".to_string()),
+        "viewer",
+        env.group_vid,
+        &action_path,
+    );
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "viewer".to_string();
+    let bound = Fingerprint::new("127.0.0.1|".to_string(), "127.0.0.1".to_string(), addr)
+        .with_tp_session_id(Some("start-1".into()));
+    assert_eq!(
+        env.app_state.active_users.resolve_identity("viewer", &bound).await,
+        ResolvedIdentity::Tp("start-1".to_string())
+    );
+    env.app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: &tp_token,
+            virtual_id: env.group_vid,
+            provider: "solis",
+            stream_url: "http://127.0.0.1:1/timeshift/100.ts",
+            addr: &addr,
+            client_ip: "127.0.0.1",
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+
+    let res = env.get_xtream_timeshift(env.group_vid, "60", &start).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(env.origin_hits("solis"), 1);
+    assert_eq!(env.origin_hits("korath"), 1);
+    assert_eq!(
+        env.app_state.active_users.get_user_session("viewer", &tp_token).await.map(|session| session.token),
+        Some(tp_token)
+    );
+    assert_eq!(
+        env.app_state.active_users.get_user_session("viewer", &classic_token).await.map(|session| session.token),
+        None
+    );
 }
 
 #[tokio::test]
@@ -579,6 +670,7 @@ async fn group_member_bind_rejects_stale_binding_generation_and_releases_member_
             None,
             false,
             false,
+            false,
         )
         .await
         .into_response()
@@ -622,4 +714,136 @@ async fn group_member_bind_rejects_stale_binding_generation_and_releases_member_
         .await
         .expect("winning session must remain alive");
     assert_eq!(session.member_binding, Some(winning_binding));
+}
+
+/// One user connection, one provider connection and an archive of seven days.
+async fn single_slot_archive_env(archive_type: &str, archive: &[u8]) -> GroupPlaybackEnv {
+    GroupPlaybackEnv::builder(&["korath"])
+        .max_connections("korath", 1)
+        .user_limit(1)
+        .admission(vec![])
+        .with_member_archives(&[Some(7)])
+        .origin_body("korath", archive_type, archive.to_vec())
+        .build()
+        .await
+}
+
+fn archive_start(hours_ago: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).format("%Y-%m-%d:%H-%M").to_string()
+}
+
+/// Reads some media, closes the connection and waits until only the reservation for a reconnect is left.
+async fn read_and_close(env: &GroupPlaybackEnv, response: axum::response::Response) {
+    assert_eq!(response.status(), StatusCode::OK);
+    let (read, _) =
+        super::group_playback_support::read_body_until(response, std::time::Duration::from_secs(2), |bytes| {
+            !bytes.is_empty()
+        })
+        .await;
+    assert!(!read.is_empty(), "the archive must deliver media");
+    let released = async {
+        while env.slots_in_use() != 0
+            || env.app_state.active_users.user_connections("viewer").await != 0
+            || env.app_state.active_provider.provider_lease_usage(&"korath".intern()).idle != 1
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), released).await.expect("closed archive must turn idle");
+}
+
+/// Watches the archive for a moment and closes the connection.
+async fn watch_archive_and_close(env: &GroupPlaybackEnv, start: &str) {
+    read_and_close(env, env.get_xtream_timeshift(env.member_vid("korath"), "60", start).await).await;
+    assert_eq!(env.origin_hits("korath"), 1);
+}
+
+#[tokio::test]
+async fn live_after_closed_timeshift_starts_at_once() {
+    let env = single_slot_archive_env("video/mp2t", &ts_fixture()).await;
+    watch_archive_and_close(&env, &archive_start(3)).await;
+
+    let live = env.get_xtream_live(env.member_vid("korath")).await;
+
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers().get("x-tuliprox-fallback"), None);
+    assert_eq!(env.origin_hits("korath"), 2);
+    assert!(env.last_request_path("korath").starts_with("/live/"), "{}", env.last_request_path("korath"));
+}
+
+/// A byte range on the open archive takes the reopen path, which writes the session again.
+#[tokio::test]
+async fn live_after_a_range_request_on_the_timeshift_starts_at_once() {
+    let env = single_slot_archive_env("video/mp2t", &ts_fixture()).await;
+    // Only a channel outside of a group takes that path.
+    let (vid, start) = (env.plain_vid, archive_start(3));
+    read_and_close(&env, env.get_xtream_timeshift(vid, "60", &start).await).await;
+    read_and_close(&env, env.get_xtream_timeshift_with_range(vid, "60", &start, "bytes=188-").await).await;
+    assert_eq!(env.origin_hits("korath"), 2);
+
+    let live = env.get_xtream_live(vid).await;
+
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(env.origin_hits("korath"), 3);
+}
+
+#[tokio::test]
+async fn timeshift_seek_to_another_start_reuses_the_only_slot() {
+    let env = single_slot_archive_env("video/mp2t", &ts_fixture()).await;
+    watch_archive_and_close(&env, &archive_start(3)).await;
+
+    let seek = env.get_xtream_timeshift(env.member_vid("korath"), "60", &archive_start(2)).await;
+
+    assert_eq!(seek.status(), StatusCode::OK);
+    assert_eq!(seek.headers().get("x-tuliprox-fallback"), None);
+    assert_eq!(env.origin_hits("korath"), 2);
+}
+
+#[tokio::test]
+async fn closed_timeshift_keeps_its_slot_against_another_player() {
+    let env = single_slot_archive_env("video/mp2t", &ts_fixture()).await;
+    watch_archive_and_close(&env, &archive_start(3)).await;
+
+    let other = env.get_xtream_live_as(env.member_vid("korath"), "other-player/1.0").await;
+
+    drop(other);
+    assert_eq!(env.origin_hits("korath"), 1, "another player must not take the waiting slot");
+    assert_eq!(env.app_state.active_provider.provider_lease_usage(&"korath".intern()).idle, 1);
+}
+
+#[tokio::test]
+async fn reopened_timeshift_keeps_its_session() {
+    let env = single_slot_archive_env("video/mp2t", &ts_fixture()).await;
+    let start = archive_start(3);
+    watch_archive_and_close(&env, &start).await;
+
+    let again = env.get_xtream_timeshift(env.member_vid("korath"), "60", &start).await;
+
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(again.headers().get("x-tuliprox-fallback"), None);
+    assert_eq!(env.origin_hits("korath"), 2);
+    // A member request plays as the group, and the reopened archive did not add a second session.
+    assert_eq!(env.active_session_vids("viewer").await, vec![env.group_vid]);
+}
+
+/// An HLS archive has no open connection between two segments, so its session may still be watched.
+#[tokio::test]
+async fn hls_timeshift_is_not_ended_by_another_playback() {
+    let manifest = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:6.0,\nseg1.ts\n#EXTINF:6.0,\nseg2.ts\n#EXT-X-ENDLIST\n";
+    let env = single_slot_archive_env("application/vnd.apple.mpegurl", manifest).await;
+    let archive = env.get_xtream_timeshift(env.member_vid("korath"), "60", &archive_start(3)).await;
+    assert_eq!(archive.status(), StatusCode::OK);
+    drop(archive);
+    let vids = env.active_session_vids("viewer").await;
+
+    assert_eq!(vids, vec![env.group_vid], "the HLS archive must have a session");
+
+    let live = env.get_xtream_live(env.member_vid("korath")).await;
+    assert_eq!(live.status(), StatusCode::OK);
+
+    assert_eq!(
+        env.active_session_vids("viewer").await,
+        vec![env.group_vid, env.group_vid],
+        "the HLS archive must keep its session beside the live one"
+    );
 }

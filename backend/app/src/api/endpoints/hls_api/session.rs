@@ -3,6 +3,7 @@
 use super::*;
 use tuliprox_core::model::{resolve_provider_scheme_url_with_provider_index, AppConfig, ProviderBindingTag};
 use tuliprox_hls::api::HlsSessionKey;
+use tuliprox_session::ResolvedIdentity;
 
 #[derive(Clone, Debug)]
 pub(super) enum HlsOriginEntryUrl {
@@ -1709,10 +1710,12 @@ pub(super) async fn create_hls_cache_entry_master_playlist_response(
     connection_kind: Option<crate::api::model::ConnectionKind>,
     server_path: Option<&str>,
 ) -> axum::response::Response {
+    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
     create_hls_cache_entry_master_playlist_response_with_playback_id(
         app_state,
         fingerprint,
         user,
+        &identity,
         origin_source,
         virtual_id,
         existing_user_session,
@@ -1733,6 +1736,7 @@ pub(super) async fn create_hls_cache_entry_master_playlist_response_with_playbac
     app_state: &Arc<AppState>,
     fingerprint: &Fingerprint,
     user: &ProxyUserCredentials,
+    identity: &ResolvedIdentity,
     origin_source: HlsOriginSource,
     virtual_id: u32,
     existing_user_session: Option<&UserSession>,
@@ -1750,6 +1754,7 @@ pub(super) async fn create_hls_cache_entry_master_playlist_response_with_playbac
         app_state,
         fingerprint,
         user,
+        identity,
         origin_source,
         session_key,
         virtual_id,
@@ -1775,6 +1780,7 @@ pub(super) async fn create_hls_cache_entry_master_playlist_response_with_key_and
     app_state: &Arc<AppState>,
     fingerprint: &Fingerprint,
     user: &ProxyUserCredentials,
+    identity: &ResolvedIdentity,
     origin_source: HlsOriginSource,
     session_key: HlsSessionKey,
     virtual_id: u32,
@@ -1809,9 +1815,8 @@ pub(super) async fn create_hls_cache_entry_master_playlist_response_with_key_and
     let origin_connection_kind = hls_entry_origin_connection_kind(connection_permission, connection_kind);
     let access_lease_id = new_hls_access_lease_id();
     let existing_token = existing_user_session.map(|session| session.token.as_str()).or(session_token_hint);
-    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
     let session_token = create_hls_cache_user_session_token(
-        &identity,
+        identity,
         fingerprint,
         &user.username,
         virtual_id,

@@ -115,6 +115,10 @@ pub fn percent(count: usize, total: usize) -> Option<f64> {
     }
 }
 
+/// Formats tenths of a day with one decimal place (42 -> "4.2", 70 -> "7.0").
+#[must_use]
+pub fn format_days_tenths(tenths: u32) -> String { format!("{}.{}", tenths / 10, tenths % 10) }
+
 /// Classifies the status of a target.
 ///
 /// - `NoData`: Target has no analytics yet (`analytics == None`).
@@ -277,6 +281,7 @@ mod tests {
             episodes_complete: true,
             catchup_channels: 10,
             catchup_max_days: Some(7),
+            catchup: None,
             top_live_groups: Vec::new(),
             epg,
         }
@@ -289,6 +294,7 @@ mod tests {
         let sources = [
             include_str!("playlist_stats_model.rs"),
             include_str!("../app/components/playlist/stats/bar_row.rs"),
+            include_str!("../app/components/playlist/stats/catchup_panel.rs"),
             include_str!("../app/components/playlist/stats/epg_coverage_panel.rs"),
             include_str!("../app/components/playlist/stats/epg_coverage_ring.rs"),
             include_str!("../app/components/playlist/stats/epg_source_list.rs"),
@@ -327,6 +333,15 @@ mod tests {
         assert_eq!(percent(9_874, 21_077), Some(46.8));
         assert_eq!(percent(16_036, 18_432), Some(87.0));
         assert_eq!(percent(100, 100), Some(100.0));
+    }
+
+    #[test]
+    fn test_format_days_tenths() {
+        assert_eq!(format_days_tenths(0), "0.0");
+        assert_eq!(format_days_tenths(5), "0.5");
+        assert_eq!(format_days_tenths(42), "4.2");
+        assert_eq!(format_days_tenths(70), "7.0");
+        assert_eq!(format_days_tenths(105), "10.5");
     }
 
     #[test]

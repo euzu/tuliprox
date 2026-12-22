@@ -37,6 +37,8 @@ const USER_SESSION_LIMIT: usize = 50;
 /// alive without a session, so the session insert that follows the bind
 /// cannot lose it to a GC run in between.
 const TP_BINDING_GRACE_SECS: u64 = 60;
+/// How long a closed direct archive that is being opened again is kept from parallel requests.
+const ARCHIVE_REOPEN_GRACE_SECS: u64 = 10;
 
 const ANON_SOCKET_TTL: u64 = 300;
 // 5 Min
@@ -208,6 +210,12 @@ pub struct UserSession {
     pub change_signal: SessionChangeSignal,
     /// Shared with the response body so media confirmation survives a released VOD lease.
     pub media_started: Arc<AtomicBool>,
+    /// The archive is delivered as one body, so a closed client connection means nobody is watching.
+    /// Stays false for HLS archives, which have no open connection between two segments.
+    pub direct_archive: bool,
+    /// When a request started to open the closed direct archive again. A request that fails leaves it set,
+    /// so the protection it gives ends after `ARCHIVE_REOPEN_GRACE_SECS`.
+    pub archive_reopened_at: Option<u64>,
     /// Stable suffix appended to upstream User-Agent headers for this playback session.
     pub user_agent_stream_index: Option<u64>,
     pub addr: SocketAddr,

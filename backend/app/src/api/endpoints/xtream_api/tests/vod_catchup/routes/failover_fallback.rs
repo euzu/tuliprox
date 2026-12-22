@@ -164,6 +164,9 @@ async fn vod_catchup_failover_fails_closed_when_live_row_is_unreadable() {
         etag: "reordered".into(),
         findings: vec![],
     };
+    let mut snapshot = (*fix.app.app_config.failover.load_full()).clone();
+    snapshot.sections.insert(fix.target.name.as_str().into(), Arc::new(next.clone()));
+    fix.app.app_config.failover.store(Arc::new(snapshot));
     assert!(try_hot_apply(&fix.app, &fix.target.name, &next).await);
     let reordered = FailoverGroupStore::read_group(&target_path, group_vid).unwrap().unwrap();
     assert_eq!(reordered.members[0].epg_channel_id.as_deref(), Some(BACKUP_EPG));

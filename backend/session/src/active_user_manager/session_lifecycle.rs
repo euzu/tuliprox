@@ -1,8 +1,9 @@
 use super::{
-    admission::RemovedStreamKey, decide_connection_kind, observability::DivergenceSnapshot, url_host_key,
-    ActiveUserManager, CreateUserSessionParams, DeferredWakes, GraceResolutionFence, PendingProviderReason,
-    PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle, PromotionAction, SessionChangeSignal,
-    SessionIdentity, SocketRegistration, UserConnectionData, UserConnections, UserSession, NEXT_SESSION_INCARNATION,
+    admission::RemovedStreamKey, connections::tp_id_in_token, decide_connection_kind,
+    observability::DivergenceSnapshot, url_host_key, ActiveUserManager, CreateUserSessionParams, DeferredWakes,
+    GraceResolutionFence, PendingProviderReason, PendingProviderState, PendingProviderWakeSource, PlaybackLifecycle,
+    PromotionAction, SessionChangeSignal, SessionIdentity, SocketRegistration, UserConnectionData, UserConnections,
+    UserSession, ARCHIVE_REOPEN_GRACE_SECS, NEXT_SESSION_INCARNATION,
 };
 use crate::active_provider_manager::ConnectionKind;
 use log::{debug, warn};
@@ -26,7 +27,10 @@ use std::{
     },
 };
 use tokio::sync::Notify;
-use tuliprox_core::{model::Config, utils::debug_if_enabled};
+use tuliprox_core::{
+    model::{Config, Fingerprint},
+    utils::debug_if_enabled,
+};
 
 pub(super) fn get_adaptive_session_ttl_secs(config: &Config) -> u64 {
     config
@@ -90,6 +94,8 @@ impl Default for UserSession {
             binding_generation: 0,
             change_signal: SessionChangeSignal::default(),
             media_started: Arc::new(AtomicBool::new(false)),
+            direct_archive: false,
+            archive_reopened_at: None,
             user_agent_stream_index: None,
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             client_ip: String::new(),
@@ -555,7 +561,7 @@ impl ActiveUserManager {
         let identity = session.identity();
         let dropped_tokens = connection_data.add_session(session);
         let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-        user_connections.prune_tp_bindings_for_removed(username, &dropped_tokens);
+        user_connections.prune_tp_bindings_for_removed(username, &dropped_tokens, &[]);
         let pending_generation =
             user_connections.pending_member_bindings.get(session_token).map(|(_, _, generation)| *generation);
         (version, identity, divergence_snapshot, true, pending_generation)
@@ -1076,11 +1082,13 @@ impl ActiveUserManager {
     /// Removes the session at `session_index` from the locked state and
     /// collects the effects to publish after the lock drops. Callers run
     /// their fence before calling: this owns the token, so the pending
-    /// binding goes with the session.
+    /// binding goes with the session. Header ids in `preserved_tp_ids` stay
+    /// bound for the request that causes the removal.
     pub(super) fn remove_session_locked(
         connections: &mut UserConnections,
         username: &str,
         session_index: usize,
+        preserved_tp_ids: &[String],
     ) -> SessionRemovalPublish {
         let Some(connection_data) = connections.by_key.get_mut(username) else {
             return SessionRemovalPublish::default();
@@ -1109,7 +1117,7 @@ impl ActiveUserManager {
         let promotions = Self::collect_promotions_after_capacity_release(connection_data);
         let divergence = Self::collect_divergence_snapshot(connection_data, username);
         connections.pending_member_bindings.remove(&session_token);
-        connections.prune_tp_bindings_for_removed(username, std::slice::from_ref(&session_token));
+        connections.prune_tp_bindings_for_removed(username, std::slice::from_ref(&session_token), preserved_tp_ids);
         SessionRemovalPublish { connection_changed, removed_streams, promotions, divergence }
     }
 
@@ -1195,11 +1203,78 @@ impl ActiveUserManager {
             // The fences passed above, so this termination owns the
             // token; a stale incarnation returns earlier and keeps the
             // binding of the session that replaced it.
-            let publish = Self::remove_session_locked(&mut user_connections, username, session_index);
+            let publish = Self::remove_session_locked(&mut user_connections, username, session_index, &[]);
             drop(user_connections);
             self.publish_session_removal(username, session_token, publish).await;
             true
         }
+    }
+
+    /// Ends the direct catch-up sessions of this client whose connection is closed, except the one of
+    /// `session_token`, and returns their tokens. They only wait for a reconnect, which the client gave up
+    /// by starting another playback. Sessions of other clients of the same user keep their wait.
+    ///
+    /// The session of `session_token` itself is being opened again. A parallel request does not end it for
+    /// `ARCHIVE_REOPEN_GRACE_SECS`; after a failed open it counts as closed again.
+    pub(crate) async fn end_abandoned_direct_archives(
+        &self,
+        username: &str,
+        fingerprint: &Fingerprint,
+        session_token: &str,
+    ) -> Vec<String> {
+        {
+            // Almost every request ends here, without taking the write lock.
+            let users = self.connections.read().await;
+            if !users.by_key.get(username).is_some_and(|data| data.sessions.iter().any(|s| s.direct_archive)) {
+                return Vec::new();
+            }
+        }
+        // The token carries the header id the request was resolved to, also when the header itself is missing.
+        let tp_id = tp_id_in_token(session_token).map(str::to_string);
+        let client = tp_id.as_ref().map_or_else(|| fingerprint.classic_component(false), |id| format!("tp:{id}"));
+        let owners = [format!("catchup|{client}|{username}|"), format!("m3u-catchup|{client}|{username}|")];
+        let now = current_time_secs();
+        let abandoned = |data: &UserConnectionData, session: &UserSession| {
+            session.direct_archive
+                && session.archive_reopened_at.is_none_or(|at| now.saturating_sub(at) >= ARCHIVE_REOPEN_GRACE_SECS)
+                && session.token != session_token
+                && !session.lifecycle.is_counted()
+                && owners.iter().any(|owner| session.token.starts_with(owner.as_str()))
+                && !data
+                    .streams
+                    .iter()
+                    .any(|stream| !stream.preserved && stream.session_token.as_deref() == Some(session.token.as_str()))
+        };
+        let preserved_ids: Vec<String> = tp_id.into_iter().collect();
+        let mut removed = Vec::new();
+        {
+            let mut users = self.write_connections().await;
+            if let Some(session) = users
+                .by_key
+                .get_mut(username)
+                .and_then(|data| data.sessions.iter_mut().find(|session| session.token == session_token))
+            {
+                session.archive_reopened_at = session.direct_archive.then_some(now);
+            }
+            while let Some((index, token)) = users.by_key.get(username).and_then(|data| {
+                let index = data.sessions.iter().position(|session| abandoned(data, session))?;
+                Some((index, data.sessions[index].token.clone()))
+            }) {
+                removed.push((token, Self::remove_session_locked(&mut users, username, index, &preserved_ids)));
+            }
+            if !removed.is_empty() {
+                // The removed session kept the binding alive; the one that replaces it is not inserted yet.
+                for id in &preserved_ids {
+                    users.refresh_tp_binding(username, &fingerprint.key, id, now);
+                }
+            }
+        }
+        let mut tokens = Vec::with_capacity(removed.len());
+        for (token, publish) in removed {
+            self.publish_session_removal(username, &token, publish).await;
+            tokens.push(token);
+        }
+        tokens
     }
 
     /// Terminates all sessions associated with a given socket address for a user.
@@ -1260,7 +1335,7 @@ impl ActiveUserManager {
             let promotions = Self::collect_promotions_after_capacity_release(connection_data);
 
             let divergence_snapshot = Self::collect_divergence_snapshot(connection_data, username);
-            user_connections.prune_tp_bindings_for_removed(username, &tokens_to_remove);
+            user_connections.prune_tp_bindings_for_removed(username, &tokens_to_remove, &[]);
             user_connections.mark_sessions_ended(tokens_to_remove);
             drop(user_connections);
             self.log_divergence_snapshot(divergence_snapshot).await;

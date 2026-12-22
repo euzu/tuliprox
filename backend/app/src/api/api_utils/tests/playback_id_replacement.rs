@@ -50,6 +50,7 @@ async fn spawn_playback_origin(
     origin_guard: Arc<Notify>,
     slow_open_entered: Arc<Notify>,
     slow_open_release: Arc<Notify>,
+    valid_ts: bool,
 ) -> SocketAddr {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -103,10 +104,18 @@ async fn spawn_playback_origin(
                     let _ = socket.flush().await;
                     guard.notified().await;
                 } else if path.ends_with("/101.ts") || path.ends_with("/104.mp4") {
+                    use crate::api::api_utils::tests::group_playback_support::member_pcr_gop;
+
                     hits.fetch_add(1, Ordering::AcqRel);
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
                     let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&[0x47_u8; 188]).await;
+                    if valid_ts && path.ends_with("/101.ts") {
+                        // A shared fresh start aligns to the first RAP, so the payload needs a
+                        // PAT/PMT/keyframe sequence instead of filler packets.
+                        let _ = socket.write_all(&member_pcr_gop(0x100, 0, 2)).await;
+                    } else {
+                        let _ = socket.write_all(&[0x47_u8; 188]).await;
+                    }
                     let _ = socket.flush().await;
                     guard.notified().await;
                 } else {
@@ -142,6 +151,7 @@ impl PlaybackIdTestEnv {
             Arc::clone(&origin_guard),
             Arc::clone(&slow_open_entered),
             Arc::clone(&slow_open_release),
+            share_ts,
         )
         .await;
 
@@ -750,6 +760,7 @@ async fn assert_concurrent_replacement_during_open_blocks_stale_stream(user_max_
             crate::api::model::ConnectionKind::Normal,
             false,
             None,
+            false,
             false,
             false,
         )

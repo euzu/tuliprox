@@ -14,8 +14,8 @@ use crate::{
         api_utils::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
             failover_group::record_member_failure, get_hls_playback_ttl_secs, group_playback_settings,
-            is_running_playback, resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind,
-            GroupSelectionRequest,
+            is_running_playback, record_connect_failed_attempt, resolve_stalker_stream_for_account,
+            select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt, GroupSelectionRequest,
         },
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
@@ -36,7 +36,10 @@ use axum::{
 use log::{error, warn};
 use shared::{
     defaults::HLS_EXT,
-    model::{PlaylistItemType, StreamChannel, TargetType, UserConnectionPermission, VirtualId},
+    model::{
+        ConnectFailureReason, FailureStage, PlaylistItemType, StreamChannel, TargetType, UserConnectionPermission,
+        VirtualId, XtreamCluster,
+    },
     utils::sanitize_sensitive_info,
 };
 use std::sync::{
@@ -54,7 +57,7 @@ use tuliprox_repository::{
 };
 use tuliprox_session::{
     failover_group::{BudgetDecision, FailoverBudget, FailureClass, HalfOpenGuard, SelectionMode},
-    ConnectionManager, LegacyHlsRebase, ManagedProviderHandle, MemberBinding,
+    ConnectionManager, LegacyHlsRebase, ManagedProviderHandle, MemberBinding, ResolvedIdentity,
 };
 
 pub(in crate::api::endpoints::hls_api) struct HlsCacheManifestOrigin<'a> {
@@ -102,6 +105,8 @@ pub(in crate::api) async fn handle_hls_stream_request(
     connection_kind: Option<crate::api::model::ConnectionKind>,
     original_hls_entry_path: &str,
     stage: HlsRequestStage<'_>,
+    entry_identity: Option<&ResolvedIdentity>,
+    is_head: bool,
 ) -> impl IntoResponse + Send {
     let virtual_id = stream_context.virtual_id();
     if app_state.active_users.is_user_blocked_for_stream(&user.username, VirtualId::new(virtual_id)).await {
@@ -162,6 +167,42 @@ pub(in crate::api) async fn handle_hls_stream_request(
         && !is_running_playback(user_session)
         && blocks_new_playback(app_state, input, user, false)
     {
+        // A HEAD probe serves no stream, so it leaves no trace in the history or the log.
+        if !is_head {
+            let unknown: Arc<str> = Arc::from("Unknown");
+            record_connect_failed_attempt(ConnectFailedAttempt {
+                app_state,
+                fingerprint,
+                user,
+                stream_channel: StreamChannel {
+                    target_id: target.id,
+                    virtual_id,
+                    group_virtual_id: None,
+                    provider_id: 0,
+                    input_name: Arc::clone(&input.name),
+                    item_type: if archive_reference.is_some() {
+                        PlaylistItemType::Catchup
+                    } else {
+                        PlaylistItemType::LiveHls
+                    },
+                    cluster: XtreamCluster::Live,
+                    group: Arc::clone(&unknown),
+                    title: Arc::clone(&unknown),
+                    url: Arc::from(""),
+                    shared: false,
+                    shared_joined_existing: None,
+                    shared_stream_id: None,
+                    technical: None,
+                    epg_channel_id: None,
+                    epg_reference_ts: archive_reference,
+                    upstream_user_agent: None,
+                },
+                provider_name: Arc::clone(&input.name),
+                req_headers,
+                reason: ConnectFailureReason::Maintenance,
+                failure_stage: FailureStage::Admission,
+            });
+        }
         return hls_custom_video_manifest_response(
             app_state,
             user,
@@ -191,6 +232,10 @@ pub(in crate::api) async fn handle_hls_stream_request(
 
     let hls_cache_enabled = hls_cache_enabled_for_user(app_state, target, input, user);
     if hls_cache_enabled {
+        // The cache entry session uses the identity resolved at route entry;
+        // only direct HLS routes without one resolve here, before any admission.
+        let cache_identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
         if let Some(group) = entry_group {
             // The shared origin belongs to the selected member, so viewers of the same member share
             // it. The cache path reserves its own provider account; the selection only picks.
@@ -366,6 +411,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     app_state,
                     fingerprint,
                     user,
+                    &cache_identity,
                     member_source,
                     virtual_id,
                     user_session,
@@ -386,6 +432,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 app_state,
                 fingerprint,
                 user,
+                &cache_identity,
                 member_source,
                 HlsSessionKey::for_group(target.id, group.group_vid.get()),
                 group.group_vid.get(),
@@ -408,6 +455,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
             app_state,
             fingerprint,
             user,
+            &cache_identity,
             origin_source,
             virtual_id,
             user_session,
@@ -669,7 +717,8 @@ pub(in crate::api) async fn handle_hls_stream_request(
             Some(post_refresh_identity),
         )
     } else if let Some(group) = entry_group {
-        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
         let user_session_token = hls_entry_user_session_token(
             &identity,
             fingerprint,
@@ -841,7 +890,8 @@ pub(in crate::api) async fn handle_hls_stream_request(
     } else {
         // Append/shift catchup must keep an m3u-catchup session token even when shared HLS
         // cache is off; otherwise rewritten segments register as LiveHls in the panel.
-        let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
+        let identity =
+            crate::api::api_utils::resolve_attempt_identity(app_state, user, fingerprint, false, entry_identity).await;
         let user_session_token = hls_entry_user_session_token(
             &identity,
             fingerprint,
@@ -2422,6 +2472,8 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
+            false,
         )
         .await
         .into_response();
@@ -2468,6 +2520,8 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
+            false,
         )
         .await
         .into_response();
@@ -2560,6 +2614,8 @@ mod playback_provider_tests {
                     None,
                     "/iptv/hls/viewer/secret/live/1.m3u8",
                     $stage,
+                    None,
+                    false,
                 )
                 .await
                 .into_response()
@@ -2711,6 +2767,8 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
+            false,
         )
         .await
         .into_response();
@@ -2773,6 +2831,8 @@ mod playback_provider_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
+            false,
         )
         .await
         .into_response();
@@ -3469,6 +3529,8 @@ mod legacy_rebase_tests {
             None,
             "/iptv/hls/viewer/secret/live/1.m3u8",
             solis_child_stage,
+            None,
+            false,
         )
         .await
         .into_response();

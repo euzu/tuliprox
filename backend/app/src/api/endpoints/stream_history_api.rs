@@ -235,6 +235,7 @@ fn event_type_sort_rank(event_type: StreamHistoryEventType) -> u8 {
         StreamHistoryEventType::Disconnect => 1,
         StreamHistoryEventType::Failure => 2,
         StreamHistoryEventType::ConnectFailed => 3,
+        StreamHistoryEventType::MaintenanceRejected => 4,
     }
 }
 
@@ -725,6 +726,9 @@ pub(crate) fn aggregate_provider_summaries(records: &[StreamHistoryRecord]) -> V
     let mut by_provider: std::collections::BTreeMap<Arc<str>, Acc> = std::collections::BTreeMap::new();
 
     for record in records {
+        if record.is_maintenance_rejection() {
+            continue;
+        }
         let provider_name = record.provider_name.clone().unwrap_or_else(|| Arc::from("unknown"));
         let acc = by_provider.entry(provider_name).or_default();
         acc.session_count = acc.session_count.saturating_add(1);
@@ -775,6 +779,9 @@ pub fn aggregate_provider_summaries_from_iter<I: Iterator<Item = StreamHistoryRe
     let mut by_provider: std::collections::BTreeMap<Arc<str>, Acc> = std::collections::BTreeMap::new();
 
     for record in records {
+        if record.is_maintenance_rejection() {
+            continue;
+        }
         let provider_name = record.provider_name.unwrap_or_else(|| Arc::from("unknown"));
         let acc = by_provider.entry(provider_name).or_default();
         acc.session_count = acc.session_count.saturating_add(1);
@@ -874,6 +881,7 @@ fn load_qos_snapshot(storage_dir: &str, stream_identity_key: &str) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::ConnectFailureReason;
 
     #[tokio::test]
     async fn hls_origin_telemetry_route_reports_disabled_as_unavailable() {
@@ -989,6 +997,60 @@ mod tests {
         assert_eq!(summaries[0].avg_session_duration_secs, Some(15));
         assert_eq!(summaries[0].avg_first_byte_latency_ms, Some(100));
         assert_eq!(summaries[0].disconnect_count, 2);
+    }
+
+    #[test]
+    fn provider_summary_excludes_maintenance_rejections() {
+        let mut rejected = make_record("acme", None, Some(0), None, None);
+        rejected.event_type = StreamHistoryEventType::MaintenanceRejected;
+        rejected.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+
+        let mut legacy = make_record("acme", None, Some(0), None, None);
+        legacy.event_type = StreamHistoryEventType::ConnectFailed;
+        legacy.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+
+        let summaries = aggregate_provider_summaries(&[
+            make_record("acme", Some(10), Some(100), Some(50), Some(DisconnectReason::ClientClosed)),
+            rejected,
+            legacy,
+        ]);
+
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].provider_name.as_str(), "acme");
+        assert_eq!(summaries[0].session_count, 1);
+        assert_eq!(summaries[0].total_bytes_sent, 100);
+        assert_eq!(summaries[0].disconnect_count, 1);
+    }
+
+    #[test]
+    fn maintenance_rejection_matches_event_type_search() {
+        let mut record = make_record("acme", None, Some(0), None, None);
+        record.event_type = StreamHistoryEventType::MaintenanceRejected;
+        record.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+
+        let matcher = compile_search_matcher(Some("maintenance_rejected"), SearchMode::Text)
+            .expect("text matcher should compile")
+            .expect("text matcher should exist");
+
+        assert!(record_matches_search(&record, Some(&matcher), &[StreamHistorySearchField::EventType]));
+        assert!(record_matches_search(&record, Some(&matcher), &[]));
+        assert!(!record_matches_search(&record, Some(&matcher), &[StreamHistorySearchField::Title]));
+    }
+
+    #[test]
+    fn paged_stream_history_keeps_maintenance_rejected_rows() -> Result<(), String> {
+        let mut rejected = make_record("acme", None, Some(0), None, None);
+        rejected.event_type = StreamHistoryEventType::MaintenanceRejected;
+        rejected.connect_failure_reason = Some(ConnectFailureReason::Maintenance);
+        rejected.event_ts_utc = 78;
+        rejected.container = Some(String::from("hls"));
+
+        let response = paginate_stream_history_records(vec![rejected].into_iter(), Vec::new(), None, &[], 1, 50)?;
+        assert_eq!(response.total_items, 1);
+        assert_eq!(response.items.len(), 1);
+        assert_eq!(response.items[0].event_type, StreamHistoryEventType::MaintenanceRejected);
+        assert_eq!(response.items[0].connect_failure_reason, Some(ConnectFailureReason::Maintenance));
+        Ok(())
     }
 
     #[test]

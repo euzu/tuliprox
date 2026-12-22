@@ -110,6 +110,7 @@ async fn forced_reopen_stays_on_pinned_provider_account() {
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -219,6 +220,7 @@ async fn forced_series_reopen_uses_free_pool_account_and_updates_session_pin() {
         &session,
         stream_channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,
@@ -307,6 +309,7 @@ async fn forced_reopen_sends_provider_cookies_only_to_the_origin_that_set_them()
             &session,
             stream_channel,
             ForceStreamRequestContext {
+                is_head: false,
                 req_headers: &HeaderMap::new(),
                 input: &input,
                 user: &user,
@@ -408,6 +411,7 @@ async fn parallel_series_range_requests_keep_both_claims_active() {
         &make_session("series-range-1"),
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &first_headers,
             input: &input,
             user: &user,
@@ -425,6 +429,7 @@ async fn parallel_series_range_requests_keep_both_claims_active() {
         &make_session("series-range-2"),
         make_channel(),
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &second_headers,
             input: &input,
             user: &user,

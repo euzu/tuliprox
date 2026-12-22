@@ -28,7 +28,7 @@ pub enum FailoverGroupsEditorAction {
     /// The save request was answered (stored, refused or failed).
     SaveFinished,
     /// The draft `saved` was stored; edits made since stay in the draft.
-    Saved(FailoverGroupSaveResultDto, TargetFailoverOverridesDto),
+    Saved(FailoverGroupSaveResultDto, Rc<TargetFailoverOverridesDto>),
     /// The server section changed since the draft was based on it (`current_etag`); the draft is kept.
     Conflict(Option<String>),
     /// Reverts the draft to the server section.
@@ -40,14 +40,17 @@ pub enum FailoverGroupsEditorAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FailoverGroupsEditorState {
     pub server: Option<TargetOverridesResponseDto>,
-    pub draft: TargetFailoverOverridesDto,
-    pub undo: Vec<TargetFailoverOverridesDto>,
+    /// Large parts are shared, so a step of the editor does not copy every group and every undo step.
+    pub draft: Rc<TargetFailoverOverridesDto>,
+    pub undo: Vec<Rc<TargetFailoverOverridesDto>>,
     pub dirty: bool,
     /// Increments with every change of the draft; tags preview requests.
     pub preview_seq: u64,
     /// The newest `preview_seq` whose preview request was answered, successfully or not.
     pub settled_seq: u64,
-    pub preview: Option<FailoverGroupListDto>,
+    pub preview: Option<Rc<FailoverGroupListDto>>,
+    /// Increments with every loaded preview, also when it answers the same draft again.
+    pub preview_version: u64,
     pub selected: Option<GroupRef>,
     /// The server section changed while the draft has unsaved changes, with the etag found on the server.
     pub conflict: Option<Option<String>>,
@@ -61,12 +64,13 @@ impl FailoverGroupsEditorState {
     pub fn new(target: &str) -> Self {
         Self {
             server: None,
-            draft: TargetFailoverOverridesDto::new(target),
+            draft: Rc::new(TargetFailoverOverridesDto::new(target)),
             undo: Vec::new(),
             dirty: false,
             preview_seq: 0,
             settled_seq: 0,
             preview: None,
+            preview_version: 0,
             selected: None,
             conflict: None,
             saving: false,
@@ -85,13 +89,13 @@ impl FailoverGroupsEditorState {
 
     fn refresh_dirty(&mut self) {
         self.dirty = match &self.server {
-            Some(server) => self.draft != server.overrides,
+            Some(server) => *self.draft != server.overrides,
             None => !self.draft.is_empty(),
         };
     }
 
     fn load(&mut self, response: TargetOverridesResponseDto) {
-        self.draft = response.overrides.clone();
+        self.draft = Rc::new(response.overrides.clone());
         self.server = Some(response);
         self.undo.clear();
         self.meta_run = None;
@@ -101,8 +105,8 @@ impl FailoverGroupsEditorState {
     }
 
     fn edit(&mut self, op: &DraftOp) {
-        let before = self.draft.clone();
-        let created = op.apply(&mut self.draft);
+        let before = Rc::clone(&self.draft);
+        let created = op.apply(Rc::make_mut(&mut self.draft));
         if self.draft == before {
             return;
         }
@@ -144,7 +148,8 @@ impl FailoverGroupsEditorState {
             FailoverGroupsEditorAction::PreviewRequested(seq) => self.preview_seq = self.preview_seq.max(seq),
             FailoverGroupsEditorAction::PreviewLoaded(seq, preview) => {
                 if seq >= self.preview_seq {
-                    self.preview = Some(preview);
+                    self.preview = Some(Rc::new(preview));
+                    self.preview_version += 1;
                     self.settled_seq = seq;
                 }
             }
@@ -157,15 +162,18 @@ impl FailoverGroupsEditorState {
             FailoverGroupsEditorAction::SaveFinished => self.saving = false,
             FailoverGroupsEditorAction::Select(selected) => self.selected = selected,
             FailoverGroupsEditorAction::Saved(result, saved) => {
-                self.server =
-                    Some(TargetOverridesResponseDto { etag: result.etag, file: result.file, overrides: saved });
+                self.server = Some(TargetOverridesResponseDto {
+                    etag: result.etag,
+                    file: result.file,
+                    overrides: Rc::unwrap_or_clone(saved),
+                });
                 self.conflict = None;
                 self.meta_run = None;
                 self.refresh_dirty();
             }
             FailoverGroupsEditorAction::Conflict(current_etag) => self.conflict = Some(current_etag),
             FailoverGroupsEditorAction::Discard => {
-                self.draft = self.server_overrides();
+                self.draft = Rc::new(self.server_overrides());
                 self.undo.clear();
                 self.meta_run = None;
                 self.dirty = false;

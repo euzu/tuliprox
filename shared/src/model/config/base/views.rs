@@ -73,6 +73,8 @@ pub struct MainConfigDto {
     pub update_on_boot: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub config_hot_reload: bool,
+    #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
+    pub auto_write_config_files: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub accept_insecure_ssl_certificates: bool,
 }
@@ -101,6 +103,7 @@ impl Default for MainConfigDto {
             sleep_timer_mins: None,
             update_on_boot: false,
             config_hot_reload: false,
+            auto_write_config_files: true,
             accept_insecure_ssl_certificates: false,
         }
     }
@@ -132,6 +135,7 @@ impl From<&ConfigDto> for MainConfigDto {
             sleep_timer_mins: config.sleep_timer_mins,
             update_on_boot: config.update_on_boot,
             config_hot_reload: config.config_hot_reload,
+            auto_write_config_files: config.auto_write_config_files,
             accept_insecure_ssl_certificates: config.accept_insecure_ssl_certificates,
         }
     }

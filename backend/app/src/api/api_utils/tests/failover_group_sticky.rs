@@ -1,4 +1,4 @@
-use super::group_playback_support::GroupPlaybackEnv;
+use super::group_playback_support::{member_ts, FakeOriginMode, GroupPlaybackEnv};
 use axum::http::StatusCode;
 use futures::StreamExt;
 
@@ -44,7 +44,11 @@ async fn ts_reconnect_stays_on_member_unless_circuit_open() {
 
 #[tokio::test]
 async fn binding_survives_group_removal_until_stream_end() {
-    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+    // The solis origin keeps streaming, so the running stream stays on solis after the removal.
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .origin_mode("solis", FakeOriginMode::TsStream(member_ts(0x100, 4)))
+        .build()
+        .await;
     let response = env.get_xtream_live(env.group_vid).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(env.bound_member_input("viewer").await, "solis");

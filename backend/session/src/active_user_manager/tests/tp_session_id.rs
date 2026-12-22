@@ -1,7 +1,7 @@
 use super::{ActiveUserManager, CreateUserSessionParams, PlaybackLifecycle};
 use crate::ResolvedIdentity;
 use arc_swap::ArcSwapOption;
-use shared::model::UserConnectionPermission;
+use shared::{model::UserConnectionPermission, utils::current_time_secs};
 use std::{net::SocketAddr, sync::Arc};
 use tuliprox_core::model::{Config, Fingerprint, ProxyUserCredentials};
 use tuliprox_repository::GeoIp;
@@ -176,6 +176,25 @@ async fn sealed_hls_tp_session_is_found_by_sealed_token_without_header() {
 }
 
 #[tokio::test]
+async fn rebind_identity_restores_the_header_id_a_failed_attempt_dropped() {
+    let manager = test_manager();
+    let user = test_user();
+    let addr = addr();
+    let identity = manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await;
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+
+    assert!(manager.terminate_session(USERNAME, MASTER_ONE).await);
+    let classic = ResolvedIdentity::Classic(CLASSIC_KEY.to_string());
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic);
+
+    manager.rebind_identity(USERNAME, &fingerprint(None), &classic).await;
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, classic);
+
+    manager.rebind_identity(USERNAME, &fingerprint(None), &identity).await;
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
 async fn gc_prunes_bindings_when_no_live_session_carries_the_id() {
     use shared::utils::current_time_secs;
     use std::sync::atomic::Ordering;
@@ -312,7 +331,7 @@ async fn clear_and_retain_drop_user_bindings() {
 }
 
 #[tokio::test]
-async fn forwarded_ip_starting_with_tp_stays_classic() {
+async fn forwarded_ip_starting_with_tp_is_ignored() {
     use axum::http::{HeaderMap, HeaderValue};
 
     let manager = test_manager();
@@ -320,9 +339,13 @@ async fn forwarded_ip_starting_with_tp_stays_classic() {
     headers.insert("user-agent", HeaderValue::from_static("agent-1"));
     headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
     let fp = Fingerprint::from_headers_and_addr(&headers, addr());
-    assert_eq!(fp.key, "tp:foo|agent-1");
+    assert_eq!(fp.client_ip, "198.51.100.1");
+    assert_eq!(fp.key, "198.51.100.1|agent-1");
     assert_eq!(fp.tp_session_id, None);
-    assert_eq!(manager.resolve_identity(USERNAME, &fp).await, ResolvedIdentity::Classic("tp:foo|agent-1".to_string()));
+    assert_eq!(
+        manager.resolve_identity(USERNAME, &fp).await,
+        ResolvedIdentity::Classic("198.51.100.1|agent-1".to_string())
+    );
     let connections = manager.connections.read().await;
     assert!(connections.tp_bindings.is_empty());
 }
@@ -421,4 +444,221 @@ async fn binding_cap_never_evicts_the_binding_just_recorded() {
     let ids = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap();
     assert_eq!(ids.len(), super::USER_SESSION_LIMIT);
     assert!(ids.contains_key("a-new"));
+}
+
+#[tokio::test]
+async fn replacement_with_same_tp_id_keeps_the_incoming_binding() {
+    let manager = Arc::new(test_manager());
+    let user = test_user();
+    let addr = addr();
+    let incoming = "tp:start-1|alice|43";
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(USERNAME).unwrap();
+        let session = data.sessions.iter_mut().find(|session| session.token == MASTER_ONE).unwrap();
+        session.playback_id = Some(Arc::from("pb-1"));
+    }
+    // The incoming request records the same id again before the replacement.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+
+    let (_admission, effect, placeholder_info, _post_commit) = manager
+        .replace_playback_id_and_connection_admission_with_placeholder(
+            USERNAME,
+            2,
+            0,
+            &addr,
+            "pb-1",
+            true,
+            Some(incoming),
+            true,
+            None,
+        )
+        .await;
+
+    assert_eq!(effect.ended_session_tokens, vec![MASTER_ONE.to_string()]);
+    assert_eq!(placeholder_info, None);
+    assert_eq!(session_tokens(&manager).await, Vec::<String>::new());
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
+async fn replacement_with_different_tp_id_prunes_the_old_binding() {
+    let manager = Arc::new(test_manager());
+    let user = test_user();
+    let addr = addr();
+    let incoming = "tp:start-2|alice|43";
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(USERNAME).unwrap();
+        let session = data.sessions.iter_mut().find(|session| session.token == MASTER_ONE).unwrap();
+        session.playback_id = Some(Arc::from("pb-1"));
+    }
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-2"))).await, tp("start-2"));
+
+    let (_admission, effect, _placeholder_info, _post_commit) = manager
+        .replace_playback_id_and_connection_admission_with_placeholder(
+            USERNAME,
+            2,
+            0,
+            &addr,
+            "pb-1",
+            true,
+            Some(incoming),
+            true,
+            None,
+        )
+        .await;
+
+    assert_eq!(effect.ended_session_tokens, vec![MASTER_ONE.to_string()]);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-2"));
+    let connections = manager.connections.read().await;
+    let ids: Vec<&String> = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap().keys().collect();
+    assert_eq!(ids, vec!["start-2"]);
+}
+
+#[tokio::test]
+async fn gc_ttl_removal_keeps_a_fresh_binding_of_the_same_id() {
+    use shared::utils::current_time_secs;
+    use std::sync::atomic::Ordering;
+
+    let manager = test_manager();
+    let user = test_user();
+    let addr = addr();
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.create_user_session(params(&user, &addr, MASTER_ONE, false)).await, MASTER_ONE);
+    {
+        let mut connections = manager.connections.write().await;
+        let data = connections.by_key.get_mut(USERNAME).unwrap();
+        data.sessions[0].ts = data.sessions[0].ts.saturating_sub(super::USER_CON_TTL + 1);
+    }
+    // A fresh header request records the same id while the expired
+    // session is still stored; its session insert follows later.
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    if let Some(gc_ts) = &manager.gc_ts {
+        gc_ts.store(current_time_secs().saturating_sub(super::USER_GC_TTL + 1), Ordering::Release);
+    }
+    manager.gc();
+
+    assert_eq!(session_tokens(&manager).await, Vec::<String>::new());
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
+async fn peek_identity_records_no_binding() {
+    let manager = test_manager();
+
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    {
+        let connections = manager.connections.read().await;
+        assert!(connections.tp_bindings.is_empty());
+    }
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(None)).await, classic());
+
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+    assert_eq!(manager.peek_identity(USERNAME, &fingerprint(Some("start-2"))).await, tp("start-2"));
+    let connections = manager.connections.read().await;
+    let ids: Vec<&String> = connections.tp_bindings.get(USERNAME).unwrap().get(CLASSIC_KEY).unwrap().keys().collect();
+    assert_eq!(ids, vec!["start-1"]);
+}
+
+const ARCHIVE_CLASSIC: &str = "catchup|198.51.100.1|agent-1|alice|42|timeshift/60/1";
+const ARCHIVE_ONE: &str = "catchup|tp:start-1|alice|42|timeshift/60/1";
+
+async fn closed_direct_archive(manager: &ActiveUserManager, token: &str) {
+    manager.create_user_session(params(&test_user(), &addr(), token, false)).await;
+    manager.mark_direct_archive(USERNAME, token).await;
+}
+
+#[tokio::test]
+async fn closed_archive_of_a_classic_client_survives_a_client_with_header_id() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(Some("start-2")), MASTER_TWO).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(session_tokens(&manager).await, vec![ARCHIVE_CLASSIC.to_string()]);
+
+    let ended = manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await;
+    assert_eq!(ended, vec![ARCHIVE_CLASSIC.to_string()]);
+    assert_eq!(session_tokens(&manager).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn header_less_request_ends_the_closed_archive_of_its_header_id_and_keeps_the_binding() {
+    let manager = test_manager();
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(Some("start-1"))).await, tp("start-1"));
+    closed_direct_archive(&manager, ARCHIVE_ONE).await;
+    // Watched for longer than a binding lives on its own.
+    *manager
+        .connections
+        .write()
+        .await
+        .tp_bindings
+        .get_mut(USERNAME)
+        .and_then(|by_key| by_key.get_mut(CLASSIC_KEY))
+        .and_then(|ids| ids.get_mut("start-1"))
+        .unwrap() = current_time_secs().saturating_sub(super::TP_BINDING_GRACE_SECS + 1);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+
+    let ended = manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), MASTER_ONE).await;
+
+    assert_eq!(ended, vec![ARCHIVE_ONE.to_string()]);
+    assert_eq!(manager.resolve_identity(USERNAME, &fingerprint(None)).await, tp("start-1"));
+}
+
+#[tokio::test]
+async fn reopened_archive_is_not_ended_by_a_parallel_request() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), ARCHIVE_CLASSIC).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(session_tokens(&manager).await, vec![ARCHIVE_CLASSIC.to_string()]);
+}
+
+#[tokio::test]
+async fn archive_whose_reopening_failed_is_ended_after_the_grace() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+    manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), ARCHIVE_CLASSIC).await;
+    manager.connections.write().await.by_key.get_mut(USERNAME).unwrap().sessions[0].archive_reopened_at =
+        Some(current_time_secs().saturating_sub(super::ARCHIVE_REOPEN_GRACE_SECS));
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        vec![ARCHIVE_CLASSIC.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn refreshed_session_is_no_direct_archive_until_marked_again() {
+    let manager = test_manager();
+    closed_direct_archive(&manager, ARCHIVE_CLASSIC).await;
+    manager.create_user_session(params(&test_user(), &addr(), ARCHIVE_CLASSIC, false)).await;
+
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        Vec::<String>::new()
+    );
+    manager.mark_direct_archive(USERNAME, ARCHIVE_CLASSIC).await;
+    assert_eq!(
+        manager.end_abandoned_direct_archives(USERNAME, &fingerprint(None), CLASSIC).await,
+        vec![ARCHIVE_CLASSIC.to_string()]
+    );
 }

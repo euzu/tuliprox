@@ -68,12 +68,12 @@ pub(crate) async fn resolve_guarded_admission(
     app_state: &AppState,
     user: &ProxyUserCredentials,
     fingerprint: &Fingerprint,
+    identity: &ResolvedIdentity,
     virtual_id: u32,
     req_headers: &HeaderMap,
 ) -> GuardedAdmission {
-    let identity = app_state.active_users.resolve_identity(&user.username, fingerprint).await;
     let playback_session_token =
-        create_session_fingerprint_with_identity(&identity, fingerprint, &user.username, virtual_id, false);
+        create_session_fingerprint_with_identity(identity, fingerprint, &user.username, virtual_id, false);
     let transition_guard =
         app_state.active_users.acquire_playback_transition(&user.username, &playback_session_token).await;
     let user_session =
@@ -282,4 +282,19 @@ pub(super) fn session_reacquire_cleanup_addrs(
         }
     }
     addrs.into_vec()
+}
+
+/// The identity a caller resolved at route entry, or a fresh one when it
+/// passed none. HEAD requests peek and record no binding.
+pub(crate) async fn resolve_attempt_identity(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    fingerprint: &Fingerprint,
+    is_head: bool,
+    attempt_identity: Option<&ResolvedIdentity>,
+) -> ResolvedIdentity {
+    match attempt_identity {
+        Some(identity) => identity.clone(),
+        None => app_state.active_users.request_identity(&user.username, fingerprint, is_head).await,
+    }
 }

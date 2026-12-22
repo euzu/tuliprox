@@ -343,6 +343,7 @@ pub(super) async fn recreate_hls_session_from_token(
     input: &Arc<ConfigInput>,
     virtual_id: u32,
     decoded: &HlsResourceToken,
+    is_head: bool,
 ) -> axum::response::Response {
     let (Some(HlsResourceKind::Manifest(HlsManifestSource::Entry)), Some(hint)) =
         (decoded.kind, decoded.session_token.as_deref())
@@ -430,6 +431,7 @@ pub(super) async fn recreate_hls_session_from_token(
         Ok(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(status) => return status.into_response(),
     };
+    let identity = app_state.active_users.request_identity(&user.username, fingerprint, is_head).await;
     // The lease, and with it the binding tag, can outlive the user session.
     app_state.hls.playlist_handoff.remove_session(hint);
     let original_hls_entry_path = build_virtual_hls_entry_path(target, input, user, virtual_id);
@@ -453,6 +455,8 @@ pub(super) async fn recreate_hls_session_from_token(
             origin_provider: decoded.origin_provider.as_deref(),
             origin_member_vid: decoded.origin_member_vid,
         },
+        Some(&identity),
+        is_head,
     )
     .await
     .into_response()

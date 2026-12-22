@@ -264,6 +264,7 @@ async fn force_provider_stream_response_clears_stored_headers_after_fallback_ope
         &session,
         channel,
         ForceStreamRequestContext {
+            is_head: false,
             req_headers: &HeaderMap::new(),
             input: &input,
             user: &user,

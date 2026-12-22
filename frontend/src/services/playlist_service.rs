@@ -201,14 +201,49 @@ impl PlaylistService {
         Self::unmapped_csv_url_from_base(&get_base_href(), target_id)
     }
 
+    pub fn catchup_without_epg_csv_url_from_base(base_href: &str, target_id: u16) -> String {
+        concat_path_leading_slash(base_href, &format!("api/v1/playlist/analytics/{target_id}/catchup-without-epg.csv"))
+    }
+
+    pub fn catchup_without_epg_csv_url(&self, target_id: u16) -> String {
+        Self::catchup_without_epg_csv_url_from_base(&get_base_href(), target_id)
+    }
+
     pub async fn download_unmapped_csv(&self, target_id: u16, target_name: &str, revision: &str) -> Result<(), Error> {
-        let url = self.unmapped_csv_url(target_id);
+        self.download_analytics_csv(self.unmapped_csv_url(target_id), target_id, target_name, revision, "unmapped.csv")
+            .await
+    }
+
+    pub async fn download_catchup_without_epg_csv(
+        &self,
+        target_id: u16,
+        target_name: &str,
+        revision: &str,
+    ) -> Result<(), Error> {
+        self.download_analytics_csv(
+            self.catchup_without_epg_csv_url(target_id),
+            target_id,
+            target_name,
+            revision,
+            "catchup-without-epg.csv",
+        )
+        .await
+    }
+
+    async fn download_analytics_csv(
+        &self,
+        url: String,
+        target_id: u16,
+        target_name: &str,
+        revision: &str,
+        filename_suffix: &str,
+    ) -> Result<(), Error> {
         let bytes = request_get_binary(&url, Some(revision)).await?;
         let mut sanitized = shared::utils::sanitize_filename_chars(target_name, true);
         if sanitized.is_empty() {
             sanitized = format!("target-{target_id}");
         }
-        let filename = format!("{sanitized}-unmapped.csv");
+        let filename = format!("{sanitized}-{filename_suffix}");
         crate::utils::trigger_browser_download(&bytes, &filename, "text/csv;charset=utf-8")
     }
 
@@ -837,6 +872,14 @@ mod tests {
         assert_eq!(url, "/api/v1/playlist/analytics/42/unmapped.csv");
         let url_subpath = super::PlaylistService::unmapped_csv_url_from_base("/prefix/", 99);
         assert_eq!(url_subpath, "/prefix/api/v1/playlist/analytics/99/unmapped.csv");
+    }
+
+    #[test]
+    fn catchup_without_epg_csv_url_constructs_expected_endpoint_path() {
+        let url = super::PlaylistService::catchup_without_epg_csv_url_from_base("/", 42);
+        assert_eq!(url, "/api/v1/playlist/analytics/42/catchup-without-epg.csv");
+        let url_subpath = super::PlaylistService::catchup_without_epg_csv_url_from_base("/prefix/", 99);
+        assert_eq!(url_subpath, "/prefix/api/v1/playlist/analytics/99/catchup-without-epg.csv");
     }
 
     #[test]

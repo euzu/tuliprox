@@ -278,6 +278,7 @@ async fn activate_local_file_session(
             activation.placeholder_transition_version,
             activation.admission.is_reentry_suppressed(),
             fingerprint,
+            false,
         )
         .await;
         return Err(Box::new(response));

@@ -50,18 +50,21 @@ It helps Tuliprox decide:
 ## Client session header
 
 A client app can send an `X-TP-Session-Id` header with a random id that it generates once per app start and keeps
-stable until the app exits. Values must be 1 to 128 visible ASCII characters. Invalid values are ignored.
+stable until the app exits. Values must be 1 to 128 visible ASCII characters, excluding `|` and `@` (both appear
+in session tokens). Invalid values are ignored.
 
 When the header is present, it is the master session identity: requests with the same id resolve to the same
 session even when the client IP or user agent changes. The classic IP and user-agent fingerprint stays as the
 fallback. A header request records which header id belongs to its fingerprint. A request without the header maps
 to the bound id of the same client fingerprint when exactly one id is bound; with none or several bound ids it
 uses the classic fingerprint identity. A session started without the header is not merged into a later header
-session.
+session. Values in `X-Real-IP` or the first `X-Forwarded-For` entry that do not parse as an IP address are
+ignored in favor of the next source.
 
 The header id only keys sessions. It is not a credential, it never triggers playback replacement, and the
 same-device rules (such as Same-IP eviction and socket reentry guards) keep using the client IP and fingerprint as
-before. Logs show only a short hash of a session token. The session token itself is exposed to the session owner
+before. In logs, only the `tp:` component of a session token is replaced by a short hash; the other token fields
+stay subject to the existing sensitive-info sanitization. The session token itself is exposed to the session owner
 and to admins, as classic session tokens already are.
 
 ## HLS and why it is especially noticeable
@@ -89,6 +92,10 @@ Catchup and archive playback often produce:
 - repeated requests after timeline changes
 
 That is why catchup usually needs a longer session TTL than HLS.
+
+One case ends earlier: the archive was delivered as one body, its connection is closed, and the same player starts
+another playback. The old session cannot come back into use then, so its user connection and provider slot are released
+before the new playback is admitted.
 
 ## What the session TTL does
 

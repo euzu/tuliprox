@@ -432,6 +432,15 @@ impl UserConnections {
         self.tp_id_has_live_session(username, id) || now.saturating_sub(last_seen) < TP_BINDING_GRACE_SECS
     }
 
+    /// Refreshes the last-seen of an existing binding.
+    pub(super) fn refresh_tp_binding(&mut self, username: &str, key: &str, id: &str, now: u64) {
+        if let Some(last_seen) =
+            self.tp_bindings.get_mut(username).and_then(|by_key| by_key.get_mut(key)).and_then(|ids| ids.get_mut(id))
+        {
+            *last_seen = now;
+        }
+    }
+
     /// Records one binding at `now`, refreshing its last-seen. Past the
     /// per-user cap the bindings with the oldest last-seen go first.
     pub(super) fn insert_tp_binding(&mut self, username: &str, key: &str, id: &str, now: u64) {
@@ -486,23 +495,43 @@ impl UserConnections {
                     .collect()
             })
             .unwrap_or_default();
-        self.tp_bindings.retain(|user, bindings| {
-            if user != username {
-                return true;
-            }
+        {
+            let Some(bindings) = self.tp_bindings.get_mut(username) else { return };
             bindings.retain(|_, ids| {
                 ids.retain(|id, last_seen| {
                     live_ids.contains(id) || now.saturating_sub(*last_seen) < TP_BINDING_GRACE_SECS
                 });
                 !ids.is_empty()
             });
-            !bindings.is_empty()
-        });
+        }
+        if self.tp_bindings.get(username).is_some_and(HashMap::is_empty) {
+            self.tp_bindings.remove(username);
+        }
+    }
+
+    /// The single alive header id bound to a classic key, if exactly one is.
+    pub(super) fn bound_tp_id(&self, username: &str, key: &str, now: u64) -> Option<String> {
+        let ids = self.tp_bindings.get(username)?.get(key)?;
+        let mut alive = ids
+            .iter()
+            .filter(|(id, last_seen)| self.tp_binding_alive(username, id, **last_seen, now))
+            .map(|(id, _)| id);
+        match (alive.next(), alive.next()) {
+            (Some(id), None) => Some(id.clone()),
+            _ => None,
+        }
     }
 
     /// Drops the header ids of removed sessions at once, unless another
-    /// live session of the user still carries the id.
-    pub(super) fn prune_tp_bindings_for_removed(&mut self, username: &str, removed_tokens: &[String]) {
+    /// live session of the user still carries the id. Ids in
+    /// `preserved_ids` stay: the incoming request recorded them just now
+    /// and its session insert follows the prune.
+    pub(super) fn prune_tp_bindings_for_removed(
+        &mut self,
+        username: &str,
+        removed_tokens: &[String],
+        preserved_ids: &[String],
+    ) {
         if !self.tp_bindings.contains_key(username) {
             return;
         }
@@ -519,7 +548,7 @@ impl UserConnections {
                     .iter()
                     .any(|session| session.is_live() && tp_id_in_token(&session.token) == Some(id.as_str()))
             });
-            if !still_live {
+            if !still_live && !preserved_ids.iter().any(|preserved| preserved == id) {
                 for ids in bindings.values_mut() {
                     ids.remove(id);
                 }
@@ -1102,7 +1131,7 @@ impl ActiveUserManager {
                 }
             }
             for (username, tokens) in &removed_tp_prunes {
-                user_connections.prune_tp_bindings_for_removed(username, tokens);
+                user_connections.prune_tp_bindings_for_removed(username, tokens, &[]);
             }
             let state_changed = had_registration || !disconnected_users.is_empty();
             (

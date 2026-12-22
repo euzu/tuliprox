@@ -45,6 +45,7 @@ async fn register_test_shared_stream(
         subscriber_id,
         Vec::new(),
         1,
+        shared::defaults::default_shared_burst_secs(),
         Some(tuliprox_session::ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), owner_handle)),
         pending_cleanup,
         0,
@@ -138,6 +139,7 @@ async fn test_free_shared_join_admission_and_max_limit() {
         None,
         is_free_join,
         false,
+        false,
     )
     .await
     .into_response();
@@ -172,6 +174,7 @@ async fn test_free_shared_join_admission_and_max_limit() {
         false,
         None,
         is_free_join_c,
+        false,
         false,
     )
     .await
@@ -246,6 +249,7 @@ async fn test_free_shared_join_feature_off_fallback() {
         None,
         is_free_join,
         false,
+        false,
     )
     .await
     .into_response();
@@ -318,6 +322,7 @@ async fn test_paid_viewer_leaves_conversion_with_free_slot() {
         false,
         None,
         is_free_join,
+        false,
         false,
     )
     .await
@@ -416,6 +421,7 @@ async fn test_paid_viewer_leaves_conversion_without_free_slot() {
         false,
         None,
         is_free_join,
+        false,
         false,
     )
     .await
@@ -533,6 +539,7 @@ async fn test_recording_subscriber_keeps_free_joiner_free() {
         None,
         is_free_join,
         false,
+        false,
     )
     .await
     .into_response();
@@ -624,6 +631,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_with_free_slots_converts_exact
         None,
         is_free_join_b,
         false,
+        false,
     )
     .await
     .into_response();
@@ -688,6 +696,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_with_free_slots_converts_exact
         false,
         None,
         is_free_join_c,
+        false,
         false,
     )
     .await
@@ -819,6 +828,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_without_free_slots_releases_on
         None,
         is_free_join_b,
         false,
+        false,
     )
     .await
     .into_response();
@@ -883,6 +893,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_without_free_slots_releases_on
         false,
         None,
         is_free_join_c,
+        false,
         false,
     )
     .await
@@ -1000,6 +1011,7 @@ async fn test_departed_free_joiner_before_settlement_not_admitted() {
         false,
         None,
         is_free_join,
+        false,
         false,
     )
     .await
@@ -1125,6 +1137,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         Some(bound_identity),
         None,
         false,
+        false,
     )
     .await
     .expect("shared response for bound session")
@@ -1171,6 +1184,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         Some(unbound_ver),
         Some(unbound_identity),
         None,
+        false,
         false,
     )
     .await
@@ -1226,6 +1240,7 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         Some(stale_identity),
         None,
         false,
+        false,
     )
     .await
     .expect("shared rejection response for stale binding")
@@ -1242,4 +1257,80 @@ async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fence
         .expect("winning session must survive");
     assert_eq!(winning_session.member_binding, Some(binding_b));
     let _ = target;
+}
+
+#[tokio::test]
+async fn refused_shared_join_releases_the_reservation_but_not_for_a_head_probe() {
+    let app_state = create_test_provider_app_state();
+    let stream_url = "http://provider-1.example/live/shared_refused.ts";
+    // A closed connection manager refuses every join.
+    app_state.connection_manager.shutdown().await;
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "refused_joiner".to_string();
+    user.max_connections = 5;
+
+    let addr: SocketAddr = "127.0.0.1:55171".parse().unwrap_or_else(|_| unreachable!());
+    let token = "tok-refused-join";
+    app_state.active_users.add_connection(&addr).await;
+    app_state
+        .active_users
+        .create_user_session(crate::api::model::CreateUserSessionParams {
+            user: &user,
+            session_token: token,
+            virtual_id: 99,
+            provider: "provider_1",
+            stream_url,
+            addr: &addr,
+            client_ip: "",
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+            socket_bound: false,
+        })
+        .await;
+    // An unfenced release bumps the transition version of the session it releases.
+    let version = || async {
+        app_state.active_users.get_user_session(&user.username, token).await.map(|session| session.transition_version)
+    };
+    let before = version().await.expect("session");
+
+    for (is_head, expected_version) in [(true, before), (false, before + 1)] {
+        let response = super::try_shared_stream_response_if_any(
+            &app_state,
+            stream_url,
+            &create_test_fingerprint(addr),
+            &user,
+            UserConnectionPermission::Allowed,
+            crate::api::model::ConnectionKind::Normal,
+            create_test_live_channel(stream_url),
+            token,
+            &HeaderMap::default(),
+            None,
+            None,
+            None,
+            false,
+            is_head,
+        )
+        .await
+        .expect("the join is refused")
+        .into_response();
+
+        assert_ne!(response.status(), StatusCode::OK);
+        assert_eq!(version().await, Some(expected_version), "is_head={is_head}");
+    }
+
+    // The refusal of an exhausted user follows the same rule.
+    for (is_head, expected_version) in [(true, before + 1), (false, before + 2)] {
+        let _ = crate::api::api_utils::provider_acquire::release_reservation_and_exhausted_response(
+            &app_state,
+            &user,
+            token,
+            None,
+            true,
+            &create_test_fingerprint(addr),
+            is_head,
+        )
+        .await;
+        assert_eq!(version().await, Some(expected_version), "is_head={is_head}");
+    }
 }

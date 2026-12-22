@@ -304,6 +304,7 @@ async fn proxied_m3u_logo_follows_private_redirect_without_forwarding_credential
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn stream_response_preserves_soft_kind_for_shared_reuse() {
     let app_state = create_test_provider_app_state();
     let stream_url = "http://provider-1.example/live/shared.ts";
@@ -336,6 +337,7 @@ async fn stream_response_preserves_soft_kind_for_shared_reuse() {
         subscriber_id,
         Vec::new(),
         1,
+        shared::defaults::default_shared_burst_secs(),
         Some(tuliprox_session::ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), owner_handle)),
         pending_cleanup,
         0,
@@ -401,6 +403,7 @@ async fn stream_response_preserves_soft_kind_for_shared_reuse() {
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();
@@ -448,6 +451,7 @@ async fn requesting_joinable_virtual_id_at_provider_limit_joins_shared_stream() 
         subscriber_id,
         Vec::new(),
         1,
+        shared::defaults::default_shared_burst_secs(),
         Some(tuliprox_session::ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), owner_handle)),
         pending_cleanup,
         0,
@@ -488,6 +492,7 @@ async fn requesting_joinable_virtual_id_at_provider_limit_joins_shared_stream() 
         admission.kind().unwrap_or(crate::api::model::ConnectionKind::Normal),
         false,
         None,
+        false,
         false,
         false,
     )
@@ -725,6 +730,7 @@ async fn test_live_ts_player_api_user_carries_matching_stream_uid_header() {
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();
@@ -781,6 +787,7 @@ async fn test_two_concurrent_live_connections_same_user_different_user_agents_ca
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();
@@ -807,6 +814,7 @@ async fn test_two_concurrent_live_connections_same_user_different_user_agents_ca
         crate::api::model::ConnectionKind::Normal,
         false,
         None,
+        false,
         false,
         false,
     )
@@ -882,6 +890,7 @@ async fn test_shared_joined_live_stream_header_equals_own_me_streams_uid() {
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();
@@ -913,6 +922,7 @@ async fn test_shared_joined_live_stream_header_equals_own_me_streams_uid() {
         crate::api::model::ConnectionKind::Normal,
         false,
         None,
+        false,
         false,
         false,
     )
@@ -1009,6 +1019,7 @@ async fn test_stream_uid_header_absent_for_user_without_player_api_and_for_vod()
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();
@@ -1038,6 +1049,7 @@ async fn test_stream_uid_header_absent_for_user_without_player_api_and_for_vod()
         crate::api::model::ConnectionKind::Normal,
         false,
         None,
+        false,
         false,
         false,
     )
@@ -1084,6 +1096,7 @@ async fn test_stream_uid_header_absent_when_web_auth_disabled() {
         crate::api::model::ConnectionKind::Normal,
         false,
         None,
+        false,
         false,
         false,
     )

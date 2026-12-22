@@ -9,10 +9,50 @@
   starred items, ratings and play stats, a 5000-entry queue, 1000 bookmarks and 1500 recent plays. See
   [Music API](docs/src/configuration/music-api.md).
 
+- **Maintenance refusals are recognisable in the log and in the stream history.** Each refused
+  playback writes one info log line with user and channel; credentials in it are masked while
+  `sanitize_sensitive_info` is on. The stream history records these answers as `maintenance_rejected` instead of
+  `connect_failed`, shows them as "Maintenance mode" in the Web UI history table (also findable through the
+  event search), and QoS aggregation and provider statistics no longer count them as provider failures.
+  Older history files stay readable. Catch-up of a failover group skips members in maintenance. See
+  [Stream History](docs/src/configuration/reverse-proxy.md#7-stream-history-stream_history).
+
+- **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
+  playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
+  type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those
+  channels. The All Targets table gains a catch-up column. Catch-up counting now follows the published archive
+  rule, so M3U catch-up and timeshift channels count and channels switched off by mapping do not.
+
 - **Client session header.** Clients can send `X-TP-Session-Id` with an id generated once per app start. The id is
   the master session identity and stays stable across IP and user-agent changes, while the classic fingerprint
-  remains the fallback for header-less requests. See
+  remains the fallback for header-less requests; non-IP `X-Real-IP` or `X-Forwarded-For` values are ignored. See
   [Sessions, HLS, Catchup and Reconnects](docs/src/configuration/connection-handling-sessions-and-reconnects.md).
+- **Option to turn off automatic config file writes.** With `auto_write_config_files: false` in `config.yml` (switch in
+  the main config of the Web UI) only explicit saves change config files. Migrations and provider account states then
+  apply in memory. For inputs with a `panel_api` accounts and their reported states are always saved. See
+  [config.yml](docs/src/configuration/config.md#automatic-config-file-writes).
+- **`shared_burst_secs` per input and for failover groups.** `options.shared_burst_secs` on an input and
+  `shared_burst_secs` in the failover group settings (global or per target) override
+  `reverse_proxy.stream.shared_burst_secs`. A new viewer of a running shared stream then starts further behind live
+  only where the provider delivers in bursts, and a member switch aims for the same delay. A fresh start is unchanged.
+  See [Shared Live Streams](docs/src/configuration/reverse-proxy.md#shared-live-streams).
+- `api-proxy.yml` is no longer rewritten on every load. Comments, key order and quoting stay as written.
+- Moving users between `api-proxy.yml` and the user database no longer replaces `${env:VAR}` references in the file with
+  their values.
+- Starting another channel or seeking right after closing a catch-up stream no longer waits for the old slot. When the
+  same player starts a new playback, a closed catch-up that was delivered as one body (not HLS) gives up its user
+  connection and its provider slot at once.
+- Saving failover groups answers at once while a playlist update of the target is running. A new member order or policy
+  then takes effect as soon as the update is finished. Groups with dynamic member rules can still need a playlist
+  update, see [Hot reload](docs/src/configuration/failover-groups.md#hot-reload). The group editor redraws less when a
+  large file is edited.
+- The country flag of active streams no longer stays missing after a browser refresh.
+- The save button of the failover groups explains which changes apply at once and which need a playlist update.
+
+- **Subsonic step in the setup wizard.** The first-run setup wizard gains a **Subsonic** step directly after
+  the **Library** step, with the same fields as the Subsonic config page. Per-user scrobbling tokens and the
+  failover group, panel, and job settings stay out of the wizard. See
+  [Music API](docs/src/configuration/music-api.md).
 
 - **Metadata queue view.** The web UI shows the live metadata queue with statistics,
   filters, and delete, ignore, and pause actions. Pause controls are reachable without a
@@ -28,11 +68,18 @@
 - Idle TV channels release their schedule and video facts after five minutes and resume the stored schedule.
 - Idle TV catalog snapshots now expire after their TTL, and idle radio stations release their playout and
   runtime after the idle stop; the next watch or listen reloads them.
+- **Shared and failover group live starts are instant again.** A fresh shared MPEG-TS stream and the first member of
+  a failover group now start at the first keyframe at once, without holding the provider start-up burst back; the
+  player buffers the burst. Member switches inside a running group keep the live edge trim, so the delay behind live
+  stays bounded. `reverse_proxy.stream.shared_burst_secs` now only sets the join depth for a new viewer of an
+  already running shared stream and the alignment target for member switches inside a running failover group.
 - TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.
 - The per-user connection limit now counts TV viewers correctly, and eviction can replace a TV viewer
   to free a slot.
 - Failover group members now show resolution, codec, and bitrate from stored probe data when no
   runtime probe is available.
+- **Failover group editor.** Member and rule row actions gain *Move to last place*. Members with catch-up now
+  show a clock icon at their title.
 - Dashboard active failover streams now show the group channel title; the active source still names
   the playing member.
 - Paused failover group members can be re-enabled from the member table row actions.

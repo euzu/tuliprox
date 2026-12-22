@@ -659,6 +659,7 @@ async fn stream_response_rolls_back_provisional_user_activation_when_provider_op
         None,
         false,
         false,
+        false,
     )
     .await
     .into_response();

@@ -31,7 +31,7 @@ use shared::model::{
     FailoverGroupTargetStatusDto, FailoverGroupTargetsDto, FailoverTargetState, OverrideValidationError,
     PlaylistUpdateRunStateEvent, PlaylistUpdateState, SearchRequest,
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
@@ -272,10 +272,16 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         let latest_seq = latest_seq.clone();
         let services = services.clone();
         let ready = *loaded;
-        use_effect_with((target.clone(), editor.preview_seq, ready, refresh.0), move |(target, seq, ready, _)| {
+        // A save that is applied later changes the stored groups without a new preview request.
+        let deps = (target.clone(), editor.preview_seq, ready, refresh.0, applied);
+        use_effect_with(deps, move |(target, seq, ready, _, applied)| {
             let seq = *seq;
+            // The same sequence is requested again when the applied state changes; only the newest answer counts.
+            let outdated = Rc::new(Cell::new(false));
+            let is_outdated = Rc::clone(&outdated);
             let timer = ready.then(|| {
                 let target = target.clone();
+                let applied = applied.clone();
                 Timeout::new(if dirty { PREVIEW_DEBOUNCE_MS } else { 0 }, move || {
                     spawn_local(async move {
                         // Without edits the persisted groups are shown when they match the stored section.
@@ -284,7 +290,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                         } else {
                             FailoverService::preview(&target, &draft).await
                         };
-                        if *latest_seq.borrow() != seq {
+                        if is_outdated.get() || *latest_seq.borrow() != seq {
                             return;
                         }
                         match outcome {
@@ -304,7 +310,10 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                     });
                 })
             });
-            move || drop(timer)
+            move || {
+                outdated.set(true);
+                drop(timer);
+            }
         });
     }
 
@@ -339,8 +348,11 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         });
     }
 
-    let preview = editor.preview.as_ref();
-    let rows = Rc::new(build_rows(preview, &editor.draft));
+    let preview = editor.preview.as_deref();
+    let rows = use_memo((editor.preview_version, editor.preview_seq), {
+        let editor = editor.clone();
+        move |_| build_rows(editor.preview.as_deref(), &editor.draft)
+    });
     let selected = editor.selected.clone();
     let selected_row = selected.as_ref().and_then(|group| rows.iter().find(|row| row.group == *group)).cloned();
     let selected_dto = selected.as_ref().and_then(|group| preview.and_then(|list| find_group(list, group))).cloned();
@@ -383,14 +395,17 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         })
     };
 
-    let membership = use_memo((editor.settled_seq, editor.preview_seq), {
+    let membership = use_memo((editor.preview_version, editor.preview_seq), {
         let editor = editor.clone();
-        move |_| membership_of(editor.preview.as_ref(), &editor.draft)
+        move |_| membership_of(editor.preview.as_deref(), &editor.draft)
     });
 
     let server_etag = editor.server.as_ref().and_then(|server| server.etag.clone());
-    let applied_etag =
-        preview.and_then(|list| list.applied_etag.clone()).or_else(|| status_entry.as_ref()?.applied_etag.clone());
+    // The status is read again after every change notification, also when a save is applied later.
+    let applied_etag = status_entry
+        .as_ref()
+        .and_then(|status| status.applied_etag.clone())
+        .or_else(|| preview.and_then(|list| list.applied_etag.clone()));
     let status = save_status(false, editor.dirty, server_etag.as_deref(), applied_etag.as_deref());
     let file =
         editor.server.as_ref().and_then(|server| server.file.clone()).or_else(|| status_entry.as_ref()?.file.clone());
@@ -453,7 +468,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                 on_targets_changed.clone(),
             );
             spawn_local(async move {
-                match FailoverService::save(&target, server_etag, draft.clone()).await {
+                match FailoverService::save(&target, server_etag, (*draft).clone()).await {
                     Ok(SaveOutcome::Saved(result)) => {
                         let hot_applied = result.hot_applied;
                         dispatcher.dispatch(FailoverGroupsEditorAction::Saved(result, draft));
@@ -574,9 +589,11 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         let dispatcher = editor.dispatcher();
         let refresh = refresh.dispatcher();
         let latest_seq = latest_seq.clone();
+        let on_targets_changed = props.on_targets_changed.clone();
         Callback::from(move |_: String| {
             dispatcher.dispatch(FailoverGroupsEditorAction::PreviewRequested(*latest_seq.borrow() + 1));
             refresh.dispatch(());
+            on_targets_changed.emit(());
         })
     };
     let on_undo = {
@@ -587,10 +604,12 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         let confirm = confirm.clone();
         Callback::from(move |_: String| confirm.set(Some(PendingConfirm::Discard)))
     };
-    let on_select = {
+    // The callbacks of the group list keep their identity, so a list with thousands of rows is only
+    // rendered again when its rows change, not with every step of a save.
+    let on_select = use_callback((), {
         let dispatcher = editor.dispatcher();
-        Callback::from(move |group: GroupRef| dispatcher.dispatch(FailoverGroupsEditorAction::Select(Some(group))))
-    };
+        move |group: GroupRef, ()| dispatcher.dispatch(FailoverGroupsEditorAction::Select(Some(group)))
+    });
     let on_tab_change = {
         let active_tab = active_tab.clone();
         Callback::from(move |tab: String| active_tab.set(tab))
@@ -599,14 +618,14 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
         let dispatcher = editor.dispatcher();
         Callback::from(move |()| dispatcher.dispatch(FailoverGroupsEditorAction::Select(None)))
     };
-    let on_filter = {
-        let filter = filter.clone();
-        Callback::from(move |next: GroupFilter| filter.set(next))
-    };
-    let on_search = {
-        let search = search.clone();
-        Callback::from(move |request: SearchRequest| search.set(request))
-    };
+    let on_filter = use_callback((), {
+        let filter = filter.setter();
+        move |next: GroupFilter, ()| filter.set(next)
+    });
+    let on_search = use_callback((), {
+        let search = search.setter();
+        move |request: SearchRequest, ()| search.set(request)
+    });
     let on_new_group = {
         let show = show_new_group.clone();
         Callback::from(move |_: String| show.set(true))
@@ -661,7 +680,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                             <DiagnosticsPanel
                                 diagnostics={diagnostics}
                                 findings={all_findings}
-                                draft={Rc::new(editor.draft.clone())}
+                                draft={editor.draft.clone()}
                                 orphans={orphans}
                                 disabled={disabled}
                                 assignable={editable_targets(&props.targets)}
@@ -677,7 +696,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                                 group={group}
                                 row={selected_row}
                                 dto={selected_dto.map(Rc::new)}
-                                draft={Rc::new(editor.draft.clone())}
+                                draft={editor.draft.clone()}
                                 selector_reports={selector_reports.clone()}
                                 membership={membership.clone()}
                                 health={(*health).clone()}
@@ -711,7 +730,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                 on_select_group={on_select}
                 focus={(*candidate_focus).clone()}
                 membership={membership}
-                draft={Rc::new(editor.draft.clone())}
+                draft={editor.draft.clone()}
                 selector_reports={selector_reports}
                 excluded={Rc::new(editor.draft.excluded.clone())}
                 read_only={read_only}
@@ -836,13 +855,20 @@ pub fn FailoverGroupsView() -> Html {
         let targets = targets.clone();
         let services = services.clone();
         use_effect_with(tick.0, move |_| {
+            // Only the newest request may set the status, answers can arrive out of order.
+            let outdated = Rc::new(Cell::new(false));
+            let is_outdated = Rc::clone(&outdated);
             spawn_local(async move {
-                match FailoverService::fetch_targets().await {
+                let answer = FailoverService::fetch_targets().await;
+                if is_outdated.get() {
+                    return;
+                }
+                match answer {
                     Ok(found) => targets.set(Some(Rc::new(found))),
                     Err(err) => services.toastr.error(err.to_string()),
                 }
             });
-            || ()
+            move || outdated.set(true)
         });
     }
     {

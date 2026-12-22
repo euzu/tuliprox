@@ -1,8 +1,9 @@
 name: CI
 
 on:
-  # push:
-  #   branches: []
+  # A pull request can only read its own caches and those of its base branch, so develop has to fill them.
+  push:
+    branches: [develop]
   pull_request:
     branches: [develop, experimental, master]
 
@@ -17,6 +18,7 @@ concurrency:
 jobs:
   privacy:
     name: Privacy Scan
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -51,6 +53,7 @@ jobs:
   # Job 1: Check Markdown files
   markdown:
     name: Markdown Lint
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,6 +80,12 @@ jobs:
           toolchain: nightly-2026-12-01
           components: rustfmt, clippy
 
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: "true"
+
       - name: Check Formatting
         # This now works with cargo +nightly fmt
         run: make fmt-check
@@ -95,6 +104,7 @@ jobs:
 
   docs:
     name: Documentation Build
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +141,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: "true"
           cache-targets: "true"
 
       - name: Cache wasm tools 128
@@ -167,6 +179,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: "true"
 
       # `--all-targets` also compiles the test modules, so Unix-only test
       # helpers and imports must stay behind `#[cfg(unix)]`.
@@ -205,6 +220,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: "true"
           key: ${{ matrix.target }}
 
       - name: Check release target
@@ -228,6 +245,9 @@ jobs:
       - name: Rust Cache
         # This magic step saves compiled dependencies between runs
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: "true"
 
       - name: Build plugin fixtures
         run: make plugin-fixtures
@@ -237,25 +257,6 @@ jobs:
 
       - name: Run Tests (dev-slim)
         run: make test-slim
-
-  admission:
-    name: Admission & Provider Lifecycle
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Stable Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Verify admission and provider lifecycle invariants
-        run: make admission-test
 
   testkit:
     name: Testkit Unit & E2E Scenarios
@@ -274,6 +275,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: "true"
 
       - name: Run Testkit Unit Tests
         run: make testkit-test

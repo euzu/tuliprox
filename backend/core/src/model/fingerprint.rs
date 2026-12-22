@@ -3,13 +3,27 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{request::Parts, HeaderMap},
 };
-use std::{fmt, net::SocketAddr, sync::Arc};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 type Rejection = AuthRejection;
 
 const MAX_HEADER_LENGTH: usize = 512;
 pub const HEADER_TP_SESSION_ID: &str = "X-TP-Session-Id";
 const MAX_CLIENT_ID_LEN: usize = 128;
+
+/// Parses a header value as a client IP. An `ip:port` value contributes
+/// only its IP; any other value is not a client IP.
+fn client_ip_from_header_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    value.parse::<SocketAddr>().ok().map(|addr| addr.ip().to_string())
+}
 
 fn validate_header(value: &str) -> Option<String> {
     // TODO i think this is unnecessary because axum validates the headers ?
@@ -167,9 +181,15 @@ impl Fingerprint {
             }
         }
 
+        // Only values that parse as an IP count as a client IP, so header
+        // input cannot start a classic key with a token prefix such as `tp:`.
+        // X-Forwarded-For may be a comma-separated chain; the first entry is the client.
         let client_ip = real_ip
-            // X-Forwarded-For may be a comma-separated chain; the first entry is the client
-            .or_else(|| forwarded_for.and_then(|list| list.split(',').next().map(|ip| ip.trim().to_string())))
+            .as_deref()
+            .and_then(client_ip_from_header_value)
+            .or_else(|| {
+                forwarded_for.as_deref().and_then(|list| list.split(',').next()).and_then(client_ip_from_header_value)
+            })
             .unwrap_or_else(|| addr.ip().to_string());
 
         let ua = user_agent.unwrap_or_else(String::new);
@@ -269,6 +289,53 @@ mod tests {
         let rendered = format!("{fp:?}");
         assert!(!rendered.contains("secret-client-start"), "debug output: {rendered}");
         assert!(rendered.contains(&short_hash_for_log("secret-client-start")), "debug output: {rendered}");
+    }
+
+    #[test]
+    fn valid_ip_headers_become_the_client_ip() {
+        let addr = addr();
+        let cases: [(&str, &str, &str); 5] = [
+            ("x-real-ip", "198.51.100.9", "198.51.100.9"),
+            ("x-real-ip", "2001:db8::1", "2001:db8::1"),
+            ("x-real-ip", "198.51.100.9:8080", "198.51.100.9"),
+            ("x-forwarded-for", "198.51.100.10, 10.0.0.1", "198.51.100.10"),
+            ("x-forwarded-for", " [2001:db8::2]:9000 , 10.0.0.1", "2001:db8::2"),
+        ];
+        for (header, value, expected) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert("user-agent", HeaderValue::from_static("test-agent"));
+            headers.insert(header, HeaderValue::from_str(value).unwrap());
+            let fp = Fingerprint::from_headers_and_addr(&headers, addr);
+            assert_eq!(fp.client_ip, expected, "header {header} value {value:?}");
+            assert_eq!(fp.key, format!("{expected}|test-agent"), "header {header} value {value:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_ip_headers_fall_back_to_the_socket_ip() {
+        let addr = addr();
+        for value in ["tp:foo", "not-an-ip", "999.1.1.1", "1.2.3.4:99999", ""] {
+            let mut headers = HeaderMap::new();
+            headers.insert("user-agent", HeaderValue::from_static("test-agent"));
+            headers.insert("x-real-ip", HeaderValue::from_str(value).unwrap());
+            let fp = Fingerprint::from_headers_and_addr(&headers, addr);
+            assert_eq!(fp.client_ip, "203.0.113.7", "x-real-ip value {value:?}");
+            assert_eq!(fp.key, "203.0.113.7|test-agent", "x-real-ip value {value:?}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("test-agent"));
+        headers.insert("x-real-ip", HeaderValue::from_static("tp:foo"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.20, 10.0.0.1"));
+        let fp = Fingerprint::from_headers_and_addr(&headers, addr);
+        assert_eq!(fp.client_ip, "198.51.100.20");
+        assert_eq!(fp.key, "198.51.100.20|test-agent");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("test-agent"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("tp:foo, 198.51.100.20"));
+        let fp = Fingerprint::from_headers_and_addr(&headers, addr);
+        assert_eq!(fp.client_ip, "203.0.113.7");
+        assert_eq!(fp.key, "203.0.113.7|test-agent");
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub enum MemberAction {
     Up,
     Down,
     First,
+    Last,
     Remove,
     Exclude,
     /// Drag and drop: move the member to this index.
@@ -82,6 +83,7 @@ pub fn member_action_op(
         MemberAction::First => {
             (index > 0).then(|| DraftOp::MoveFirst { group: group.clone(), index, current: refs.to_vec() })
         }
+        MemberAction::Last => reorder(refs.len().checked_sub(1)?),
         MemberAction::Remove => Some(DraftOp::RemoveMember { group: group.clone(), member }),
         MemberAction::Exclude => {
             Some(DraftOp::ExcludeMember { groups: holders_with_current(membership, &member, group), member })
@@ -146,6 +148,11 @@ pub fn member_rows(members: &[FailoverGroupMemberDto], health: Option<&FailoverG
         .collect()
 }
 
+/// Icon for a member that offers catch-up, or `None` when it does not.
+pub fn member_archive_icon(member: &FailoverGroupMemberDto) -> Option<&'static str> {
+    member.has_archive.then_some("Clock")
+}
+
 const MEMBER_ROW_ATTR: &str = "data-member-key";
 
 /// Stable row key for a member reference (`input/stream_id`).
@@ -208,6 +215,18 @@ pub struct MemberTableProps {
     pub on_op: Callback<DraftOp>,
     pub on_move_to: Callback<ChannelMemberRefDto>,
     pub on_re_enable: Callback<ChannelMemberRefDto>,
+}
+
+/// Menu entries that change the place of the member at `index`; the ones without effect are left out.
+fn move_options(index: usize, last: usize) -> impl Iterator<Item = (&'static str, &'static str)> {
+    [
+        (index > 0, "up", "LABEL.FAILOVER_GROUPS_MOVE_UP"),
+        (index < last, "down", "LABEL.FAILOVER_GROUPS_MOVE_DOWN"),
+        (index > 0, "first", "LABEL.FAILOVER_GROUPS_MOVE_FIRST"),
+        (index < last, "last", "LABEL.FAILOVER_GROUPS_MOVE_LAST"),
+    ]
+    .into_iter()
+    .filter_map(|(applies, id, key)| applies.then_some((id, key)))
 }
 
 #[component]
@@ -328,8 +347,13 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
             let Some(member_ref) = refs.get(index) else { return };
             let is_dynamic = dynamic_members.contains(member_ref);
             match action {
-                Some(MemberAction::Up | MemberAction::Down | MemberAction::First | MemberAction::MoveTo(_))
-                    if reorder_disabled => {}
+                Some(
+                    MemberAction::Up
+                    | MemberAction::Down
+                    | MemberAction::First
+                    | MemberAction::Last
+                    | MemberAction::MoveTo(_),
+                ) if reorder_disabled => {}
                 Some(MemberAction::Remove) | None if is_dynamic => {}
                 Some(MemberAction::ResetCircuit) => on_re_enable.emit(member_ref.clone()),
                 Some(action) => {
@@ -463,7 +487,20 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                     }
                                 }
                                 Some(MemberColumn::Input) => html! { &row.member.input_name },
-                                Some(MemberColumn::Title) => html! { &row.member.title },
+                                Some(MemberColumn::Title) => {
+                                    let archive_label = translate.t("LABEL.FAILOVER_GROUPS_HAS_ARCHIVE");
+                                    html! {
+                                        <span class="tp__failover-groups__title">
+                                            { &row.member.title }
+                                            if let Some(icon) = member_archive_icon(&row.member) {
+                                                <span class="tp__failover-groups__archive"
+                                                    title={archive_label.clone()} aria-label={archive_label} role="img">
+                                                    <AppIcon name={icon}/>
+                                                </span>
+                                            }
+                                        </span>
+                                    }
+                                }
                                 Some(MemberColumn::Resolution) => {
                                     html! { or_dash(health.and_then(|h| h.resolution.as_ref().map(ToString::to_string))) }
                                 }
@@ -495,9 +532,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                         opts.push(("re_enable", "LABEL.FAILOVER_GROUPS_RE_ENABLE_MEMBER"));
                                     }
                                     if can_reorder {
-                                        opts.push(("up", "LABEL.FAILOVER_GROUPS_MOVE_UP"));
-                                        opts.push(("down", "LABEL.FAILOVER_GROUPS_MOVE_DOWN"));
-                                        opts.push(("first", "LABEL.FAILOVER_GROUPS_MOVE_FIRST"));
+                                        opts.extend(move_options(index, last));
                                     }
                                     if !is_dynamic {
                                         opts.push(("move_to", "LABEL.FAILOVER_GROUPS_MOVE_TO"));
@@ -520,6 +555,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                                     Some("up") => Some(MemberAction::Up),
                                                     Some("down") => Some(MemberAction::Down),
                                                     Some("first") => Some(MemberAction::First),
+                                                    Some("last") => Some(MemberAction::Last),
                                                     Some("remove") => Some(MemberAction::Remove),
                                                     Some("exclude") => Some(MemberAction::Exclude),
                                                     Some("re_enable") => Some(MemberAction::ResetCircuit),

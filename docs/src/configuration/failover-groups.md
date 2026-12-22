@@ -541,9 +541,10 @@ contacted while you edit.
   current value; **Reset to automatic** for edited automatic groups; **Dissolve group** for automatic groups and
   **Delete group** for manual groups.
 - **Member table.** Members in their effective order. Reorder by drag and drop or with the row actions *Move up*,
-  *Move down*, *Move to first place*, *Move to…* another group, *Remove from group* and *Exclude*. When the group's
-  order comes from member selectors, the member table cannot be reordered and channels found by a selector can only
-  be excluded; edit the rules instead. The columns show
+  *Move down*, *Move to first place*, *Move to last place*, *Move to…* another group, *Remove from group* and
+  *Exclude*. When the group's order comes from member selectors, the member table cannot be reordered and channels
+  found by a selector can only be excluded; edit the rules instead. A small clock icon at the title marks a member
+  that offers catch-up. The columns show
   input, title, resolution, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
   the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. They are loaded
   from in-memory data for the selected group only. A paused member offers *Re-enable* in the row actions, which
@@ -579,7 +580,7 @@ Every action changes a draft of the target's section. Nothing is written before 
 
 | Action                          | Automatic group                             | Manual group                          |
 | :------------------------------ | :------------------------------------------ | :------------------------------------ |
-| Reorder, move to first place    | `order`                                     | order of `members`                    |
+| Reorder, first/last place       | `order`                                     | order of `members`                    |
 | Add a channel                   | `add`                                       | appended to `members`                 |
 | Remove a channel                | `remove`                                    | removed from `members`                |
 | Move a channel to another group | remove from the first, add to the second    | same                                  |
@@ -674,6 +675,7 @@ All keys are optional; the block itself can be left out. Every setting is explai
 | `start`                | Map  | see below | How a start picks a member.                                                                                      |
 | `failover`             | Map  | see below | Switching members while watching.                                                                                |
 | `circuit`              | Map  | see below | Pausing failing members and inputs.                                                                              |
+| `shared_burst_secs`    | Int  | (input)   | Start delay behind live for shared group streams and switches; replaces the input and global value.              |
 
 ### `start`
 
@@ -722,6 +724,7 @@ next stream start.
 | `policy`               | Enum | (global) | Overrides `policy`.                                                              |
 | `allow_provider_grace` | Bool | (global) | Overrides `allow_provider_grace`, e.g. `false` for a target with many users.     |
 | `failover`             | Bool | (global) | Overrides `failover.enabled`, e.g. `false` for players that stutter on a switch. |
+| `shared_burst_secs`    | Int  | (global) | Overrides `shared_burst_secs` of the global block.                               |
 
 Timing, `start`, `circuit` and `match_normalize` exist only globally: the pause state of a source is shared by all
 targets, and the timing describes the providers, not the target.
