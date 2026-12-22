@@ -168,21 +168,13 @@ pub(in crate::recording::recording_transfer::tests) fn app_config_with_listener(
 /// least once".
 pub(in crate::recording::recording_transfer::tests) fn counting_ffmpeg(dir: &Path, log: &Path) -> PathBuf {
     let script_path = dir.join("fake-ffmpeg");
-    std::fs::write(
+    crate::recording::write_test_script(
         &script_path,
-        format!(
+        &format!(
             "#!/bin/sh\necho run >> \"{}\"\nfor arg in \"$@\"; do output=\"$arg\"; done\nprintf 'recorded' > \"$output\"\nexit 0\n",
             log.display()
         ),
-    )
-    .expect("write fake ffmpeg");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script_path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).expect("chmod");
-    }
+    );
     script_path
 }
 
@@ -277,7 +269,7 @@ impl ConcurrentLiveFixture {
         let dir = TempDir::new()?;
         let queue = Arc::new(RecordingQueue::new_persistent(dir.path(), dir.path())?);
         let script = counting_ffmpeg(dir.path(), &dir.path().join("spawns.log"));
-        std::fs::write(&script, "#!/bin/sh\nfor arg in \"$@\"; do output=\"$arg\"; done\nprintf recorded > \"$output\"\ntouch \"$output.ready\"\nread -r control\nexit 0\n")?;
+        crate::recording::write_test_script(&script, "#!/bin/sh\nfor arg in \"$@\"; do output=\"$arg\"; done\nprintf recorded > \"$output\"\ntouch \"$output.ready\"\nread -r control\nexit 0\n");
         let now = chrono::Utc::now().timestamp();
         let tasks = (0..count)
             .map(|index| {

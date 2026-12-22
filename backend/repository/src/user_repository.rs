@@ -59,6 +59,9 @@ pub(crate) struct StoredProxyUserCredentials {
     // field decode with a missing trailing slot as None.
     #[serde(default)]
     pub music_id: Option<String>,
+    // Appended last as well; older rows decode as false.
+    #[serde(default)]
+    pub exp_date_from_inputs: bool,
 }
 
 /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
@@ -120,6 +123,7 @@ impl StoredProxyUserCredentials {
             player_features: proxy.raw_player_features.clone(),
             subsonic_password: normalize_subsonic_password(proxy.subsonic_password.as_ref()),
             music_id: normalize_music_id(proxy.music_id.as_ref()),
+            exp_date_from_inputs: proxy.exp_date_from_inputs,
         }
     }
 
@@ -164,6 +168,7 @@ impl StoredProxyUserCredentials {
             raw_player_features: stored.player_features.clone(),
             subsonic_password: normalize_subsonic_password(stored.subsonic_password.as_ref()),
             music_id: normalize_music_id(stored.music_id.as_ref()),
+            exp_date_from_inputs: stored.exp_date_from_inputs,
         }
     }
 }
@@ -550,7 +555,10 @@ pub async fn save_user_bouquet(
         )
         .await?;
         if let Some(order) = bouquet.xtream_order.as_ref() {
-            save_user_category_order(app_config, &storage_path, order).await?;
+            save_user_category_order(app_config, &storage_path, TargetType::Xtream, order).await?;
+        }
+        if let Some(order) = bouquet.m3u_order.as_ref() {
+            save_user_category_order(app_config, &storage_path, TargetType::M3u, order).await?;
         }
         Ok(())
     } else {
@@ -629,18 +637,24 @@ pub async fn load_user_bouquet(
     read_user_bouquet(app_config, &storage_path, target, &USER_BOUQUET_CLUSTERS).await.map(Some)
 }
 
-fn user_get_category_order_path(storage_path: &Path) -> PathBuf {
-    storage_path.join(storage_const::USER_XTREAM_CATEGORY_ORDER)
+fn user_get_category_order_path(storage_path: &Path, target: TargetType) -> PathBuf {
+    let file_name = if target == TargetType::M3u {
+        storage_const::USER_M3U_CATEGORY_ORDER
+    } else {
+        storage_const::USER_XTREAM_CATEGORY_ORDER
+    };
+    storage_path.join(file_name)
 }
 
-/// Stores the Xtream category order; an order without any cluster removes the file. Writers
-/// are serialized, so a slower save cannot restore an order that a later save removed.
+/// Stores the category order of one output; an order without any cluster removes the file.
+/// Writers are serialized, so a slower save cannot restore an order that a later save removed.
 async fn save_user_category_order(
     app_config: &AppConfig,
     storage_path: &Path,
+    target: TargetType,
     order: &PlaylistClusterCategoryOrderDto,
 ) -> Result<(), Error> {
-    let path = user_get_category_order_path(storage_path);
+    let path = user_get_category_order_path(storage_path, target);
     let _guard = app_config.file_locks.write_lock(&path).await;
     if order.is_empty() {
         remove_file_if_exists(&path).await
@@ -652,8 +666,9 @@ async fn save_user_category_order(
 async fn read_user_category_order(
     app_config: &AppConfig,
     storage_path: &Path,
+    target: TargetType,
 ) -> Result<Option<PlaylistClusterCategoryOrderDto>, Error> {
-    let path = user_get_category_order_path(storage_path);
+    let path = user_get_category_order_path(storage_path, target);
     let _guard = app_config.file_locks.read_lock(&path).await;
     let Some(content) = load_user_bouquet_from_file(&path).await? else {
         return Ok(None);
@@ -661,27 +676,43 @@ async fn read_user_category_order(
     serde_json::from_str(&content).map(Some).map_err(|err| Error::other(format!("invalid category order file: {err}")))
 }
 
-/// Returns the stored Xtream category order for the bouquet editor, and an error when the
-/// file cannot be read, so that the editor does not offer to overwrite it.
+/// Returns the stored category order of one output for the bouquet editor, and an error
+/// when the file cannot be read, so that the editor does not offer to overwrite it.
 pub async fn load_user_category_order(
     app_config: &AppConfig,
     username: &str,
+    target: TargetType,
 ) -> Result<Option<PlaylistClusterCategoryOrderDto>, Error> {
     let Some(storage_path) = get_user_storage_path(&app_config.config.load(), username) else {
         return Ok(None);
     };
-    read_user_category_order(app_config, &storage_path).await
+    read_user_category_order(app_config, &storage_path, target).await
 }
 
-/// Returns the Xtream category order of `username` for `cluster`, or `None` for the provider
-/// order. An unreadable file falls back to the provider order: the order restricts nothing.
+/// Removes the stored category orders of both outputs, so a new user with the same name
+/// does not inherit them. A missing storage directory is not an error.
+pub async fn delete_user_category_orders(app_config: &AppConfig, username: &str) -> Result<(), Error> {
+    let Some(storage_path) = get_user_storage_path(&app_config.config.load(), username) else {
+        return Ok(());
+    };
+    for target in [TargetType::Xtream, TargetType::M3u] {
+        let path = user_get_category_order_path(&storage_path, target);
+        let _guard = app_config.file_locks.write_lock(&path).await;
+        remove_file_if_exists(&path).await?;
+    }
+    Ok(())
+}
+
+/// Returns the category order of `username` for `cluster` of one output, or `None` for the
+/// provider order. An unreadable file falls back to the provider order: the order restricts nothing.
 pub async fn user_get_category_order(
     app_config: &AppConfig,
     username: &str,
+    target: TargetType,
     cluster: XtreamCluster,
 ) -> Option<UserCategoryOrder> {
     let storage_path = get_user_storage_path(&app_config.config.load(), username)?;
-    match read_user_category_order(app_config, &storage_path).await {
+    match read_user_category_order(app_config, &storage_path, target).await {
         Ok(order) => order.and_then(|order| match cluster {
             XtreamCluster::Live => order.live,
             XtreamCluster::Video => order.vod,
@@ -778,6 +809,7 @@ mod tests {
             raw_player_features: None,
             subsonic_password: None,
             music_id: None,
+            exp_date_from_inputs: false,
         }
     }
 
@@ -786,6 +818,7 @@ mod tests {
         let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
         credential.subsonic_password = Some("pass-123".to_string());
         credential.music_id = Some("id-123".to_string());
+        credential.exp_date_from_inputs = true;
         let stored = StoredProxyUserCredentials::from(&credential, "target_a");
         assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(stored.music_id.as_deref(), Some("id-123"));
@@ -799,6 +832,7 @@ mod tests {
         let restored = StoredProxyUserCredentials::to(&decoded);
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(restored.music_id.as_deref(), Some("id-123"));
+        assert!(restored.exp_date_from_inputs);
     }
 
     #[test]
@@ -864,6 +898,7 @@ mod tests {
         let decoded: StoredProxyUserCredentials =
             rmp_serde::from_slice(&encoded).expect("decode legacy row without music_id");
         assert_eq!(decoded.music_id, None, "missing trailing field decodes as None");
+        assert!(!decoded.exp_date_from_inputs, "missing trailing field decodes as false");
         assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(decoded.username, "alice");
         assert_eq!(decoded.plan.as_deref(), Some("premium"));
@@ -1494,25 +1529,110 @@ mod tests {
     async fn category_order_is_saved_kept_removed_and_fails_closed_only_for_the_editor() {
         let dir = tempdir().expect("tempdir should succeed");
         let config = user_bouquet_test_config(dir.path());
-        let order = PlaylistClusterCategoryOrderDto { vod: Some(UserCategoryOrder::Asc), ..Default::default() };
-        let save = |xtream_order| PlaylistBouquetDto { xtream_order, ..Default::default() };
+        let xtream_order = PlaylistClusterCategoryOrderDto { vod: Some(UserCategoryOrder::Asc), ..Default::default() };
+        let m3u_order = PlaylistClusterCategoryOrderDto {
+            live: Some(UserCategoryOrder::Custom(vec!["News".to_string(), "Sports".to_string()])),
+            ..Default::default()
+        };
+        let save_both = PlaylistBouquetDto {
+            xtream_order: Some(xtream_order.clone()),
+            m3u_order: Some(m3u_order.clone()),
+            ..Default::default()
+        };
 
-        save_user_bouquet(&config, "target", "alice", &save(Some(order.clone()))).await.expect("save order");
-        assert_eq!(load_user_category_order(&config, "alice").await.expect("load"), Some(order.clone()));
-        assert_eq!(user_get_category_order(&config, "alice", XtreamCluster::Video).await, Some(UserCategoryOrder::Asc));
-        assert_eq!(user_get_category_order(&config, "alice", XtreamCluster::Live).await, None);
+        save_user_bouquet(&config, "target", "alice", &save_both).await.expect("save both orders");
+        let user_dir = dir.path().join("alice");
+        let xtream_path = user_get_category_order_path(&user_dir, TargetType::Xtream);
+        let m3u_path = user_get_category_order_path(&user_dir, TargetType::M3u);
+        assert_eq!(xtream_path.file_name().expect("xtream order file name"), storage_const::USER_XTREAM_CATEGORY_ORDER);
+        assert_eq!(m3u_path.file_name().expect("m3u order file name"), storage_const::USER_M3U_CATEGORY_ORDER);
+        assert_eq!(
+            load_user_category_order(&config, "alice", TargetType::Xtream).await.expect("load xtream"),
+            Some(xtream_order.clone())
+        );
+        assert_eq!(
+            load_user_category_order(&config, "alice", TargetType::M3u).await.expect("load m3u"),
+            Some(m3u_order.clone())
+        );
+        assert_eq!(
+            user_get_category_order(&config, "alice", TargetType::Xtream, XtreamCluster::Video).await,
+            Some(UserCategoryOrder::Asc)
+        );
+        assert_eq!(
+            user_get_category_order(&config, "alice", TargetType::M3u, XtreamCluster::Live).await,
+            Some(UserCategoryOrder::Custom(vec!["News".to_string(), "Sports".to_string()]))
+        );
+        assert_eq!(user_get_category_order(&config, "alice", TargetType::Xtream, XtreamCluster::Live).await, None);
+        assert_eq!(user_get_category_order(&config, "alice", TargetType::M3u, XtreamCluster::Series).await, None);
 
-        save_user_bouquet(&config, "target", "alice", &save(None)).await.expect("save without order");
-        assert_eq!(load_user_category_order(&config, "alice").await.expect("load"), Some(order));
-
-        save_user_bouquet(&config, "target", "alice", &save(Some(PlaylistClusterCategoryOrderDto::default())))
+        // A save without an order field keeps the stored order of that output.
+        save_user_bouquet(&config, "target", "alice", &PlaylistBouquetDto::default())
             .await
-            .expect("clear order");
-        let path = user_get_category_order_path(&dir.path().join("alice"));
-        assert!(!file_exists_async(&path).await);
+            .expect("save without orders");
+        assert_eq!(
+            load_user_category_order(&config, "alice", TargetType::Xtream).await.expect("load xtream"),
+            Some(xtream_order.clone())
+        );
+        assert_eq!(
+            load_user_category_order(&config, "alice", TargetType::M3u).await.expect("load m3u"),
+            Some(m3u_order.clone())
+        );
 
-        tokio::fs::write(&path, "{broken").await.expect("corrupt");
-        assert!(load_user_category_order(&config, "alice").await.is_err());
-        assert_eq!(user_get_category_order(&config, "alice", XtreamCluster::Video).await, None);
+        // An empty order removes only the file of its own output.
+        save_user_bouquet(
+            &config,
+            "target",
+            "alice",
+            &PlaylistBouquetDto {
+                xtream_order: Some(PlaylistClusterCategoryOrderDto::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clear xtream order");
+        assert!(!file_exists_async(&xtream_path).await);
+        assert!(file_exists_async(&m3u_path).await);
+        assert_eq!(
+            load_user_category_order(&config, "alice", TargetType::M3u).await.expect("load m3u"),
+            Some(m3u_order.clone())
+        );
+
+        save_user_bouquet(
+            &config,
+            "target",
+            "alice",
+            &PlaylistBouquetDto {
+                xtream_order: Some(xtream_order.clone()),
+                m3u_order: Some(PlaylistClusterCategoryOrderDto::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clear m3u order");
+        assert!(file_exists_async(&xtream_path).await);
+        assert!(!file_exists_async(&m3u_path).await);
+
+        // An unreadable file fails closed only for its own output; the playback
+        // readers fall back to the provider order.
+        save_user_bouquet(
+            &config,
+            "target",
+            "alice",
+            &PlaylistBouquetDto { m3u_order: Some(m3u_order.clone()), ..Default::default() },
+        )
+        .await
+        .expect("save m3u order again");
+        tokio::fs::write(&m3u_path, "{broken").await.expect("corrupt m3u order");
+        assert!(load_user_category_order(&config, "alice", TargetType::M3u).await.is_err());
+        assert_eq!(user_get_category_order(&config, "alice", TargetType::M3u, XtreamCluster::Live).await, None);
+        assert_eq!(
+            load_user_category_order(&config, "alice", TargetType::Xtream).await.expect("load xtream"),
+            Some(xtream_order)
+        );
+
+        delete_user_category_orders(&config, "alice").await.expect("delete orders");
+        assert!(!file_exists_async(&xtream_path).await);
+        assert!(!file_exists_async(&m3u_path).await);
+        assert_eq!(load_user_category_order(&config, "alice", TargetType::M3u).await.expect("load m3u"), None);
     }
 }

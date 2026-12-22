@@ -131,14 +131,17 @@ pub fn ApiUserPlaylist() -> Html {
     let categories = use_state(|| None as Option<Rc<PlaylistCategoriesDto>>);
     let bouquets = use_state(|| None as Option<Rc<PlaylistBouquetDto>>);
     let active_tab = use_state(|| ApiUserPlaylistPage::Xtream);
+    let order_page = use_state(|| ApiUserPlaylistPage::Xtream);
     let playlist_types = use_memo((), |()| {
         [ApiUserPlaylistPage::Xtream, ApiUserPlaylistPage::M3u].iter().map(ToString::to_string).collect::<Vec<String>>()
     });
 
     // Selection reference
     let selections = use_mut_ref(HashMap::<ApiUserPlaylistPage, PageSelection>::new);
-    // Only a changed order is sent; `None` keeps the stored order.
-    let category_order = use_mut_ref(|| None::<PlaylistClusterCategoryOrderDto>);
+    // Only a changed order is sent; `None` keeps the stored order. One reference per
+    // output, so switching the order page does not lose unsaved changes of the other one.
+    let xtream_category_order = use_mut_ref(|| None::<PlaylistClusterCategoryOrderDto>);
+    let m3u_category_order = use_mut_ref(|| None::<PlaylistClusterCategoryOrderDto>);
 
     let handle_tab_select = {
         let active_tab_clone = active_tab.clone();
@@ -146,6 +149,17 @@ pub fn ApiUserPlaylist() -> Html {
             if let Some(page_selection_str) = page_selection.first() {
                 if let Ok(page) = ApiUserPlaylistPage::from_str(page_selection_str) {
                     active_tab_clone.set(page);
+                }
+            }
+        })
+    };
+
+    let handle_order_page_select = {
+        let order_page_clone = order_page.clone();
+        Callback::from(move |page_selection: Rc<Vec<String>>| {
+            if let Some(page_selection_str) = page_selection.first() {
+                if let Ok(page) = ApiUserPlaylistPage::from_str(page_selection_str) {
+                    order_page_clone.set(page);
                 }
             }
         })
@@ -187,7 +201,8 @@ pub fn ApiUserPlaylist() -> Html {
     // ----- Save handler -----
     let on_save = {
         let selections = selections.clone();
-        let category_order = category_order.clone();
+        let xtream_category_order = xtream_category_order.clone();
+        let m3u_category_order = m3u_category_order.clone();
         let services = service_ctx.clone();
         let translate = translate.clone();
         let categories = categories.clone();
@@ -199,7 +214,8 @@ pub fn ApiUserPlaylist() -> Html {
                 return;
             }
             let selections = selections.clone();
-            let xtream_order = category_order.borrow().clone();
+            let xtream_order = xtream_category_order.borrow().clone();
+            let m3u_order = m3u_category_order.borrow().clone();
             let services = services.clone();
             let translate = translate.clone();
             let xtream_categories = categories.as_ref().and_then(|plc| plc.xtream.clone());
@@ -213,7 +229,7 @@ pub fn ApiUserPlaylist() -> Html {
                         to_playlist_cluster(xtream_categories.as_ref(), selects.get(&ApiUserPlaylistPage::Xtream));
                     let (m3u_mode, m3u) =
                         to_playlist_cluster(m3u_categories.as_ref(), selects.get(&ApiUserPlaylistPage::M3u));
-                    PlaylistBouquetDto { xtream, m3u, xtream_mode, m3u_mode, xtream_order }
+                    PlaylistBouquetDto { xtream, m3u, xtream_mode, m3u_mode, xtream_order, m3u_order }
                 };
 
                 match services.user_api.save_playlist_bouquet(&result).await {
@@ -233,10 +249,17 @@ pub fn ApiUserPlaylist() -> Html {
         })
     };
 
-    let handle_order_change = {
-        let category_order = category_order.clone();
+    let handle_xtream_order_change = {
+        let xtream_category_order = xtream_category_order.clone();
         Callback::from(move |order: PlaylistClusterCategoryOrderDto| {
-            *category_order.borrow_mut() = Some(order);
+            *xtream_category_order.borrow_mut() = Some(order);
+        })
+    };
+
+    let handle_m3u_order_change = {
+        let m3u_category_order = m3u_category_order.clone();
+        Callback::from(move |order: PlaylistClusterCategoryOrderDto| {
+            *m3u_category_order.borrow_mut() = Some(order);
         })
     };
 
@@ -275,12 +298,31 @@ pub fn ApiUserPlaylist() -> Html {
             </div>
         </div>
     };
+    let (order_categories, order_value, order_change) = match *order_page {
+        ApiUserPlaylistPage::Xtream => (
+            categories.as_ref().and_then(|c| c.xtream.clone()),
+            xtream_category_order.borrow().clone().or_else(|| bouquets.as_ref().and_then(|b| b.xtream_order.clone())),
+            handle_xtream_order_change,
+        ),
+        ApiUserPlaylistPage::M3u => (
+            categories.as_ref().and_then(|c| c.m3u.clone()),
+            m3u_category_order.borrow().clone().or_else(|| bouquets.as_ref().and_then(|b| b.m3u_order.clone())),
+            handle_m3u_order_change,
+        ),
+    };
+    // The key gives each output its own editor, so unsaved changes never show up on the other one.
     let order_tab = html! {
         <div class="tp__api-user-playlist__order">
+            <div class="tp__api-user-playlist__content-toolbar">
+                <RadioButtonGroup options={playlist_types.clone()}
+                    selected={Rc::new(vec![(*order_page).to_string()])}
+                    on_select={handle_order_page_select} />
+            </div>
             <CategoryOrderEditor
-                categories={categories.as_ref().and_then(|c| c.xtream.clone())}
-                order={bouquets.as_ref().and_then(|b| b.xtream_order.clone())}
-                on_change={handle_order_change}
+                key={(*order_page).to_string()}
+                categories={order_categories}
+                order={order_value}
+                on_change={order_change}
             />
         </div>
     };

@@ -28,6 +28,11 @@ pub struct EpgSourceDto {
     pub match_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ics: Option<IcsEpgSourceConfigDto>,
+    /// How long a downloaded guide is reused. Without a value the `cache_duration` of the input applies.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub cache_duration: Option<String>,
+    #[serde(skip)]
+    pub cache_duration_seconds: Option<u64>,
 }
 
 impl Default for EpgSourceDto {
@@ -41,6 +46,8 @@ impl Default for EpgSourceDto {
             channel_title: None,
             match_names: Vec::new(),
             ics: None,
+            cache_duration: None,
+            cache_duration_seconds: None,
         }
     }
 }

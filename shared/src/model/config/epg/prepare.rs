@@ -2,9 +2,19 @@ use super::{
     ics::{strip_prefix_ignore_ascii_case, validate_ics_config, validate_ics_url_scheme},
     EpgConfigDto, EpgSourceDto, EpgSourceTypeDto, IcsEpgSourceConfigDto, AUTO_URL,
 };
-use crate::error::TuliproxError;
+use crate::{error::TuliproxError, utils::parse_duration_seconds};
 
 impl EpgSourceDto {
+    /// The cache duration in seconds, `None` when it is not set.
+    pub(in crate::model::config) fn parse_cache_duration(&self) -> Result<Option<u64>, TuliproxError> {
+        let Some(duration) = self.cache_duration.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        parse_duration_seconds(duration, false)
+            .map(Some)
+            .ok_or_else(|| TuliproxError::ConfigEpg(format!("Invalid cache_duration format in EPG source: {duration}")))
+    }
+
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
         self.url = self.url.trim().to_string();
         self.channel_id =
@@ -17,6 +27,9 @@ impl EpgSourceDto {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .collect();
+        self.cache_duration =
+            self.cache_duration.take().map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        self.cache_duration_seconds = self.parse_cache_duration()?;
 
         match self.source_type {
             EpgSourceTypeDto::Xmltv => self.prepare_xmltv(),

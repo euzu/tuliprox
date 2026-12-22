@@ -17,6 +17,8 @@ pub mod limits;
 pub mod playout;
 pub(crate) mod process_util;
 pub mod supervisor;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod test_support;
 pub mod tv;
 
 pub use audio::{AudioHandle, AudioPipeline, AudioSettings, CodecKind, IcyInterleaver, TrackInfo, TrackSource};

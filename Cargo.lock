@@ -5434,6 +5434,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tuliprox-auth",
+ "tuliprox-channels",
  "tuliprox-core",
  "tuliprox-messaging",
  "tuliprox-mpegts",

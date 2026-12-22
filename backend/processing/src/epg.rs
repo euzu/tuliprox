@@ -62,6 +62,7 @@ pub async fn get_input_raw_xmltv_file_path(
         channel_title: None,
         match_names: Vec::new(),
         ics: None,
+        cache_duration_seconds: None,
     };
     get_input_raw_epg_file_path(&source, input, storage_dir).await
 }
@@ -112,12 +113,13 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
         .await
         .map_err(|e| TuliproxError::Io(format!("Could not access epg file download directory: {e}")))?;
 
-    if input.cache_duration_seconds > 0 {
+    let cache_duration_seconds = epg_source.cache_duration_seconds.unwrap_or(input.cache_duration_seconds);
+    if cache_duration_seconds > 0 {
         let _cache_lock = ctx.config.file_locks.read_lock(&persist_file_path).await;
         if let Ok(metadata) = tokio::fs::metadata(&persist_file_path).await {
             if let Ok(modified) = metadata.modified() {
                 if let Ok(elapsed) = std::time::SystemTime::now().duration_since(modified) {
-                    if elapsed.as_secs() < input.cache_duration_seconds {
+                    if elapsed.as_secs() < cache_duration_seconds {
                         debug!("Using cached epg file: {}", persist_file_path.display());
                         return Ok(persist_file_path);
                     }
@@ -630,6 +632,7 @@ mod tests {
             channel_title: None,
             match_names: Vec::new(),
             ics: None,
+            cache_duration_seconds: None,
         }
     }
 
@@ -1161,6 +1164,30 @@ mod tests {
             .expect("path_b");
         assert_eq!(tokio::fs::read(&path_a).await.expect("read path_a"), fresh_body.as_bytes());
         assert_eq!(tokio::fs::read(&path_b).await.expect("read path_b"), server_body.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn source_cache_duration_wins_over_the_input_cache_duration() {
+        for (input_seconds, source_seconds, downloads) in
+            [(0, Some(3600), 0), (3600, Some(0), 1), (3600, None, 0), (0, None, 1)]
+        {
+            let dir = tempdir().expect("temp dir");
+            let storage_dir = dir.path().to_string_lossy().into_owned();
+            let server = RecordingEpgServer::start(xmltv_body("live")).await;
+            let mut input = xmltv_input("input-a", &format!("{}/guide.xml", server.base_url));
+            input.cache_duration_seconds = input_seconds;
+            input.epg.as_mut().unwrap().sources[0].cache_duration_seconds = source_seconds;
+            let path = get_input_raw_epg_file_path(&input.epg.as_ref().unwrap().sources[0], &input, &storage_dir)
+                .await
+                .expect("cache path");
+            tokio::fs::write(&path, xmltv_body("cached").as_bytes()).await.expect("seed cache");
+
+            let (guide, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(guide.is_some());
+            assert_eq!(server.request_count(), downloads, "input {input_seconds}, source {source_seconds:?}");
+        }
     }
 
     #[tokio::test]

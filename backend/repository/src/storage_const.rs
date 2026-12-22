@@ -18,6 +18,7 @@ pub const USER_VOD_BOUQUET: &str = "vod_bouquet.json";
 pub const USER_SERIES_BOUQUET: &str = "series_bouquet.json";
 pub const USER_BOUQUET_EXCLUDE: &str = "bouquet_exclude.json";
 pub const USER_XTREAM_CATEGORY_ORDER: &str = "xtream_category_order.json";
+pub const USER_M3U_CATEGORY_ORDER: &str = "m3u_category_order.json";
 pub const API_USER_DB_FILE: &str = "api_user.db";
 pub(crate) const API_USER_REPAIR_BACKUP_PREFIX: &str = "api_user_repair_backup_";
 pub const PATH_XTREAM: &str = "xtream";

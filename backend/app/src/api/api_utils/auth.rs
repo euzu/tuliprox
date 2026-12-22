@@ -93,6 +93,7 @@ pub fn create_api_proxy_user(app_state: &Arc<AppState>) -> ProxyUserCredentials 
         raw_player_features: None,
         subsonic_password: None,
         music_id: None,
+        exp_date_from_inputs: false,
     }
 }
 

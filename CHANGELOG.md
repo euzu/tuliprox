@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Provider expiry in the account info of a user.** With `exp_date_from_inputs: true` on a user, players show the
+  earliest expiry of the inputs behind the user's target. The date never extends the user's own `exp_date`. The switch
+  is also in the user form of the Web UI. See
+  [Expiry from inputs](docs/src/configuration/api-proxy.md#expiry-from-inputs-exp_date_from_inputs).
+
+- **Per-user M3U category order.** The category order tab of the Web UI bouquet editor has an Xtream/M3U switch. The
+  M3U order (provider, A-Z, Z-A, or drag and drop) sorts the groups of the user's M3U playlist, whatever type their
+  items have. The HDHomeRun lineup keeps the provider order.
+
+- **Own cache duration per EPG source.** `cache_duration` on an entry of `epg.sources` (for example `12h` or `2d`) sets
+  how long its downloaded file is reused, so a guide can be loaded less often than the playlist. Without a value the
+  `cache_duration` of the input applies. The value can be set in the EPG source editor of the Web UI.
+
+- **Rename rules and mapping picker in the target form.** The source editor target form gains a Rename
+  page: rules can be added, edited, deleted and reordered as a table, are checked while typing, and can
+  be previewed on sample text. The mapping page now picks IDs from the loaded mappings in order and keeps
+  unknown IDs visible. See [source.md](docs/src/configuration/source.md).
+
 - **Music user state memory.** Per-user Subsonic state now unloads after five idle minutes (a sweep checks every
   60 seconds, flushing changed records first, and the next access reloads from disk), playlists store one header
   record plus one record per entry so edits and disk listings touch only headers and changed entries, the disk
