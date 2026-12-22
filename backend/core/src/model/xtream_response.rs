@@ -45,20 +45,24 @@ pub struct XtreamAuthorizationResponse {
 }
 
 impl XtreamAuthorizationResponse {
+    /// `inputs_exp_date` is the expiry of the target's inputs for accounts that show it. It never
+    /// extends the account's own enforced expiry.
     pub fn new(
         server_info: &ApiProxyServerInfo,
         user: &ProxyUserCredentials,
         active_connections: u32,
         access_control: bool,
         player_api_path: Option<String>,
+        inputs_exp_date: Option<i64>,
     ) -> Self {
         let now = Local::now();
         let created_default = (now - Duration::days(365)).timestamp();
         let expired_default = (now + Duration::days(365)).timestamp();
 
         let (created_at, exp_date, is_trial, max_connections, user_status) = if access_control {
-            let exp_date = user.exp_date.as_ref().map_or(expired_default, |d| *d);
-            let is_expired = (exp_date - now.timestamp()) < 0;
+            let exp_date = user.exp_date.into_iter().chain(inputs_exp_date).min().unwrap_or(expired_default);
+            // Only the user's own date locks the account.
+            let is_expired = user.exp_date.is_some_and(|date| date < now.timestamp());
             let current_status = user.status.as_ref().unwrap_or(&ProxyUserStatus::Active);
             let user_status = match current_status {
                 ProxyUserStatus::Active | ProxyUserStatus::Trial => {
@@ -80,7 +84,7 @@ impl XtreamAuthorizationResponse {
         } else {
             (
                 created_default,
-                expired_default,
+                inputs_exp_date.unwrap_or(expired_default),
                 "0".to_string(),
                 if user.max_connections == 0 { "1".to_string() } else { user.max_connections.to_string() },
                 &ProxyUserStatus::Active,
@@ -123,5 +127,42 @@ impl XtreamAuthorizationResponse {
                 player_api_path,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(own: Option<i64>, inputs: Option<i64>, access_control: bool) -> XtreamUserInfoResponse {
+        let mut user = ProxyUserCredentials::default();
+        user.exp_date = own;
+        let server = ApiProxyServerInfo::from(&shared::model::ApiProxyServerInfoDto::default());
+        XtreamAuthorizationResponse::new(&server, &user, 0, access_control, None, inputs).user_info
+    }
+
+    #[test]
+    fn the_inputs_expiry_never_extends_the_enforced_account_expiry() {
+        let now = Local::now().timestamp();
+        let (soon, later) = (now + 1_000, now + 2_000);
+
+        assert_eq!(response(None, Some(soon), true).exp_date, soon);
+        assert_eq!(response(Some(later), Some(soon), true).exp_date, soon);
+        assert_eq!(response(Some(soon), Some(later), true).exp_date, soon);
+        let inputs_expired = response(None, Some(now - 1_000), true);
+        assert_eq!((inputs_expired.exp_date, inputs_expired.status.as_str()), (now - 1_000, "Active"));
+        let expired = response(Some(now - 1_000), Some(later), true);
+        assert_eq!((expired.exp_date, expired.status.as_str()), (now - 1_000, "Expired"));
+    }
+
+    #[test]
+    fn without_access_control_only_the_inputs_expiry_is_shown() {
+        let now = Local::now().timestamp();
+        let shown = response(Some(now - 1_000), Some(now + 2_000), false);
+        assert_eq!((shown.exp_date, shown.status.as_str()), (now + 2_000, "Active"));
+
+        let fallback = response(Some(now - 1_000), None, false);
+        assert!(fallback.exp_date >= now + 364 * 86_400, "no date falls back to one year");
+        assert_eq!(fallback.status, "Active");
     }
 }

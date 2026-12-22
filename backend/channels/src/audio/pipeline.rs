@@ -1993,14 +1993,11 @@ mod tests {
     /// session, so the exit cannot race the install check.
     #[cfg(unix)]
     fn gated_encoder_script(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("gated-encoder.sh");
-        std::fs::write(
+        crate::test_support::write_executable_script(
             &script,
             "#!/bin/sh\nwhile [ ! -e \"$TULIPROX_TEST_ENCODER_GATE\" ]; do sleep 0.02; done\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         script
     }
 

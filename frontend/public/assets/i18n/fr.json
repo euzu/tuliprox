@@ -406,6 +406,7 @@
     "CONFIG_TARGET": {
       "ENABLED": "Si désactivé, le traitement de cette sortie cible est ignoré.",
       "MAPPING": "Liste des ID de mappage à appliquer à cette cible.",
+      "RENAME": "Les règles de renommage s'exécutent les unes après les autres dans l'ordre de la liste. Chaque règle remplace le texte correspondant à son expression régulière dans le champ choisi. Le remplacement peut utiliser des groupes de capture tels que $1. Les placeholders de modèle tels que !NAME! sont résolus avant l'exécution de la règle.",
       "NAME": "Nom lisible pour cette entrée. Utilisé pour le traitement sélectif via l'argument CLI -t.",
       "USE_MEMORY_CACHE": "Si activé, la playlist est mise en cache en RAM pour réduire l'accès disque (augmente l'utilisation de la mémoire).",
       "WATCH": "Liste des motifs de groupes à surveiller. Chaque motif est une expression régulière comparée au nom du groupe (par ex. ^Sport.* ou (?i)event). Chaque entrée signale les modifications de chaînes, les nouveaux groupes et/ou les groupes supprimés. Les notifications sont envoyées via la messagerie configurée."
@@ -488,6 +489,7 @@
       "STRIP": "Termes à ignorer lors de la correspondance intelligente EPG (par ex. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
+      "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : la durée de cache de l'entrée s'applique, 0 télécharge à chaque mise à jour.",
       "LOGO_OVERRIDE": "Remplace les logos de la playlist/du fournisseur par les icônes de cette source EPG XMLTV.",
       "PRIORITY": "Détermine quelle source EPG est préférée si plusieurs sources fournissent des données pour la même chaîne.",
       "URL": "L'URL du fichier EPG XMLTV."
@@ -797,6 +799,7 @@
       "SERVER": "Adresse ou définition du serveur proxy cible.",
       "STATUS": "État actif ou désactivé des identifiants proxy de l'utilisateur.",
       "TOKEN": "Jeton API unique pouvant être utilisé à la place du nom d'utilisateur et du mot de passe.",
+      "EXP_DATE_FROM_INPUTS": "Les lecteurs affichent l'expiration des comptes fournisseur derrière la cible : la date la plus proche parmi ses entrées, chacune comptée avec son compte valide le plus longtemps. Cela ne change que l'affichage et ne prolonge jamais la date d'expiration de l'utilisateur.",
       "UI_ENABLED": "Si activé, cet utilisateur peut se connecter à l'éditeur simplifié de bouquets de l'interface Web (true par défaut).",
       "PLAYER_API_ENABLED": "Active ou désactive l'accès à l'API du lecteur (/api/v1/me/*, outils lecteur MCP) pour cet utilisateur. Si non défini, hérite du forfait ou suit l'accès à l'interface Web (ui_enabled).",
       "PRIORITY": "Priorité de connexion attribuée à ce contexte proxy utilisateur. Par défaut = 0, priorité la plus basse = 127, priorité la plus haute = -128.",
@@ -937,7 +940,11 @@
       "FILTER": "Expression de filtre globale appliquée à la cible avant la création des sorties explicites.",
       "FORCE_REDIRECT": "Force les flux directement vers le proxy ou le fournisseur au lieu de les résoudre individuellement.",
       "PROCESSING_ORDER": "Détermine la priorité ou l'ordre dans lequel les chaînes cibles sont mises en correspondance et listées.",
-      "FAILOVER_GROUPS_LINK": "Ouvre la vue de gestion des groupes de basculement préfiltrée sur les chaînes appartenant à cette cible."
+      "FAILOVER_GROUPS_LINK": "Ouvre la vue de gestion des groupes de basculement préfiltrée sur les chaînes appartenant à cette cible.",
+      "RENAME_FIELD": "Le champ que cette règle réécrit. Pour les nouvelles règles, seuls les champs modifiables par rename sont proposés ; une règle existante avec un autre champ reste visible.",
+      "RENAME_PATTERN": "Expression régulière comparée à la valeur actuelle du champ. Elle peut contenir des placeholders de modèle tels que !NAME!. Un motif vide ou invalide ne peut pas être enregistré.",
+      "RENAME_NEW_NAME": "Texte de remplacement pour le texte correspondant. Les groupes de capture du motif peuvent être référencés par $1, $2, etc.",
+      "RENAME_SAMPLE_TEXT": "Saisissez du texte ici pour prévisualiser la réécriture par les règles du champ choisi."
     },
     "TELEGRAM_CONFIG": {
       "BOT_TOKEN": "Jeton d'API du bot Telegram. Obtenez-le auprès de @BotFather.",
@@ -1325,8 +1332,8 @@
     "COLLAPSE_ALIASES": "Replier les alias de {name}",
     "EXPAND_ALIASES": "Développer les alias de {name}",
     "CATEGORY_FILTER": "Liste blanche / liste noire",
-    "CATEGORY_ORDER": "Ordre des catégories (Xtream)",
-    "CATEGORY_ORDER_HINT": "S'applique aux listes de catégories Xtream. Les lecteurs qui trient selon ces listes affichent votre ordre ; les listes M3U gardent l'ordre du fournisseur.",
+    "CATEGORY_ORDER": "Ordre des catégories",
+    "CATEGORY_ORDER_HINT": "S'applique aux listes de catégories Xtream et à la playlist M3U. Les lecteurs qui trient selon ces listes affichent votre ordre ; la playlist M3U suit votre ordre pour ses groupes.",
     "CATEGORY_ORDER_PROVIDER": "Ordre du fournisseur",
     "CATEGORY_ORDER_ASC": "A-Z",
     "CATEGORY_ORDER_DESC": "Z-A",
@@ -1606,6 +1613,7 @@
     "EXPLORER_VIRTUAL_GROUP_EDITED": "Modifiés",
     "EXPLORER_VIRTUAL_GROUP_WITHOUT_EPG": "Sans EPG",
     "EXPORT_STYLE": "Style d'exportation",
+    "EXP_DATE_FROM_INPUTS": "Expiration des entrées",
     "EXP_DATE": "Date d'exp.",
     "EXTENDED_ATTRIBUTES": "Attributs étendus",
     "EXTENSIONS": "Extensions",
@@ -2208,6 +2216,13 @@
     "CLEAR_INVALID_EPG_IDS": "Effacer les ID EPG invalides",
     "RENAME": "Renommer",
     "RENAME_SETTINGS": "Paramètres de renommage",
+    "ADD_RENAME_RULE": "Ajouter une règle de renommage",
+    "EDIT_RENAME_RULE": "Modifier la règle de renommage",
+    "SAMPLE_TEXT": "Texte d'exemple",
+    "SAMPLE_RESULT": "Résultat",
+    "UNKNOWN_MAPPING": "inconnu",
+    "RENAME_PATTERN_EMPTY": "Le motif ne doit pas être vide.",
+    "RENAME_PATTERN_INVALID": "Motif invalide :",
     "REPEAT_PASSWORD": "Répéter le mot de passe",
     "RESOLVE": "Résoudre",
     "RESOLVE_SERIES": "Résoudre les séries",

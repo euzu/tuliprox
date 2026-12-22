@@ -145,6 +145,7 @@ impl Fixture {
                     channel_title: Some("Calendar channel".into()),
                     match_names: vec!["Calendar".into()],
                     ics: Some(IcsEpgSourceConfigDto::default()),
+                    ..Default::default()
                 },
             ],
         };

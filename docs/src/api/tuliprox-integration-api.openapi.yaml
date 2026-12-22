@@ -4212,12 +4212,15 @@ components:
           $ref: '#/components/schemas/UserBouquetMode'
         xtream_order:
           $ref: '#/components/schemas/PlaylistClusterCategoryOrderDto'
+        m3u_order:
+          $ref: '#/components/schemas/PlaylistClusterCategoryOrderDto'
 
     PlaylistClusterCategoryOrderDto:
       type: object
       description: >-
-        Per-user order of the Xtream category lists. A missing cluster keeps the provider order. On save, an omitted
-        `xtream_order` keeps the stored order and an empty object removes it.
+        Per-user order of the Xtream category lists (`xtream_order`) or of the groups in the M3U playlist
+        (`m3u_order`). A missing cluster keeps the provider order. For `m3u_order` only `live` is used: it sorts the
+        groups of all item types. On save, an omitted order keeps the stored one and an empty object removes it.
       additionalProperties: false
       properties:
         live:

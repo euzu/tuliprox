@@ -1483,13 +1483,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn slate_without_font_retries_once_as_plain_card() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("fake-ffmpeg.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n\
+        crate::test_support::write_executable_script(&script, "#!/bin/sh\n\
              last=\"\"\n\
              for a in \"$@\"; do last=\"$a\"; done\n\
              echo call >> \"$(dirname \"$last\")/calls.log\"\n\
@@ -1497,10 +1493,7 @@ mod tests {
              dir=$(dirname \"$last\")\n\
              printf x > \"$dir/seg-000000.ts\"\n\
              printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:6\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:6.000000,\\nseg-000000.ts\\n' > \"$last\"\n\
-             exit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+             exit 0\n");
 
         let mut settings = fast_settings(temp.path());
         settings.ffmpeg_path = script;
@@ -1798,22 +1791,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unexpected_worker_exit_notifies_supervisor_and_releases_permit() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("fake-ffmpeg.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n\
+        crate::test_support::write_executable_script(&script, "#!/bin/sh\n\
              last=\"\"\n\
              for a in \"$@\"; do last=\"$a\"; done\n\
              dir=$(dirname \"$last\")\n\
              printf x > \"$dir/seg-000000.ts\"\n\
              printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:0\\n#EXTINF:4.000000,\\nseg-000000.ts\\n' > \"$last\"\n\
-             exit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+             exit 0\n");
 
         let mut settings = fast_settings(temp.path());
         settings.ffmpeg_path = script;
@@ -1895,13 +1881,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dynamic_playout_extension_continues_past_initial_horizon() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("fake-ffmpeg.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n\
+        crate::test_support::write_executable_script(&script, "#!/bin/sh\n\
              last=\"\"\n\
              start=0\n\
              prev=\"\"\n\
@@ -1914,10 +1896,7 @@ mod tests {
              name=$(printf 'seg-%06d.ts' \"$start\")\n\
              printf x > \"$dir/$name\"\n\
              printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXT-X-TARGETDURATION:4\\n#EXT-X-MEDIA-SEQUENCE:%s\\n#EXTINF:2.000000,\\n%s\\n' \"$start\" \"$name\" > \"$last\"\n\
-             exit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+             exit 0\n");
 
         let mut settings = fast_settings(temp.path());
         settings.ffmpeg_path = script;
@@ -2387,10 +2366,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_script(temp: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = temp.join("fake-ffmpeg.sh");
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable_script(&script, body);
         script
     }
 

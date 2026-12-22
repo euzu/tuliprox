@@ -183,10 +183,11 @@ async fn playlist_bouquet(
             let loaded = match (
                 load_user_bouquet(&app_state.app_config, &username, TargetType::Xtream).await,
                 load_user_bouquet(&app_state.app_config, &username, TargetType::M3u).await,
-                load_user_category_order(&app_state.app_config, &username).await,
+                load_user_category_order(&app_state.app_config, &username, TargetType::Xtream).await,
+                load_user_category_order(&app_state.app_config, &username, TargetType::M3u).await,
             ) {
-                (Ok(xtream), Ok(m3u), Ok(order)) => (xtream, m3u, order),
-                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                (Ok(xtream), Ok(m3u), Ok(xtream_order), Ok(m3u_order)) => (xtream, m3u, xtream_order, m3u_order),
+                (Err(err), _, _, _) | (_, Err(err), _, _) | (_, _, Err(err), _) | (_, _, _, Err(err)) => {
                     // The editor must not offer a selection that would overwrite an unreadable file.
                     error!("Loading bouquet for {username} failed: {err}");
                     return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -200,6 +201,7 @@ async fn playlist_bouquet(
                 xtream_mode: xtream_mode.unwrap_or_default(),
                 m3u_mode: m3u_mode.unwrap_or_default(),
                 xtream_order: loaded.2,
+                m3u_order: loaded.3,
             })
             .into_response();
         }

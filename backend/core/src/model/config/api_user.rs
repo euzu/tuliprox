@@ -246,6 +246,8 @@ pub struct ProxyUserCredentials {
     /// Stable per-account id that keys the music user state. An
     /// account without one has no music state access.
     pub music_id: Option<String>,
+    /// Show the earliest expiry of the target's inputs as the account expiry.
+    pub exp_date_from_inputs: bool,
 }
 
 /// Trims a music password; a blank value counts as unset everywhere,
@@ -350,6 +352,7 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
             raw_player_features: dto.player_features.clone(),
             subsonic_password: normalize_subsonic_password(dto.subsonic_password.as_ref()),
             music_id: normalize_music_id(dto.music_id.as_ref()),
+            exp_date_from_inputs: dto.exp_date_from_inputs,
         }
     }
 }
@@ -381,6 +384,7 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
             player_features: instance.raw_player_features.clone(),
             subsonic_password: normalize_subsonic_password(instance.subsonic_password.as_ref()),
             music_id: normalize_music_id(instance.music_id.as_ref()),
+            exp_date_from_inputs: instance.exp_date_from_inputs,
         }
     }
 }

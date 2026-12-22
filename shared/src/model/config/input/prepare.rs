@@ -422,12 +422,13 @@ impl ConfigInputDto {
             panel_api.prepare(&self.name)?;
         }
 
-        // Validate provider:// URLs in EPG sources
+        // Checked here too, so that a bad value is refused before the sources are saved.
         if let Some(epg) = self.epg.as_ref() {
             if let Some(sources) = epg.sources.as_ref() {
                 for epg_source in sources {
                     let url = epg_source.url.trim();
                     check_provider_scheme_url!(url, provider_names);
+                    epg_source.parse_cache_duration()?;
                 }
             }
         }
@@ -631,6 +632,27 @@ mod plugin_input_tests {
         assert_eq!(dto.input_type, InputType::MusicLibrary);
         dto.prepare_epg(false).expect("epg preparation runs");
         assert!(dto.epg.is_none(), "epg is not supported for music_library inputs");
+    }
+
+    #[test]
+    fn epg_source_cache_duration_is_checked_when_the_input_is_prepared() {
+        let input = |cache_duration: &str| ConfigInputDto {
+            name: "guide".intern(),
+            input_type: InputType::M3u,
+            url: "https://example.invalid/list.m3u".to_string(),
+            epg: Some(crate::model::EpgConfigDto {
+                sources: Some(vec![crate::model::EpgSourceDto {
+                    url: "https://example.invalid/guide.xml".to_string(),
+                    cache_duration: Some(cache_duration.to_string()),
+                    ..crate::model::EpgSourceDto::default()
+                }]),
+                ..crate::model::EpgConfigDto::default()
+            }),
+            ..ConfigInputDto::default()
+        };
+        prepare(&mut input("12h")).expect("valid duration");
+        let err = prepare(&mut input("soon")).unwrap_err();
+        assert!(err.to_string().contains("Invalid cache_duration format in EPG source: soon"), "{err}");
     }
 
     #[test]

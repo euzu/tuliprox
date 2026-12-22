@@ -575,8 +575,6 @@ mod tests {
         recording_worker::RETRYABLE_FFMPEG_PHRASES,
     };
     use shared::model::RecordingContainerFormat;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -801,13 +799,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tuliprox_fake_ffmpeg_{name}_{nanos}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         let script_path = dir.join("ffmpeg");
-        fs::write(&script_path, body).expect("write fake ffmpeg");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&script_path).expect("metadata").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script_path, perms).expect("chmod");
-        }
+        crate::recording::write_test_script(&script_path, body);
         script_path
     }
 
@@ -1190,8 +1182,10 @@ mod tests {
         });
         let wrapper = directory.path().join("ffmpeg-with-proxy");
         // Keep the listener exclusions supplied by the worker while adding an unusable proxy.
-        tokio::fs::write(&wrapper, "#!/bin/sh\nexport http_proxy=http://127.0.0.1:9\nexec ffmpeg \"$@\"\n").await?;
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+        crate::recording::write_test_script(
+            &wrapper,
+            "#!/bin/sh\nexport http_proxy=http://127.0.0.1:9\nexec ffmpeg \"$@\"\n",
+        );
         let mut recording = make_recording(chrono::Utc::now().timestamp(), 60);
         recording.url = url;
         recording.file_dir = directory.path().to_path_buf();

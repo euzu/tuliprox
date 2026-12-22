@@ -1,7 +1,7 @@
 use crate::{
-    ensure_target_storage_path, get_file_path_for_db_index, m3u_get_file_path_for_db, m3u_get_item_for_stream_id,
-    open_playlist_reader, storage_const, user_get_bouquet_filter, LockedReceiverStream, PlaylistStorageState,
-    UserBouquetFilter,
+    bplustree::BPlusTreeQuery, ensure_target_storage_path, get_file_path_for_db_index, load_user_category_order,
+    m3u_get_file_path_for_db, m3u_get_item_for_stream_id, open_playlist_reader, storage_const, user_get_bouquet_filter,
+    LockedReceiverStream, PlaylistStorageState, UserBouquetFilter,
 };
 use futures::{Stream, StreamExt};
 use log::error;
@@ -10,13 +10,14 @@ use shared::{
     error::TuliproxError,
     model::{
         ClusterFlags, ConfigTargetOptions, M3uPlaylistItem, PlaylistItemType, ProxyType, ResourceOutputPolicy,
-        StreamProperties, TargetType, XtreamCluster,
+        StreamProperties, TargetType, UserCategoryOrder, XtreamCluster,
     },
     utils::{concat_path, extract_extension_from_url, sanitize_sensitive_info, Internable, PROVIDER_SCHEME_PREFIX},
 };
 use std::{
     borrow::Cow,
     collections::HashMap,
+    path::Path,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -346,26 +347,34 @@ impl M3uItemPipeline {
     /// The item the M3U output publishes for this user, or `None` when it is not part of it.
     #[inline]
     fn apply(&self, item: M3uPlaylistItem) -> Option<M3uPlaylistItem> {
+        self.accepts(&item).then(|| self.rewrite(item))
+    }
+
+    /// Whether the item is part of this user's output.
+    fn accepts(&self, item: &M3uPlaylistItem) -> bool {
         if !self.output_clusters.has_cluster(item.item_type) {
-            return None;
+            return false;
         }
 
         if self.filter.as_ref().is_some_and(|filter| !filter.allows(&item.group)) {
-            return None;
+            return false;
         }
 
         // per-user content filter (plan AND user), applied post-cache
         if let Some(user_filter) = &self.user_filter {
-            let pli = shared::model::PlaylistItem::from(&item);
+            let pli = shared::model::PlaylistItem::from(item);
             let provider = shared::foundation::ValueProvider { pli: &pli, match_as_ascii: false };
             if !user_filter.filter(&provider) {
-                return None;
+                return false;
             }
         }
+        true
+    }
 
+    fn rewrite(&self, item: M3uPlaylistItem) -> M3uPlaylistItem {
         let rewrite_ctx =
             UrlRewriteContext { base_url: &self.base_url, username: &self.username, password: &self.password };
-        Some(apply_rewrite(
+        apply_rewrite(
             item,
             &rewrite_ctx,
             self.target_id,
@@ -374,7 +383,7 @@ impl M3uItemPipeline {
             self.target_options.as_ref(),
             self.flags,
             self.proxy_type,
-        ))
+        )
     }
 }
 
@@ -420,9 +429,30 @@ impl M3uPlaylistIterator {
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
     ) -> Result<Self, TuliproxError> {
+        Self::new_inner(cfg, target, user, false).await
+    }
+
+    async fn new_inner(
+        cfg: &AppConfig,
+        target: &ConfigTarget,
+        user: &ProxyUserCredentials,
+        apply_order: bool,
+    ) -> Result<Self, TuliproxError> {
         // TODO use playlist memory cache, but be aware of sorting !
 
         let pipeline = M3uItemPipeline::new(cfg, target, user).await?;
+        // As in the M3U bouquet, `live` stands for the groups of all item types.
+        let order = if apply_order {
+            match load_user_category_order(cfg, &user.username, TargetType::M3u).await {
+                Ok(order) => order.and_then(|order| order.live),
+                Err(err) => {
+                    error!("Failed to read M3U category order of user '{}': {err}", user.username);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let config = cfg.config.load();
         let target_path = ensure_target_storage_path(&config, target.name.as_str()).await?;
         let m3u_path = m3u_get_file_path_for_db(&target_path);
@@ -454,29 +484,9 @@ impl M3uPlaylistIterator {
                 }
             };
 
-            let mut pending: Option<M3uPlaylistItem> = None;
-            for entry in reader {
-                let item = match entry {
-                    Ok((_, item)) => item,
-                    Err(err) => {
-                        error!("Skipping unreadable M3U playlist entry: {err}");
-                        continue;
-                    }
-                };
-
-                let Some(item) = pipeline.apply(item) else {
-                    continue;
-                };
-
-                if let Some(prev) = pending.replace(item) {
-                    if tx.blocking_send(Ok((prev, true))).is_err() {
-                        return;
-                    }
-                }
-            }
-
-            if let Some(last) = pending {
-                let _ = tx.blocking_send(Ok((last, false)));
+            match &order {
+                Some(order) => send_ordered_items(reader, &m3u_path, order, &pipeline, &tx),
+                None => send_items(reader, |item| pipeline.apply(item), &tx),
             }
         });
         tokio::spawn(async move {
@@ -507,6 +517,102 @@ impl Stream for M3uPlaylistIterator {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.inner).poll_next(cx)
     }
+}
+
+type M3uItemSender = mpsc::Sender<Result<(M3uPlaylistItem, bool), TuliproxError>>;
+
+fn send_items<E: std::fmt::Display>(
+    reader: impl Iterator<Item = Result<(u32, M3uPlaylistItem), E>>,
+    publish: impl Fn(M3uPlaylistItem) -> Option<M3uPlaylistItem>,
+    tx: &M3uItemSender,
+) {
+    let mut pending: Option<M3uPlaylistItem> = None;
+    for entry in reader {
+        let item = match entry {
+            Ok((_, item)) => item,
+            Err(err) => {
+                error!("Skipping unreadable M3U playlist entry: {err}");
+                continue;
+            }
+        };
+
+        let Some(item) = publish(item) else {
+            continue;
+        };
+
+        if let Some(prev) = pending.replace(item) {
+            if tx.blocking_send(Ok((prev, true))).is_err() {
+                return;
+            }
+        }
+    }
+
+    if let Some(last) = pending {
+        let _ = tx.blocking_send(Ok((last, false)));
+    }
+}
+
+/// Sends the playlist sorted by group. The first pass keeps only the id and the group number of
+/// every item the user gets, the second one reads these items by id in the new order. Both run under
+/// one read lock, so a client that is gone ends the work at once.
+fn send_ordered_items(
+    reader: impl Iterator<Item = std::io::Result<(u32, M3uPlaylistItem)>>,
+    m3u_path: &Path,
+    order: &UserCategoryOrder,
+    pipeline: &M3uItemPipeline,
+    tx: &M3uItemSender,
+) {
+    let mut group_numbers: HashMap<Arc<str>, usize> = HashMap::new();
+    let mut records: Vec<(u32, usize)> = Vec::new();
+    for entry in reader {
+        if tx.is_closed() {
+            return;
+        }
+        match entry {
+            Ok((id, item)) if pipeline.accepts(&item) => {
+                let next = group_numbers.len();
+                records.push((id, *group_numbers.entry(item.group).or_insert(next)));
+            }
+            Ok(_) => {}
+            Err(err) => error!("Skipping unreadable M3U playlist entry: {err}"),
+        }
+    }
+    if records.is_empty() {
+        return;
+    }
+
+    let mut query = match BPlusTreeQuery::<u32, M3uPlaylistItem>::try_new(m3u_path) {
+        Ok(query) => query,
+        Err(err) => {
+            error!("Failed to open M3U playlist DB {} for the ordered output: {err}", m3u_path.display());
+            let _ = tx.blocking_send(Err(TuliproxError::Config(format!(
+                "Could not open BPlusTreeQuery {} - {err}",
+                m3u_path.display()
+            ))));
+            return;
+        }
+    };
+
+    let mut groups: Vec<(Arc<str>, usize)> = group_numbers.into_iter().collect();
+    // Provider order first: groups the user did not list keep it.
+    groups.sort_unstable_by_key(|(_, number)| *number);
+    order.sort_by_name(&mut groups, |(name, _)| name.as_ref());
+    let mut ranks = vec![0_usize; groups.len()];
+    for (rank, (_, number)) in groups.iter().enumerate() {
+        ranks[*number] = rank;
+    }
+    // Stable, so the items of a group keep the provider order.
+    records.sort_by_key(|(_, number)| ranks[*number]);
+
+    let items = records.into_iter().filter_map(|(id, _)| match query.query_zero_copy(&id) {
+        Ok(Some(item)) => Some(Ok((id, item))),
+        Ok(None) => {
+            error!("Skipping M3U playlist item {id}: missing in the ordered output");
+            None
+        }
+        Err(err) => Some(Err(err)),
+    });
+    send_items(items, |item| Some(pipeline.rewrite(item)), tx);
 }
 
 fn build_proxy_xmltv_url_tvg(base_url: &str, username: &str, password: &str, select_m3u: bool) -> Option<String> {
@@ -586,7 +692,7 @@ impl M3uPlaylistM3uTextIterator {
         let rewrite =
             Arc::new(ResourceRewrite { base_url, username: user.username.clone(), password: user.password.clone() });
         let rewrite_resources = cfg.is_reverse_proxy_resource_rewrite_enabled();
-        let items = M3uPlaylistIterator::new(cfg, target, user).await?;
+        let items = M3uPlaylistIterator::new_inner(cfg, target, user, true).await?;
         let inner = m3u_text_stream(items, target_options, rewrite, rewrite_resources);
         Ok(Self { inner, started: false, url_tvg, player_api_path })
     }
@@ -622,16 +728,17 @@ mod tests {
     };
     use crate::{
         bplustree::BPlusTree,
-        ensure_target_storage_path, m3u_get_file_path_for_db,
-        test_config::{app_config_in, target_with_output},
+        ensure_target_storage_path, m3u_get_file_path_for_db, save_user_bouquet,
+        test_config::{app_config_from, app_config_in, empty_paths, target_with_output},
         LockedReceiverStream,
     };
     use base64::Engine;
     use futures::{poll, StreamExt};
     use shared::{
         model::{
-            CatchupProperties, LiveStreamProperties, M3uPlaylistItem, PlaylistItemType, ProviderUrlSelectionPolicy,
-            ProxyType, StreamProperties, VirtualId,
+            CatchupProperties, ClusterFlags, LiveStreamProperties, M3uPlaylistItem, PlaylistBouquetDto,
+            PlaylistClusterBouquetDto, PlaylistClusterCategoryOrderDto, PlaylistItemType, ProviderUrlSelectionPolicy,
+            ProxyType, StreamProperties, UserCategoryOrder, VirtualId,
         },
         utils::Internable,
     };
@@ -642,7 +749,8 @@ mod tests {
     };
     use tokio::{sync::mpsc, time::timeout};
     use tuliprox_core::model::{
-        ConfigInput, ConfigProvider, M3uTargetOutput, ProviderDnsCache, ProxyUserCredentials, TargetOutput,
+        AppConfig, Config, ConfigInput, ConfigProvider, ConfigTarget, M3uTargetOutput, ProviderDnsCache,
+        ProxyUserCredentials, TargetOutput,
     };
 
     fn provider_input() -> Arc<ConfigInput> {
@@ -1214,5 +1322,221 @@ mod tests {
             .expect("queued writer must complete once iterator and producer are gone");
         drop(guard);
         assert!(app_config.file_locks.try_write_lock(&m3u_path).await.is_ok(), "no read guard may be left behind");
+    }
+
+    fn ordered_item(id: u32, group: &str, item_type: PlaylistItemType) -> M3uPlaylistItem {
+        let mut item = m3u_item(&format!("http://example.com/live/{id}.ts"));
+        item.virtual_id = VirtualId::new(id);
+        item.provider_id = id.to_string().intern();
+        item.name = format!("ch{id}").intern();
+        item.title = format!("ch{id}").intern();
+        item.group = group.intern();
+        item.item_type = item_type;
+        item
+    }
+
+    fn order_test_user() -> ProxyUserCredentials {
+        let mut user = ProxyUserCredentials::default();
+        user.username = "alice".to_string();
+        user.output_clusters = ClusterFlags::all();
+        user
+    }
+
+    async fn order_test_setup(
+        temp: &tempfile::TempDir,
+        items: &[(u32, &str, PlaylistItemType)],
+    ) -> (Arc<AppConfig>, ConfigTarget, ProxyUserCredentials) {
+        let config = Config {
+            storage_dir: temp.path().join("storage").to_string_lossy().into_owned(),
+            user_config_dir: Some(temp.path().join("users").to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_config = Arc::new(app_config_from(config, empty_paths(), None));
+        let target = target_with_output(
+            "order-target",
+            TargetOutput::M3u(M3uTargetOutput {
+                filename: None,
+                include_type_in_url: false,
+                mask_redirect_url: false,
+                filter: None,
+            }),
+        );
+        let target_path = ensure_target_storage_path(&app_config.config.load(), &target.name)
+            .await
+            .expect("target storage should be created");
+        let m3u_path = m3u_get_file_path_for_db(&target_path);
+        std::fs::create_dir_all(m3u_path.parent().expect("parent dir")).expect("storage dir should be created");
+        let mut tree = BPlusTree::new();
+        for (id, group, item_type) in items {
+            tree.insert(*id, ordered_item(*id, group, *item_type));
+        }
+        tree.store(&m3u_path).expect("m3u playlist should persist");
+        (app_config, target, order_test_user())
+    }
+
+    async fn save_order_bouquet(app_config: &AppConfig, target: &ConfigTarget, bouquet: PlaylistBouquetDto) {
+        save_user_bouquet(app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
+    }
+
+    fn live_order(order: UserCategoryOrder) -> PlaylistBouquetDto {
+        PlaylistBouquetDto {
+            m3u_order: Some(PlaylistClusterCategoryOrderDto { live: Some(order), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    async fn collect_ids(iterator: &mut M3uPlaylistIterator) -> Vec<(u32, bool)> {
+        let mut ids = Vec::new();
+        while let Some(entry) = iterator.next().await {
+            let (item, has_next) = entry.expect("iterator entry");
+            ids.push((item.virtual_id.get(), has_next));
+        }
+        ids
+    }
+
+    async fn collect_ordered_ids(
+        app_config: &AppConfig,
+        target: &ConfigTarget,
+        user: &ProxyUserCredentials,
+    ) -> Vec<(u32, bool)> {
+        let mut iterator =
+            M3uPlaylistIterator::new_inner(app_config, target, user, true).await.expect("ordered iterator should open");
+        collect_ids(&mut iterator).await
+    }
+
+    async fn collect_text_titles(
+        app_config: &AppConfig,
+        target: &ConfigTarget,
+        user: &ProxyUserCredentials,
+    ) -> Vec<String> {
+        let mut iterator =
+            M3uPlaylistM3uTextIterator::new(app_config, target, user, None).await.expect("text iterator should open");
+        let mut titles = Vec::new();
+        while let Some(line) = iterator.next().await {
+            let line = line.expect("text line");
+            let first_line = line.lines().next().unwrap_or_default();
+            if first_line.starts_with("#EXTINF") {
+                titles.push(first_line.rsplit(',').next().unwrap_or_default().trim().to_string());
+            }
+        }
+        titles
+    }
+
+    #[tokio::test]
+    async fn m3u_text_output_follows_asc_desc_and_custom_order() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let items: [(u32, &str, PlaylistItemType); 5] = [
+            (1, "b", PlaylistItemType::Live),
+            (2, "d", PlaylistItemType::Live),
+            (3, "C", PlaylistItemType::Live),
+            (4, "A", PlaylistItemType::Live),
+            (5, "b", PlaylistItemType::Live),
+        ];
+        let (app_config, target, user) = order_test_setup(&temp, &items).await;
+
+        // Without a stored order the text output is the provider sequence of today.
+        assert_eq!(
+            collect_ordered_ids(&app_config, &target, &user).await,
+            [(1, true), (2, true), (3, true), (4, true), (5, false)]
+        );
+        assert_eq!(collect_text_titles(&app_config, &target, &user).await, ["ch1", "ch2", "ch3", "ch4", "ch5"]);
+
+        save_order_bouquet(&app_config, &target, live_order(UserCategoryOrder::Asc)).await;
+        assert_eq!(
+            collect_ordered_ids(&app_config, &target, &user).await,
+            [(4, true), (1, true), (5, true), (3, true), (2, false)]
+        );
+        assert_eq!(collect_text_titles(&app_config, &target, &user).await, ["ch4", "ch1", "ch5", "ch3", "ch2"]);
+
+        save_order_bouquet(&app_config, &target, live_order(UserCategoryOrder::Desc)).await;
+        assert_eq!(
+            collect_ordered_ids(&app_config, &target, &user).await,
+            [(2, true), (3, true), (1, true), (5, true), (4, false)]
+        );
+
+        // Custom: the listed group first, unlisted groups after it in provider order.
+        save_order_bouquet(&app_config, &target, live_order(UserCategoryOrder::Custom(vec!["C".to_string()]))).await;
+        assert_eq!(
+            collect_ordered_ids(&app_config, &target, &user).await,
+            [(3, true), (1, true), (5, true), (2, true), (4, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn m3u_order_sorts_the_groups_of_all_item_types() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let items: [(u32, &str, PlaylistItemType); 5] = [
+            (1, "Z", PlaylistItemType::Live),
+            (2, "M", PlaylistItemType::Video),
+            (3, "A", PlaylistItemType::Live),
+            (4, "B", PlaylistItemType::Video),
+            (5, "Z", PlaylistItemType::Live),
+        ];
+        let (app_config, target, user) = order_test_setup(&temp, &items).await;
+        save_order_bouquet(&app_config, &target, live_order(UserCategoryOrder::Asc)).await;
+
+        assert_eq!(
+            collect_ordered_ids(&app_config, &target, &user).await,
+            [(3, true), (4, true), (2, true), (1, true), (5, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn m3u_plain_iterator_keeps_provider_order_with_a_stored_m3u_order() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let items: [(u32, &str, PlaylistItemType); 3] =
+            [(1, "b", PlaylistItemType::Live), (2, "A", PlaylistItemType::Live), (3, "b", PlaylistItemType::Live)];
+        let (app_config, target, user) = order_test_setup(&temp, &items).await;
+        save_order_bouquet(&app_config, &target, live_order(UserCategoryOrder::Asc)).await;
+
+        let mut plain =
+            M3uPlaylistIterator::new(&app_config, &target, &user).await.expect("plain iterator should open");
+        assert_eq!(collect_ids(&mut plain).await, [(1, true), (2, true), (3, false)]);
+        assert_eq!(collect_ordered_ids(&app_config, &target, &user).await, [(2, true), (1, true), (3, false)]);
+    }
+
+    #[tokio::test]
+    async fn m3u_order_combined_with_user_filter_keeps_order_and_has_next() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let items: [(u32, &str, PlaylistItemType); 4] = [
+            (1, "Z", PlaylistItemType::Live),
+            (2, "M", PlaylistItemType::Live),
+            (3, "A", PlaylistItemType::Live),
+            (4, "Z", PlaylistItemType::Live),
+        ];
+        let (app_config, target, user) = order_test_setup(&temp, &items).await;
+        save_order_bouquet(
+            &app_config,
+            &target,
+            PlaylistBouquetDto {
+                m3u: Some(PlaylistClusterBouquetDto {
+                    live: Some(vec!["Z".to_string(), "A".to_string()]),
+                    ..Default::default()
+                }),
+                m3u_order: Some(PlaylistClusterCategoryOrderDto {
+                    live: Some(UserCategoryOrder::Asc),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(collect_ordered_ids(&app_config, &target, &user).await, [(3, true), (1, true), (4, false)]);
+        assert_eq!(collect_text_titles(&app_config, &target, &user).await, ["ch3", "ch1", "ch4"]);
+    }
+
+    #[tokio::test]
+    async fn m3u_order_falls_back_to_provider_order_when_the_file_is_unreadable() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let items: [(u32, &str, PlaylistItemType); 2] =
+            [(1, "b", PlaylistItemType::Live), (2, "A", PlaylistItemType::Live)];
+        let (app_config, target, user) = order_test_setup(&temp, &items).await;
+        save_order_bouquet(&app_config, &target, live_order(UserCategoryOrder::Asc)).await;
+        assert_eq!(collect_ordered_ids(&app_config, &target, &user).await, [(2, true), (1, false)]);
+
+        let order_path = temp.path().join("users").join("alice").join("m3u_category_order.json");
+        tokio::fs::write(&order_path, "{broken").await.expect("corrupt order file");
+        assert_eq!(collect_ordered_ids(&app_config, &target, &user).await, [(1, true), (2, false)]);
     }
 }

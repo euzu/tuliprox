@@ -403,6 +403,8 @@ pub(crate) struct StoredApiUserV8 {
     // decode with None here.
     #[serde(default)]
     pub music_id: Option<String>,
+    #[serde(default)]
+    pub exp_date_from_inputs: bool,
 }
 
 impl StoredApiUserV8 {
@@ -432,6 +434,7 @@ impl StoredApiUserV8 {
             player_features: None,
             subsonic_password: None,
             music_id: None,
+            exp_date_from_inputs: false,
         }
     }
 
@@ -446,10 +449,10 @@ impl StoredApiUserV8 {
     pub(crate) fn from_v1(v1: &StoredApiUserV1) -> Self { Self::from_v7(StoredApiUserV7::from_v1(v1)) }
 }
 
-// The persisted credentials and the V8 layout carry the same 24 fields, so a
+// The persisted credentials and the V8 layout carry the same 25 fields, so a
 // recovery snapshot converts without a `MessagePack` round trip.
 impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
-    /// Copies all 24 stored fields; both types share the V8 layout.
+    /// Copies all 25 stored fields; both types share the V8 layout.
     fn from(stored: &StoredProxyUserCredentials) -> Self {
         Self {
             target: stored.target.clone(),
@@ -476,6 +479,7 @@ impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
             player_features: stored.player_features.clone(),
             subsonic_password: stored.subsonic_password.clone(),
             music_id: stored.music_id.clone(),
+            exp_date_from_inputs: stored.exp_date_from_inputs,
         }
     }
 }
@@ -518,7 +522,7 @@ pub(crate) fn classify_user_record(value: Value) -> io::Result<UserRecordDecode>
             return decode_record(Value::Array(fields))
                 .map(|user: StoredApiUserV7| UserRecordDecode::Complete(StoredApiUserV8::from_v7(user)))
         }
-        22..=24 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
+        22..=25 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
         _ => return Err(invalid("stored user record has an unsupported field count")),
     }
     let trailing = fields.split_off(18);
@@ -606,6 +610,8 @@ pub(crate) struct ApiUserRecovery {
     pub subsonic_password: Option<String>,
     #[serde(default)]
     pub music_id: Option<String>,
+    #[serde(default)]
+    pub exp_date_from_inputs: bool,
 }
 
 impl From<&StoredApiUserV8> for ApiUserRecovery {
@@ -635,6 +641,7 @@ impl From<&StoredApiUserV8> for ApiUserRecovery {
             player_features: v8.player_features.clone(),
             subsonic_password: v8.subsonic_password.clone(),
             music_id: v8.music_id.clone(),
+            exp_date_from_inputs: v8.exp_date_from_inputs,
         }
     }
 }
@@ -666,6 +673,7 @@ impl From<&ApiUserRecovery> for StoredApiUserV8 {
             player_features: recovery.player_features.clone(),
             subsonic_password: recovery.subsonic_password.clone(),
             music_id: recovery.music_id.clone(),
+            exp_date_from_inputs: recovery.exp_date_from_inputs,
         }
     }
 }
@@ -697,6 +705,7 @@ impl From<&StoredApiUserV7> for ApiUserRecovery {
             player_features: None,
             subsonic_password: None,
             music_id: None,
+            exp_date_from_inputs: false,
         }
     }
 }
@@ -728,6 +737,7 @@ impl From<&StoredProxyUserCredentials> for ApiUserRecovery {
             player_features: stored.player_features.clone(),
             subsonic_password: stored.subsonic_password.clone(),
             music_id: stored.music_id.clone(),
+            exp_date_from_inputs: stored.exp_date_from_inputs,
         }
     }
 }
@@ -759,6 +769,7 @@ impl From<&ApiUserRecovery> for StoredProxyUserCredentials {
             player_features: recovery.player_features.clone(),
             subsonic_password: recovery.subsonic_password.clone(),
             music_id: recovery.music_id.clone(),
+            exp_date_from_inputs: recovery.exp_date_from_inputs,
         }
     }
 }
@@ -1115,7 +1126,10 @@ mod tests {
         let arr_15 = user_to_value_array(&v3_record);
         let arr_17 = user_to_value_array(&v4_record);
         let arr_21 = user_to_value_array(&v7_record);
-        let arr_24 = user_to_value_array(&v8_record);
+        v8_record.exp_date_from_inputs = true;
+        let arr_25 = user_to_value_array(&v8_record);
+        let mut arr_24 = arr_25.clone();
+        arr_24.pop();
         let mut arr_23 = arr_24.clone();
         arr_23.pop();
         let mut arr_22 = arr_23.clone();
@@ -1129,6 +1143,7 @@ mod tests {
         assert_eq!(arr_22.len(), 22);
         assert_eq!(arr_23.len(), 23);
         assert_eq!(arr_24.len(), 24);
+        assert_eq!(arr_25.len(), 25);
 
         assert!(matches!(classify_user_record(Value::Array(arr_13)), Ok(UserRecordDecode::Complete(_))));
         assert!(matches!(classify_user_record(Value::Array(arr_14)), Ok(UserRecordDecode::Complete(_))));
@@ -1143,6 +1158,13 @@ mod tests {
             }
             other => panic!("expected Complete for 21 fields, got {other:?}"),
         }
+        match classify_user_record(Value::Array(arr_25)) {
+            Ok(UserRecordDecode::Complete(user)) => {
+                assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
+                assert!(user.exp_date_from_inputs);
+            }
+            other => panic!("expected Complete for 25 fields, got {other:?}"),
+        }
         match classify_user_record(Value::Array(arr_24)) {
             Ok(UserRecordDecode::Complete(user)) => {
                 assert_eq!(user.network_access, Some(network_dto.clone()));
@@ -1151,6 +1173,7 @@ mod tests {
                 assert_eq!(user.player_features, Some(features_dto.clone()));
                 assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
                 assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
+                assert!(!user.exp_date_from_inputs, "24-field rows decode without the switch");
             }
             other => panic!("expected Complete for 24 fields, got {other:?}"),
         }
@@ -1273,8 +1296,8 @@ mod tests {
             classify_user_record(Value::Array(arr_20_null_string)).expect_err("20 fields [Null, String] must fail");
         assert!(!err.to_string().contains(&password), "error message leaked password: {err}");
 
-        // Unsupported counts (12, 16, 25) -> Err
-        for count in [12, 16, 25] {
+        // Unsupported counts (12, 16, 26) -> Err
+        for count in [12, 16, 26] {
             let mut fields = arr_18_base.clone();
             fields.resize(count, Value::Null);
             let err = classify_user_record(Value::Array(fields)).expect_err("unsupported count must fail");

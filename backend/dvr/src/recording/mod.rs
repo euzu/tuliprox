@@ -77,3 +77,12 @@ pub(crate) fn make_test_meta(
         deleting_previous_state: None,
     }
 }
+
+/// Writes a script that a test starts in place of ffmpeg.
+#[cfg(test)]
+fn write_test_script(path: &std::path::Path, body: &str) {
+    #[cfg(unix)]
+    tuliprox_channels::test_support::write_executable_script(path, body);
+    #[cfg(not(unix))]
+    std::fs::write(path, body).expect("script is written");
+}
