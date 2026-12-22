@@ -331,8 +331,11 @@ async fn preempted_shared_group_member_does_not_fail_over() {
     // The provider manager cancels this token when it preempts the slot.
     slot.handle().and_then(|handle| handle.cancel_token.as_ref()).expect("cancel token").cancel();
     let ended_body = futures::stream::empty().boxed();
-    let mut stream =
-        GroupFailoverStream::new(GroupFailoverDriver::new(std::sync::Arc::new(ctx), 0), ended_body, Some(&slot));
+    let mut stream = GroupFailoverStream::new(
+        GroupFailoverDriver::new(std::sync::Arc::new(ctx), 0, shared::defaults::default_shared_burst_secs()),
+        ended_body,
+        Some(&slot),
+    );
     let next = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("ends without a switch");
     assert!(next.is_none());
     assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (0, 0));
@@ -536,4 +539,44 @@ async fn default_burst_first_member_starts_at_first_rap() {
     let gop0 = member_pcr_gop(SOLIS_PID, 0, 2);
     assert_eq!(&body[..188], &gop0[188..376], "starts at the first PAT");
     assert_eq!(first_keyframe_pcr(&body, SOLIS_PID), Some(0), "GOP 0 keyframe PCR is 0");
+}
+
+/// Starts the shared group stream of `env` and returns the `shared_burst_secs` it runs with.
+async fn shared_group_burst_secs(env: &GroupPlaybackEnv) -> u64 {
+    let response = env.get_xtream_live(env.group_vid).await;
+    assert_eq!(response.status(), 200);
+    let key = super::super::failover_group::group_shared_key(env.target.id, env.group_vid);
+    env.app_state.shared_stream_manager.get_shared_state(&key).await.expect("shared group stream").burst_secs()
+}
+
+#[tokio::test]
+async fn shared_group_stream_uses_burst_secs_of_the_opened_member() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .share_ts()
+        .with_qos("solis", 1, 95)
+        .shared_burst_secs("solis", 4)
+        .shared_burst_secs("korath", 6)
+        .origin_status("solis", 403)
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    assert_eq!(shared_group_burst_secs(&env).await, 6);
+    assert!(env.origin_hits("solis") > 0, "the first member was tried");
+}
+
+#[tokio::test]
+async fn failover_group_burst_secs_replace_the_input_value() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .share_ts()
+        .with_qos("solis", 1, 95)
+        .shared_burst_secs("solis", 4)
+        .with_failover_groups(shared::model::FailoverGroupsConfig {
+            shared_burst_secs: Some(3),
+            ..shared::model::FailoverGroupsConfig::default()
+        })
+        .origin_mode("solis", FakeOriginMode::TsStream(member_ts(SOLIS_PID, 40)))
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    assert_eq!(shared_group_burst_secs(&env).await, 3);
 }

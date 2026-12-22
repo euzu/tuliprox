@@ -674,6 +674,7 @@ All keys are optional; the block itself can be left out. Every setting is explai
 | `start`                | Map  | see below | How a start picks a member.                                                                                      |
 | `failover`             | Map  | see below | Switching members while watching.                                                                                |
 | `circuit`              | Map  | see below | Pausing failing members and inputs.                                                                              |
+| `shared_burst_secs`    | Int  | (input)   | Start delay behind live for shared group streams and switches; replaces the input and global value.              |
 
 ### `start`
 
@@ -722,6 +723,7 @@ next stream start.
 | `policy`               | Enum | (global) | Overrides `policy`.                                                              |
 | `allow_provider_grace` | Bool | (global) | Overrides `allow_provider_grace`, e.g. `false` for a target with many users.     |
 | `failover`             | Bool | (global) | Overrides `failover.enabled`, e.g. `false` for players that stutter on a switch. |
+| `shared_burst_secs`    | Int  | (global) | Overrides `shared_burst_secs` of the global block.                               |
 
 Timing, `start`, `circuit` and `match_normalize` exist only globally: the pause state of a source is shared by all
 targets, and the timing describes the providers, not the target.

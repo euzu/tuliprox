@@ -400,7 +400,8 @@
       "SKIP_LIVE": "Etkinleştirildiğinde, Xtream veya Stalker alımı sırasında bu giriş kaynağından canlı televizyon kanallarını atlar. Varsayılan: `false`.",
       "SKIP_VOD": "Etkinleştirildiğinde, Xtream veya Stalker alımı sırasında bu giriş kaynağından isteğe bağlı videoları (VOD) atlar. Varsayılan: `false`.",
       "SKIP_SERIES": "Etkinleştirildiğinde, Xtream veya Stalker alımı sırasında bu giriş kaynağından televizyon dizilerini ve bölümlerini atlar. Varsayılan: `false`.",
-      "STALKER_BULK_EPG": "Oynatma listesi yenilemesi sırasında canlı kanallar için elektronik program rehberi (EPG) verilerinin toplu olarak getirilmesini sağlar. Varsayılan: `false`. Desteklenen Stalker portallarında EPG alımını hızlandırır."
+      "STALKER_BULK_EPG": "Oynatma listesi yenilemesi sırasında canlı kanallar için elektronik program rehberi (EPG) verilerinin toplu olarak getirilmesini sağlar. Varsayılan: `false`. Desteklenen Stalker portallarında EPG alımını hızlandırır.",
+      "SHARED_BURST_SECS": "Bu girişin paylaşılan canlı MPEG-TS akışları için paylaşılan patlama süresi (saniye). Genel ters proxy değerinin yerine geçer. Boş: genel değer. 0: tüm patlama arabelleğini gönderir. Yeni başlatılan akışlara uygulanır. Failover grubu akışlarında, grup ayarlarındaki değer önceliklidir."
     },
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
@@ -1033,7 +1034,8 @@
       "EPG_CONFLICT": "split: Aynı ada ancak farklı EPG kimliklerine sahip kanallar ayrı gruplar olarak kalır (farklı programlar). ignore: Yine de birleştirilirler.",
       "NAME_STRIP_QUALITY": "Birleştirilen kanalın adından HD, FHD veya 4K gibi kalite kelimelerini kaldırır.",
       "POLICY": "auto: En iyi geçmişe ve görüntü kalitesine sahip kaynak önce oynatılır. priority: Kaynaklar listedeki sırayla oynatılır.",
-      "ALLOW_PROVIDER_GRACE": "Bir sağlayıcının boş bağlantısı olmadığında, başlatma işlemi ek (grace) bağlantısını kullanabilir. İzleme sırasındaki geçiş bunu asla yapmaz."
+      "ALLOW_PROVIDER_GRACE": "Bir sağlayıcının boş bağlantısı olmadığında, başlatma işlemi ek (grace) bağlantısını kullanabilir. İzleme sırasındaki geçiş bunu asla yapmaz.",
+      "SHARED_BURST_SECS": "Failover grubu akışları için paylaşılan patlama süresi (saniye): süren bir paylaşılan akışın yeni izleyicisinin canlı yayının ne kadar gerisinden başlayacağı ve kaynak değişiminden sonraki hedef. Girişin değerinin ve genel ters proxy değerinin yerine geçer. Boş: devralınan değer. 0: tüm patlama arabelleğini gönderir ve değişimden sonra kısaltma yapmaz. Yeni başlatılan akışlara uygulanır."
     },
     "CHANNEL_MATCH_NORMALIZE": {
       "STRIP_REGEX": "Karşılaştırmadan önce adlardan kaldırılan düzenli ifade (regex), örneğin \"DE: \" gibi ülke önekleri için \"^[A-Z]{2}:\\s*\".",

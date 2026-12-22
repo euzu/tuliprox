@@ -2,7 +2,10 @@
 
 use crate::{
     app::{
-        components::{select::Select, selection_first, DropDownOption, DropDownSelection, FieldLabel, ToggleSwitch},
+        components::{
+            config::number_field_u64_props, number_input::NumberInput, select::Select, selection_first, DropDownOption,
+            DropDownSelection, FieldLabel, ToggleSwitch,
+        },
         ConfigContext,
     },
     i18n::use_translation,
@@ -137,6 +140,39 @@ pub(super) fn TargetFailoverGroupsView(props: &TargetFailoverGroupsViewProps) ->
         }};
     }
 
+    let shared_burst_secs = {
+        const LABEL: &str = "LABEL.SHARED_BURST_SECS";
+        const FIELD_ID: &str = "FAILOVER_GROUPS_CONFIG.SHARED_BURST_SECS";
+        let value = current.shared_burst_secs;
+        let global_entry =
+            global.shared_burst_secs.map_or_else(|| global_label.clone(), |secs| format!("{global_label} ({secs})"));
+        if readonly {
+            let shown = value.map_or(global_entry, |secs| secs.to_string());
+            html! {
+                <div class="tp__form-field tp__form-field__text">
+                    <FieldLabel label={translate.t(LABEL)} field_id={FIELD_ID.to_string()} />
+                    <span class="tp__form-field__value">{ shown }</span>
+                </div>
+            }
+        } else {
+            let on_change = props.on_change.clone();
+            let config = props.config;
+            let mut number_props = number_field_u64_props(
+                Some(translate.t(LABEL)),
+                "shared_burst_secs",
+                FIELD_ID.to_string(),
+                value,
+                None,
+                true,
+                Callback::from(move |value: Option<u64>| {
+                    on_change.emit(edit_failover_groups(config.as_ref(), |config| config.shared_burst_secs = value));
+                }),
+            );
+            number_props.placeholder = global_entry;
+            html! { <div class="tp__form-field tp__form-field__number"><NumberInput ..number_props /></div> }
+        }
+    };
+
     let config_name = |value: &dyn ToString| value.to_string();
     let rows = html! {
         <>
@@ -204,6 +240,7 @@ pub(super) fn TargetFailoverGroupsView(props: &TargetFailoverGroupsViewProps) ->
                 set: |config, value| config.failover = value,
                 global: |global| global.failover.enabled,
             }, bool_label) }
+            { shared_burst_secs }
         </>
     };
 
@@ -259,6 +296,13 @@ mod tests {
             .expect("block");
         assert_eq!((edited.failover, edited.match_by), (Some(false), Some(ChannelMatchBy::Title)));
         assert!(edited.enabled);
+    }
+
+    #[test]
+    fn shared_burst_secs_zero_is_an_override_and_empty_clears_it() {
+        let zero = edit_failover_groups(None, |config| config.shared_burst_secs = Some(0)).expect("block");
+        assert_eq!(zero.shared_burst_secs, Some(0));
+        assert_eq!(edit_failover_groups(Some(&zero), |config| config.shared_burst_secs = None), None);
     }
 
     #[test]

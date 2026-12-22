@@ -400,7 +400,8 @@
       "SKIP_LIVE": "When enabled, skips live television channels from this input source during Xtream or Stalker ingestion. Defaults to `false`.",
       "SKIP_VOD": "When enabled, skips video-on-demand movies from this input source during Xtream or Stalker ingestion. Defaults to `false`.",
       "SKIP_SERIES": "When enabled, skips television series and episode streams from this input source during Xtream or Stalker ingestion. Defaults to `false`.",
-      "STALKER_BULK_EPG": "Enables bulk fetching of electronic program guide (EPG) data for live channels during playlist refresh. Defaults to `false`. Accelerates EPG ingestion on supported Stalker portals."
+      "STALKER_BULK_EPG": "Enables bulk fetching of electronic program guide (EPG) data for live channels during playlist refresh. Defaults to `false`. Accelerates EPG ingestion on supported Stalker portals.",
+      "SHARED_BURST_SECS": "Shared burst seconds for shared live MPEG-TS streams of this input. Overrides the global reverse proxy value. Empty: use the global value. 0: send the whole burst buffer. Applies to newly started streams. A value in the failover group settings takes precedence for group streams."
     },
     "CONFIG_TARGET": {
       "ENABLED": "If disabled, the processing for this target output is skipped.",
@@ -1040,7 +1041,8 @@
       "EPG_CONFLICT": "split: channels with the same name but different EPG ids stay separate groups (different programmes). ignore: they are joined anyway.",
       "NAME_STRIP_QUALITY": "Removes quality words such as HD, FHD or 4K from the name of the joined channel.",
       "POLICY": "auto: the source with the best history and picture quality plays first. priority: sources play in the order of the list.",
-      "ALLOW_PROVIDER_GRACE": "When a provider has no free connection, a start may use its grace connection. A switch while watching never does."
+      "ALLOW_PROVIDER_GRACE": "When a provider has no free connection, a start may use its grace connection. A switch while watching never does.",
+      "SHARED_BURST_SECS": "Shared burst seconds for streams of failover groups: how far behind live a new viewer of a running shared stream starts, and the target after a source switch. Overrides the value of the input and the global reverse proxy value. Empty: use the inherited value. 0: send the whole burst buffer and do not trim after a switch. Applies to newly started streams."
     },
     "CHANNEL_MATCH_NORMALIZE": {
       "STRIP_REGEX": "Regular expression removed from names before comparing, for example \"^[A-Z]{2}:\\s*\" for country prefixes like \"DE: \".",

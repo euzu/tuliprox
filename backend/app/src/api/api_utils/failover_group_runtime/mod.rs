@@ -125,10 +125,9 @@ pub(crate) struct GroupFailoverDriver {
 }
 
 impl GroupFailoverDriver {
-    pub(crate) fn new(ctx: Arc<GroupFailoverContext>, current: usize) -> Self {
+    /// `burst_secs` is the resolved `shared_burst_secs` of the member the stream starts with.
+    pub(crate) fn new(ctx: Arc<GroupFailoverContext>, current: usize, burst_secs: u64) -> Self {
         let failover = ctx.playback.failover;
-        let config = ctx.app_state.app_config.config.load();
-        let burst_secs = config.shared_burst_secs();
         let trim_target = Duration::from_secs(burst_secs);
         let hold_limit = if failover.no_data_timeout_secs > 0 {
             SPLICE_BUDGET.min(Duration::from_secs(failover.no_data_timeout_secs) / 2)

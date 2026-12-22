@@ -392,7 +392,8 @@
       "SKIP_LIVE": "Cuando está activado, omite los canales de televisión en directo de esta fuente de entrada durante la ingesta de Xtream o Stalker. El valor predeterminado es `false`.",
       "SKIP_VOD": "Cuando está activado, omite las películas de vídeo bajo demanda de esta fuente de entrada durante la ingesta de Xtream o Stalker. El valor predeterminado es `false`.",
       "SKIP_SERIES": "Cuando está activado, omite las series de televisión y episodios de esta fuente de entrada durante la ingesta de Xtream o Stalker. El valor predeterminado es `false`.",
-      "STALKER_BULK_EPG": "Habilita la obtención masiva de datos de la guía electrónica de programas (EPG) para canales en directo durante la actualización de la lista. El valor predeterminado es `false`. Acelera la ingesta de EPG en portales Stalker compatibles."
+      "STALKER_BULK_EPG": "Habilita la obtención masiva de datos de la guía electrónica de programas (EPG) para canales en directo durante la actualización de la lista. El valor predeterminado es `false`. Acelera la ingesta de EPG en portales Stalker compatibles.",
+      "SHARED_BURST_SECS": "Segundos de ráfaga compartida para los streams MPEG-TS en directo compartidos de esta entrada. Sustituye el valor global del proxy inverso. Vacío: valor global. 0: enviar todo el búfer de ráfaga. Se aplica a los streams recién iniciados. En los streams de grupos de failover tiene prioridad el valor de los ajustes de grupos."
     },
     "CONFIG_TARGET": {
       "ENABLED": "Si está deshabilitado, se omite el procesamiento de esta salida de destino.",
@@ -1032,7 +1033,8 @@
       "EPG_CONFLICT": "split: canales con el mismo nombre pero IDs de EPG distintos quedan en grupos separados (programas distintos). ignore: se unen igualmente.",
       "NAME_STRIP_QUALITY": "Quita palabras de calidad como HD, FHD o 4K del nombre del canal unido.",
       "POLICY": "auto: primero la fuente con mejor historial y calidad de imagen. priority: las fuentes se usan en el orden de la lista.",
-      "ALLOW_PROVIDER_GRACE": "Si un proveedor no tiene conexión libre, un inicio puede usar su conexión de gracia. Un cambio durante la reproducción nunca lo hace."
+      "ALLOW_PROVIDER_GRACE": "Si un proveedor no tiene conexión libre, un inicio puede usar su conexión de gracia. Un cambio durante la reproducción nunca lo hace.",
+      "SHARED_BURST_SECS": "Segundos de ráfaga compartida para los streams de grupos de failover: cuánto por detrás del directo empieza un nuevo espectador de un stream compartido en curso, y el objetivo tras un cambio de fuente. Sustituye el valor de la entrada y el valor global del proxy inverso. Vacío: valor heredado. 0: enviar todo el búfer de ráfaga y no recortar tras un cambio. Se aplica a los streams recién iniciados."
     },
     "CHANNEL_MATCH_NORMALIZE": {
       "STRIP_REGEX": "Expresión regular que se quita de los nombres antes de comparar, por ejemplo \"^[A-Z]{2}:\\s*\" para prefijos de país como \"DE: \".",

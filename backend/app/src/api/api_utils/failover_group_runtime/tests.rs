@@ -62,6 +62,12 @@ mod switcher {
         }
     }
 
+    /// A driver for the first member with the global `shared_burst_secs`.
+    fn driver_from_config(ctx: GroupFailoverContext) -> GroupFailoverDriver {
+        let burst_secs = ctx.app_state.app_config.config.load().shared_burst_secs();
+        GroupFailoverDriver::new(Arc::new(ctx), 0, burst_secs)
+    }
+
     async fn switcher(failover: FailoverGroupRuntimeConfig) -> (GroupPlaybackEnv, GroupSwitcher) {
         let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
         disable_burst(&env);
@@ -89,7 +95,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let switcher = GroupSwitcher::new(driver_from_config(ctx));
         (env, switcher)
     }
 
@@ -246,7 +252,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let target_vid = env.member_vid("korath");
@@ -303,7 +309,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let target_vid = env.member_vid("korath");
@@ -362,7 +368,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let target_vid = env.member_vid("korath");
@@ -421,7 +427,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
 
         let (tx1, rx1) = tokio::sync::oneshot::channel();
@@ -512,7 +518,7 @@ mod switcher {
         };
         let target_id = ctx.target.id;
         let group_vid = ctx.group.group_vid.get();
-        let driver = GroupFailoverDriver::new(Arc::new(ctx), 0);
+        let driver = driver_from_config(ctx);
         let stream = GroupFailoverStream::new(driver, futures::stream::empty().boxed(), None);
 
         // While stream exists, registry has the shared switch entry:
@@ -552,11 +558,11 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let driver_default = GroupFailoverDriver::new(Arc::new(make_ctx()), 0);
+        let driver_default = driver_from_config(make_ctx());
         assert!(driver_default.is_aligning());
 
         disable_burst(&env);
-        let driver_zero = GroupFailoverDriver::new(Arc::new(make_ctx()), 0);
+        let driver_zero = driver_from_config(make_ctx());
         assert!(driver_zero.is_aligning(), "first member holds for the first RAP even with burst 0");
     }
 
@@ -590,7 +596,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut driver = GroupFailoverDriver::new(Arc::new(ctx), 0);
+        let mut driver = driver_from_config(ctx);
         let started = clock_now();
         assert_eq!(driver.process_chunk(Bytes::from(pcr_packet(0))), None, "no-keyframe packet is held");
         assert_eq!(
@@ -720,14 +726,6 @@ mod switcher {
     #[tokio::test]
     async fn switch_with_shared_burst_starts_at_expected_gop() {
         let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
-        let mut config = (**env.app_state.app_config.config.load()).clone();
-        if let Some(ref mut reverse_proxy) = config.reverse_proxy {
-            if let Some(ref mut stream) = reverse_proxy.stream {
-                stream.shared_burst_secs = 2;
-            }
-        }
-        env.app_state.app_config.config.store(Arc::new(config));
-
         let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer");
         let ctx = GroupFailoverContext {
             app_state: Arc::clone(&env.app_state),
@@ -752,7 +750,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0, 2));
 
         let gop0 = member_pcr_gop(0x200, 0, 2);
         let gop1 = member_pcr_gop(0x200, 1, 2);
@@ -852,7 +850,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let mut host = FakeHost::new(rx.boxed(), false);
 
@@ -910,7 +908,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let mut host = FakeHost::new(rx.boxed(), false);
 
@@ -971,7 +969,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
 
         // Member 0 plays media seconds 0..=4 at once (PCR only, so no PSI versions are emitted): the player buffer
         // grows by the media delta (4 s) minus the wall time (0 s), all at the same paused instant. The first PCR
@@ -1087,7 +1085,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
 
         let gop0 = member_pcr_gop(0x100, 0, 2);
         let stream = futures::stream::iter(vec![Ok(Bytes::from(gop0.clone()))]).boxed();
@@ -1140,7 +1138,7 @@ mod switcher {
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
         };
-        let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0));
+        let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
 
         let gop0 = member_pcr_gop(0x100, 0, 2);
         let stream = futures::stream::iter(vec![

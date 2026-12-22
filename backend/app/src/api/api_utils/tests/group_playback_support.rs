@@ -568,6 +568,7 @@ impl GroupPlaybackEnv {
             m3u_inputs: std::collections::HashSet::new(),
             aliases: Vec::new(),
             user_agent_stream_index_inputs: std::collections::HashSet::new(),
+            shared_burst_secs: HashMap::new(),
             stream_history: false,
         }
     }
@@ -885,6 +886,7 @@ pub(crate) struct GroupPlaybackEnvBuilder {
     m3u_inputs: std::collections::HashSet<String>,
     aliases: Vec<(String, String)>,
     user_agent_stream_index_inputs: std::collections::HashSet<String>,
+    shared_burst_secs: HashMap<String, u64>,
     stream_history: bool,
 }
 
@@ -923,6 +925,12 @@ impl GroupPlaybackEnvBuilder {
 
     pub fn user_agent_stream_index(mut self, input: &str) -> Self {
         self.user_agent_stream_index_inputs.insert(input.to_string());
+        self
+    }
+
+    /// Sets the `shared_burst_secs` option of `input`.
+    pub fn shared_burst_secs(mut self, input: &str, secs: u64) -> Self {
+        self.shared_burst_secs.insert(input.to_string(), secs);
         self
     }
 
@@ -1142,12 +1150,17 @@ impl GroupPlaybackEnvBuilder {
                 } else {
                     None
                 },
-                options: if self.user_agent_stream_index_inputs.contains(input_name) {
-                    let mut options = crate::model::ConfigInputOptions::defaults().clone();
-                    options.flags.set(crate::model::ConfigInputFlags::UserAgentStreamIndex);
-                    Some(options)
-                } else {
-                    None
+                options: {
+                    let user_agent_index = self.user_agent_stream_index_inputs.contains(input_name);
+                    let shared_burst_secs = self.shared_burst_secs.get(input_name).copied();
+                    (user_agent_index || shared_burst_secs.is_some()).then(|| {
+                        let mut options = crate::model::ConfigInputOptions::defaults().clone();
+                        if user_agent_index {
+                            options.flags.set(crate::model::ConfigInputFlags::UserAgentStreamIndex);
+                        }
+                        options.shared_burst_secs = shared_burst_secs;
+                        options
+                    })
                 },
                 ..ConfigInput::default()
             });

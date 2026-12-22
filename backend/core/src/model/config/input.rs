@@ -83,6 +83,8 @@ pub struct ConfigInputOptions {
     pub container_extension_sampling: ContainerExtensionSamplingDto,
     /// Account choice for a multi-account input's new streams. See [`ProviderPoolStrategy`].
     pub pool_strategy: ProviderPoolStrategy,
+    /// Overrides the global `shared_burst_secs` for shared streams of this input.
+    pub shared_burst_secs: Option<u64>,
 }
 
 macros::from_impl!(ConfigInputOptions);
@@ -135,6 +137,7 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             default_container_extension: dto.default_container_extension.clone(),
             container_extension_sampling: dto.container_extension_sampling,
             pool_strategy: dto.pool_strategy,
+            shared_burst_secs: dto.shared_burst_secs,
         }
     }
 }
