@@ -48,7 +48,7 @@ define_table_columns! {
     enum ChannelOrderColumn {
         Actions => ("actions", "TABLE_COLUMNS.ACTIONS") { can_hide: false, content: false },
         Drag => ("drag", "LABEL.EXPLORER_CHANNEL_ORDER_DRAG") { can_hide: false, content: false },
-        Select => ("select", "TABLE_COLUMNS.SELECT") { can_hide: false, content: false },
+        Select => ("select", "TABLE_COLUMNS.SELECT") { can_hide: false },
         Position => ("position", "LABEL.EXPLORER_CHANNEL_ORDER_POSITION") { can_hide: false },
         Channel => ("channel", "LABEL.CHANNEL") { can_hide: false },
         Input => ("input", "LABEL.INPUT") { can_hide: false },
@@ -442,7 +442,13 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
         let apply_draft = apply_draft.clone();
         let draft_ref = draft_ref.clone();
         let baseline_ref = baseline_ref.clone();
+        let selection = selection.clone();
         use_effect_with(rows.clone(), move |rows| {
+            let present: HashSet<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+            if selection.iter().any(|key| !present.contains(key.as_str())) {
+                let kept = selection.iter().filter(|key| present.contains(key.as_str())).cloned().collect();
+                selection.set(Rc::new(kept));
+            }
             let baseline = fit_order_to_rows(&baseline_ref.borrow(), rows);
             *baseline_ref.borrow_mut() = Rc::new(baseline);
             let current = draft_ref.borrow().clone();
@@ -528,7 +534,8 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
                             .replace("{error}", &err.to_string());
                         services.toastr.error(msg.clone());
                         panel_error.set(Some(msg));
-                        *baseline_ref.borrow_mut() = initial_keys.clone();
+                        let baseline = fit_order_to_rows(&initial_keys, &rows_ref.borrow());
+                        *baseline_ref.borrow_mut() = Rc::new(baseline);
                         load_failed.set(true);
                     }
                 }
@@ -689,6 +696,7 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
         let latest_generation = latest_generation.clone();
         let expected_generation = props.generation.clone();
         let reorder_ref = reorder_ref.clone();
+        let rows_ref = rows_ref.clone();
         Callback::from(move |channels: Vec<ChannelOrderEntryDto>| {
             if *saving || *load_failed {
                 return;
@@ -712,6 +720,7 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
             let is_mounted = is_mounted.clone();
             let latest_generation = latest_generation.clone();
             let expected_generation = expected_generation.clone();
+            let rows_ref = rows_ref.clone();
             spawn_local(async move {
                 let is_still_current = || {
                     is_channel_request_current(
@@ -751,6 +760,7 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
                     }
                     ChannelOrderSaveOutcome::ConflictReloaded { baseline, revision, saved_exists: exists, error } => {
                         *revision_ref.borrow_mut() = revision;
+                        let baseline = fit_order_to_rows(&baseline, &rows_ref.borrow());
                         *baseline_ref.borrow_mut() = Rc::new(baseline);
                         saved_exists.set(exists);
                         panel_error.set(Some(error));
@@ -907,6 +917,7 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
                     }
                     // The position field belongs to the toolbar of the selection.
                     if !selection.contains(&key) {
+                        *selection_anchor.borrow_mut() = Some(key.clone());
                         selection.set(Rc::new(HashSet::from([key])));
                     }
                     *pending_position_focus.borrow_mut() = true;
@@ -951,7 +962,9 @@ pub fn ChannelOrderPanel(props: &ChannelOrderPanelProps) -> Html {
     let on_page_size_change = {
         let page_size = page_size.clone();
         let page = page.clone();
+        let reorder_ref = reorder_ref.clone();
         Callback::from(move |new_size: u16| {
+            reorder_ref.borrow().clear();
             page_size.set(new_size.max(1));
             page.set(1);
         })
