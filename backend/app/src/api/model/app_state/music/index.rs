@@ -21,6 +21,24 @@ const MUSIC_INDEX_DIR: &str = "music_index";
 /// pending publication until the next unrelated trigger.
 const MUSIC_INDEX_REBUILD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The scan directories the index is built from.
+fn enabled_scan_dirs(config: &tuliprox_core::model::Config) -> Vec<MusicScanDir> {
+    config.library.as_ref().filter(|library| library.enabled).map_or_else(Vec::new, |library| {
+        library
+            .scan_directories
+            .iter()
+            .filter(|dir| dir.enabled)
+            .map(|dir| MusicScanDir {
+                path: dir.path.clone(),
+                name: dir.name.clone(),
+                content_type: dir.content_type,
+                recursive: dir.recursive,
+                name_pattern: dir.name_pattern.clone(),
+            })
+            .collect()
+    })
+}
+
 /// Whether a Deezer job outcome changed the published index
 /// inputs. A folder decision that reached disk counts even when a
 /// later artwork cache write failed, so the committed decision
@@ -265,21 +283,7 @@ impl AppState {
             self.publish_empty_and_sweep_covers(generation, &config).await;
             return true;
         }
-        let scan_dirs: Vec<MusicScanDir> =
-            config.library.as_ref().filter(|library| library.enabled).map_or_else(Vec::new, |library| {
-                library
-                    .scan_directories
-                    .iter()
-                    .filter(|dir| dir.enabled)
-                    .map(|dir| MusicScanDir {
-                        path: dir.path.clone(),
-                        name: dir.name.clone(),
-                        content_type: dir.content_type,
-                        recursive: dir.recursive,
-                        name_pattern: dir.name_pattern.clone(),
-                    })
-                    .collect()
-            });
+        let scan_dirs = enabled_scan_dirs(&config);
         if scan_dirs.is_empty() {
             self.publish_empty_and_sweep_covers(generation, &config).await;
             return true;

@@ -882,12 +882,18 @@ struct TvViewer {
     pending_ts: u32,
 }
 
+/// How long the schedule of a channel stays loaded without a request.
+const IDLE_RELEASE_AFTER: Duration = Duration::from_mins(5);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+
 struct TvInner {
     channel: TvChannelConfig,
     runtime: Option<Arc<dyn TvRuntime>>,
     builder: Option<TvRuntimeBuilder>,
     limiter: Option<TranscodeLimiter>,
     playout: Option<SharedTvPlayout>,
+    /// Last watch, status or guide request that read the schedule.
+    last_used: tokio::time::Instant,
     shared_videos: Arc<std::sync::RwLock<Arc<HashMap<String, TvVideoInfo>>>>,
     shared_schedule: Arc<std::sync::RwLock<TvScheduleFacts>>,
     pending_rebuild: bool,
@@ -968,6 +974,7 @@ impl TvChannel {
                 builder: None,
                 limiter: None,
                 playout: None,
+                last_used: tokio::time::Instant::now(),
                 shared_videos: Arc::new(std::sync::RwLock::new(Arc::new(HashMap::new()))),
                 shared_schedule: Arc::new(std::sync::RwLock::new(TvScheduleFacts {
                     specs: Vec::new(),
@@ -1249,7 +1256,8 @@ impl TvChannel {
         expected_directories: &[String],
     ) -> Option<(String, u64, Option<u64>)> {
         let (channel, shared_schedule, previous, generation) = {
-            let inner = self.inner.lock().await;
+            let mut inner = self.inner.lock().await;
+            inner.last_used = tokio::time::Instant::now();
             if inner.stopped {
                 return None;
             }
@@ -1422,6 +1430,51 @@ impl TvChannel {
     }
 
     pub async fn viewer_count(&self) -> usize { self.inner.lock().await.viewers.len() }
+
+    /// Releases the playout, the schedule facts and the runtime of
+    /// a channel nobody used for a while. The next request loads
+    /// the playout from disk like after a restart, which also
+    /// resolves the schedule facts again. A playout that is not on
+    /// disk stays, and so does everything of a `KeepRunning`
+    /// channel. The runtime goes with the playout it reads from.
+    async fn release_idle(&self) {
+        // A held gate is a watch or a handoff in progress.
+        let Ok(_gate) = self.handoff_gate.try_lock() else { return };
+        let runtime = {
+            let mut inner = self.inner.lock().await;
+            if inner.last_used.elapsed() < IDLE_RELEASE_AFTER
+                || inner.stopped
+                || inner.storage_dir.is_empty()
+                || inner.channel.idle == TvIdle::KeepRunning
+                || !inner.viewers.is_empty()
+                || !inner.ts_holders.is_empty()
+            {
+                return;
+            }
+            if inner
+                .playout
+                .as_ref()
+                .is_some_and(|playout| playout.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty())
+            {
+                return;
+            }
+            if let Some(runtime) = inner.runtime.as_ref() {
+                let state = runtime.status().await.state;
+                if !matches!(state, SupervisorRuntimeState::Idle | SupervisorRuntimeState::Error) {
+                    return;
+                }
+            }
+            inner.playout = None;
+            *inner.shared_videos.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::default();
+            *inner.shared_schedule.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                TvScheduleFacts::default();
+            inner.runtime_generation = inner.runtime_generation.saturating_add(1);
+            inner.runtime.take()
+        };
+        if let Some(runtime) = runtime {
+            runtime.stop().await;
+        }
+    }
 
     /// Drops every viewer idle longer than `ttl` and unsubscribes
     /// it from the current runtime.
@@ -2855,6 +2908,26 @@ impl TvRegistry {
         registry
     }
 
+    /// Releases idle channels until the token cancels.
+    pub(crate) fn spawn_idle_sweep(self: &Arc<Self>, cancel_token: &tokio_util::sync::CancellationToken) {
+        let registry = Arc::clone(self);
+        let cancel_token = cancel_token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            loop {
+                tokio::select! {
+                    () = cancel_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        let channels: Vec<Arc<TvChannel>> = registry.channels.lock().await.values().cloned().collect();
+                        for channel in channels {
+                            channel.release_idle().await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     async fn limiter(&self) -> TranscodeLimiter { self.limiter.lock().await.clone() }
 
     /// The storage root placements use: the registry-published
@@ -4219,6 +4292,40 @@ mod tests {
         assert_eq!(err, TvWatchError::Timeout);
         assert_eq!(err.retry_after_secs(), 5);
         assert_eq!(instances.pipeline(0).starts(), 1, "pipeline started, segments never arrived");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_channel_releases_its_schedule_and_resumes_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_state, _registry, channel, _instances) = fake_channel(temp.path(), 2).await;
+        let storage = temp.path().to_string_lossy().into_owned();
+        channel.inner.lock().await.storage_dir.clone_from(&storage);
+        let entries = vec![fake_entry("movie-1", "/media/movie.mp4", 3_600_000)];
+        let videos = Arc::new(video_infos(&entries));
+        let first = channel.ensure_playout(&storage, &entries, &videos, false, 0, &[]).await.expect("item on air");
+
+        tokio::time::advance(IDLE_RELEASE_AFTER / 2).await;
+        channel.release_idle().await;
+        assert!(channel.inner.lock().await.playout.is_some(), "still inside the idle time");
+
+        let viewer = TvViewer { last_seen: tokio::time::Instant::now(), hls_joined: true, pending_ts: 0 };
+        channel.inner.lock().await.viewers.insert("viewer-s1".to_string(), viewer);
+        tokio::time::advance(IDLE_RELEASE_AFTER).await;
+        channel.release_idle().await;
+        assert!(channel.inner.lock().await.playout.is_some(), "a viewer keeps the schedule");
+
+        channel.inner.lock().await.viewers.clear();
+        channel.release_idle().await;
+        {
+            let inner = channel.inner.lock().await;
+            assert!(inner.playout.is_none());
+            assert!(inner.shared_videos.read().unwrap().is_empty());
+            assert_eq!(inner.shared_schedule.read().unwrap().collections.len(), 0);
+        }
+
+        let resumed = channel.ensure_playout(&storage, &entries, &videos, false, 0, &[]).await.expect("item on air");
+        assert_eq!((&resumed.0, resumed.2), (&first.0, first.2), "the stored playout goes on");
+        assert_ne!(channel.inner.lock().await.shared_schedule.read().unwrap().collections.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]

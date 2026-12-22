@@ -8,9 +8,9 @@
 
 use super::{
     model::{
-        album_child, album_id3, artist_entry, artist_id3, dir_child, track_child_view, AlbumInfo, Annotations,
-        ArtistInfo, ArtistInfo2, ArtistsId3, Child, Directory, Genre, Index, IndexId3, Indexes, MusicFolder,
-        ScanStatus, User,
+        add_track_tags, album_child, album_id3, artist_entry, artist_id3, dir_child, track_child_view,
+        track_child_view_untagged, AlbumInfo, Annotations, ArtistInfo, ArtistInfo2, ArtistsId3, Child, Directory,
+        Genre, Index, IndexId3, Indexes, MusicFolder, ScanStatus, User,
     },
     response::{SubsonicError, SubsonicResult},
     user::{album_annotations, artist_annotations, id_annotations, track_annotations},
@@ -245,7 +245,7 @@ fn dir_directory(
         dir.track_ids
             .iter()
             .filter_map(|id| req.index.tracks().get(*id))
-            .map(|t| track_child_view(&req.view, t, Some(&track_annotations(data, t)))),
+            .map(|t| track_child_view_untagged(&req.view, t, Some(&track_annotations(data, t)))),
     );
     let ann = id_annotations(data, dir.id.as_ref());
     let mut directory = Directory {
@@ -264,7 +264,7 @@ fn dir_directory(
 
 pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    let directory = own_read(&req, |data| {
+    let mut directory = own_read(&req, |data| {
         if let Ok(dir) = req.require_visible_dir(id) {
             Ok(dir_directory(&req, dir, data))
         } else if let Ok(folder_id) = id.parse::<u32>() {
@@ -306,7 +306,7 @@ pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> 
                     .track_ids
                     .iter()
                     .filter_map(|track_id| req.index.tracks().get(*track_id))
-                    .map(|track| track_child_view(&req.view, track, Some(&track_annotations(data, track))))
+                    .map(|track| track_child_view_untagged(&req.view, track, Some(&track_annotations(data, track))))
                     .collect(),
             };
             ann.apply_directory(&mut directory);
@@ -316,6 +316,7 @@ pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> 
         }
     })
     .await??;
+    add_track_tags(req.view.index(), &mut directory.child).await;
     payload(DirectoryPayload { directory })
 }
 

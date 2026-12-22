@@ -10,8 +10,8 @@
 use super::{
     browsing::folder_filter,
     model::{
-        album_child, album_id3, artist_entry, artist_id3, iso_utc, track_child_view, AlbumId3, Annotations, Artist,
-        ArtistId3, Child,
+        add_track_tags, album_child, album_id3, artist_entry, artist_id3, iso_utc, track_child_view,
+        track_child_view_untagged, AlbumId3, Annotations, Artist, ArtistId3, Child,
     },
     response::{SubsonicError, SubsonicResult},
     SubsonicRequest,
@@ -852,14 +852,14 @@ pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
     let credited_in_folder: HashSet<usize> =
         folder_id.map_or_else(HashSet::new, |wanted| credited_artist_indices_in_folder(&req.view, &req.index, wanted));
-    let body = own_read(&req, |data| {
+    let mut body = own_read(&req, |data| {
         let mut artists = Vec::new();
         let mut albums = Vec::new();
         let mut songs = Vec::new();
         for (id, _) in starred_sorted(data) {
             if let Some(track) = req.view.track_by_id(&id) {
                 if folder_matches(track.music_folder_id, folder_id) {
-                    songs.push(track_child_view(&req.view, track, Some(&track_annotations(data, track))));
+                    songs.push(track_child_view_untagged(&req.view, track, Some(&track_annotations(data, track))));
                 }
             } else if let Some(album) = req.view.album_by_id(&id) {
                 if folder_id.is_none_or(|wanted| album.in_music_folder(wanted)) {
@@ -876,6 +876,7 @@ pub async fn get_starred(req: SubsonicRequest) -> SubsonicResult<Value> {
         StarredBody { artists, albums, songs }
     })
     .await?;
+    add_track_tags(req.view.index(), &mut body.songs).await;
     payload(StarredPayload { starred: body })
 }
 
@@ -898,14 +899,14 @@ pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
     let credited_in_folder: HashSet<usize> =
         folder_id.map_or_else(HashSet::new, |wanted| credited_artist_indices_in_folder(&req.view, &req.index, wanted));
-    let body = own_read(&req, |data| {
+    let mut body = own_read(&req, |data| {
         let mut artists = Vec::new();
         let mut albums = Vec::new();
         let mut songs = Vec::new();
         for (id, _) in starred_sorted(data) {
             if let Some(track) = req.view.track_by_id(&id) {
                 if folder_matches(track.music_folder_id, folder_id) {
-                    songs.push(track_child_view(&req.view, track, Some(&track_annotations(data, track))));
+                    songs.push(track_child_view_untagged(&req.view, track, Some(&track_annotations(data, track))));
                 }
             } else if let Some(album) = req.view.album_by_id(&id) {
                 if folder_id.is_none_or(|wanted| album.in_music_folder(wanted)) {
@@ -922,6 +923,7 @@ pub async fn get_starred2(req: SubsonicRequest) -> SubsonicResult<Value> {
         Starred2Body { artists, albums, songs }
     })
     .await?;
+    add_track_tags(req.view.index(), &mut body.songs).await;
     payload(Starred2Payload { starred2: body })
 }
 
@@ -1276,7 +1278,7 @@ fn queue_children(view: &MusicView, queue: &crate::api::model::QueueData, data: 
         .entries
         .iter()
         .filter_map(|entry| view.track_by_id(entry.track_id.as_str()))
-        .map(|track| track_child_view(view, track, Some(&track_annotations(data, track))))
+        .map(|track| track_child_view_untagged(view, track, Some(&track_annotations(data, track))))
         .collect()
 }
 
@@ -1339,7 +1341,7 @@ pub async fn save_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Va
 
 pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    let wire = own_read(&req, |data| {
+    let mut wire = own_read(&req, |data| {
         let queue = &data.play_queue;
         PlayQueueWire {
             current: queue
@@ -1358,12 +1360,13 @@ pub async fn get_play_queue(req: SubsonicRequest) -> SubsonicResult<Value> {
         }
     })
     .await?;
+    add_track_tags(req.view.index(), &mut wire.entries).await;
     payload(PlayQueuePayload { play_queue: wire })
 }
 
 pub async fn get_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    let wire = own_read(&req, |data| {
+    let mut wire = own_read(&req, |data| {
         let queue = &data.play_queue;
         let current_index = visible_current_index(&req.view, queue);
         PlayQueueByIndexWire {
@@ -1378,6 +1381,7 @@ pub async fn get_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Val
         }
     })
     .await?;
+    add_track_tags(req.view.index(), &mut wire.entries).await;
     payload(PlayQueueByIndexPayload { play_queue: wire })
 }
 
@@ -1405,13 +1409,13 @@ struct BookmarksBody {
 
 pub async fn get_bookmarks(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
-    let wires = own_read(&req, |data| {
+    let mut wires = own_read(&req, |data| {
         let mut bookmarks: Vec<(&String, &BookmarkData)> = data.bookmarks.iter().collect();
         bookmarks.sort_by(|a, b| a.1.created_ms.cmp(&b.1.created_ms).then_with(|| a.0.cmp(b.0)));
         let mut wires = Vec::new();
         for (id, bookmark) in bookmarks {
             let Some(track) = req.view.track_by_id(id.as_str()) else { continue };
-            let mut entry = track_child_view(&req.view, track, Some(&track_annotations(data, track)));
+            let mut entry = track_child_view_untagged(&req.view, track, Some(&track_annotations(data, track)));
             entry.bookmark_position = Some(bookmark.position_ms);
             wires.push(BookmarkWire {
                 entry,
@@ -1425,6 +1429,8 @@ pub async fn get_bookmarks(req: SubsonicRequest) -> SubsonicResult<Value> {
         wires
     })
     .await?;
+    let entries: Vec<&mut Child> = wires.iter_mut().map(|wire| &mut wire.entry).collect();
+    add_track_tags(req.view.index(), entries).await;
     payload(BookmarksPayload { bookmarks: BookmarksBody { bookmarks: wires } })
 }
 

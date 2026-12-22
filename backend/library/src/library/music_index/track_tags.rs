@@ -21,7 +21,7 @@ const FILE_PREFIX: &str = "track_tags-";
 #[derive(Debug)]
 pub(super) enum TrackTagStore {
     Memory(BTreeMap<u32, MusicTrackTags>),
-    File(TrackTagFile),
+    File(Box<TrackTagFile>),
 }
 
 impl Default for TrackTagStore {
@@ -96,7 +96,7 @@ impl TrackTagStore {
             tags.iter().map(|(position, tags)| (*position, tags.clone())),
         )?;
         file.query = Some(Mutex::new(BPlusTreeQuery::try_new(&file.path)?));
-        Ok(Some(Self::File(file)))
+        Ok(Some(Self::File(Box::new(file))))
     }
 }
 
@@ -114,7 +114,10 @@ fn sweep(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::MusicTrackTags, TrackTagStore};
+    use super::{
+        super::{MusicReplayGain, MusicTrackTags},
+        TrackTagStore,
+    };
     use std::{collections::BTreeMap, sync::Arc};
 
     fn store() -> TrackTagStore {
@@ -122,8 +125,12 @@ mod tests {
             title_sort: Some(Arc::from("Song, The")),
             isrc: vec![Arc::from("USRC1234567")],
             bpm: Some(128),
+            mb_track_id: Some(Arc::from("track-id")),
+            mb_recording_id: Some(Arc::from("recording-id")),
+            replay_gain: Some(MusicReplayGain { track_gain: Some(-6.5), ..MusicReplayGain::default() }),
+            comment: Some(Arc::from("live")),
+            lyrics_entry: Some(Arc::from("entry-id")),
             lyrics_path: Some(Arc::from("/music/song.lrc")),
-            ..MusicTrackTags::default()
         };
         TrackTagStore::Memory(BTreeMap::from([(7, tags)]))
     }
@@ -141,6 +148,17 @@ mod tests {
         assert_eq!(paged.get(8), MusicTrackTags::default());
         drop(paged);
         assert_eq!(file_count(dir.path()), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn older_snapshot_reads_on_after_a_newer_one_replaced_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = store().page_out(dir.path()).unwrap().expect("tags to move");
+        let newer = store().page_out(dir.path()).unwrap().expect("tags to move");
+        assert_eq!(older.get(7).bpm, Some(128));
+        drop(older);
+        assert_eq!(newer.get(7).bpm, Some(128));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use super::subsonic::{
     browsing::{user_album_list_page, UserAlbumList},
     lyrics::{embedded_lyrics, sidecar_lrc},
     media,
-    model::{album_id3, artist_id3, track_child_view},
+    model::{album_id3, artist_id3, track_child_view_untagged},
     params::SubsonicParams,
     response::{SubsonicError, SubsonicErrorCode},
     user::{
@@ -589,7 +589,7 @@ fn captured_position_version(captured: &Arc<std::sync::Mutex<Option<u64>>>) -> O
 /// Track DTO from the shared Subsonic conversion, so album labels,
 /// genre, artist and cover follow the view exactly like `/rest`.
 fn track_dto(view: &MusicView, data: &UserStateData, track: &MusicTrack, ctx: &CoverCtx) -> MusicTrackDto {
-    let child = track_child_view(view, track, Some(&track_annotations(data, track)));
+    let child = track_child_view_untagged(view, track, Some(&track_annotations(data, track)));
     let cover_url = ctx.url_for(child.cover_art.as_deref());
     MusicTrackDto {
         id: child.id,

@@ -25,6 +25,7 @@
 - The music index needs less memory. Embedded lyrics and rarely used tags (sort title, MusicBrainz ids, ISRC,
   ReplayGain, BPM, comment) are read from disk when a client asks for them. The view of a target shares unchanged
   albums, artists and folders with the index and unloads after five idle minutes.
+- Idle TV channels release their schedule and video facts after five minutes and resume the stored schedule.
 - Idle TV catalog snapshots now expire after their TTL, and idle radio stations release their playout and
   runtime after the idle stop; the next watch or listen reloads them.
 - TS TV viewers start further behind the live edge, so playback no longer stalls between encoder chunks.

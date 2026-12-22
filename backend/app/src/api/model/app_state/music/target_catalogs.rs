@@ -367,6 +367,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn set_finds_every_id_and_nothing_between_them() {
+        assert!(!TargetMusicSet::default().contains(""));
+        let ids = ["tr-a", "tr-ab", "tr-b", "tr-c", "tr-c"];
+        let set = TargetMusicSet::new(ids.map(str::to_string));
+        assert_eq!(set.track_ids().collect::<Vec<_>>(), ["tr-a", "tr-ab", "tr-b", "tr-c"]);
+        assert!(ids.iter().all(|id| set.contains(id)));
+        assert!(["", "tr-", "tr-aa", "tr-bb", "tr-d"].iter().all(|id| !set.contains(id)));
+    }
+
     #[tokio::test]
     async fn a_failed_read_is_not_cached_under_the_file_stamp() {
         use std::os::unix::fs::PermissionsExt;

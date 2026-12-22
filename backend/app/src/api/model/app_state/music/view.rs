@@ -937,13 +937,18 @@ impl MusicViewCache {
             .count()
     }
 
-    /// Unloads the views nobody asked for lately.
+    /// Unloads the views nobody asked for lately. An unloaded entry
+    /// goes as soon as its index was replaced.
     fn unload_idle(&self) {
-        for cached in self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values_mut() {
+        let mut idle = Vec::new();
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|_, cached| {
             if cached.last_used.elapsed() >= VIEW_IDLE_UNLOAD_AFTER {
-                cached.view = None;
+                idle.extend(cached.view.take());
             }
-        }
+            cached.view.is_some() || cached.index.strong_count() > 0
+        });
+        // Freeing a view can free its index, so it happens outside the lock.
+        drop(idle);
     }
 
     /// Drops one target's cached view and its build-lock entry.
@@ -985,27 +990,31 @@ impl MusicViewCache {
     /// serves the catalog it loaded. A late build whose pair is
     /// older in both dimensions keeps the newer cached view and
     /// its revision. Returns the view the caller serves.
-    fn insert_view(
-        &self,
-        target: &str,
-        index: &Arc<MusicIndex>,
-        set: Arc<TargetMusicSet>,
-        view: Arc<MusicView>,
-    ) -> Arc<MusicView> {
+    fn insert_view(&self, target: &str, view: Arc<MusicView>) -> Arc<MusicView> {
+        let (index, set) = (&view.index, &view.visible);
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = entries.get(target) {
+        if let Some(existing) = entries.get_mut(target) {
+            if let Some(same) = existing.view.as_ref().filter(|_| existing.is_for(index, set)) {
+                return Arc::clone(same);
+            }
             let index_newer_or_equal = existing.index_built_at_ms >= index.built_at_ms();
             let set_newer_or_equal = existing.set.stamp_ms() >= set.stamp_ms();
             let pair_newer =
                 existing.index_built_at_ms > index.built_at_ms() || existing.set.stamp_ms() > set.stamp_ms();
             if index_newer_or_equal && set_newer_or_equal && pair_newer {
-                return existing.view.clone().unwrap_or(view);
+                if let Some(newer) = &existing.view {
+                    return Arc::clone(newer);
+                }
+                // This older view answers now with a later revision than
+                // the unloaded newer pair has, so that one moves on.
+                existing.revision_ms = self.next_revision(index, set);
+                return view;
             }
         }
         let cached = CachedView {
             index: Arc::downgrade(index),
             index_built_at_ms: index.built_at_ms(),
-            set,
+            set: Arc::clone(set),
             revision_ms: view.last_modified_ms(),
             view: Some(Arc::clone(&view)),
             last_used: Instant::now(),
@@ -1053,8 +1062,7 @@ impl MusicViewCache {
             return view;
         }
         let revision = self.revision_for(target, &index, &set);
-        let view = MusicView::build_with_revision(Arc::clone(&index), Arc::clone(&set), revision);
-        self.insert_view(target, &index, set, view)
+        self.insert_view(target, MusicView::build_with_revision(index, set, revision))
     }
 
     /// The view for one target without blocking an async worker:
@@ -1092,10 +1100,10 @@ impl MusicViewCache {
                         log::warn!(
                             "Music view build for target '{target}' failed on a blocking thread, rebuilding inline: {err}"
                         );
-                        MusicView::build_with_revision(Arc::clone(&stored_index), Arc::clone(&stored_set), revision)
+                        MusicView::build_with_revision(stored_index, stored_set, revision)
                     }
                 };
-                self.insert_view(target, &stored_index, stored_set, built)
+                self.insert_view(target, built)
             }
         };
         // The guard is released; prune the lock entry when no
@@ -1276,6 +1284,35 @@ mod tests {
         assert!(view.albums.0.iter().all(|entry| matches!(entry, super::ViewEntry::Shared)));
         assert!(view.artists.0.iter().all(|entry| matches!(entry, super::ViewEntry::Shared)));
         assert!(view.dirs.0.iter().all(|entry| matches!(entry, super::ViewEntry::Shared)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_older_view_never_moves_the_revision_back() {
+        let index = fixture_index();
+        let older = Arc::new(TargetMusicSet::new_stamped([track_id(&index, "One")], 1000));
+        let newer = Arc::new(TargetMusicSet::new_stamped([track_id(&index, "Two")], 2000));
+        let cache = MusicViewCache::new();
+        let _ = cache.get_or_build("main", Arc::clone(&index), Arc::clone(&newer));
+        tokio::time::advance(super::VIEW_IDLE_UNLOAD_AFTER).await;
+        cache.unload_idle();
+
+        let late = cache.get_or_build("main", Arc::clone(&index), older);
+        assert!(late.track_visible(&track_id(&index, "One")));
+        let current = cache.get_or_build("main", Arc::clone(&index), newer);
+        assert!(current.track_visible(&track_id(&index, "Two")));
+        assert!(current.last_modified_ms() > late.last_modified_ms());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unloaded_view_of_a_replaced_index_leaves_the_cache() {
+        let index = fixture_index();
+        let set = Arc::new(TargetMusicSet::new([track_id(&index, "One")]));
+        let cache = MusicViewCache::new();
+        let _ = cache.get_or_build("main", index, set);
+        tokio::time::advance(super::VIEW_IDLE_UNLOAD_AFTER).await;
+        cache.unload_idle();
+        cache.unload_idle();
+        assert!(cache.entries.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
