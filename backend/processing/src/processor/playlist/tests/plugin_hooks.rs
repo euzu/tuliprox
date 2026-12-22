@@ -331,6 +331,7 @@ async fn finalize<P: PluginHost>(
         shared_chnos,
         &mut PluginRunReport::default(),
         None,
+        None,
     )
     .await
     .expect("no plugin aborts")

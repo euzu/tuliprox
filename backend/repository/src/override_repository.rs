@@ -221,9 +221,22 @@ pub type PreRenameHook = Arc<
         + Sync,
 >;
 
+/// Per-path async locks shared by the file repositories of this crate.
+#[derive(Default)]
+pub(crate) struct PerPathLocks {
+    locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl PerPathLocks {
+    pub(crate) fn lock_for(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock();
+        locks.entry(path.to_path_buf()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+}
+
 pub struct OverrideRepository {
     dir: PathBuf,
-    locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    locks: PerPathLocks,
     #[cfg(test)]
     pub(crate) pre_rename_hook: Mutex<Option<PreRenameHook>>,
     #[cfg(test)]
@@ -234,7 +247,7 @@ impl OverrideRepository {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            locks: Mutex::new(HashMap::new()),
+            locks: PerPathLocks::default(),
             #[cfg(test)]
             pre_rename_hook: Mutex::new(None),
             #[cfg(test)]
@@ -251,10 +264,7 @@ impl OverrideRepository {
     /// Returns [`OverrideNameError`] if encoding the scope name fails.
     pub fn file_path(&self, scope: &OverrideScope) -> Result<PathBuf, OverrideNameError> { scope.file_path(&self.dir) }
 
-    fn get_file_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.locks.lock();
-        locks.entry(path.to_path_buf()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-    }
+    fn get_file_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> { self.locks.lock_for(path) }
 
     #[cfg(test)]
     pub fn set_pre_rename_hook<F, Fut>(&self, hook: F)
@@ -603,15 +613,20 @@ fn validate_scope_patches(scope: &OverrideScope, patches: &[OverridePatchItem]) 
     Ok(())
 }
 
-async fn read_current_file(path: &Path) -> Result<(Option<Vec<u8>>, OverrideRevision), OverrideWriteError> {
+/// Reads a repository file with its content revision; a missing file reads as empty.
+pub(crate) async fn read_current_file_bytes(path: &Path) -> std::io::Result<(Option<Vec<u8>>, OverrideRevision)> {
     match tokio::fs::read(path).await {
         Ok(b) => {
             let rev = OverrideRevision::from_bytes(&b);
             Ok((Some(b), rev))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((None, OverrideRevision::empty())),
-        Err(err) => Err(OverrideWriteError::Io(err)),
+        Err(err) => Err(err),
     }
+}
+
+async fn read_current_file(path: &Path) -> Result<(Option<Vec<u8>>, OverrideRevision), OverrideWriteError> {
+    read_current_file_bytes(path).await.map_err(OverrideWriteError::Io)
 }
 
 fn parse_existing_or_default(
@@ -707,7 +722,7 @@ fn serialize_working_file(working_file: &WorkingFile) -> Result<String, Override
     }
 }
 
-async fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) async fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let f = tokio::fs::File::open(dir).await?;

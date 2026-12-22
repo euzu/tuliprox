@@ -282,6 +282,7 @@ impl Publication {
             library_empty: tuliprox_repository::LibraryEmptyPublication::None,
             analytics_input: TargetAnalyticsInput::default(),
             overrides: Arc::clone(&self.overrides),
+            channel_order: None,
         };
         let (result, errors, _) = tokio::time::timeout(
             Duration::from_secs(5),

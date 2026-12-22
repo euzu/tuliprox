@@ -1,11 +1,14 @@
+use crate::processor::playlist::overrides::ChannelOrderSet;
 use shared::{
     foundation::ValueProvider,
-    model::{PlaylistGroup, PluginSortKeys, SortOrder, SortTarget},
+    model::{
+        OverrideItemKind, PlaylistGroup, PlaylistItemHeader, PlaylistItemType, PluginSortKeys, SortOrder, SortTarget,
+    },
     utils::natural_cmp,
 };
-use std::{cmp::Ordering, sync::Arc};
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 use tuliprox_core::{
-    model::{ConfigSortRule, ConfigTarget},
+    model::{override_key_for, ConfigSortRule, ConfigTarget, OverrideKey},
     utils::normalized_source_ordinal,
 };
 
@@ -327,11 +330,13 @@ fn planned_first_channel<'a>(group: &'a PlaylistGroup, indices: &[usize]) -> Opt
 /// `plugin_keys` is the `sort-key` decision, prepared by the async caller: one
 /// key per channel, in the view's current order (groups, then channels). The
 /// channels of each group are stable-sorted by key after the rules; a key list
-/// of the wrong length is ignored.
+/// of the wrong length is ignored. The saved channel order is applied last,
+/// after the group order is fixed, so it never moves a whole group.
 pub(in crate::processor) fn calculate_sort_plan(
     target: &ConfigTarget,
     groups: &[PlaylistGroup],
     plugin_keys: Option<&PluginSortKeys>,
+    channel_order: Option<&ChannelOrderSet>,
 ) -> SortPlan {
     let (rules, match_as_ascii) =
         target.sort.as_ref().map_or((&[][..], false), |sort| (sort.rules.as_slice(), sort.match_as_ascii));
@@ -398,7 +403,62 @@ pub(in crate::processor) fn calculate_sort_plan(
         });
     }
 
+    let channel_indices = apply_channel_order(groups, channel_indices, channel_order);
+
     SortPlan { group_indices, channel_indices }
+}
+
+/// An episode takes the saved place of its show, so both have the same key in the views that list episodes.
+fn follows_show(header: &PlaylistItemHeader) -> bool {
+    matches!(header.item_type, PlaylistItemType::Series | PlaylistItemType::LocalSeries)
+        && !header.parent_code.is_empty()
+}
+
+/// Stable-sorts each group's planned channel order by the saved ranks, as the last step of the
+/// plan. Ranked channels come first in saved order; unlisted channels keep their planned order
+/// behind them. A key that two channels of the group share gets no rank, like an ambiguous
+/// override key. Identity uses the frozen input id and URL, so target rewrites cannot lose it.
+fn apply_channel_order(
+    groups: &[PlaylistGroup],
+    mut channel_indices: Vec<Vec<usize>>,
+    channel_order: Option<&ChannelOrderSet>,
+) -> Vec<Vec<usize>> {
+    let Some(order) = channel_order else {
+        return channel_indices;
+    };
+    let aliases = order.aliases();
+    for (group, indices) in groups.iter().zip(&mut channel_indices) {
+        let Some(ranks) = order.ranks_for(group.xtream_cluster, &group.title) else {
+            continue;
+        };
+        let mut keys: Vec<Option<(&str, OverrideKey)>> = Vec::with_capacity(group.channels.len());
+        for item in &group.channels {
+            let header = &item.header;
+            let parent = aliases.parent_of(&header.input_name).unwrap_or(&header.input_name);
+            let key = if follows_show(header) {
+                Some(OverrideKey::new(OverrideItemKind::Series, header.parent_code.as_ref()))
+            } else {
+                let frozen_id = header.get_input_stream_id().unwrap_or_else(|| Arc::clone(&header.id));
+                let url: &str = if header.input_url.is_empty() { &header.url } else { &header.input_url };
+                override_key_for(&frozen_id, url, &header.input_name, header.item_type, aliases)
+            };
+            keys.push(key.map(|key| (parent, key)));
+        }
+        let mut counts: HashMap<&(&str, OverrideKey), usize> = HashMap::new();
+        for (key, item) in keys.iter().zip(&group.channels) {
+            if let Some(key) = key {
+                *counts.entry(key).or_insert(0) += usize::from(!follows_show(&item.header));
+            }
+        }
+        let rank_of = |key: &(&str, OverrideKey)| {
+            let unique = counts.get(key).is_some_and(|count| *count <= 1);
+            unique.then(|| ranks.get(key.0)?.get(&key.1).copied()).flatten()
+        };
+        let channel_ranks: Vec<u32> =
+            keys.iter().map(|key| key.as_ref().and_then(rank_of).unwrap_or(u32::MAX)).collect();
+        indices.sort_by_key(|index| channel_ranks.get(*index).copied().unwrap_or(u32::MAX));
+    }
+    channel_indices
 }
 
 /// Stable-sort each group's planned channel order by the plugin's keys.
@@ -436,8 +496,9 @@ pub(in crate::processor) fn sort_playlist(
     target: &ConfigTarget,
     playlist: &mut [PlaylistGroup],
     plugin_keys: Option<&PluginSortKeys>,
+    channel_order: Option<&ChannelOrderSet>,
 ) -> bool {
-    let plan = calculate_sort_plan(target, playlist, plugin_keys);
+    let plan = calculate_sort_plan(target, playlist, plugin_keys, channel_order);
     if let Err(error) = apply_sort_plan(playlist, &plan) {
         log::error!("{error}");
         return false;

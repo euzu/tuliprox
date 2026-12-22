@@ -56,6 +56,7 @@ mod epg_channel_candidate_tests;
 mod tests;
 
 mod analytics;
+mod channel_order;
 mod content;
 mod epg;
 pub(in crate::api::endpoints) mod epg_inspect;
@@ -96,6 +97,7 @@ pub(in crate::api) use self::update::imdb_update_result_to_response;
 use self::update::read_playlist_update_input_status;
 use self::{
     analytics::{playlist_analytics, playlist_analytics_catchup_without_epg_csv, playlist_analytics_unmapped_csv},
+    channel_order::{playlist_channel_order, playlist_channel_order_save},
     content::{playlist_content, playlist_episode_item, playlist_series_info},
     epg::playlist_epg,
     epg_inspect::{get_target_epg_channel, query_target_epg_channels},

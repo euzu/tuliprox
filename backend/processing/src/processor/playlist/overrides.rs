@@ -1,7 +1,8 @@
 use crate::fetched_playlist::FetchedPlaylist;
 use parking_lot::Mutex;
 use shared::model::{
-    InputOverrideSections, ItemOverride, OverrideItemKind, PlaylistEntry, PlaylistGroup, PlaylistItem, UUIDType,
+    dedupe_channel_entries, ChannelOrderFileDto, InputOverrideSections, ItemOverride, OverrideItemKind, PlaylistEntry,
+    PlaylistGroup, PlaylistItem, UUIDType, XtreamCluster,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -303,6 +304,68 @@ impl TargetOverrideSet {
             skipped_files,
             ambiguous_keys: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+}
+
+/// Per parent input, the saved rank of each channel key of one group.
+type RanksByParent = HashMap<Arc<str>, HashMap<OverrideKey, u32>>;
+
+/// Saved channel ranks of one target: per cluster and group title, per parent input, the rank
+/// of each channel key. Loaded beside the overrides for one target update and dropped with the
+/// prepared target; targets without a saved order carry `None` instead.
+#[derive(Debug)]
+pub(crate) struct ChannelOrderSet {
+    ranks: HashMap<XtreamCluster, HashMap<Arc<str>, RanksByParent>>,
+    aliases: Arc<InputAliasMap>,
+}
+
+impl ChannelOrderSet {
+    pub(crate) async fn load_for_target(
+        app_config: &AppConfig,
+        target_name: &str,
+        aliases: Arc<InputAliasMap>,
+    ) -> Option<Arc<Self>> {
+        let paths = app_config.paths.load();
+        let override_dir = tuliprox_core::utils::resolve_override_dir(&paths.config_path);
+        let repo = tuliprox_repository::ChannelOrderRepository::new(override_dir);
+        let file = repo.load_validated(target_name).await?;
+        Self::from_file(&file, aliases)
+    }
+
+    /// Builds the rank maps of a loaded file. The first of duplicate entries in a group wins.
+    #[must_use]
+    pub(crate) fn from_file(file: &ChannelOrderFileDto, aliases: Arc<InputAliasMap>) -> Option<Arc<Self>> {
+        let mut ranks: HashMap<XtreamCluster, HashMap<Arc<str>, RanksByParent>> = HashMap::new();
+        for group in &file.groups {
+            let cluster = XtreamCluster::from(group.cluster);
+            let by_parent = ranks.entry(cluster).or_default().entry(Arc::from(group.group.as_str())).or_default();
+            for (rank, entry) in dedupe_channel_entries(&group.channels).iter().enumerate() {
+                if entry.input.trim().is_empty() || entry.id.is_empty() {
+                    continue;
+                }
+                let key = OverrideKey::new(entry.kind, entry.id.as_str());
+                let rank = u32::try_from(rank).unwrap_or(u32::MAX);
+                // An input can have become an alias since the order was saved.
+                let parent = aliases.parent_of(&entry.input).unwrap_or(&entry.input);
+                by_parent.entry(Arc::from(parent)).or_default().entry(key).or_insert(rank);
+            }
+        }
+        for by_group in ranks.values_mut() {
+            by_group.retain(|_, by_parent| !by_parent.is_empty());
+        }
+        ranks.retain(|_, by_group| !by_group.is_empty());
+        if ranks.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self { ranks, aliases }))
+    }
+
+    #[must_use]
+    pub(crate) fn aliases(&self) -> &InputAliasMap { &self.aliases }
+
+    #[must_use]
+    pub(crate) fn ranks_for(&self, cluster: XtreamCluster, group: &Arc<str>) -> Option<&RanksByParent> {
+        self.ranks.get(&cluster).and_then(|by_group| by_group.get(group.as_ref()))
     }
 }
 

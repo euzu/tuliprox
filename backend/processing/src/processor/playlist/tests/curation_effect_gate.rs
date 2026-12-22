@@ -255,6 +255,7 @@ async fn assert_curation_preserves_empty_mixed_output_guard(canonical: Option<sh
         library_empty: tuliprox_repository::LibraryEmptyPublication::None,
         analytics_input: TargetAnalyticsInput::default(),
         overrides: Arc::new(TargetOverrideSet::empty(None)),
+        channel_order: None,
     };
 
     let (result, errors, _) = finalize_prepared_target(Arc::new(context), prepared).await;
@@ -350,6 +351,7 @@ async fn complete_empty_curation_publishes_empty_watch_group_state() {
         library_empty: tuliprox_repository::LibraryEmptyPublication::None,
         analytics_input: TargetAnalyticsInput::default(),
         overrides: Arc::new(TargetOverrideSet::empty(None)),
+        channel_order: None,
     };
     let (result, errors, _) = finalize_prepared_target(Arc::new(context), prepared).await;
     server.await.expect("Trakt server should finish");

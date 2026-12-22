@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Saved channel order per group and target.** The Playlist Explorer API can store the order of the channels of one
+  group (`GET`/`PUT /api/v1/playlist/channel_order`, `playlist.read`/`playlist.write`). The order lives in
+  `overrides/channel_order/<target>.yml` next to the override files, keyed by parent input, kind and stable override
+  id, so provider renames keep their place. It is applied as the last step of sorting, after the group order, in the
+  base and the Xtream view alike; unlisted channels keep the order the sort rules produced. Saving keeps entries of
+  channels that are missing from the current playlist behind the entry they followed before, a concurrent change
+  answers `409`, duplicate entries `422`, and an unreadable file is logged and ignored for one update instead of
+  failing it. See [Playlist Item Overrides](docs/src/configuration/playlist-overrides.md#125-group-order) and
+  [source.yml sort](docs/src/configuration/source.md#325-sort).
+
 - **Music user state memory.** Per-user Subsonic state now unloads after five idle minutes (a sweep checks every
   60 seconds, flushing changed records first, and the next access reloads from disk), playlists store one header
   record plus one record per entry so edits and disk listings touch only headers and changed entries, the disk

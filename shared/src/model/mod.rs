@@ -8,6 +8,7 @@ mod connection_denied;
 mod custom_video_stream_type;
 pub mod failover_group;
 
+mod channel_order;
 mod epg;
 mod epg_grid;
 mod epg_request;
@@ -99,8 +100,8 @@ mod xtream;
 pub mod xtream_const;
 
 pub use self::{
-    active_user_connection_change::*, auth::*, auth_audit::*, bulk_ops::*, cluster_flags::*, config::*,
-    connection_denied::*, custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, event::*,
+    active_user_connection_change::*, auth::*, auth_audit::*, bulk_ops::*, channel_order::*, cluster_flags::*,
+    config::*, connection_denied::*, custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, event::*,
     failover_group::*, input_refresh_policy::*, input_update_action::*, ip_check::*, item_field::*, jobs::*,
     joinable_stream::*, library_request::*, log::*, maintenance::*, mapping::*, media_properties::*, messaging::*,
     metadata_queue::*, metadata_update_failure::*, music::*, notification::*, notification_dead_letter::*,

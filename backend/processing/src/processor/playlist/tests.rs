@@ -184,6 +184,8 @@ mod curation_selection;
 
 mod filter_rename;
 
+mod channel_order;
+
 mod group_order;
 
 mod imdb_ratings;
