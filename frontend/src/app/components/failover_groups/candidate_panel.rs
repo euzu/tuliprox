@@ -3,7 +3,7 @@
 use super::{
     dialogs::NameDialog,
     draft::{holds_dynamically, is_blocking_dynamic_holder, random_id_suffix, DraftOp, GroupRef},
-    group_list::{find_group, group_ref_of, GroupRow, RowState},
+    group_list::{group_ref_of, GroupRow, RowState},
     navigation::{
         focus_search_seed, merge_pinned_candidates, resolve_focus_lookup, take_channel_focus, ChannelPreselect,
         FocusLookupOutcome, NumberedChannel,
@@ -20,10 +20,14 @@ use crate::{
     services::FailoverService,
 };
 use shared::model::{
-    CandidateDto, CandidatePageDto, ChannelMemberRefDto, FailoverCandidateFilter, FailoverGroupListDto,
-    MemberSelectorDto, SearchRequest, SelectorReportDto, TargetFailoverOverridesDto,
+    AutoGroupOverrideDto, CandidateDto, CandidatePageDto, ChannelMemberRefDto, FailoverCandidateFilter,
+    FailoverGroupListDto, FailoverGroupOrigin, MemberSelectorDto, SearchRequest, SelectorReportDto,
+    TargetFailoverOverridesDto,
 };
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
@@ -59,11 +63,23 @@ pub fn membership_of(preview: Option<&FailoverGroupListDto>, draft: &TargetFailo
             push(member, reference.clone(), group.name.clone());
         }
     }
+    // Reversed, so the first entry wins when a key is listed twice.
+    let auto_names: HashMap<&str, &str> = preview
+        .into_iter()
+        .flat_map(|preview| &preview.groups)
+        .rev()
+        .filter(|group| group.origin != FailoverGroupOrigin::Manual)
+        .map(|group| (group.key.as_str(), group.name.as_str()))
+        .collect();
+    let auto_overrides: HashMap<&str, &AutoGroupOverrideDto> =
+        draft.auto_overrides.iter().rev().map(|entry| (entry.auto_key.as_str(), entry)).collect();
+    let manual_ids: HashSet<&str> = draft.groups.iter().map(|group| group.id.as_str()).collect();
+    let excluded: HashSet<&ChannelMemberRefDto> = draft.excluded.iter().collect();
     for entry in draft.auto_overrides.iter().filter(|entry| !entry.disabled && !entry.add.is_empty()) {
         let reference = GroupRef::Auto(entry.auto_key.clone());
-        let name = preview
-            .and_then(|preview| find_group(preview, &reference))
-            .map(|group| group.name.clone())
+        let name = auto_names
+            .get(entry.auto_key.as_str())
+            .map(|name| (*name).to_string())
             .or_else(|| entry.name.clone())
             .unwrap_or_else(|| entry.auto_key.clone());
         for member in &entry.add {
@@ -73,9 +89,9 @@ pub fn membership_of(preview: Option<&FailoverGroupListDto>, draft: &TargetFailo
     for group in preview.into_iter().flat_map(|preview| &preview.groups) {
         let reference = group_ref_of(group);
         let auto_override = match &reference {
-            GroupRef::Auto(key) => draft.auto_overrides.iter().find(|entry| entry.auto_key == *key),
+            GroupRef::Auto(key) => auto_overrides.get(key.as_str()).copied(),
             GroupRef::Manual(id) => {
-                if !draft.groups.iter().any(|entry| entry.id == *id) {
+                if !manual_ids.contains(id.as_str()) {
                     continue;
                 }
                 None
@@ -87,7 +103,7 @@ pub fn membership_of(preview: Option<&FailoverGroupListDto>, draft: &TargetFailo
         for member in &group.members {
             if auto_override.is_some_and(|entry| entry.remove.contains(&member.member_ref))
                 || (auto_override.is_none_or(|entry| !entry.add.contains(&member.member_ref))
-                    && draft.excluded.contains(&member.member_ref))
+                    && excluded.contains(&member.member_ref))
             {
                 continue;
             }

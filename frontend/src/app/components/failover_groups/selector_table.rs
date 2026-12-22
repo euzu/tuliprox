@@ -205,6 +205,7 @@ pub enum RuleAction {
     Up,
     Down,
     First,
+    Last,
     Remove,
 }
 
@@ -226,6 +227,11 @@ pub fn rule_action_op(group_id: &str, len: usize, index: usize, action: RuleActi
         RuleAction::First => {
             (index > 0).then(|| DraftOp::ReorderSelectors { group: group_id.to_string(), from: index, to: 0 })
         }
+        RuleAction::Last => (index + 1 < len).then(|| DraftOp::ReorderSelectors {
+            group: group_id.to_string(),
+            from: index,
+            to: len - 1,
+        }),
         RuleAction::Remove => Some(DraftOp::RemoveSelector { group: group_id.to_string(), index }),
     }
 }
@@ -343,6 +349,13 @@ pub fn SelectorTable(props: &SelectorTableProps) -> Html {
                                         false,
                                     ));
                                 }
+                                if index + 1 < total {
+                                    opts.push(DropDownOption::new(
+                                        "last",
+                                        html! { translate.t("LABEL.FAILOVER_GROUPS_MOVE_LAST") },
+                                        false,
+                                    ));
+                                }
                                 opts.push(DropDownOption::new(
                                     "remove",
                                     html! { translate.t("LABEL.FAILOVER_GROUPS_REMOVE_RULE") },
@@ -357,6 +370,7 @@ pub fn SelectorTable(props: &SelectorTableProps) -> Html {
                                             Some("up") => RuleAction::Up,
                                             Some("down") => RuleAction::Down,
                                             Some("first") => RuleAction::First,
+                                            Some("last") => RuleAction::Last,
                                             Some("remove") => RuleAction::Remove,
                                             _ => return,
                                         };

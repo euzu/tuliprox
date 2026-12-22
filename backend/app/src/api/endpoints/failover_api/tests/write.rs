@@ -235,6 +235,108 @@ async fn order_only_save_hot_applies() {
     assert_eq!(data.meta.overrides_etag.as_deref(), saved.etag.as_deref());
 }
 
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Two published members in the order p1, p2.
+fn published_env() -> WriteEnv {
+    let env = write_env();
+    let applied = pinned_zdf(&[("p1", "1"), ("p2", "1")]);
+    env.seed(vec![applied.clone()]);
+    let meta = FailoverGroupMeta {
+        overrides_etag: env.snapshot_etag(TARGET).map(Arc::from),
+        applied_overrides: Some(applied),
+        ..FailoverGroupMeta::default()
+    };
+    publish(&env.env, &persisted_groups(), &meta);
+    env
+}
+
+/// Holds the lock a playlist update of the target holds while it publishes.
+async fn hold_publication(env: &WriteEnv) -> tuliprox_core::utils::FileWriteGuard {
+    let file = tuliprox_repository::get_target_id_mapping_file(&env.env.storage);
+    env.env.state.app_config.file_locks.write_lock(&file).await
+}
+
+/// Saves a reordered section during a publication and returns its etag.
+async fn save_order_while_locked(env: &WriteEnv, order: &[(&str, &str)]) -> Option<String> {
+    let etag = env.snapshot_etag(TARGET);
+    let body = save_body(etag.as_deref(), pinned_zdf(order));
+    let router = env.router();
+    let save = call(&router, "PUT", "/failover/overrides?target=Main", Some(body));
+    let (status, body) = tokio::time::timeout(WAIT, save).await.expect("the save must not wait");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let saved: FailoverGroupSaveResultDto = parse(&body);
+    assert!(!saved.hot_applied);
+    saved.etag
+}
+
+async fn expect_change(events: &mut broadcast::Receiver<EventMessage>) {
+    match tokio::time::timeout(WAIT, events.recv()).await.expect("change event") {
+        Ok(EventMessage::FailoverOverridesChanged { targets }) => assert_eq!(targets, vec![TARGET.to_string()]),
+        other => panic!("expected the overrides event, got {other:?}"),
+    }
+}
+
+fn stored_order(env: &WriteEnv) -> (Vec<u32>, Option<String>) {
+    let data = FailoverGroupStore::load_target_data(&env.env.storage, 0).unwrap();
+    let zdf = data.groups.get(&VirtualId::new(1000)).unwrap();
+    let order = zdf.members.iter().map(|member| member.member_vid.0).collect();
+    (order, data.meta.overrides_etag.as_deref().map(str::to_string))
+}
+
+#[tokio::test]
+async fn save_during_a_playlist_update_answers_early_and_applies_afterwards() {
+    let env = published_env();
+    let publication = hold_publication(&env).await;
+    let mut events = env.events();
+
+    let saved = save_order_while_locked(&env, &[("p2", "1"), ("p1", "1")]).await;
+    expect_change(&mut events).await;
+
+    drop(publication);
+    expect_change(&mut events).await;
+    assert_eq!(stored_order(&env), (vec![1002, 1001], saved));
+}
+
+#[tokio::test]
+async fn only_the_last_of_two_waiting_saves_is_applied() {
+    let env = published_env();
+    let publication = hold_publication(&env).await;
+    let mut events = env.events();
+
+    save_order_while_locked(&env, &[("p2", "1"), ("p1", "1")]).await;
+    let mut last = pinned_zdf(&[("p1", "1"), ("p2", "1")]);
+    last.auto_overrides[0].policy = Some(shared::model::FailoverGroupPolicy::Priority);
+    let body = save_body(env.snapshot_etag(TARGET).as_deref(), last);
+    let (status, body) = call(&env.router(), "PUT", "/failover/overrides?target=Main", Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = parse::<FailoverGroupSaveResultDto>(&body).etag;
+    expect_change(&mut events).await;
+    expect_change(&mut events).await;
+
+    drop(publication);
+    expect_change(&mut events).await;
+    assert_eq!(stored_order(&env), (vec![1001, 1002], last));
+    assert_eq!(events.try_recv().unwrap_err(), broadcast::error::TryRecvError::Empty);
+}
+
+#[tokio::test]
+async fn removed_section_is_not_applied_by_a_waiting_save() {
+    let env = published_env();
+    let applied = env.snapshot_etag(TARGET);
+    let publication = hold_publication(&env).await;
+
+    let saved = save_order_while_locked(&env, &[("p2", "1"), ("p1", "1")]).await.unwrap();
+    let uri = format!("/failover/overrides?target=Main&expected_etag={saved}");
+    let (status, _) = call(&env.router(), "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    drop(publication);
+
+    // The lock is fair: once it is free again after the waiting save, that save is through.
+    drop(tokio::time::timeout(WAIT, hold_publication(&env)).await.expect("lock"));
+    assert_eq!(stored_order(&env), (vec![1001, 1002], applied));
+}
+
 #[tokio::test]
 async fn structural_save_is_not_hot_applied() {
     let env = write_env();

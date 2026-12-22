@@ -541,9 +541,10 @@ contacted while you edit.
   current value; **Reset to automatic** for edited automatic groups; **Dissolve group** for automatic groups and
   **Delete group** for manual groups.
 - **Member table.** Members in their effective order. Reorder by drag and drop or with the row actions *Move up*,
-  *Move down*, *Move to first place*, *Move to…* another group, *Remove from group* and *Exclude*. When the group's
-  order comes from member selectors, the member table cannot be reordered and channels found by a selector can only
-  be excluded; edit the rules instead. The columns show
+  *Move down*, *Move to first place*, *Move to last place*, *Move to…* another group, *Remove from group* and
+  *Exclude*. When the group's order comes from member selectors, the member table cannot be reordered and channels
+  found by a selector can only be excluded; edit the rules instead. A small clock icon at the title marks a member
+  that offers catch-up. The columns show
   input, title, resolution, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
   the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. They are loaded
   from in-memory data for the selected group only. A paused member offers *Re-enable* in the row actions, which
@@ -579,7 +580,7 @@ Every action changes a draft of the target's section. Nothing is written before 
 
 | Action                          | Automatic group                             | Manual group                          |
 | :------------------------------ | :------------------------------------------ | :------------------------------------ |
-| Reorder, move to first place    | `order`                                     | order of `members`                    |
+| Reorder, first/last place       | `order`                                     | order of `members`                    |
 | Add a channel                   | `add`                                       | appended to `members`                 |
 | Remove a channel                | `remove`                                    | removed from `members`                |
 | Move a channel to another group | remove from the first, add to the second    | same                                  |

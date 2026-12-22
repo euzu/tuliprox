@@ -267,17 +267,25 @@ enum Outcome {
 /// publication. The section that produced the store is the one recorded in its metadata; without it
 /// nothing can be compared and the change is refused. On success the metadata records `next`, so the
 /// following decision diffs against it, groups whose first member changed without pinned metadata are
-/// listed in `display_stale_groups`, and the failover group cache generation is bumped. Returns `false`
+/// listed in `display_stale_groups`, and the failover group cache generation is bumped. A section that was
+/// replaced or removed while this call waited for the lock is not applied anymore. Returns `false`
 /// when the change needs a playlist update or anything failed (logged).
 pub async fn try_hot_apply(app_state: &AppState, target: &str, next: &TargetOverridesEntry) -> bool {
-    let Some((_, groups_config)) = enabled_failover_target(app_state, target) else {
-        return false;
-    };
-    let Some(target_path) = get_target_storage_path(&app_state.app_config.config.load(), target) else {
+    let storage_path = || get_target_storage_path(&app_state.app_config.config.load(), target);
+    let Some(target_path) = storage_path() else {
         return false;
     };
 
     let _target_lock = app_state.app_config.file_locks.write_lock(&get_target_id_mapping_file(&target_path)).await;
+    // A playlist update can hold the lock for minutes, the configuration may be another one by now.
+    let is_current =
+        app_state.app_config.failover.load().sections.get(target).is_some_and(|current| current.etag == next.etag);
+    if !is_current || storage_path().as_ref() != Some(&target_path) {
+        return false;
+    }
+    let Some((_, groups_config)) = enabled_failover_target(app_state, target) else {
+        return false;
+    };
     let section = next.overrides.clone();
     let etag = Arc::clone(&next.etag);
     let outcome = tokio::task::spawn_blocking(move || -> std::io::Result<Outcome> {
