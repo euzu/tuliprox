@@ -1,4 +1,4 @@
-use super::{tmdb_ids_compatible, StreamProperties};
+use super::{known_tmdb_id, tmdb_ids_compatible, StreamProperties};
 use crate::{
     model::{PlaylistEntry, XtreamVideoInfo},
     utils::{
@@ -157,7 +157,6 @@ impl VideoStreamProperties {
         if self.tmdb_rating.is_none() && self.tmdb.is_some() && self.tmdb == other.tmdb {
             self.tmdb_rating = other.tmdb_rating;
         }
-        self.fill_genre_from(other);
     }
 
     /// Genre of the movie, `None` when it is missing or blank.
@@ -167,7 +166,8 @@ impl VideoStreamProperties {
     }
 
     /// Takes the genre of `other` when this record has none and both can be the same movie. Missing details stay
-    /// missing: their presence means that the provider info was read.
+    /// missing: their presence means that the provider info was read. `other` must come from the store that this
+    /// record goes to, because a mapping can set the genre of a target item.
     pub fn fill_genre_from(&mut self, other: &Self) {
         if self.filled_genre().is_some() || !tmdb_ids_compatible(self.tmdb, other.tmdb) {
             return;
@@ -198,7 +198,7 @@ impl VideoStreamProperties {
             rating_5based: None, // from PlaylistItem
             stream_type: Some("movie".intern()),
             trailer: info.info.youtube_trailer.clone(),
-            tmdb: info.info.tmdb_id.parse::<u32>().ok(),
+            tmdb: known_tmdb_id(info.info.tmdb_id.parse::<u32>().ok()),
             is_adult: 0, // from PlaylistItem
             details: Some(VideoStreamDetailProperties {
                 kinopoisk_url: info.info.kinopoisk_url.clone(),

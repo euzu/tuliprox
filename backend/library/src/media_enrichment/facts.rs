@@ -86,8 +86,8 @@ impl SuppliedMediaFacts {
         self
     }
 
-    pub fn with_genre(mut self, genres: Option<Vec<String>>) -> Self {
-        self.genre = join_genre_names(genres.as_deref());
+    pub fn with_genre(mut self, genres: Option<&[String]>) -> Self {
+        self.genre = join_genre_names(genres);
         self
     }
 
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn missing_fact_patch_fills_genre_when_missing_or_blank_and_never_overwrites() {
         let supplied = SuppliedMediaFacts::new(MediaItemKind::Movie, Some(603), None, None, None)
-            .with_genre(Some(vec!["Science Fiction".to_string(), "Action".to_string()]));
+            .with_genre(Some(&["Science Fiction".to_string(), "Action".to_string()]));
 
         let missing = build_missing_fact_patch(&MediaItemFacts::movie(Some(603), None, None, None), &supplied);
         assert_eq!(missing.genre.as_deref(), Some("Science Fiction, Action"));
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn missing_fact_patch_keeps_genre_only_for_the_same_tmdb_id() {
         let supplied = SuppliedMediaFacts::new(MediaItemKind::Movie, Some(603), None, None, None)
-            .with_genre(Some(vec!["Action".to_string()]));
+            .with_genre(Some(&["Action".to_string()]));
 
         let same = build_missing_fact_patch(&MediaItemFacts::movie(Some(603), None, None, None), &supplied);
         assert_eq!(same.genre.as_deref(), Some("Action"));
@@ -308,12 +308,12 @@ mod tests {
     #[test]
     fn supplied_genre_trims_drops_empty_names_and_is_none_when_nothing_is_left() {
         let joined = SuppliedMediaFacts::new(MediaItemKind::Series, Some(1396), None, None, None)
-            .with_genre(Some(vec![" Drama ".to_string(), "".to_string(), "  ".to_string(), "Crime".to_string()]));
+            .with_genre(Some(&[" Drama ", "", "  ", "Crime"].map(str::to_string)));
         assert_eq!(joined.genre.as_deref(), Some("Drama, Crime"));
 
-        for empty in [None, Some(vec![]), Some(vec!["".to_string(), " ".to_string()])] {
-            let supplied =
-                SuppliedMediaFacts::new(MediaItemKind::Series, Some(1396), None, None, None).with_genre(empty);
+        for empty in [None, Some(vec![]), Some(vec![String::new(), " ".to_string()])] {
+            let supplied = SuppliedMediaFacts::new(MediaItemKind::Series, Some(1396), None, None, None)
+                .with_genre(empty.as_deref());
             assert_eq!(supplied.genre, None);
         }
     }

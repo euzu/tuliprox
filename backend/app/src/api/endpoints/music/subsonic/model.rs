@@ -614,8 +614,9 @@ fn apply_track_tags(child: &mut Child, tags: MusicTrackTags) {
     child.comment = tags.comment.map(|value| value.to_string());
 }
 
-/// Entries tagged between two yields, because the tags are read from disk.
-const TAG_READ_BATCH: usize = 256;
+/// Entries tagged between two yields. A read takes some ten microseconds, so
+/// a batch holds the worker for about a millisecond.
+const TAG_READ_BATCH: usize = 32;
 
 /// Adds the tags to the songs of an answer that was built under the
 /// user state lock. Entries that are no songs stay as they are.

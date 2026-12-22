@@ -3,7 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Whether two records can describe the same title: a genre belongs to the `TMDB` id that supplied it.
-fn tmdb_ids_compatible(a: Option<u32>, b: Option<u32>) -> bool { a.is_none() || b.is_none() || a == b }
+fn tmdb_ids_compatible(a: Option<u32>, b: Option<u32>) -> bool {
+    let (a, b) = (known_tmdb_id(a), known_tmdb_id(b));
+    a.is_none() || b.is_none() || a == b
+}
+
+/// The `TMDB` id without the `0` that some providers send for a missing one.
+#[must_use]
+pub fn known_tmdb_id(id: Option<u32>) -> Option<u32> { id.filter(|id| *id > 0) }
 
 /// Archive availability and duration of a live channel.
 ///

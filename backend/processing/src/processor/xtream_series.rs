@@ -187,6 +187,7 @@ pub(crate) fn apply_resolved_series_properties(pli: &mut PlaylistItem, updated_p
     let mut in_memory_props = updated_props.clone();
     if let Some(StreamProperties::Series(current)) = pli.header.additional_properties.as_ref() {
         in_memory_props.copy_imdb_fields_from(current);
+        in_memory_props.fill_genre_from(current);
     }
     pli.header.additional_properties = Some(StreamProperties::Series(Box::new(in_memory_props)));
 }
@@ -707,6 +708,7 @@ fn merge_existing_series_facts(target: &mut SeriesStreamProperties, prev: &Serie
         target.tmdb = prev.tmdb;
     }
     target.copy_imdb_fields_from(prev);
+    target.fill_genre_from(prev);
     if target.release_date.as_deref().is_none_or(str::is_empty)
         && prev.release_date.as_deref().is_some_and(|d| !d.is_empty())
     {
@@ -900,7 +902,8 @@ pub async fn update_series_metadata<P: PluginHost>(
     let missing_tmdb_rating = properties.tmdb_rating.is_none();
     let missing_genre = properties.filled_genre().is_none();
 
-    if missing_fact_policy.should_resolve_missing_facts(missing_tmdb, missing_date, missing_tmdb_rating, missing_genre)
+    if missing_fact_policy
+        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
         && has_title_candidate
     {
         // Try extracting year locally first
@@ -918,12 +921,9 @@ pub async fn update_series_metadata<P: PluginHost>(
         }
 
         let still_missing_date = properties.release_date.is_none();
-        if missing_fact_policy.should_try_tmdb_supplier(
-            missing_tmdb,
-            still_missing_date,
-            missing_tmdb_rating,
-            missing_genre,
-        ) {
+        if missing_fact_policy
+            .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
+        {
             let config = app_config.config.load();
             let library_config = config.library.as_ref();
             let metadata_update_config = config.metadata_update.as_ref();

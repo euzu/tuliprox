@@ -114,6 +114,7 @@ pub(crate) fn apply_resolved_vod_properties(pli: &mut PlaylistItem, updated_prop
     let mut in_memory_props = updated_props.clone();
     if let Some(StreamProperties::Video(current)) = pli.header.additional_properties.as_ref() {
         in_memory_props.copy_imdb_fields_from(current);
+        in_memory_props.fill_genre_from(current);
         if in_memory_props.year.is_none() {
             in_memory_props.year = current.year;
         }
@@ -173,7 +174,11 @@ fn video_properties_from_provider_info(
 ) -> Result<VideoStreamProperties, serde_json::Error> {
     let info = serde_json::from_str::<XtreamVideoInfo>(content)?;
     Ok(if let Some(existing) = existing_item {
-        VideoStreamProperties::from_info(&info, existing)
+        let mut props = VideoStreamProperties::from_info(&info, existing);
+        if let Some(StreamProperties::Video(stored)) = existing.additional_properties.as_ref() {
+            props.fill_genre_from(stored);
+        }
+        props
     } else {
         VideoStreamProperties::from_info_without_existing(&info)
     })
@@ -788,7 +793,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
     let missing_tmdb_rating = properties.tmdb_rating.is_none();
     let missing_genre = properties.filled_genre().is_none();
 
-    if missing_fact_policy.should_resolve_missing_facts(missing_tmdb, missing_date, missing_tmdb_rating, missing_genre)
+    if missing_fact_policy
+        .should_resolve_missing_facts(missing_tmdb || missing_date || missing_genre, missing_tmdb_rating)
     {
         // Try local parsing first
         if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
@@ -813,12 +819,9 @@ pub async fn update_vod_metadata<P: PluginHost>(
         // Re-check missing date after local parse
         let still_missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
 
-        if missing_fact_policy.should_try_tmdb_supplier(
-            missing_tmdb,
-            still_missing_date,
-            missing_tmdb_rating,
-            missing_genre,
-        ) {
+        if missing_fact_policy
+            .should_try_tmdb_supplier(missing_tmdb || still_missing_date || missing_genre, missing_tmdb_rating)
+        {
             let config = app_config.config.load();
             let library_config = config.library.as_ref();
             let metadata_update_config = config.metadata_update.as_ref();

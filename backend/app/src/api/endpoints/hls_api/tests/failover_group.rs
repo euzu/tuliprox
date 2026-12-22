@@ -859,10 +859,9 @@ async fn hls_entry_refused_by_maintenance_records_the_channel() {
 
     let writer = env.app_state.connection_manager.history_writer().load_full().expect("history writer enabled");
     let records = writer.get_current_batch().await.expect("history batch");
-    let refused = records
-        .iter()
-        .find(|record| record.event_type == StreamHistoryEventType::MaintenanceRejected)
-        .expect("refusal record");
+    let mut refusals = records.iter().filter(|record| record.event_type == StreamHistoryEventType::MaintenanceRejected);
+    let refused = refusals.next().expect("refusal record");
+    assert!(refusals.next().is_none(), "one refusal, one record");
     assert_eq!(refused.title.as_deref(), Some(channel.title.as_ref()));
     assert_eq!(refused.group.as_deref(), Some(channel.group.as_ref()));
     assert_eq!(refused.virtual_id, Some(env.plain_vid));

@@ -9,10 +9,10 @@ pub fn supplied_facts_from_metadata(metadata: &MediaMetadata) -> SuppliedMediaFa
     let imdb_id = metadata.imdb_id().and_then(parse_imdb_id);
     let from_tmdb = *metadata.source() == MetadataSource::Tmdb;
     let tmdb_rating = from_tmdb.then(|| metadata.rating()).flatten();
-    let genres = from_tmdb.then(|| metadata.genres().cloned()).flatten();
+    let genres = from_tmdb.then(|| metadata.genres()).flatten();
     SuppliedMediaFacts::new(kind, metadata.tmdb_id(), imdb_id, None, metadata.year())
         .with_tmdb_rating(tmdb_rating)
-        .with_genre(genres)
+        .with_genre(genres.map(Vec::as_slice))
 }
 
 #[cfg(test)]
@@ -135,7 +135,7 @@ mod tests {
             assert_eq!(supplied_facts_from_metadata(&meta).genre, None);
         }
 
-        for genres in [None, Some(vec![]), Some(vec!["".to_string(), " ".to_string()])] {
+        for genres in [None, Some(vec![]), Some(vec![String::new(), " ".to_string()])] {
             let meta = MediaMetadata::Series(SeriesMetadata {
                 tmdb_id: Some(1396),
                 genres,

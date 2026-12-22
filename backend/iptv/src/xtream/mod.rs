@@ -125,7 +125,7 @@ pub async fn get_xtream_stream_info(
                         match parse_provider_vod_info(&content) {
                             Ok(info) => {
                                 // parse downloaded info into StreamProperties
-                                let video_stream_props = VideoStreamProperties::from_info(&info, pli);
+                                let mut video_stream_props = VideoStreamProperties::from_info(&info, pli);
 
                                 // persist input info
                                 if let Err(err) = persist_input_vod_info(
@@ -142,6 +142,9 @@ pub async fn get_xtream_stream_info(
                                 }
 
                                 // update target playlist
+                                if let Some(StreamProperties::Video(current)) = pli.additional_properties.as_ref() {
+                                    video_stream_props.fill_genre_from(current);
+                                }
                                 let mut vod_pli = pli.clone();
                                 vod_pli.additional_properties =
                                     Some(StreamProperties::Video(Box::new(video_stream_props)));

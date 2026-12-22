@@ -1442,12 +1442,15 @@ impl TvChannel {
         let Ok(_gate) = self.handoff_gate.try_lock() else { return };
         let runtime = {
             let mut inner = self.inner.lock().await;
+            // The idle time starts when the last viewer is gone.
+            if !inner.viewers.is_empty() || !inner.ts_holders.is_empty() {
+                inner.last_used = tokio::time::Instant::now();
+                return;
+            }
             if inner.last_used.elapsed() < IDLE_RELEASE_AFTER
                 || inner.stopped
                 || inner.storage_dir.is_empty()
                 || inner.channel.idle == TvIdle::KeepRunning
-                || !inner.viewers.is_empty()
-                || !inner.ts_holders.is_empty()
             {
                 return;
             }
@@ -3142,18 +3145,18 @@ impl TvRegistry {
         futures::future::join_all(removed.iter().map(|channel| channel.remove_playout_file(&storage_dir))).await;
         let mut channels = self.channels.lock().await;
         for (id, (input_name, config, directories)) in desired {
-            match channels.get(&id) {
-                Some(existing) => {
-                    let existing = Arc::clone(existing);
-                    drop(channels);
-                    existing.apply_config(config).await;
-                    existing.note_directories(&directories).await;
-                    existing.note_storage_dir(&storage_dir).await;
-                    channels = self.channels.lock().await;
-                }
-                None => {
-                    channels.insert(id.clone(), Arc::new(TvChannel::new(id, input_name, config, directories)));
-                }
+            if let Some(existing) = channels.get(&id) {
+                let existing = Arc::clone(existing);
+                drop(channels);
+                existing.apply_config(config).await;
+                existing.note_directories(&directories).await;
+                existing.note_storage_dir(&storage_dir).await;
+                channels = self.channels.lock().await;
+            } else {
+                let channel = TvChannel::new(id.clone(), input_name, config, directories);
+                // Without its root a playout is never marked as saved.
+                channel.note_storage_dir(&storage_dir).await;
+                channels.insert(id, Arc::new(channel));
             }
         }
     }
@@ -4315,6 +4318,9 @@ mod tests {
         assert!(channel.inner.lock().await.playout.is_some(), "a viewer keeps the schedule");
 
         channel.inner.lock().await.viewers.clear();
+        channel.release_idle().await;
+        assert!(channel.inner.lock().await.playout.is_some(), "the idle time starts after the last viewer");
+        tokio::time::advance(IDLE_RELEASE_AFTER).await;
         channel.release_idle().await;
         {
             let inner = channel.inner.lock().await;
@@ -5726,6 +5732,11 @@ mod tests {
         state.app_config.sources.store(sources_with(flood_channel()));
         state.tv.sync(&state).await;
         let channel = state.tv.channel("test-tv::Prime").await.expect("channel registered");
+        assert_eq!(
+            channel.inner.lock().await.storage_dir,
+            temp_a.path().to_string_lossy(),
+            "known from the first sync"
+        );
         let instances = FakeTvInstances::new(temp_a.path().join("fake-origin"), 2);
         channel.inner.lock().await.builder = Some(instances.builder());
         let target = TvPlaylistTarget {
