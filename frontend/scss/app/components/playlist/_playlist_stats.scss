@@ -421,6 +421,17 @@
     }
   }
 
+  &__hint {
+    margin-bottom: var(--margin-default);
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+  }
+
+  &__actions {
+    display: flex;
+    margin-top: var(--margin-default);
+  }
+
   &__export-btn {
     align-self: flex-start;
     display: inline-flex;

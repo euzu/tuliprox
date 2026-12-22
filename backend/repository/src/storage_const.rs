@@ -40,3 +40,4 @@ pub const TARGET_ANALYTICS_FILE: &str = "analytics.json";
 pub const TARGET_MUSIC_TRACKS_FILE: &str = "music_tracks.json";
 pub const TARGET_ANALYTICS_UNMAPPED_FILE: &str = "analytics_unmapped.csv";
 pub const TARGET_ANALYTICS_CATCHUP_WITHOUT_EPG_FILE: &str = "analytics_catchup_without_epg.csv";
+pub const TARGET_ANALYTICS_CATCHUP_LOSS_FILE: &str = "analytics_catchup_loss.csv";
