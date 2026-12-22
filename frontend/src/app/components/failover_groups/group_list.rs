@@ -11,7 +11,7 @@ use shared::model::{
     FailoverGroupDto, FailoverGroupListDto, FailoverGroupOrigin, FailoverOverrideDiagnosticsDto, SearchRequest,
     SelectorStatus, TargetFailoverOverridesDto,
 };
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 use yew::prelude::*;
 
 /// Whether a row stands for a working group.
@@ -97,18 +97,27 @@ pub fn group_ref_of(group: &FailoverGroupDto) -> GroupRef {
 
 /// The group of `list` that `group` points at.
 pub fn find_group<'a>(list: &'a FailoverGroupListDto, group: &GroupRef) -> Option<&'a FailoverGroupDto> {
-    list.groups.iter().find(|candidate| &group_ref_of(candidate) == group)
+    let (manual, key) = manual_and_key(group);
+    list.groups
+        .iter()
+        .find(|candidate| candidate.key == key && (candidate.origin == FailoverGroupOrigin::Manual) == manual)
 }
 
-fn has_selector_problem(diagnostics: &FailoverOverrideDiagnosticsDto, group: &GroupRef) -> bool {
-    let (manual, key) = match group {
+fn manual_and_key(group: &GroupRef) -> (bool, &str) {
+    match group {
         GroupRef::Manual(id) => (true, id.as_str()),
         GroupRef::Auto(key) => (false, key.as_str()),
-    };
+    }
+}
+
+/// Groups with a selector that is not resolved, as (manual, key).
+fn groups_with_selector_problem(diagnostics: &FailoverOverrideDiagnosticsDto) -> HashSet<(bool, &str)> {
     diagnostics
         .selector_reports
         .iter()
-        .any(|report| report.status != SelectorStatus::Resolved && report.manual == manual && report.group == key)
+        .filter(|report| report.status != SelectorStatus::Resolved)
+        .map(|report| (report.manual, report.group.as_str()))
+        .collect()
 }
 
 /// One row per resolved group, followed by the manual groups that could not be formed and the dissolved
@@ -116,12 +125,14 @@ fn has_selector_problem(diagnostics: &FailoverOverrideDiagnosticsDto, group: &Gr
 pub fn build_rows(preview: Option<&FailoverGroupListDto>, draft: &TargetFailoverOverridesDto) -> Vec<GroupRow> {
     let Some(preview) = preview else { return Vec::new() };
     let diagnostics = &preview.diagnostics;
+    let selector_problems = groups_with_selector_problem(diagnostics);
+    let display_stale: HashSet<_> = preview.display_stale.iter().collect();
     let mut rows: Vec<GroupRow> = preview
         .groups
         .iter()
         .map(|group| {
             let group_ref = group_ref_of(group);
-            let problem = !group.unresolved.is_empty() || has_selector_problem(diagnostics, &group_ref);
+            let problem = !group.unresolved.is_empty() || selector_problems.contains(&manual_and_key(&group_ref));
             GroupRow {
                 group: group_ref,
                 name: group.name.clone(),
@@ -129,7 +140,7 @@ pub fn build_rows(preview: Option<&FailoverGroupListDto>, draft: &TargetFailover
                 member_count: group.members.len(),
                 state: RowState::Active,
                 problem,
-                display_stale: preview.display_stale.contains(&group.key),
+                display_stale: display_stale.contains(&group.key),
             }
         })
         .collect();

@@ -24,10 +24,15 @@ use shared::model::{
     FailoverGroupConflictDto, FailoverGroupSaveResultDto, OperationRunAccepted, PlaylistUpdateRequestDto,
     ReassignOverridesRequestDto, ResetMemberCircuitRequestDto, SaveOverridesRequestDto,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::oneshot;
 use tuliprox_core::model::TargetOverridesEntry;
 use tuliprox_repository::{reassign_failover_section, write_failover_section, FailoverWriteError};
 use tuliprox_session::failover_group::member_key;
+
+/// How long a save waits for its changes to reach running groups. A playlist update of the target can hold
+/// them back for much longer; the changes then follow in the background.
+const HOT_APPLY_WAIT: Duration = Duration::from_secs(1);
 
 pub(super) fn write_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -81,7 +86,7 @@ async fn put_overrides(
 
 /// Writes the section (an empty one removes it) and hot applies it when only order or policy changed.
 async fn save_overrides(
-    state: &AppState,
+    state: &Arc<AppState>,
     target_name: &str,
     request: SaveOverridesRequestDto,
 ) -> ApiResult<FailoverGroupSaveResultDto> {
@@ -90,11 +95,25 @@ async fn save_overrides(
     let entry =
         write_failover_section(&state.app_config, &target.name, expected_etag.as_deref(), Some(overrides)).await?;
     let hot_applied = match &entry {
-        Some(entry) => try_hot_apply(state, &target.name, entry).await,
+        Some(entry) => hot_apply_saved(state, &target.name, entry).await,
         None => false,
     };
     notify_changed(state, vec![target.name.clone()]);
     Ok(save_result(entry.as_deref(), hot_applied))
+}
+
+/// Hot applies a saved section and answers whether that happened within [`HOT_APPLY_WAIT`]. Later success is
+/// announced like any other change.
+async fn hot_apply_saved(state: &Arc<AppState>, target: &str, entry: &Arc<TargetOverridesEntry>) -> bool {
+    let (done, outcome) = oneshot::channel();
+    let (state, target, entry) = (Arc::clone(state), target.to_string(), Arc::clone(entry));
+    tokio::spawn(async move {
+        let applied = try_hot_apply(&state, &target, &entry).await;
+        if done.send(applied).is_err() && applied {
+            notify_changed(&state, vec![target]);
+        }
+    });
+    matches!(tokio::time::timeout(HOT_APPLY_WAIT, outcome).await, Ok(Ok(true)))
 }
 
 async fn delete_overrides(State(state): State<Arc<AppState>>, Query(query): Query<DeleteQuery>) -> Response {

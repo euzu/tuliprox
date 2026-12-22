@@ -2695,7 +2695,7 @@
     "FAILOVER_GROUPS_HINT_REFRESH_PREVIEW": "Grupların önizlemesini mevcut taslaktan yeniden oluştur. Hiçbir şey yazılmaz.",
     "FAILOVER_GROUPS_HINT_UNDO": "Taslaktaki son değişikliği geri al.",
     "FAILOVER_GROUPS_HINT_DISCARD": "Kaydedilmemiş tüm değişiklikleri at ve kaydedilmiş duruma dön.",
-    "FAILOVER_GROUPS_HINT_SAVE": "Değişiklikleri failover dosyasına yaz. Sıra veya politika değişiklikleri hemen etkili olur, diğerleri Uygula'yı bekler.",
+    "FAILOVER_GROUPS_HINT_SAVE": "Değişiklikleri failover dosyasına yaz. Yalnızca sıra veya politika değiştiyse yeni yayınlar bunu hemen kullanır. Oynatma listesi kaydı (ad, logo, EPG) ve diğer tüm değişiklikler için oynatma listesi güncellemesi gerekir, bunu Uygula ile başlat.",
     "FAILOVER_GROUPS_HINT_SAVE_AND_APPLY": "Değişiklikleri kaydet ve çalma listesi güncellemesini başlat, böylece listede görünsünler.",
     "FAILOVER_GROUPS_HINT_APPLY": "Bir çalma listesi güncellemesi başlat (giriş önbelleği dikkate alınır), böylece kaydedilen değişiklikler listede görünsün.",
     "FAILOVER_GROUPS_UNDO": "Geri al",

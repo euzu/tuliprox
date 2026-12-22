@@ -2692,7 +2692,7 @@
     "FAILOVER_GROUPS_HINT_REFRESH_PREVIEW": "Reconstruye la vista previa de los grupos a partir del borrador actual. No se escribe nada.",
     "FAILOVER_GROUPS_HINT_UNDO": "Deshace el último cambio del borrador.",
     "FAILOVER_GROUPS_HINT_DISCARD": "Descarta todos los cambios sin guardar y vuelve al estado guardado.",
-    "FAILOVER_GROUPS_HINT_SAVE": "Escribe los cambios en el archivo de failover. Los cambios de orden o política se aplican al instante, el resto espera a Aplicar.",
+    "FAILOVER_GROUPS_HINT_SAVE": "Escribe los cambios en el archivo de failover. Si solo cambió el orden o la política, los streams nuevos lo usan al instante. La entrada de la lista (nombre, logo, EPG) y los demás cambios necesitan una actualización de la lista, que se inicia con Aplicar.",
     "FAILOVER_GROUPS_HINT_SAVE_AND_APPLY": "Guarda los cambios e inicia una actualización de la lista, para que aparezcan en ella.",
     "FAILOVER_GROUPS_HINT_APPLY": "Inicia una actualización de la lista (respeta la caché de entrada), para que los cambios guardados aparezcan en ella.",
     "FAILOVER_GROUPS_UNDO": "Deshacer",

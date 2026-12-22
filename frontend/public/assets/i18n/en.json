@@ -2703,7 +2703,7 @@
     "FAILOVER_GROUPS_HINT_REFRESH_PREVIEW": "Rebuild the preview of the groups from the current draft. Nothing is written.",
     "FAILOVER_GROUPS_HINT_UNDO": "Undo the last change of the draft.",
     "FAILOVER_GROUPS_HINT_DISCARD": "Throw away all unsaved changes and return to the saved state.",
-    "FAILOVER_GROUPS_HINT_SAVE": "Write the changes to the failover file. Changes to order or policy take effect at once, all others wait for Apply.",
+    "FAILOVER_GROUPS_HINT_SAVE": "Write the changes to the failover file. If only order or policy changed, new streams use it at once. The playlist entry (name, logo, EPG) and all other changes need a playlist update, start it with Apply.",
     "FAILOVER_GROUPS_HINT_SAVE_AND_APPLY": "Save the changes and start a playlist update, so they show up in the playlist.",
     "FAILOVER_GROUPS_HINT_APPLY": "Start a playlist update (it respects the input cache), so the saved changes show up in the playlist.",
     "FAILOVER_GROUPS_UNDO": "Undo",

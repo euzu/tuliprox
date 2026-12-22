@@ -2695,7 +2695,7 @@
     "FAILOVER_GROUPS_HINT_REFRESH_PREVIEW": "Vorschau der Gruppen aus dem aktuellen Entwurf neu aufbauen. Es wird nichts geschrieben.",
     "FAILOVER_GROUPS_HINT_UNDO": "Letzte Änderung des Entwurfs rückgängig machen.",
     "FAILOVER_GROUPS_HINT_DISCARD": "Alle ungespeicherten Änderungen verwerfen und zum gespeicherten Stand zurückkehren.",
-    "FAILOVER_GROUPS_HINT_SAVE": "Änderungen in die Failover-Datei schreiben. Änderungen an Reihenfolge oder Richtlinie wirken sofort, alle anderen warten auf Anwenden.",
+    "FAILOVER_GROUPS_HINT_SAVE": "Änderungen in die Failover-Datei schreiben. Wurden nur Reihenfolge oder Richtlinie geändert, gilt das sofort für neue Streams. Der Playlist-Eintrag (Name, Logo, EPG) und alle anderen Änderungen brauchen ein Playlist-Update, das du mit Anwenden startest.",
     "FAILOVER_GROUPS_HINT_SAVE_AND_APPLY": "Änderungen speichern und ein Playlist-Update starten, damit sie in der Playlist erscheinen.",
     "FAILOVER_GROUPS_HINT_APPLY": "Ein Playlist-Update starten (der Input-Cache wird beachtet), damit die gespeicherten Änderungen in der Playlist erscheinen.",
     "FAILOVER_GROUPS_UNDO": "Rückgängig",
