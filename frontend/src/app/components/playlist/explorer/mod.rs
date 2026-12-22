@@ -958,6 +958,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let channel_order_dirty = channel_order_dirty.clone();
         let dialog = dialog.clone();
         let translate = translate.clone();
+        let latest_generation = latest_generation.clone();
         Callback::from(move |action: Callback<()>| {
             if !*channel_order_dirty.borrow() {
                 action.emit(());
@@ -965,8 +966,13 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             }
             let dialog = dialog.clone();
             let title = translate.t("MESSAGES.PLAYLIST_EXPLORER.CHANNEL_ORDER_DISCARD_CONFIRM");
+            let latest_generation = latest_generation.clone();
+            let asked_for = latest_generation.borrow().clone();
             spawn_local(async move {
-                if dialog.confirm(&title).await == DialogResult::Ok {
+                // The answer can come after another source or target was loaded.
+                if dialog.confirm(&title).await == DialogResult::Ok
+                    && asked_for.matches_source(&latest_generation.borrow())
+                {
                     action.emit(());
                 }
             });

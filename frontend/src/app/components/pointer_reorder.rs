@@ -845,6 +845,7 @@ pub fn use_pointer_reorder_with(
                 if let Some(drag) = ctrl.drag.as_mut() {
                     if let Some(rebased) = rebase_drag_original(&drag.id, &ids) {
                         drag.original = rebased;
+                        drag.block.retain(|id| ids.contains(id));
                         false
                     } else {
                         true
