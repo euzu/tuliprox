@@ -142,6 +142,12 @@ pub fn save_enabled(can_write: bool, dirty: bool, check: &CheckState, saving: bo
     can_write && dirty && !saving && !check.blocks_save()
 }
 
+/// Whether the shown text gets one check right away after load or file selection. A file edited by
+/// hand can be broken without an edit here; the check needs write permission.
+pub fn should_check_on_show(can_write: bool, text: &str, unreadable: bool) -> bool {
+    can_write && !text.trim().is_empty() && !unreadable
+}
+
 /// The file to show after a (re)load: the current one when it still exists, else the first.
 pub fn select_after_load<'a>(names: &[&'a str], current: Option<&'a str>) -> Option<&'a str> {
     current.filter(|name| names.contains(name)).or_else(|| names.first().copied())
@@ -163,8 +169,8 @@ pub fn text_for_disk(editor_text: &str, crlf: bool) -> String {
 mod tests {
     use super::{
         apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        save_enabled, save_still_current, select_after_load, text_for_disk, text_for_editor, update_saved_file,
-        CheckState, EditAction, ErrorPosition, SaveApply,
+        save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk, text_for_editor,
+        update_saved_file, CheckState, EditAction, ErrorPosition, SaveApply,
     };
     use shared::model::{MappingFileDto, MappingFileErrorDto};
 
@@ -315,6 +321,14 @@ mod tests {
         assert_eq!(select_after_load(&names, None), Some("a.yml"));
         assert_eq!(select_after_load(&[], Some("a.yml")), None);
         assert_eq!(select_after_load(&[], None), None);
+    }
+
+    #[test]
+    fn a_shown_file_with_text_is_checked_on_open() {
+        assert!(should_check_on_show(true, "mappings:", false));
+        assert!(!should_check_on_show(false, "mappings:", false), "the check needs write permission");
+        assert!(!should_check_on_show(true, "  \n\t", false), "a blank file is not checked");
+        assert!(!should_check_on_show(true, "mappings:", true), "an unreadable file is not checked");
     }
 
     #[test]

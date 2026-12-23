@@ -406,6 +406,17 @@ sources:
         assert_eq!(report.config.api.web_root, report.paths.config_path.clone() + "/home/web");
     }
 
+    #[tokio::test]
+    async fn runtime_config_report_still_fails_for_a_broken_mapping_file() {
+        let app_config = create_test_app_config().await;
+        let mapping_path =
+            app_config.paths.load().mapping_file_path.clone().expect("the startup load resolves a mapping file path");
+        tokio::fs::write(&mapping_path, "mappings:\n  mapping:\n    - id: \"sports\n").await.expect("mapping file");
+
+        let err = build_runtime_config_report(&app_config).await.expect_err("the report stays strict");
+        assert!(!err.to_string().is_empty(), "the report names the failure");
+    }
+
     #[test]
     fn runtime_config_report_redaction_masks_sensitive_fields_and_urls() {
         let mut value = serde_json::json!({

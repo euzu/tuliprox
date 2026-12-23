@@ -580,10 +580,37 @@ pub fn read_templates(
     })
 }
 
+/// The warning for a tolerated mapping failure. The error itself never enters the text: it can
+/// quote resolved file content, including env values.
+fn mapping_failure_warning(mapping_path: &str, stage: &str) -> String {
+    format!("Failed to {stage} mapping file {mapping_path}; continuing without mappings")
+}
+
 pub async fn read_app_config_dto(
     paths: &ConfigPaths,
     resolve_env: bool,
     include_computed: bool,
+) -> Result<AppConfigDto, TuliproxError> {
+    read_app_config_dto_inner(paths, resolve_env, include_computed, false).await
+}
+
+/// Like [`read_app_config_dto`], but a mapping file that cannot be read or prepared only logs
+/// one warning and answers without mappings. The config endpoint uses this so a hand-broken
+/// mapping file does not lock the Web UI; the Mappings page stays reachable to repair it.
+pub async fn read_app_config_dto_tolerant_mappings(
+    paths: &ConfigPaths,
+    resolve_env: bool,
+    include_computed: bool,
+) -> Result<AppConfigDto, TuliproxError> {
+    read_app_config_dto_inner(paths, resolve_env, include_computed, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn read_app_config_dto_inner(
+    paths: &ConfigPaths,
+    resolve_env: bool,
+    include_computed: bool,
+    tolerant_mappings: bool,
 ) -> Result<AppConfigDto, TuliproxError> {
     let config_file = paths.config_file_path.as_str();
     let sources_file = paths.sources_file_path.as_str();
@@ -596,21 +623,83 @@ pub async fn read_app_config_dto(
         resolve_template_and_mapping_paths(paths, config.template_path.as_deref(), config.mapping_path.as_deref());
 
     let mut sources = parse_sources_file_from_path(&PathBuf::from(sources_file), resolve_env).await?;
-    let mut mappings = read_mappings_file_unprepared(&effective_mapping_path, resolve_env)?.map(|(_, mapping)| mapping);
+    let mut mapping_warning_logged = false;
+    let mut warn_mapping_failure = |stage: &str| {
+        if !mapping_warning_logged {
+            warn!("{}", mapping_failure_warning(&effective_mapping_path, stage));
+            mapping_warning_logged = true;
+        }
+    };
+    let mut mappings_failed = false;
+    let mut mappings = match read_mappings_file_unprepared(&effective_mapping_path, resolve_env) {
+        Ok(mapping) => mapping.map(|(_, mapping)| mapping),
+        Err(_) if tolerant_mappings => {
+            warn_mapping_failure("read");
+            mappings_failed = true;
+            None
+        }
+        Err(err) => return Err(err),
+    };
 
-    let template_bundle = read_templates(
+    let template_bundle = match read_templates(
         Some(&effective_template_path),
         resolve_env,
         sources.templates.as_deref(),
         mappings.as_ref().and_then(|mapping| mapping.mappings.templates.as_deref()),
-    )?;
+    ) {
+        Ok(bundle) => bundle,
+        Err(err) if tolerant_mappings && mappings.is_some() => {
+            // The mapping templates may be the reason (duplicate or broken); retry without them.
+            // A template file error fails the retry too and stays an error.
+            match read_templates(Some(&effective_template_path), resolve_env, sources.templates.as_deref(), None) {
+                Ok(bundle) => {
+                    warn_mapping_failure("prepare");
+                    mappings_failed = true;
+                    mappings = None;
+                    bundle
+                }
+                Err(_) => return Err(err),
+            }
+        }
+        Err(err) if tolerant_mappings && mappings_failed && err.to_string().contains("Failed to load template") => {
+            // A template of the broken mapping file is missing; continue without the bundle.
+            PreparedTemplateBundle { definition: None, prepared: None, files_used: None }
+        }
+        Err(err) => return Err(err),
+    };
     let templates = template_bundle.definition;
     let prepared_templates = template_bundle.prepared;
 
     if resolve_env {
-        sources.prepare(include_computed, config.get_hdhr_device_overview().as_ref(), prepared_templates.as_deref())?;
+        let sources_before_prepare = (tolerant_mappings && mappings_failed).then(|| sources.clone());
+        match sources.prepare(
+            include_computed,
+            config.get_hdhr_device_overview().as_ref(),
+            prepared_templates.as_deref(),
+        ) {
+            Ok(()) => {}
+            Err(err) if tolerant_mappings && mappings_failed && err.to_string().contains("Failed to load template") => {
+                // Only a template of the broken mapping file is missing: hand back the
+                // sources unprepared instead of failing the whole read.
+                if let Some(unprepared) = sources_before_prepare {
+                    sources = unprepared;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        let mut mapping_prepare_failed = false;
         if let Some(mapping) = mappings.as_mut() {
-            mapping.mappings.prepare(prepared_templates.as_deref())?;
+            match mapping.mappings.prepare(prepared_templates.as_deref()) {
+                Ok(()) => {}
+                Err(_) if tolerant_mappings => {
+                    warn_mapping_failure("prepare");
+                    mapping_prepare_failed = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if mapping_prepare_failed {
+            mappings = None;
         }
     }
 
@@ -4250,6 +4339,123 @@ plans:
             .collect();
         names.sort();
         assert_eq!(names, ["file_group", "inline_group", "mapping_group"]);
+    }
+
+    const TOLERANT_READ_SOURCE_YAML: &str = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n";
+
+    const TOLERANT_READ_VALID_MAPPING: &str =
+        "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Group = \"Sports\"\n";
+
+    async fn tolerant_read_paths(config_dir: &Path, source_yaml: &str) -> (ConfigPaths, std::path::PathBuf) {
+        tokio::fs::create_dir_all(config_dir).await.expect("config dir");
+        tokio::fs::write(config_dir.join("config.yml"), "storage_dir: data\napi:\n  host: 127.0.0.1\n  port: 8901\n")
+            .await
+            .expect("config file");
+        tokio::fs::write(config_dir.join("source.yml"), source_yaml).await.expect("source file");
+        let mapping_path = config_dir.join("mapping.yml");
+        let paths = ConfigPaths {
+            home_path: config_dir.to_string_lossy().into_owned(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: String::new(),
+            config_file_path: config_dir.join("config.yml").to_string_lossy().into_owned(),
+            sources_file_path: config_dir.join("source.yml").to_string_lossy().into_owned(),
+            mapping_file_path: Some(mapping_path.to_string_lossy().into_owned()),
+            mapping_files_used: None,
+            template_file_path: Some(config_dir.join("template.yml").to_string_lossy().into_owned()),
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: config_dir.join("api-proxy.yml").to_string_lossy().into_owned(),
+            custom_stream_response_path: None,
+        };
+        (paths, mapping_path)
+    }
+
+    fn assert_tolerant_sources(sources: &shared::model::SourcesConfigDto) {
+        assert_eq!(sources.inputs[0].name.as_ref(), "demo");
+        assert_eq!(sources.sources[0].targets[0].name, "default");
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_returns_broken_mapping_files_without_mappings() {
+        let dir = tempdir().expect("temp dir");
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), TOLERANT_READ_SOURCE_YAML).await;
+        let broken_mapper =
+            "mappings:\n  mapping:\n    - id: broken\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Name =\n";
+        for bytes in [
+            "mappings:\n  mapping:\n    - id: \"sports\n".as_bytes().to_vec(),
+            broken_mapper.as_bytes().to_vec(),
+            vec![0xff, 0xfe, 0x00, 0x61],
+        ] {
+            tokio::fs::write(&mapping_path, &bytes).await.expect("mapping file");
+            let dto = super::read_app_config_dto_tolerant_mappings(&paths, true, false)
+                .await
+                .expect("a broken mapping file must not fail the tolerant read");
+            assert!(dto.mappings.is_none(), "mappings must be None for a broken mapping file");
+            assert_tolerant_sources(&dto.sources);
+        }
+        let strict = super::read_app_config_dto(&paths, true, false).await;
+        assert!(strict.is_err(), "the strict read must still fail for a broken mapping file");
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_keeps_a_valid_mapping_file() {
+        let dir = tempdir().expect("temp dir");
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), TOLERANT_READ_SOURCE_YAML).await;
+        tokio::fs::write(&mapping_path, TOLERANT_READ_VALID_MAPPING).await.expect("mapping file");
+        let dto = super::read_app_config_dto_tolerant_mappings(&paths, true, false).await.expect("valid read");
+        let mappings = dto.mappings.expect("a valid mapping file stays in the answer");
+        assert_eq!(mappings.mappings.mapping[0].id, "sports");
+        assert_tolerant_sources(&dto.sources);
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_returns_unprepared_sources_when_a_mapping_template_is_missing() {
+        let dir = tempdir().expect("temp dir");
+        let source_yaml = "templates:\n  - name: source_group\n    value: \"!mapping_group!\"\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \"!source_group!\"'\n        output:\n          - type: m3u\n";
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), source_yaml).await;
+        let valid_mapping =
+            "mappings:\n  templates:\n    - name: mapping_group\n      value: Docs\n  mapping:\n    - id: sports\n";
+        tokio::fs::write(&mapping_path, valid_mapping).await.expect("mapping file");
+        let dto = super::read_app_config_dto_tolerant_mappings(&paths, true, false).await.expect("valid read");
+        assert!(dto.mappings.is_some(), "a valid mapping file stays in the answer");
+        assert!(dto.templates.is_some(), "the mapping template stays in the answer");
+
+        let broken_mapping =
+            "mappings:\n  templates:\n    - name: mapping_group\n      value: Docs\n  mapping:\n    - id: \"sports\n";
+        tokio::fs::write(&mapping_path, broken_mapping).await.expect("mapping file");
+        let dto = super::read_app_config_dto_tolerant_mappings(&paths, true, false)
+            .await
+            .expect("a missing mapping template must not fail the tolerant read");
+        assert!(dto.mappings.is_none());
+        assert!(dto.templates.is_none(), "the template bundle falls back to none");
+        assert!(dto.sources.templates.is_none(), "the inline templates move to the bundle as usual");
+        assert_tolerant_sources(&dto.sources);
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_still_fails_for_a_broken_source_file() {
+        let dir = tempdir().expect("temp dir");
+        let broken_source = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [missing]\n    targets:\n      - name: default\n        output:\n          - type: m3u\n";
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), broken_source).await;
+        tokio::fs::write(&mapping_path, TOLERANT_READ_VALID_MAPPING).await.expect("mapping file");
+        let err = super::read_app_config_dto_tolerant_mappings(&paths, true, false)
+            .await
+            .expect_err("a broken source file must still fail");
+        assert!(err.to_string().contains("missing"), "the source error names the input: {err}");
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_still_fails_for_a_broken_template_file() {
+        let dir = tempdir().expect("temp dir");
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), TOLERANT_READ_SOURCE_YAML).await;
+        tokio::fs::write(&mapping_path, TOLERANT_READ_VALID_MAPPING).await.expect("mapping file");
+        tokio::fs::write(dir.path().join("template.yml"), "templates:\n  - name: \"broken\n")
+            .await
+            .expect("template file");
+        let err = super::read_app_config_dto_tolerant_mappings(&paths, true, false)
+            .await
+            .expect_err("a broken template file must still fail");
+        assert!(err.to_string().contains("template"), "the template error is named: {err}");
     }
 
     #[tokio::test]

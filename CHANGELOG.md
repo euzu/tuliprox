@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a broken mapping file no longer locks the Web UI. It loads without mappings, and **Settings > Mappings**
+  shows the error of the file at once.
 - **Recordings use failover groups.** A live recording of a group channel takes a free slot of another member when
   its planned input is full, and an MPEG-TS recording switches to the next member when its source ends, stalls or is
   too slow, instead of ending early. Limits for recordings and maintenance apply to every member. See

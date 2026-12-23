@@ -4,8 +4,8 @@
 use super::{
     logic::{
         apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        save_enabled, save_still_current, select_after_load, text_for_disk, text_for_editor, update_saved_file,
-        CheckState, EditAction, ErrorPosition,
+        save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk, text_for_editor,
+        update_saved_file, CheckState, EditAction, ErrorPosition,
     },
     text_editor::{CursorTarget, TextEditor},
 };
@@ -162,75 +162,6 @@ pub fn MappingsView() -> Html {
     let current_dirty = draft.as_ref().is_some_and(|draft| draft.dirty());
     use_unsaved_changes_guard(current_dirty);
 
-    // Load the files; only the newest request may apply, and unsaved text is never replaced.
-    {
-        let files = files.clone();
-        let draft = draft.clone();
-        let check = check.clone();
-        let conflict = conflict.clone();
-        let dismissed = dismissed_conflict.clone();
-        let hint = external_hint.clone();
-        let files_ref = files_ref.clone();
-        let draft_ref = draft_ref.clone();
-        let check_ref = check_ref.clone();
-        let conflict_ref = conflict_ref.clone();
-        let timer = check_timer.clone();
-        let latest_seq = latest_seq.clone();
-        let services = services.clone();
-        use_effect_with(*load_tick, move |_| {
-            let outdated = Rc::new(Cell::new(false));
-            let is_outdated = Rc::clone(&outdated);
-            spawn_local(async move {
-                match MappingFilesService::list_files().await {
-                    Ok(found) => {
-                        if is_outdated.get() {
-                            return;
-                        }
-                        let unsaved = draft_ref.borrow().clone().filter(|draft| draft.dirty());
-                        if let Some(kept) = unsaved {
-                            // The own save is reported as a change too. Only another content is worth a hint.
-                            let same = found.iter().any(|file| file.name == kept.name && file.hash == kept.saved_hash);
-                            hint.set(!same);
-                            if same {
-                                store_files(&files_ref, &files, Some(Rc::new(found)));
-                            }
-                            return;
-                        }
-                        cancel_pending_check(&timer, &latest_seq);
-                        let current = draft_ref.borrow().as_ref().map(|draft| draft.name.clone());
-                        store_draft(&draft_ref, &draft, draft_after_load(&found, current.as_deref()).map(Rc::new));
-                        store_files(&files_ref, &files, Some(Rc::new(found)));
-                        store_check(&check_ref, &check, CheckState::Idle);
-                        store_conflict(&conflict_ref, &conflict, None);
-                        dismissed.set(None);
-                        hint.set(false);
-                    }
-                    Err(err) => {
-                        if !is_outdated.get() {
-                            services.toastr.error(err.to_string());
-                        }
-                    }
-                }
-            });
-            move || outdated.set(true)
-        });
-    }
-
-    // Read the files again after every change. Unsaved text stays, see above.
-    {
-        let load_tick = load_tick.clone();
-        let load_tick_ref = load_tick_ref.clone();
-        let events = services.event.clone();
-        use_effect_with((), move |()| {
-            let subscription = events.subscribe(move |message| {
-                if message == EventMessage::ConfigChange(ConfigType::Mapping) {
-                    bump_load_tick(&load_tick_ref, &load_tick);
-                }
-            });
-            move || events.unsubscribe(subscription)
-        });
-    }
-
     // The debounced check of the current text. The timer is replaced on every keystroke, and a
     // late answer applies only when it still belongs to the text on screen.
     let schedule_check = {
@@ -279,6 +210,84 @@ pub fn MappingsView() -> Html {
         })
     };
 
+    // Load the files; only the newest request may apply, and unsaved text is never replaced.
+    {
+        let files = files.clone();
+        let draft = draft.clone();
+        let check = check.clone();
+        let conflict = conflict.clone();
+        let dismissed = dismissed_conflict.clone();
+        let hint = external_hint.clone();
+        let files_ref = files_ref.clone();
+        let draft_ref = draft_ref.clone();
+        let check_ref = check_ref.clone();
+        let conflict_ref = conflict_ref.clone();
+        let timer = check_timer.clone();
+        let latest_seq = latest_seq.clone();
+        let services = services.clone();
+        let schedule_check = schedule_check.clone();
+        use_effect_with(*load_tick, move |_| {
+            let outdated = Rc::new(Cell::new(false));
+            let is_outdated = Rc::clone(&outdated);
+            spawn_local(async move {
+                match MappingFilesService::list_files().await {
+                    Ok(found) => {
+                        if is_outdated.get() {
+                            return;
+                        }
+                        let unsaved = draft_ref.borrow().clone().filter(|draft| draft.dirty());
+                        if let Some(kept) = unsaved {
+                            // The own save is reported as a change too. Only another content is worth a hint.
+                            let same = found.iter().any(|file| file.name == kept.name && file.hash == kept.saved_hash);
+                            hint.set(!same);
+                            if same {
+                                store_files(&files_ref, &files, Some(Rc::new(found)));
+                            }
+                            return;
+                        }
+                        cancel_pending_check(&timer, &latest_seq);
+                        let current = draft_ref.borrow().as_ref().map(|draft| draft.name.clone());
+                        let next_draft = draft_after_load(&found, current.as_deref()).map(Rc::new);
+                        store_draft(&draft_ref, &draft, next_draft.clone());
+                        store_files(&files_ref, &files, Some(Rc::new(found)));
+                        store_check(&check_ref, &check, CheckState::Idle);
+                        store_conflict(&conflict_ref, &conflict, None);
+                        dismissed.set(None);
+                        hint.set(false);
+                        if let Some(shown_draft) = next_draft {
+                            if should_check_on_show(can_write, &shown_draft.text, shown_draft.unreadable) {
+                                let seq = raise_seq(&latest_seq);
+                                store_check(&check_ref, &check, CheckState::Checking);
+                                schedule_check.emit((shown_draft, seq));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !is_outdated.get() {
+                            services.toastr.error(err.to_string());
+                        }
+                    }
+                }
+            });
+            move || outdated.set(true)
+        });
+    }
+
+    // Read the files again after every change. Unsaved text stays, see above.
+    {
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
+        let events = services.event.clone();
+        use_effect_with((), move |()| {
+            let subscription = events.subscribe(move |message| {
+                if message == EventMessage::ConfigChange(ConfigType::Mapping) {
+                    bump_load_tick(&load_tick_ref, &load_tick);
+                }
+            });
+            move || events.unsubscribe(subscription)
+        });
+    }
+
     let on_text_change = {
         let draft = draft.clone();
         let draft_ref = draft_ref.clone();
@@ -326,16 +335,23 @@ pub fn MappingsView() -> Html {
         let cursor = cursor.clone();
         let timer = check_timer.clone();
         let latest_seq = latest_seq.clone();
+        let schedule_check = schedule_check.clone();
         Callback::from(move |name: String| {
             let Some(found) = files_ref.borrow().clone() else { return };
             let Some(file) = found.iter().find(|file| file.name == name) else { return };
             cancel_pending_check(&timer, &latest_seq);
-            store_draft(&draft_ref, &draft, Some(Rc::new(FileDraft::from_file(file))));
+            let next_draft = Rc::new(FileDraft::from_file(file));
+            store_draft(&draft_ref, &draft, Some(Rc::clone(&next_draft)));
             store_check(&check_ref, &check, CheckState::Idle);
             store_conflict(&conflict_ref, &conflict, None);
             dismissed.set(None);
             hint.set(false);
             cursor.set(None);
+            if should_check_on_show(can_write, &next_draft.text, next_draft.unreadable) {
+                let seq = raise_seq(&latest_seq);
+                store_check(&check_ref, &check, CheckState::Checking);
+                schedule_check.emit((next_draft, seq));
+            }
         })
     };
 
