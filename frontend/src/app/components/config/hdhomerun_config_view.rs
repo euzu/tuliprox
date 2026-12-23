@@ -127,7 +127,7 @@ pub fn HdHomerunConfigView() -> Html {
             html! {
                 for (idx, entry) in devices.iter().enumerate() {
                     <HdHomerunDeviceView
-                        key={entry.port.to_string()}
+                        key={format!("{idx}-{}", entry.port)}
                         device_id={idx}
                         device={entry.clone()}
                         edit_mode={edit_mode}

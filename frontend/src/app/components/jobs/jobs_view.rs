@@ -7,7 +7,7 @@ use super::{
     use_job_refresh::{use_job_refresh, use_ticking_now_ms, ReloadOrder},
 };
 use crate::{
-    app::components::{Breadcrumbs, TabItem, TabSet, TextButton},
+    app::components::{PageHeader, TabItem, TabSet, TextButton},
     error::Error,
     hooks::use_service_context,
     html_if,
@@ -42,7 +42,6 @@ pub fn JobsView() -> Html {
     let translate = use_translation();
     let services = use_service_context();
     let readable = readable_lanes(|lane| services.auth.has_permission(job_lane_read_permission(lane)));
-    let breadcrumbs = use_memo((), |()| Rc::new(vec![translate.t("LABEL.JOBS")]));
 
     let lanes = use_state(|| None::<Rc<Vec<JobLaneDto>>>);
     let load_failed = use_state(|| false);
@@ -187,7 +186,7 @@ pub fn JobsView() -> Html {
 
     html! {
         <div class="tp__jobs-view">
-            <Breadcrumbs items={&*breadcrumbs}/>
+            <PageHeader title={translate.t("LABEL.JOBS")} />
             { html_if!(*load_failed, {
                 <div class="tp__job-queue__load-error" role="alert">
                     <span class="tp__error-text">{translate.t("JOBS.QUEUE.LOAD_FAILED")}</span>

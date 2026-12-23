@@ -171,7 +171,7 @@ fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackR
                         html! {
                             <TextButton
                                 name={format!("artist-link-{}", track.id)}
-                                class="tertiary tp__music-tab__cell-link"
+                                class="link tp__music-tab__cell-link"
                                 title={name}
                                 onclick={Callback::from(move |_: String| callback.emit(target.clone()))}
                             />
@@ -189,7 +189,7 @@ fn build_track_definition(wiring: TrackTableWiring) -> Rc<TableDefinition<TrackR
                         html! {
                             <TextButton
                                 name={format!("album-link-{}", track.id)}
-                                class="tertiary tp__music-tab__cell-link"
+                                class="link tp__music-tab__cell-link"
                                 title={name}
                                 onclick={Callback::from(move |_: String| callback.emit(target.clone()))}
                             />

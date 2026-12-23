@@ -1,16 +1,13 @@
 .tp__dashboard {
   display: flex;
   flex-flow: column;
+  gap: var(--gap-default);
+  padding-top: var(--padding-default);
   box-sizing: border-box;
   flex: 1 1 auto;
   width: 100%;
   max-width: var(--max-view-width);
   overflow: hidden;
-
-  &__header {
-    display: flex;
-    flex-flow: row nowrap;
-  }
 
   &__body {
     display: flex;

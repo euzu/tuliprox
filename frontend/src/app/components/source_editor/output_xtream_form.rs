@@ -1,14 +1,13 @@
 use crate::{
     app::components::{
         build_options, config::HasFormData, select::Select, selection_parse_first, BlockId, BlockInstance, Card,
-        DropDownSelection, EditMode, FilterInput, IconButton, Panel, SourceEditorContext, TextButton, TitledCard,
-        TraktChartItemForm, TraktListItemForm,
+        DropDownSelection, EditMode, EditorFormShell, FilterInput, FormSection, IconButton, Panel, SourceEditorContext,
+        TextButton, TitledCard, TraktChartItemForm, TraktListItemForm,
     },
     config_field, config_field_bool, config_field_child, edit_field_bool, edit_field_text, generate_form_reducer,
     i18n::use_translation,
 };
 use shared::{
-    concat_string,
     error::TuliproxError,
     model::{
         TargetOutputDto, TraktApiConfigDto, TraktCatalogSelection, TraktChartConfigDto, TraktConfigDto,
@@ -622,39 +621,23 @@ pub fn XtreamTargetOutputView(props: &XtreamTargetOutputViewProps) -> Html {
 
     let render_edit_mode = || {
         html! {
-            <div class="tp__input-form__body">
-            <div class="tp__input-form__body__pages">
+            <>
                 <Panel value={XtreamOutputFormPage::Main.intern()} active={view_visible.intern()}>
                 {render_output()}
                 </Panel>
                 <Panel value={XtreamOutputFormPage::Trakt.intern()} active={view_visible.intern()}>
                 {render_trakt()}
                 </Panel>
-            </div>
-            </div>
+            </>
         }
     };
 
     let button_disabled = *show_trakt_list_form_state || *show_trakt_chart_form_state;
 
-    let render_sidebar = || {
-        let main_class = format!(
-            "tp__app-sidebar-menu--{}{}",
-            XtreamOutputFormPage::Main,
-            if *view_visible == XtreamOutputFormPage::Main { " active" } else { "" }
-        );
-        let trakt_class = format!(
-            "tp__app-sidebar-menu--{}{}",
-            XtreamOutputFormPage::Trakt,
-            if *view_visible == XtreamOutputFormPage::Trakt { " active" } else { "" }
-        );
-        html! {
-        <div class={concat_string!("tp__source-editor-form__sidebar", if button_disabled {" disabled"} else {""})}>
-            <IconButton class={main_class} icon="Settings" hint={translate.t(LABEL_MAIN)} name={XtreamOutputFormPage::Main.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={trakt_class} icon="Trakt" hint={translate.t(LABEL_TRAKT)} name={XtreamOutputFormPage::Trakt.to_string()} onclick={&handle_menu_click}></IconButton>
-        </div>
-        }
-    };
+    let sections = vec![
+        FormSection::new(XtreamOutputFormPage::Main, translate.t(LABEL_MAIN), "Settings"),
+        FormSection::new(XtreamOutputFormPage::Trakt, translate.t(LABEL_TRAKT), "Trakt"),
+    ];
 
     let handle_apply_target = {
         let source_editor_ctx = source_editor_ctx.clone();
@@ -694,24 +677,10 @@ pub fn XtreamTargetOutputView(props: &XtreamTargetOutputViewProps) -> Html {
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-          <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-             <TextButton class={concat_string!("secondary", if button_disabled {" disabled"} else {""} )} name="cancel_input"
-                icon="Cancel"
-                title={ translate.t("LABEL.CANCEL")}
-                onclick={handle_cancel}></TextButton>
-             if props.allow_write {
-                 <TextButton class={concat_string!("primary", if button_disabled {" disabled"} else {""} )} name="apply_input"
-                    icon="Accept"
-                    title={ translate.t("LABEL.OK")}
-                    onclick={handle_apply_target}></TextButton>
-             }
-          </div>
-          <div class="tp__source-editor-form__content">
-                { render_sidebar() }
-                { render_edit_mode() }
-          </div>
-        </div>
+        <EditorFormShell name="input" {sections} active={view_visible.to_string()} on_select={handle_menu_click}
+            busy={button_disabled} allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply_target}>
+            { render_edit_mode() }
+        </EditorFormShell>
     }
 }
 

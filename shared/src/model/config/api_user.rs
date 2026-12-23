@@ -20,6 +20,56 @@ pub enum UserConnectionPermission {
     GracePeriod,
 }
 
+/// One proxy-by-network rule of a user: when the client address is in
+/// `networks`, this rule's `proxy` mode counts instead of the user mode.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyByNetworkDto {
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default)]
+    pub proxy: ProxyType,
+}
+
+impl ProxyByNetworkDto {
+    /// Trims and canonicalizes the networks of this rule.
+    pub fn prepare(&mut self, username: &str) -> Result<(), TuliproxError> {
+        self.networks = normalized_networks(&self.networks, username)?;
+        Ok(())
+    }
+
+    pub fn validate(&self, username: &str) -> Result<(), TuliproxError> {
+        normalized_networks(&self.networks, username)?;
+        Ok(())
+    }
+}
+
+/// The canonical form of `networks`, or an error naming the user and the value.
+fn normalized_networks(networks: &[String], username: &str) -> Result<Vec<String>, TuliproxError> {
+    let mut deduped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for network in networks {
+        let trimmed = network.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(canonical) = crate::model::canonical_cidr(trimmed) else {
+            return Err(TuliproxError::ProxyUser(format!(
+                "Invalid proxy_by_network for user {username}: invalid network '{trimmed}'"
+            )));
+        };
+        if seen.insert(canonical.clone()) {
+            deduped.push(canonical);
+        }
+    }
+    if deduped.is_empty() {
+        return Err(TuliproxError::ProxyUser(format!(
+            "Invalid proxy_by_network for user {username}: empty networks list []"
+        )));
+    }
+    Ok(deduped)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyUserCredentialsDto {
@@ -77,6 +127,9 @@ pub struct ProxyUserCredentialsDto {
     /// Show the earliest expiry of the target's inputs as the account expiry.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exp_date_from_inputs: bool,
+    /// Proxy mode by client network; the first matching rule wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_by_network: Option<Vec<ProxyByNetworkDto>>,
 }
 
 impl ProxyUserCredentialsDto {
@@ -91,6 +144,14 @@ impl ProxyUserCredentialsDto {
             na.prepare()?;
             if na.is_empty() {
                 self.network_access = None;
+            }
+        }
+        if let Some(rules) = &mut self.proxy_by_network {
+            for rule in rules.iter_mut() {
+                rule.prepare(&self.username)?;
+            }
+            if rules.is_empty() {
+                self.proxy_by_network = None;
             }
         }
         if let Some(filter) = &self.filter {
@@ -142,6 +203,11 @@ impl ProxyUserCredentialsDto {
         }
         if let Some(features) = &self.player_features {
             features.validate()?;
+        }
+        if let Some(rules) = &self.proxy_by_network {
+            for rule in rules {
+                rule.validate(&self.username)?;
+            }
         }
         Ok(())
     }
@@ -203,6 +269,7 @@ impl Default for ProxyUserCredentialsDto {
             subsonic_password: None,
             music_id: None,
             exp_date_from_inputs: false,
+            proxy_by_network: None,
         }
     }
 }
@@ -461,6 +528,79 @@ mod tests {
         assert!(user.prepare().is_ok(), "an existing music: username must keep loading");
         assert_eq!(user.username, "music:evil");
         assert!(user.validate().is_ok(), "an existing music: username must stay valid");
+    }
+
+    fn user_with_rules(rules: Vec<ProxyByNetworkDto>) -> ProxyUserCredentialsDto {
+        ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            proxy_by_network: Some(rules),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prepare_proxy_by_network_canonicalizes_and_deduplicates() {
+        let mut user = user_with_rules(vec![ProxyByNetworkDto {
+            networks: vec![" 192.168.1.5/16 ".to_string(), "192.168.0.0/16".to_string(), "fd00::1/8".to_string()],
+            proxy: ProxyType::Redirect,
+        }]);
+        user.prepare().expect("prepare");
+        let rules = user.proxy_by_network.as_ref().expect("rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].networks, vec!["192.168.0.0/16".to_string(), "fd00::/8".to_string()]);
+        assert_eq!(rules[0].proxy, ProxyType::Redirect);
+        assert!(user.validate().is_ok());
+    }
+
+    #[test]
+    fn prepare_proxy_by_network_rejects_invalid_network_naming_user_and_value() {
+        let mut user = user_with_rules(vec![ProxyByNetworkDto {
+            networks: vec!["not-a-cidr".to_string()],
+            proxy: ProxyType::Redirect,
+        }]);
+        let err = user.prepare().expect_err("invalid network must fail");
+        let message = err.to_string();
+        assert!(message.contains("alice"), "{message}");
+        assert!(message.contains("not-a-cidr"), "{message}");
+        let err = user.validate().expect_err("validate must fail too");
+        assert!(err.to_string().contains("alice"), "{err}");
+    }
+
+    #[test]
+    fn prepare_proxy_by_network_rejects_plain_address() {
+        let mut user = user_with_rules(vec![ProxyByNetworkDto {
+            networks: vec!["192.168.1.5".to_string()],
+            proxy: ProxyType::Redirect,
+        }]);
+        let err = user.prepare().expect_err("a plain address is not a CIDR, like allowed_networks");
+        assert!(err.to_string().contains("192.168.1.5"), "{err}");
+    }
+
+    #[test]
+    fn prepare_proxy_by_network_rejects_empty_networks_naming_user() {
+        let mut user = user_with_rules(vec![ProxyByNetworkDto { networks: vec![], proxy: ProxyType::Redirect }]);
+        let err = user.prepare().expect_err("empty networks must fail");
+        assert!(err.to_string().contains("alice"), "{err}");
+        assert!(user.validate().is_err());
+    }
+
+    #[test]
+    fn proxy_by_network_round_trips_and_is_omitted_when_unset() {
+        let user = user_with_rules(vec![ProxyByNetworkDto {
+            networks: vec!["192.168.0.0/16".to_string()],
+            proxy: ProxyType::Redirect,
+        }]);
+        let json = serde_json::to_string(&user).expect("serialize");
+        assert!(
+            json.contains("\"proxy_by_network\":[{\"networks\":[\"192.168.0.0/16\"],\"proxy\":\"redirect\"}]"),
+            "{json}"
+        );
+        let parsed: ProxyUserCredentialsDto = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.proxy_by_network, user.proxy_by_network);
+
+        let bare = ProxyUserCredentialsDto::default();
+        assert!(!serde_json::to_string(&bare).expect("serialize bare").contains("proxy_by_network"));
     }
 
     #[test]

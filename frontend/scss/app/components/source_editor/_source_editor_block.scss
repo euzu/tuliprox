@@ -1,133 +1,210 @@
-$block-width: 100px;
-$block-header-height: 12px;
-$block-content-height: 50px;
+$block-width: 160px;
+$block-height: 50px;
 $port-size: 10px;
 
+// The colour of a block type. Tiles of the sidebar and blocks of the canvas show it as a narrow marker.
+@mixin block-type-colors {
+  &-InputXtream {
+    --brick-color: var(--brick-input-xtream-color);
+  }
+
+  &-InputM3u {
+    --brick-color: var(--brick-input-m3u-color);
+  }
+
+  &-InputLibrary {
+    --brick-color: var(--brick-input-library-color);
+  }
+
+  &-InputTvChannel {
+    --brick-color: var(--brick-input-library-color);
+  }
+
+  &-InputMusicLibrary {
+    --brick-color: var(--brick-input-music-library-color);
+  }
+
+  &-InputMusicRadio {
+    --brick-color: var(--brick-input-music-radio-color);
+  }
+
+  &-InputStaged {
+    --brick-color: var(--brick-input-staged-color);
+  }
+
+  &-InputStalker {
+    --brick-color: var(--brick-input-stalker-color);
+  }
+
+  &-InputMediaServer {
+    --brick-color: var(--brick-input-jellyfin-color);
+  }
+
+  &-InputJellyfin {
+    --brick-color: var(--brick-input-jellyfin-color);
+  }
+
+  &-InputEmby {
+    --brick-color: var(--brick-input-emby-color);
+  }
+
+  &-InputPlex {
+    --brick-color: var(--brick-input-plex-color);
+  }
+
+  &-InputPlugin {
+    --brick-color: var(--brick-plugin-color);
+  }
+
+  &-Target {
+    --brick-color: var(--brick-target-color);
+  }
+
+  &-EpgSource {
+    --brick-color: var(--brick-epg-source-color);
+  }
+
+  &-OutputM3u {
+    --brick-color: var(--brick-output-m3u-color);
+  }
+
+  &-OutputXtream {
+    --brick-color: var(--brick-output-xtream-color);
+  }
+
+  &-OutputHdHomeRun {
+    --brick-color: var(--brick-output-hdhomerun-color);
+  }
+
+  &-OutputStrm {
+    --brick-color: var(--brick-output-strm-color);
+  }
+
+  &-OutputSubsonic {
+    --brick-color: var(--brick-output-subsonic-color);
+  }
+
+  &-OutputPlugin {
+    --brick-color: var(--brick-plugin-color);
+  }
+}
+
+@mixin block-type-marker {
+  content: "";
+  flex: 0 0 auto;
+  width: var(--source-editor-block-marker-width);
+  border-radius: calc(var(--source-editor-block-marker-width) / 2);
+  background-color: var(--brick-color);
+  pointer-events: none;
+}
+
+.tp__source-editor__brick {
+  @include block-type-colors;
+
+  &::before {
+    @include block-type-marker;
+    align-self: stretch;
+  }
+}
+
 .tp__source-editor__block {
+  @include block-type-colors;
+
   position: absolute;
-  display: flex;
   left: 0;
   top: 0;
-  flex-flow: column;
-  align-items: center;
-  background-color: transparent;
-  color: var(--text-color);
-  border: none;
-  min-width: $block-width;
-  max-width: $block-width;
-  width: $block-width;
   box-sizing: border-box;
+  width: $block-width;
+  color: var(--text-color);
 
   /* Safari Fixes */
   will-change: transform;
   -webkit-transform-style: preserve-3d;
   backface-visibility: hidden;
 
-  &-editing {
-    .tp__source-editor__block-content {
-      border-color: red !important;
-    }
-  }
-
-  &-selected {
-    filter: sepia(1);
-  }
-
-  &-header {
-    position: relative;
-    display: flex;
-    flex-flow: row nowrap;
-    width: 100%;
-    min-height: $block-header-height;
-    max-height: $block-header-height;
-    height: $block-header-height;
-
-    &-actions {
-      display: flex;
-      flex-flow: row nowrap;
-      height: 100%;
-      flex: 1 1 auto;
-      justify-content: flex-end;
-    }
-  }
-
-  &-handle {
-    width: 50%;
-    height: 100%;
-    cursor: grab;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-top-left-radius: 4px;
-    border-top-right-radius: 4px;
-  }
-
   &-content {
     position: relative;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    min-height: $block-content-height;
-    max-height: $block-content-height;
-    height: $block-content-height;
-    border: 1px solid var(--border-color);
-    background-color: var(--card-background-color);
-    border-radius: 6px;
-    border-top-left-radius: 0 !important;
-    box-shadow: var(--source-editor-block-shadow);
-    cursor: pointer;
-    padding: 0 var(--padding-small);
+    gap: var(--gap-default);
     box-sizing: border-box;
+    width: 100%;
+    height: $block-height;
+    padding-block: 0;
+    padding-inline: var(--padding-small) var(--padding-default);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+    // Cards are translucent in dark themes, a block has to cover the lines behind it.
+    background: linear-gradient(var(--card-background-color) 0 100%) var(--background-color);
+    box-shadow: var(--source-editor-block-shadow);
+    cursor: grab;
+
+    &::before {
+      @include block-type-marker;
+      height: 60%;
+    }
 
     &-body {
       display: flex;
+      flex: 1 1 auto;
       flex-flow: column;
-      align-items: center;
-      height: 100%;
-      width: 100%;
+      justify-content: center;
+      min-width: 0;
+      pointer-events: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        border-color: var(--brick-color);
+      }
     }
   }
 
-  &-batch {
-    border-bottom-right-radius: 0;
-  }
-
-  &-label {
-    display: block;
-    width: 100%;
-    flex: 1 1 0;
-    min-height: 0;
-    text-overflow: ellipsis;
-    text-align: center;
+  // Hangs on the lower edge of an input that stands for several accounts.
+  &-badge {
+    position: absolute;
+    inset-block-start: 100%;
+    inset-inline-start: var(--padding-default);
+    padding: 1px var(--padding-small) 2px;
+    border: 1px solid var(--border-color);
+    border-top: 0;
+    border-radius: 0 0 var(--border-radius-small) var(--border-radius-small);
+    // Cards are translucent in the dark themes, the edge behind the badge must not show through.
+    background: linear-gradient(var(--card-background-color) 0 100%) var(--background-color);
+    color: var(--text-color);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
     pointer-events: none;
-    align-content: center;
-    overflow: hidden;
-    white-space: nowrap
   }
 
+  &-selected &-content,
+  &-editing &-content {
+    border-color: var(--input-focus-border-color);
+    box-shadow: 0 0 0 2px var(--input-focus-border-color);
+  }
+
+  &-label,
   &-sub-label {
-    display: block;
-    flex: none;
-    max-width: 100%;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: var(--font-size-sm);
-    color: var(--modest-text-color);
-    text-align: right;
-    pointer-events: none;
-    align-self: flex-end;
   }
 
+  &-label {
+    font-weight: 600;
+  }
+
+  &-sub-label {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
 
   // A plugin block whose plugin cannot run.
-  &--plugin-issue {
-    .tp__source-editor__block-content {
-      border-color: var(--source-editor-plugin-issue-color);
-      border-style: dashed;
-    }
+  &--plugin-issue &-content {
+    border-color: var(--source-editor-plugin-issue-color);
+    border-style: dashed;
   }
 
   &-issue {
@@ -150,15 +227,25 @@ $port-size: 10px;
   }
 
   &-delete {
+    position: absolute;
+    top: -8px;
+    left: -8px;
+    z-index: 3;
     display: flex;
-    justify-content: center;
     align-items: center;
-    right: 0;
-    height: 12px;
-    width: 12px;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
-    cursor: pointer;
     background-color: var(--source-editor-delete-color);
+    color: var(--source-editor-plugin-issue-text-color);
+    fill: currentColor;
+    cursor: pointer;
+
+    .svg-icon {
+      width: 12px;
+      height: 12px;
+    }
   }
 
   &-port {
@@ -194,262 +281,6 @@ $port-size: 10px;
   }
 }
 
-.tp__source-editor__brick {
-  color: var(--text-color);
-  &-InputXtream   {
-    border-color: var(--brick-input-xtream-border-color);
-    background-color: var(--brick-input-xtream-background-color);
-  }
-
-  &-InputM3u   {
-    border-color: var(--brick-input-m3u-border-color);
-    background-color: var(--brick-input-m3u-background-color);
-  }
-
-  &-InputLibrary,
-  &-InputTvChannel {
-    border-color: var(--brick-input-library-border-color);
-    background-color: var(--brick-input-library-background-color);
-  }
-
-  &-InputMusicLibrary {
-    border-color: var(--brick-input-music-library-border-color);
-    background-color: var(--brick-input-music-library-background-color);
-  }
-
-  &-InputMusicRadio {
-    border-color: var(--brick-input-music-radio-border-color);
-    background-color: var(--brick-input-music-radio-background-color);
-  }
-
-  &-InputStaged {
-    border-color: var(--brick-input-staged-border-color);
-    background-color: var(--brick-input-staged-background-color);
-  }
-
-  &-InputStalker {
-    border-color: var(--brick-input-stalker-border-color);
-    background-color: var(--brick-input-stalker-background-color);
-  }
-
-  &-InputMediaServer,
-  &-InputJellyfin {
-    border-color: var(--brick-input-jellyfin-border-color);
-    background-color: var(--brick-input-jellyfin-background-color);
-  }
-
-  &-InputEmby {
-    border-color: var(--brick-input-emby-border-color);
-    background-color: var(--brick-input-emby-background-color);
-  }
-
-  &-InputPlex {
-    border-color: var(--brick-input-plex-border-color);
-    background-color: var(--brick-input-plex-background-color);
-  }
-  &-InputPlugin {
-    border-color: var(--brick-plugin-border-color);
-    background-color: var(--brick-plugin-background-color);
-  }
-
-  &-Target {
-    border-color: var(--brick-target-border-color);
-    background-color: var(--brick-target-background-color);
-  }
-
-  &-EpgSource {
-    border-color: var(--brick-epg-source-border-color);
-    background-color: var(--brick-epg-source-background-color);
-  }
-
-  &-OutputM3u {
-    border-color: var(--brick-output-m3u-border-color);
-    background-color: var(--brick-output-m3u-background-color);
-  }
-
-  &-OutputXtream {
-    border-color: var(--brick-output-xtream-border-color);
-    background-color: var(--brick-output-xtream-background-color);
-  }
-
-  &-OutputHdHomeRun {
-    border-color: var(--brick-output-hdhomerun-border-color);
-    background-color: var(--brick-output-hdhomerun-background-color);
-  }
-
-  &-OutputStrm {
-    border-color: var(--brick-output-strm-border-color);
-    background-color: var(--brick-output-strm-background-color);
-  }
-
-  &-OutputSubsonic {
-    border-color: var(--brick-output-subsonic-border-color);
-    background-color: var(--brick-output-subsonic-background-color);
-  }
-
-  &-OutputPlugin {
-    border-color: var(--brick-plugin-border-color);
-    background-color: var(--brick-plugin-background-color);
-  }
-}
-
-@mixin brick-handle-gradient($bg-color, $border-color) {
-  background: repeating-linear-gradient(
-                  -55deg,
-                  $bg-color,
-                  $bg-color 10px,
-                  $border-color 10px,
-                  $border-color 20px
-  );
-  border-left: 1px solid $border-color;
-  border-top: 1px solid $border-color;
-  border-right: 1px solid $border-color;
-}
-
-@mixin brick-handle-input-color($bg-color, $border-color) {
-  .tp__source-editor__block-batch-banner-label {
-    border: 1px solid $border-color;
-    border-top-color: transparent;
-    background-color: $bg-color;
-  }
-
-  .tp__source-editor__block-content {
-    border-color: $border-color;
-    background-color: $bg-color;
-  }
-
-  .tp__source-editor__block-handle {
-    @include brick-handle-gradient(
-                    $bg-color,
-                    $border-color
-    );
-  }
-}
-
-@mixin brick-handle-output-color($bg-color, $border-color) {
-  .tp__source-editor__block-content {
-    border-color: $border-color;
-    background-color: $bg-color;
-  }
-
-  .tp__source-editor__block-handle {
-    @include brick-handle-gradient($bg-color, $border-color);
-  }
-}
-
-.tp__source-editor__block {
-
-    &-batch-banner {
-      display: flex;
-      flex-flow: row;
-      justify-content: flex-end;
-      width: 100%;
-      &-label {
-        color: var(--modest-text-color);
-        font-size: var(--font-size-xs);
-        font-weight: bold;
-        width: 50%;
-        height: 100%;
-        cursor: grab;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border-bottom-left-radius: 4px;
-        border-bottom-right-radius: 4px;
-      }
-    }
-
-  &-InputXtream {
-    @include brick-handle-input-color(var(--brick-input-xtream-background-color), var(--brick-input-xtream-border-color));
-  }
-
-  &-InputM3u {
-    @include brick-handle-input-color(var(--brick-input-m3u-background-color), var(--brick-input-m3u-border-color));
-  }
-
-  &-InputLibrary,
-  &-InputTvChannel {
-    @include brick-handle-input-color(var(--brick-input-library-background-color), var(--brick-input-library-border-color));
-  }
-
-  &-InputMusicLibrary {
-    @include brick-handle-input-color(var(--brick-input-music-library-background-color), var(--brick-input-music-library-border-color));
-  }
-
-  &-InputMusicRadio {
-    @include brick-handle-input-color(var(--brick-input-music-radio-background-color), var(--brick-input-music-radio-border-color));
-  }
-
-  &-InputStaged {
-    @include brick-handle-input-color(var(--brick-input-staged-background-color), var(--brick-input-staged-border-color));
-  }
-
-  &-InputStalker {
-    @include brick-handle-input-color(var(--brick-input-stalker-background-color), var(--brick-input-stalker-border-color));
-  }
-  &-InputMediaServer,
-  &-InputJellyfin {
-    @include brick-handle-input-color(var(--brick-input-jellyfin-background-color), var(--brick-input-jellyfin-border-color));
-  }
-
-  &-InputEmby {
-    @include brick-handle-input-color(var(--brick-input-emby-background-color), var(--brick-input-emby-border-color));
-  }
-
-  &-InputPlex {
-    @include brick-handle-input-color(var(--brick-input-plex-background-color), var(--brick-input-plex-border-color));
-  }
-  &-InputPlugin {
-    @include brick-handle-input-color(var(--brick-plugin-background-color), var(--brick-plugin-border-color));
-  }
-
-  &-Target {
-    .tp__source-editor__block-content {
-      border-color: var(--brick-target-border-color);
-      background-color: var(--brick-target-background-color);
-    }
-
-    .tp__source-editor__block-handle {
-      @include brick-handle-gradient(
-                      var(--brick-target-background-color),
-                      var(--brick-target-border-color)
-      );
-    }
-  }
-
-  &-EpgSource {
-    @include brick-handle-output-color(var(--brick-epg-source-background-color), var(--brick-epg-source-border-color));
-  }
-
-  &-OutputM3u {
-    @include brick-handle-output-color(var(--brick-output-m3u-background-color), var(--brick-output-m3u-border-color));
-  }
-
-  &-OutputXtream {
-    @include brick-handle-output-color( var(--brick-output-xtream-background-color), var(--brick-output-xtream-border-color));
-  }
-
-  &-OutputHdHomeRun {
-    @include brick-handle-output-color(var(--brick-output-hdhomerun-background-color), var(--brick-output-hdhomerun-border-color));
-  }
-
-  &-OutputStrm {
-    @include brick-handle-output-color(var(--brick-output-strm-background-color), var(--brick-output-strm-border-color));
-  }
-
-  &-OutputSubsonic {
-    @include brick-handle-output-color(var(--brick-output-subsonic-background-color), var(--brick-output-subsonic-border-color));
-  }
-
-  &-OutputPlugin {
-    @include brick-handle-output-color(var(--brick-plugin-background-color), var(--brick-plugin-border-color));
-  }
-}
-
-.grabbed {
-  .tp__source-editor__block {
-    &-handle {
-      cursor: grabbing;
-    }
-  }
+.grabbed .tp__source-editor__block-content {
+  cursor: grabbing;
 }

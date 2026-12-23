@@ -10,7 +10,7 @@ use crate::{
             selection_first_owned, selection_parse_first,
             userlist::{page::UserlistPage, proxy_type_input::ProxyTypeInput, ProxyTypeView},
             ClusterFlagsInput, ClusterFlagsInputMode, DropDownOption, DropDownSelection, FilterInput, NoSubmitForm,
-            Tag, TextButton, UserStatus, MSG_BYTE_SIZE_INVALID,
+            Tag, TagList, TextButton, UserStatus, MSG_BYTE_SIZE_INVALID,
         },
         ConfigContext, TargetUser,
     },
@@ -23,7 +23,8 @@ use crate::{
 use chrono::{Duration, Utc};
 use shared::model::{
     permission::Permission, ApiProxyServerInfoDto, ClusterFlags, ConfigTargetDto, CredentialGenerationDto,
-    NetworkAccessDto, PlayerFeaturesDto, ProxyType, ProxyUserCredentialsDto, ProxyUserStatus, UserPlanDto,
+    NetworkAccessDto, PlayerFeaturesDto, ProxyByNetworkDto, ProxyType, ProxyUserCredentialsDto, ProxyUserStatus,
+    UserPlanDto,
 };
 use std::{cell::Cell, net::IpAddr, rc::Rc};
 use strum::IntoEnumIterator;
@@ -269,6 +270,114 @@ fn validate_network_access(countries: &[String], networks: &[String]) -> Result<
     Ok(())
 }
 
+fn validate_proxy_by_network(rules: &[ProxyByNetworkDto]) -> Result<(), &'static str> {
+    for rule in rules {
+        let networks: Vec<&String> = rule.networks.iter().filter(|network| !network.trim().is_empty()).collect();
+        if networks.is_empty() {
+            return Err("MESSAGES.VALIDATION.NETWORK_ACCESS_NETWORKS");
+        }
+        for network in networks {
+            normalize_network_entry(network)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_proxy_by_network(
+    rules: &[ProxyByNetworkDto],
+    username: &str,
+) -> Result<Option<Vec<ProxyByNetworkDto>>, String> {
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let mut built = Vec::new();
+    for rule in rules {
+        let mut rule = rule.clone();
+        rule.networks.retain(|network| !network.trim().is_empty());
+        rule.prepare(username).map_err(|err| err.to_string())?;
+        built.push(rule);
+    }
+    Ok(Some(built))
+}
+
+fn proxy_by_network_changed(
+    original: Option<&Vec<ProxyByNetworkDto>>,
+    rules: &[ProxyByNetworkDto],
+    username: &str,
+) -> Result<bool, String> {
+    let built = build_proxy_by_network(rules, username)?;
+    Ok(original != built.as_ref())
+}
+
+fn render_proxy_by_network_rules(
+    rules: &[ProxyByNetworkDto],
+    form_state: &UseReducerHandle<UserFormState>,
+    create_tag: &Callback<String, Option<Tag>>,
+    translate: &dyn Fn(&str) -> String,
+) -> Html {
+    let mut items = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let tags: Vec<Rc<Tag>> =
+            rule.networks.iter().map(|network| Rc::new(Tag { label: network.clone(), class: None })).collect();
+        let on_networks = {
+            let form_state = form_state.clone();
+            Callback::from(move |value: Vec<Rc<Tag>>| {
+                let mut rules = form_state.data().proxy_by_network.clone().unwrap_or_default();
+                if let Some(rule) = rules.get_mut(index) {
+                    rule.networks = value.iter().map(|tag| tag.label.clone()).collect();
+                }
+                form_state.dispatch(UserFormAction::ProxyByNetwork(Some(rules)));
+            })
+        };
+        let on_proxy = {
+            let form_state = form_state.clone();
+            Callback::from(move |proxy: ProxyType| {
+                let mut rules = form_state.data().proxy_by_network.clone().unwrap_or_default();
+                if let Some(rule) = rules.get_mut(index) {
+                    rule.proxy = proxy;
+                }
+                form_state.dispatch(UserFormAction::ProxyByNetwork(Some(rules)));
+            })
+        };
+        let on_remove = {
+            let form_state = form_state.clone();
+            Callback::from(move |_| {
+                let mut rules = form_state.data().proxy_by_network.clone().unwrap_or_default();
+                if index < rules.len() {
+                    rules.remove(index);
+                }
+                form_state.dispatch(UserFormAction::ProxyByNetwork(if rules.is_empty() { None } else { Some(rules) }));
+            })
+        };
+        items.push(html! {
+            <div class="tp__proxy-user-credentials-form__proxy-by-network-rule">
+                { config_field_child!(translate("LABEL.ALLOWED_NETWORKS"), format!("PROXY_USER_CREDENTIALS.PROXY_BY_NETWORK.{index}.NETWORKS"), {
+                    html! {
+                        <TagList
+                            tags={tags}
+                            placeholder={translate("LABEL.ADD_NETWORK")}
+                            readonly={false}
+                            create_tag={create_tag.clone()}
+                            on_change={on_networks}
+                        />
+                    }
+                }) }
+                { config_field_child!(translate("LABEL.PROXY"), format!("PROXY_USER_CREDENTIALS.PROXY_BY_NETWORK.{index}.PROXY"), {
+                    html! { <ProxyTypeInput value={rule.proxy} on_change={on_proxy} /> }
+                }) }
+                <TextButton
+                    class="secondary"
+                    name={format!("remove_proxy_by_network_rule_{index}")}
+                    icon="Clear"
+                    title={translate("LABEL.REMOVE_PROXY_BY_NETWORK_RULE")}
+                    onclick={on_remove}
+                />
+            </div>
+        });
+    }
+    items.into_iter().collect()
+}
+
 fn update_user_player_features<F>(form_state: &UseReducerHandle<UserFormState>, update_fn: F)
 where
     F: FnOnce(&mut PlayerFeaturesDto),
@@ -328,6 +437,7 @@ generate_form_reducer!(
         SoftPriority => soft_priority: i8,
         PlayerFeatures => player_features: Option<PlayerFeaturesDto>,
         SubsonicPassword => subsonic_password: Option<String>,
+        ProxyByNetwork => proxy_by_network: Option<Vec<ProxyByNetworkDto>>,
     }
 );
 
@@ -613,7 +723,20 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                         return;
                     }
                 };
-                if target_changed || user.modified() || network_access_changed {
+                let rules_value = user.data().proxy_by_network.clone().unwrap_or_default();
+                let rules_username = user.data().username.clone();
+                let proxy_by_network_changed = match proxy_by_network_changed(
+                    original.as_ref().and_then(|u| u.credentials.proxy_by_network.as_ref()),
+                    &rules_value,
+                    &rules_username,
+                ) {
+                    Ok(changed) => changed,
+                    Err(err) => {
+                        services.toastr.error(err);
+                        return;
+                    }
+                };
+                if target_changed || user.modified() || network_access_changed || proxy_by_network_changed {
                     let mut user = user.data().clone();
                     if let Err(message_key) = validate_network_access(&countries_value, &networks_value) {
                         services.toastr.error(translate_clone.t(message_key));
@@ -621,6 +744,18 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                     }
                     user.network_access = match build_network_access(&countries_value, &networks_value) {
                         Ok(na) => na,
+                        Err(err) => {
+                            services.toastr.error(err);
+                            return;
+                        }
+                    };
+                    if let Err(message_key) = validate_proxy_by_network(&rules_value) {
+                        services.toastr.error(translate_clone.t(message_key));
+                        return;
+                    }
+                    let rules_username = user.username.clone();
+                    user.proxy_by_network = match build_proxy_by_network(&rules_value, &rules_username) {
+                        Ok(rules) => rules,
                         Err(err) => {
                             services.toastr.error(err);
                             return;
@@ -687,6 +822,14 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
             None
         }
     });
+    let on_add_proxy_by_network_rule = {
+        let form_state = form_state.clone();
+        Callback::from(move |_| {
+            let mut rules = form_state.data().proxy_by_network.clone().unwrap_or_default();
+            rules.push(ProxyByNetworkDto::default());
+            form_state.dispatch(UserFormAction::ProxyByNetwork(Some(rules)));
+        })
+    };
     let copy_to_clipboard = use_clipboard_copy();
     let handle_copy_credentials = {
         let form_state = form_state.clone();
@@ -1049,6 +1192,25 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
 
                     </div>
             }})}
+            { config_field_child!(translate.t("LABEL.PROXY_BY_NETWORK"), "PROXY_USER_CREDENTIALS.PROXY_BY_NETWORK", "PROXY_USER_CREDENTIALS.PROXY_BY_NETWORK", {
+               html! {
+                    <div class="tp__proxy-user-credentials-form__proxy-by-network">
+                        { render_proxy_by_network_rules(
+                            form_state.data().proxy_by_network.as_deref().unwrap_or(&[]),
+                            &form_state,
+                            &create_network_tag,
+                            &|key: &str| translate.t(key),
+                        ) }
+                        <TextButton
+                            class="primary"
+                            name="add_proxy_by_network_rule"
+                            icon="Add"
+                            title={translate.t("LABEL.ADD_PROXY_BY_NETWORK_RULE")}
+                            onclick={on_add_proxy_by_network_rule.clone()}
+                        />
+                    </div>
+               }
+            })}
             { config_field_child!(translate.t("LABEL.SERVER"), "PROXY_USER_CREDENTIALS.SERVER", {
                html! {
                 <Select name="server"
@@ -1681,6 +1843,48 @@ mod tests {
             plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.private_recordings), to_label),
             None
         );
+    }
+
+    #[test]
+    fn builds_and_validates_proxy_by_network_rules() {
+        let rules = vec![ProxyByNetworkDto {
+            networks: vec!["192.168.1.5/16".to_string(), "192.168.0.0/16".to_string(), "fd00::1/8".to_string()],
+            proxy: ProxyType::Redirect,
+        }];
+        assert_eq!(validate_proxy_by_network(&rules), Ok(()));
+        let built = build_proxy_by_network(&rules, "alice").expect("build");
+        let built = built.expect("rules");
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].networks, vec!["192.168.0.0/16".to_string(), "fd00::/8".to_string()]);
+        assert_eq!(built[0].proxy, ProxyType::Redirect);
+        assert_eq!(build_proxy_by_network(&[], "alice"), Ok(None));
+        assert_eq!(validate_proxy_by_network(&[]), Ok(()));
+    }
+
+    #[test]
+    fn proxy_by_network_rules_reject_empty_and_invalid_networks() {
+        let empty = vec![ProxyByNetworkDto { networks: vec![], proxy: ProxyType::Redirect }];
+        assert_eq!(validate_proxy_by_network(&empty), Err("MESSAGES.VALIDATION.NETWORK_ACCESS_NETWORKS"));
+        let err = build_proxy_by_network(&empty, "alice").expect_err("empty networks must fail");
+        assert!(err.contains("alice"), "{err}");
+
+        let plain = vec![ProxyByNetworkDto { networks: vec!["192.168.1.5".to_string()], proxy: ProxyType::Redirect }];
+        assert_eq!(validate_proxy_by_network(&plain), Err("MESSAGES.VALIDATION.NETWORK_ACCESS_NETWORKS"));
+
+        let invalid = vec![ProxyByNetworkDto { networks: vec!["not-a-cidr".to_string()], proxy: ProxyType::Redirect }];
+        assert_eq!(validate_proxy_by_network(&invalid), Err("MESSAGES.VALIDATION.NETWORK_ACCESS_NETWORKS"));
+    }
+
+    #[test]
+    fn proxy_by_network_changed_detects_rule_edits() {
+        let original =
+            vec![ProxyByNetworkDto { networks: vec!["192.168.0.0/16".to_string()], proxy: ProxyType::Redirect }];
+        assert!(!proxy_by_network_changed(Some(&original), &original, "alice").expect("changed"));
+        let mut edited = original.clone();
+        edited[0].networks.push("10.0.0.0/8".to_string());
+        assert!(proxy_by_network_changed(Some(&original), &edited, "alice").expect("changed"));
+        assert!(proxy_by_network_changed(Some(&original), &[], "alice").expect("changed"));
+        assert!(!proxy_by_network_changed(None, &[], "alice").expect("changed"));
     }
 
     #[test]

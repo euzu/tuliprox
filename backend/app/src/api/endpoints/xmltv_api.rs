@@ -929,9 +929,10 @@ async fn xmltv_api(
     let Some((user, target)) = get_user_target(&api_req, app_state) else {
         return auth_status.into_response();
     };
-    if let Err(e) = app_state.resolve_api_user_context(user.clone(), target.clone(), fingerprint.clone()) {
-        return e.into_player_response(auth_status);
-    }
+    let user = match app_state.resolve_api_user_context(&user, target.clone(), fingerprint.clone()) {
+        Ok(ctx) => ctx.user,
+        Err(e) => return e.into_player_response(auth_status),
+    };
 
     let selected_output = requested_output.or_else(|| {
         (target.has_output(TargetType::M3u) && target.vod_catchup_channels().is_some()).then_some(TargetType::Xtream)
@@ -975,7 +976,9 @@ async fn xmltv_api(
                 _ => {}
             }
         }
+        let proxy = user.proxy.to_string();
         let ctx = list_etag::ListFingerprint {
+            proxy: &proxy,
             endpoint: "xmltv",
             action: "",
             target: &target.name,
@@ -1032,9 +1035,10 @@ async fn epg_api_resource(
     let Some((user, target)) = get_user_target_by_credentials(&username, &password, &api_req, &app_state) else {
         return auth_status.into_response();
     };
-    if let Err(e) = app_state.resolve_api_user_context(user.clone(), target.clone(), fingerprint.clone()) {
-        return e.into_player_response(auth_status);
-    }
+    let user = match app_state.resolve_api_user_context(&user, target.clone(), fingerprint.clone()) {
+        Ok(ctx) => ctx.user,
+        Err(e) => return e.into_player_response(auth_status),
+    };
 
     if let Some(token) = resource.strip_prefix(catalogue_artwork::PREFIX) {
         return catalogue_artwork::serve(&app_state, &target, &user, &req_headers, token).await;

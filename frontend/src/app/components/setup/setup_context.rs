@@ -1,4 +1,7 @@
-use crate::app::components::config::{ConfigForm, ConfigFormSlots, ConfigPage};
+use crate::{
+    app::components::config::{ConfigForm, ConfigFormSlots, ConfigPage},
+    i18n::YewI18n,
+};
 use shared::{
     model::{SourcesConfigDto, TargetUserDto},
     utils::Internable,
@@ -271,6 +274,26 @@ impl SetupContext {
 
     /// The number of steps the wizard shows.
     pub fn step_total(&self) -> usize { SetupStep::visible(self.plugin_step).len() }
+
+    /// "Step 3/19: ..." with the description of the step.
+    pub fn step_message(&self, translate: &YewI18n, step: SetupStep) -> String {
+        format!(
+            "{} {}/{}: {}",
+            translate.t("SETUP.LABEL.STEP"),
+            self.step_position(step),
+            self.step_total(),
+            translate.t(step.description_key())
+        )
+    }
+
+    /// Title of the button that leads to the step after `step`.
+    pub fn next_title(&self, translate: &YewI18n, step: SetupStep) -> String {
+        let next = translate.t("SETUP.LABEL.NEXT");
+        match self.next_step(step) {
+            Some(step) => format!("{next}: {}", translate.t(step.title_key())),
+            None => next,
+        }
+    }
 
     pub fn next_step(&self, step: SetupStep) -> Option<SetupStep> { step.next_visible(self.plugin_step) }
 }

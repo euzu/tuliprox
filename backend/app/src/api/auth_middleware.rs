@@ -232,7 +232,7 @@ pub(crate) fn validate_api_user(
     fingerprint: &Fingerprint,
 ) -> Result<Arc<ProxyUserCredentials>, AuthError> {
     let user = validate_api_user_account(app_state, claims, access)?;
-    app_state.try_check_network_access(&user, fingerprint).map_err(|_| AuthError::Forbidden)?;
+    let user = app_state.try_check_network_access(&user, fingerprint).map_err(|_| AuthError::Forbidden)?;
     Ok(user)
 }
 

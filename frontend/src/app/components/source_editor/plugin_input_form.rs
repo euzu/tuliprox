@@ -20,8 +20,8 @@ use crate::{
             first_panel_with_errors, host_section_title, plugin_sections, prefill_sections, replaces_plugin,
             validate_sections, PluginFormKind, SECTION_MAIN, SECTION_OPTIONS,
         },
-        use_plugin_ui, BlockId, BlockInstance, Card, EditMode, IconButton, Panel, PluginPicker, PluginSection,
-        PluginSectionCard, SourceEditorContext, TextButton, INPUT_FETCH_HOOK,
+        use_plugin_ui, BlockId, BlockInstance, Card, EditMode, EditorFormShell, FormSection, Panel, PluginPicker,
+        PluginSection, PluginSectionCard, SourceEditorContext, INPUT_FETCH_HOOK,
     },
     edit_field_bool, edit_field_number_i16, edit_field_number_option_u32, edit_field_number_u16, edit_field_text,
     edit_field_text_option, generate_form_reducer,
@@ -176,9 +176,10 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
     let main_panel = html! {
         <Card class="tp__config-view__card">
         <fieldset class="tp__plugin-ext__fields" disabled={!props.allow_write}>
+            { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
             <div class="tp__config-view__cols-2">
-                { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
                 { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
+                { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, PluginInputFormAction::SequentialGroup) }
             </div>
             if picks_plugin {
                 <PluginPicker name="plugin" label={translate.t(LABEL_PLUGIN)} field_id="INPUT_FORM.PLUGIN_ID"
@@ -191,11 +192,10 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
                     on_select={on_plugin_select} />
             }
             <div class="tp__config-view__cols-2">
-                { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, PluginInputFormAction::SequentialGroup) }
                 { edit_field_number_u16!(state, translate.t(LABEL_MAX_CONNECTIONS), max_connections, PluginInputFormAction::MaxConnections) }
+                { edit_field_number_i16!(state, translate.t(LABEL_PRIORITY), priority, PluginInputFormAction::Priority) }
             </div>
             <div class="tp__config-view__cols-2">
-                { edit_field_number_i16!(state, translate.t(LABEL_PRIORITY), priority, PluginInputFormAction::Priority) }
                 { edit_field_text_option!(state, translate.t(LABEL_CACHE_DURATION), cache_duration, PluginInputFormAction::CacheDuration) }
             </div>
             { edit_field_text!(state, translate.t(LABEL_URL), url, PluginInputFormAction::Url, false, Some(HINT_URL.to_string())) }
@@ -280,29 +280,15 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
         })
     };
 
+    let form_sections =
+        panels.iter().map(|(id, title, icon)| FormSection::new(id, title.clone(), icon)).collect::<Vec<_>>();
+
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-            <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-                <TextButton class="secondary" name="cancel_plugin_input" icon="Cancel"
-                    title={translate.t("LABEL.CANCEL")} onclick={handle_cancel}></TextButton>
-                if props.allow_write {
-                    <TextButton class="primary" name="apply_plugin_input" icon="Accept"
-                        title={translate.t("LABEL.OK")} onclick={handle_apply}></TextButton>
-                }
-            </div>
-            <div class="tp__source-editor-form__content">
-                <div class="tp__source-editor-form__sidebar">
-                    { for panels.iter().map(|(id, title, icon)| html! {
-                        <IconButton class={format!("tp__app-sidebar-menu--{id}{}", if active_panel.as_ref() == id.as_str() { " active" } else { "" })}
-                            icon={icon.clone()}
-                            hint={title.clone()} name={id.clone()} onclick={on_panel_click.clone()}></IconButton>
-                    }) }
-                </div>
-                <div class="tp__source-editor-form__body">
-                    if !errors.is_empty() {
-                        <div class="tp__plugin-form__invalid" role="alert">{ translate.t("MESSAGES.PLUGIN_FORM_INVALID") }</div>
-                    }
-                    <div class="tp__source-editor-form__body__pages">
+        <EditorFormShell name="plugin_input" sections={form_sections} active={active_panel.to_string()} on_select={on_panel_click}
+            allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply}>
+            if !errors.is_empty() {
+                <div class="tp__plugin-form__invalid" role="alert">{ translate.t("MESSAGES.PLUGIN_FORM_INVALID") }</div>
+            }
                         { for panels.iter().map(|(id, _, _)| html! {
                             <Panel value={Arc::from(id.as_str())} active={(*active_panel).clone()}>
                                 if id == SECTION_MAIN {
@@ -314,10 +300,7 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
                                 }
                             </Panel>
                         }) }
-                    </div>
-                </div>
-            </div>
-        </div>
+        </EditorFormShell>
     }
 }
 

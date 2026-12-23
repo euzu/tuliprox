@@ -28,8 +28,9 @@ use self::{
 use crate::{
     app::{
         components::{
-            config::HasFormData, AliasItemForm, BlockId, BlockInstance, Card, EditMode, EpgSmartMatchForm,
-            EpgSourceItemForm, IconButton, Panel, ProviderItemForm, SourceEditorContext, TextButton,
+            config::HasFormData, AliasItemForm, BlockId, BlockInstance, Card, EditMode, EditorFormShell,
+            EpgSmartMatchForm, EpgSourceItemForm, FormSection, IconButton, Panel, ProviderItemForm,
+            SourceEditorContext, TextButton,
         },
         ConfigContext,
     },
@@ -39,7 +40,6 @@ use crate::{
     i18n::use_translation,
 };
 use shared::{
-    concat_string,
     error::TuliproxError,
     model::{
         AccountDisableReason, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
@@ -1505,9 +1505,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
 
     let render_edit_mode = || {
         html! {
-            <div class="tp__source-editor-form__body">
-
-            <div class="tp__source-editor-form__body__pages">
+            <>
                 <Panel value={InputFormPage::Main.intern()} active={view_visible.intern()}>
                     {render_main()}
                 </Panel>
@@ -1548,70 +1546,51 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                     {render_managed()}
                     </Panel>
                 })}
-            </div>
-            </div>
+            </>
         }
     };
 
     let button_disabled =
         *show_alias_form_state || *show_epg_form_state || *show_provider_form_state || *show_smart_match_form_state;
 
-    let render_sidebar = || {
-        html! {
-            <div class={concat_string!("tp__source-editor-form__sidebar", if button_disabled {" disabled"} else {""})}>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Main, if *view_visible == InputFormPage::Main { " active" } else {""})}  icon="Settings" hint={translate.t(LABEL_MAIN)} name={InputFormPage::Main.to_string()} onclick={&handle_menu_click}></IconButton>
-            {html_if!(stalker_input, {
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Device, if *view_visible == InputFormPage::Device { " active" } else {""})} icon="Receiver" hint={translate.t("LABEL.DEVICE")} name={InputFormPage::Device.to_string()} onclick={&handle_menu_click}></IconButton>
-            })}
-            {html_if!(media_server_input, {
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Libraries, if *view_visible == InputFormPage::Libraries { " active" } else {""})}  icon="VideoConfig" hint={translate.t(LABEL_MEDIA_SERVER)} name={InputFormPage::Libraries.to_string()} onclick={&handle_menu_click}></IconButton>
-            })}
-            {html_if!(!library_input && !staged_input && !media_server_input, {
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Alias, if *view_visible == InputFormPage::Alias { " active" } else {""})}  icon="Alias" hint={translate.t(LABEL_ALIAS)} name={InputFormPage::Alias.to_string()} onclick={&handle_menu_click}></IconButton>
-            })}
-            { html_if!(options_input, {
-                <>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Options, if *view_visible == InputFormPage::Options { " active" } else {""})}  icon="Options" hint={translate.t(LABEL_OPTIONS)} name={InputFormPage::Options.to_string()} onclick={&handle_menu_click}></IconButton>
-                </>
-             })}
-            { html_if!(!library_input && !staged_input && !media_server_input, {
-                <>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Epg, if *view_visible == InputFormPage::Epg { " active" } else {""})}  icon="Epg" hint={translate.t(LABEL_EPG)} name={InputFormPage::Epg.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::Provider, if *view_visible == InputFormPage::Provider { " active" } else {""})}  icon="Dns" hint={translate.t(LABEL_PROVIDER)} name={InputFormPage::Provider.to_string()} onclick={&handle_menu_click}></IconButton>
-                </>
-             })}
-            { html_if!(show_managed, {
-                <IconButton class={format!("tp__app-sidebar-menu--{}{}", InputFormPage::ManagedChannels, if *view_visible == InputFormPage::ManagedChannels { " active" } else {""})} icon="Plugin" hint={translate.t(LABEL_MANAGED_CHANNELS)} name={InputFormPage::ManagedChannels.to_string()} onclick={&handle_menu_click}></IconButton>
-            })}
-          </div>
+    let sections = {
+        let section = |page: InputFormPage, label: &str, icon: &str| FormSection::new(page, translate.t(label), icon);
+        let mut sections = vec![section(InputFormPage::Main, LABEL_MAIN, "Settings")];
+        if stalker_input {
+            sections.push(section(InputFormPage::Device, "LABEL.DEVICE", "Receiver"));
         }
+        if media_server_input {
+            sections.push(section(InputFormPage::Libraries, LABEL_MEDIA_SERVER, "VideoConfig"));
+        }
+        let has_accounts = !library_input && !staged_input && !media_server_input;
+        if has_accounts {
+            sections.push(section(InputFormPage::Alias, LABEL_ALIAS, "Alias"));
+        }
+        if options_input {
+            sections.push(section(InputFormPage::Options, LABEL_OPTIONS, "Options"));
+        }
+        if has_accounts {
+            sections.push(section(InputFormPage::Epg, LABEL_EPG, "Epg"));
+            sections.push(section(InputFormPage::Provider, LABEL_PROVIDER, "Dns"));
+        }
+        if show_managed {
+            sections.push(section(InputFormPage::ManagedChannels, LABEL_MANAGED_CHANNELS, "Plugin"));
+        }
+        sections
     };
+    let message = radio::visible_apply_error(
+        *apply_error,
+        input_form_state.data().radio.as_ref().map_or(&[][..], |radio| radio.stations.as_slice()),
+    )
+    .map(|error_key| html! { <p class="tp__radio-station-dialog__error">{ translate.t(error_key) }</p> })
+    .unwrap_or_default();
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-          <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-             if let Some(error_key) = radio::visible_apply_error(
-                 *apply_error,
-                 input_form_state.data().radio.as_ref().map_or(&[][..], |radio| radio.stations.as_slice()),
-             ) {
-                 <p class="tp__radio-station-dialog__error">{ translate.t(error_key) }</p>
-             }
-             <TextButton class={concat_string!("secondary", if button_disabled {" disabled"} else {""} )} name="cancel_input"
-                icon="Cancel"
-                title={ translate.t("LABEL.CANCEL")}
-                onclick={handle_cancel}></TextButton>
-             if props.allow_write {
-                 <TextButton class={concat_string!("primary", if button_disabled {" disabled"} else {""} )} name="apply_input"
-                    icon="Accept"
-                    title={ translate.t("LABEL.OK")}
-                    onclick={handle_apply_input}></TextButton>
-             }
-          </div>
-        <div class="tp__source-editor-form__content">
-            { render_sidebar() }
+        <EditorFormShell name="input" {sections} active={view_visible.to_string()} on_select={handle_menu_click}
+            busy={button_disabled} allow_write={props.allow_write} {message}
+            on_cancel={handle_cancel} on_apply={handle_apply_input}>
             { render_edit_mode() }
-        </div>
-        </div>
+        </EditorFormShell>
     }
 }
 

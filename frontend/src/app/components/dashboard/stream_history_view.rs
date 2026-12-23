@@ -1,8 +1,8 @@
 use crate::{
     app::{
         components::{
-            Country, DateInput, DropDownOption, NoContent, PagedTable, RevealContent, Search, TabItem, TabSet, Table,
-            TableDefinition, TextButton, PAGE_SIZES, TP_PAGE_SIZE_KEY,
+            Country, DateInput, DropDownOption, NoContent, PageHeader, PagedTable, RevealContent, Search, TabItem,
+            TabSet, Table, TableDefinition, TextButton, PAGE_SIZES, TP_PAGE_SIZE_KEY,
         },
         context::ConfigContext,
     },
@@ -869,9 +869,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
     if !stream_history_enabled {
         return html! {
             <div class="tp__stream-history">
-                <div class="tp__stream-history__header">
-                    <h1>{translate.t("LABEL.STREAM_HISTORY")}</h1>
-                </div>
+                <PageHeader title={translate.t("LABEL.STREAM_HISTORY")} />
                 <div class="tp__stream-history__body">
                     <NoContent text={translate.t("LABEL.STREAM_HISTORY_DISABLED_HINT")} />
                 </div>
@@ -881,9 +879,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
 
     html! {
         <div class="tp__stream-history">
-            <div class="tp__stream-history__header">
-                <h1>{translate.t("LABEL.STREAM_HISTORY")}</h1>
-            </div>
+            <PageHeader title={translate.t("LABEL.STREAM_HISTORY")} />
             <div class="tp__stream-history__toolbar">
                 <div class="tp__stream-history__date-range">
                     <DateInput

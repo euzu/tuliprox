@@ -7,63 +7,117 @@
   box-sizing: border-box;
   overflow: hidden;
 
+  // One line of tabs. More tabs than fit are reached by scrolling, the active one is always in view.
   &__header {
     display: flex;
-    flex-flow: row wrap;
-    border-bottom: 1px solid var(--border-color);
-    padding: 0 0 var(--padding-small) 0;
-    gap: var(--gap-default);
+    flex: 0 0 auto;
+    flex-flow: row nowrap;
     box-sizing: border-box;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-bottom: 1px solid var(--border-color);
+
+    @media (pointer: coarse), (max-width: size.$mobile-breakpoint) {
+      scrollbar-width: none;
+
+      &::-webkit-scrollbar {
+        display: none;
+      }
+    }
   }
 
   &__tab {
-    position: relative;
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--gap-default);
+    box-sizing: border-box;
+    min-height: var(--tab-height);
+    padding: 0 var(--tab-padding);
+    border: 0 solid transparent;
+    border-bottom-width: 3px;
+    border-top: 3px solid transparent;
+    background-color: transparent;
+    color: var(--modest-text-color);
+    fill: currentColor;
+    font-size: var(--font-size-base);
+    font-weight: 600;
+    white-space: nowrap;
 
-    .tp__icon-button {
-      .svg-icon {
-        height: 1.4rem;
-        width: 1.4rem;
-      }
+    .svg-icon {
+      width: 1.2rem;
+      height: 1.2rem;
     }
 
-    .tp__text-button:not(.active) {
-      color: var(--modest-text-color);
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: -2px;
     }
 
-    .tp__icon-button,
-    .tp__text-button:not(.active) {
+    @media (hover: hover) and (pointer: fine) {
       &:hover {
-        color: var(--tab-hover-color);
-        fill: currentColor;
-        background-color: var(--tab-hover-background-color);
+        color: var(--text-color);
+        background-color: var(--theme-primary-hover-soft);
       }
     }
 
     &--active {
-      .tp__icon-button:not(.active),
-      .tp__text-button:not(.active) {
-        background-color: var(--tab-active-background-color);
-        color: var(--tab-active-color);
-        fill: currentColor;
-        border-color: var(--tab-active-border-color);
-      }
+      color: var(--text-color);
+      border-bottom-color: var(--tab-active-border-color);
 
-    }
-
-    &-desktop {
-      @media (max-width: size.$mobile-breakpoint) {
-        display: none !important;
+      .svg-icon {
+        color: var(--tab-active-border-color);
       }
     }
 
+    &-badge {
+      padding: 0 var(--gap-default);
+      border-radius: 1rem;
+      background-color: var(--segment-track-background-color);
+      color: var(--text-color);
+      font-size: var(--font-size-xs);
+      line-height: 1.6;
+    }
+  }
 
-    &-mobile {
-      display: none;
-      @media (max-width: size.$mobile-breakpoint) {
-        display: block !important;
+  // Many tabs stand as a list beside the content when there is room.
+  @media (min-width: size.$side-tabs-breakpoint) {
+    &--side {
+      flex-direction: row;
+      gap: var(--gap-large);
+
+      > .tp__tab-set__header {
+        flex: 0 0 var(--side-tabs-width);
+        flex-flow: column nowrap;
+        gap: var(--gap-micro);
+        padding-inline-end: var(--padding-small);
+        overflow: hidden auto;
+        border-bottom: 0;
+        border-inline-end: 1px solid var(--border-color);
+
+        > .tp__tab-set__tab {
+          min-height: var(--segment-height);
+          padding: 0 var(--padding-small);
+          border: 0;
+          border-radius: var(--border-radius-small);
+          text-align: start;
+          white-space: normal;
+
+          &--active {
+            background-color: var(--menu-item-hover-background-color);
+            color: var(--menu-item-hover-color);
+
+            .svg-icon {
+              color: inherit;
+            }
+          }
+        }
+      }
+
+      > .tp__tab-set__body {
+        min-width: 0;
       }
     }
-
   }
 
   &__body {
@@ -78,53 +132,4 @@
     touch-action: pan-x pan-y;
     -webkit-overflow-scrolling: touch;
   }
-}
-
-/* Tabs header */
-.tp__tab-header {
-  display: flex;
-  border-bottom: 2px solid var(--card-border-color);
-  background-color: var(--card-background-color);
-  border-radius: 8px 8px 0 0;
-  overflow: hidden;
-  box-shadow: var(--tab-header-shadow);
-}
-
-.tp__tab-button {
-  flex: 1;
-  padding: 0.6rem 1.2rem;
-  font-weight: 500;
-  font-size: var(--font-size-base);
-  text-align: center;
-  cursor: pointer;
-  background: none;
-  border: none;
-  color: var(--text-color);
-  transition: all 0.25s ease;
-  position: relative;
-}
-
-.tp__tab-button:hover {
-  color: var(--text-button-hover-color);
-  background-color: var(--text-button-hover-background-color);
-}
-
-.tp__tab-button.active {
-  color: var(--text-button-primary-color);
-  background-color: var(--text-button-primary-background-color);
-  font-weight: 600;
-}
-
-.tp__tab-button.active::after {
-  content: "";
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  width: 100%;
-  height: 3px;
-  border-radius: 2px 2px 0 0;
-}
-
-.tp__tab-button {
-  transition: all 0.25s ease;
 }

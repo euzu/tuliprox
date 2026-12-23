@@ -104,6 +104,7 @@ pub(in crate::active_user_manager::tests) fn test_user_credentials(
         subsonic_password: None,
         music_id: None,
         exp_date_from_inputs: false,
+        proxy_by_network: vec![],
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{visible_columns, TableColumn, TablePanelSpec};
 use crate::{
-    app::components::{LoadingIndicator, TextButton},
+    app::components::{LoadingIndicator, SetupContext, TextButton},
     i18n::use_translation,
     provider::use_user_settings,
 };
@@ -92,10 +92,14 @@ pub struct TableShellProps {
 pub fn TableShell(props: &TableShellProps) -> Html {
     let content_ref = use_node_ref();
     let strip_ref = use_node_ref();
+    // The first-run setup has no signed-in user, so there are no column settings to load or save.
+    let in_setup = use_context::<SetupContext>().is_some();
+    let context = use_user_settings().filter(|_| !in_setup);
+    let show_columns = props.show_columns && !in_setup;
     {
         let content_ref = content_ref.clone();
         let strip_ref = strip_ref.clone();
-        use_effect_with(props.show_columns, move |show_columns| {
+        use_effect_with(show_columns, move |show_columns| {
             let observers = content_ref.cast::<HtmlElement>().filter(|_| *show_columns).and_then(|content| {
                 let strip = strip_ref.cast::<HtmlElement>()?;
                 HeaderObservers::new(&content, &strip)
@@ -104,7 +108,6 @@ pub fn TableShell(props: &TableShellProps) -> Html {
         });
     }
     let translate = use_translation();
-    let context = use_user_settings();
     let ready = context.as_ref().is_none_or(|context| context.state.ready);
     let open = {
         let context = context.clone();
@@ -127,7 +130,7 @@ pub fn TableShell(props: &TableShellProps) -> Html {
     };
     let retry = {
         let context = context.clone();
-        Callback::from(move |_| {
+        Callback::from(move |_: String| {
             if let Some(context) = &context {
                 context.retry_load.emit(());
             }
@@ -136,11 +139,14 @@ pub fn TableShell(props: &TableShellProps) -> Html {
     html! { <div class="tp__table-shell">
         <div ref={content_ref} class="tp__table-shell__content">
             if context.as_ref().is_some_and(|context| context.state.error.is_some()) {
-                <div role="alert">{translate.t("TABLE_COLUMNS.LOAD_ERROR")}<button type="button" onclick={retry}>{translate.t("TABLE_COLUMNS.RETRY")}</button></div>
+                <div class="tp__table-shell__alert" role="alert">
+                    <span>{translate.t("TABLE_COLUMNS.LOAD_ERROR")}</span>
+                    <TextButton name="columns_retry" icon="Refresh" title={translate.t("TABLE_COLUMNS.RETRY")} onclick={retry}/>
+                </div>
             }
             if ready { <div class="tp__table__container">{for props.children.iter()}</div> } else { <LoadingIndicator loading={true}/> }
         </div>
-        if props.show_columns {
+        if show_columns {
             <div ref={strip_ref} class="tp__table-shell__rail">
                 <div class="tp__table-shell__corner" aria-hidden="true"/>
                 <TextButton name="columns" class="tp__table-shell__columns" icon="Columns" title={translate.t("TABLE_COLUMNS.COLUMNS")}

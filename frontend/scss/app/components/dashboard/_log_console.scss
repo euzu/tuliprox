@@ -18,13 +18,15 @@
     justify-content: space-between;
     gap: var(--gap-default);
     padding: var(--padding-small) var(--padding-default);
-    background-color: var(--tertiary-background-color);
+    background-color: var(--card-background-color);
     border-bottom: 1px solid var(--border-color);
   }
 
   &__filters {
     display: flex;
     flex-flow: row wrap;
+    min-width: 0;
+    max-width: 100%;
     align-items: center;
     gap: var(--gap-mini);
 
@@ -150,7 +152,6 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    scrollbar-width: thin;
     user-select: text;
   }
 

@@ -3,10 +3,8 @@ use shared::model::{ConfigInputDto, ConfigTargetDto, InputType, NamedEpgSourceDt
 use std::{fmt, rc::Rc};
 use yew::{Callback, UseStateHandle};
 
-pub const BLOCK_WIDTH: f32 = 100.0;
+pub const BLOCK_WIDTH: f32 = 160.0;
 pub const BLOCK_HEIGHT: f32 = 50.0;
-pub const BLOCK_HEADER_HEIGHT: f32 = 12.0;
-pub const BLOCK_PORT_HEIGHT: f32 = 10.0;
 
 // ----------------- Data Models -----------------
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -278,7 +276,7 @@ impl Block {
         let b_left = bx;
         let b_top = by;
         let b_right = bx + (BLOCK_WIDTH * zoom_factor);
-        let b_bottom = by + ((BLOCK_HEIGHT + BLOCK_HEADER_HEIGHT + BLOCK_PORT_HEIGHT) * zoom_factor);
+        let b_bottom = by + (BLOCK_HEIGHT * zoom_factor);
         (b_left, b_top, b_right, b_bottom)
     }
 

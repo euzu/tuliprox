@@ -136,7 +136,8 @@ then one every 2 seconds. A toast over the limit is dropped (`frontend/src/servi
 
 The frame reports its height with `resize`. The parent clamps the value to 80 to 2000 CSS pixels. A frame starts at
 200 pixels. The theme tokens the frame receives are a fixed list of 41 CSS custom properties, not the whole computed
-style (`THEME_TOKENS` in `plugin_frame.rs`).
+style (`THEME_TOKENS` in `plugin_frame.rs`). `--color-scheme` comes with them and sets the
+`color-scheme` of the frame, so that `light-dark()` in a value picks the same side as the app.
 
 ## Localisation
 

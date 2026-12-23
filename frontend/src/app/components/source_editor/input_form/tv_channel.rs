@@ -1246,7 +1246,6 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             name="tv_channel_reload_retry"
                             icon="Refresh"
                             title={translate.t("LABEL.RETRY")}
-                            class="secondary"
                             disabled={props.reload_retrying}
                             onclick={Callback::from(move |_| retry.emit(()))}
                         />

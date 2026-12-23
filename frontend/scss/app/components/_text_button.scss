@@ -122,6 +122,23 @@
   }
 }
 
+// Reads as text, for names inside cards, tables and lists that open something.
+// It stays as weak as the base rule, so the place that uses it can style it.
+:where(.tp__text-button).link {
+  min-height: 0;
+  padding-block: var(--padding-micro);
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text-color);
+  fill: currentColor;
+  @include text-button-highlight {
+    background-color: transparent;
+    color: var(--playlist-stats-link-color);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+}
+
 .tp__text-button.active,
 .tp__text-button.primary.active,
 .tp__text-button.secondary.active,
@@ -157,12 +174,12 @@
   border-radius: 10px;
   font-size: var(--font-size-xs);
   line-height: 1.2;
-  background: var(--theme-brand-surface-soft);
+  background: var(--theme-surface-soft);
   // The strongest text color: muted or title text on a soft surface is too close to the background.
-  color: var(--theme-brand-text);
+  color: var(--theme-text);
 }
 
 .tp__text-button.active .tp__text-button__badge {
-  background: var(--theme-brand-primary-active-soft);
-  color: var(--theme-brand-text);
+  background: var(--theme-primary-active-soft);
+  color: var(--theme-text);
 }

@@ -407,8 +407,7 @@ pub fn GroupManagement(props: &GroupManagementProps) -> Html {
     html! {
         <Card>
             <Panel value={GROUP_DISPLAY_PANEL.intern()} active={active_panel.clone()}>
-                <div class="tp__config-view__header">
-                    <h2>{ translate.t("LABEL.RBAC_GROUP_MANAGEMENT") }</h2>
+                <div class="tp__rbac__actions">
                     <TextButton class="primary" name="add_group"
                         icon="Add"
                         title={translate.t("LABEL.RBAC_ADD_GROUP")}

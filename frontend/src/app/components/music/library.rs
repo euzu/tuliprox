@@ -308,7 +308,6 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                     <div class="tp__music-tab__load-more">
                         <TextButton
                             name="music-albums-more"
-                            class="secondary"
                             title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
                             disabled={*loading}
                             onclick={load_more}
@@ -682,7 +681,6 @@ pub fn SongsPage(props: &SongsPageProps) -> Html {
                         <span>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</span>
                         <TextButton
                             name="music-songs-retry"
-                            class="secondary"
                             title={translate.t("LABEL.RETRY")}
                             onclick={on_retry_click}
                         />
@@ -822,7 +820,7 @@ pub fn PlaylistCard(props: &PlaylistCardProps) -> Html {
             <CoverImage cover_url={playlist.cover_url.clone()} size={super::model::COVER_SIZE_CARD} generated_id={playlist.id.clone()} generated_name={playlist.name.clone()} />
             <TextButton
                 name={format!("playlist-title-{}", playlist.id)}
-                class="tertiary tp__music-tab__tile-title"
+                class="link tp__music-tab__tile-title"
                 title={playlist.name.clone()}
                 hint={Some(playlist.name.clone())}
                 aria_label={Some(playlist.name.clone())}
@@ -1148,7 +1146,6 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                     <div class="tp__music-tab__load-more">
                         <TextButton
                             name="music-playlists-retry"
-                            class="secondary"
                             title={translate.t("LABEL.RETRY")}
                             disabled={*loading}
                             onclick={on_retry_clicked}
@@ -1160,7 +1157,6 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                     <div class="tp__music-tab__load-more">
                         <TextButton
                             name="music-playlists-more"
-                            class="secondary"
                             title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
                             disabled={*loading}
                             onclick={load_more}
@@ -1179,7 +1175,6 @@ pub fn PlaylistsPage(props: &PlaylistsPageProps) -> Html {
                     <TextButton
                         name="music-import-spotify"
                         icon="Download"
-                        class="secondary"
                         title={translate.t("LABEL.MUSIC_IMPORT_SPOTIFY")}
                         onclick={open_import}
                     />

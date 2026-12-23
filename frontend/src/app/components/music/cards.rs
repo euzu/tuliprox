@@ -138,7 +138,7 @@ pub fn TrackTile(props: &TrackTileProps) -> Html {
             </div>
             <TextButton
                 name={format!("tile-title-{}", track.id)}
-                class="tertiary tp__music-tab__tile-title"
+                class="link tp__music-tab__tile-title"
                 title={track.title.clone()}
                 hint={Some(track.title.clone())}
                 aria_label={Some(track.title.clone())}
@@ -231,7 +231,7 @@ pub fn TrackGrid(props: &TrackGridProps) -> Html {
             >
                 { for props.tracks.borrow().iter().enumerate().map(|(index, track)| html! {
                     <TrackTile
-                        key={track.id.clone()}
+                        key={format!("{index}-{}", track.id)}
                         track={track.clone()}
                         play_tracks={props.tracks.clone()}
                         play_index={index}
@@ -307,7 +307,7 @@ pub fn AlbumCard(props: &AlbumCardProps) -> Html {
             </div>
             <TextButton
                 name={format!("album-title-{}", album.id)}
-                class="tertiary tp__music-tab__tile-title"
+                class="link tp__music-tab__tile-title"
                 title={album.name.clone()}
                 hint={Some(album.name.clone())}
                 aria_label={Some(album.name.clone())}
@@ -348,7 +348,7 @@ pub fn ArtistCard(props: &ArtistCardProps) -> Html {
             <CoverImage cover_url={artist.cover_url.clone()} size={COVER_SIZE_CARD} round=true generated_id={artist.id.clone()} generated_name={artist.name.clone()} />
             <TextButton
                 name={format!("artist-title-{}", artist.id)}
-                class="tertiary tp__music-tab__tile-title"
+                class="link tp__music-tab__tile-title"
                 title={artist.name.clone()}
                 hint={Some(artist.name.clone())}
                 aria_label={Some(artist.name.clone())}
@@ -392,7 +392,7 @@ pub fn GenreCard(props: &GenreCardProps) -> Html {
             <TextButton
                 name={format!("genre-{}", genre.name)}
                 icon="Music"
-                class="tertiary tp__music-tab__genre-open"
+                class="link tp__music-tab__genre-open"
                 title={genre.name.clone()}
                 aria_label={Some(genre.name.clone())}
                 onclick={open}
@@ -464,7 +464,7 @@ pub fn StationCard(props: &StationCardProps) -> Html {
             </div>
             <TextButton
                 name={format!("station-title-{}", station.id)}
-                class="tertiary tp__music-tab__tile-title"
+                class="link tp__music-tab__tile-title"
                 title={station.name.clone()}
                 hint={Some(station.name.clone())}
                 aria_label={Some(station.name.clone())}

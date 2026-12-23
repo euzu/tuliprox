@@ -14,7 +14,7 @@ use crate::{
     app::{
         components::{
             job_rejected_message, select::Select, selection_first, Chip, ConfirmDialog, DropDownOption, FieldLabel,
-            LoadingIndicator, NoContent, SplitPane, TabItem, TabSet, TextButton,
+            LoadingIndicator, NoContent, PageHeader, SplitPane, TabItem, TabSet, TextButton,
         },
         context::FailoverGroupsNavigation,
     },
@@ -1034,15 +1034,14 @@ pub fn FailoverGroupsView() -> Html {
 
     html! {
         <div class="tp__failover-groups">
-            <div class="tp__failover-groups__header">
-                <h2>{ translate.t("LABEL.FAILOVER_GROUPS") }</h2>
+            <PageHeader title={translate.t("LABEL.FAILOVER_GROUPS")}>
                 if !names.is_empty() {
                     <div class="tp__failover-groups__target">
                         <FieldLabel label={translate.t("LABEL.TARGET")} field_id="FAILOVER_GROUP_TARGET.TARGET"/>
                         <Select name="failover_group_target" multi_select={false} on_select={on_target_select} options={options}/>
                     </div>
                 }
-            </div>
+            </PageHeader>
             if let Some(error) = load_error {
                 <p class="tp__failover-groups__banner tp__failover-groups__banner--error" role="alert">
                     { format!("{}: {error}", translate.t("MESSAGES.FAILOVER_GROUPS_FILE_ERROR")) }
@@ -1064,22 +1063,27 @@ pub fn FailoverGroupsView() -> Html {
                             preselect={(*active_preselect).clone().filter(|active| active.preselect.target == *name)}
                             on_preselect_applied={on_preselect_applied}/>
                     },
-                    (Some(found), None) => html! {
+                    (Some(found), None) => {
+                        let orphans = sections_in_state(found, FailoverTargetState::Orphan);
+                        let disabled = sections_in_state(found, FailoverTargetState::Disabled);
+                        let has_sections = !orphans.is_empty() || !disabled.is_empty();
+                        html! {
                         <>
                             <NoContent text={translate.t("MESSAGES.FAILOVER_GROUPS_NO_TARGETS")}/>
-                            <DiagnosticsPanel
+                            if has_sections { <DiagnosticsPanel
                                 diagnostics={shared::model::FailoverOverrideDiagnosticsDto::default()}
                                 findings={Vec::new()}
                                 draft={Rc::new(shared::model::TargetFailoverOverridesDto::new(""))}
-                                orphans={sections_in_state(found, FailoverTargetState::Orphan)}
-                                disabled={sections_in_state(found, FailoverTargetState::Disabled)}
+                                orphans={orphans}
+                                disabled={disabled}
                                 assignable={Vec::new()}
                                 read_only={read_only}
                                 on_op={Callback::noop()}
                                 on_select={Callback::noop()}
                                 on_assign={on_assign}
-                                on_delete_orphan={on_delete_orphan}/>
+                                on_delete_orphan={on_delete_orphan}/> }
                         </>
+                        }
                     },
                 }
             }

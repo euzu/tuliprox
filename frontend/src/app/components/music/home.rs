@@ -245,7 +245,7 @@ pub fn HomePage(props: &HomePageProps) -> Html {
                                 <TextButton
                                     key={genre.name.clone()}
                                     name={format!("genre-chip-{}", genre.name)}
-                                    class="tertiary tp__music-tab__genre-chip"
+                                    class="tp__music-tab__genre-chip"
                                     title={genre.name.clone()}
                                     aria_label={Some(genre.name.clone())}
                                     onclick={Callback::from(move |_: String| on_open_genre.emit(name.clone()))}

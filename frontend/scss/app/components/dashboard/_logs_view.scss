@@ -7,13 +7,7 @@
   height: 100%;
   min-height: 24rem;
   gap: var(--gap-default);
-  padding-bottom: var(--padding-default);
-
-  &__header {
-    display: flex;
-    flex-flow: row nowrap;
-    align-items: center;
-  }
+  padding: var(--padding-default) 0;
 
   &__body {
     display: flex;

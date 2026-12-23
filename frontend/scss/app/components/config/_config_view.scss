@@ -121,7 +121,7 @@
 
   &__header {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(size.$config-grid-cell-width, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, size.$config-grid-cell-width), 1fr));
     max-width: calc(size.$config-max-grid-cells * size.$config-grid-cell-width + 2 * 1rem);
     gap: var(--gap-large);
     box-sizing: border-box;
@@ -130,7 +130,7 @@
 
   &__body {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(size.$config-grid-cell-width, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, size.$config-grid-cell-width), 1fr));
     gap: var(--gap-large);
     box-sizing: border-box;
     width: 100%;
@@ -228,16 +228,18 @@
   }
 }
 
+// A tab with unsaved changes carries a dot.
 .tp__tab__modified {
-  &__active {
-    button {
-      border-color: var(--warn-color);
-    }
-  }
-
+  &__active,
   &__inactive {
-    button {
-      border-color: var(--warn-color);
+    &::after {
+      content: "";
+      flex: none;
+      width: 0.5rem;
+      height: 0.5rem;
+      margin-inline-start: auto;
+      border-radius: 50%;
+      background-color: var(--warn-color);
     }
   }
 }
@@ -362,55 +364,12 @@
 }
 
 .tp__reverse-proxy-config-view {
-  // Page tabs: flat with an underline, so they do not look like the config page selector above them.
   // Compound selector: must win over the base `.tp__tab-set` (`height: 100%; overflow: hidden`) regardless of
   // stylesheet order, otherwise the tabset shrinks to the page height and clips its content.
   &__tabset.tp__tab-set {
     flex: 0 0 auto;
     height: auto;
     overflow: visible;
-
-    .tp__tab-set__header {
-      flex-flow: row nowrap;
-      gap: 0;
-      padding: 0;
-      border-bottom: 2px solid var(--border-color);
-    }
-
-    // Neighbouring tabs share one border; the active tab lies on top of them.
-    .tp__tab-set__tab {
-      margin-bottom: -2px;
-
-      + .tp__tab-set__tab {
-        margin-inline-start: -1px;
-      }
-
-      &--active {
-        z-index: 1;
-      }
-
-      .tp__text-button,
-      .tp__text-button:not(.active) {
-        min-height: 2.75rem;
-        border: 1px solid var(--border-color);
-        border-bottom: 3px solid transparent;
-        border-radius: var(--border-radius) var(--border-radius) 0 0;
-        background-color: transparent;
-        color: var(--modest-text-color);
-        fill: currentColor;
-        backdrop-filter: none;
-        -webkit-backdrop-filter: none;
-      }
-
-      .tp__text-button.active,
-      &--active .tp__text-button,
-      &--active .tp__text-button:not(.active) {
-        border-color: var(--tab-active-border-color);
-        border-bottom-color: var(--primary-color);
-        background-color: var(--tab-active-background-color);
-        color: var(--tab-active-color);
-      }
-    }
 
     .tp__tab-set__body,
     .tp__tab-set__panel {

@@ -1,59 +1,172 @@
 @use "../../../size" as size;
 
-$form-width: 520px;
-
 .tp__source-editor-form-wrapper {
   position: absolute;
-  height: 100%;
-  top: 0;
-  left: 100%;
-  width: $form-width;
+  inset-block: 0;
+  inset-inline-end: 0;
   z-index: 10;
-  transition: all 0.4s ease;
-  overflow: auto; pointer-events: auto;
-  touch-action: pan-x pan-y;
-  -webkit-overflow-scrolling: touch;
+  box-sizing: border-box;
+  width: min(100%, var(--source-editor-form-width));
+  visibility: hidden;
+  transform: translateX(100%);
+  transition: transform 0.3s ease, visibility 0.3s;
+  pointer-events: auto;
 
-  .tp__card {
-     background-color: var(--card-background-color);
+  [dir="rtl"] & {
+    transform: translateX(-100%);
+  }
+
+  &.active,
+  [dir="rtl"] &.active {
+    visibility: visible;
+    transform: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
   }
 }
 
-.tp__source-editor-form-wrapper.active {
-  left: calc(100% - $form-width);
-}
-
+// What is edited on top, the buttons at the bottom, only the fields between them scroll.
 .tp__source-editor-form {
-  padding: 0 var(--padding-mini) var(--padding-mini) var(--padding-mini);
-  border-radius: var(--border-radius);
-  background-color: var(--card-background-color);
+  display: flex;
+  flex-flow: column;
+  box-sizing: border-box;
+  height: 100%;
+  overflow: hidden;
+  // Cards are translucent in the dark themes, the graph behind the form must not show through.
+  background: linear-gradient(var(--card-background-color) 0 100%) var(--background-color);
+  border-inline-start: 1px solid var(--card-border-color);
+  box-shadow: var(--card-shadow);
 
-  &__body {
-    background-color: var(--card-background-color);
-    border: 1px solid var(--card-border-color);
-
+  &__header {
     display: flex;
-    flex-flow: column;
-    width: 100%;
-    overflow: hidden;
+    flex: 0 0 auto;
+    align-items: baseline;
+    gap: var(--gap-default);
+    padding: var(--padding-small) var(--padding-default);
+    border-bottom: 1px solid var(--border-color);
 
-    &__pages {
-      display: flex;
-      flex-flow: column;
-      width: 100%;
-
-      .tp__card {
-        border: none;
-      }
+    h2 {
+      margin: 0;
+      font-size: var(--font-size-lg);
     }
+  }
+
+  &__name {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--modest-text-color);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   &__content {
     display: flex;
-    flex-flow: row;
-    gap: var(--gap-default);
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  &__sections {
+    display: flex;
+    flex: 0 0 auto;
+    flex-flow: column nowrap;
+    gap: var(--gap-micro);
     box-sizing: border-box;
-    overflow: hidden;
+    width: var(--source-editor-form-sections-width);
+    padding: var(--padding-small);
+    overflow: hidden auto;
+    border-inline-end: 1px solid var(--border-color);
+
+    &.disabled {
+      opacity: 0.4;
+    }
+  }
+
+  &__section {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--gap-default);
+    min-height: var(--segment-height);
+    padding: 0 var(--padding-small);
+    border: 0;
+    border-radius: var(--border-radius-small);
+    background-color: transparent;
+    color: var(--modest-text-color);
+    fill: currentColor;
+    font-size: var(--font-size-base);
+    font-weight: 600;
+    text-align: start;
+
+    .svg-icon {
+      flex: 0 0 auto;
+      width: 1.2rem;
+      height: 1.2rem;
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: -2px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover:not(:disabled) {
+        background-color: var(--theme-primary-hover-soft);
+        color: var(--text-color);
+      }
+    }
+
+    &.active,
+    &.active:hover:not(:disabled) {
+      background-color: var(--menu-item-hover-background-color);
+      color: var(--menu-item-hover-color);
+    }
+  }
+
+  &__body {
+    flex: 1 1 auto;
+    box-sizing: border-box;
+    min-width: 0;
+    padding: var(--padding-default);
+    overflow: hidden auto;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+
+    // Titles of framed groups stand on the frame, above the top edge of the page.
+    .tp__panel {
+      overflow: visible;
+    }
+
+    .tp__text-button {
+      align-self: flex-start;
+    }
+
+    .tp__card {
+      border: 0;
+      padding: 0;
+      overflow: visible;
+      background-color: transparent;
+    }
+
+    .tp__form-field {
+      min-width: 0;
+
+      > .tp__input {
+        width: 100%;
+      }
+    }
+  }
+
+  &__toolbar {
+    display: flex;
+    flex: 0 0 auto;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--gap-default);
+    padding: var(--padding-small) var(--padding-default);
+    border-top: 1px solid var(--border-color);
   }
 
   .tp__form-list__item {
@@ -168,48 +281,37 @@ $form-width: 520px;
       line-height: 1.35;
     }
   }
-
-  &__sidebar {
-    .tp__icon-button.active {
-      background-color: var(--menu-item-hover-background-color);
-      color: var(--menu-item-hover-color);
-    }
-
-    .tp__icon-button {
-      .svg-icon {
-        width: 2rem;
-        height: 2rem;
-      }
-    }
-  }
 }
 
-.tp__source-editor-form.disabled {
-  pointer-events: none;
-  opacity: 0.3;
-}
-
-.tp__input-form__body {
-  width: 100%;
-}
-
+// The page list becomes one line above the fields.
 @media (max-width: size.$mobile-breakpoint) {
-  .tp__source-editor-form-wrapper {
-    left: 100%;
-    width: 100%;
-    max-width: 100%;
-  }
-
-  .tp__source-editor-form-wrapper.active {
-    left: 0;
-  }
-
   .tp__source-editor-form {
-    padding: 0;
-    min-width: 0;
+    border-inline-start: 0;
 
     &__content {
-      min-width: 0;
+      flex-flow: column;
+    }
+
+    &__sections {
+      flex-flow: row nowrap;
+      width: 100%;
+      overflow: auto hidden;
+      scrollbar-width: none;
+      border-inline-end: 0;
+      border-bottom: 1px solid var(--border-color);
+
+      &::-webkit-scrollbar {
+        display: none;
+      }
+    }
+
+    &__section {
+      white-space: nowrap;
+    }
+
+    &__toolbar .tp__text-button {
+      flex: 1 1 0;
+      justify-content: center;
     }
   }
 }

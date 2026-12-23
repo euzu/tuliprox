@@ -1,11 +1,4 @@
 .tp__recording-list {
-  &__header-toolbar {
-    display: flex;
-    flex-flow: row wrap;
-    box-sizing: border-box;
-    justify-content: flex-end;
-  }
-
   &__body {
     overflow: hidden;
   }
@@ -58,18 +51,4 @@
   flex-flow: column;
   gap: var(--gap-large);
   min-width: 18rem;
-}
-
-@media (max-width: 900px) {
-  .tp__recording-list {
-    &__header {
-      align-items: flex-start;
-      flex-flow: column;
-    }
-
-    &__header-toolbar {
-      width: 100%;
-      justify-content: flex-start;
-    }
-  }
 }

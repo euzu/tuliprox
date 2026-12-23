@@ -1,7 +1,7 @@
 use crate::{
     app::components::{
         build_options, input::Input, select::Select, selection_first, BlockId, BlockInstance, Card, DropDownSelection,
-        EditMode, SourceEditorContext, TextButton,
+        EditMode, EditorFormShell, SourceEditorContext,
     },
     config_field, config_field_child, config_field_optional, edit_field_list, edit_field_text, edit_field_text_option,
     generate_form_reducer,
@@ -199,23 +199,9 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-            <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-                <TextButton class="secondary" name="cancel_epg_source_block" icon="Cancel"
-                    title={translate.t("LABEL.CANCEL")} onclick={handle_cancel} />
-                if props.allow_write {
-                    <TextButton class="primary" name="apply_epg_source_block" icon="Accept"
-                        title={translate.t("LABEL.OK")} onclick={handle_apply} />
-                }
-            </div>
-            <div class="tp__source-editor-form__content">
-                <div class="tp__source-editor-form__body">
-                    <div class="tp__source-editor-form__body__pages">
-                        { if props.allow_write { render_edit() } else { render_view() } }
-                    </div>
-                </div>
-            </div>
-        </div>
+        <EditorFormShell name="epg_source_block" allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply}>
+            if props.allow_write { { render_edit() } } else { { render_view() } }
+        </EditorFormShell>
     }
 }
 

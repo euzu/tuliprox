@@ -42,6 +42,7 @@ mod no_access;
 mod no_content;
 mod no_submit_form;
 mod number_input;
+mod page_header;
 mod panel;
 mod playlist;
 mod plugins;
@@ -99,7 +100,7 @@ pub(crate) use self::{
     date_input_action::*, datetime_input::*, drop_down_icon_button::*, error_boundary::*, field_explanation::*,
     field_id::*, field_wrapper::*, filter::*, health_banner::*, hide_content::*, home::*, icon_button::*,
     image_button::*, jobs::*, key_value_editor::*, language_picker::*, loading_indicator::*, loading_screen::*,
-    login::*, metadata_queue::*, music::*, no_access::*, no_content::*, no_submit_form::*, panel::*,
+    login::*, metadata_queue::*, music::*, no_access::*, no_content::*, no_submit_form::*, page_header::*, panel::*,
     particle_flow_background::*, playlist::*, progress_indicator::*, radio_button_group::*, range_slider::*, rbac::*,
     recording_options::*, reveal_content::*, role_based_content::*, search::*, select::*, select_helpers::*,
     selection::*, setup::*, sidebar::*, source_editor::*, split_pane::*, svg_icon::*, tabset::*, tag_list::*,

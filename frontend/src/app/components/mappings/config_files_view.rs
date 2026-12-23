@@ -14,8 +14,8 @@ use super::{
 };
 use crate::{
     app::components::{
-        define_table_columns, input::Input, select::Select, selection_first_owned, Breadcrumbs, ConfirmDialog,
-        DropDownOption, DropDownSelection, LoadingIndicator, NoContent, SplitPane, Table, TableDefinition, TextButton,
+        define_table_columns, input::Input, select::Select, selection_first_owned, ConfirmDialog, DropDownOption,
+        DropDownSelection, LoadingIndicator, NoContent, PageHeader, SplitPane, Table, TableDefinition, TextButton,
     },
     config_field_child,
     hooks::{use_service_context, use_unsaved_changes_guard},
@@ -159,10 +159,6 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
     let services = use_service_context();
     let translate = use_translation();
     let can_write = services.auth.has_permission(Permission::ConfigWrite);
-    let breadcrumbs = use_memo((), {
-        let translate = translate.clone();
-        move |()| Rc::new(vec![translate.t(kind.breadcrumb_key())])
-    });
     let files = use_state(|| None::<Rc<Vec<ConfigFileDto>>>);
     let draft = use_state(|| None::<Rc<FileDraft>>);
     let check = use_state(|| CheckState::Idle);
@@ -1097,21 +1093,19 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
 
     html! {
         <div class="tp__mappings">
-            <Breadcrumbs items={&*breadcrumbs}/>
-            <div class="tp__mappings__toolbar">
-                <span class="tp__mappings__selected-file">{ selected_name.clone() }</span>
+            <PageHeader title={translate.t(kind.breadcrumb_key())}
+                subtitle={(!selected_name.is_empty()).then(|| selected_name.clone())}>
                 if current_dirty {
                     <span class="tp__mappings__status">{ translate.t("LABEL.MAPPINGS_UNSAVED") }</span>
                 }
                 if matches!(*check, CheckState::Checking) {
                     <span class="tp__mappings__status">{ translate.t("MESSAGES.MAPPINGS_CHECKING") }</span>
                 }
-                <span class="tp__mappings__spacer"></span>
                 if can_write {
                     <TextButton name={format!("save_{}_file", kind.file_word())} icon="Save" class="primary"
                         title={translate.t("LABEL.SAVE")} disabled={!save_ready} onclick={on_save.clone()}/>
                 }
-            </div>
+            </PageHeader>
             if !can_write {
                 <p class="tp__mappings__hint">{ translate.t(kind.read_only_key()) }</p>
             }

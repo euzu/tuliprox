@@ -681,7 +681,6 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                             <TextButton
                                 name="music-import-copy-missing"
                                 icon="Copy"
-                                class="secondary"
                                 title={translate.t("LABEL.MUSIC_IMPORT_COPY_MISSING")}
                                 disabled={result.missing.is_empty() || *busy}
                                 onclick={copy_missing.clone()}
@@ -751,7 +750,7 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                     <TextButton
                         name="music-import-preview"
                         icon="Search"
-                        class="secondary"
+                        class="primary"
                         title={translate.t("LABEL.MUSIC_IMPORT_PREVIEW")}
                         disabled={preview_disabled}
                         onclick={run_preview}
@@ -760,7 +759,6 @@ pub fn SpotifyImportDialog(props: &SpotifyImportDialogProps) -> Html {
                         <TextButton
                             name="music-import-reload-destination"
                             icon="Refresh"
-                            class="secondary"
                             title={translate.t("LABEL.MUSIC_IMPORT_RELOAD_DESTINATION")}
                             disabled={*busy}
                             onclick={reload_destination}

@@ -2727,7 +2727,7 @@ pub fn BulkTools(props: &BulkToolsProps) -> Html {
     let button = |name: &'static str, kind: BulkTool, label_key: &'static str, open_tool: Callback<BulkTool>| {
         let open_tool = open_tool.clone();
         html! {
-            <TextButton class="secondary" {name} title={translate.t(label_key)} onclick={Callback::from(move |_: String| open_tool.emit(kind))} />
+            <TextButton {name} title={translate.t(label_key)} onclick={Callback::from(move |_: String| open_tool.emit(kind))} />
         }
     };
 

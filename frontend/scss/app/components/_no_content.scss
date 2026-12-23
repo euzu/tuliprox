@@ -41,8 +41,7 @@
   &__hint {
     margin: 0.25rem 0 0;
     max-width: 28rem;
-    color: var(--text-color-secondary, currentColor);
-    opacity: 0.75;
+    color: var(--theme-text-muted);
     font-size: 0.875rem;
     line-height: 1.4;
   }

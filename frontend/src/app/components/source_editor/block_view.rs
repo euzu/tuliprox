@@ -1,16 +1,26 @@
 use super::layout::PLUGIN_TILE_WIDTH;
 use crate::{
-    app::components::{Block, BlockId, BlockInstance, BlockType, PluginSlot, PortStatus},
+    app::components::{AppIcon, Block, BlockId, BlockInstance, BlockType, PluginSlot, PortStatus},
     html_if,
     i18n::use_translation,
 };
-use shared::model::PluginSlotDto;
+use shared::{
+    model::{ConfigInputDto, PluginSlotDto},
+    utils::BATCH_SCHEME_PREFIX,
+};
 use web_sys::{HtmlElement, MouseEvent, TouchEvent};
 use yew::{
     classes, component, html, use_effect_with, use_mut_ref, use_node_ref, Callback, Html, Properties, TargetCast,
 };
 
 const DOUBLE_TAP_THRESHOLD_MS: f64 = 320.0;
+
+/// An input that stands for several accounts: listed as aliases or read from a batch file.
+fn is_batch_input(input: &ConfigInputDto) -> bool {
+    input.input_type.is_batch()
+        || input.url.trim().starts_with(BATCH_SCHEME_PREFIX)
+        || input.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty())
+}
 
 fn is_span_target<E: TargetCast>(e: &E) -> bool {
     e.target_dyn_into::<web_sys::Element>().is_some_and(|target| target.tag_name().eq_ignore_ascii_case("span"))
@@ -164,24 +174,39 @@ pub fn BlockView(props: &BlockProps) -> Html {
         }
         translate.t(&format!("SOURCE_EDITOR.BRICK_{block_type}"))
     });
-    let (title, show_type, is_batch) = {
-        let (dto_title, show_type, is_batch) = match &block.instance {
-            BlockInstance::Input(dto) => dto.aliases.as_ref().map_or((dto.name.to_string(), true, false), |a| {
-                if a.is_empty() {
-                    (dto.name.to_string(), true, false)
-                } else {
-                    (if dto.name.is_empty() { a[0].name.to_string() } else { dto.name.to_string() }, true, true)
-                }
-            }),
-            BlockInstance::Target(dto) => (dto.name.clone(), true, false),
-            BlockInstance::EpgSource(dto) => (dto.name.clone(), true, false),
-            BlockInstance::Output(_output) => (type_label.clone(), false, false),
-        };
-        if dto_title.is_empty() {
-            (type_label.clone(), false, is_batch)
-        } else {
-            (dto_title, show_type, is_batch)
+    let title = match &block.instance {
+        BlockInstance::Input(dto) if dto.name.is_empty() => dto
+            .aliases
+            .as_ref()
+            .and_then(|aliases| aliases.first())
+            .map_or_else(String::new, |alias| alias.name.to_string()),
+        BlockInstance::Input(dto) => dto.name.to_string(),
+        BlockInstance::Target(dto) => dto.name.clone(),
+        BlockInstance::EpgSource(dto) => dto.name.clone(),
+        BlockInstance::Output(_) => String::new(),
+    };
+    let named = !title.is_empty();
+    let title = if named { title } else { type_label.clone() };
+
+    // The second line: the type of a named block, what kind of block it is otherwise.
+    let mut notes = Vec::new();
+    if named {
+        notes.push(type_label);
+    }
+    if matches!(block.instance, BlockInstance::Output(_)) {
+        notes.push(translate.t("LABEL.OUTPUT"));
+    }
+    let sub_label = notes.join(" \u{b7} ");
+
+    let batch_badge = match &block.instance {
+        BlockInstance::Input(dto) if is_batch_input(dto) => {
+            let batch = translate.t("LABEL.BATCH");
+            Some(match dto.aliases.as_ref().map_or(0, Vec::len) {
+                0 => batch,
+                count => format!("{batch} +{count}"),
+            })
         }
+        _ => None,
     };
 
     let plugin_issue = props.plugin_issue.clone();
@@ -195,21 +220,12 @@ pub fn BlockView(props: &BlockProps) -> Html {
     html! {
         <div id={format!("block-{block_id}")} class={format!("tp__source-editor__block no-select tp__source-editor__block-{}{}{}{}", block_type, if props.edited {" tp__source-editor__block-editing"} else {""}, if props.selected {" tp__source-editor__block-selected"} else {""}, if plugin_issue.is_some() {" tp__source-editor__block--plugin-issue"} else {""})}
               ref={block_ref} title={tooltip}>
-            <div class={"tp__source-editor__block-header"}>
-                // Block handle (drag)
-                <div class="tp__source-editor__block-handle" onmousedown={handle_mouse_down.clone()} ontouchstart={handle_touch_start.clone()} />
-                // Delete button for block
-                {
-                    html_if!(delete_mode, {
-                        <div class={"tp__source-editor__block-header-actions"}>
-                        <div class="tp__source-editor__block-delete" onclick={
-                            Callback::from(move |_| delete_block.emit(block_id))
-                        }></div>
-                        </div>
-                    })
-                }
-            </div>
-            <div class={if is_batch { "tp__source-editor__block-content  tp__source-editor__block-batch" } else { "tp__source-editor__block-content" }} onmousedown={handle_mouse_down} ontouchstart={handle_touch_start} ontouchend={handle_touch_end} ondblclick={handle_edit}>
+            if delete_mode {
+                <div class="tp__source-editor__block-delete" onclick={Callback::from(move |_| delete_block.emit(block_id))}>
+                    <AppIcon name="Delete" />
+                </div>
+            }
+            <div class="tp__source-editor__block-content" onmousedown={handle_mouse_down} ontouchstart={handle_touch_start} ontouchend={handle_touch_end} ondblclick={handle_edit}>
                 // A `div`, not a `span`: a span target is a port and does not start a block drag.
                 if let Some(issue) = plugin_issue {
                     <div class="tp__source-editor__block-issue" role="img" aria-label={issue.clone()} title={issue}>{"!"}</div>
@@ -221,12 +237,13 @@ pub fn BlockView(props: &BlockProps) -> Html {
                     <div class="tp__source-editor__block-label">
                         { title }
                     </div>
-                    {
-                        html_if!(show_type, {
-                          <span class="tp__source-editor__block-sub-label">{type_label.clone()}</span>
-                        })
+                    if !sub_label.is_empty() {
+                        <div class="tp__source-editor__block-sub-label">{ sub_label }</div>
                     }
                 </div>
+                if let Some(badge) = batch_badge {
+                    <div class="tp__source-editor__block-badge">{ badge }</div>
+                }
 
                {html_if!(has_input_port, {
                 // Left port
@@ -256,11 +273,25 @@ pub fn BlockView(props: &BlockProps) -> Html {
                     }} />
                 })}
             </div>
-           {html_if!(is_batch, {
-                <div class="tp__source-editor__block-batch-banner">
-                 <div class="tp__source-editor__block-batch-banner-label">{"batch"}</div>
-                </div>
-           })}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::model::{ConfigInputAliasDto, InputType};
+
+    #[test]
+    fn an_input_with_aliases_or_a_batch_file_is_a_batch() {
+        let plain = ConfigInputDto { url: "http://provider.example".to_string(), ..Default::default() };
+        assert!(!is_batch_input(&plain));
+        assert!(!is_batch_input(&ConfigInputDto { aliases: Some(Vec::new()), ..plain.clone() }));
+        assert!(is_batch_input(&ConfigInputDto {
+            aliases: Some(vec![ConfigInputAliasDto::default()]),
+            ..plain.clone()
+        }));
+        assert!(is_batch_input(&ConfigInputDto { url: "batch://accounts.csv".to_string(), ..plain.clone() }));
+        assert!(is_batch_input(&ConfigInputDto { input_type: InputType::XtreamBatch, ..plain }));
     }
 }

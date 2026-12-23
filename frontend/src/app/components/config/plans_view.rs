@@ -8,7 +8,7 @@ use crate::{
         select::Select,
         selection_first_owned,
         userlist::{ProxyTypeInput, ProxyTypeView},
-        AppIcon, Breadcrumbs, Card, CustomDialog, DropDownSelection, FieldWrapper, NoContent, Table, TableDefinition,
+        AppIcon, Card, CustomDialog, DropDownSelection, FieldWrapper, NoContent, PageHeader, Table, TableDefinition,
         TextButton, ToggleSwitch, MSG_BYTE_SIZE_INVALID,
     },
     config_field_child,
@@ -163,7 +163,6 @@ pub fn PlansView() -> Html {
     let popup_is_open = use_state(|| false);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
     let selected_index = use_state(|| None::<usize>);
-    let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLANS")]));
 
     // Load plans from plans.yml on mount.
     {
@@ -739,15 +738,11 @@ pub fn PlansView() -> Html {
 
     html! {
         <div class="tp__plans-view tp__list-view">
-            <Breadcrumbs items={&*breadcrumbs} />
+            <PageHeader title={translate.t("LABEL.PLANS")}>
+                <TextButton class="primary" name="add_plan" icon="Add" title={translate.t("LABEL.ADD_PLAN")} onclick={handle_add_plan.clone()} />
+            </PageHeader>
             <div class="tp__list-view__body">
                 <Card class="tp__api-config-card">
-                    <div class="tp__api-config-view__section-header tp__list-list__header">
-                        <div class="tp__api-config-view__section-title">{translate.t("LABEL.PLANS")}</div>
-                        <div class="tp__toolbar">
-                            <TextButton class="primary" name="add_plan" icon="Add" title={translate.t("LABEL.ADD_PLAN")} onclick={handle_add_plan.clone()} />
-                        </div>
-                    </div>
                     <div class="tp__api-config-view__proxy-server tp__api-config-view__proxy-server__edit">
                         {
                             if plans.is_empty() {

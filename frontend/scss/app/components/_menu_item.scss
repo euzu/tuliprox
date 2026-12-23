@@ -8,14 +8,14 @@
   appearance: none;
   background-color: transparent;
   border: none;
-  box-sizing: content-box;
-  padding: 12px;
+  box-sizing: border-box;
+  min-height: var(--segment-height);
+  padding: 0 var(--padding-small);
   border-radius: var(--border-radius);
   cursor: pointer;
   font: inherit;
-  text-align: left;
+  text-align: start;
 
-  height: 1.3rem;
   .svg-icon {
     width: 1.3rem;
     height: 1.3rem;

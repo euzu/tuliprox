@@ -572,7 +572,7 @@ pub fn PluginSettingsPanel(props: &PluginSettingsPanelProps) -> Html {
                     if *edit_mode && can_edit {
                         <div class="tp__config-view__toolbar tp__form-page__toolbar">
                             <TextButton
-                                class="secondary"
+                                class="primary"
                                 name="save_plugin_settings"
                                 icon="Save"
                                 title={translate.t("LABEL.SAVE")}

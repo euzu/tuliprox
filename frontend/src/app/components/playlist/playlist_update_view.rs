@@ -1,6 +1,6 @@
 use crate::{
     app::{
-        components::{job_rejected_message, Breadcrumbs, InputUpdateCard, TextButton},
+        components::{job_rejected_message, InputUpdateCard, PageHeader, TextButton},
         ConfigContext,
     },
     error::Error,
@@ -147,7 +147,6 @@ pub fn PlaylistUpdateView() -> Html {
     let services_ctx = use_service_context();
     let can_write_playlist = services_ctx.auth.has_permission(Permission::PlaylistWrite);
     let can_write_library = services_ctx.auth.has_permission(Permission::LibraryWrite);
-    let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.UPDATE")]));
     let bulk_submission = use_reducer(PlaylistUpdateBulkSubmissionState::default);
     let library_progress = use_state(|| None::<LibraryScanProgressEvent>);
     let initial_connection_context = services_ctx.websocket.connection_context();
@@ -470,9 +469,7 @@ pub fn PlaylistUpdateView() -> Html {
     );
     html! {
       <div class="tp__playlist-update-view">
-         <Breadcrumbs items={&*breadcrumbs}/>
-         <div class="tp__playlist-update-view__header">
-          <h1>{ translate.t("LABEL.UPDATE")}</h1>
+         <PageHeader title={translate.t("LABEL.UPDATE")}>
         { html_if!(can_write_playlist && imdb_enabled, {
             <TextButton name="update_imdb_ratings"
                    icon="Refresh"
@@ -489,7 +486,7 @@ pub fn PlaylistUpdateView() -> Html {
                    title={ translate.t("LABEL.UPDATE_ALL_INPUTS")}
                    onclick={handle_update}></TextButton>
         })}
-        </div>
+         </PageHeader>
          {html_if!(*scope_load_failed, {
              <section class="tp__playlist-update-view__library-status tp__playlist-update-view__library-status--error">
                  <p role="alert">{translate.t("MESSAGES.PLAYLIST_UPDATE.SCOPE_LOAD_FAILED")}</p>
@@ -609,13 +606,7 @@ mod tests {
     #[test]
     fn playlist_update_view_header_has_only_bulk_action_and_keeps_library_read_and_progress() {
         let source = include_str!("playlist_update_view.rs").split("#[cfg(test)]").next().unwrap();
-        let header = source
-            .split_once("<div class=\"tp__playlist-update-view__header\">")
-            .unwrap()
-            .1
-            .split_once("{html_if!(*scope_load_failed")
-            .unwrap()
-            .0;
+        let header = source.split_once("<PageHeader").unwrap().1.split_once("{html_if!(*scope_load_failed").unwrap().0;
         assert_eq!(header.matches("<TextButton").count(), 2, "bulk action and imdb update belong in the header");
         assert!(header.contains("LABEL.UPDATE_ALL_INPUTS"));
         assert!(header.contains("LABEL.UPDATE_IMDB_RATINGS"));
@@ -623,7 +614,6 @@ mod tests {
         assert!(header.contains("can_write_playlist && imdb_enabled"));
         assert!(header.contains("update_imdb_ratings"));
         assert!(header.contains("!connection_context.is_connected()"));
-        assert!(!header.contains("tp__config-view__header-tools"));
         assert!(!source.contains("handle_update_content"));
         assert!(!source.contains("ACTION_UPDATE_LIBRARY"));
         assert!(!source.contains("library_updating"));
@@ -1153,13 +1143,11 @@ mod tests {
     #[test]
     fn playlist_update_view_target_selection_keeps_standard_button_typography() {
         let buttons = include_str!("../../../../scss/app/components/_text_button.scss");
-        let radio_buttons = include_str!("../../../../scss/app/components/_radio_button_group.scss");
         let cards = include_str!("../../../../scss/app/components/playlist/_playlist_update_view.scss");
         assert!(buttons.split_once(".tp__text-button.active,").unwrap().0.contains("font-weight: bold;"));
         let (active_block, _) =
             buttons.split_once(".tp__text-button.active,").unwrap().1.split_once(".tp__text-button__badge").unwrap();
         assert!(!active_block.contains("font-weight"));
-        assert!(!radio_buttons.contains("font-weight"));
         let target_styles = cards.split_once("&__target-toggle {").unwrap().1.split_once("&__action-area").unwrap().0;
         assert!(!target_styles.contains("font-weight"));
         assert!(!target_styles.contains("font:"));

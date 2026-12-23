@@ -7,10 +7,10 @@ use crate::{
             rename_link,
             source_editor::layout::{layout, plugin_tile_origin},
             sync_epg_connections, target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block,
-            BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PluginTileKind,
-            PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar, SubsonicApiHint,
-            TargetMediaKind, TextButton, BLOCK_HEADER_HEIGHT, BLOCK_HEIGHT, BLOCK_PORT_HEIGHT, BLOCK_WIDTH,
-            TOAST_IPTV_AUTO_UNLINKED, TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
+            BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PageHeader,
+            PluginTileKind, PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar,
+            SubsonicApiHint, TargetMediaKind, TextButton, BLOCK_HEIGHT, BLOCK_WIDTH, TOAST_IPTV_AUTO_UNLINKED,
+            TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
         },
         ConfigContext, PlaylistContext,
     },
@@ -42,7 +42,7 @@ use yew::{platform::spawn_local, prelude::*};
 const PENDING_LINE: &str = "pending-line";
 const SELECTION_RECT: &str = "selection-rect";
 
-const BLOCK_MIDDLE_Y: f32 = (BLOCK_HEIGHT + BLOCK_HEADER_HEIGHT + BLOCK_PORT_HEIGHT) / 2.0;
+const BLOCK_MIDDLE_Y: f32 = BLOCK_HEIGHT / 2.0;
 const PORT_SNAP_THRESHOLD: f32 = 100.0;
 const CLONE_OFFSET: f32 = 30.0;
 const MIN_ZOOM_FACTOR: f32 = 0.5;
@@ -1678,9 +1678,8 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                     let editor_state = editor_state_ref.borrow();
                     (editor_state.canvas_offset, editor_state.zoom_factor)
                 };
-                let block_height = BLOCK_HEIGHT + BLOCK_HEADER_HEIGHT + BLOCK_PORT_HEIGHT;
                 world_from_screen(
-                    ((rect.width() as f32 - BLOCK_WIDTH) / 2.0, (rect.height() as f32 - block_height) / 2.0),
+                    ((rect.width() as f32 - BLOCK_WIDTH) / 2.0, (rect.height() as f32 - BLOCK_HEIGHT) / 2.0),
                     canvas_offset,
                     zoom_factor,
                 )
@@ -2551,24 +2550,12 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
     html! {
         <ContextProvider<SourceEditorContext> context={editor_context}>
         <div class={classes!("tp__source-editor", if *is_mobile { "mobile" } else { "" })}>
-            <div class="tp__source-editor__header tp__config-view__header">
-                <h1>{ translate.t(LABEL_SOURCE_EDITOR) } </h1>
-                <div class="tp__config-view__header-tools">
-                </div>
-                {
-                    if props.show_save_button && services.auth.has_permission(Permission::SourceWrite) {
-                        html! {
-                            <TextButton name="sources_save"
-                                class={ "secondary" }
-                                icon={ "Save" }
-                                title={ translate.t(LABEL_SAVE) }
-                                onclick={handle_confirm_save.clone()}></TextButton>
-                        }
-                    } else {
-                        html! {}
-                    }
+            <PageHeader title={translate.t(LABEL_SOURCE_EDITOR)}>
+                if props.show_save_button && services.auth.has_permission(Permission::SourceWrite) {
+                    <TextButton name="sources_save" class="primary" icon="Save"
+                        title={translate.t(LABEL_SAVE)} onclick={handle_confirm_save.clone()} />
                 }
-            </div>
+            </PageHeader>
         <div class="tp__source-editor__content">
             <SourceEditorSidebar
                 allow_write={can_write_sources}

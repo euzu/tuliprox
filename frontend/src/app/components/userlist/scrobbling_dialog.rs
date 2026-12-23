@@ -471,7 +471,6 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
                                     <>
                                         <div class="tp__scrobbling-dialog__actions">
                                             <TextButton
-                                                class="secondary"
                                                 name="refresh_scrobbling"
                                                 icon="Refresh"
                                                 title={translate.t("LABEL.REFRESH")}

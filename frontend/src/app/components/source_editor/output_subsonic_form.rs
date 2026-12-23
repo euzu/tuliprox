@@ -1,5 +1,5 @@
 use crate::{
-    app::components::{BlockId, BlockInstance, Card, EditMode, SourceEditorContext, TextButton},
+    app::components::{BlockId, BlockInstance, Card, EditMode, EditorFormShell, SourceEditorContext},
     i18n::use_translation,
 };
 use shared::model::{SubsonicTargetOutputDto, TargetOutputDto};
@@ -43,24 +43,10 @@ pub fn SubsonicTargetOutputView(props: &SubsonicTargetOutputViewProps) -> Html {
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-            <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-                <TextButton class="secondary" name="cancel_subsonic_output"
-                    icon="Cancel"
-                    title={ translate.t("LABEL.CANCEL")}
-                    onclick={handle_cancel}></TextButton>
-                if props.allow_write {
-                    <TextButton class="primary" name="apply_subsonic_output"
-                        icon="Accept"
-                        title={ translate.t("LABEL.OK")}
-                        onclick={handle_apply}></TextButton>
-                }
-            </div>
-            <div class="tp__input-form__body">
-                <Card class="tp__config-view__card">
-                    <p>{ translate.t("SOURCE_EDITOR.OUTPUT_SUBSONIC_INFO") }</p>
-                </Card>
-            </div>
-        </div>
+        <EditorFormShell name="subsonic_output" allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply}>
+            <Card class="tp__config-view__card">
+                <p>{ translate.t("SOURCE_EDITOR.OUTPUT_SUBSONIC_INFO") }</p>
+            </Card>
+        </EditorFormShell>
     }
 }

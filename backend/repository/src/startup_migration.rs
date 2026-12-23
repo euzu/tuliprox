@@ -863,10 +863,10 @@ fn marker_file_name() -> String { format!("{MARKER_FILE_GUARD_PREFIX}{STORAGE_VE
 //   V5              – 18 fields, added output_clusters
 //   V6              – 19 fields, added network_access
 //   V7              – 21 fields, added plan and filter
-//   V8 (current)    – 25 fields, added player_features and the trailing
-//                     subsonic_password, music_id and
-//                     exp_date_from_inputs slots (22- to 24-field
-//                     rows still decode)
+//   V8 (current)    – 26 fields, added player_features and the trailing
+//                     subsonic_password, music_id,
+//                     exp_date_from_inputs and proxy_by_network slots
+//                     (22- to 25-field rows still decode)
 //
 // On first startup after an upgrade the file is still in an older format.
 // `migrate_user_db_schema` detects this, converts every record in-place, and
@@ -1904,6 +1904,7 @@ mod tests {
                 subsonic_password: None,
                 music_id: None,
                 exp_date_from_inputs: false,
+                proxy_by_network: None,
             },
         );
         let _ = v8_tree.store(&db_path)?;
@@ -2008,6 +2009,7 @@ mod tests {
             subsonic_password: None,
             music_id: None,
             exp_date_from_inputs: false,
+            proxy_by_network: None,
         };
         repository.commit(vec![("alice".to_string(), cred)])?;
         drop(repository);
@@ -2049,7 +2051,7 @@ mod tests {
         for entry in query.iter() {
             let (_, val) = entry?;
             let arr = val.as_array().ok_or_else(|| io::Error::other("stored record is not an array"))?;
-            assert_eq!(arr.len(), 25, "all records must have 25 fields");
+            assert_eq!(arr.len(), 26, "all records must have 26 fields");
             count += 1;
         }
         assert_eq!(count, 1);

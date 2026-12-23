@@ -807,6 +807,7 @@
       "NETWORK_ACCESS_NETWORKS": "Add one allowed client network per entry in CIDR notation. Both IPv4 and IPv6 are supported, for example `192.168.1.5/32`, `192.168.0.0/16`, `10.0.0.0/8`, or `2001:db8::/32`.\n\nNetworks are checked before GeoIP country rules.",
       "PLAYLIST": "Playlist specifically assigned to the user proxy context.\n\nThe `L`, `V`, and `S` toggles control which output clusters this user should receive from that target:\n`L` = Live, `V` = VOD, `S` = Series.\n\nSelect at least one cluster to activate the filter. If no cluster is selected, the cluster filter is inactive and all clusters are delivered for the assigned target.",
       "PROXY": "Proxy access definitions or roles for the designated user.",
+      "PROXY_BY_NETWORK": "Die Regeln werden der Reihe nach geprüft. Liegt die Adresse des Clients in einem der Netze einer Regel, gilt der Proxy-Modus dieser Regel statt des obigen; ohne Treffer gilt der obige. Fügen Sie pro Eintrag ein Netz in CIDR-Notation hinzu, zum Beispiel `192.168.0.0/16` oder `fd00::/8`.",
       "SERVER": "Target proxy server address or definition.",
       "STATUS": "The active or disabled state of the user proxy credential.",
       "TOKEN": "Unique API token that can be used instead of username/password.",
@@ -1392,6 +1393,7 @@
     "LASTFM_DISABLED": "Die Last.fm-Weiterleitung ist in den Subsonic-Einstellungen deaktiviert."
   },
   "LABEL": {
+    "BATCH": "Batch",
     "EXPAND_COLLAPSE": "Auf- oder zuklappen",
     "COLLAPSE_ALIASES": "Aliasse von {name} einklappen",
     "EXPAND_ALIASES": "Aliasse von {name} ausklappen",
@@ -2164,6 +2166,9 @@
     "SELECTION_POLICY": "Selection Policy",
     "PROVIDER_URLS": "Provider URLs",
     "PROXY": "Proxy",
+    "PROXY_BY_NETWORK": "Proxy nach Netzwerk",
+    "ADD_PROXY_BY_NETWORK_RULE": "Proxy-Regel hinzufügen",
+    "REMOVE_PROXY_BY_NETWORK_RULE": "Proxy-Regel entfernen",
     "ADD_PROXY": "Proxy hinzufuegen",
     "DIRECT": "Direkt",
     "GLOBAL_PROXY": "Globaler Proxy",
@@ -2276,6 +2281,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Weekly timeslot",
     "RECORDING_RULE_SERIES_ID": "Series ID (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Title pattern (optional)",
+    "ADD_RECORDING_RULE": "Regel hinzufügen",
     "RECORDING_RULES": "Recurring Rules",
     "RECORDING_FORM_TARGET_ID": "Target ID",
     "RECORDING_FORM_VIRTUAL_ID": "Virtual ID",

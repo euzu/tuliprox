@@ -975,7 +975,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                             key={playlist.id.clone()}
                             name={format!("add-to-{}", playlist.id)}
                             icon="PlaylistAdd"
-                            class="tertiary tp__music-tab__dialog-playlist"
+                            class="link tp__music-tab__dialog-playlist"
                             title={label}
                             aria_label={Some(playlist.name.clone())}
                             disabled={add_to_playlist_disabled(*busy, *stale)}
@@ -1006,7 +1006,7 @@ pub fn AddToPlaylistDialog(props: &AddToPlaylistDialogProps) -> Html {
                 if *stale {
                     <div class="tp__music-tab__dialog-hint">
                         <p>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</p>
-                        <TextButton name="music-add-refresh" icon="Refresh" class="secondary" title={translate.t("LABEL.RETRY")} disabled={*busy} onclick={refresh_retry} />
+                        <TextButton name="music-add-refresh" icon="Refresh" title={translate.t("LABEL.RETRY")} disabled={*busy} onclick={refresh_retry} />
                     </div>
                 }
                 <div class="tp__music-tab__dialog-new">

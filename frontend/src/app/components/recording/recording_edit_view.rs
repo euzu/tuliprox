@@ -59,7 +59,7 @@ pub fn recording_edit_view() -> Html {
     html! {
         <div class="tp__recording-edit-view tp__list-view">
             <div class="tp__recording-edit-view__body tp__list-view__body">
-                <h1>{ translate.t("LABEL.RECORDING_EDIT_TITLE") }</h1>
+                <PageHeader title={translate.t("LABEL.RECORDING_EDIT_TITLE")} />
                 { body }
             </div>
         </div>
