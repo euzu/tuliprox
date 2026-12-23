@@ -206,6 +206,8 @@ pub struct FailoverGroupsConfig {
     pub match_normalize: ChannelMatchNormalize,
     pub epg_conflict: EpgConflictMode,
     pub name_strip_quality: bool,
+    /// Members stay in their own playlist group beside the group channel.
+    pub keep_members: bool,
     pub policy: FailoverGroupPolicy,
     #[serde(default = "default_true")]
     pub allow_provider_grace: bool,
@@ -226,6 +228,7 @@ impl Default for FailoverGroupsConfig {
             match_normalize: ChannelMatchNormalize::default(),
             epg_conflict: EpgConflictMode::default(),
             name_strip_quality: false,
+            keep_members: false,
             policy: FailoverGroupPolicy::default(),
             allow_provider_grace: true,
             start: FailoverGroupStartConfig::default(),
@@ -280,6 +283,7 @@ impl FailoverGroupsConfig {
         config.match_as_ascii = target.match_as_ascii.unwrap_or(config.match_as_ascii);
         config.epg_conflict = target.epg_conflict.unwrap_or(config.epg_conflict);
         config.name_strip_quality = target.name_strip_quality.unwrap_or(config.name_strip_quality);
+        config.keep_members = target.keep_members.unwrap_or(config.keep_members);
         config.policy = target.policy.unwrap_or(config.policy);
         config.allow_provider_grace = target.allow_provider_grace.unwrap_or(config.allow_provider_grace);
         config.failover.enabled = target.failover.unwrap_or(config.failover.enabled);
@@ -318,6 +322,8 @@ pub struct FailoverGroupsTargetConfig {
     pub epg_conflict: Option<EpgConflictMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_strip_quality: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_members: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<FailoverGroupPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -401,6 +407,7 @@ mod tests {
         );
         assert_eq!(cfg.epg_conflict, EpgConflictMode::Split);
         assert!(!cfg.name_strip_quality);
+        assert!(!cfg.keep_members);
     }
 
     #[test]
@@ -478,12 +485,13 @@ mod tests {
         assert_eq!(global.for_target(&unset), global);
 
         let target: FailoverGroupsTargetConfig = serde_json::from_str(
-            r#"{"enabled":true,"match_by":"epg_channel_id","name_strip_quality":false,"policy":"priority","allow_provider_grace":false,"failover":false}"#,
+            r#"{"enabled":true,"match_by":"epg_channel_id","name_strip_quality":false,"keep_members":true,"policy":"priority","allow_provider_grace":false,"failover":false}"#,
         )
         .expect("parses");
         let effective = global.for_target(&target);
         assert_eq!(effective.match_by, ChannelMatchBy::EpgChannelId);
         assert!(!effective.name_strip_quality);
+        assert!(effective.keep_members);
         assert_eq!(effective.policy, FailoverGroupPolicy::Priority);
         assert!(!effective.allow_provider_grace);
         assert!(!effective.failover.enabled);

@@ -50,6 +50,7 @@ Grouping runs at the end of the target processing, after filters, renames and ma
    playlist but keep their stable virtual ids, so old favourites and direct member requests still play (a request
    for a member id plays the group). When playing via a member id, access control and content filters always evaluate
    the group entry: if the group is filtered or hidden from the user, every member request is rejected with `404`.
+   With [`keep_members`](failover-groups-settings.md#keep_members) the members stay in the playlist as well.
 
 The mapping DSL can steer grouping per channel with the header field `failover_group`: a value forces the channel
 into the group with that key, an empty string (`""`) keeps the channel out of any group.
@@ -559,7 +560,7 @@ contacted while you edit.
   *Exclude*. When the group's order comes from member selectors, the member table cannot be reordered and channels
   found by a selector can only be excluded; edit the rules instead. A small clock icon at the title marks a member
   that offers catch-up. The columns show
-  input, title, resolution, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
+  input, title, resolution, frame rate, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
   the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. They are loaded
   from in-memory data for the selected group only. A paused member offers *Re-enable* in the row actions, which
   closes its circuit right away (and its input circuit when that is what pauses it).
@@ -684,6 +685,7 @@ All keys are optional; the block itself can be left out. Every setting is explai
 | `match_normalize`      | Map  | empty     | Extra normalization: `strip_regex` (removed from the key), `ignore_tokens` (words ignored), `aliases` (key map). |
 | `epg_conflict`         | Enum | `split`   | `split` separates members with different EPG ids into own groups, `ignore` keeps them together.                  |
 | `name_strip_quality`   | Bool | `false`   | Removes quality words (`HD`, `FHD`, `4K`, ...) from the group's name.                                            |
+| `keep_members`         | Bool | `false`   | Members also stay in their own playlist group, so the channel is listed more than once.                          |
 | `policy`               | Enum | `auto`    | Member order: `auto` (ranked by QoS, quality, order) or `priority` (configured order, failing members last).     |
 | `allow_provider_grace` | Bool | `true`    | A start may use the provider grace slot when no free connection is left. Switches while watching never do.       |
 | `start`                | Map  | see below | How a start picks a member.                                                                                      |
@@ -735,6 +737,7 @@ next stream start.
 | `match_as_ascii`       | Bool | (global) | Overrides `match_as_ascii`.                                                      |
 | `epg_conflict`         | Enum | (global) | Overrides `epg_conflict`.                                                        |
 | `name_strip_quality`   | Bool | (global) | Overrides `name_strip_quality`.                                                  |
+| `keep_members`         | Bool | (global) | Overrides `keep_members`.                                                        |
 | `policy`               | Enum | (global) | Overrides `policy`.                                                              |
 | `allow_provider_grace` | Bool | (global) | Overrides `allow_provider_grace`, e.g. `false` for a target with many users.     |
 | `failover`             | Bool | (global) | Overrides `failover.enabled`, e.g. `false` for players that stutter on a switch. |

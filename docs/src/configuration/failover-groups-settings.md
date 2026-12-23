@@ -28,6 +28,7 @@ failover_groups:
     aliases: {}
   epg_conflict: split
   name_strip_quality: false
+  keep_members: false
   policy: auto
   allow_provider_grace: true
   start:
@@ -205,6 +206,18 @@ whole, space-separated words are removed: `ZDF [FHD]` becomes `ZDF`, `ZDF-HD` st
 **Default:** `false`. **Can be overridden per target.**
 
 The group takes name, logo and EPG id of its first channel; this setting changes only the name.
+
+### `keep_members`
+
+Leaves the channels of a group ("members") in their own playlist group, beside the group channel.
+
+**Default:** `false`. **Can be overridden per target.**
+
+- The channel is then listed more than once: once as the group and once per member.
+- A visible member is an ordinary channel with an id of its own. It plays exactly this source and does not switch to
+  another member. Only the group channel does.
+- A member that is the first of its group gets a new channel number, because its number goes to the group channel.
+- Target `sort`, `favourites` and output filters see the visible members like any other channel.
 
 ### `policy`
 
@@ -447,6 +460,7 @@ missing one uses the global value. In the Web UI each override offers "Global (*
 | `match_as_ascii`       | [`match_as_ascii`](#match_as_ascii)             |
 | `epg_conflict`         | [`epg_conflict`](#epg_conflict)                 |
 | `name_strip_quality`   | [`name_strip_quality`](#name_strip_quality)     |
+| `keep_members`         | [`keep_members`](#keep_members)                 |
 | `policy`               | [`policy`](#policy)                             |
 | `allow_provider_grace` | [`allow_provider_grace`](#allow_provider_grace) |
 | `failover`             | [`failover.enabled`](#failoverenabled)          |

@@ -7,7 +7,7 @@ use self::{
         filter_visible_streams, get_adaptive_session_ttl_secs, is_recording_stream, is_stream_metrics_enabled,
         refresh_adaptive_last_seen, update_timestamps, ADAPTIVE_STREAM_CLEANUP_INTERVAL_MILLIS,
     },
-    item::StreamDisplayItem,
+    item::{StreamDisplayItem, StreamViewer},
 };
 use crate::{
     app::{
@@ -28,8 +28,57 @@ use shared::{
         StreamInfoConfigDto, UserCommand, VirtualId,
     },
 };
-use std::{collections::HashMap, rc::Rc, str::FromStr};
+use std::{collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
 use yew::{platform::spawn_local, prelude::*};
+
+/// What the viewers of one shared stream have in common.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum SharedStreamKey {
+    Id(u64),
+    /// Without stream metrics every shared stream has the id 0, the address tells them apart.
+    Url(Arc<str>),
+}
+
+impl SharedStreamKey {
+    fn of(stream: &StreamInfo) -> Option<Self> {
+        let channel = &stream.channel;
+        if !channel.shared {
+            return None;
+        }
+        match channel.shared_stream_id {
+            Some(id) if id != 0 => Some(Self::Id(id)),
+            _ => (!channel.url.is_empty()).then(|| Self::Url(Arc::clone(&channel.url))),
+        }
+    }
+}
+
+/// Puts the viewers of one shared stream together, at the place of the first one.
+/// Every other stream is a group of its own.
+fn group_shared_streams(streams: &[Rc<StreamInfo>]) -> Vec<Vec<Rc<StreamInfo>>> {
+    let mut groups: Vec<Vec<Rc<StreamInfo>>> = Vec::with_capacity(streams.len());
+    let mut places: HashMap<SharedStreamKey, usize> = HashMap::new();
+    for stream in streams {
+        if let Some(key) = SharedStreamKey::of(stream) {
+            if let Some(&place) = places.get(&key) {
+                groups[place].push(Rc::clone(stream));
+                continue;
+            }
+            places.insert(key, groups.len());
+        }
+        groups.push(vec![Rc::clone(stream)]);
+    }
+    groups
+}
+
+/// The key of a row. A shared stream keeps its row while viewers come and go.
+fn stream_group_key(group: &[Rc<StreamInfo>]) -> String {
+    let Some(stream) = group.first() else { return String::new() };
+    match SharedStreamKey::of(stream) {
+        Some(SharedStreamKey::Id(id)) => format!("shared-{id}"),
+        Some(SharedStreamKey::Url(url)) => format!("shared-{url}"),
+        None => stream_display_key(stream),
+    }
+}
 
 fn stream_display_key(stream: &StreamInfo) -> String {
     // Prefer a stable session identity so archive HLS segment addr/uid churn does not remount the row.
@@ -377,10 +426,27 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                         html! {
                             <>
                                 <div class="tp__stream-display__list">
-                                    { for streams.iter().cloned().map(|stream| {
-                                        let key = stream_display_key(&stream);
-                                        let user_comment = user_comments.get(stream.username.as_str()).cloned().flatten();
-                                        html! {
+                                    { for group_shared_streams(streams).into_iter().filter_map(|group| {
+                                        let key = stream_group_key(&group);
+                                        let comment = |stream: &StreamInfo| {
+                                            user_comments.get(stream.username.as_str()).cloned().flatten()
+                                        };
+                                        // A recording has no menu and no user, so a viewer stands for the group.
+                                        let stream = group
+                                            .iter()
+                                            .find(|stream| !is_recording_stream(stream))
+                                            .or_else(|| group.first())
+                                            .map(Rc::clone)?;
+                                        let user_comment = comment(&stream);
+                                        let viewers = if group.len() > 1 {
+                                            group
+                                                .into_iter()
+                                                .map(|stream| StreamViewer { user_comment: comment(&stream), stream })
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        Some(html! {
                                             <StreamDisplayItem
                                                 key={key}
                                                 stream={stream}
@@ -388,8 +454,9 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                                 metrics_enabled={metrics_enabled}
                                                 stream_info={props.stream_info_config.clone()}
                                                 on_popup_click={handle_popup_onclick.clone()}
+                                                viewers={viewers}
                                             />
-                                        }
+                                        })
                                     })}
                                 </div>
                                 <PopupMenu is_open={*popup_is_open} anchor_ref={(*popup_anchor_ref).clone()} on_close={handle_popup_close}>
@@ -461,7 +528,7 @@ enum StreamDisplayAction {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_user_comments, stream_display_key};
+    use super::{build_user_comments, group_shared_streams, stream_display_key, stream_group_key};
     use shared::{
         model::{PlaylistItemType, StreamChannel, StreamInfo, XtreamCluster},
         utils::Internable,
@@ -594,5 +661,34 @@ mod tests {
         assert_eq!(closed, (Some(42), false));
         assert_eq!(open_second, (Some(42), true));
         assert_ne!(closed, open_second, "Reopening the same stream must trigger the effect");
+    }
+
+    #[test]
+    fn viewers_of_one_shared_stream_share_a_row_at_the_place_of_the_first() {
+        let stream = |uid: u32, shared: Option<u64>, url: &str| {
+            let mut stream = test_stream(uid, None, PlaylistItemType::Live);
+            stream.channel.shared = shared.is_some();
+            stream.channel.shared_stream_id = shared;
+            stream.channel.url = url.intern();
+            Rc::new(stream)
+        };
+        let uids = |streams: &[Rc<StreamInfo>]| -> Vec<Vec<u32>> {
+            group_shared_streams(streams).iter().map(|group| group.iter().map(|stream| stream.uid).collect()).collect()
+        };
+
+        let streams = [
+            stream(1, Some(7), "a"),
+            stream(2, None, "a"),
+            stream(3, Some(8), "a"),
+            stream(4, Some(7), "b"),
+            stream(5, None, "a"),
+        ];
+        assert_eq!(uids(&streams), [vec![1, 4], vec![2], vec![3], vec![5]]);
+        assert_eq!(stream_group_key(&streams[..1]), stream_group_key(&streams[3..4]));
+        assert_ne!(stream_group_key(&streams[1..2]), stream_group_key(&streams[4..]));
+
+        // Without metrics the id is 0 for every shared stream.
+        let streams = [stream(1, Some(0), "a"), stream(2, Some(0), "b"), stream(3, Some(0), "a")];
+        assert_eq!(uids(&streams), [vec![1, 3], vec![2]]);
     }
 }

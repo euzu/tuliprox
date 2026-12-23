@@ -17,5 +17,9 @@
     "@types/node": "^26.6.6",
     "esbuild": "^0.28.2",
     "typescript": "latest"
+  },
+  "overrides": {
+    "minimatch": "^11.0.8",
+    "tar": "^8.0.2"
   }
 }

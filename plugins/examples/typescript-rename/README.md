@@ -19,6 +19,10 @@ bin/package-plugin.sh plugins/examples/typescript-rename --wasm plugins/examples
 # -> target/plugin-examples/typescript-rename.tlpx
 ```
 
+`package.json` pins `tar` 8, because every `tar` 7 release has open security advisories. The build above does not use
+`tar`. Ahead-of-time compilation (`jco componentize --aot`) does: its `weval` package still expects `tar` 7 and can not
+unpack its download with version 8.
+
 Install it with the steps in `docs/src/plugins/quickstart.md` (upload, approve, settings
 `{"rename_from": "News", "rename_to": "Plugin News"}`, enable, refresh). `npm test` runs the rename test.
 
