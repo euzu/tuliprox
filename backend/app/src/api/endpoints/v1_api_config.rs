@@ -1410,7 +1410,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
 
     let read_result = {
         let paths = app_state.app_config.paths.load();
-        crate::config_loader::read_app_config_dto_tolerant_mappings(&paths, true, false).await
+        crate::config_loader::read_app_config_dto_tolerant(&paths, true, false).await
     };
     // The plugin lists go out as written: the copy above is env-resolved, and a
     // `${env:VAR}` in a plugin setting or a marketplace source url must not

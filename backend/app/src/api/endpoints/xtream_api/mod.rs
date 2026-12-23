@@ -50,7 +50,7 @@ use crate::{
         get_collection_path, get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path,
         user_get_bouquet_filter, user_get_category_order, xtream_cluster_category_collection, xtream_get_file_path,
         xtream_get_item_for_stream_id, xtream_get_storage_path, xtream_load_rewrite_playlist,
-        xtream_read_playlist_categories, BPlusTreeQuery, GroupMember, VirtualIdRecord,
+        xtream_read_playlist_categories, BPlusTreeQuery, GroupMember, ListDelta, VirtualIdRecord,
     },
     utils::{
         apply_timeshift, debug_if_enabled, file_exists_async, parse_timeshift, prepare_xtream_resource_hosts, request,
@@ -2908,6 +2908,16 @@ async fn xtream_player_api_inner(
     let replay_listing = stream_cluster == Some(XtreamCluster::Live)
         && target.vod_catchup_channels().is_some()
         && user.allows_cluster(XtreamCluster::Video);
+    let has_recordings = recording_vod_documents.as_ref().is_some_and(|documents| !documents.is_empty());
+    if let (Some(cluster), Some(tags)) = (stream_cluster, request.delta_tags()) {
+        // The delta knows no replay flags, and a user without movies gets them cleared.
+        let has_replay = cluster == XtreamCluster::Live && target.vod_catchup_channels().is_some();
+        if category_id.unwrap_or_default() == 0 && !has_replay && !has_recordings {
+            if let Some(response) = xtream_delta_response(app_state, &target, &user, cluster, &tags).await {
+                return response;
+            }
+        }
+    }
     let memory_unfenced =
         target.use_memory_cache && matches!(stream_cluster, Some(XtreamCluster::Video | XtreamCluster::Series));
     let stream_etag = match stream_cluster {
@@ -3040,6 +3050,29 @@ async fn xtream_player_api_inner(
     }
 }
 
+/// The answer to a client that keeps the list and asks for its changes, `None` when this list has no delta.
+async fn xtream_delta_response(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    user: &ProxyUserCredentials,
+    cluster: XtreamCluster,
+    tags: &str,
+) -> Option<axum::response::Response> {
+    let answer = tuliprox_repository::xtream_list_delta(cluster, &app_state.app_config, target, user, Some(tags));
+    Some(match answer.await? {
+        ListDelta::Unchanged { etag } => list_etag::not_modified_response(&etag, Some("application/json"), None),
+        ListDelta::Changes { etag, base, body } => {
+            let body = coalesce_byte_stream(body.map(|part| part.map(Bytes::from).map_err(|error| error.to_string())));
+            list_etag::delta_response(&etag, &base, axum::body::Body::from_stream(body))
+        }
+        ListDelta::Full { etag, entries } => {
+            let mut response = xtream_json_entries_response(xtream_create_content_stream(entries));
+            list_etag::insert_list_headers(response.headers_mut(), &etag);
+            response
+        }
+    })
+}
+
 /// The `get_streams` response for a stream of JSON array entries.
 fn xtream_json_entries_response<S>(content_stream: S) -> axum::response::Response
 where
@@ -3071,11 +3104,15 @@ where
 }
 
 async fn xtream_player_api_get(
+    method: axum::http::Method,
     fingerprint: Fingerprint,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
 ) -> impl IntoResponse + Send {
+    if method != axum::http::Method::GET {
+        headers.remove(list_etag::HEADER_ACCEPT_DELTA);
+    }
     let request = ListRequest::new(&app_state.list_etag, &app_state.app_config, Some(&headers));
     xtream_player_api_inner(&fingerprint, api_req, &app_state, &request).await
 }
