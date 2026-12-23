@@ -581,3 +581,22 @@ fn custom_feed_terms_are_matched_before_the_built_in_patterns() {
     let result = classify_stream("Yankees vs Red Sox Home Dugout", &options);
     assert_eq!(result.feed_hint, Some(FeedSide::Home));
 }
+
+#[test]
+fn a_badge_between_double_separators_keeps_the_channel_delimiter() {
+    assert_eq!(
+        detect_and_strip_feed_hint("Yankees vs Red Sox // Home Feed // DAZN", &[], &[]),
+        ("Yankees vs Red Sox // DAZN".to_string(), Some(FeedSide::Home))
+    );
+    let result = classify("Yankees vs Red Sox // Home Feed // DAZN");
+    assert_eq!(result.team2.as_deref(), Some("Red Sox"), "the channel stays out of the team name");
+}
+
+#[test]
+fn accented_feed_terms_match_the_normalized_text() {
+    let home = vec!["Équipe à domicile".to_string()];
+    let options = ClassifyOptions::new(reference_day()).with_feed_terms(&home, &[]);
+    let result = classify_stream("Yankees vs Red Sox Équipe à domicile", &options);
+    assert_eq!(result.feed_hint, Some(FeedSide::Home));
+    assert_eq!(result.team2.as_deref(), Some("Red Sox"));
+}

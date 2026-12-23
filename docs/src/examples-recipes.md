@@ -315,12 +315,18 @@ inputs:
         scheme: secure_link
         secret: "${env:TULIPROX_SIGNING_SECRET}"
         ttl_secs: 120
+        template: "https://origin.example{path}?md5={signature}&expires={expires}"
 ```
+
+The template sends the viewer to your origin host instead of the provider host; replace
+`origin.example` with your own origin. The path stays the provider path, so the origin below
+serves the same paths and forwards accepted requests to the provider.
 
 nginx side, in front of the same provider paths:
 
 ```nginx
 location /live/ {
+    set $secret "replace-with-the-signing-secret";
     secure_link $arg_md5,$arg_expires;
     secure_link_md5 "$secure_link_expires$uri$secret";
     if ($secure_link = "") { return 403; }
@@ -333,6 +339,14 @@ The `$secret` in nginx is the same value the environment variable holds for Tuli
 `bind_client_ip: true` on the Tuliprox side, the checked string gains the remote address:
 `"$secure_link_expires$uri$remote_addr$secret"`. Use plain stream paths without characters that
 nginx would decode differently in `$uri`; Tuliprox signs the path as it appears in the URL.
+
+Limits of both recipes:
+
+* The location above covers live streams. Movies, series and catch-up use other paths (for example `/movie/`, `/series/`
+  and `/timeshift/`), so add a location with the same check for each one your viewers use.
+* Segments with a relative address in an HLS playlist are requested without the signature and get a `403`. Use the
+  recipes for MPEG-TS streams and files, or let your origin sign the segment addresses as well.
+* `{path}` carries no query. If the provider URL needs its own query parameters, add them at the origin.
 
 ### JWT (HS256) example
 
@@ -352,9 +366,11 @@ inputs:
         ttl_secs: 120
         aud: "tv"
         iss: "tuliprox"
+        template: "https://origin.example{path}?token={token}"
 ```
 
-Tuliprox appends `?token=<jwt>` to the final provider URL. The token carries `sub` (by default a
+The template sends the viewer to your origin host instead of the provider host; replace
+`origin.example` with your own origin. Tuliprox appends `?token=<jwt>` to that signed URL. The token carries `sub` (by default a
 32 character hex HMAC-SHA256 of the user name, or the plain name with `subject: username`),
 `stream` (input name and provider stream id, for example `my-provider/81356`), `path` (the path of
 the signed URL), `exp`, `iat`, `jti`, and the optional `aud`, `iss` and `ip` claims. The origin

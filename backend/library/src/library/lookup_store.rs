@@ -113,7 +113,9 @@ pub(super) async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(task).await.map_err(io::Error::other)?
 }
 
-/// Writes the collected records and empties the list.
+/// Writes the collected records and empties the list. Records whose commit landed count as written, also
+/// when the cleanup behind it failed. The same error from opening the file belongs to an earlier batch,
+/// and nothing of this one is stored then.
 pub(super) async fn flush<V: LookupRecord>(path: &Path, records: &mut Vec<(String, V)>) -> io::Result<()> {
     if records.is_empty() {
         return Ok(());
@@ -121,7 +123,10 @@ pub(super) async fn flush<V: LookupRecord>(path: &Path, records: &mut Vec<(Strin
     let (path, records) = (path.to_path_buf(), std::mem::take(records));
     blocking(move || {
         let items: Vec<_> = records.iter().map(|(key, value)| (key, value)).collect();
-        open_for_update(&path)?.upsert_batch(&items).map(|_| ())
+        match open_for_update(&path)?.upsert_batch(&items) {
+            Err(err) if !tuliprox_btree::committed_cleanup_pending(&err) => Err(err),
+            _ => Ok(()),
+        }
     })
     .await
 }

@@ -581,6 +581,44 @@ fn switching_the_feed_separation_replaces_the_previous_channels() {
 }
 
 #[test]
+fn a_stream_key_from_another_input_does_not_replace_the_previous_channel() {
+    let event = make_event("e1", "mlb", "baseball", IN_TWO_HOURS);
+    let mut planned_stream = stream("m3u:1", "e1", "Game");
+    planned_stream.input_name = "InputA".to_string();
+    let mut plan_input = input(vec![event], vec![planned_stream], settings());
+    plan_input.previous = vec![PreviousChannel {
+        id: "matchday-event-e1-old".to_string(),
+        event_id: "e1".to_string(),
+        members: vec![PreviousMember { input: "InputB".to_string(), stream_key: "m3u:1".to_string() }],
+        ..PreviousChannel::default()
+    }];
+    let plan = plan_channels(plan_input);
+    assert!(
+        !plan.removed.iter().any(|removed| removed.reason == RemovalReason::Replaced),
+        "the same key in another input is a different stream: {:?}",
+        plan.removed
+    );
+}
+
+#[test]
+fn a_stream_of_another_game_with_a_numeric_id_does_not_replace_the_previous_channel() {
+    let game_200 = make_event("mlbstats-200", "mlb", "baseball", IN_TWO_HOURS);
+    let mut plan_input = input(vec![game_200], vec![stream("m3u:2", "mlbstats-200", "Game two")], settings());
+    plan_input.previous = vec![PreviousChannel {
+        id: "matchday-event-mlbstats-100".to_string(),
+        event_id: "mlbstats-100".to_string(),
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:2".to_string() }],
+        ..PreviousChannel::default()
+    }];
+    let plan = plan_channels(plan_input);
+    assert!(
+        !plan.removed.iter().any(|removed| removed.reason == RemovalReason::Replaced),
+        "mlbstats-100 and mlbstats-200 are different events: {:?}",
+        plan.removed
+    );
+}
+
+#[test]
 fn a_previous_channel_past_its_delete_time_is_removed() {
     let mut settings = settings();
     settings.timing.delete = DeleteTiming::AfterEvent;

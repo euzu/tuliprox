@@ -12,6 +12,16 @@
   kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
   Versions before this one do not know `input`, so restore the backup before going back.
   In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
+- **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
+  the members also stay in their own playlist group, beside the group channel.
+- **Viewers of a shared stream are shown together.** The stream list names the channel once and lists everybody who
+  watches it below, each with the own menu.
+- **More details at a glance.** The member table of a failover group shows the frame rate, and the size in pixels as a
+  tooltip on the resolution. Channels with catch-up carry a clock in the Playlist Explorer.
+- Fixed: on a phone the search field of the Playlist Explorer was too narrow to type in, and the log page showed
+  every letter of a message in a line of its own.
+- Fixed: in the settings of HDHomeRun devices the port field lost the focus while typing, and after removing one of
+  several devices with an automatic port the next one showed its values.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
@@ -20,6 +30,7 @@
   tiles at the side take less room. Every page starts with the same head: the title on one side, its actions on the
   other. A block of several accounts carries a batch badge, outputs are named as such, and the cards of the dashboard
   and the stats page share one even grid. Scrollbars are slim and quiet, and table heads line up with their columns.
+- Fixed on phones: the explanation of a field was cut off on both sides.
 - **Simpler themes.** Every theme sets the same named colours, and the rest of the interface uses them directly instead of
   through several layers of other names. All palettes stay.
   Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
@@ -46,6 +57,15 @@
   diagnostics, and marks itself outdated once the text changes. Only one run at a time is allowed; the
   server inspects at most 20000 channels or about 5 seconds and never returns stream addresses or resolved
   environment values.
+- Fixed: a mapping test run now finds a mapping whose id is written as `${env:VAR}`, and a stream address a
+  script copies into another field no longer appears in the test result.
+- Fixed: an explicitly empty genre list in a music override stays empty instead of taking the stored genre,
+  and a cover file deleted from disk is fetched again instead of staying announced.
+- Fixed: a signed playlist no longer carries the provider catch-up source when the user name is too long for
+  the catch-up token; the signed-redirect recipes now send viewers to the origin host.
+- Fixed (matchday): games with numeric ids such as `mlbstats-100` no longer share one event, accented feed
+  badge terms match, Bell Media keeps the stored games on an unusable answer and ends at the time budget
+  like the other providers, and waits from optional requests appear in the report.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged

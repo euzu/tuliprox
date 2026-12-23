@@ -689,6 +689,12 @@ pub struct MemberHealthDto {
     pub confidence: Option<u8>,
     pub failure_streak: u32,
     pub resolution: Option<VideoResolution>,
+    /// Size of the picture in pixels, for example `1920x1080`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_size: Option<String>,
+    /// Frames per second, for example `50` or `29.97`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<String>,
     pub codec: Option<VideoCodec>,
     pub bitrate_kbps: Option<u32>,
     /// `closed`, `counting`, `open` or `half_open`.

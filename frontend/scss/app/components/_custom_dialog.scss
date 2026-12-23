@@ -68,8 +68,9 @@
   }
   
   &.tp__content-dialog {
-    min-width: size.$content-dialog-min-width;
-    max-width: size.$content-dialog-max-width;
+    box-sizing: border-box;
+    min-width: min(size.$content-dialog-min-width, 94vw);
+    max-width: min(size.$content-dialog-max-width, 94vw);
     padding: var(--dialog-padding);
     border-radius: var(--border-radius);
   }

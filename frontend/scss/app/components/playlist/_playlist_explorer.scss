@@ -739,8 +739,19 @@
       cursor: pointer;
 
       b {
-        display: block;
+        display: flex;
+        align-items: center;
+        gap: var(--gap-mini);
         color: var(--theme-text-soft);
+      }
+
+      .catchup {
+        display: inline-flex;
+        flex: 0 0 auto;
+        width: 1rem;
+        height: 1rem;
+        fill: var(--modest-text-color);
+        color: var(--modest-text-color);
       }
 
       small {
@@ -1684,7 +1695,6 @@
     flex: none;
 
     .top {
-      flex-wrap: nowrap;
       gap: var(--gap-small);
       padding: var(--padding-mini) var(--padding-small);
 
@@ -1703,8 +1713,10 @@
         }
       }
 
+      // A row of its own: next to the buttons no room is left to type.
       .search {
-        flex: 1 1 auto;
+        order: 1;
+        flex: 1 1 100%;
         min-width: 0;
         margin-left: 0;
 
@@ -1718,6 +1730,7 @@
 
       .top-actions {
         flex: 0 0 auto;
+        margin-left: auto;
 
         .tp__text-button {
           padding: 0 var(--padding-small);
