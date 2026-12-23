@@ -3874,7 +3874,7 @@
       "WHITELIST_HIDES_CLUSTER": "Una lista blanca no puede ocultar todos los grupos de una categoría. En cada categoría con todos los grupos ocultos, desmarca al menos un grupo y cambia después a lista blanca."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Ya hay una actualización de lista en cola para este destino.",
-    "FAILOVER_GROUPS_APPLY_HINT": "Guardado, pero espera una actualización de la lista. Aplicar la inicia; se respeta la caché de entrada. Los grupos de canales fijos ya usan el nuevo orden para los streams nuevos.",
+    "FAILOVER_GROUPS_APPLY_HINT": "Guardado, pero espera una actualización de la lista. Aplicar la inicia; se respeta la caché de entrada. Los grupos de canales fijos solo usan un nuevo orden para los streams nuevos de inmediato cuando no hay otro cambio en espera.",
     "FAILOVER_GROUPS_APPLY_QUEUED": "Actualización de lista en cola.",
     "FAILOVER_GROUPS_CANDIDATES_FAILED": "No se pudieron cargar los canales.",
     "FAILOVER_GROUPS_CHANGED_ELSEWHERE": "Las correcciones de failover de este destino se cambiaron en otro lugar (archivo u otra pestaña). ¿Recargar y descartar tus cambios, o seguir editando? No se podrá guardar hasta que recargues.",

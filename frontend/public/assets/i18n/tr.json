@@ -3882,7 +3882,7 @@
       "WHITELIST_HIDES_CLUSTER": "Beyaz liste bir kategorinin tüm gruplarını gizleyemez. Tüm grupların gizlendiği her kategoride en az bir grubun işaretini kaldırın, ardından beyaz listeye geçin."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Bu hedef için zaten bir çalma listesi güncellemesi sırada bekliyor.",
-    "FAILOVER_GROUPS_APPLY_HINT": "Kaydedildi, ancak bir çalma listesi güncellemesi bekliyor. Uygula bunu başlatır; girdi önbelleği dikkate alınır. Sabit kanallardan oluşan gruplar yeni sırayı yeni yayınlarda şimdiden kullanır.",
+    "FAILOVER_GROUPS_APPLY_HINT": "Kaydedildi, ancak bir çalma listesi güncellemesi bekliyor. Uygula bunu başlatır; girdi önbelleği dikkate alınır. Sabit kanallardan oluşan gruplar, yalnızca bekleyen başka bir değişiklik olmadığında yeni sırayı yeni yayınlarda hemen kullanır.",
     "FAILOVER_GROUPS_APPLY_QUEUED": "Çalma listesi güncellemesi sıraya alındı.",
     "FAILOVER_GROUPS_CANDIDATES_FAILED": "Kanallar yüklenemedi.",
     "FAILOVER_GROUPS_CHANGED_ELSEWHERE": "Bu hedefin failover geçersiz kılmaları başka bir yerde değiştirildi (dosya veya başka bir sekme). Yeniden yükleyip değişikliklerini atmak mı, yoksa düzenlemeye devam etmek mi istiyorsun? Yeniden yükleyene kadar kaydetme reddedilir.",
