@@ -499,7 +499,7 @@
     "NAMED_EPG_SOURCE": {
       "NAME": "Nom unique de cette source EPG. Les entrées y font référence et l'état EPG l'affiche.",
       "TYPE": "XMLTV pour un guide avec chaînes et programmes, ICS pour un calendrier qui devient une chaîne.",
-      "URL": "URL ou chemin local du guide. Toutes les entrées reliées partagent un seul téléchargement.",
+      "URL": "URL ou chemin local du guide. Toutes les entrées reliées partagent un seul téléchargement, sauf si les entrées utilisent des routes proxy ou des en-têtes différents, ce qui peut provoquer des téléchargements séparés.",
       "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : durée de cache de l'entrée qui le lit.",
       "CHANNEL_ID": "ID de la chaîne créée à partir du calendrier. Les chaînes de la playlist y font référence par leur ID EPG.",
       "CHANNEL_TITLE": "Nom affiché de la chaîne du calendrier. Vide : l'ID de chaîne.",
@@ -899,7 +899,7 @@
       "TYPE": "Type de tâche à exécuter à l'heure planifiée (par ex. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Plugin installé qui possède la tâche planifiée.",
       "PLUGIN_TASK": "Tâche déclarée dans le manifeste du plugin sélectionné à exécuter selon la planification.",
-      "EPG_SOURCES": "Sources EPG nommées (`epg_sources` dans source.yml) à télécharger selon la planification. Sans sélection, toutes les sources EPG sont téléchargées, y compris les sources avec leur propre URL dans une entrée. Avec une sélection, seules les sources nommées sont téléchargées."
+      "EPG_SOURCES": "Sources EPG nommées (`epg_sources` dans source.yml) à télécharger selon la planification. Sans sélection, toutes les sources EPG sont téléchargées, y compris les sources avec leur propre URL dans une entrée. Avec une sélection, seules les sources nommées sont téléchargées, plus tout guide jamais stocké, nommé ou non, car la cible le perdrait sinon."
     },
     "STAGED_INPUT": {
       "HEADERS": "En-têtes HTTP personnalisés envoyés lors de la récupération de cette configuration intermédiaire.",
@@ -3894,7 +3894,7 @@
     "TEMPLATES_SAVED": "Fichier de modèles enregistré.",
     "TEMPLATES_LOAD_FAILED": "Impossible de charger les fichiers de modèles : {error}",
     "TEMPLATES_NO_FILES": "Aucun fichier de modèles trouvé.",
-    "TEMPLATES_NO_FILES_HINT": "Définissez template_path dans config.yml sur un fichier template.yml ou sur un dossier de fichiers YAML de modèles, puis rechargez cette page.",
+    "TEMPLATES_NO_FILES_HINT": "Définissez template_path dans config.yml sur un fichier template.yml ou sur un dossier de fichiers YAML de modèles, puis redémarrez le serveur et rechargez cette page.",
     "TEMPLATES_CHANGED_ELSEWHERE": "Ce fichier de modèles a été modifié ailleurs (fichier ou autre onglet). Rechargez et abandonnez vos modifications, ou continuez l'édition ? L'enregistrement est refusé jusqu'au rechargement.",
     "TEMPLATES_EXTERNAL_CHANGE": "Les fichiers de modèles ont changé ailleurs. Rechargez pour obtenir le texte actuel, ou continuez à modifier votre texte non enregistré.",
     "TEMPLATES_READ_ONLY": "Lecture seule : tu as besoin de la permission d'écriture de la configuration pour éditer les fichiers de modèles.",

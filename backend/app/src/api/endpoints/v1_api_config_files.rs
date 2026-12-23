@@ -404,6 +404,23 @@ fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
     ids
 }
 
+/// The stored users a validation needs: template checks read them only when an
+/// `api-proxy.yml` exists, so a broken user database cannot block template work
+/// that never looks at the users.
+async fn stored_users_for_validation(
+    kind: ConfigFileKind,
+    app_state: &AppState,
+    ctx: &ConfigFilesContext,
+) -> Result<Vec<TargetUser>, Box<Response>> {
+    let needs_users =
+        kind == ConfigFileKind::Template && tokio::fs::try_exists(&ctx.api_proxy_path).await.unwrap_or(true);
+    if needs_users {
+        stored_users(app_state).await
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// The accounts of the user database. Their filters can use templates like those of `api-proxy.yml`.
 async fn stored_users(app_state: &AppState) -> Result<Vec<TargetUser>, Box<Response>> {
     let db_path = get_api_user_db_path(&app_state.app_config);
@@ -692,12 +709,9 @@ async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, 
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
         ConfigFileKind::Template => Vec::new(),
     };
-    let stored_users = match kind {
-        ConfigFileKind::Mapping => Vec::new(),
-        ConfigFileKind::Template => match stored_users(app_state).await {
-            Ok(users) => users,
-            Err(response) => return *response,
-        },
+    let stored_users = match stored_users_for_validation(kind, app_state, &ctx).await {
+        Ok(users) => users,
+        Err(response) => return *response,
     };
     if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
         return *response;
@@ -761,12 +775,9 @@ async fn check_file(
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
         ConfigFileKind::Template => Vec::new(),
     };
-    let stored_users = match kind {
-        ConfigFileKind::Mapping => Vec::new(),
-        ConfigFileKind::Template => match stored_users(app_state).await {
-            Ok(users) => users,
-            Err(response) => return *response,
-        },
+    let stored_users = match stored_users_for_validation(kind, app_state, &ctx).await {
+        Ok(users) => users,
+        Err(response) => return *response,
     };
     if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
         return *response;

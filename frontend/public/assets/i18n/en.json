@@ -499,7 +499,7 @@
     "NAMED_EPG_SOURCE": {
       "NAME": "Unique name of this EPG source. Inputs refer to it, and the EPG status shows it.",
       "TYPE": "XMLTV for a guide with channels and programmes, ICS for a calendar that becomes one channel.",
-      "URL": "URL or local path of the guide. Every input connected to this source shares one download.",
+      "URL": "URL or local path of the guide. Every input connected to this source shares one download, unless inputs use different proxy routes or headers, which can cause separate downloads.",
       "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it.",
       "CHANNEL_ID": "ID of the channel that is created from the calendar. Playlist channels refer to it by their EPG ID.",
       "CHANNEL_TITLE": "Display name of the calendar channel. Empty uses the channel ID.",
@@ -899,7 +899,7 @@
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Installed plugin that owns the scheduled task.",
       "PLUGIN_TASK": "Declared task from the selected plugin manifest to execute on schedule.",
-      "EPG_SOURCES": "Named EPG sources (`epg_sources` in source.yml) to download on schedule. No selection downloads all EPG sources, including sources with an own URL in an input. A selection downloads only the named sources."
+      "EPG_SOURCES": "Named EPG sources (`epg_sources` in source.yml) to download on schedule. No selection downloads all EPG sources, including sources with an own URL in an input. A selection downloads only the named sources, plus any guide that was never stored, named or not, because the target would lose it otherwise."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -3894,7 +3894,7 @@
     "TEMPLATES_SAVED": "Template file saved.",
     "TEMPLATES_LOAD_FAILED": "Could not load the template files: {error}",
     "TEMPLATES_NO_FILES": "No template file found.",
-    "TEMPLATES_NO_FILES_HINT": "Set template_path in config.yml to a template.yml file or to a directory with YAML template files, then reload this page.",
+    "TEMPLATES_NO_FILES_HINT": "Set template_path in config.yml to a template.yml file or to a directory with YAML template files, then restart the server and reload this page.",
     "TEMPLATES_CHANGED_ELSEWHERE": "This template file was changed elsewhere (file or another tab). Reload and discard your changes, or keep editing? Saving is rejected until you reload.",
     "TEMPLATES_EXTERNAL_CHANGE": "The template files changed elsewhere. Reload to get the current text, or keep editing your unsaved text.",
     "TEMPLATES_READ_ONLY": "Read only: you need the config write permission to edit template files.",

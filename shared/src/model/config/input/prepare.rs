@@ -522,7 +522,10 @@ impl ConfigInputDto {
             epg.prepare(named_sources, || self.generate_auto_epg_url(), include_computed)?;
             epg.t_sources = {
                 let mut seen_sources = HashSet::new();
-                epg.t_sources.drain(..).filter(|src| seen_sources.insert(src.source_identity())).collect()
+                epg.t_sources
+                    .drain(..)
+                    .filter(|src| seen_sources.insert((src.t_name.clone(), src.source_identity())))
+                    .collect()
             };
             self.epg = Some(epg);
         }
@@ -657,6 +660,33 @@ mod plugin_input_tests {
         prepare(&mut input("12h")).expect("valid duration");
         let err = prepare(&mut input("soon")).unwrap_err();
         assert!(err.to_string().contains("Invalid cache_duration format in EPG source: soon"), "{err}");
+    }
+
+    #[test]
+    fn two_named_sources_with_the_same_url_both_stay_selectable() {
+        let named = |name: &str| crate::model::NamedEpgSourceDto {
+            name: name.to_string(),
+            url: "https://example.invalid/guide.xml".to_string(),
+            ..crate::model::NamedEpgSourceDto::default()
+        };
+        let link = |name: &str| crate::model::EpgSourceDto {
+            source: Some(name.to_string()),
+            ..crate::model::EpgSourceDto::default()
+        };
+        let mut dto = ConfigInputDto {
+            name: "with epgs".intern(),
+            input_type: InputType::M3u,
+            url: "https://example.invalid/list.m3u".to_string(),
+            epg: Some(crate::model::EpgConfigDto {
+                sources: Some(vec![link("alpha"), link("beta"), link("alpha")]),
+                ..crate::model::EpgConfigDto::default()
+            }),
+            ..ConfigInputDto::default()
+        };
+        dto.prepare_epg(true, &[named("alpha"), named("beta")]).expect("epg preparation runs");
+        let names: Vec<Option<&str>> =
+            dto.epg.as_ref().unwrap().t_sources.iter().map(|source| source.t_name.as_deref()).collect();
+        assert_eq!(names, vec![Some("alpha"), Some("beta")]);
     }
 
     #[test]

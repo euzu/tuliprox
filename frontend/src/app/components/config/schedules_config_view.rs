@@ -49,10 +49,14 @@ const LABEL_SCHEDULE: &str = "LABEL.SCHEDULE";
 const LABEL_TARGETS: &str = "LABEL.TARGETS";
 const LABEL_TYPE: &str = "LABEL.TYPE";
 const LABEL_ALL_TARGETS: &str = "LABEL.ALL_TARGETS";
-const ALL_TARGETS_SENTINEL: &str = "__all_targets__";
 const LABEL_EPG_SOURCES: &str = "LABEL.EPG_SOURCES";
 const LABEL_ALL_EPG_SOURCES: &str = "LABEL.ALL_EPG_SOURCES";
-const ALL_EPG_SOURCES_SENTINEL: &str = "__all_epg_sources__";
+// The dropdown id of the "all" option. Named options carry the name prefix below, so a
+// configurable name can never take this identity, whatever it contains.
+const ALL_OPTION_ID: &str = "__all_options__";
+const NAME_OPTION_ID_PREFIX: &str = "name:";
+
+fn name_option_id(name: &str) -> String { format!("{NAME_OPTION_ID_PREFIX}{name}") }
 
 fn schedule_columns(deletable: bool) -> Vec<crate::app::components::TableColumn> {
     let mut columns = ScheduleColumn::columns();
@@ -64,10 +68,10 @@ fn schedule_columns(deletable: bool) -> Vec<crate::app::components::TableColumn>
     columns
 }
 
-// The form keeps an "all" sentinel in its selection state. A stored schedule never carries it:
-// an empty or sentinel selection means everything.
-fn normalize_selection(selection: Option<Vec<String>>, sentinel: &str) -> Option<Vec<String>> {
-    selection.filter(|names| !names.is_empty() && !names.iter().any(|name| name == sentinel))
+// The selection state carries names only: `None` (or empty) is "all", a stored schedule
+// never carries the dropdown identity of the "all" option.
+fn normalize_selection(selection: Option<Vec<String>>) -> Option<Vec<String>> {
+    selection.filter(|names| !names.is_empty())
 }
 
 fn build_schedule_dto(
@@ -79,16 +83,14 @@ fn build_schedule_dto(
     task: Option<String>,
 ) -> ScheduleConfigDto {
     let targets = match task_type {
-        ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => {
-            normalize_selection(targets, ALL_TARGETS_SENTINEL)
-        }
+        ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => normalize_selection(targets),
         ScheduleTaskType::LibraryScan
         | ScheduleTaskType::GeoIpUpdate
         | ScheduleTaskType::ImdbRatingsUpdate
         | ScheduleTaskType::PluginTask => None,
     };
     let epg_sources = match task_type {
-        ScheduleTaskType::EpgUpdate => normalize_selection(epg_sources, ALL_EPG_SOURCES_SENTINEL),
+        ScheduleTaskType::EpgUpdate => normalize_selection(epg_sources),
         ScheduleTaskType::PlaylistUpdate
         | ScheduleTaskType::LibraryScan
         | ScheduleTaskType::GeoIpUpdate
@@ -108,41 +110,40 @@ fn build_schedule_dto(
 
 // The names chosen after a click, `None` for "all". A name picked while "all" is active replaces it, and picking
 // "all" drops the names.
-fn next_selection(previous: Option<&[String]>, selection: DropDownSelection, sentinel: &str) -> Option<Vec<String>> {
-    let mut names = match selection {
+fn next_selection(previous: Option<&[String]>, selection: DropDownSelection) -> Option<Vec<String>> {
+    let ids = match selection {
         DropDownSelection::Empty => return None,
-        DropDownSelection::Single(name) => vec![name],
-        DropDownSelection::Multi(names) => names,
+        DropDownSelection::Single(id) => vec![id],
+        DropDownSelection::Multi(ids) => ids,
     };
-    let was_all = previous.is_none_or(|names| names.is_empty() || names.iter().any(|name| name == sentinel));
-    let picked = names.len();
-    names.retain(|name| name != sentinel);
-    let has_all = names.len() != picked;
-    (!names.is_empty() && (was_all || !has_all)).then_some(names)
+    let was_all = previous.is_none_or(<[String]>::is_empty);
+    let mut names = Vec::new();
+    let mut has_all = false;
+    for id in &ids {
+        if id == ALL_OPTION_ID {
+            has_all = true;
+        } else if let Some(name) = id.strip_prefix(NAME_OPTION_ID_PREFIX) {
+            names.push(name.to_string());
+        }
+    }
+    if has_all && !was_all {
+        return None;
+    }
+    (!names.is_empty()).then_some(names)
 }
 
-fn selection_handler(
-    state: &UseStateHandle<Option<Vec<String>>>,
-    sentinel: &'static str,
-) -> Callback<(String, DropDownSelection)> {
+fn selection_handler(state: &UseStateHandle<Option<Vec<String>>>) -> Callback<(String, DropDownSelection)> {
     let state = state.clone();
     Callback::from(move |(_name, selection): (String, DropDownSelection)| {
-        state.set(next_selection(state.as_deref(), selection, sentinel));
+        state.set(next_selection(state.as_deref(), selection));
     })
 }
 
-// Names a stored selection carries that the configuration no longer knows. The "all" sentinel is not a name.
-fn stale_names(selection: Option<&[String]>, available: &[String], sentinel: &str) -> Vec<String> {
+// Names a stored selection carries that the configuration no longer knows.
+fn stale_names(selection: Option<&[String]>, available: &[String]) -> Vec<String> {
     selection
-        .map(|names| {
-            names.iter().filter(|name| *name != sentinel && !available.contains(name)).cloned().collect::<Vec<String>>()
-        })
+        .map(|names| names.iter().filter(|name| !available.contains(name)).cloned().collect::<Vec<String>>())
         .unwrap_or_default()
-}
-
-// A stored empty selection loads as the "all" sentinel, like the target select does today.
-fn selection_for_edit(stored: Option<Vec<String>>, sentinel: &str) -> Option<Vec<String>> {
-    stored.or_else(|| Some(vec![sentinel.to_string()]))
 }
 
 generate_form_reducer!(
@@ -186,16 +187,14 @@ pub fn SchedulesConfigView() -> Html {
     let target_options = use_memo(
         ((*selected_targets).clone(), all_targets.clone(), all_targets_label.clone()),
         move |(selected, all_targets, all_targets_label)| {
-            let all_targets_selected = selected.as_ref().is_none_or(|targets| {
-                targets.is_empty() || targets.iter().any(|target| target == ALL_TARGETS_SENTINEL)
-            });
+            let all_targets_selected = selected.as_ref().is_none_or(Vec::is_empty);
             std::iter::once(DropDownOption {
-                id: ALL_TARGETS_SENTINEL.to_string(),
+                id: ALL_OPTION_ID.to_string(),
                 label: html! { all_targets_label.clone() },
                 selected: all_targets_selected,
             })
             .chain(all_targets.iter().map(|t| DropDownOption {
-                id: t.clone(),
+                id: name_option_id(t),
                 label: html! { t.clone() },
                 selected:
                     selected.as_ref().is_some_and(|targets| targets.iter().any(|selected_target| selected_target == t)),
@@ -216,24 +215,22 @@ pub fn SchedulesConfigView() -> Html {
     let epg_options = use_memo(
         ((*selected_epg_sources).clone(), all_epg_sources.clone(), all_epg_sources_label.clone()),
         move |(selected, all_epg_sources, all_epg_sources_label)| {
-            let stale = stale_names(selected.as_deref(), all_epg_sources.as_slice(), ALL_EPG_SOURCES_SENTINEL);
-            let all_epg_sources_selected = selected
-                .as_ref()
-                .is_none_or(|names| names.is_empty() || names.iter().any(|name| name == ALL_EPG_SOURCES_SENTINEL));
+            let stale = stale_names(selected.as_deref(), all_epg_sources.as_slice());
+            let all_epg_sources_selected = selected.as_ref().is_none_or(Vec::is_empty);
             let mut options = std::iter::once(DropDownOption {
-                id: ALL_EPG_SOURCES_SENTINEL.to_string(),
+                id: ALL_OPTION_ID.to_string(),
                 label: html! { all_epg_sources_label.clone() },
                 selected: all_epg_sources_selected,
             })
             .chain(all_epg_sources.iter().map(|name| DropDownOption {
-                id: name.clone(),
+                id: name_option_id(name),
                 label: html! { name.clone() },
                 selected: selected.as_ref().is_some_and(|names| names.iter().any(|chosen| chosen == name)),
             }))
             .collect::<Vec<DropDownOption>>();
             // A stored name without a source stays visible and checked until the user drops it.
             for name in stale {
-                options.push(DropDownOption { id: name.clone(), label: html! { name }, selected: true });
+                options.push(DropDownOption { id: name_option_id(&name), label: html! { name }, selected: true });
             }
             options
         },
@@ -312,8 +309,8 @@ pub fn SchedulesConfigView() -> Html {
         })
     };
 
-    let handle_target_selection = selection_handler(&selected_targets, ALL_TARGETS_SENTINEL);
-    let handle_epg_source_selection = selection_handler(&selected_epg_sources, ALL_EPG_SOURCES_SENTINEL);
+    let handle_target_selection = selection_handler(&selected_targets);
+    let handle_epg_source_selection = selection_handler(&selected_epg_sources);
 
     // Without the right to read a list it arrives empty, which says nothing about the stored names.
     let auth = &services_ctx.auth;
@@ -324,10 +321,10 @@ pub fn SchedulesConfigView() -> Html {
         );
     let stale_targets = can_read_targets
         && matches!(*selected_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate)
-        && !stale_names(selected_targets.as_deref(), &all_targets, ALL_TARGETS_SENTINEL).is_empty();
+        && !stale_names(selected_targets.as_deref(), &all_targets).is_empty();
     let stale_epg_sources = can_read_epg_sources
         && *selected_type == ScheduleTaskType::EpgUpdate
-        && !stale_names(selected_epg_sources.as_deref(), &all_epg_sources, ALL_EPG_SOURCES_SENTINEL).is_empty();
+        && !stale_names(selected_epg_sources.as_deref(), &all_epg_sources).is_empty();
     let handle_add_schedule = {
         let services = services_ctx.clone();
         let translate = translate.clone();
@@ -454,13 +451,13 @@ pub fn SchedulesConfigView() -> Html {
                 selected_type.set(entry.task_type);
                 selected_targets.set(
                     if matches!(entry.task_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate) {
-                        selection_for_edit(entry.targets.clone(), ALL_TARGETS_SENTINEL)
+                        entry.targets.clone()
                     } else {
                         None
                     },
                 );
                 selected_epg_sources.set(if entry.task_type == ScheduleTaskType::EpgUpdate {
-                    selection_for_edit(entry.epg_sources.clone(), ALL_EPG_SOURCES_SENTINEL)
+                    entry.epg_sources.clone()
                 } else {
                     None
                 });
@@ -872,28 +869,49 @@ mod tests {
 
     #[test]
     fn a_name_replaces_all_and_all_replaces_the_names() {
-        let multi = |names: &[&str]| DropDownSelection::Multi(selection(names).unwrap_or_default());
-        let next = |previous: Option<Vec<String>>, picked| next_selection(previous.as_deref(), picked, "*");
+        let multi = |names: &[&str]| {
+            DropDownSelection::Multi(
+                names
+                    .iter()
+                    .map(|name| if *name == "*" { ALL_OPTION_ID.to_string() } else { name_option_id(name) })
+                    .collect(),
+            )
+        };
+        let next = |previous: Option<Vec<String>>, picked| next_selection(previous.as_deref(), picked);
 
         assert_eq!(next(None, multi(&["*", "guide"])), selection(&["guide"]));
-        assert_eq!(next(selection(&["*"]), multi(&["*", "guide"])), selection(&["guide"]));
         assert_eq!(next(selection(&["guide"]), multi(&["guide", "news"])), selection(&["guide", "news"]));
         assert_eq!(next(selection(&["guide"]), multi(&["guide", "*"])), None);
         assert_eq!(next(selection(&["guide"]), multi(&[])), None);
         assert_eq!(next(selection(&["guide"]), DropDownSelection::Empty), None);
-        assert_eq!(next(None, DropDownSelection::Single("guide".to_string())), selection(&["guide"]));
+        assert_eq!(next(selection(&["guide"]), DropDownSelection::Single(ALL_OPTION_ID.to_string())), None);
+        assert_eq!(next(None, DropDownSelection::Single(name_option_id("guide"))), selection(&["guide"]));
+        // A configurable name keeps its own identity, also when it looks like a marker.
+        let marker_named = "__all_epg_sources__";
+        assert_eq!(
+            next(selection(&[marker_named]), DropDownSelection::Single(name_option_id(marker_named))),
+            selection(&[marker_named])
+        );
+        assert_eq!(next(selection(&[marker_named]), DropDownSelection::Single(ALL_OPTION_ID.to_string())), None);
     }
 
     #[test]
-    fn all_sentinel_selection_saves_as_none() {
+    fn a_source_named_like_the_all_sentinel_stays_a_named_selection() {
         let dto = build_schedule_dto(
             "0 0 5 * * * *".to_string(),
             ScheduleTaskType::EpgUpdate,
-            selection(&[ALL_TARGETS_SENTINEL]),
-            selection(&[ALL_EPG_SOURCES_SENTINEL]),
+            selection(&["__all_targets__"]),
+            selection(&["__all_epg_sources__"]),
             None,
             None,
         );
+        assert_eq!(dto.epg_sources, selection(&["__all_epg_sources__"]));
+        assert_eq!(dto.targets, selection(&["__all_targets__"]));
+    }
+
+    #[test]
+    fn no_selection_saves_as_none() {
+        let dto = build_schedule_dto("0 0 5 * * * *".to_string(), ScheduleTaskType::EpgUpdate, None, None, None, None);
         assert_eq!(dto.targets, None);
         assert_eq!(dto.epg_sources, None);
 
@@ -955,23 +973,16 @@ mod tests {
     }
 
     #[test]
-    fn stale_names_keep_unknown_names_and_skip_the_sentinel() {
+    fn stale_names_keep_unknown_names() {
         let available = vec!["guide".to_string()];
-        let selected = selection(&["guide", "gone", ALL_EPG_SOURCES_SENTINEL]);
-        assert_eq!(stale_names(selected.as_deref(), &available, ALL_EPG_SOURCES_SENTINEL), vec!["gone".to_string()]);
-        assert_eq!(stale_names(None, &available, ALL_EPG_SOURCES_SENTINEL), Vec::<String>::new());
+        let selected = selection(&["guide", "gone"]);
+        assert_eq!(stale_names(selected.as_deref(), &available), vec!["gone".to_string()]);
+        assert_eq!(stale_names(None, &available), Vec::<String>::new());
         let known = selection(&["guide"]);
-        assert_eq!(stale_names(known.as_deref(), &available, ALL_EPG_SOURCES_SENTINEL), Vec::<String>::new());
-        assert_eq!(
-            stale_names(selection(&["missing"]).as_deref(), &available, ALL_TARGETS_SENTINEL),
-            vec!["missing".to_string()]
-        );
-    }
-
-    #[test]
-    fn edit_selection_starts_from_the_all_sentinel() {
-        assert_eq!(selection_for_edit(None, ALL_TARGETS_SENTINEL), selection(&[ALL_TARGETS_SENTINEL]));
-        assert_eq!(selection_for_edit(selection(&["main"]), ALL_TARGETS_SENTINEL), selection(&["main"]));
-        assert_eq!(selection_for_edit(None, ALL_EPG_SOURCES_SENTINEL), selection(&[ALL_EPG_SOURCES_SENTINEL]));
+        assert_eq!(stale_names(known.as_deref(), &available), Vec::<String>::new());
+        assert_eq!(stale_names(selection(&["missing"]).as_deref(), &available), vec!["missing".to_string()]);
+        // A name that looks like a marker is a name: known when the configuration carries it.
+        let marker_named = vec!["__all_epg_sources__".to_string()];
+        assert_eq!(stale_names(selection(&["__all_epg_sources__"]).as_deref(), &marker_named), Vec::<String>::new());
     }
 }

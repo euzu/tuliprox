@@ -78,7 +78,7 @@ pub(crate) async fn with_plugin_epg<E: EventSink + Clone + 'static, M: MetadataU
                     input.name,
                     sanitize_sensitive_info(&err)
                 )));
-                return guide;
+                // Keep the stored file of the last run as the fallback below.
             }
         }
     }
@@ -528,6 +528,121 @@ mod tests {
         assert!(path.exists(), "epg file must exist when channels exist even without programmes");
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains(r#"<channel id="Chan.One">"#));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_failed_refresh_keeps_the_stored_plugin_guide() {
+        use crate::processor::playlist::{
+            ingest::{EpgRefresh, PlaylistProcessingContext},
+            PlaylistUpdateRunOrder,
+        };
+        use arc_swap::{ArcSwap, ArcSwapOption};
+        use shared::model::{ConfigPaths, HookCtx, PluginInputRequest};
+        use std::sync::Arc;
+        use tuliprox_core::{
+            model::{AppConfig, Config, ConfigInput, ProcessTargets, SourcesConfig},
+            utils::FileLockManager,
+        };
+
+        #[derive(Clone)]
+        struct FailingEpgHost;
+        #[allow(clippy::unused_async_trait_impl)]
+        impl PluginHost for FailingEpgHost {
+            async fn fetch_epg(
+                &self,
+                _plugin: &str,
+                _ctx: &HookCtx<'_>,
+                _request: &PluginInputRequest<'_>,
+            ) -> Result<Vec<(PluginEpgChannel, Vec<EpgProgramme>)>, String> {
+                Err("provider is down".to_string())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stored_dir = dir.path().join("input_test_input");
+        std::fs::create_dir_all(&stored_dir).unwrap();
+        let stored_path = stored_dir.join(PLUGIN_EPG_FILE);
+        std::fs::write(&stored_path, "<tv/>").unwrap();
+
+        let app_config = AppConfig {
+            config: Arc::new(ArcSwap::from_pointee(Config {
+                storage_dir: dir.path().to_string_lossy().into_owned(),
+                ..Config::default()
+            })),
+            sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
+            hdhomerun: Arc::new(ArcSwapOption::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            failover: Arc::default(),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: String::new(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::default()),
+            access_token_secret: [0; 32],
+            encrypt_secret: [0; 16],
+            media_tools: Arc::new(tuliprox_core::model::MediaToolCapabilities::new()),
+        };
+
+        let ctx: PlaylistProcessingContext<shared::model::NoopSink, crate::metadata_sink::NoopMetadataSink, _> =
+            PlaylistProcessingContext {
+                client: reqwest::Client::new(),
+                http_clients: None,
+                run_id: "test-epg-run".into(),
+                execution_order: PlaylistUpdateRunOrder::from(1),
+                config: Arc::new(app_config),
+                user_targets: Arc::new(ProcessTargets {
+                    enabled: false,
+                    inputs: Vec::new(),
+                    targets: Vec::new(),
+                    target_names: Vec::new(),
+                }),
+                events: shared::model::NoopSink,
+                playlist_state: None,
+                disabled_headers: None,
+                processed_inputs: Arc::default(),
+                input_completions: Arc::default(),
+                epg_downloads: Arc::default(),
+                provider_manager: None,
+                metadata_manager: None,
+                pre_processed_inputs: None,
+                epg_refresh: Some(Arc::new(EpgRefresh { sources: None })),
+                stalker_refresh_mode: crate::processor::stalker_refresh::StalkerRefreshMode::Complete,
+                partial_refresh: Arc::default(),
+                had_quality_rejections: Arc::default(),
+                replace_target_contents: false,
+                publication_deadline: None,
+                input_refresh: None,
+                library_update_mode: crate::processor::playlist::LibraryUpdateMode::default(),
+                maintenance: None,
+                override_status: None,
+                plugins: FailingEpgHost,
+                imdb: crate::imdb::ImdbRatingRuntime::default(),
+            };
+
+        let input =
+            ConfigInput { name: "test-input".intern(), plugin: Some("plugin".intern()), ..ConfigInput::default() };
+        let mut errors = Vec::new();
+        let guide = with_plugin_epg(&ctx, &input, None, &mut errors).await;
+
+        assert_eq!(errors.len(), 1, "the failed refresh is reported: {errors:?}");
+        assert!(errors[0].to_string().contains("provider is down"), "{}", errors[0]);
+        let guide = guide.expect("the stored plugin guide survives a failed refresh");
+        let sources = guide.get_epg_sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].file_path, stored_path);
     }
 
     #[tokio::test]

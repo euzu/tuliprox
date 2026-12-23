@@ -27,7 +27,7 @@ impl NamedEpgSourceDto {
             match_names: self.match_names.clone(),
             ics: self.ics.clone(),
             cache_duration: self.cache_duration.clone(),
-            t_name: Some(self.name.clone()),
+            t_name: Some(self.name.trim().to_string()),
             ..EpgSourceDto::default()
         }
     }

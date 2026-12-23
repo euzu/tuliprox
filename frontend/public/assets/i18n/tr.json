@@ -499,7 +499,7 @@
     "NAMED_EPG_SOURCE": {
       "NAME": "Bu EPG kaynağının benzersiz adı. Girişler bu ada başvurur ve EPG durumu onu gösterir.",
       "TYPE": "Kanalları ve programları olan rehber için XMLTV, tek kanala dönüşen takvim için ICS.",
-      "URL": "Rehberin URL'si veya yerel yolu. Bağlı tüm girişler tek bir indirmeyi paylaşır.",
+      "URL": "Rehberin URL'si veya yerel yolu. Bağlı tüm girişler tek bir indirmeyi paylaşır, ancak girişler farklı proxy rotaları veya başlıklar kullanıyorsa ayrı indirmeler oluşabilir.",
       "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir.",
       "CHANNEL_ID": "Takvimden oluşturulan kanalın kimliği. Listedeki kanallar EPG kimlikleriyle buna başvurur.",
       "CHANNEL_TITLE": "Takvim kanalının görünen adı. Boşsa kanal kimliği kullanılır.",
@@ -892,7 +892,7 @@
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Zamanlanmış görevin ait olduğu yüklü eklenti.",
       "PLUGIN_TASK": "Seçilen eklentinin manifestinde tanımlanan ve zamanlamaya göre çalıştırılan görev.",
-      "EPG_SOURCES": "Zamanlamayla indirilecek adlandırılmış EPG kaynakları (`epg_sources`, source.yml içinde). Seçim yapılmazsa kendi URL'sine sahip kaynaklar dahil tüm EPG kaynakları indirilir. Seçim yapılırsa yalnızca adlandırılmış kaynaklar indirilir."
+      "EPG_SOURCES": "Zamanlamayla indirilecek adlandırılmış EPG kaynakları (`epg_sources`, source.yml içinde). Seçim yapılmazsa kendi URL'sine sahip kaynaklar dahil tüm EPG kaynakları indirilir. Seçim yapılırsa yalnızca adlandırılmış kaynaklar indirilir; ayrıca hiç saklanmamış bir rehber, adlandırılmış olsun ya da olmasın, indirilir, çünkü hedef onu aksi halde kaybederdi."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -3894,7 +3894,7 @@
     "TEMPLATES_SAVED": "Şablon dosyası kaydedildi.",
     "TEMPLATES_LOAD_FAILED": "Şablon dosyaları yüklenemedi: {error}",
     "TEMPLATES_NO_FILES": "Şablon dosyası bulunamadı.",
-    "TEMPLATES_NO_FILES_HINT": "config.yml içinde template_path değerini bir template.yml dosyasına veya YAML şablon dosyaları içeren bir dizine ayarlayın, sonra bu sayfayı yeniden yükleyin.",
+    "TEMPLATES_NO_FILES_HINT": "config.yml içinde template_path değerini bir template.yml dosyasına veya YAML şablon dosyaları içeren bir dizine ayarlayın, sonra sunucuyu yeniden başlatın ve bu sayfayı yeniden yükleyin.",
     "TEMPLATES_CHANGED_ELSEWHERE": "Bu şablon dosyası başka bir yerde değiştirildi (dosya veya başka bir sekme). Yeniden yükleyip değişikliklerinizi atın mı, yoksa düzenlemeye devam mı edeceksiniz? Yeniden yükleyene kadar kaydetme reddedilir.",
     "TEMPLATES_EXTERNAL_CHANGE": "Şablon dosyaları başka bir yerde değişti. Güncel metni almak için yeniden yükleyin veya kaydedilmemiş metninizi düzenlemeye devam edin.",
     "TEMPLATES_READ_ONLY": "Salt okunur: şablon dosyalarını düzenlemek için config yazma iznine ihtiyacın var.",

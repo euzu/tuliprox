@@ -4,9 +4,9 @@
 
 use super::{
     logic::{
-        apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        retain_saved_check, save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk,
-        text_for_editor, update_saved_file, CheckState, EditAction, ErrorPosition,
+        apply_save, draft_survives_load, edit_action, error_position, focus_position, is_current_answer, is_dirty,
+        marked_line, next_seq, retain_saved_check, save_enabled, save_still_current, select_after_load,
+        should_check_on_show, text_for_disk, text_for_editor, update_saved_file, CheckState, EditAction, ErrorPosition,
     },
     text_editor::{CursorTarget, TextEditor},
 };
@@ -256,6 +256,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         let latest_seq = latest_seq.clone();
         let services = services.clone();
         let schedule_check = schedule_check.clone();
+        let save_guard = save_guard.clone();
         use_effect_with(*load_tick, move |_| {
             let outdated = Rc::new(Cell::new(false));
             let is_outdated = Rc::clone(&outdated);
@@ -266,8 +267,17 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                             return;
                         }
                         load_error.set(None);
-                        let unsaved = draft_ref.borrow().clone().filter(|draft| draft.dirty());
-                        if let Some(kept) = unsaved {
+                        let saving = *save_guard.borrow();
+                        let current_draft = draft_ref.borrow().clone();
+                        if current_draft
+                            .as_ref()
+                            .is_some_and(|draft| draft_survives_load(&draft.text, &draft.saved_text, saving))
+                        {
+                            if saving {
+                                // The save updates the draft and reloads again when it lands.
+                                return;
+                            }
+                            let Some(kept) = current_draft else { return };
                             // The own save is reported as a change too. Only another content is worth a hint.
                             let same = found.iter().any(|file| file.name == kept.name && file.hash == kept.saved_hash);
                             hint.set(!same);

@@ -302,6 +302,24 @@ mod tests {
 
     fn has(flags: UpdateChangesFlagsSet, flag: UpdateChangesFlags) -> bool { flags.contains(flag) }
 
+    #[test]
+    fn schedules_changed_detects_an_added_guide_hidden_behind_a_duplicate() {
+        use super::schedules_changed;
+        use crate::model::ScheduleConfig;
+        use shared::model::ScheduleTaskType;
+        let schedule = |epg_sources: &[&str]| ScheduleConfig {
+            schedule: "0 0 5 * * * *".to_string(),
+            task_type: ScheduleTaskType::EpgUpdate,
+            targets: None,
+            epg_sources: Some(epg_sources.iter().map(ToString::to_string).collect()),
+            plugin: None,
+            task: None,
+        };
+        assert!(schedules_changed(&[schedule(&["sport", "sport"])], &[schedule(&["sport", "news"])]));
+        assert!(!schedules_changed(&[schedule(&["sport", "news"])], &[schedule(&["news", "sport"])]));
+        assert!(!schedules_changed(&[schedule(&["sport", "sport"])], &[schedule(&["sport", "sport"])]));
+    }
+
     #[tokio::test]
     async fn music_index_flag_tracks_library_subsonic_storage_and_metadata_changes() {
         let state = base_state();
