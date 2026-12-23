@@ -865,8 +865,8 @@ mod tests {
         assert_eq!(restored.proxy_by_network.len(), 1);
         assert_eq!(restored.proxy_by_network[0].proxy, ProxyType::Redirect);
         assert_eq!(restored.proxy_by_network[0].networks.len(), 2);
-        assert_eq!(restored.effective_proxy("192.168.1.20"), ProxyType::Redirect);
-        assert_eq!(restored.effective_proxy("203.0.113.9"), ProxyType::Reverse(None));
+        assert_eq!(restored.effective_proxy("192.168.1.20".parse().ok()), ProxyType::Redirect);
+        assert_eq!(restored.effective_proxy("203.0.113.9".parse().ok()), ProxyType::Reverse(None));
     }
 
     #[test]
@@ -1022,7 +1022,7 @@ mod tests {
         assert_eq!(restored.username, "alice");
         assert_eq!(restored.proxy_by_network, Vec::new());
         assert!(restored.exp_date_from_inputs);
-        assert_eq!(restored.effective_proxy("192.168.1.20"), ProxyType::Reverse(None));
+        assert_eq!(restored.effective_proxy("192.168.1.20".parse().ok()), ProxyType::Reverse(None));
     }
 
     #[tokio::test]

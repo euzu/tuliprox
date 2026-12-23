@@ -659,18 +659,11 @@ impl ProxyUserCredentials {
 
     /// The proxy mode for one client address: the proxy of the first rule
     /// whose networks contain the address, else the configured `proxy`.
-    /// An IPv4-mapped IPv6 address counts as its IPv4 address. An address
-    /// that does not parse counts as no match.
-    pub fn effective_proxy(&self, client_ip: &str) -> ProxyType {
-        if self.proxy_by_network.is_empty() {
+    /// An IPv4-mapped IPv6 address counts as its IPv4 address. An
+    /// unknown address counts as no match.
+    pub fn effective_proxy(&self, client_ip: Option<std::net::IpAddr>) -> ProxyType {
+        let Some(ip) = client_ip.map(|ip| ip.to_canonical()) else {
             return self.proxy;
-        }
-        let Ok(parsed) = client_ip.trim().parse::<std::net::IpAddr>() else {
-            return self.proxy;
-        };
-        let ip = match parsed {
-            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
-            other @ std::net::IpAddr::V4(_) => other,
         };
         for rule in &self.proxy_by_network {
             if rule.networks.iter().any(|net| net.contains(&ip)) {
@@ -684,7 +677,7 @@ impl ProxyUserCredentials {
     /// mode for `client_ip`. Without rules or a different mode the shared
     /// user is returned as is. The configured mode stays in `raw_proxy`,
     /// so a request user converted back to a DTO keeps the configured mode.
-    pub fn with_effective_proxy(self: &Arc<Self>, client_ip: &str) -> Arc<Self> {
+    pub fn with_effective_proxy(self: &Arc<Self>, client_ip: Option<std::net::IpAddr>) -> Arc<Self> {
         if self.proxy_by_network.is_empty() {
             return Arc::clone(self);
         }
@@ -1492,37 +1485,37 @@ mod tests {
     fn effective_proxy_first_match_wins() {
         let user = user_with_proxy_rules();
         // Both rules match; the first one counts.
-        assert_eq!(user.effective_proxy("192.168.1.20"), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("192.168.1.20".parse().ok()), ProxyType::Redirect);
         // Only the second rule matches.
-        assert_eq!(user.effective_proxy("fd00::5"), ProxyType::Reverse(Some(ClusterFlags::Vod)));
+        assert_eq!(user.effective_proxy("fd00::5".parse().ok()), ProxyType::Reverse(Some(ClusterFlags::Vod)));
     }
 
     #[test]
     fn effective_proxy_without_match_counts_the_configured_proxy() {
         let user = user_with_proxy_rules();
-        assert_eq!(user.effective_proxy("203.0.113.9"), ProxyType::Reverse(None));
-        assert_eq!(user.effective_proxy("2001:db8::1"), ProxyType::Reverse(None));
+        assert_eq!(user.effective_proxy("203.0.113.9".parse().ok()), ProxyType::Reverse(None));
+        assert_eq!(user.effective_proxy("2001:db8::1".parse().ok()), ProxyType::Reverse(None));
     }
 
     #[test]
     fn effective_proxy_matches_ipv4_and_ipv6_networks() {
         let user = user_with_proxy_rules();
-        assert_eq!(user.effective_proxy("192.168.9.9"), ProxyType::Redirect);
-        assert_eq!(user.effective_proxy("fd12:3456::1"), ProxyType::Reverse(Some(ClusterFlags::Vod)));
+        assert_eq!(user.effective_proxy("192.168.9.9".parse().ok()), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("fd12:3456::1".parse().ok()), ProxyType::Reverse(Some(ClusterFlags::Vod)));
     }
 
     #[test]
     fn effective_proxy_counts_mapped_ipv6_as_ipv4() {
         let user = user_with_proxy_rules();
-        assert_eq!(user.effective_proxy("::ffff:192.168.1.20"), ProxyType::Redirect);
-        assert_eq!(user.effective_proxy("::ffff:c0a8:0114"), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("::ffff:192.168.1.20".parse().ok()), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("::ffff:c0a8:0114".parse().ok()), ProxyType::Redirect);
     }
 
     #[test]
     fn effective_proxy_without_readable_address_counts_the_configured_proxy() {
         let user = user_with_proxy_rules();
         for client_ip in ["", "not-an-ip", "999.1.1.1", "192.168.1.1:5000"] {
-            assert_eq!(user.effective_proxy(client_ip), ProxyType::Reverse(None), "{client_ip:?}");
+            assert_eq!(user.effective_proxy(client_ip.parse().ok()), ProxyType::Reverse(None), "{client_ip:?}");
         }
     }
 
@@ -1531,14 +1524,14 @@ mod tests {
         let dto =
             ProxyUserCredentialsDto { username: "bob".to_string(), password: "x".to_string(), ..Default::default() };
         let user = ProxyUserCredentials::from(&dto);
-        assert_eq!(user.effective_proxy("192.168.1.20"), ProxyType::default());
-        assert_eq!(user.effective_proxy("not-an-ip"), ProxyType::default());
+        assert_eq!(user.effective_proxy("192.168.1.20".parse().ok()), ProxyType::default());
+        assert_eq!(user.effective_proxy("not-an-ip".parse().ok()), ProxyType::default());
     }
 
     #[test]
     fn with_effective_proxy_replaces_only_the_request_proxy() {
         let user = Arc::new(user_with_proxy_rules());
-        let inside = user.with_effective_proxy("192.168.1.20");
+        let inside = user.with_effective_proxy("192.168.1.20".parse().ok());
         assert_eq!(inside.proxy, ProxyType::Redirect);
         assert_eq!(inside.raw_proxy, Some(ProxyType::Reverse(None)));
         // The stored user keeps the configured mode.
@@ -1547,7 +1540,7 @@ mod tests {
         assert_eq!(saved.proxy, ProxyType::Reverse(None));
         assert_eq!(saved.proxy_by_network.as_ref().map(Vec::len), Some(2));
         // No match returns the shared user without a clone.
-        let outside = user.with_effective_proxy("203.0.113.9");
+        let outside = user.with_effective_proxy("203.0.113.9".parse().ok());
         assert!(Arc::ptr_eq(&user, &outside));
     }
 

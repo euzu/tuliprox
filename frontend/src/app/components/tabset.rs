@@ -92,6 +92,7 @@ pub fn TabSet(props: &TabSetProps) -> Html {
         let tabs = props.tabs.clone();
         let active_tab = active_tab.clone();
         let handle_tab_click = handle_tab_click.clone();
+        let header_ref = header_ref.clone();
         Callback::from(move |event: KeyboardEvent| {
             let count = tabs.len();
             if count == 0 {
@@ -107,9 +108,8 @@ pub fn TabSet(props: &TabSetProps) -> Html {
             };
             if let Some(idx) = next {
                 event.prevent_default();
-                let tab = event
-                    .current_target()
-                    .and_then(|header| header.dyn_into::<Element>().ok())
+                let tab = header_ref
+                    .cast::<Element>()
                     .and_then(|header| header.children().item(u32::try_from(idx).unwrap_or_default()))
                     .and_then(|tab| tab.dyn_into::<HtmlElement>().ok());
                 if let Some(tab) = tab {

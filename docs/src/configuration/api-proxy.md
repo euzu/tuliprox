@@ -265,9 +265,23 @@ proxy_by_network:
 ```
 
 With this setting, players at home get redirect URLs while players outside the home network get streams through the
-server. Two limits apply: a playlist that was loaded at home keeps its redirect URLs until the player loads it again,
-and behind a reverse proxy the client address must be forwarded (`X-Forwarded-For`), otherwise tuliprox only sees
-the address of the proxy.
+server. A playlist that was loaded at home keeps its redirect URLs until the player loads it again.
+
+**Which client address counts.** A player must not be able to claim an address at home:
+
+- Without a reverse proxy the address of the connection counts. `X-Forwarded-For` and `X-Real-IP` from a public
+  address are ignored.
+- Behind a reverse proxy with a local address the headers count. `X-Forwarded-For` is read from the end, and the first
+  address that is not local is the client. If `X-Real-IP` and `X-Forwarded-For` name different public addresses, no
+  rule matches.
+- The reverse proxy must set `X-Real-IP` itself or append the address to `X-Forwarded-For`. A proxy that passes the
+  headers of the player on unchanged lets the player choose its address.
+- Some container setups (for example Docker Desktop or rootless containers) hide the address of the player behind a
+  local one. Use no network rules there unless a reverse proxy in front sets the headers.
+
+**Going back to an older version.** With `use_user_db: true` the user database gets this field with the next save, also
+for users without rules. A version without `proxy_by_network` cannot read such a database. Keep a copy of the storage
+directory from before the update if you may want to go back.
 
 ---
 
