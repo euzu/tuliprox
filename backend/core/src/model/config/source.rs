@@ -704,6 +704,21 @@ impl SourcesConfig {
         self.inputs.iter().find(|i| &i.name == name)
     }
 
+    /// Resolves a member name, an input name or one of its alias names, to the owning input.
+    ///
+    /// A playlist item carries the name of the account that fetched it, so an item fetched through an
+    /// alias names the alias. Only the owning input holds the configuration the item inherits.
+    pub fn get_input_by_member_name(&self, member_name: &str) -> Option<&Arc<ConfigInput>> {
+        let owner = self.group_lookup.get(member_name).map_or(member_name, AsRef::as_ref);
+        self.inputs.iter().find(|input| input.name.as_ref() == owner).or_else(|| {
+            // The lookup only holds accounts that are switched on.
+            let has_alias = |input: &&Arc<ConfigInput>| {
+                input.aliases.iter().flatten().any(|alias| alias.name.as_ref() == member_name)
+            };
+            self.inputs.iter().find(has_alias)
+        })
+    }
+
     pub fn get_provider_by_name(&self, name: &str) -> Option<&Arc<ConfigProvider>> {
         self.provider.iter().find(|p| p.name.as_ref() == name)
     }

@@ -80,6 +80,7 @@ pub mod stub {
     pub struct StubCapacity {
         capacities: Mutex<Vec<ProviderCapacity>>,
         maintenance: Mutex<Vec<String>>,
+        removed_inputs: Mutex<Vec<String>>,
         notify: Arc<Notify>,
         pub acquires: AtomicUsize,
         pub releases: AtomicUsize,
@@ -102,6 +103,7 @@ pub mod stub {
             Arc::new(Self {
                 capacities: Mutex::new(vec![(Arc::from("provider"), in_use, limit)]),
                 maintenance: Mutex::new(Vec::new()),
+                removed_inputs: Mutex::new(Vec::new()),
                 notify: Arc::new(Notify::new()),
                 acquires: AtomicUsize::new(0),
                 releases: AtomicUsize::new(0),
@@ -124,6 +126,15 @@ pub mod stub {
         pub fn acquire_count(&self) -> usize { self.acquires.load(Ordering::SeqCst) }
 
         pub fn release_count(&self) -> usize { self.releases.load(Ordering::SeqCst) }
+
+        /// Marks an input as removed from the live configuration (or not) for the next inputs lookup.
+        pub fn set_removed(&self, input_name: &str, on: bool) {
+            let mut names = self.removed_inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            names.retain(|name| name != input_name);
+            if on {
+                names.push(input_name.to_string());
+            }
+        }
 
         /// Marks an input as in maintenance (or not) for the next acquire decision.
         pub fn set_maintenance(&self, input_name: &str, on: bool) {
@@ -161,6 +172,21 @@ pub mod stub {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|name| name == input_name)
+        }
+
+        fn inputs_for_recording<'a>(
+            &'a self,
+            _target_name: &'a str,
+            input_name: &'a Arc<str>,
+            _virtual_id: u32,
+        ) -> BoxFuture<'a, Vec<Arc<str>>> {
+            let removed = self
+                .removed_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|name| name == input_name.as_ref());
+            Box::pin(std::future::ready(if removed { Vec::new() } else { vec![Arc::clone(input_name)] }))
         }
     }
 }
