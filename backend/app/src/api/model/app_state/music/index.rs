@@ -359,8 +359,17 @@ impl AppState {
             .as_ref()
             .is_some_and(|update| update.musicbrainz.enabled)
             .then(|| storage.musicbrainz_dir());
+        let has_index = self.music_index.load().track_count() > 0;
         let built = tokio::task::spawn_blocking(move || -> Result<MusicIndex, std::io::Error> {
-            let facts = facts_dir.as_deref().map(MusicBrainzFacts::load).transpose()?.unwrap_or_default();
+            let facts = match facts_dir.as_deref().map(MusicBrainzFacts::load) {
+                Some(Err(err)) if has_index => return Err(err),
+                Some(Err(err)) => {
+                    error!("The music index is built without the MusicBrainz facts, they could not be read: {err}");
+                    MusicBrainzFacts::default()
+                }
+                Some(Ok(facts)) => facts,
+                None => MusicBrainzFacts::default(),
+            };
             let lookups = MusicLookups { deezer: &deezer, facts: &facts };
             let mut index =
                 MusicIndex::build_with_lookups(&entries, &scan_dirs, &ignored_articles, lookups, &overrides);
@@ -374,6 +383,8 @@ impl AppState {
         match built {
             Ok(Err(err)) => {
                 warn!("Music index rebuild keeps the previous index, the MusicBrainz facts could not be read: {err}");
+                // The lookup job replaces an unreadable file.
+                self.spawn_deezer_artwork_job();
                 false
             }
             Ok(Ok(index)) => self.publish_music_index(generation, index, &overrides_store).await,

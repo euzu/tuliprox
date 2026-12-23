@@ -621,6 +621,35 @@ mod tests {
         assert!(MusicBrainzFacts::load(dir.path()).is_err(), "a damaged file must not read as empty facts");
     }
 
+    #[tokio::test]
+    async fn a_file_with_a_damaged_part_starts_over() {
+        let server = start_mock(|path: &str, _: &str| {
+            if path.starts_with("/release-group?") || path == "/release-group" {
+                (200, "application/json", br#"{"release-groups":[]}"#.to_vec())
+            } else {
+                (404, "text/plain", Vec::new())
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = [track("a/1.mp3", song("Artist", "Album"))];
+        let index = index(&entries, &MusicBrainzFacts::default());
+        run(&server, dir.path(), &index, NOW).await;
+        assert_eq!(run(&server, dir.path(), &index, NOW + 1).await.0, 0, "the record is fresh");
+
+        let file = dir.path().join(MUSICBRAINZ_ALBUMS_FILE);
+        let mut bytes = std::fs::read(&file).expect("read the file");
+        // Only the header page stays intact, so opening works and reading fails.
+        let half = 4096.min(bytes.len() / 2);
+        bytes[half..].fill(0xff);
+        std::fs::write(&file, bytes).expect("damage the file");
+        assert!(MusicBrainzFacts::load(dir.path()).is_err());
+
+        assert_eq!(run(&server, dir.path(), &index, NOW + 2).await.0, 1, "the album is looked up again");
+        assert!(MusicBrainzFacts::load(dir.path()).is_ok());
+        server.stop();
+    }
+
     #[test]
     fn facts_never_replace_tags() {
         let tagged = MusicMetadata {

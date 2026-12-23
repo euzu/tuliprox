@@ -60,6 +60,16 @@ fn open_for_update<V: LookupRecord>(path: &Path) -> io::Result<BPlusTreeUpdate<S
     BPlusTreeUpdate::try_new(path)
 }
 
+fn stored_ages<V: LookupRecord>(path: &Path) -> io::Result<Vec<(String, i64)>> {
+    let mut query = BPlusTreeQuery::<String, V>::try_new(path)?;
+    let mut ages = Vec::new();
+    for record in query.iter() {
+        let (key, value) = record?;
+        ages.push((key, value.updated_at()));
+    }
+    Ok(ages)
+}
+
 /// What a job has to do after [`take_stale`].
 pub(super) struct StaleRecords<T> {
     /// Names without a fresh record.
@@ -80,18 +90,26 @@ pub(super) fn take_stale<V: LookupRecord, T>(
 ) -> io::Result<StaleRecords<T>> {
     let mut tree = open_for_update::<V>(path)?;
     let mut gone = Vec::new();
-    let mut query = BPlusTreeQuery::<String, V>::try_new(path)?;
-    for record in query.iter() {
-        let (key, value) = record?;
+    let stored = match stored_ages::<V>(path) {
+        Ok(stored) => stored,
+        Err(err) => {
+            // Without this a damaged part would fail every later run too.
+            error!("The lookup records in {} are unreadable and start over: {err}", path.display());
+            drop(tree);
+            BPlusTree::<String, V>::new().store(path)?;
+            tree = BPlusTreeUpdate::try_new(path)?;
+            Vec::new()
+        }
+    };
+    for (key, updated_at) in stored {
         if !library.contains_key(&key) {
             if drop_gone {
                 gone.push(key);
             }
-        } else if now_secs.saturating_sub(value.updated_at()) < max_age {
+        } else if now_secs.saturating_sub(updated_at) < max_age {
             library.remove(&key);
         }
     }
-    drop(query);
     if !gone.is_empty() {
         tree.delete_batch(&gone.iter().collect::<Vec<_>>())?;
     }

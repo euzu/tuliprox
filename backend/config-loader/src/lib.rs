@@ -2202,6 +2202,11 @@ fn same_users(file_users: &[TargetUserDto], users: &[TargetUser]) -> bool {
         serde_json::from_value::<Vec<TargetUserDto>>(value)
     });
     let Ok(Ok(mut file)) = resolved else { return false };
+    if !prepare_target_users(&mut file) {
+        return false;
+    }
+    // The loaded users went through this conversion, which unifies some spellings.
+    file = file.iter().map(|user| TargetUserDto::from(&TargetUser::from(user))).collect();
     let mut loaded: Vec<TargetUserDto> = users.iter().map(TargetUserDto::from).collect();
     prepare_target_users(&mut file) && prepare_target_users(&mut loaded) && file == loaded
 }
@@ -3216,6 +3221,26 @@ sources:
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(tuliprox_repository::get_api_user_db_path(&app_config).exists());
+    }
+
+    #[tokio::test]
+    async fn users_with_another_spelling_of_the_same_policy_move() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = format!(
+            "use_user_db: true\n{ALICE_YAML}        output_clusters: \"[live, vod, series]\"\n        network_access:\n          allowed_networks: \
+             [\"::ffff:10.0.0.0/104\", \"192.168.1.5/24\"]\n        proxy_by_network:\n          - networks: \
+             [\"::ffff:192.168.0.0/112\"]\n            proxy: redirect\n"
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        let dto = super::read_api_proxy_file(&proxy_path.to_string_lossy(), true).expect("read").expect("found");
+        let mut api_proxy = tuliprox_core::model::ApiProxyConfig::from(&dto);
+
+        let mut errors = Vec::new();
+        super::migrate_api_user(&mut api_proxy, &app_config, &mut errors).await;
+
+        assert_eq!(errors, Vec::<String>::new());
+        let stored = tuliprox_repository::load_api_user(&app_config).await.expect("load user db");
+        assert_eq!(stored.iter().map(|target| target.credentials.len()).sum::<usize>(), 1);
     }
 
     #[tokio::test]
