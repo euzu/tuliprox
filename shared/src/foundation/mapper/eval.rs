@@ -205,6 +205,18 @@ fn format_arg(arg: &EvalResult) -> Option<String> {
     }
 }
 
+/// The longest text a script function may build. A short script could otherwise fill the memory.
+pub(super) const MAX_TEXT_LEN: usize = 1024 * 1024;
+
+fn text_too_long() -> EvalResult { Failure(format!("The text is longer than {MAX_TEXT_LEN} bytes.")) }
+
+fn limit_text(result: EvalResult) -> EvalResult {
+    match result {
+        Value(text) if text.len() > MAX_TEXT_LEN => text_too_long(),
+        result => result,
+    }
+}
+
 fn pad_width_value(arg: &EvalResult) -> Option<usize> {
     match arg {
         Number(value) => {
@@ -234,6 +246,9 @@ fn pad_values(args: &[EvalResult]) -> EvalResult {
     if width <= text.len() {
         return Value(text);
     }
+    if width > MAX_TEXT_LEN {
+        return text_too_long();
+    }
 
     let fill_str = fill.chars().next().unwrap_or(' ').to_string();
     let count = width - text.len();
@@ -256,6 +271,12 @@ fn replace_values(args: &[EvalResult]) -> EvalResult {
         // An unknown pattern or substitution leaves the first argument as it was.
         return args.first().cloned().unwrap_or(Undefined);
     };
+    if substitution.len() > pattern.len() {
+        let growth = text.matches(pattern).count().saturating_mul(substitution.len() - pattern.len());
+        if text.len().saturating_add(growth) > MAX_TEXT_LEN {
+            return text_too_long();
+        }
+    }
     Value(text.replace(pattern, substitution))
 }
 
@@ -472,7 +493,7 @@ impl Expression {
                 };
                 if let Some(evaluate) = positional {
                     return match eval_args_in_place(name, args, ctx, accessor) {
-                        Ok(values) => evaluate(&values),
+                        Ok(values) => limit_text(evaluate(&values)),
                         Err(failure) => failure,
                     };
                 }
@@ -490,7 +511,7 @@ impl Expression {
                     }
                     Undefined
                 } else {
-                    match name {
+                    limit_text(match name {
                         BuiltInFunction::Concat => Value(concat_args(&evaluated_args).join("")),
                         BuiltInFunction::Uppercase => Value(concat_args(&evaluated_args).join(" ").to_uppercase()),
                         BuiltInFunction::Trim => Value(
@@ -597,7 +618,7 @@ impl Expression {
                             }
                             Undefined
                         }
-                    }
+                    })
                 }
             }
             Expression::MatchBlock(cases) => {

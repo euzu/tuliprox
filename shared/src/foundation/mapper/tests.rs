@@ -1173,6 +1173,27 @@ fn parse_detailed_parses_expanded_templates_like_the_backend() {
     assert_eq!(accessor.pli.header.group.as_ref(), "News");
 }
 
+#[test]
+fn script_functions_never_build_huge_texts() {
+    let name_after = |script: &str| {
+        let script = MapperScript::parse(script, None).expect("script parses");
+        let mut channel = PlaylistItem { header: PlaylistItemHeader { name: "kept".into(), ..Default::default() } };
+        let mut accessor =
+            ValueAccessor { pli: &mut channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+        script.eval(&mut accessor, None);
+        channel.header.name
+    };
+    assert_eq!(name_after(r#"@Name = pad("x", 1000000000000, " ")"#).as_ref(), "kept");
+    assert_eq!(name_after(r#"@Name = pad("x", 4, "0")"#).as_ref(), "000x");
+
+    let doubled = format!("a = \"xx\"\n{}@Name = a", "a = concat(a, a)\n".repeat(40));
+    assert_eq!(name_after(&doubled).as_ref(), "kept");
+    let shouted = format!("a = \"xx\"\n{}@Name = a", "a = uppercase(a, a)\n".repeat(40));
+    assert_eq!(name_after(&shouted).as_ref(), "kept");
+    let replaced = format!("a = \"xxxxxxxx\"\n{}@Name = a", "a = replace(a, \"x\", a)\n".repeat(6));
+    assert_eq!(name_after(&replaced).as_ref(), "kept");
+}
+
 /// The `.pest` file is the documentation copy of the `#[grammar_inline = ...]` block in `parser.rs`.
 #[test]
 fn mapper_pest_matches_inline_grammar() {
