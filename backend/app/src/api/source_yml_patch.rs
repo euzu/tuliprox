@@ -2219,8 +2219,9 @@ pub(crate) fn merge_runtime_document(
                 }
                 converted.push(runtime);
             }
-            // The guide address of a batch input comes from its first enabled alias.
-            is_account_changed |= !previous.iter().map(guide_account).eq(converted.iter().map(guide_account));
+            // The guide address of a batch input comes from its first enabled alias. Without one it stays.
+            is_account_changed |= converted.iter().any(|alias| alias.enabled)
+                && !previous.iter().map(guide_account).eq(converted.iter().map(guide_account));
             input.aliases = Some(converted);
         }
         if is_account_changed {

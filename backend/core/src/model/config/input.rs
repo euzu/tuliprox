@@ -345,43 +345,41 @@ impl ConfigInput {
         sources.filter(|source| source.is_auto()).map(|source| source.t_input.as_deref().unwrap_or(&self.name))
     }
 
-    /// Resolves the declared `auto` sources of the `changed` accounts again. `inputs` provides the accounts of linked
-    /// sources. An account that has no usable credentials at the moment keeps its last address.
+    /// Resolves the declared `auto` sources of the `changed` accounts again, the others keep their address. `inputs`
+    /// provides the accounts of linked sources.
     fn refresh_auto_epg_sources(&mut self, inputs: &[Arc<Self>], changed: &[Arc<str>]) -> Result<(), TuliproxError> {
-        let Some(mut sources) = self.epg.as_ref().and_then(|epg| epg.configured_sources.clone()) else {
-            return Ok(());
-        };
-        let mut input = self.epg_account();
-        if input.generate_auto_epg_url().is_err() {
-            let known = self.epg.iter().flat_map(|epg| &epg.sources);
-            let last = known
-                .filter(|known| known.name.is_none())
-                .find(|known| known.account_input.as_deref() == Some(&*self.name));
-            if let Some(last) = last {
-                for own in sources.iter_mut().filter(|source| source.is_auto() && source.t_name.is_none()) {
-                    own.url.clone_from(&last.url);
-                    own.t_input = Some(self.name.to_string());
-                }
-            }
-        }
-        let mut addresses = Vec::new();
-        for source in sources.iter().filter(|source| source.is_auto()) {
-            let (Some(name), Some(account)) = (source.t_name.as_ref(), source.t_input.as_deref()) else { continue };
-            let last =
-                self.epg.iter().flat_map(|epg| &epg.sources).find(|known| known.name.as_deref() == Some(&**name));
-            let last = last.map(|known| known.url.clone());
-            let url = match last {
-                Some(last) if !changed.iter().any(|changed| changed.as_ref() == account) => last,
-                last => inputs
-                    .iter()
-                    .find(|input| input.name.as_ref() == account)
-                    .ok_or_else(|| format!("input '{account}' is not defined"))
-                    .and_then(|input| input.epg_account().generate_auto_epg_url())
-                    .or_else(|err| last.ok_or(err))
-                    .map_err(|err| TuliproxError::ConfigEpg(format!("EPG source '{name}': {err}")))?,
+        let Some(epg) = self.epg.as_ref() else { return Ok(()) };
+        let Some(mut sources) = epg.configured_sources.clone() else { return Ok(()) };
+        let is_changed = |account: &str| changed.iter().any(|name| name.as_ref() == account);
+        let known_url = |name: Option<&str>, account: &str| {
+            let is_same = |source: &&crate::model::EpgSource| {
+                source.name.as_deref() == name && source.account_input.as_deref() == Some(account)
             };
+            epg.sources.iter().find(is_same).filter(|_| !is_changed(account)).map(|source| source.url.clone())
+        };
+        let mut addresses = Vec::new();
+        for source in sources.iter_mut().filter(|source| source.is_auto()) {
+            let (Some(name), Some(account)) = (source.t_name.as_ref(), source.t_input.as_deref()) else {
+                if let Some(url) = known_url(None, &self.name) {
+                    source.url = url;
+                    source.t_input = Some(self.name.to_string());
+                }
+                continue;
+            };
+            let url = known_url(Some(name), account).map_or_else(
+                || {
+                    inputs
+                        .iter()
+                        .find(|input| input.name.as_ref() == account)
+                        .ok_or_else(|| format!("input '{account}' is not defined"))
+                        .and_then(|input| input.epg_account().generate_auto_epg_url())
+                        .map_err(|err| TuliproxError::ConfigEpg(format!("EPG source '{name}': {err}")))
+                },
+                Ok,
+            )?;
             addresses.push(NamedEpgSourceDto { name: name.clone(), t_url: Some(url), ..Default::default() });
         }
+        let mut input = self.epg_account();
         input.epg = Some(EpgConfigDto { sources: Some(sources), ..Default::default() });
         // The declared sources hold no links any more, see `EpgConfigDto::t_declared`.
         input.prepare_epg(true, &addresses)?;

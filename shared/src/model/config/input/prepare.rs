@@ -2,7 +2,7 @@ use super::{ConfigInputAliasDto, ConfigInputDto, InputType, StagedInputType};
 use crate::{
     check_input_connections, check_input_credentials,
     error::TuliproxError,
-    model::{is_valid_plugin_id, EpgSourceDto, EpgSourceTypeDto, NamedEpgSourceDto, PatternTemplate, Prepare},
+    model::{is_valid_plugin_id, EpgSourceDto, NamedEpgSourceDto, PatternTemplate, Prepare},
     utils::{
         get_credentials_from_url_str, get_trimmed_string, is_non_blank_optional_string, parse_duration_seconds,
         parse_provider_scheme_url_parts, sanitize_sensitive_info, trim_last_slash, Internable, BATCH_SCHEME_PREFIX,
@@ -529,9 +529,9 @@ impl ConfigInputDto {
             };
             epg.prepare(named_sources, auto_url, include_computed)?;
             // The own guide address belongs to this account, like a linked one belongs to its input.
-            let own_url = include_computed.then(|| self.generate_auto_epg_url().ok()).flatten();
-            for source in epg.t_sources.iter_mut().filter(|source| source.t_name.is_none()) {
-                if source.source_type == EpgSourceTypeDto::Xmltv && own_url.as_ref() == Some(&source.url) {
+            let resolved = epg.t_declared.iter().filter(|declared| declared.is_valid());
+            for (declared, source) in resolved.zip(&mut epg.t_sources) {
+                if declared.is_auto() && source.t_input.is_none() {
                     source.t_input = Some(self.name.to_string());
                 }
             }

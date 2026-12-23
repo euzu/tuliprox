@@ -228,11 +228,12 @@ mod tests {
         assert!(Arc::ptr_eq(&untouched, &inputs[1]), "an input without a guide of this account stays as it is");
 
         let account = Arc::make_mut(&mut inputs[1]);
-        (account.username, account.password, account.url) = (None, None, "http://b.invalid".into());
-        crate::model::refresh_auto_epg_sources(&mut inputs, &["b".intern()]).unwrap();
-        assert_eq!(urls(&inputs, 1), [guide("b", "old")], "without credentials the address stays");
-        assert_eq!(urls(&inputs, 2), [guide("b", "old"), guide("a", "new")]);
-        assert_eq!(inputs[1].epg.as_ref().unwrap().sources[0].account_input.as_deref(), Some("b"));
+        (account.username, account.password) = (None, None);
+        Arc::make_mut(&mut inputs[0]).username = Some("newer".into());
+        crate::model::refresh_auto_epg_sources(&mut inputs, &["a".intern()]).unwrap();
+        assert_eq!(urls(&inputs, 2), [guide("b", "old"), guide("a", "newer")], "b is not part of the change");
+        let err = crate::model::refresh_auto_epg_sources(&mut inputs, &["b".intern()]).unwrap_err();
+        assert!(err.to_string().contains("credentials"), "{err}");
     }
 
     #[test]
