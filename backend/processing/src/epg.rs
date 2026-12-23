@@ -1638,9 +1638,9 @@ mod tests {
         bodies
     }
 
-    fn refresh_of(names: Option<&[&str]>) -> Option<std::sync::Arc<crate::processor::EpgRefresh>> {
+    fn refresh_of(names: Option<&[&str]>) -> std::sync::Arc<crate::processor::EpgRefresh> {
         let sources = names.map(|names| names.iter().map(ToString::to_string).collect());
-        Some(std::sync::Arc::new(crate::processor::EpgRefresh { sources }))
+        std::sync::Arc::new(crate::processor::EpgRefresh { sources })
     }
 
     #[tokio::test]
@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(server.request_count(), 2, "a normal run is answered by the cache");
 
         let mut refresh = test_epg_context(dir.path());
-        refresh.epg_refresh = refresh_of(Some(&["sport"]));
+        refresh.epg_refresh = Some(refresh_of(Some(&["sport"])));
         let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
 
         assert!(errors.is_empty(), "{errors:?}");
@@ -1679,7 +1679,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
 
         let mut refresh = test_epg_context(dir.path());
-        refresh.epg_refresh = refresh_of(None);
+        refresh.epg_refresh = Some(refresh_of(None));
         let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
 
         assert_eq!(errors.len(), 2, "both downloads are reported: {errors:?}");
