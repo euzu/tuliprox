@@ -20,6 +20,7 @@
   tiles at the side take less room. Every page starts with the same head: the title on one side, its actions on the
   other. A block of several accounts carries a batch badge, outputs are named as such, and the cards of the dashboard
   and the stats page share one even grid. Scrollbars are slim and quiet, and table heads line up with their columns.
+- Fixed on phones: the explanation of a field was cut off on both sides.
 - **Simpler themes.** Every theme sets the same named colours, and the rest of the interface uses them directly instead of
   through several layers of other names. All palettes stay.
   Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
