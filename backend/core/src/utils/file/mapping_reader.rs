@@ -81,7 +81,7 @@ fn merge_mappings(mappings: Vec<(PathBuf, MappingDto)>) -> Result<Vec<MappingDto
     Ok(result)
 }
 
-fn merge_mapping_definitions(mappings: Vec<(PathBuf, MappingsDto)>) -> Result<MappingsDto, TuliproxError> {
+pub fn merge_mapping_definitions(mappings: Vec<(PathBuf, MappingsDto)>) -> Result<MappingsDto, TuliproxError> {
     let mut merged_templates: Vec<PatternTemplate> = Vec::new();
     let mut merged_mapping: Vec<(PathBuf, MappingDto)> = Vec::new();
 
@@ -169,6 +169,45 @@ pub fn read_mappings_file_with_templates(
     } else {
         Ok(None)
     }
+}
+
+/// Parses one mapping file from its text, with the same `${env:VAR}`
+/// resolution the file reader applies when `resolve_env` is set.
+pub fn parse_mappings_text(text: &str, resolve_env: bool) -> Result<MappingsDto, TuliproxError> {
+    if resolve_env {
+        let resolved = crate::utils::resolve_env_var(text);
+        shared::utils::yaml_from_str(&resolved).map_err(|err| TuliproxError::Config(format!("{err}")))
+    } else {
+        shared::utils::yaml_from_str(text).map_err(|err| TuliproxError::Config(format!("{err}")))
+    }
+}
+
+/// The mapping files at `mapping_path` in merge order, with the name each
+/// file is addressed by: the file name for a single file, the path relative
+/// to the directory (with `/` separators) for a directory. A path that does
+/// not exist or is neither file nor directory lists no files.
+pub fn list_mapping_files(mapping_path: &str) -> Result<Vec<(String, PathBuf)>, TuliproxError> {
+    let path = PathBuf::from(mapping_path);
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return Ok(Vec::new());
+    };
+    if metadata.is_file() {
+        let name =
+            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        return Ok(vec![(name, path)]);
+    }
+    if metadata.is_dir() {
+        let files = crate::utils::collect_config_yaml_files(&path)
+            .map_err(|err| TuliproxError::Io(format!("Failed to read mappings {err}")))?;
+        return Ok(files
+            .into_iter()
+            .map(|file| {
+                let name = file.strip_prefix(&path).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+                (name, file)
+            })
+            .collect());
+    }
+    Ok(Vec::new())
 }
 
 pub fn read_mappings(
@@ -352,5 +391,44 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.contains("Mapping 'broken', rule rhai rule"), "missing mapping context: {message}");
+    }
+
+    #[test]
+    fn list_mapping_files_orders_a_directory_and_names_relative_paths() {
+        let dir = tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("b.yml"), "mappings:\n  mapping: []\n").expect("write b");
+        std::fs::write(dir.path().join("a.yml"), "mappings:\n  mapping: []\n").expect("write a");
+        std::fs::create_dir(dir.path().join("sub")).expect("write sub dir");
+        std::fs::write(dir.path().join("sub/c.yml"), "mappings:\n  mapping: []\n").expect("write c");
+        std::fs::write(dir.path().join("ignored.txt"), "x").expect("write txt");
+
+        let files = list_mapping_files(dir.path().to_str().expect("utf-8 path")).expect("list directory");
+
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["a.yml", "b.yml", "sub/c.yml"]);
+    }
+
+    #[test]
+    fn list_mapping_files_handles_a_single_file_and_a_missing_path() {
+        let dir = tempdir().expect("tempdir");
+        let file = dir.path().join("mapping.yml");
+        std::fs::write(&file, "mappings:\n  mapping: []\n").expect("write mapping");
+
+        let files = list_mapping_files(file.to_str().expect("utf-8 path")).expect("list single file");
+        assert_eq!(files, vec![("mapping.yml".to_string(), file.clone())]);
+
+        let missing = dir.path().join("nope.yml");
+        let files = list_mapping_files(missing.to_str().expect("utf-8 path")).expect("list missing path");
+        assert!(files.is_empty(), "a missing path lists no files");
+    }
+
+    #[test]
+    fn parse_mappings_text_resolves_env_only_when_asked() {
+        std::env::set_var("TULIPROX_MAPPING_READER_TEST_ID", "resolved-id");
+        let text = "mappings:\n  mapping:\n    - id: \"${env:TULIPROX_MAPPING_READER_TEST_ID}\"\n";
+        let resolved = parse_mappings_text(text, true).expect("resolved text parses");
+        assert_eq!(resolved.mappings.mapping[0].id, "resolved-id");
+        let raw = parse_mappings_text(text, false).expect("raw text parses");
+        assert_eq!(raw.mappings.mapping[0].id, "${env:TULIPROX_MAPPING_READER_TEST_ID}");
     }
 }

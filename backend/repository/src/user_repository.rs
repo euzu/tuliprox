@@ -402,7 +402,7 @@ fn ensure_user_storage_path(cfg: &Config, username: &str) -> Option<PathBuf> {
     }
 }
 
-fn user_get_whitelist_path(user_storage_path: &Path, target: TargetType, cluster: XtreamCluster) -> PathBuf {
+pub fn user_get_whitelist_path(user_storage_path: &Path, target: TargetType, cluster: XtreamCluster) -> PathBuf {
     let file_name = match cluster {
         XtreamCluster::Live => storage_const::USER_LIVE_BOUQUET,
         XtreamCluster::Video => storage_const::USER_VOD_BOUQUET,
@@ -411,7 +411,7 @@ fn user_get_whitelist_path(user_storage_path: &Path, target: TargetType, cluster
     user_storage_path.join(format!("{}_{file_name}", target.to_string().to_lowercase()))
 }
 
-fn user_get_blacklist_path(user_storage_path: &Path, target: TargetType) -> PathBuf {
+pub fn user_get_blacklist_path(user_storage_path: &Path, target: TargetType) -> PathBuf {
     user_storage_path.join(format!("{}_{}", target.to_string().to_lowercase(), storage_const::USER_BOUQUET_EXCLUDE))
 }
 
@@ -637,7 +637,7 @@ pub async fn load_user_bouquet(
     read_user_bouquet(app_config, &storage_path, target, &USER_BOUQUET_CLUSTERS).await.map(Some)
 }
 
-fn user_get_category_order_path(storage_path: &Path, target: TargetType) -> PathBuf {
+pub fn user_get_category_order_path(storage_path: &Path, target: TargetType) -> PathBuf {
     let file_name = if target == TargetType::M3u {
         storage_const::USER_M3U_CATEGORY_ORDER
     } else {

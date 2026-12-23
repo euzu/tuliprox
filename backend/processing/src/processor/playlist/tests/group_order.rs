@@ -66,7 +66,7 @@ fn the_stored_order_publishes_listed_groups_first_and_keeps_the_rest() {
         live_group("Alpha", 5),
     ];
 
-    assert!(sort_playlist(&target_with_sort(true), &mut playlist, None));
+    assert!(sort_playlist(&target_with_sort(true), &mut playlist, None, None));
 
     assert_eq!(titles(&playlist), ["News", "Sports", "Movies", "Zeta", "Alpha"]);
 }
@@ -81,7 +81,7 @@ fn a_target_without_the_rule_keeps_the_source_order() {
         live_group("Alpha", 5),
     ];
 
-    assert!(sort_playlist(&target_with_sort(false), &mut playlist, None));
+    assert!(sort_playlist(&target_with_sort(false), &mut playlist, None, None));
 
     assert_eq!(titles(&playlist), ["Movies", "Zeta", "News", "Sports", "Alpha"]);
 }

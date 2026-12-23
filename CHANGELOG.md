@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
+  `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
+  (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.
+  A changed template also takes effect in the target filters that use it.
+- **Mapper syntax errors carry a position.** The shared mapper parser now has a detailed variant that reports the
+  line and column in the typed script text when one exists.
+
+- **Playlist lists answer `304 Not Modified` when nothing changed.** The M3U download (`get.php`), the Xtream
+  stream and category lists, and the broadcast guide (`xmltv.php`) now carry a weak `ETag` and
+  `Cache-Control: private, no-cache`. A client that sends the tag back in `If-None-Match` gets a `304` without a
+  body after authentication, instead of downloading the whole list again. The tag is a fingerprint of the files
+  the list is built from plus the live configuration, so a playlist update, a guide update, or a changed user,
+  password, bouquet, category order, or configuration answers `200` with a new tag. Lists whose content depends
+  on the clock or on outside state (live lists with VOD replay, VOD lists with recordings, the Xtream guide view,
+  and video or series lists served from the memory cache) keep answering as before without a tag. See
+  [Conditional list downloads](docs/src/player-api.md#conditional-list-downloads-etag).
+- **Saved channel order per group and target.** The Playlist Explorer API can store the order of the channels of one
+  group (`GET`/`PUT /api/v1/playlist/channel_order`, `playlist.read`/`playlist.write`). The order lives in
+  `overrides/channel_order/<target>.yml` next to the override files, keyed by parent input, kind and stable override
+  id, so provider renames keep their place. It is applied as the last step of sorting, after the group order, in the
+  base and the Xtream view alike; unlisted channels keep the order the sort rules produced. Saving keeps entries of
+  channels that are missing from the current playlist behind the entry they followed before, a concurrent change
+  answers `409`, duplicate entries `422`, and an unreadable file is logged and ignored for one update instead of
+  failing it. In the Playlist Explorer, **Sort channels** opens the reorder view of the selected live group of a
+  target: drag and drop single or multiple selected channels, move to the top, the bottom or a position from the
+  row menu or the selection toolbar, reset the saved order, and a note naming how many channels cannot be saved
+  because their id is missing or duplicated. See
+  [Playlist Item Overrides](docs/src/configuration/playlist-overrides.md#125-group-order) and
+  [source.yml sort](docs/src/configuration/source.md#325-sort).
+
 - **Provider expiry in the account info of a user.** With `exp_date_from_inputs: true` on a user, players show the
   earliest expiry of the inputs behind the user's target. The date never extends the user's own `exp_date`. The switch
   is also in the user form of the Web UI. See
@@ -36,6 +66,14 @@
   [Stream History](docs/src/configuration/reverse-proxy.md#7-stream-history-stream_history).
 
 - Movies and series without a genre now get it from TMDB when `resolve_tmdb` is on.
+- **Catch-up loss funnel on the playlist statistics page.** Each target now shows where catch-up is lost while
+  the target is built: how many live channels with catch-up remain after the filters and after the mappings,
+  how many are published, and the losses by stage (filter, mapping, duplicate, bouquet, hidden override,
+  persist filter), split into channels that were removed and channels that stayed but lost their catch-up.
+  A mapping that removes catch-up on purpose is shown as information, not as an error. Failover group
+  members folded into one published channel count as merged, not lost. A per-output table reports carried,
+  dropped, and not-supported status (HDHomeRun and STRM do not carry catch-up), and the affected channels
+  download as CSV. The channel list is capped at 500 rows; the page and the CSV mark the cut.
 - **Catch-up section on the playlist statistics page.** Each target shows how many live channels offer archive
   playback, how far back the archives go (depth buckets, average, median, longest), the distribution by catch-up
   type and input, per-group counts, and how many catch-up channels have no EPG, with a CSV export of those

@@ -104,6 +104,7 @@ pub(super) fn file_snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>
                 let name = entry_path.file_name();
                 if name == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_FILE))
                     || name == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_UNMAPPED_FILE))
+                    || name == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_CATCHUP_LOSS_FILE))
                     || name
                         == Some(std::ffi::OsStr::new(tuliprox_repository::TARGET_ANALYTICS_CATCHUP_WITHOUT_EPG_FILE))
                 {
@@ -252,9 +253,11 @@ async fn assert_curation_preserves_empty_mixed_output_guard(canonical: Option<sh
         accepted_empty_clusters: ClusterFlags::Vod,
         intentional_empty: false,
         hidden_eligible_items: Vec::new(),
+        catchup_loss: CatchupLossTracker::new(),
         library_empty: tuliprox_repository::LibraryEmptyPublication::None,
         analytics_input: TargetAnalyticsInput::default(),
         overrides: Arc::new(TargetOverrideSet::empty(None)),
+        channel_order: None,
     };
 
     let (result, errors, _) = finalize_prepared_target(Arc::new(context), prepared).await;
@@ -347,9 +350,11 @@ async fn complete_empty_curation_publishes_empty_watch_group_state() {
         accepted_empty_clusters: ClusterFlags::empty(),
         intentional_empty: false,
         hidden_eligible_items: Vec::new(),
+        catchup_loss: CatchupLossTracker::new(),
         library_empty: tuliprox_repository::LibraryEmptyPublication::None,
         analytics_input: TargetAnalyticsInput::default(),
         overrides: Arc::new(TargetOverrideSet::empty(None)),
+        channel_order: None,
     };
     let (result, errors, _) = finalize_prepared_target(Arc::new(context), prepared).await;
     server.await.expect("Trakt server should finish");

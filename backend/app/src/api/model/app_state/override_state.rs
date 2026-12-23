@@ -19,12 +19,13 @@ use std::{
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use tuliprox_core::utils::resolve_override_dir;
-use tuliprox_repository::{OverrideRepository, OverrideStatusStore};
+use tuliprox_repository::{ChannelOrderRepository, OverrideRepository, OverrideStatusStore};
 
 /// The override repository and status store of this process.
 #[derive(Default)]
 pub struct OverrideState {
     repository: OnceLock<Arc<OverrideRepository>>,
+    channel_order_repository: OnceLock<Arc<ChannelOrderRepository>>,
     status: RwLock<Option<(PathBuf, Arc<OverrideStatusStore>)>>,
     hidden_cache: Mutex<HiddenOverlayCache>,
     hidden_gates: Arc<Mutex<HashMap<HiddenOverlayKey, HiddenGateEntry>>>,
@@ -87,6 +88,11 @@ impl OverrideState {
         Arc::clone(self.repository.get_or_init(|| Arc::new(OverrideRepository::new(override_dir))))
     }
 
+    /// The channel order repository of `override_dir`, created on first use.
+    pub fn channel_order_repository(&self, override_dir: PathBuf) -> Arc<ChannelOrderRepository> {
+        Arc::clone(self.channel_order_repository.get_or_init(|| Arc::new(ChannelOrderRepository::new(override_dir))))
+    }
+
     /// The status store of `storage_dir`, created on first use.
     /// Rebuilt when the resolved path changes.
     pub fn status(&self, storage_dir: PathBuf) -> Arc<OverrideStatusStore> {
@@ -117,6 +123,12 @@ impl AppState {
     pub fn override_repository(&self) -> Arc<OverrideRepository> {
         let paths = self.app_config.paths.load();
         self.overrides.repository(resolve_override_dir(&paths.config_path))
+    }
+
+    /// The channel order repository every request shares, so its per-file locks hold.
+    pub fn channel_order_repository(&self) -> Arc<ChannelOrderRepository> {
+        let paths = self.app_config.paths.load();
+        self.overrides.channel_order_repository(resolve_override_dir(&paths.config_path))
     }
 
     /// The store recording which override revisions the last successful runs applied.

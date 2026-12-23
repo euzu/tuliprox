@@ -171,6 +171,27 @@ pub fn PlaylistStatsView() -> Html {
         })
     };
 
+    // Catch-up loss CSV export handler
+    let handle_export_catchup_loss_csv = {
+        let (services, translate) = (services.clone(), translate.clone());
+        let target_name = effective_target.map_or_else(|| "export".to_string(), |t| t.name.clone());
+        let scope_revision = scope_revision.clone();
+        let reload_data = reload_data.clone();
+        Callback::from(move |()| {
+            let (Some(target_id), Some(revision)) = (effective_target_id, scope_revision.clone()) else { return };
+            let reload_data = reload_data.clone();
+            let (services, translate, target_name) = (services.clone(), translate.clone(), target_name.clone());
+            spawn_local(async move {
+                if let Err(err) = services.playlist.download_catchup_loss_csv(target_id, &target_name, &revision).await
+                {
+                    reload_data.emit(());
+                    error!("Failed to download catch-up loss CSV: {err}");
+                    services.toastr.error(translate.t("LABEL.PLAYLIST_STATS_CATCHUP_LOSS_EXPORT_FAILED"));
+                }
+            });
+        })
+    };
+
     let on_table_select_target = {
         let targets = targets.clone();
         Callback::from(move |id: u16| {
@@ -269,6 +290,7 @@ pub fn PlaylistStatsView() -> Html {
                                     <CatchupPanel
                                         analytics={Rc::clone(a)}
                                         on_export_catchup_csv={handle_export_catchup_csv}
+                                        on_export_catchup_loss_csv={handle_export_catchup_loss_csv}
                                     />
                                 </>
                             }

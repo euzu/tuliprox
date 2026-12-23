@@ -7,7 +7,10 @@ use dashmap::DashMap;
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{atomic::Ordering, Arc, LazyLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock,
+    },
 };
 use url::Url;
 
@@ -409,16 +412,13 @@ pub type SampledContainerExtensionSnapshot = Arc<HashMap<Arc<str>, SampledContai
 
 static SAMPLED_CONTAINER_EXTENSIONS: LazyLock<DashMap<Arc<str>, SampledContainerExtensions>> =
     LazyLock::new(DashMap::new);
+static SAMPLED_CONTAINER_EXTENSIONS_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Replace the sampled extensions of one input, publishing them to document builders.
 ///
 /// Values are canonicalised here, so a stale ledger entry written by an earlier version cannot publish
 /// a malformed token. An empty map removes the input's entry instead of keeping an empty one.
 pub fn publish_sampled_container_extensions(input_name: Arc<str>, extensions: HashMap<u32, Arc<str>>) {
-    if extensions.is_empty() {
-        SAMPLED_CONTAINER_EXTENSIONS.remove(&input_name);
-        return;
-    }
     let canonical = extensions
         .into_iter()
         .filter_map(|(stream_id, extension)| {
@@ -426,14 +426,28 @@ pub fn publish_sampled_container_extensions(input_name: Arc<str>, extensions: Ha
         })
         .collect::<HashMap<_, _>>();
     if canonical.is_empty() {
-        SAMPLED_CONTAINER_EXTENSIONS.remove(&input_name);
-    } else {
-        SAMPLED_CONTAINER_EXTENSIONS.insert(input_name, Arc::new(canonical));
+        clear_sampled_container_extensions(&input_name);
+        return;
+    }
+    let canonical = Arc::new(canonical);
+    let previous = SAMPLED_CONTAINER_EXTENSIONS.insert(input_name, Arc::clone(&canonical));
+    if previous.is_none_or(|previous| previous != canonical) {
+        SAMPLED_CONTAINER_EXTENSIONS_GENERATION.fetch_add(1, Ordering::Release);
     }
 }
 
 /// Drop an input's sampled extensions, so delivery falls back to the configured default again.
-pub fn clear_sampled_container_extensions(input_name: &str) { SAMPLED_CONTAINER_EXTENSIONS.remove(input_name); }
+pub fn clear_sampled_container_extensions(input_name: &str) {
+    if SAMPLED_CONTAINER_EXTENSIONS.remove(input_name).is_some() {
+        SAMPLED_CONTAINER_EXTENSIONS_GENERATION.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Rises after every change of the sampled extensions. Read it before the extensions to notice a
+/// change while a document is built.
+pub fn sampled_container_extensions_generation() -> u64 {
+    SAMPLED_CONTAINER_EXTENSIONS_GENERATION.load(Ordering::Acquire)
+}
 
 /// The sampled extension of one item, if the input's last sampling run observed one.
 pub fn sampled_container_extension(input_name: &str, stream_id: u32) -> Option<Arc<str>> {
@@ -563,7 +577,8 @@ mod tests {
     use super::{
         clear_sampled_container_extensions, extract_extension_from_url, normalize_container_extension,
         publish_sampled_container_extensions, resolve_container_extension, resolve_container_extension_with_ledger,
-        sampled_container_extension, sanitize_sensitive_info, set_sanitize_sensitive_info,
+        sampled_container_extension, sampled_container_extensions_generation, sanitize_sensitive_info,
+        set_sanitize_sensitive_info,
     };
     use crate::defaults::DEFAULT_CONTAINER_EXTENSION;
     use std::{
@@ -683,6 +698,21 @@ mod tests {
 
         clear_sampled_container_extensions(&input);
         assert_eq!(sampled_container_extension(&input, 7), None);
+    }
+
+    #[test]
+    fn a_changed_sampled_extension_raises_the_generation() {
+        let input: Arc<str> = "sampling-generation-input".into();
+        let publish = |extension: &str| {
+            let before = sampled_container_extensions_generation();
+            publish_sampled_container_extensions(Arc::clone(&input), HashMap::from([(7, extension.into())]));
+            sampled_container_extensions_generation() > before
+        };
+        assert!(publish("mkv"));
+        assert!(publish("mp4"));
+        let before = sampled_container_extensions_generation();
+        clear_sampled_container_extensions(&input);
+        assert!(sampled_container_extensions_generation() > before);
     }
 
     #[test]

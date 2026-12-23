@@ -1,10 +1,12 @@
+use super::transform::CatchupLossSummary;
 use crate::{epg::epg_source_label, input_cache::InputStatus};
 use log::warn;
 use shared::{
+    foundation::{Filter, ValueProvider},
     model::{
-        archive_info, CatchupAnalytics, CatchupGroupAnalytics, CatchupProperties, ClusterAnalytics, EpgAnalytics,
-        EpgSourceAnalytics, EpgSourceTypeDto, GroupCount, PlaylistGroup, PlaylistItem, PlaylistItemType,
-        StreamProperties, TargetAnalyticsDto, XtreamCluster, TARGET_ANALYTICS_VERSION,
+        archive_info, CatchupAnalytics, CatchupGroupAnalytics, CatchupOutputAnalytics, CatchupProperties,
+        ClusterAnalytics, EpgAnalytics, EpgSourceAnalytics, EpgSourceTypeDto, GroupCount, PlaylistGroup, PlaylistItem,
+        PlaylistItemType, StreamProperties, TargetAnalyticsDto, TargetType, XtreamCluster, TARGET_ANALYTICS_VERSION,
     },
     utils::sanitize_sensitive_info,
 };
@@ -18,9 +20,29 @@ use tuliprox_core::{
     utils::with_folded_epg_id,
 };
 use tuliprox_repository::{
-    get_target_storage_path, load_target_analytics, save_target_analytics,
+    get_target_storage_path, load_target_analytics, save_target_analytics, save_target_analytics_catchup_loss_csv,
     save_target_analytics_catchup_without_epg_csv, save_target_analytics_unmapped_csv,
 };
+
+/// One configured output as far as catch-up carrying goes. The filter
+/// is the output filter the persist step applies to this output.
+#[derive(Debug, Clone)]
+pub struct CatchupOutputSpec {
+    pub output: TargetType,
+    pub filter: Option<Filter>,
+}
+
+/// Catch-up loss counters and the configured outputs of one target run.
+pub struct CatchupLossData {
+    pub summary: CatchupLossSummary,
+    pub outputs: Vec<CatchupOutputSpec>,
+}
+
+/// Whether an output format can carry catch-up at all. `HDHomeRun` and
+/// STRM publish no archive data, and Subsonic is a music-only marker.
+fn catchup_output_supported(output: TargetType) -> bool {
+    matches!(output, TargetType::M3u | TargetType::Xtream | TargetType::Plugin)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TargetInputInfo {
@@ -74,9 +96,9 @@ impl TargetAnalyticsInput {
 
 /// Quotes a field per RFC 4180: if it contains commas, double quotes, CR, or LF,
 /// it is wrapped in double quotes and inner quotes are doubled.
-/// Fields starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets do not evaluate them as formulas.
+/// Fields starting with `=`, `+`, `-` or `@`, also behind white space, get a leading `'` so spreadsheets do not evaluate them as formulas.
 pub fn push_csv_field(out: &mut String, field: &str) {
-    let formula_guard = field.starts_with(['=', '+', '-', '@']);
+    let formula_guard = field.trim_start().starts_with(['=', '+', '-', '@']);
     if field.contains([',', '"', '\r', '\n']) {
         out.push('"');
         if formula_guard {
@@ -126,6 +148,41 @@ pub fn push_catchup_without_epg_csv_row(
     let days_text = days.map_or_else(String::new, |d| d.to_string());
     push_csv_field(out, &days_text);
     out.push('\n');
+}
+
+pub const CATCHUP_LOSS_CSV_HEADER: &str = "name,group,input,stage,reason\n";
+
+pub fn push_catchup_loss_csv_row(out: &mut String, name: &str, group: &str, input: &str, stage: &str, reason: &str) {
+    push_csv_field(out, name);
+    out.push(',');
+    push_csv_field(out, group);
+    out.push(',');
+    push_csv_field(out, input);
+    out.push(',');
+    push_csv_field(out, stage);
+    out.push(',');
+    push_csv_field(out, reason);
+    out.push('\n');
+}
+
+/// The affected channels of one run as CSV. Losses past the list cap
+/// leave one closing row so the cut stays visible in the file.
+fn build_catchup_loss_csv(summary: &CatchupLossSummary) -> String {
+    let mut out = String::from(CATCHUP_LOSS_CSV_HEADER);
+    for loss in &summary.losses {
+        push_catchup_loss_csv_row(&mut out, &loss.name, &loss.group, &loss.input, &loss.stage, &loss.reason);
+    }
+    if summary.truncated > 0 {
+        push_catchup_loss_csv_row(
+            &mut out,
+            "",
+            "",
+            "",
+            "list_truncated",
+            &format!("{} more affected channels omitted", summary.truncated),
+        );
+    }
+    out
 }
 
 /// Label of the catch-up mode a channel publishes with. The M3U mode comes
@@ -250,10 +307,14 @@ struct PlaylistItemsStats<'a> {
     source_max_stops: HashMap<(&'a str, u16), i64>,
     unmapped_csv: String,
     catchup_without_epg_csv: String,
+    output_carried: Vec<usize>,
+    output_dropped: Vec<usize>,
 }
 
 impl<'a> PlaylistItemsStats<'a> {
-    fn new() -> Self {
+    fn new(output_count: usize) -> Self {
+        let output_carried = vec![0; output_count];
+        let output_dropped = vec![0; output_count];
         Self {
             live_count: 0,
             vod_count: 0,
@@ -280,6 +341,8 @@ impl<'a> PlaylistItemsStats<'a> {
             source_max_stops: HashMap::new(),
             unmapped_csv: String::from("group,name,epg_channel_id,input\n"),
             catchup_without_epg_csv: String::from("group,name,epg_channel_id,input,type,days\n"),
+            output_carried,
+            output_dropped,
         }
     }
 
@@ -288,6 +351,7 @@ impl<'a> PlaylistItemsStats<'a> {
         item: &'a PlaylistItem,
         group_title: &'a str,
         epg_map: &HashMap<String, EpgGuideChannelRef<'a>>,
+        outputs: &[CatchupOutputSpec],
     ) {
         let mut is_mapped = false;
         if let Some(epg_id) = item.header.epg_channel_id.as_deref() {
@@ -326,6 +390,28 @@ impl<'a> PlaylistItemsStats<'a> {
             agg.catchup_channels += 1;
             if let Some(days) = duration {
                 agg.max_days = Some(agg.max_days.unwrap_or(0).max(days));
+            }
+            // Per-output status, counted for catch-up channels only.
+            // A supported output carries the channel when its filter
+            // keeps it; an unsupported format drops it by design.
+            for (idx, spec) in outputs.iter().enumerate() {
+                if let (Some(carried), Some(dropped)) =
+                    (self.output_carried.get_mut(idx), self.output_dropped.get_mut(idx))
+                {
+                    if catchup_output_supported(spec.output) {
+                        let keep = spec
+                            .filter
+                            .as_ref()
+                            .is_none_or(|filter| filter.filter(&ValueProvider { pli: item, match_as_ascii: false }));
+                        if keep {
+                            *carried += 1;
+                        } else {
+                            *dropped += 1;
+                        }
+                    } else {
+                        *dropped += 1;
+                    }
+                }
             }
             if is_mapped {
                 agg.catchup_with_epg += 1;
@@ -453,7 +539,7 @@ fn build_epg_source_rows(
     sources
 }
 
-fn build_catchup_analytics(stats: &PlaylistItemsStats<'_>) -> CatchupAnalytics {
+fn build_catchup_analytics(stats: &PlaylistItemsStats<'_>, loss: Option<&CatchupLossData>) -> CatchupAnalytics {
     let known_depth: usize = stats.catchup_days_counts.values().sum();
     let avg_days_tenths = (known_depth > 0).then(|| {
         let known = u64::try_from(known_depth).unwrap_or(0);
@@ -521,6 +607,29 @@ fn build_catchup_analytics(stats: &PlaylistItemsStats<'_>) -> CatchupAnalytics {
         ),
         groups,
         groups_omitted,
+        loss_input: loss.map_or(0, |loss| loss.summary.input),
+        loss_after_filter: loss.map_or(0, |loss| loss.summary.after_filter),
+        loss_after_mapping: loss.map_or(0, |loss| loss.summary.after_mapping),
+        loss_merged_failover: loss.map_or(0, |loss| loss.summary.merged_failover),
+        loss_total: loss.map_or(0, |loss| loss.summary.total),
+        loss_truncated: loss.map_or(0, |loss| loss.summary.truncated),
+        loss_by_reason: loss.map_or_else(Vec::new, |loss| loss.summary.by_reason.clone()),
+        outputs: loss.map_or_else(Vec::new, |loss| {
+            loss.outputs
+                .iter()
+                .enumerate()
+                .map(|(idx, spec)| CatchupOutputAnalytics {
+                    output: spec.output,
+                    status: if catchup_output_supported(spec.output) {
+                        "supported".to_string()
+                    } else {
+                        "not_supported".to_string()
+                    },
+                    carried: stats.output_carried.get(idx).copied().unwrap_or(0),
+                    dropped: stats.output_dropped.get(idx).copied().unwrap_or(0),
+                })
+                .collect()
+        }),
     }
 }
 
@@ -529,13 +638,17 @@ pub fn compute_target_analytics(
     analytics_input: &TargetAnalyticsInput,
     watch_playlist: &[PlaylistGroup],
     new_epg: &[Epg],
-) -> (TargetAnalyticsDto, String, String) {
+    loss: Option<&CatchupLossData>,
+) -> (TargetAnalyticsDto, String, String, String) {
     let now = shared::utils::current_time_secs();
     let took_secs = analytics_input.started.elapsed().as_secs();
 
     let epg_map = build_epg_lookup(new_epg);
+    let output_specs: &[CatchupOutputSpec] = loss.map_or(&[], |loss| loss.outputs.as_slice());
+    let catchup_loss_csv =
+        loss.map_or_else(|| CATCHUP_LOSS_CSV_HEADER.to_string(), |loss| build_catchup_loss_csv(&loss.summary));
 
-    let mut stats = PlaylistItemsStats::new();
+    let mut stats = PlaylistItemsStats::new(output_specs.len());
     for group in watch_playlist {
         let group_title: &str = &group.title;
         let mut live_in_group = 0usize;
@@ -546,7 +659,7 @@ pub fn compute_target_analytics(
             match item.header.xtream_cluster {
                 XtreamCluster::Live => {
                     live_in_group += 1;
-                    stats.accumulate_live_item(item, group_title, &epg_map);
+                    stats.accumulate_live_item(item, group_title, &epg_map, output_specs);
                 }
                 XtreamCluster::Video => {
                     vod_in_group += 1;
@@ -573,7 +686,7 @@ pub fn compute_target_analytics(
     }
 
     let (series_count, episodes, episodes_complete) = stats.series_and_episodes_counts();
-    let catchup = build_catchup_analytics(&stats);
+    let catchup = build_catchup_analytics(&stats, loss);
     let (top_live_groups, _) = top_n_groups(stats.live_group_counts, 5);
     let (missing_by_group, missing_other) = top_n_groups(stats.missing_group_counts, 4);
 
@@ -622,7 +735,7 @@ pub fn compute_target_analytics(
         epg: epg_analytics,
     };
 
-    (dto, stats.unmapped_csv, stats.catchup_without_epg_csv)
+    (dto, stats.unmapped_csv, stats.catchup_without_epg_csv, catchup_loss_csv)
 }
 
 /// How a target run ended, as far as its analytics are concerned.
@@ -642,6 +755,7 @@ pub async fn persist_target_analytics(
     analytics_dto: TargetAnalyticsDto,
     unmapped_csv: &str,
     catchup_without_epg_csv: &str,
+    catchup_loss_csv: &str,
     outcome: TargetAnalyticsOutcome,
 ) {
     let Some(target_storage_path) = get_target_storage_path(config, target_name) else {
@@ -684,6 +798,9 @@ pub async fn persist_target_analytics(
         {
             warn!("Failed to persist target '{target_name}' catch-up without EPG CSV: {err}");
         }
+        if let Err(err) = save_target_analytics_catchup_loss_csv(&target_storage_path, catchup_loss_csv).await {
+            warn!("Failed to persist target '{target_name}' catch-up loss CSV: {err}");
+        }
     }
 }
 
@@ -697,8 +814,9 @@ pub async fn record_failed_target_analytics(
     started: Instant,
 ) {
     let input = TargetAnalyticsInput { started, source_info: Arc::clone(source_info) };
-    let (dto, csv, catchup_csv) = compute_target_analytics(&config.storage_dir, &input, &[], &[]);
-    persist_target_analytics(config, target_name, dto, &csv, &catchup_csv, TargetAnalyticsOutcome::Failed).await;
+    let (dto, csv, catchup_csv, loss_csv) = compute_target_analytics(&config.storage_dir, &input, &[], &[], None);
+    persist_target_analytics(config, target_name, dto, &csv, &catchup_csv, &loss_csv, TargetAnalyticsOutcome::Failed)
+        .await;
 }
 
 #[cfg(test)]
@@ -802,6 +920,9 @@ mod tests {
         let mut guarded = String::new();
         push_csv_field(&mut guarded, "=SUM(A1)");
         assert_eq!(guarded, "'=SUM(A1)");
+        let mut guarded_space = String::new();
+        push_csv_field(&mut guarded_space, "\t=SUM(A1)");
+        assert_eq!(guarded_space, "'\t=SUM(A1)");
         let mut guarded_quoted = String::new();
         push_csv_field(&mut guarded_quoted, "-a,b");
         assert_eq!(guarded_quoted, "\"'-a,b\"");
@@ -920,8 +1041,9 @@ mod tests {
             ..Default::default()
         }));
 
-        let (dto, unmapped_csv, catchup_without_epg_csv) =
-            compute_target_analytics(&config.storage_dir, &analytics_input, &watch_playlist, &[epg]);
+        let (dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) =
+            compute_target_analytics(&config.storage_dir, &analytics_input, &watch_playlist, &[epg], None);
+        assert_eq!(catchup_loss_csv, CATCHUP_LOSS_CSV_HEADER);
 
         assert!(dto.success);
         assert_eq!(dto.live.count, 9);
@@ -1012,7 +1134,7 @@ mod tests {
             ..Default::default()
         }));
 
-        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[]);
+        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[], None);
         assert_eq!(dto.series.count, 1, "show item determines series count");
         assert_eq!(dto.episodes, Some(10), "all shows resolved: details.episodes win, items are not added on top");
         assert!(dto.episodes_complete);
@@ -1047,7 +1169,7 @@ mod tests {
             ..Default::default()
         }));
 
-        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[]);
+        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[], None);
         assert_eq!(dto.series.count, 2);
         assert_eq!(dto.episodes, Some(4), "known episodes are a lower bound");
         assert!(!dto.episodes_complete);
@@ -1076,7 +1198,7 @@ mod tests {
             ..Default::default()
         }));
 
-        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[]);
+        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[], None);
         assert_eq!(dto.episodes, Some(1));
         assert!(dto.episodes_complete);
     }
@@ -1111,7 +1233,7 @@ mod tests {
             ..Default::default()
         }));
 
-        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[]);
+        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &[group], &[], None);
         assert_eq!(dto.series.count, 1, "LocalSeriesInfo determines series count");
         assert_eq!(dto.episodes, Some(5), "LocalSeriesInfo details count when all shows are resolved");
         assert!(dto.episodes_complete);
@@ -1152,6 +1274,7 @@ mod tests {
             initial_dto,
             "",
             "group,name,epg_channel_id,input,type,days\nNews,Ch 1,,p1,xtream,3\n",
+            "",
             TargetAnalyticsOutcome::Published,
         )
         .await;
@@ -1184,7 +1307,8 @@ mod tests {
             epg: None,
         };
 
-        persist_target_analytics(&config, &target.name, zero_dto.clone(), "", "", TargetAnalyticsOutcome::Failed).await;
+        persist_target_analytics(&config, &target.name, zero_dto.clone(), "", "", "", TargetAnalyticsOutcome::Failed)
+            .await;
 
         let reloaded = load_target_analytics(&target_storage).await.unwrap().unwrap();
         assert!(!reloaded.success, "success must be false after failure");
@@ -1194,8 +1318,16 @@ mod tests {
         assert!(reloaded.updated_at >= 1_000);
 
         // 3. Successful run that published nothing: previous metrics stay, the run is recorded as successful.
-        persist_target_analytics(&config, &target.name, zero_dto.clone(), "", "", TargetAnalyticsOutcome::Unchanged)
-            .await;
+        persist_target_analytics(
+            &config,
+            &target.name,
+            zero_dto.clone(),
+            "",
+            "",
+            "",
+            TargetAnalyticsOutcome::Unchanged,
+        )
+        .await;
         let unchanged = load_target_analytics(&target_storage).await.unwrap().unwrap();
         assert!(unchanged.success);
         assert_eq!(unchanged.live.count, 42, "previous metrics are kept for an unpublished run");
@@ -1209,7 +1341,7 @@ mod tests {
         let fresh = make_test_target("fresh_target");
         let fresh_storage = get_target_storage_path(&config, &fresh.name).unwrap();
         tokio::fs::create_dir_all(&fresh_storage).await.unwrap();
-        persist_target_analytics(&config, &fresh.name, zero_dto, "", "", TargetAnalyticsOutcome::Failed).await;
+        persist_target_analytics(&config, &fresh.name, zero_dto, "", "", "", TargetAnalyticsOutcome::Failed).await;
         let first_failure = load_target_analytics(&fresh_storage).await.unwrap().expect("failed snapshot written");
         assert!(!first_failure.success);
         assert_eq!(first_failure.live.input_count, 50);
@@ -1255,10 +1387,10 @@ mod tests {
         }
     }
 
-    fn compute_with_group(items: Vec<PlaylistItem>, epg: &[Epg]) -> (TargetAnalyticsDto, String, String) {
+    fn compute_with_group(items: Vec<PlaylistItem>, epg: &[Epg]) -> (TargetAnalyticsDto, String, String, String) {
         let group = PlaylistGroup { id: 1, title: "G1".intern(), xtream_cluster: XtreamCluster::Live, channels: items };
         let analytics_input = TargetAnalyticsInput::new(Arc::new(SourceAnalyticsInfo::default()));
-        compute_target_analytics("/tmp", &analytics_input, &[group], epg)
+        compute_target_analytics("/tmp", &analytics_input, &[group], epg, None)
     }
 
     #[test]
@@ -1288,7 +1420,7 @@ mod tests {
             make_live_item("Plain", "G1", None, None),
         ];
 
-        let (dto, _unmapped_csv, catchup_csv) = compute_with_group(items, &[epg]);
+        let (dto, _unmapped_csv, catchup_csv, _) = compute_with_group(items, &[epg]);
         assert_eq!(dto.catchup_channels, 9);
         assert_eq!(dto.catchup_max_days, Some(8));
 
@@ -1377,7 +1509,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let (dto, _unmapped_csv, catchup_csv) = compute_with_group(vec![item], &[]);
+        let (dto, _unmapped_csv, catchup_csv, _) = compute_with_group(vec![item], &[]);
         assert_eq!(dto.catchup_channels, 0);
         assert_eq!(dto.catchup_max_days, None);
         let catchup = dto.catchup.as_ref().expect("catchup analytics present");
@@ -1406,7 +1538,7 @@ mod tests {
             });
         }
         let analytics_input = TargetAnalyticsInput::new(Arc::new(SourceAnalyticsInfo::default()));
-        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &groups, &[]);
+        let (dto, ..) = compute_target_analytics("/tmp", &analytics_input, &groups, &[], None);
         let catchup = dto.catchup.as_ref().expect("catchup analytics present");
         assert_eq!(catchup.channels, 57);
         assert_eq!(catchup.groups.len(), 50);

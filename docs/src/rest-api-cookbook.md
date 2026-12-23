@@ -613,6 +613,21 @@ Requirements:
   Append the path to the URL used for `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept.
   M3U playlist downloads (`get.php`, `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path`
   response header and `#EXTM3U` attribute `x-tuliprox-player-api="<path>"`.
+- Playlist lists support conditional requests. Keep the `ETag` of a `200` list answer and send it back as
+  `If-None-Match`; an unchanged list then answers `304 Not Modified` with no body. This applies to the M3U
+  download, the Xtream stream and category lists, and the broadcast guide (`xmltv.php`). See
+  [Conditional list downloads](./player-api.md#conditional-list-downloads-etag) for the lists that stay
+  without a tag. Download a list and re-check it unchanged:
+
+```bash
+curl -s -D - -o playlist.m3u \
+    "http://localhost:8901/get.php?username=alice&password=secret" | grep -i '^etag:'
+
+# Re-check with the tag from the first answer; an unchanged list answers 304 with an empty body:
+curl -s -D - -H 'If-None-Match: W/"..."' -o /dev/null \
+    "http://localhost:8901/get.php?username=alice&password=secret" | head -n 1
+```
+
 - The token bears the subject `api:<username>`. Permissions and `player_features` are evaluated dynamically from the live
   configuration on every request; changing a plan or user setting takes effect immediately without needing a new token.
 
@@ -1264,6 +1279,18 @@ answers `504`. The routes never return tokens, passwords or URLs.
 | `POST` | `/api/v1/config/sources`                 | Save `source.yml`                        |
 | `GET`  | `/api/v1/config/apiproxy`                | Read `api-proxy.yml`                     |
 | `PUT`  | `/api/v1/config/apiproxy`                | Save `api-proxy.yml`                     |
+| `GET`  | `/api/v1/config/mapping-files`           | List mapping files (raw text and hash)   |
+| `PUT`  | `/api/v1/config/mapping-files/{name}`    | Save one mapping file (hash-checked)     |
+| `POST` | `/api/v1/config/mapping-files/check`     | Validate a mapping file without saving   |
+
+The mapping-file routes serve the files behind `mapping_path` (one file or a directory) in merge order.
+Each entry carries `name`, the raw `text` exactly as written (`${env:VAR}` references are never resolved),
+the blake3 `hash` of the raw bytes, and the `mapping_ids` the file defines. A save sends the new `text`
+plus the `hash` that was read; the server answers `409` with the current hash when the file changed in the
+meantime, and `400` with `error`, `file` and, when known, `line`/`column` when the complete set (YAML,
+templates, filters, mapper and Rhai scripts, stage conflicts, removal of an id a target still uses) does
+not validate. Nothing invalid reaches the disk; a valid save is written byte for byte (comments stay),
+backed up, and reloaded. Reading needs `config.read`, saving and checking need `config.write`.
 
 ### Personal settings (`me`)
 

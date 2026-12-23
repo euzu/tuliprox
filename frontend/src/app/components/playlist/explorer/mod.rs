@@ -1,5 +1,6 @@
 pub mod bulk_edit;
 pub mod bulk_tools;
+pub mod channel_order_panel;
 pub mod detail_panel;
 pub mod edit_panel;
 pub mod epg_picker;
@@ -46,6 +47,7 @@ use bulk_tools::{
     merge_undo_patched_onto_current, override_file_dto_error, range_vids, translate_bulk_error, BulkUndoEmission,
     UndoSnapshot,
 };
+use channel_order_panel::ChannelOrderPanel;
 pub use detail_panel::*;
 use identity::{use_identity_revision, BulkSavedRows, CatalogGeneration, GroupOrderUpdate, Id};
 pub use live_view::*;
@@ -780,6 +782,8 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let is_bulk_edit_open = use_state(|| false);
     let is_orphans_open = use_state(|| false);
     let pending_group_order_clusters = use_state(HashSet::<XtreamCluster>::new);
+    let channel_reorder_open = use_state(|| false);
+    let channel_order_dirty = use_mut_ref(|| false);
 
     let is_target_view = matches!(context.playlist_request.as_ref(), Some(PlaylistRequest::Target(_)));
     let bulk_scope = use_state(|| default_bulk_scope(context.playlist_request.as_ref()));
@@ -915,6 +919,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_popup_is_open = popup_is_open.clone();
         let set_selected_channel = selected_channel.clone();
         let set_popup_anchor_ref = popup_anchor_ref.clone();
+        let set_channel_reorder_open = channel_reorder_open.clone();
         let pending_clusters = pending_group_order_clusters.clone();
         let latest_incoming = latest_incoming_playlist.clone();
         let current_source_catalog = current_source_catalog.clone();
@@ -933,6 +938,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 *set_active_undo_id.borrow_mut() = None;
                 set_bulk_undo.set(None);
                 set_bulk_edit_open.set(false);
+                set_channel_reorder_open.set(false);
                 set_popup_is_open.set(false);
                 set_selected_channel.set(None);
                 set_popup_anchor_ref.set(None);
@@ -943,8 +949,39 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         });
     }
 
+    // Runs an action that closes the channel order; an unsaved order asks first.
+    let on_channel_order_dirty = {
+        let channel_order_dirty = channel_order_dirty.clone();
+        Callback::from(move |dirty: bool| *channel_order_dirty.borrow_mut() = dirty)
+    };
+    let leave_channel_order = {
+        let channel_order_dirty = channel_order_dirty.clone();
+        let dialog = dialog.clone();
+        let translate = translate.clone();
+        let latest_generation = latest_generation.clone();
+        Callback::from(move |action: Callback<()>| {
+            if !*channel_order_dirty.borrow() {
+                action.emit(());
+                return;
+            }
+            let dialog = dialog.clone();
+            let title = translate.t("MESSAGES.PLAYLIST_EXPLORER.CHANNEL_ORDER_DISCARD_CONFIRM");
+            let latest_generation = latest_generation.clone();
+            let asked_for = latest_generation.borrow().clone();
+            spawn_local(async move {
+                // The answer can come after another source or target was loaded.
+                if dialog.confirm(&title).await == DialogResult::Ok
+                    && asked_for.matches_source(&latest_generation.borrow())
+                {
+                    action.emit(());
+                }
+            });
+        })
+    };
+
     // Cluster change handler
     let handle_cluster_change = {
+        let leave_channel_order = leave_channel_order.clone();
         let active_cluster = active_cluster.clone();
         let active_sort = active_sort.clone();
         let active_desc = active_desc.clone();
@@ -960,8 +997,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
         let cluster_visit_ref = cluster_visit_ref.clone();
+        let channel_reorder_open = channel_reorder_open.clone();
 
-        Callback::from(move |cluster: XtreamCluster| {
+        let change = Callback::from(move |cluster: XtreamCluster| {
             {
                 let mut visit = cluster_visit_ref.borrow_mut();
                 *visit = visit.wrapping_add(1);
@@ -980,7 +1018,9 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             *set_active_undo_id.borrow_mut() = None;
             set_bulk_undo.set(None);
             set_bulk_edit_open.set(false);
-        })
+            channel_reorder_open.set(false);
+        });
+        Callback::from(move |cluster: XtreamCluster| leave_channel_order.emit(change.reform(move |()| cluster)))
     };
 
     // Collect all items and groups for the active cluster. The dependency is the playlist
@@ -1013,6 +1053,15 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 }
             }
             items
+        });
+
+    // Channels of the selected live group in source catalog order, for the channel order panel.
+    let channel_order_group_items =
+        use_memo((Id::new(all_cluster_items.clone()), (*selected_group).clone()), |(items, group)| match group {
+            SelectedGroup::Group(title) => {
+                items.iter().filter(|item| item.group.as_ref() == title.as_ref()).cloned().collect()
+            }
+            _ => Vec::new(),
         });
 
     let all_items_for_cluster =
@@ -1841,6 +1890,17 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     };
 
     let can_reorder_groups = is_target_view && can_write_sources && target_name.is_some();
+    let channel_group_title: Option<String> = match &*selected_group {
+        SelectedGroup::Group(title) => Some(title.to_string()),
+        _ => None,
+    };
+    let can_reorder_channels = is_target_view
+        && can_write
+        && *active_cluster == XtreamCluster::Live
+        && channel_group_title.is_some()
+        && target_name.is_some();
+    let channel_order_over_limit = channel_order_panel::is_channel_order_over_limit(channel_order_group_items.len());
+    let shows_channel_order = *channel_reorder_open && can_reorder_channels && !channel_order_over_limit;
 
     let handle_group_order_saved = {
         let pending_clusters = pending_group_order_clusters.clone();
@@ -1875,9 +1935,15 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let handle_select_group = {
         let selected_group = selected_group.clone();
         let current_level = current_level.clone();
-        Callback::from(move |group: SelectedGroup| {
+        let channel_reorder_open = channel_reorder_open.clone();
+        let select = Callback::from(move |group: SelectedGroup| {
             current_level.set(level_after_group_select(&current_level));
+            channel_reorder_open.set(false);
             selected_group.set(group);
+        });
+        let leave_channel_order = leave_channel_order.clone();
+        Callback::from(move |group: SelectedGroup| {
+            leave_channel_order.emit(select.reform(move |()| group.clone()));
         })
     };
 
@@ -1895,8 +1961,10 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_selection_anchor = selection_anchor.clone();
         let set_bulk_edit_open = is_bulk_edit_open.clone();
         let set_show_hidden = show_hidden.clone();
+        let channel_reorder_open = channel_reorder_open.clone();
 
         Callback::from(move |()| {
+            channel_reorder_open.set(false);
             filter_rating.set(false);
             filter_without_epg.set(false);
             filter_edited.set(false);
@@ -2290,7 +2358,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
 
                     // TOOLBAR / FILTER CHIPS
                     {
-                        if matches!(*current_level, ExplorerLevel::Browser) {
+                        if matches!(*current_level, ExplorerLevel::Browser) && !shows_channel_order {
                             html! {
                                 <div class="bar">
                                     // Mobile Group Select
@@ -2411,6 +2479,31 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                         title={translate.t("LABEL.EXPLORER_SHOW_HIDDEN")}
                                         onclick={Callback::from({ let sh = show_hidden.clone(); move |_: String| sh.set(!*sh) })}
                                     />
+
+                                    {
+                                        if can_reorder_channels && channel_order_over_limit {
+                                            html! {
+                                                <span class="tp__explorer-notice warning" role="status">
+                                                    {
+                                                        translate
+                                                            .t("MESSAGES.PLAYLIST_EXPLORER.CHANNEL_ORDER_TOO_MANY")
+                                                            .replace("{max}", &shared::model::MAX_CHANNEL_ORDER_ENTRIES.to_string())
+                                                    }
+                                                </span>
+                                            }
+                                        } else if can_reorder_channels {
+                                            html! {
+                                                <TextButton
+                                                    name="sort_channels"
+                                                    icon="Sort"
+                                                    title={translate.t("LABEL.EXPLORER_SORT_CHANNELS")}
+                                                    onclick={Callback::from({ let open = channel_reorder_open.clone(); move |_: String| open.set(true) })}
+                                                />
+                                            }
+                                        } else {
+                                            html! {}
+                                        }
+                                    }
 
                                     // Bulk selection bar. Undo and
                                     // select-group stay reachable with
@@ -2542,6 +2635,36 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
 
                     // MAIN VIEW CONTENT
                     {
+                        if shows_channel_order {
+                            match &channel_group_title {
+                                Some(group_title) => {
+                                    let panel_key = format!(
+                                        "{}-{:?}-{}-{}",
+                                        current_generation.source_revision,
+                                        current_generation.cluster,
+                                        target_name.clone().unwrap_or_default(),
+                                        group_title,
+                                    );
+                                    let close_panel = {
+                                        let channel_reorder_open = channel_reorder_open.clone();
+                                        Callback::from(move |()| channel_reorder_open.set(false))
+                                    };
+                                    html! {
+                                        <ChannelOrderPanel
+                                            key={panel_key}
+                                            items={Id::new(channel_order_group_items.clone())}
+                                            target_name={target_name.clone().unwrap_or_default()}
+                                            cluster={*active_cluster}
+                                            group={group_title.clone()}
+                                            generation={current_generation.clone()}
+                                            on_close={close_panel}
+                                            on_dirty_change={on_channel_order_dirty.clone()}
+                                        />
+                                    }
+                                }
+                                None => html! {},
+                            }
+                        } else {
                         match *current_level {
                             ExplorerLevel::SeriesEpisodes(ref series_pli, ref props) => {
                                 render_series_episodes_view(series_pli, props.as_ref())
@@ -2608,6 +2731,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 </div>

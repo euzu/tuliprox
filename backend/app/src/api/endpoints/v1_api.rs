@@ -20,6 +20,7 @@ use crate::{
             },
             user_api::user_api_register,
             v1_api_config::{v1_api_config_register, v1_api_config_register_with_permissions},
+            v1_api_mapping_files::{v1_api_mapping_files_register, v1_api_mapping_files_register_with_permissions},
             v1_api_playlist::{
                 v1_api_playlist_register_protected, v1_api_playlist_register_public,
                 v1_api_playlist_register_with_permissions,
@@ -189,6 +190,7 @@ async fn ipinfo(axum::extract::State(app_state): axum::extract::State<Arc<AppSta
     axum::http::StatusCode::BAD_REQUEST.into_response()
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn v1_api_register(
     web_auth_enabled: bool,
     app_state: &Arc<AppState>,
@@ -238,6 +240,7 @@ pub fn v1_api_register(
             .merge(system_read.layer(permission_layer!(app_state, Permission::SystemRead)))
             .merge(system_write.layer(permission_layer!(app_state, Permission::SystemWrite)))
             .merge(v1_api_config_register_with_permissions(app_state))
+            .merge(v1_api_mapping_files_register_with_permissions(app_state))
             .merge(v1_api_user_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(v1_api_playlist_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(media_server_api_register_with_permissions(axum::routing::Router::new(), app_state))
@@ -269,6 +272,7 @@ pub fn v1_api_register(
             .merge(system_read)
             .merge(system_write)
             .merge(v1_api_config_register(axum::routing::Router::new()))
+            .merge(v1_api_mapping_files_register(axum::routing::Router::new()))
             .merge(v1_api_user_register(axum::routing::Router::new()))
             .merge(v1_api_playlist_register_protected(axum::routing::Router::new()))
             .merge(media_server_api_register_protected(axum::routing::Router::new()))

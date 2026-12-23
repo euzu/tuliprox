@@ -22,7 +22,7 @@ use axum::{
     response::IntoResponse,
     Router,
 };
-use log::error;
+use log::{error, warn};
 use serde_json::json;
 use shared::{
     error::TuliproxError,
@@ -39,7 +39,9 @@ use shared::{
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-fn file_revision_from_bytes(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
+pub(in crate::api::endpoints) fn file_revision_from_bytes(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
 
 /// Target-bouquet file updates derived from a sources configuration change.
 struct BouquetMutationBatch {
@@ -75,6 +77,17 @@ async fn apply_bouquet_mutation_batch(
     batch: &BouquetMutationBatch,
 ) -> Result<(), TuliproxError> {
     tuliprox_repository::apply_target_bouquet_mutations_locked(&app_state.app_config, &[], &batch.deletions).await
+}
+
+/// Deletes the channel order files of targets the new configuration no longer has.
+/// The configuration is live at this point, so a file that cannot be deleted is only logged.
+async fn delete_channel_orders(app_state: &Arc<AppState>, targets: &[String]) {
+    let repo = app_state.channel_order_repository();
+    for target in targets {
+        if let Err(err) = repo.delete_file(target).await {
+            warn!("Failed to delete the channel order file of target '{target}': {err}");
+        }
+    }
 }
 
 async fn restore_sources_file(path: &Path, content: Option<&[u8]>) -> Result<(), std::io::Error> {
@@ -1147,6 +1160,8 @@ async fn save_config_sources(
         )
         .await;
     }
+
+    delete_channel_orders(&app_state, &bouquet_mutations.deletions).await;
 
     // A sync that changed the live scan roots only takes effect for
     // music once the index rebuilds over them; the source reload has

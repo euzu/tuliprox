@@ -201,5 +201,6 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state_with_man
         failover_switch_registry: Arc::default(),
         plugins: crate::api::model::AppPlugins::default(),
         shutdown_once: tokio::sync::OnceCell::new(),
+        list_etag: crate::api::endpoints::list_etag::ListEtagState::default(),
     })
 }

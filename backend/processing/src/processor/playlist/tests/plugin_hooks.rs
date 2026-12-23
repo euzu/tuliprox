@@ -331,6 +331,7 @@ async fn finalize<P: PluginHost>(
         shared_chnos,
         &mut PluginRunReport::default(),
         None,
+        None,
     )
     .await
     .expect("no plugin aborts")
@@ -470,6 +471,7 @@ async fn dedupe_with(host: &Spy, target: &ConfigTarget) -> Vec<String> {
         &std::collections::HashSet::new(),
         &mut step,
         &mut PluginRunReport::default(),
+        None,
     )
     .await
     .expect("no plugin aborts");
@@ -510,6 +512,7 @@ async fn merge_groups_strategy_renames_members_so_the_catalog_merges_them() {
         &std::collections::HashSet::new(),
         &mut step,
         &mut PluginRunReport::default(),
+        None,
     )
     .await
     .expect("no plugin aborts");
@@ -541,6 +544,7 @@ async fn no_plugins_leaves_the_finalize_side_untouched_even_when_strategies_are_
         &std::collections::HashSet::new(),
         &mut step,
         &mut PluginRunReport::default(),
+        None,
     )
     .await
     .expect("NoPlugins never aborts");

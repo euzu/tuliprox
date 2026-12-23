@@ -20,6 +20,8 @@ mod curation_publication;
 
 mod mapping_stage;
 
+mod catchup_loss;
+
 mod curation_effect_gate;
 
 mod sampling_trigger;
@@ -183,6 +185,8 @@ mod disk_epg_wireup_tests {
 mod curation_selection;
 
 mod filter_rename;
+
+mod channel_order;
 
 mod group_order;
 

@@ -279,9 +279,11 @@ impl Publication {
             accepted_empty_clusters: ClusterFlags::empty(),
             intentional_empty: false,
             hidden_eligible_items: Vec::new(),
+            catchup_loss: CatchupLossTracker::new(),
             library_empty: tuliprox_repository::LibraryEmptyPublication::None,
             analytics_input: TargetAnalyticsInput::default(),
             overrides: Arc::clone(&self.overrides),
+            channel_order: None,
         };
         let (result, errors, _) = tokio::time::timeout(
             Duration::from_secs(5),

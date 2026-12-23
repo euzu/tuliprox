@@ -1,12 +1,16 @@
 #![allow(clippy::wildcard_imports)]
 use super::{
     overrides::{
-        reapply_target_overrides_ext, regroup_moved_items, resolve_item_uuid, InputOverrideSet, TargetOverrideSet,
+        reapply_target_overrides_ext, regroup_moved_items, resolve_item_uuid, ChannelOrderSet, InputOverrideSet,
+        TargetOverrideSet,
     },
     *,
 };
 use crate::parser::xmltv::PreserveProgrammeRows;
-use shared::{model::ItemOverride, utils::sanitize_sensitive_info};
+use shared::{
+    model::{ItemOverride, TargetType},
+    utils::sanitize_sensitive_info,
+};
 use tuliprox_core::model::MovieGuideChannels;
 
 pub(crate) fn join_arc_strs(values: &[Arc<str>], separator: &str) -> String {
@@ -537,10 +541,39 @@ pub(crate) const FINALIZATION_ORDER: [FinalizationStage; 5] = [
     FinalizationStage::AssignCounters,
 ];
 
+#[cfg(test)]
 pub(crate) fn apply_persist_filter(target: &ConfigTarget, groups: &mut Vec<PlaylistGroup>) {
+    apply_persist_filter_with_loss_tracker(target, groups, None);
+}
+
+/// Applies the persist filter and counts lost catch-up inside the
+/// same retain pass. Only the view that ends up published is counted,
+/// so no channel is reported twice across views.
+pub(crate) fn apply_persist_filter_with_loss_tracker(
+    target: &ConfigTarget,
+    groups: &mut Vec<PlaylistGroup>,
+    catchup_loss: Option<&mut CatchupLossTracker>,
+) {
     let Some(filter) = target.filter.persist.as_ref() else {
         return;
     };
+    if let Some(tracker) = catchup_loss {
+        if tracker.is_active() {
+            let mut outcome = FilterOutcome::default();
+            for group in groups.iter_mut() {
+                group.channels.retain(|item| {
+                    let keep = is_valid(item, filter, false);
+                    if !keep && tracker.counts(item) {
+                        tracker.record_loss_item(item, "persist_filter", "removed_by_persist_filter");
+                    }
+                    outcome.record(keep)
+                });
+            }
+            groups.retain(|group| !group.channels.is_empty());
+            debug!("Target '{}' persist filter outcome: {outcome:?}", target.name);
+            return;
+        }
+    }
     let outcome = retain_filtered_playlist(groups, filter);
     debug!("Target '{}' persist filter outcome: {outcome:?}", target.name);
 }
@@ -562,8 +595,11 @@ pub(crate) struct PreparedTarget {
     /// kept so finalization can tell which filtered outputs a hide
     /// emptied.
     pub(crate) hidden_eligible_items: Vec<PlaylistItem>,
+    pub(crate) catchup_loss: CatchupLossTracker,
     pub(crate) analytics_input: TargetAnalyticsInput,
     pub(crate) overrides: Arc<TargetOverrideSet>,
+    /// Saved channel order of the target; `None` for targets without one.
+    pub(crate) channel_order: Option<Arc<ChannelOrderSet>>,
 }
 
 async fn load_target_bouquet_filter<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -636,6 +672,7 @@ pub(crate) async fn prepare_playlist_for_target<
     let mut non_library_inputs_populated = true;
 
     let analytics_input = TargetAnalyticsInput { started: Instant::now(), source_info: Arc::clone(analytics_info) };
+    let mut catchup_loss = CatchupLossTracker::new();
 
     debug!("Executing processing pipes");
     let broadcast_step = create_broadcast_callback(&ctx.events, &ctx.run_id, ctx.execution_order);
@@ -644,6 +681,8 @@ pub(crate) async fn prepare_playlist_for_target<
     let target_input_names: Vec<&str> = playlists.iter().map(|p| p.input.name.as_ref()).collect();
     let target_overrides =
         Arc::new(TargetOverrideSet::load_for_target(input_overrides, &ctx.config, target, &target_input_names).await);
+    let channel_order =
+        ChannelOrderSet::load_for_target(&ctx.config, &target.name, Arc::clone(&input_overrides.aliases)).await;
     let pipe = get_processing_pipe(target);
     let origins = playlists.iter().map(|fpl| fpl.input).collect::<Vec<_>>();
     let mut managed = reconcile_target_managed(
@@ -675,7 +714,7 @@ pub(crate) async fn prepare_playlist_for_target<
             format!("target '{}' input '{}' before_pipe", target.name, provider_fpl.input.name).as_str(),
         );
         step.broadcast("Executing transformations on '{}' playlist", &target.name);
-        let (mut processed_fpl, mut input_outcome) = execute_pipe_with_insertions(
+        let (mut processed_fpl, mut input_outcome) = execute_pipe_with_insertions_and_loss_tracker(
             target,
             &pipe,
             provider_fpl,
@@ -686,6 +725,7 @@ pub(crate) async fn prepare_playlist_for_target<
             Some(&target_overrides),
             insertion,
             &ctx.imdb,
+            Some(&mut catchup_loss),
         )
         .await
         .map_err(|err| vec![err])?;
@@ -740,12 +780,14 @@ pub(crate) async fn prepare_playlist_for_target<
             format!("target '{}' input '{}' after_epg_apply", target.name, processed_fpl.input.name).as_str(),
         );
         let deduplicate = target.execution_plan.pre_transform_identity_dedup;
-        if let Some(mut groups) = map_playlist_at_stage(
+        if let Some(mut groups) = map_playlist_at_stage_with_loss_tracker(
             &mut processed_fpl.source,
             target,
             MappingStage::AfterEpg,
             deduplicate.then_some(&mut duplicates),
+            Some(&mut catchup_loss),
         ) {
+            catchup_loss.snapshot_after_mapping();
             let locked = target_overrides.target_locked();
             if !locked.is_empty() {
                 reapply_to_groups(&mut groups, &locked);
@@ -820,6 +862,7 @@ pub(crate) async fn prepare_playlist_for_target<
         );
         tokio::task::yield_now().await;
     }
+    catchup_loss.end_inputs();
     step.tick("filter rename map + epg");
     log_memory_snapshot(format!("target '{}' after_filter_rename_map_epg", target.name).as_str());
     step.stop("Preparing playlist");
@@ -851,8 +894,10 @@ pub(crate) async fn prepare_playlist_for_target<
         // published either.
         intentional_empty: !hidden_items_final.is_empty() && all_inputs_post_empty,
         hidden_eligible_items: hidden_items_final,
+        catchup_loss,
         analytics_input,
         overrides: target_overrides,
+        channel_order,
     })
 }
 
@@ -972,6 +1017,7 @@ pub(crate) async fn prepare_eligible_catalog<P: PluginHost>(
     group_uuids: &HashSet<UUIDType>,
     step: &mut StepMeasure,
     report: &mut PluginRunReport,
+    mut catchup_loss: Option<&mut CatchupLossTracker>,
 ) -> Result<Vec<PlaylistGroup>, PluginAbort> {
     let ctx = HookCtx::new(&target.name);
     let strategies = &target.execution_plan.plugin_strategies;
@@ -1000,6 +1046,13 @@ pub(crate) async fn prepare_eligible_catalog<P: PluginHost>(
             &mut playlist,
             keepers.as_ref(),
             group_uuids,
+            |item| {
+                if let Some(tracker) = catchup_loss.as_deref_mut() {
+                    if tracker.counts(item) {
+                        tracker.record_loss_item(item, "duplicate", "duplicate");
+                    }
+                }
+            },
         );
         if removed > 0 {
             info!("Deduplicated {removed} eligible channels for target {}", target.name);
@@ -1361,6 +1414,7 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
     chnos: &mut PluginChnos,
     report: &mut PluginRunReport,
     locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
+    channel_order: Option<&ChannelOrderSet>,
 ) -> Result<Vec<PlaylistGroup>, PluginAbort> {
     let view = view_kind.label();
     let mut playlist = flatten_groups(playlist);
@@ -1381,7 +1435,7 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
                     Some(plugin) => plugin_sort_keys(plugins, plugin.id(), &ctx, &playlist, report).await?,
                     None => None,
                 };
-                if sort_playlist(target, &mut playlist, keys.as_ref()) {
+                if sort_playlist(target, &mut playlist, keys.as_ref(), channel_order) {
                     step.tick(&finalization_step_label(view, "playlist sort"));
                     log_memory_snapshot(format!("target '{}' {view} after_playlist_sort", target.name).as_str());
                 }
@@ -1610,14 +1664,15 @@ async fn record_unchanged_target_analytics(
     target_name: &str,
     analytics_input: &TargetAnalyticsInput,
 ) {
-    let (empty_analytics, empty_csv, empty_catchup_csv) =
-        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[]);
+    let (empty_analytics, empty_csv, empty_catchup_csv, empty_loss_csv) =
+        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[], None);
     persist_target_analytics(
         config,
         target_name,
         empty_analytics,
         &empty_csv,
         &empty_catchup_csv,
+        &empty_loss_csv,
         TargetAnalyticsOutcome::Unchanged,
     )
     .await;
@@ -1640,12 +1695,13 @@ pub(super) async fn finalize_prepared_target_with_tmdb<
 #[allow(clippy::too_many_lines)]
 async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: Arc<PlaylistProcessingContext<E, M, P>>,
-    prepared: PreparedTarget,
+    mut prepared: PreparedTarget,
     tmdb_client: Option<&reqwest::Client>,
     report: &mut PluginRunReport,
 ) -> (Result<(), Vec<TuliproxError>>, Vec<TuliproxError>) {
     let config = ctx.config.config.load_full();
     let target = &prepared.target;
+    let channel_order = prepared.channel_order;
     let mut new_playlist = prepared.playlist;
     let mut new_epg = prepared.epg;
     let hidden_eligible_items = prepared.hidden_eligible_items;
@@ -1655,6 +1711,18 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
 
     let pending_failover_groups =
         process_target_failover_groups(&ctx.config, target, &mut new_playlist, &mut step, &mut errors);
+    // Members folded into their group channel are a merge, not a loss.
+    if prepared.catchup_loss.is_active() {
+        let merged_catchup_members: usize = pending_failover_groups
+            .groups
+            .iter()
+            .map(|group| {
+                let carrying = group.members.iter().filter(|item| live_item_has_catchup(item)).count();
+                carrying.saturating_sub(usize::from(carrying > 0))
+            })
+            .sum();
+        prepared.catchup_loss.record_failover_merge(merged_catchup_members);
+    }
     let adopt_guide_ids = target.options.as_ref().is_none_or(ConfigTargetOptions::adopt_guide_epg_id_case);
     let mut fixed_epg_ids = {
         let mut locked = prepared.overrides.target_locked();
@@ -1668,6 +1736,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
             if has_fixed_epg_id(source, &fixed_epg_ids) {
                 fixed_epg_ids.insert(alias);
             }
+            prepared.catchup_loss.note_copy(alias);
         });
         log_memory_snapshot(format!("target '{}' after_favourites", target.name).as_str());
     }
@@ -1686,14 +1755,23 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     }
 
     let group_uuids: HashSet<UUIDType> = pending_failover_groups.groups.iter().map(|p| p.group_uuid).collect();
-    let eligible_catalog =
-        match prepare_eligible_catalog(&ctx.plugins, target, new_playlist, &group_uuids, &mut step, report).await {
-            Ok(catalog) => catalog,
-            Err(abort) => {
-                step.stop("");
-                return (Err(vec![TuliproxError::Plugin(abort.to_string())]), errors);
-            }
-        };
+    let eligible_catalog = match prepare_eligible_catalog(
+        &ctx.plugins,
+        target,
+        new_playlist,
+        &group_uuids,
+        &mut step,
+        report,
+        Some(&mut prepared.catchup_loss),
+    )
+    .await
+    {
+        Ok(catalog) => catalog,
+        Err(abort) => {
+            step.stop("");
+            return (Err(vec![TuliproxError::Plugin(abort.to_string())]), errors);
+        }
+    };
     let mut views = prepare_target_playlist_views(&ctx.client, tmdb_client, target, eligible_catalog).await;
     views.failover_groups = pending_failover_groups;
     if ctx.replace_target_contents {
@@ -1743,6 +1821,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         &mut chnos,
         report,
         locked,
+        channel_order.as_deref(),
     )
     .await;
     let mut finalized_base = match finalized {
@@ -1763,6 +1842,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 &mut chnos,
                 report,
                 locked,
+                channel_order.as_deref(),
             )
             .await
             {
@@ -1789,9 +1869,14 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         chnos.as_ref(),
         locked,
     );
-    apply_persist_filter(target, &mut finalized_base);
+    let watch_is_xtream = finalized_xtream.is_some();
+    apply_persist_filter_with_loss_tracker(
+        target,
+        &mut finalized_base,
+        (!watch_is_xtream).then_some(&mut prepared.catchup_loss),
+    );
     if let Some(xtream) = &mut finalized_xtream {
-        apply_persist_filter(target, xtream);
+        apply_persist_filter_with_loss_tracker(target, xtream, watch_is_xtream.then_some(&mut prepared.catchup_loss));
     }
     drop(locked_map);
     let persist_admitted_hidden: Vec<&PlaylistItem> = persist_admitted_hidden_owned.iter().collect();
@@ -1800,8 +1885,19 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     retain_epg_referenced_by_groups(&finalized_base, &mut new_epg);
 
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
-    let (analytics_dto, unmapped_csv, catchup_without_epg_csv) =
-        compute_target_analytics(&config.storage_dir, &prepared.analytics_input, watch_playlist, &new_epg);
+    let output_specs: Vec<CatchupOutputSpec> = target
+        .output
+        .iter()
+        .map(|output| CatchupOutputSpec { output: TargetType::from(output), filter: output.filter().cloned() })
+        .collect();
+    let loss_data = CatchupLossData { summary: prepared.catchup_loss.summary(), outputs: output_specs };
+    let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) = compute_target_analytics(
+        &config.storage_dir,
+        &prepared.analytics_input,
+        watch_playlist,
+        &new_epg,
+        Some(&loss_data),
+    );
 
     let movie_channels = target.movie_guide_channels();
     let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
@@ -1829,6 +1925,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                     analytics_dto,
                     &unmapped_csv,
                     &catchup_without_epg_csv,
+                    &catchup_loss_csv,
                     TargetAnalyticsOutcome::Failed,
                 )
                 .await;
@@ -2025,8 +2122,16 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         }
     };
     let outcome = if result.is_ok() { TargetAnalyticsOutcome::Published } else { TargetAnalyticsOutcome::Failed };
-    persist_target_analytics(&config, &target.name, analytics_dto, &unmapped_csv, &catchup_without_epg_csv, outcome)
-        .await;
+    persist_target_analytics(
+        &config,
+        &target.name,
+        analytics_dto,
+        &unmapped_csv,
+        &catchup_without_epg_csv,
+        &catchup_loss_csv,
+        outcome,
+    )
+    .await;
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
     if result.is_ok() && process_watch(&ctx.config, &ctx.events, target, watch_playlist).await {
         step.tick("group watches");
@@ -2690,7 +2795,7 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
     }
     let group_uuids: HashSet<UUIDType> = pending.iter().map(|p| p.group_uuid).collect();
     let mut report = PluginRunReport::default();
-    let eligible = prepare_eligible_catalog(&NoPlugins, target, playlist, &group_uuids, &mut step, &mut report)
+    let eligible = prepare_eligible_catalog(&NoPlugins, target, playlist, &group_uuids, &mut step, &mut report, None)
         .await
         .expect("no plugin to abort");
     let mut finalized = finalize_playlist_view(
@@ -2702,6 +2807,7 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
         &mut PluginChnos::default(),
         &mut report,
         Some(&locked),
+        None,
     )
     .await
     .expect("no plugin to abort");

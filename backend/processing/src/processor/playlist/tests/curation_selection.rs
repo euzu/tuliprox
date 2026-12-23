@@ -76,6 +76,7 @@ async fn curation_eligible_catalog_is_merged_and_deduplicated_before_matching() 
         &std::collections::HashSet::new(),
         &mut step,
         &mut PluginRunReport::default(),
+        None,
     )
     .await
     .expect("no plugin to abort");

@@ -670,6 +670,61 @@ Names are stored exactly as sent; a name made only of whitespace is rejected, an
 10000 per cluster (`422` with field errors otherwise); an unknown target answers `404`, a concurrent change of
 `source.yml` or an unsupported layout `409`.
 
+Within a group, the Explorer also keeps a saved channel order per target. It is applied as the last step of the sort
+plan, after the group order is computed, so reordering channels inside a group never moves the group itself; a plugin
+`after-sort` hook can still change the order afterwards, as with the group order. Listed channels publish first in
+their saved order and unlisted channels keep the order the sort rules produced. Channel numbers assigned automatically
+follow the saved order; a locked `chno` override keeps its number.
+
+The saved order lives in its own file per target below the override directory and covers every cluster:
+
+```text
+<config dir>/overrides/channel_order/<target name>.yml
+```
+
+The file name is the configured target name, percent-encoded like the override files. Each group lists its channels
+by parent input, kind and stable override id (the same identity as an item override, without the display name), so a
+provider rename of a channel keeps its saved place:
+
+```yaml
+schema_version: 1
+groups:
+  - cluster: live
+    group: News
+    channels:
+      - input: provider-a
+        kind: live
+        id: "80510"
+```
+
+Saving sends the visible order of the group. Entries of channels that are missing from the current playlist stay in
+the file, each behind the entry it followed before (or in front), so a channel that is gone for one update gets
+its old place back. Saving an empty order removes the group from the file; a file without groups is deleted, and
+the file of a target that no longer exists is deleted with the target. An unreadable or invalid file is logged and
+the target is built without a saved order; saving over such a file answers with an error instead of overwriting it.
+At most 10000 entries per group are stored, and a request with a duplicate entry answers `422`.
+
+REST: `GET /api/v1/playlist/channel_order?target=<name>&cluster=<live|vod|series>&group=<title>` returns
+`{"target": "...", "cluster": "live", "group": "News", "revision": "...", "channels": [...]}` (`playlist.read`); the
+revision is the content hash of the whole file (the empty-file hash while no file exists). `PUT
+/api/v1/playlist/channel_order` (`playlist.write`) takes the same fields plus `channels` and `base_revision` (the
+revision from the last `GET`) and answers the merged stored order with the new revision. An unknown target answers
+`404`, a stale `base_revision` or an unreadable file `409` (with the current revision), and invalid entries `422`
+with field errors.
+
+In a target view, users with the `playlist.write` permission get a **Sort channels** button in the Explorer toolbar
+when one live group is selected. It opens a reorder view of that group: channels of the saved order come first, then
+the rest in their current order. One channel or several selected channels (checkbox per row, checkbox for the visible
+page, Shift-select for a range) move together by drag and drop or by keyboard (grab with Space, move with the arrow
+keys, Escape cancels). The row menu and the selection toolbar also offer move to top, move to bottom and move to a
+position, which covers long distances and other pages; the table is paged and the drag works within the page. A
+search field only filters the visible rows (dragging is off while a filter is active; the menu moves still work).
+**Reset order** removes the saved order of the group after a confirmation. Groups with more than 10000 channels show
+a notice and cannot be reordered here. Channels without a stable id, or whose id occurs twice in the group, are
+shown but are left out of the save; a note names how many. Saving takes effect with the next playlist update. If the
+order changed on the server meanwhile, saving answers `409`: the view reloads the saved order, keeps your draft and
+tells you, so you can save again.
+
 ### 12.6 Bulk tools: numbering, rewriting, EPG match and hiding
 
 The bulk edit panel carries five tools over the current selection. Every tool writes ordinary per-item

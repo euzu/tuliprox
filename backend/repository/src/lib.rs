@@ -8,6 +8,7 @@ pub(crate) mod test_config;
 // `utils`, which must not depend on this layer.
 mod alias_repository;
 mod api_user_recovery;
+pub mod channel_order_repository;
 mod db_cli;
 mod db_viewer;
 mod epg_group_index;
@@ -53,6 +54,7 @@ mod xtream_playlist_iterator;
 mod xtream_repository;
 
 pub use alias_repository::*;
+pub use channel_order_repository::*;
 pub use db_cli::{run_database_command, DatabaseCommand};
 pub use db_viewer::*;
 pub use epg_group_index::*;

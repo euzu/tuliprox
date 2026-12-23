@@ -76,4 +76,4 @@ pub use diagnostics::{MappingDiagnostic, MappingOutcome};
 #[cfg(test)]
 use eval::eval_regex;
 pub use eval::EvalResult;
-pub use parser::Rule;
+pub use parser::{MapperParsePosition, Rule};

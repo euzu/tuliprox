@@ -255,8 +255,13 @@ impl ConfigFile {
         Ok(())
     }
 
-    async fn load_mapping(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
+    pub(crate) async fn load_mapping(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
         let prepared_templates = Self::load_prepared_global_templates(app_state).await?;
+        // A mapping file can define templates that the filters of the sources use. Those filters are compiled when
+        // the sources load, so they have to be loaded again as soon as templates exist or existed before.
+        if prepared_templates.is_some() || app_state.app_config.sources.load().templates.is_some() {
+            return Self::load_sources(app_state).await;
+        }
         Self::load_mapping_with_templates(app_state, prepared_templates.as_deref())?;
         Self::apply_user_filter_templates(app_state, prepared_templates)
     }
@@ -289,6 +294,10 @@ impl ConfigFile {
         }
         let prepared_mapping =
             Self::prepare_mapping_reload(paths.mapping_file_path.as_deref(), prepared_templates.as_deref())?;
+        // Attached before the sources go live, so no playlist run sees a target without its mappings.
+        if let Some(prepared_mapping) = &prepared_mapping {
+            sources.attach_mappings(&prepared_mapping.mappings);
+        }
         Ok(PreparedSourcesReload {
             sources,
             mapping: prepared_mapping,
@@ -575,18 +584,23 @@ impl ConfigFile {
         // restart.
         tuliprox_messaging::channels::invalidate();
         tuliprox_messaging::render::invalidate_cache();
-        // A reload that publishes a config or sources snapshot takes
-        // the same lock as the config and sources saves, so a save
+        // A reload that publishes a config, sources or mapping snapshot takes
+        // the same lock as the saves of these files, so a save
         // (and its rollback) never interleaves with a newer watcher
         // publication. The save handlers call the load functions
         // directly while holding the lock, so they do not pass here.
-        let _save_lock =
-            if matches!(self, ConfigFile::Config | ConfigFile::Template | ConfigFile::Sources | ConfigFile::SourceFile)
-            {
-                Some(app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await)
-            } else {
-                None
-            };
+        let _save_lock = if matches!(
+            self,
+            ConfigFile::Config
+                | ConfigFile::Template
+                | ConfigFile::Sources
+                | ConfigFile::SourceFile
+                | ConfigFile::Mapping
+        ) {
+            Some(app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await)
+        } else {
+            None
+        };
         match self {
             ConfigFile::ApiProxy => {
                 ConfigFile::load_api_proxy(app_state).await?;
@@ -960,6 +974,33 @@ mod tests {
         assert!(
             clients_for(&app_state.http_clients, &crate::model::ProxySelection::Named(Arc::from("proxy_new"))).is_ok()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reloaded_sources_carry_their_mappings_before_they_go_live() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sources_yml = dir.path().join("source.yml");
+        let mapping_yml = dir.path().join("mapping.yml");
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: input_a\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - input_a\n    targets:\n      - name: Main\n        filter: 'Group ~ \".*\"'\n        mapping:\n          - rename\n        output:\n          - type: m3u\n",
+        )?;
+        std::fs::write(
+            &mapping_yml,
+            "mappings:\n  mapping:\n    - id: rename\n      match_as_ascii: true\n      mapper:\n        - filter: 'Group ~ \".*\"'\n          script: '@Group = \"News\"'\n",
+        )?;
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        paths.mapping_file_path = Some(mapping_yml.to_string_lossy().into_owned());
+        let config = app_state.app_config.config.load_full();
+
+        let prepared = ConfigFile::prepare_sources_reload_with_config(&config, &paths).await?;
+
+        assert!(prepared.mapping.is_some(), "the mapping file is read");
+        let target = &prepared.sources.sources[0].targets[0];
+        assert!(target.mapping.load().is_some(), "a playlist run must never see the target without its mapping");
         Ok(())
     }
 

@@ -1738,6 +1738,166 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /api/v1/playlist/channel_order:
+    get:
+      tags:
+        - Playlist Explorer
+      operationId: getChannelOrder
+      summary: Get the saved channel order of one target group
+      description: |
+        Returns the saved channel order of one group of one cluster of a target, with the
+        revision of the whole channel order file (`blake3` hex of its bytes; the empty-file
+        hash while no file exists). Requires the `playlist.read` permission. An unknown
+        target answers `404`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: target
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: cluster
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [live, vod, series]
+        - name: group
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The saved order of the group (empty without a saved order).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [target, cluster, group, revision, channels]
+                properties:
+                  target:
+                    type: string
+                  cluster:
+                    type: string
+                    enum: [live, vod, series]
+                  group:
+                    type: string
+                  revision:
+                    type: string
+                  channels:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChannelOrderEntry'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: Unknown target.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags:
+        - Playlist Explorer
+      operationId: saveChannelOrder
+      summary: Save the channel order of one target group
+      description: |
+        Stores the visible order of one group. Stored entries the request does not contain
+        stay behind the entry they followed before (or in front), so a channel missing from
+        the current playlist keeps its place. An empty `channels` list removes the saved
+        order of the group. Requires the `playlist.write` permission. A stale
+        `base_revision` answers `409` with the current revision; duplicate or otherwise
+        invalid entries answer `422` with field errors; an unknown target answers `404`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target, cluster, group, channels, base_revision]
+              properties:
+                target:
+                  type: string
+                cluster:
+                  type: string
+                  enum: [live, vod, series]
+                group:
+                  type: string
+                channels:
+                  type: array
+                  maxItems: 10000
+                  items:
+                    $ref: '#/components/schemas/ChannelOrderEntry'
+                base_revision:
+                  type: string
+      responses:
+        '200':
+          description: The merged stored order with the new file revision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [channels, revision]
+                properties:
+                  channels:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChannelOrderEntry'
+                  revision:
+                    type: string
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: Unknown target.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The file changed since `base_revision`, or it cannot be read.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, revision]
+                properties:
+                  error:
+                    type: string
+                  revision:
+                    type: string
+        '422':
+          description: Invalid entries (see `field_errors`).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [field_errors]
+                properties:
+                  field_errors:
+                    type: array
+                    items:
+                      type: object
+                      required: [field, message_key]
+                      properties:
+                        field:
+                          type: string
+                        message_key:
+                          type: string
+                        entry:
+                          type: string
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/v1/recording/availability:
     get:
       tags:
@@ -4590,6 +4750,24 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/OverlapSegmentDto'
+
+    ChannelOrderEntry:
+      type: object
+      description: One channel of a saved group order, by parent input, kind and stable override id.
+      required: [input, kind, id]
+      properties:
+        input:
+          type: string
+          description: Parent input name.
+          example: provider-a
+        kind:
+          type: string
+          enum: [live, vod, series]
+          example: live
+        id:
+          type: string
+          description: Canonical override id of the channel.
+          example: "80510"
 
     ErrorResponse:
       type: object
