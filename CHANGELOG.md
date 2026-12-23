@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged
+  inputs count when the lines are untangled, and many independent sources use the width of the page instead of one long
+  column. Large configurations are arranged faster.
 - **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and
   operators are coloured while typing, in the colours of the chosen theme.
 - **Tidier Web UI pages.** The Playlist EPG page shows its targets on a phone, marks the chosen one and gives the guide
