@@ -27,13 +27,24 @@ channel per event with a pregame, event and postgame guide.
   up to 8 rounds per run) via `eventsround.php`, and when team channels are
   configured, sends one `search_all_teams.php` request per league merged with
   the teams of cached events (the default free key `123` caps `eventsday.php` at
-  3 events and lists at 10; a premium TheSportsDB key avoids the caps). The task runs only
+  3 events and lists at 10; a premium TheSportsDB key avoids the caps). For MLB Stats
+  leagues (`milb-aaa` and kin, `https://statsapi.mlb.com/api/v1`, no API key), it sends
+  one schedule request per stale window day and one range request per configured team.
+  For HockeyTech leagues (`echl` and the junior leagues in the provider table,
+  `https://lscluster.hockeytech.com/feed`, public site keys), Squiggle (`afl`,
+  `https://api.squiggle.com.au`, no API key) and NASCAR (`nascar-cup` and kin,
+  `https://cf.nascar.com/cacher`, no API key), it sends one season request per league
+  per run when a window day is stale (HockeyTech adds the seasons view for playoff
+  flags, Squiggle adds the teams view, and NASCAR stores each race under every day
+  its sessions touch) and derives team schedules from the season payload with no
+  extra request. The task runs only
   when an administrator adds a `schedules:` entry of
   type `plugin_task` for it in `config.yml`; the `default_schedule` in
   `manifest.yml` is a suggestion the host does not apply by itself. A day that
   is cached and still inside its TTL is skipped, so a run costs only the
   requests for stale days. The same run caches the team list of every league
-  named by a `teams` entry (24 hours; from `getavailableteams` for OpenLigaDB)
+  named by a `teams` entry (24 hours; from `getavailableteams` for OpenLigaDB,
+  from the teams endpoint for MLB Stats, HockeyTech and Squiggle)
   and the schedule of every configured team (`team_schedule_days_ahead`, 8-hour
   TTL; OpenLigaDB team schedules come from the season payload, with no extra
   request, and an unfinished match 3 hours past kickoff counts as final). Team
@@ -48,18 +59,20 @@ channel per event with a pregame, event and postgame guide.
   generations.
 - **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A
   429 on any provider, 403 answers from three different leagues in a row on
-  ESPN, or a single 403 on OpenLigaDB, Jolpica-F1 or TheSportsDB starts one wait
-  for every request to that provider (on ESPN the limit is per IP, where a
-  single league that answers 403 is only a failed day; OpenLigaDB, Jolpica-F1
-  and TheSportsDB each share one host without per-league access rules). The wait
-  is the `Retry-After` value, kept between 1 minute and 6 hours, or without that
-  header 5 minutes, doubled for each repeat up to 6 hours. ESPN stores its wait
-  in KV key `espn:backoff`, OpenLigaDB in `openligadb:backoff`, Jolpica-F1 in
-  `jolpica:backoff` and TheSportsDB in `thesportsdb:backoff`, so a wait outlasts
-  the run and a restart, and a wait of one provider never stops another. While a
-  wait runs, the task fetches nothing from that provider, keeps the cached days
-  and reports `espn backoff until <time>`, `openligadb backoff until <time>`,
-  `jolpica backoff until <time>` or `thesportsdb backoff until <time>`; a
+  ESPN, or a single 403 on OpenLigaDB, Jolpica-F1, TheSportsDB, MLB Stats,
+  HockeyTech, NASCAR or Squiggle starts one wait for every request to that
+  provider (on ESPN the limit is per IP, where a single league that answers
+  403 is only a failed day; the other providers each share one host without
+  per-league access rules). The wait is the `Retry-After` value, kept between
+  1 minute and 6 hours, or without that header 5 minutes, doubled for each
+  repeat up to 6 hours. ESPN stores its wait in KV key `espn:backoff`,
+  OpenLigaDB in `openligadb:backoff`, Jolpica-F1 in `jolpica:backoff`,
+  TheSportsDB in `thesportsdb:backoff`, MLB Stats in `mlbstats:backoff`,
+  HockeyTech in `hockeytech:backoff`, NASCAR in `nascar:backoff` and Squiggle
+  in `squiggle:backoff`, so a wait outlasts the run and a restart, and a wait
+  of one provider never stops another. While a wait runs, the task fetches
+  nothing from that provider, keeps the cached days and reports
+  `espn backoff until <time>` (and the same form for every other provider); a
   successful answer resets the doubling.
   Timeouts and 5xx answers are still tried up to three times.
 - **`playlist.loaded` hook**: for the inputs named in `sources`, merges the
@@ -199,7 +212,7 @@ with a stable id, `DetroitLions.nfl` by default:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
+| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`, `echl`, `afl`, `milb-aaa`, `nascar-cup`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
 | `timezone` | `UTC` | IANA timezone name (`Europe/Berlin`) or a whole-hour offset (`UTC+1`, `GMT-5`, `+02:00`). It decides which calendar day an event belongs to. Offsets have no daylight saving time; prefer the IANA name. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
@@ -207,6 +220,10 @@ with a stable id, `DetroitLions.nfl` by default:
 | `jolpica_base_url` | `https://api.jolpi.ca/ergast/f1` | Jolpica-F1 Ergast-compatible API base URL, for a proxy or a test server. |
 | `thesportsdb_base_url` | `https://www.thesportsdb.com/api/v1/json` | TheSportsDB JSON API base URL (without the API key segment), for a proxy or a test server. |
 | `thesportsdb_api_key` | `123` (when blank) | TheSportsDB API key (write-only credential, redacted from logs). Blank uses the free key `123` (caps `eventsday.php` at 3 events and lists at 10); a premium key avoids the caps. |
+| `mlbstats_base_url` | `https://statsapi.mlb.com/api/v1` | MLB Stats API base URL, for a proxy or a test server. |
+| `hockeytech_base_url` | `https://lscluster.hockeytech.com/feed` | HockeyTech feed API base URL, for a proxy or a test server. |
+| `nascar_base_url` | `https://cf.nascar.com/cacher` | NASCAR schedule feed base URL, for a proxy or a test server. |
+| `squiggle_base_url` | `https://api.squiggle.com.au` | Squiggle API base URL, for a proxy or a test server. |
 | `teams` | empty | Team channels: `league`, `team`, optional `channel_id`, `mode` (`guide`/`managed`), `lifecycle` (`persistent`/`in_season`/`game_days`) and `template`. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
 | `channel_id_format` | `{team_name\|pascal}.{league_id}` | The id template of a team channel. Tokens: `{team_name\|pascal}`, `{team_name_pascal}`, `{team_name}`, `{team_abbrev}`, `{provider_team_id}`, `{league_id}`, `{league}`, `{sport}`. |
@@ -245,7 +262,15 @@ Jolpica-F1 (`jolpica`, `https://api.jolpi.ca/ergast/f1`, Ergast-compatible,
 no API key) serves Formula 1 with full session calendars, qualifying grids,
 sprint/race classifications and pre-race driver rosters, and TheSportsDB
 (`thesportsdb`, `https://www.thesportsdb.com/api/v1/json`) serves Rugby League
-Super League and the RFL Championship:
+Super League and the RFL Championship. MLB Stats (`mlbstats`,
+`https://statsapi.mlb.com/api/v1`, no API key) serves the Minor League
+Baseball levels, HockeyTech (`hockeytech`, `https://lscluster.hockeytech.com/feed`,
+public site keys) serves the ECHL and the Canadian junior leagues below,
+NASCAR (`nascar`, `https://cf.nascar.com/cacher`, no API key) serves the three
+NASCAR series with practice, qualifying and race sessions (the feed carries
+no classifications or driver roster, so race sessions keep empty results),
+and Squiggle (`squiggle`, `https://api.squiggle.com.au`, no API key) serves
+the AFL:
 
 | League code | League | Provider / ID |
 | --- | --- | --- |
@@ -254,6 +279,24 @@ Super League and the RFL Championship:
 | `f1-jolpica` | Formula 1 (Jolpica) | `jolpica` (`f1`) |
 | `super-league` | Super League | `thesportsdb` (`4415`, `English Rugby League Super League`) |
 | `rfl-championship` | RFL Championship | `thesportsdb` (`4589`, `English RFL Championship`) |
+| `echl` | East Coast Hockey League | `hockeytech` (`echl`) |
+| `ushl` | United States Hockey League | `hockeytech` (`ushl`) |
+| `ojhl` | Ontario Junior Hockey League | `hockeytech` (`ojhl`) |
+| `bchl` | British Columbia Hockey League | `hockeytech` (`bchl`) |
+| `sjhl` | Saskatchewan Junior Hockey League | `hockeytech` (`sjhl`) |
+| `ajhl` | Alberta Junior Hockey League | `hockeytech` (`ajhl`) |
+| `mjhl` | Manitoba Junior Hockey League | `hockeytech` (`mjhl`) |
+| `mhl` | Maritime Junior Hockey League | `hockeytech` (`mhl`) |
+| `gohl` | Greater Ontario Hockey League | `hockeytech` (`gojhl`) |
+| `afl` | Australian Football League | `squiggle` (`afl`) |
+| `milb-aaa` | Triple-A | `mlbstats` (`11`) |
+| `milb-aa` | Double-A | `mlbstats` (`12`) |
+| `milb-high-a` | High-A | `mlbstats` (`13`) |
+| `milb-a` | Single-A | `mlbstats` (`14`) |
+| `rookie` | Rookie | `mlbstats` (`16`) |
+| `nascar-cup` | NASCAR Cup Series | `nascar` (`1`) |
+| `nascar-xfinity` | NASCAR O'Reilly Auto Parts Series | `nascar` (`2`) |
+| `nascar-truck` | NASCAR Craftsman Truck Series | `nascar` (`3`) |
 
 The default free TheSportsDB API key (`123`) caps `eventsday.php` at 3 events
 and lists at 10; Matchday completes capped days and forward team schedules via
@@ -262,8 +305,10 @@ cached events (deduplicated by team id), and configuring a premium
 `thesportsdb_api_key` avoids the caps. Forward rounds start from a round seen
 in the window or in the stored team schedule, so a team schedule first set up in
 a break week (no game in the window) fills once the next game enters the window.
-Team stats and records are not available
-for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues (the stats step is ESPN only).
+The HockeyTech keys are the public keys the official league websites embed;
+they ride in the request URL and stay out of log lines. Team stats and records
+are not available for OpenLigaDB, Jolpica-F1, TheSportsDB, MLB Stats,
+HockeyTech, NASCAR or Squiggle leagues (the stats step is ESPN only).
 OpenLigaDB is community-maintained, and a league shortcut can change between
 seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in 2026), so the row
 is updated when OpenLigaDB renames it.
@@ -308,7 +353,9 @@ each `title` and `description` in `config-schema.json` is a locale key.
 `match:generation:<input>` (the input's load counter the matcher cache ages by),
 `state:generation` (the registry's run counter for the age of a sweepable key),
 `state:seen` (the last-seen generation of the sweepable keys), `espn:backoff`,
-`openligadb:backoff`, `jolpica:backoff`, `thesportsdb:backoff` (per-provider rate-limit waits), `aliases`,
+`openligadb:backoff`, `jolpica:backoff`, `thesportsdb:backoff`,
+`mlbstats:backoff`, `hockeytech:backoff`, `nascar:backoff`,
+`squiggle:backoff` (per-provider rate-limit waits), `aliases`,
 `corrections`, `logos/map` (upstream logo URL to cached URL). Values over 1 MiB are split over
 numbered keys with an index. Reading a cache entry never deletes it: an expired
 day stays readable ("stale but present") and only the refresh task's sweep
@@ -332,5 +379,5 @@ filler modules are ports of `teamarr/providers/espn`,
 `teamarr/core/types.py`, `teamarr/consumers/matching`, `teamarr/consumers/lifecycle`,
 `teamarr/database/channel_numbers.py`, `teamarr/templates`,
 `teamarr/consumers/filler`, `teamarr/consumers/team_processor.py`,
-`teamarr/consumers/team_epg.py`, `teamarr/services/team_channel_manager.py` and
-`teamarr/database/teams.py`.
+`teamarr/consumers/team_epg.py`, `teamarr/services/team_channel_manager.py`,
+`teamarr/database/teams.py` and `teamarr/providers/{mlbstats,hockeytech,nascar,squiggle}`.

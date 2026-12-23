@@ -1,0 +1,31 @@
+{
+  "series_2": [
+    {
+      "race_id": 6101,
+      "race_name": "Focused Health 250",
+      "track_name": "Atlanta Motor Speedway",
+      "television_broadcaster": "",
+      "scheduled_laps": "163",
+      "scheduled_distance": "251.5",
+      "stage_1_laps": 0,
+      "stage_2_laps": 0,
+      "stage_3_laps": 163,
+      "schedule": [
+        { "event_name": "Practice", "start_time_utc": "2026-06-27T16:00:00", "run_type": 1 },
+        { "event_name": "Qualifying", "start_time_utc": "2026-06-27T17:30:00", "run_type": 2 },
+        { "event_name": "Race", "start_time_utc": "2026-06-28T19:00:00", "run_type": 3 }
+      ]
+    }
+  ],
+  "series_3": [
+    {
+      "race_id": 7201,
+      "race_name": "Slim Jim 200",
+      "track_name": "Talladega Superspeedway",
+      "scheduled_laps": 94,
+      "schedule": [
+        { "event_name": "Race", "start_time_utc": "2026-07-11T16:00:00", "run_type": 3 }
+      ]
+    }
+  ]
+}

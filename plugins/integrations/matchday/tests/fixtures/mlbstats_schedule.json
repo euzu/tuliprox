@@ -1,0 +1,53 @@
+{
+  "totalGames": 4,
+  "dates": [
+    {
+      "date": "2026-07-04",
+      "games": [
+        {
+          "gamePk": 823001,
+          "gameType": "R",
+          "season": "2026",
+          "gameDate": "2026-07-04T21:05:00Z",
+          "status": { "abstractGameState": "Final", "detailedState": "Final" },
+          "venue": { "id": 4715, "name": "First Horizon Park" },
+          "teams": {
+            "away": { "team": { "id": 564, "name": "Jacksonville Jumbo Shrimp" }, "score": 3 },
+            "home": { "team": { "id": 512, "name": "Toledo Mud Hens" }, "score": 5 }
+          }
+        },
+        {
+          "gamePk": 823002,
+          "gameType": "F",
+          "season": "2026",
+          "gameDate": "2026-07-05T01:05:00Z",
+          "status": { "abstractGameState": "Live", "detailedState": "In Progress" },
+          "teams": {
+            "away": { "team": { "id": 565, "name": "Buffalo Bisons" }, "score": 2 },
+            "home": { "team": { "id": 513, "name": "Rochester Red Wings" }, "score": 2 }
+          }
+        },
+        {
+          "gamePk": 823003,
+          "gameType": "R",
+          "season": "2026",
+          "gameDate": "2026-07-05T23:05:00Z",
+          "status": { "abstractGameState": "Preview", "detailedState": "Postponed" },
+          "teams": {
+            "away": { "team": { "id": 566, "name": "Scranton Wilkes-Barre RailRiders" } },
+            "home": { "team": { "id": 514, "name": "Syracuse Mets" } }
+          }
+        },
+        {
+          "gameType": "R",
+          "gameDate": "not-a-date",
+          "status": { "abstractGameState": "Preview", "detailedState": "Scheduled" },
+          "teams": {
+            "away": { "team": { "id": 567, "name": "Lehigh Valley IronPigs" } },
+            "home": { "team": { "id": 515, "name": "Worcester Red Sox" } }
+          }
+        }
+      ]
+    }
+  ]
+}

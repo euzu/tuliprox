@@ -1,0 +1,34 @@
+[
+  {
+    "race_id": 5593,
+    "race_name": "Cook Out Clash at Bowman Gray",
+    "track_name": "Bowman Gray Stadium",
+    "television_broadcaster": "FOX",
+    "scheduled_laps": 200,
+    "scheduled_distance": 50.6,
+    "stage_1_laps": 50,
+    "stage_2_laps": 50,
+    "stage_3_laps": 100,
+    "schedule": [
+      { "event_name": "Haulers Enter", "start_time_utc": "2026-02-01T14:00:00", "run_type": 0 },
+      { "event_name": "Practice 1", "start_time_utc": "2026-02-01T19:00:00", "run_type": 1 },
+      { "event_name": "Qualifying Race 1", "start_time_utc": "2026-02-02T00:00:00", "run_type": 2 },
+      { "event_name": "Race", "start_time_utc": "2026-02-02T01:00:00", "run_type": 3 },
+      { "event_name": "Broken Entry", "start_time_utc": "not-a-time", "run_type": 3 }
+    ]
+  },
+  {
+    "race_id": 5594,
+    "track_name": "Nowhere Speedway",
+    "schedule": [
+      { "event_name": "Race", "start_time_utc": "2026-02-08T19:00:00", "run_type": 3 }
+    ]
+  },
+  {
+    "race_id": 5595,
+    "race_name": "No Sessions Race",
+    "schedule": [
+      { "event_name": "Haulers Enter", "start_time_utc": "2026-02-09T14:00:00", "run_type": 0 }
+    ]
+  }
+]

@@ -16,7 +16,7 @@ use crate::{
     cache, leagues, logos,
     model::{Event, Team},
     pipeline::update,
-    providers::{espn, jolpica, openligadb, thesportsdb, ProviderKind},
+    providers::{espn, hockeytech, jolpica, mlbstats, nascar, openligadb, squiggle, thesportsdb, ProviderKind},
     state::registry,
     stats::{self, StatsConfig, TeamRef},
     team::{self, TeamCatalog},
@@ -196,6 +196,12 @@ struct TeamRefresh {
     openligadb_backoff: Option<i64>,
     /// The end of the wait TheSportsDB answered, when the step met one.
     thesportsdb_backoff: Option<i64>,
+    /// The end of the wait MLB Stats answered, when the step met one.
+    mlbstats_backoff: Option<i64>,
+    /// The end of the wait HockeyTech answered, when the step met one.
+    hockeytech_backoff: Option<i64>,
+    /// The end of the wait Squiggle answered, when the step met one.
+    squiggle_backoff: Option<i64>,
 }
 
 /// Fetches and caches every missing league day and every configured team's
@@ -224,6 +230,10 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let openligadb = openligadb::Provider::new(settings.openligadb_base_url());
     let jolpica = jolpica::Provider::new(settings.jolpica_base_url());
     let thesportsdb = thesportsdb::Provider::new(settings.thesportsdb_base_url(), settings.thesportsdb_api_key());
+    let mlbstats = mlbstats::Provider::new(settings.mlbstats_base_url());
+    let hockeytech = hockeytech::Provider::new(settings.hockeytech_base_url());
+    let nascar = nascar::Provider::new(settings.nascar_base_url());
+    let squiggle = squiggle::Provider::new(settings.squiggle_base_url());
     let days_ahead = i64::from(settings.days_ahead());
     let deadline = run_deadline(started);
 
@@ -236,6 +246,10 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let mut openligadb_backoff_until: Option<i64> = None;
     let mut jolpica_backoff_until: Option<i64> = None;
     let mut thesportsdb_backoff_until: Option<i64> = None;
+    let mut mlbstats_backoff_until: Option<i64> = None;
+    let mut hockeytech_backoff_until: Option<i64> = None;
+    let mut nascar_backoff_until: Option<i64> = None;
+    let mut squiggle_backoff_until: Option<i64> = None;
     let mut in_run_seasons: BTreeMap<(String, i32), Option<Vec<Event>>> = BTreeMap::new();
     let window = RefreshWindow {
         today,
@@ -250,7 +264,15 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     'leagues: for code in &codes {
         match ProviderKind::of(code) {
             Some(ProviderKind::Espn) => {}
-            Some(ProviderKind::OpenLigaDb | ProviderKind::Jolpica | ProviderKind::TheSportsDb) => {
+            Some(
+                ProviderKind::OpenLigaDb
+                | ProviderKind::Jolpica
+                | ProviderKind::TheSportsDb
+                | ProviderKind::MlbStats
+                | ProviderKind::HockeyTech
+                | ProviderKind::Nascar
+                | ProviderKind::Squiggle,
+            ) => {
                 // Leagues of other providers are refreshed by their own path.
                 debug!("skipping `{code}` in the ESPN refresh path");
                 continue;
@@ -401,9 +423,203 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     stopped_early |= tsdb_days.stopped;
     thesportsdb_backoff_until = thesportsdb_backoff_until.or(tsdb_days.backoff);
 
+    'mlbstats: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::MlbStats) {
+            continue;
+        }
+        let stale_days = collect_stale_days(code, today, days_ahead, &mut skipped);
+        for (offset, day, date) in stale_days {
+            if clock::now_unix() >= deadline {
+                stopped_early = true;
+                break 'mlbstats;
+            }
+            match mlbstats.day(code, date) {
+                Ok(events) => store_day_cached(
+                    code,
+                    offset,
+                    day,
+                    &events,
+                    cache::all_final(&events),
+                    &mut refreshed,
+                    &mut stored_events,
+                    &mut failures,
+                ),
+                Err(err) => {
+                    if let Some(until) = err.backoff_until() {
+                        info!("mlbstats asked to slow down; the run fetches nothing before {until}");
+                        mlbstats_backoff_until = Some(until);
+                        break 'mlbstats;
+                    }
+                    warn!("could not fetch {code} {day}: {err}");
+                    failures.push(format!("{code} {day}"));
+                }
+            }
+        }
+    }
+
+    'hockeytech: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::HockeyTech) {
+            continue;
+        }
+        let stale_days = collect_stale_days(code, today, days_ahead, &mut skipped);
+        if stale_days.is_empty() {
+            continue;
+        }
+        if clock::now_unix() >= deadline {
+            stopped_early = true;
+            break 'hockeytech;
+        }
+        let events = match hockeytech.season(code) {
+            Ok(events) => events,
+            Err(err) => {
+                if let Some(until) = err.backoff_until() {
+                    info!("hockeytech asked to slow down; the run fetches nothing before {until}");
+                    hockeytech_backoff_until = Some(until);
+                    break 'hockeytech;
+                }
+                warn!("could not fetch {code} season: {err}");
+                in_run_seasons.insert((code.clone(), 0), None);
+                failures.push(format!("{code} season"));
+                continue;
+            }
+        };
+        let stale_keys: BTreeSet<i64> = stale_days.iter().map(|&(_, day, _)| day).collect();
+        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+        for event in &events {
+            if let Some(local_date) = time::local_date(&tz, event.start_unix) {
+                let day = time::key_of(local_date);
+                if stale_keys.contains(&day) {
+                    buckets.entry(day).or_default().push(event.clone());
+                }
+            }
+        }
+        in_run_seasons.insert((code.clone(), 0), Some(events));
+        for (offset, day, _) in &stale_days {
+            let day_events = buckets.remove(day).unwrap_or_default();
+            store_day_cached(
+                code,
+                *offset,
+                *day,
+                &day_events,
+                cache::all_final(&day_events),
+                &mut refreshed,
+                &mut stored_events,
+                &mut failures,
+            );
+        }
+    }
+
+    'squiggle: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::Squiggle) {
+            continue;
+        }
+        let (stale_days, needed_seasons) =
+            collect_stale_season_days(code, today, days_ahead, squiggle::season_for_date, &mut skipped);
+        if stale_days.is_empty() {
+            continue;
+        }
+        let mut succeeded_seasons: Vec<i32> = Vec::new();
+        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+        for season in needed_seasons {
+            if clock::now_unix() >= deadline {
+                stopped_early = true;
+                break;
+            }
+            let events = match squiggle.season(code, season) {
+                Ok(events) => events,
+                Err(err) => {
+                    if let Some(until) = err.backoff_until() {
+                        info!("squiggle asked to slow down; the run fetches nothing before {until}");
+                        squiggle_backoff_until = Some(until);
+                        break;
+                    }
+                    warn!("could not fetch {code} season {season}: {err}");
+                    in_run_seasons.insert((code.clone(), season), None);
+                    failures.push(format!("{code} {season}"));
+                    continue;
+                }
+            };
+            for event in &events {
+                if let Some(local_date) = time::local_date(&tz, event.start_unix) {
+                    buckets.entry(time::key_of(local_date)).or_default().push(event.clone());
+                }
+            }
+            in_run_seasons.insert((code.clone(), season), Some(events));
+            succeeded_seasons.push(season);
+        }
+        let unsettled_days = BTreeSet::new();
+        store_stale_season_days(
+            code,
+            &stale_days,
+            squiggle::season_for_date,
+            &succeeded_seasons,
+            &mut buckets,
+            &unsettled_days,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+        );
+        if stopped_early || squiggle_backoff_until.is_some() {
+            break 'squiggle;
+        }
+    }
+
+    'nascar: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::Nascar) {
+            continue;
+        }
+        let (stale_days, needed_seasons) =
+            collect_stale_season_days(code, today, days_ahead, nascar::season_for_date, &mut skipped);
+        if stale_days.is_empty() {
+            continue;
+        }
+        let mut succeeded_seasons: Vec<i32> = Vec::new();
+        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+        for season in needed_seasons {
+            if clock::now_unix() >= deadline {
+                stopped_early = true;
+                break;
+            }
+            let events = match nascar.season(code, season, clock::now_unix()) {
+                Ok(events) => events,
+                Err(err) => {
+                    if let Some(until) = err.backoff_until() {
+                        info!("nascar asked to slow down; the run fetches nothing before {until}");
+                        nascar_backoff_until = Some(until);
+                        break;
+                    }
+                    warn!("could not fetch {code} season {season}: {err}");
+                    failures.push(format!("{code} {season}"));
+                    continue;
+                }
+            };
+            for event in &events {
+                for day in race_covered_days(event, &tz) {
+                    buckets.entry(day).or_default().push(event.clone());
+                }
+            }
+            succeeded_seasons.push(season);
+        }
+        let unsettled_days = BTreeSet::new();
+        store_stale_season_days(
+            code,
+            &stale_days,
+            nascar::season_for_date,
+            &succeeded_seasons,
+            &mut buckets,
+            &unsettled_days,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+        );
+        if stopped_early || nascar_backoff_until.is_some() {
+            break 'nascar;
+        }
+    }
+
     // A wait stops only the provider that asked for it: ESPN, OpenLigaDB,
-    // Jolpica-F1 and TheSportsDB keep independent gates, and steps that need no
-    // provider still run.
+    // Jolpica-F1, TheSportsDB, MLB Stats, HockeyTech and Squiggle keep
+    // independent gates, and steps that need no provider still run.
     let mut teams = TeamRefresh::default();
     if !team_configs.is_empty() {
         if espn_backoff_until.is_none() {
@@ -423,6 +639,30 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         if !teams.stopped && thesportsdb_backoff_until.is_none() {
             refresh_thesportsdb_teams(&thesportsdb, window, &team_configs, &mut tsdb_days, &mut failures, &mut teams);
         }
+        if !teams.stopped && mlbstats_backoff_until.is_none() {
+            refresh_mlbstats_teams(&mlbstats, window, &team_configs, deadline, &mut failures, &mut teams);
+        }
+        if !teams.stopped && hockeytech_backoff_until.is_none() {
+            refresh_hockeytech_teams(
+                &hockeytech,
+                &team_configs,
+                deadline,
+                &mut in_run_seasons,
+                &mut failures,
+                &mut teams,
+            );
+        }
+        if !teams.stopped && squiggle_backoff_until.is_none() {
+            refresh_squiggle_teams(
+                &squiggle,
+                today,
+                &team_configs,
+                deadline,
+                &mut in_run_seasons,
+                &mut failures,
+                &mut teams,
+            );
+        }
     }
     refreshed += tsdb_days.refreshed;
     skipped += tsdb_days.skipped;
@@ -431,6 +671,9 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     espn_backoff_until = espn_backoff_until.or(teams.espn_backoff);
     openligadb_backoff_until = openligadb_backoff_until.or(teams.openligadb_backoff);
     thesportsdb_backoff_until = thesportsdb_backoff_until.or(teams.thesportsdb_backoff).or(tsdb_days.backoff);
+    mlbstats_backoff_until = mlbstats_backoff_until.or(teams.mlbstats_backoff);
+    hockeytech_backoff_until = hockeytech_backoff_until.or(teams.hockeytech_backoff);
+    squiggle_backoff_until = squiggle_backoff_until.or(teams.squiggle_backoff);
 
     let records = if espn_backoff_until.is_none() {
         refresh_stats(&provider, &codes, &team_configs, today, days_ahead, started, &StatsConfig::default())
@@ -471,6 +714,10 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         ("openligadb", openligadb_backoff_until),
         ("jolpica", jolpica_backoff_until),
         ("thesportsdb", thesportsdb_backoff_until),
+        ("mlbstats", mlbstats_backoff_until),
+        ("hockeytech", hockeytech_backoff_until),
+        ("nascar", nascar_backoff_until),
+        ("squiggle", squiggle_backoff_until),
     ] {
         if let Some(until) = until {
             let at = time::iso8601(until).unwrap_or_else(|| until.to_string());
@@ -483,7 +730,11 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let any_backoff = espn_backoff_until.is_some()
         || openligadb_backoff_until.is_some()
         || jolpica_backoff_until.is_some()
-        || thesportsdb_backoff_until.is_some();
+        || thesportsdb_backoff_until.is_some()
+        || mlbstats_backoff_until.is_some()
+        || hockeytech_backoff_until.is_some()
+        || nascar_backoff_until.is_some()
+        || squiggle_backoff_until.is_some();
     if !any_backoff && refreshed == 0 && teams.schedules == 0 && teams.lists == 0 && !failures.is_empty() {
         return Err(report);
     }
@@ -859,6 +1110,214 @@ fn refresh_openligadb_teams(
                         "the team refresh",
                         &mut out.openligadb_backoff,
                     ) {
+                        return;
+                    }
+                    warn!("could not fetch `{league}` season {season} for team `{provider_id}`: {err}");
+                    in_run_seasons.insert(key, None);
+                    failures.push(format!("{league} {provider_id}"));
+                    continue;
+                }
+            }
+        }
+        let Some(Some(season_events)) = in_run_seasons.get(&key) else {
+            failures.push(format!("{league} {provider_id}"));
+            continue;
+        };
+        let team_events: Vec<Event> = season_events
+            .iter()
+            .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
+            .cloned()
+            .collect();
+        store_team_schedule_cached(league, &provider_id, &team_events, failures, out);
+    }
+}
+
+fn refresh_mlbstats_teams(
+    provider: &mlbstats::Provider,
+    window: RefreshWindow<'_>,
+    configs: &[crate::team::TeamSettings],
+    deadline: i64,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::MlbStats) {
+            continue;
+        }
+        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
+            provider.teams(league).map_err(|err| (err.backoff_until(), err))
+        }) {
+            TeamListStep::Ready => {}
+            TeamListStep::Stopped => return,
+            TeamListStep::Backoff(until) => {
+                stop_at_backoff("mlbstats", Some(until), "the team refresh", &mut out.mlbstats_backoff);
+                return;
+            }
+        }
+    }
+
+    let end = time::shift(window.today, window.team_schedule_days_ahead).unwrap_or(window.today);
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::MlbStats) {
+            continue;
+        }
+        let list = lists.get(league).map_or(&[][..], Vec::as_slice);
+        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
+            continue;
+        };
+        if cache::is_team_schedule_fresh(league, &provider_id) {
+            continue;
+        }
+        if clock::now_unix() >= deadline {
+            out.stopped = true;
+            return;
+        }
+        match provider.team_schedule(league, &provider_id, window.today, end) {
+            Ok(events) => store_team_schedule_cached(league, &provider_id, &events, failures, out),
+            Err(err) => {
+                if stop_at_backoff("mlbstats", err.backoff_until(), "the team refresh", &mut out.mlbstats_backoff) {
+                    return;
+                }
+                warn!("could not fetch the schedule of `{league}` team `{provider_id}`: {err}");
+                failures.push(format!("{league} {provider_id}"));
+            }
+        }
+    }
+}
+
+fn refresh_hockeytech_teams(
+    provider: &hockeytech::Provider,
+    configs: &[crate::team::TeamSettings],
+    deadline: i64,
+    in_run_seasons: &mut BTreeMap<(String, i32), Option<Vec<Event>>>,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::HockeyTech) {
+            continue;
+        }
+        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
+            provider.teams(league).map_err(|err| (err.backoff_until(), err))
+        }) {
+            TeamListStep::Ready => {}
+            TeamListStep::Stopped => return,
+            TeamListStep::Backoff(until) => {
+                stop_at_backoff("hockeytech", Some(until), "the team refresh", &mut out.hockeytech_backoff);
+                return;
+            }
+        }
+    }
+
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::HockeyTech) {
+            continue;
+        }
+        let list = lists.get(league).map_or(&[][..], Vec::as_slice);
+        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
+            continue;
+        };
+        if cache::is_team_schedule_fresh(league, &provider_id) {
+            continue;
+        }
+        // The schedule view carries no season, so the run memo keys it with 0.
+        let key = (league.to_string(), 0);
+        if !in_run_seasons.contains_key(&key) {
+            if clock::now_unix() >= deadline {
+                out.stopped = true;
+                return;
+            }
+            match provider.season(league) {
+                Ok(events) => {
+                    in_run_seasons.insert(key.clone(), Some(events));
+                }
+                Err(err) => {
+                    if stop_at_backoff(
+                        "hockeytech",
+                        err.backoff_until(),
+                        "the team refresh",
+                        &mut out.hockeytech_backoff,
+                    ) {
+                        return;
+                    }
+                    warn!("could not fetch `{league}` season for team `{provider_id}`: {err}");
+                    in_run_seasons.insert(key, None);
+                    failures.push(format!("{league} {provider_id}"));
+                    continue;
+                }
+            }
+        }
+        let Some(Some(season_events)) = in_run_seasons.get(&key) else {
+            failures.push(format!("{league} {provider_id}"));
+            continue;
+        };
+        let team_events: Vec<Event> = season_events
+            .iter()
+            .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
+            .cloned()
+            .collect();
+        store_team_schedule_cached(league, &provider_id, &team_events, failures, out);
+    }
+}
+
+fn refresh_squiggle_teams(
+    provider: &squiggle::Provider,
+    today: chrono::NaiveDate,
+    configs: &[crate::team::TeamSettings],
+    deadline: i64,
+    in_run_seasons: &mut BTreeMap<(String, i32), Option<Vec<Event>>>,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    let season = squiggle::season_for_date(today);
+    let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::Squiggle) {
+            continue;
+        }
+        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
+            provider.teams(league).map_err(|err| (err.backoff_until(), err))
+        }) {
+            TeamListStep::Ready => {}
+            TeamListStep::Stopped => return,
+            TeamListStep::Backoff(until) => {
+                stop_at_backoff("squiggle", Some(until), "the team refresh", &mut out.squiggle_backoff);
+                return;
+            }
+        }
+    }
+
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::Squiggle) {
+            continue;
+        }
+        let list = lists.get(league).map_or(&[][..], Vec::as_slice);
+        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
+            continue;
+        };
+        if cache::is_team_schedule_fresh(league, &provider_id) {
+            continue;
+        }
+        let key = (league.to_string(), season);
+        if !in_run_seasons.contains_key(&key) {
+            if clock::now_unix() >= deadline {
+                out.stopped = true;
+                return;
+            }
+            match provider.season(league, season) {
+                Ok(events) => {
+                    in_run_seasons.insert(key.clone(), Some(events));
+                }
+                Err(err) => {
+                    if stop_at_backoff("squiggle", err.backoff_until(), "the team refresh", &mut out.squiggle_backoff) {
                         return;
                     }
                     warn!("could not fetch `{league}` season {season} for team `{provider_id}`: {err}");
@@ -1615,8 +2074,14 @@ fn race_covered_days(event: &Event, tz: &chrono_tz::Tz) -> Vec<i64> {
 
 fn team_endpoints_in(table: &[crate::model::League], league: &str) -> TeamEndpoints {
     match ProviderKind::of_in(table, league) {
-        Some(ProviderKind::OpenLigaDb | ProviderKind::TheSportsDb) => TeamEndpoints::OtherProvider,
-        Some(ProviderKind::Jolpica) => TeamEndpoints::Absent,
+        Some(
+            ProviderKind::OpenLigaDb
+            | ProviderKind::TheSportsDb
+            | ProviderKind::MlbStats
+            | ProviderKind::HockeyTech
+            | ProviderKind::Squiggle,
+        ) => TeamEndpoints::OtherProvider,
+        Some(ProviderKind::Jolpica | ProviderKind::Nascar) => TeamEndpoints::Absent,
         Some(ProviderKind::Espn) => match leagues::route_in(table, league) {
             Some(route) if espn::team_endpoints_absent(&route) => TeamEndpoints::Absent,
             Some(_) => TeamEndpoints::Present,
@@ -2563,7 +3028,11 @@ mod tests {
                 {"league_code": "super-league", "provider": "thesportsdb", "provider_league_id": "4415"},
                 {"league_code": "nfl", "provider_league_id": "football/nfl"},
                 {"league_code": "ufc", "provider_league_id": "mma/ufc", "event_type": "event_card"},
-                {"league_code": "bad.1", "provider": "hockeytech", "provider_league_id": "1"}
+                {"league_code": "milb-aaa", "provider": "mlbstats", "provider_league_id": "11"},
+                {"league_code": "echl", "provider": "hockeytech", "provider_league_id": "echl"},
+                {"league_code": "afl", "provider": "squiggle", "provider_league_id": "afl"},
+                {"league_code": "nascar-cup", "provider": "nascar", "provider_league_id": "1"},
+                {"league_code": "bad.1", "provider": "nosuchprovider", "provider_league_id": "1"}
             ]"#,
         )
         .expect("rows parse");
@@ -2571,6 +3040,10 @@ mod tests {
         assert_eq!(team_endpoints_in(&rows, "ger.3"), TeamEndpoints::OtherProvider);
         assert_eq!(team_endpoints_in(&rows, "f1-jolpica"), TeamEndpoints::Absent);
         assert_eq!(team_endpoints_in(&rows, "super-league"), TeamEndpoints::OtherProvider);
+        assert_eq!(team_endpoints_in(&rows, "milb-aaa"), TeamEndpoints::OtherProvider);
+        assert_eq!(team_endpoints_in(&rows, "echl"), TeamEndpoints::OtherProvider);
+        assert_eq!(team_endpoints_in(&rows, "afl"), TeamEndpoints::OtherProvider);
+        assert_eq!(team_endpoints_in(&rows, "nascar-cup"), TeamEndpoints::Absent);
         assert_eq!(team_endpoints_in(&rows, "nfl"), TeamEndpoints::Present);
         assert_eq!(team_endpoints_in(&rows, "ufc"), TeamEndpoints::Absent);
         assert_eq!(team_endpoints_in(&rows, "bad.1"), TeamEndpoints::Unknown);
@@ -2883,6 +3356,237 @@ mod tests {
             )
         );
         assert_eq!(mock::http_requests().len(), 1);
+    }
+
+    #[test]
+    fn mlbstats_refresh_stores_stale_days_and_skips_when_fresh() {
+        const MLB_BASE: &str = "http://127.0.0.1:18991";
+        const SCHEDULE: &str = include_str!("../tests/fixtures/mlbstats_schedule.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{"leagues":["milb-aaa"],"days_ahead":1,"timezone":"UTC","mlbstats_base_url":"{MLB_BASE}"}}"#
+        ));
+        for date in ["2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01"] {
+            mock::http_respond(
+                http::Method::Get,
+                &format!("{MLB_BASE}/schedule?sportId=11&date={date}&hydrate=teams,venue"),
+                200,
+                SCHEDULE,
+            );
+        }
+
+        let report = refresh(&settings).expect("mlbstats refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 15 events");
+        let cached = cache::load("milb-aaa", 20261129).expect("today is cached");
+        assert_eq!(cached.len(), 3);
+        assert_eq!(cached[0].id, "mlbstats-823001");
+        assert_eq!(mock::http_requests().len(), 5, "one request per stale day");
+
+        let again = refresh(&settings).expect("fresh days need no fetch");
+        assert!(again.contains("5 already fresh"), "{again}");
+        assert_eq!(mock::http_requests().len(), 5, "a fresh run sends nothing");
+    }
+
+    #[test]
+    fn mlbstats_teams_use_the_range_endpoint() {
+        const MLB_BASE: &str = "http://127.0.0.1:18991";
+        const SCHEDULE: &str = include_str!("../tests/fixtures/mlbstats_schedule.json");
+        const TEAMS: &str = include_str!("../tests/fixtures/mlbstats_teams.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{"leagues":["milb-aaa"],"days_ahead":1,"timezone":"UTC","mlbstats_base_url":"{MLB_BASE}","teams":[{{"league":"milb-aaa","team":"Toledo Mud Hens"}}]}}"#
+        ));
+        for date in ["2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01"] {
+            mock::http_respond(
+                http::Method::Get,
+                &format!("{MLB_BASE}/schedule?sportId=11&date={date}&hydrate=teams,venue"),
+                200,
+                SCHEDULE,
+            );
+        }
+        mock::http_respond(http::Method::Get, &format!("{MLB_BASE}/teams?sportId=11"), 200, TEAMS);
+        mock::http_respond(
+            http::Method::Get,
+            &format!(
+                "{MLB_BASE}/schedule?sportId=11&startDate=2026-11-29&endDate=2026-12-29&teamId=512&hydrate=teams,venue"
+            ),
+            200,
+            SCHEDULE,
+        );
+
+        let report = refresh(&settings).expect("mlbstats team refresh succeeds");
+        assert!(report.contains("1 team schedule(s), 1 team list(s) refreshed"), "{report}");
+        let schedule = cache::load_team_schedule("milb-aaa", "512").expect("team schedule is cached");
+        assert_eq!(schedule.len(), 3);
+    }
+
+    #[test]
+    fn hockeytech_refresh_buckets_the_season_by_day() {
+        const HT_BASE: &str = "http://127.0.0.1:18992";
+        const SCHEDULE: &str = include_str!("../tests/fixtures/hockeytech_schedule.json");
+        const SEASONS: &str = include_str!("../tests/fixtures/hockeytech_seasons.json");
+
+        mock::reset();
+        let now = time::rfc3339_unix("2026-10-16T12:00:00Z").expect("now parses");
+        mock::set_now(now);
+        let settings = configured(&format!(
+            r#"{{"leagues":["echl"],"days_ahead":1,"timezone":"UTC","hockeytech_base_url":"{HT_BASE}"}}"#
+        ));
+        let key = "2c2b89ea7345cae8";
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{HT_BASE}/?feed=modulekit&key={key}&view=schedule&client_code=echl&fmt=json&lang=en"),
+            200,
+            SCHEDULE,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{HT_BASE}/?feed=modulekit&key={key}&view=seasons&client_code=echl&fmt=json&lang=en"),
+            200,
+            SEASONS,
+        );
+
+        let report = refresh(&settings).expect("hockeytech refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 3 events");
+        assert_eq!(mock::http_requests().len(), 2, "schedule plus seasons, once per run");
+        let day16 = cache::load("echl", 20261016).expect("day 16 is cached");
+        assert_eq!(day16.len(), 1);
+        assert_eq!(day16[0].id, "hockeytech-25493");
+        assert_eq!(cache::load("echl", 20261018).expect("day 18 is cached")[0].status.state, StatusState::Postponed);
+        assert_eq!(cache::load("echl", 20261014), Some(Vec::new()));
+    }
+
+    #[test]
+    fn hockeytech_403_starts_the_wait_and_clean_teams_derive_from_the_season() {
+        const HT_BASE: &str = "http://127.0.0.1:18992";
+        const SCHEDULE: &str = include_str!("../tests/fixtures/hockeytech_schedule.json");
+        const TEAMS: &str = include_str!("../tests/fixtures/hockeytech_teams.json");
+        const SEASONS: &str = include_str!("../tests/fixtures/hockeytech_seasons.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let key = "2c2b89ea7345cae8";
+        let blocked = configured(&format!(
+            r#"{{"leagues":["echl"],"days_ahead":1,"timezone":"UTC","hockeytech_base_url":"{HT_BASE}"}}"#
+        ));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{HT_BASE}/?feed=modulekit&key={key}&view=schedule&client_code=echl&fmt=json&lang=en"),
+            403,
+            "",
+        );
+        let report = refresh(&blocked).expect("a wait keeps the run ok");
+        let until = time::iso8601(NOW + crate::providers::backoff::FIRST_WAIT_SECS).expect("until renders");
+        assert_eq!(report, format!("refreshed 0 day(s) of 1 league(s), 0 events, hockeytech backoff until {until}"));
+        assert!(!cache::is_present("echl", 20261129), "a refused season caches no day");
+
+        // Team-only config: the season payload builds the team schedule.
+        mock::reset();
+        let now = time::rfc3339_unix("2026-10-16T12:00:00Z").expect("now parses");
+        mock::set_now(now);
+        let settings = configured(&format!(
+            r#"{{"timezone":"UTC","hockeytech_base_url":"{HT_BASE}","teams":[{{"league":"echl","team":"Trois-Rivieres Lions"}}]}}"#
+        ));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{HT_BASE}/?feed=modulekit&key={key}&view=teamsbyseason&client_code=echl&fmt=json&lang=en"),
+            200,
+            TEAMS,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{HT_BASE}/?feed=modulekit&key={key}&view=schedule&client_code=echl&fmt=json&lang=en"),
+            200,
+            SCHEDULE,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{HT_BASE}/?feed=modulekit&key={key}&view=seasons&client_code=echl&fmt=json&lang=en"),
+            200,
+            SEASONS,
+        );
+
+        let report = refresh(&settings).expect("hockeytech team refresh succeeds");
+        assert!(report.contains("1 team schedule(s), 1 team list(s) refreshed"), "{report}");
+        let schedule = cache::load_team_schedule("echl", "99").expect("team schedule is cached");
+        assert_eq!(schedule.len(), 2);
+    }
+
+    #[test]
+    fn squiggle_refresh_buckets_the_season_by_utc_day_and_skips_when_fresh() {
+        const SQ_BASE: &str = "http://127.0.0.1:18994";
+        const GAMES: &str = include_str!("../tests/fixtures/squiggle_games.json");
+        const TEAMS: &str = include_str!("../tests/fixtures/squiggle_teams.json");
+
+        mock::reset();
+        mock::set_now(1_772_699_400);
+        let settings = configured(&format!(
+            r#"{{"leagues":["afl"],"days_ahead":1,"timezone":"UTC","squiggle_base_url":"{SQ_BASE}"}}"#
+        ));
+        mock::http_respond(http::Method::Get, &format!("{SQ_BASE}?q=games&year=2026"), 200, GAMES);
+        mock::http_respond(http::Method::Get, &format!("{SQ_BASE}?q=teams"), 200, TEAMS);
+
+        let report = refresh(&settings).expect("squiggle refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 1 events");
+        assert_eq!(mock::http_requests().len(), 2, "games plus teams, once per run");
+        let day5 = cache::load("afl", 20260305).expect("opening day is cached");
+        assert_eq!(day5.len(), 1);
+        assert_eq!(day5[0].id, "squiggle-38494");
+        assert_eq!(cache::load("afl", 20260303), Some(Vec::new()));
+
+        let again = refresh(&settings).expect("fresh days need no fetch");
+        assert!(again.contains("5 already fresh"), "{again}");
+        assert_eq!(mock::http_requests().len(), 2, "a fresh run sends nothing");
+    }
+
+    #[test]
+    fn squiggle_team_schedule_derives_from_the_season() {
+        const SQ_BASE: &str = "http://127.0.0.1:18994";
+        const GAMES: &str = include_str!("../tests/fixtures/squiggle_games.json");
+        const TEAMS: &str = include_str!("../tests/fixtures/squiggle_teams.json");
+
+        mock::reset();
+        mock::set_now(1_772_699_400);
+        let settings = configured(&format!(
+            r#"{{"timezone":"UTC","squiggle_base_url":"{SQ_BASE}","teams":[{{"league":"afl","team":"Sydney"}}]}}"#
+        ));
+        mock::http_respond(http::Method::Get, &format!("{SQ_BASE}?q=teams"), 200, TEAMS);
+        mock::http_respond(http::Method::Get, &format!("{SQ_BASE}?q=games&year=2026"), 200, GAMES);
+        mock::http_respond(http::Method::Get, &format!("{SQ_BASE}?q=teams"), 200, TEAMS);
+
+        let report = refresh(&settings).expect("squiggle team refresh succeeds");
+        assert!(report.contains("1 team schedule(s), 1 team list(s) refreshed"), "{report}");
+        let schedule = cache::load_team_schedule("afl", "16").expect("team schedule is cached");
+        assert_eq!(schedule.len(), 2);
+    }
+
+    #[test]
+    fn nascar_refresh_stores_the_weekend_under_every_covered_day() {
+        const NC_BASE: &str = "http://127.0.0.1:18993";
+        const CUP: &str = include_str!("../tests/fixtures/nascar_cup.json");
+
+        mock::reset();
+        let now = time::rfc3339_unix("2026-02-01T12:00:00Z").expect("now parses");
+        mock::set_now(now);
+        let settings = configured(&format!(
+            r#"{{"leagues":["nascar-cup"],"days_ahead":1,"timezone":"UTC","nascar_base_url":"{NC_BASE}"}}"#
+        ));
+        mock::http_respond(http::Method::Get, &format!("{NC_BASE}/2026/1/race_list_basic.json"), 200, CUP);
+
+        let report = refresh(&settings).expect("nascar refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 2 events");
+        assert_eq!(mock::http_requests().len(), 1, "one season request per run");
+        for day in [20260201, 20260202] {
+            let cached = cache::load("nascar-cup", day).expect("covered day is cached");
+            assert_eq!(cached.len(), 1, "day {day}");
+            assert_eq!(cached[0].id, "nascar-5593");
+            assert_eq!(cached[0].sessions.len(), 3, "the race segments ride along");
+        }
+        assert_eq!(cache::load("nascar-cup", 20260130), Some(Vec::new()));
     }
 
     #[test]

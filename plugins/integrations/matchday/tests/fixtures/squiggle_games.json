@@ -1,0 +1,59 @@
+{
+  "games": [
+    {
+      "id": 38494,
+      "year": 2026,
+      "round": 0,
+      "roundname": "Opening Round",
+      "unixtime": 1772699400,
+      "complete": 100,
+      "is_final": 0,
+      "hteamid": 16,
+      "hteam": "Sydney",
+      "hscore": 132,
+      "ateamid": 3,
+      "ateam": "Carlton",
+      "ascore": 69,
+      "venue": "S.C.G."
+    },
+    {
+      "id": 38495,
+      "year": 2026,
+      "round": 1,
+      "unixtime": 1773304200,
+      "complete": 42,
+      "is_final": 0,
+      "hteamid": 1,
+      "hteam": "Adelaide",
+      "hscore": 40,
+      "ateamid": 16,
+      "ateam": "Sydney",
+      "ascore": 33,
+      "venue": "Adelaide Oval"
+    },
+    {
+      "id": 38496,
+      "year": 2026,
+      "round": 1,
+      "unixtime": 1773909000,
+      "complete": 0,
+      "is_final": 1,
+      "hteamid": 3,
+      "hteam": "Carlton",
+      "hscore": 0,
+      "ateamid": 1,
+      "ateam": "Adelaide",
+      "ascore": 0,
+      "venue": "Marvel Stadium"
+    },
+    {
+      "id": 38497,
+      "year": 2026,
+      "complete": 0,
+      "hteamid": 2,
+      "hteam": "Ghosts",
+      "ateamid": 4,
+      "ateam": "Shadows"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "teams": [
+    {
+      "id": 1,
+      "name": "Adelaide",
+      "abbrev": "ADE",
+      "logo": "/wp-content/themes/squiggle/assets/images/Adelaide.png"
+    },
+    {
+      "id": 16,
+      "name": "Sydney",
+      "logo": "Sydney.png"
+    },
+    {
+      "id": 3,
+      "name": "Carlton",
+      "abbrev": "",
+      "logo": "https://example.test/carlton.png"
+    },
+    {
+      "name": "No Ids Club"
+    }
+  ]
+}

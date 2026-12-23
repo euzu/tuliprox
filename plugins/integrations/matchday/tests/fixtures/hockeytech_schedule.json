@@ -1,0 +1,70 @@
+{
+  "SiteKit": {
+    "Schedule": [
+      {
+        "game_id": "25493",
+        "season_id": "78",
+        "date_played": "2026-10-16",
+        "GameDateISO8601": "2026-10-16T19:00:00-04:00",
+        "game_status": "Final",
+        "home_team": "99",
+        "home_team_city": "Trois-Rivieres",
+        "home_team_nickname": "Lions",
+        "home_team_code": "TR",
+        "visiting_team": "113",
+        "visiting_team_city": "Trenton",
+        "visiting_team_nickname": "Ironhawks",
+        "visiting_team_code": "TRE",
+        "home_goal_count": "7",
+        "visiting_goal_count": "4",
+        "venue_name": "Colisee Videotron",
+        "venue_location": "Trois-Rivieres, Quebec",
+        "broadcasters": {
+          "home": [{ "name": "FM 106.9" }],
+          "national": ["League TV"]
+        }
+      },
+      {
+        "game_id": "25494",
+        "season_id": "79",
+        "date_played": "2026-10-17",
+        "GameDateISO8601": "2026-10-17T19:00:00-04:00",
+        "game_status": "7:00 pm EST",
+        "home_team": "74",
+        "home_team_city": "Adirondack",
+        "home_team_nickname": "Thunder",
+        "home_team_code": "",
+        "visiting_team": "99",
+        "visiting_team_city": "Trois-Rivieres",
+        "visiting_team_nickname": "Lions",
+        "visiting_team_code": "TR",
+        "home_goal_count": "",
+        "visiting_goal_count": null,
+        "venue_name": "Cool Insuring Arena",
+        "venue_location": "Glens Falls, New York",
+        "broadcasters": []
+      },
+      {
+        "game_id": "25495",
+        "season_id": "78",
+        "date_played": "2026-10-18",
+        "GameDateISO8601": "2026-10-18T23:00:00Z",
+        "game_status": "PPD",
+        "home_team": "113",
+        "home_team_city": "Trenton",
+        "visiting_team": "74",
+        "visiting_team_city": "Adirondack",
+        "visiting_team_nickname": "Thunder",
+        "visiting_goal_count": "x"
+      },
+      {
+        "game_id": "25496",
+        "season_id": "78",
+        "date_played": "2026-10-18",
+        "game_status": "Final",
+        "home_team": "99",
+        "visiting_team": "113"
+      }
+    ]
+  }
+}
