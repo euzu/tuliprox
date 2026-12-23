@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Mapping test runs in the Web UI.** The mappings page gains a test run panel that previews the edited
+  mapping text on the stored playlist of a chosen input, without saving and without asking a provider.
+  The result lists the changed fields with old and new values, added channels, matched rules, and
+  diagnostics, and marks itself outdated once the text changes. Only one run at a time is allowed; the
+  server inspects at most 20000 channels or about 5 seconds and never returns stream addresses or resolved
+  environment values.
+
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and

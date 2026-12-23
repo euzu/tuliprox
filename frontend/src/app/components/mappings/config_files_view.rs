@@ -4,22 +4,27 @@
 
 use super::{
     logic::{
-        apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        retain_saved_check, save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk,
-        text_for_editor, update_saved_file, CheckState, EditAction, ErrorPosition,
+        apply_save, edit_action, error_position, focus_position, is_current_answer, is_current_test_run, is_dirty,
+        mapping_ids_in_text, marked_line, next_seq, parse_test_limit, retain_saved_check, save_enabled,
+        save_still_current, select_after_load, selected_or_first, should_check_on_show, test_result_outdated,
+        text_for_disk, text_for_editor, update_saved_file, CheckState, EditAction, ErrorPosition, TestRunFinished,
     },
     text_editor::{CursorTarget, TextEditor},
 };
 use crate::{
-    app::components::{Breadcrumbs, ConfirmDialog, LoadingIndicator, NoContent, SplitPane, TextButton},
+    app::components::{
+        define_table_columns, input::Input, select::Select, selection_first_owned, Breadcrumbs, ConfirmDialog,
+        DropDownOption, DropDownSelection, LoadingIndicator, NoContent, SplitPane, Table, TableDefinition, TextButton,
+    },
+    config_field_child,
     hooks::{use_service_context, use_unsaved_changes_guard},
     i18n::use_translation,
     model::{DialogResult, EventMessage},
-    services::{ConfigFileCheckOutcome, ConfigFileSaveOutcome, ConfigFilesKind},
+    services::{ConfigFileCheckOutcome, ConfigFileSaveOutcome, ConfigFilesKind, MappingTestOutcome},
     utils::in_body,
 };
 use gloo_timers::callback::Timeout;
-use shared::model::{permission::Permission, ConfigFileDto, ConfigFileErrorDto};
+use shared::model::{permission::Permission, ConfigFileDto, ConfigFileErrorDto, MappingTestChannelDto};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -29,6 +34,17 @@ use yew::prelude::*;
 
 /// Delay between the last keystroke and the background check.
 const CHECK_DEBOUNCE_MS: u32 = 800;
+
+define_table_columns! {
+    enum TestRunColumn {
+        Channel => ("mapping-test-channel", "LABEL.NAME") { can_hide: false },
+        Group => ("mapping-test-group", "LABEL.GROUP"),
+        Changes => ("mapping-test-changes", "LABEL.MAPPINGS_TEST_CHANGES"),
+        Added => ("mapping-test-added", "LABEL.MAPPINGS_TEST_ADDED"),
+        Rules => ("mapping-test-rules", "LABEL.MAPPINGS_TEST_RULES"),
+        Diagnostics => ("mapping-test-diagnostics", "LABEL.MAPPINGS_TEST_DIAGNOSTICS"),
+    }
+}
 
 /// The text of the selected file: what is on disk, its hash, and the edited text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +185,107 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
     let conflict_ref = use_mut_ref(|| None::<Rc<ConfigFileErrorDto>>);
     let pending_ref = use_mut_ref(|| None::<String>);
     let load_tick_ref = use_mut_ref(|| 0_u32);
+    // Test run panel state (mappings page only). The finished result keeps
+    // the text it ran on, so typing only marks it outdated.
+    let test_mapping_id = use_state(String::new);
+    let test_input = use_state(String::new);
+    let test_search = use_state(String::new);
+    let test_limit = use_state(|| "20".to_string());
+    let test_running = use_state(|| false);
+    let test_result = use_state(|| None::<Rc<TestRunFinished>>);
+    let test_error = use_state(|| None::<String>);
+    let latest_test_seq = use_mut_ref(|| 0_u64);
+
+    let test_table_definition = {
+        let translate = translate.clone();
+        use_memo((*test_result).clone(), move |finished| {
+            let render_header_cell = {
+                let translate = translate.clone();
+                Callback::<usize, Html>::from(move |index| match TestRunColumn::from_index(index) {
+                    Some(column) => html! { { translate.t(column.header_label()) } },
+                    None => html! {},
+                })
+            };
+            let render_data_cell = {
+                let translate = translate.clone();
+                Callback::<(usize, usize, Rc<MappingTestChannelDto>), Html>::from(
+                    move |(_, col, channel): (usize, usize, Rc<MappingTestChannelDto>)| match TestRunColumn::from_index(
+                        col,
+                    ) {
+                        Some(TestRunColumn::Channel) => {
+                            html! { <span class="tp__mappings__test-cell" title={channel.name.clone()}>{ &channel.name }</span> }
+                        }
+                        Some(TestRunColumn::Group) => {
+                            html! { <span class="tp__mappings__test-cell" title={channel.group.clone()}>{ &channel.group }</span> }
+                        }
+                        Some(TestRunColumn::Changes) => {
+                            if channel.changed_fields.is_empty() {
+                                html! { <span class="tp__mappings__test-muted">{ translate.t("LABEL.MAPPINGS_TEST_NO_CHANGES") }</span> }
+                            } else {
+                                html! {
+                                    <span>
+                                        { for channel.changed_fields.iter().map(|changed| {
+                                            let values = if changed.old_value.is_empty() && changed.new_value.is_empty() {
+                                                html! { <span class="tp__mappings__test-muted">{ translate.t("LABEL.MAPPINGS_TEST_CHANGED") }</span> }
+                                            } else {
+                                                html! {
+                                                    <span>
+                                                        <span class="tp__mappings__test-old">{ &changed.old_value }</span>
+                                                        <span class="tp__mappings__test-arrow">{" -> "}</span>
+                                                        <span class="tp__mappings__test-new">{ &changed.new_value }</span>
+                                                    </span>
+                                                }
+                                            };
+                                            html! {
+                                                <span class="tp__mappings__test-change">
+                                                    <span class="tp__mappings__test-field">{ format!("{}: ", changed.field) }</span>
+                                                    { values }
+                                                </span>
+                                            }
+                                        }) }
+                                    </span>
+                                }
+                            }
+                        }
+                        Some(TestRunColumn::Added) => {
+                            html! {
+                                <span>
+                                    { for channel.added_channels.iter().map(|added| {
+                                        html! { <span class="tp__mappings__test-change">{ format!("{} ({})", added.name, added.group) }</span> }
+                                    }) }
+                                </span>
+                            }
+                        }
+                        Some(TestRunColumn::Rules) => html! { { channel.matched_rules } },
+                        Some(TestRunColumn::Diagnostics) => {
+                            html! {
+                                <span>
+                                    { for channel.diagnostics.iter().map(|diagnostic| {
+                                        html! { <span class="tp__mappings__test-change">{ diagnostic }</span> }
+                                    }) }
+                                </span>
+                            }
+                        }
+                        None => html! {},
+                    },
+                )
+            };
+            let rows: Vec<Rc<MappingTestChannelDto>> = finished
+                .as_ref()
+                .map_or_else(Vec::new, |done| done.result.channels.iter().cloned().map(Rc::new).collect());
+            Rc::new(TableDefinition::<MappingTestChannelDto> {
+                table_id: "mappings.test_run".into(),
+                columns: Rc::new(TestRunColumn::columns()),
+                row_key: Callback::from(|(index, channel): (usize, Rc<MappingTestChannelDto>)| {
+                    format!("{index}-{}-{}", channel.name, channel.group).into()
+                }),
+                items: if rows.is_empty() { None } else { Some(Rc::new(rows)) },
+                on_sort: Callback::<Option<(usize, shared::model::SortOrder)>, ()>::from(move |_| {}),
+                render_header_cell,
+                render_data_cell,
+            })
+        })
+    };
 
     let current_dirty = draft.as_ref().is_some_and(|draft| draft.dirty());
     use_unsaved_changes_guard(current_dirty);
@@ -374,10 +491,19 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         let timer = check_timer.clone();
         let latest_seq = latest_seq.clone();
         let schedule_check = schedule_check.clone();
+        let latest_test_seq = latest_test_seq.clone();
+        let test_result = test_result.clone();
+        let test_error = test_error.clone();
+        let test_running = test_running.clone();
         Callback::from(move |name: String| {
             let Some(found) = files_ref.borrow().clone() else { return };
             let Some(file) = found.iter().find(|file| file.name == name) else { return };
             cancel_pending_check(&timer, &latest_seq);
+            // A test result belongs to the file it ran on; switching drops it and its late answer.
+            raise_seq(&latest_test_seq);
+            test_result.set(None);
+            test_error.set(None);
+            test_running.set(false);
             let next_draft = Rc::new(FileDraft::from_file(file));
             store_draft(&draft_ref, &draft, Some(Rc::clone(&next_draft)));
             store_check(&check_ref, &check, CheckState::Idle);
@@ -443,8 +569,16 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         let load_tick_ref = load_tick_ref.clone();
         let timer = check_timer.clone();
         let latest_seq = latest_seq.clone();
+        let latest_test_seq = latest_test_seq.clone();
+        let test_result = test_result.clone();
+        let test_error = test_error.clone();
+        let test_running = test_running.clone();
         Callback::from(move |_: String| {
             cancel_pending_check(&timer, &latest_seq);
+            raise_seq(&latest_test_seq);
+            test_result.set(None);
+            test_error.set(None);
+            test_running.set(false);
             // The file stays selected, and its last known text stays on screen when the request fails.
             let kept = draft_ref.borrow().clone();
             store_draft(&draft_ref, &draft, kept.map(|draft| Rc::new(draft.without_edits())));
@@ -475,6 +609,88 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
             DialogResult::Cancel => {
                 dismissed.set(Some(conflict_ref.borrow().as_ref().and_then(|dto| dto.hash.clone())));
             }
+        })
+    };
+
+    let on_test_mapping_select = {
+        let selected = test_mapping_id.clone();
+        Callback::from(move |(_name, selections): (String, DropDownSelection)| {
+            if let Some(id) = selection_first_owned(selections) {
+                selected.set(id);
+            }
+        })
+    };
+    let on_test_input_select = {
+        let selected = test_input.clone();
+        Callback::from(move |(_name, selections): (String, DropDownSelection)| {
+            if let Some(id) = selection_first_owned(selections) {
+                selected.set(id);
+            }
+        })
+    };
+    let on_test_search_change = {
+        let search = test_search.clone();
+        Callback::from(move |value: String| search.set(value))
+    };
+    let on_test_limit_change = {
+        let limit = test_limit.clone();
+        Callback::from(move |value: String| limit.set(value))
+    };
+
+    // Starts one test run for the shown text. The answer applies only while
+    // it is still the newest run; a later run or a file switch drops it.
+    let on_run_test = {
+        let draft_ref = draft_ref.clone();
+        let test_mapping_id = test_mapping_id.clone();
+        let test_input = test_input.clone();
+        let test_search = test_search.clone();
+        let test_limit = test_limit.clone();
+        let test_running = test_running.clone();
+        let test_result = test_result.clone();
+        let test_error = test_error.clone();
+        let latest_test_seq = latest_test_seq.clone();
+        let services = services.clone();
+        Callback::from(move |_: String| {
+            if *test_running {
+                return;
+            }
+            let Some(current) = draft_ref.borrow().clone() else { return };
+            if current.unreadable {
+                return;
+            }
+            let ids = mapping_ids_in_text(&current.text);
+            let Some(mapping_id) = selected_or_first(&ids, &test_mapping_id).map(str::to_string) else { return };
+            let input_names: Vec<String> =
+                services.config.server_config.borrow().as_ref().map_or_else(Vec::new, |config| {
+                    config.sources.inputs.iter().map(|input| input.name.to_string()).collect()
+                });
+            let Some(input_name) = selected_or_first(&input_names, &test_input).map(str::to_string) else { return };
+            let seq = raise_seq(&latest_test_seq);
+            test_running.set(true);
+            test_error.set(None);
+            let (latest_test_seq, test_running, test_result, test_error) =
+                (latest_test_seq.clone(), test_running.clone(), test_result.clone(), test_error.clone());
+            let (file_name, editor_text, crlf) = (current.name.clone(), current.text.clone(), current.crlf);
+            let search = (*test_search).clone();
+            let limit = parse_test_limit(&test_limit);
+            spawn_local(async move {
+                let disk_text = text_for_disk(&editor_text, crlf);
+                let outcome = ConfigFilesKind::Mapping
+                    .test_run(&file_name, &disk_text, &mapping_id, &input_name, Some(&search), Some(limit))
+                    .await;
+                if !is_current_test_run(seq, *latest_test_seq.borrow()) {
+                    return;
+                }
+                test_running.set(false);
+                match outcome {
+                    Ok(MappingTestOutcome::Finished(result)) => {
+                        test_result.set(Some(Rc::new(TestRunFinished { result, text: editor_text, file_name })));
+                    }
+                    Ok(MappingTestOutcome::Invalid(dto)) => test_error.set(Some(dto.error)),
+                    Ok(MappingTestOutcome::Busy(message)) => test_error.set(Some(message)),
+                    Err(err) => test_error.set(Some(err.to_string())),
+                }
+            });
         })
     };
 
@@ -676,6 +892,112 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
     let save_ready = save_enabled(can_write, current_dirty, &check, *saving);
     let selected_name = draft.as_ref().map(|draft| draft.name.clone()).unwrap_or_default();
 
+    let test_mapping_ids: Vec<String> =
+        draft.as_ref().map_or_else(Vec::new, |current| mapping_ids_in_text(&current.text));
+    let test_effective_mapping = selected_or_first(&test_mapping_ids, &test_mapping_id).map(str::to_string);
+    let test_input_names: Vec<String> = services
+        .config
+        .server_config
+        .borrow()
+        .as_ref()
+        .map_or_else(Vec::new, |config| config.sources.inputs.iter().map(|input| input.name.to_string()).collect());
+    let test_effective_input = selected_or_first(&test_input_names, &test_input).map(str::to_string);
+    let test_outdated_now = test_result.as_ref().is_some_and(|finished| {
+        draft.as_ref().is_some_and(|current| test_result_outdated(&finished.text, &current.text))
+    });
+    let test_run_disabled = *test_running
+        || test_effective_mapping.is_none()
+        || test_effective_input.is_none()
+        || draft.as_ref().is_some_and(|current| current.unreadable);
+    let test_mapping_options: Rc<Vec<DropDownOption>> = Rc::new(
+        test_mapping_ids
+            .iter()
+            .map(|id| {
+                DropDownOption::new(
+                    id,
+                    html! { <span>{ id.clone() }</span> },
+                    Some(id) == test_effective_mapping.as_ref(),
+                )
+            })
+            .collect(),
+    );
+    let test_input_options: Rc<Vec<DropDownOption>> = Rc::new(
+        test_input_names
+            .iter()
+            .map(|name| {
+                DropDownOption::new(
+                    name,
+                    html! { <span>{ name.clone() }</span> },
+                    Some(name) == test_effective_input.as_ref(),
+                )
+            })
+            .collect(),
+    );
+    let test_summary = match test_result.as_ref() {
+        Some(finished) => {
+            let key = if finished.result.stopped_early {
+                "MESSAGES.MAPPINGS_TEST_STOPPED_EARLY"
+            } else {
+                "MESSAGES.MAPPINGS_TEST_INSPECTED"
+            };
+            html! { <span class="tp__mappings__status">{ translate.t(key).replace("{count}", &finished.result.inspected.to_string()) }</span> }
+        }
+        None => html! {},
+    };
+    let test_result_html = match test_result.as_ref() {
+        Some(finished) if finished.result.channels.is_empty() => {
+            html! { <NoContent icon="Mapping" text={translate.t("MESSAGES.MAPPINGS_TEST_NO_MATCHES")}/> }
+        }
+        Some(_) => html! { <Table::<MappingTestChannelDto> definition={(*test_table_definition).clone()}/> },
+        None => html! {},
+    };
+    let test_panel = if kind == ConfigFilesKind::Mapping && can_write && draft.is_some() {
+        html! {
+            <div class="tp__mappings__test-panel">
+                <div class="tp__mappings__test-head">
+                    <h3 class="tp__mappings__test-title">{ translate.t("LABEL.MAPPINGS_TEST_RUN") }</h3>
+                    { test_summary }
+                    if *test_running {
+                        <span class="tp__mappings__status">{ translate.t("MESSAGES.MAPPINGS_TEST_RUNNING") }</span>
+                    }
+                    if test_outdated_now {
+                        <span class="tp__mappings__test-outdated">{ translate.t("LABEL.MAPPINGS_TEST_OUTDATED") }</span>
+                    }
+                </div>
+                <div class="tp__mappings__test-controls">
+                    { config_field_child!(translate.t("LABEL.MAPPINGS_TEST_MAPPING"), "MAPPING_TEST.MAPPING_ID", "EXPLANATION.MAPPINGS_TEST.MAPPING", {
+                        html! { <Select name="mapping_test_mapping" options={test_mapping_options.clone()} on_select={on_test_mapping_select.clone()}/> }
+                    }) }
+                    { config_field_child!(translate.t("LABEL.MAPPINGS_TEST_INPUT"), "MAPPING_TEST.INPUT_NAME", "EXPLANATION.MAPPINGS_TEST.INPUT", {
+                        html! { <Select name="mapping_test_input" options={test_input_options.clone()} on_select={on_test_input_select.clone()}/> }
+                    }) }
+                    <Input name="mapping_test_search" field_id={Some("MAPPING_TEST.SEARCH".to_string())}
+                        label={Some(translate.t("LABEL.MAPPINGS_TEST_SEARCH"))}
+                        hint_key={Some("EXPLANATION.MAPPINGS_TEST.SEARCH".to_string())}
+                        value={(*test_search).clone()} on_change={Some(on_test_search_change.clone())}/>
+                    <Input name="mapping_test_limit" field_id={Some("MAPPING_TEST.LIMIT".to_string())}
+                        label={Some(translate.t("LABEL.MAPPINGS_TEST_LIMIT"))}
+                        hint_key={Some("EXPLANATION.MAPPINGS_TEST.LIMIT".to_string())}
+                        input_type={Some("number".to_string())}
+                        value={(*test_limit).clone()} on_change={Some(on_test_limit_change.clone())}/>
+                    <TextButton name="mapping_test_run" class="primary"
+                        title={translate.t("LABEL.MAPPINGS_TEST_RUN")} disabled={test_run_disabled} onclick={on_run_test.clone()}/>
+                </div>
+                if let Some(message) = &*test_error {
+                    <p class="tp__mappings__banner tp__mappings__banner--error" role="alert">
+                        <span class="tp__mappings__error-text">{ message.clone() }</span>
+                    </p>
+                }
+                if *test_running {
+                    <LoadingIndicator loading={true}/>
+                }
+                { test_result_html }
+            </div>
+        }
+    } else {
+        html! {}
+    };
+
     let body = match (files.as_ref(), draft.as_ref()) {
         (Some(found), Some(current)) if !found.is_empty() => {
             let current = (*current).clone();
@@ -786,6 +1108,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
             }
             { error_box }
             { body }
+            { test_panel }
             if (*pending_switch).is_some() {
                 { in_body(html! {
                     <ConfirmDialog
