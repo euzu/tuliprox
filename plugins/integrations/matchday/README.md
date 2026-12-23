@@ -36,8 +36,8 @@ channel per event with a pregame, event and postgame guide.
   `https://cf.nascar.com/cacher`, no API key), it sends one season request per league
   per run when a window day is stale (HockeyTech adds the seasons view for playoff
   flags, Squiggle adds the teams view, and NASCAR stores each race under every day
-  its sessions touch) and derives team schedules from the season payload with no
-  extra request. The task runs only
+  its sessions touch). The team schedules of HockeyTech and Squiggle come from the
+  season payload with no extra request. The task runs only
   when an administrator adds a `schedules:` entry of
   type `plugin_task` for it in `config.yml`; the `default_schedule` in
   `manifest.yml` is a suggestion the host does not apply by itself. A day that

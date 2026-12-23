@@ -7,6 +7,7 @@ pub mod parse;
 use crate::{
     leagues,
     model::{Event, Team},
+    providers,
 };
 use chrono::{Datelike, NaiveDate};
 pub use client::Client;
@@ -72,13 +73,13 @@ impl Provider {
     pub fn new(base_url: &str) -> Self { Self { client: Client::new(base_url) } }
 
     /// Every game of `league` in `year`. Team details come from the teams
-    /// endpoint; when it cannot be read, games parse from their own names.
+    /// endpoint; when it cannot be read, games parse from their own names. A
+    /// wait it asks for holds back the next request, not the games at hand.
     pub fn season(&self, league: &str, year: i32) -> Result<Vec<Event>, Error> {
         let (code, sport) = resolve_league(league)?;
-        let payload = self.client.games(year)?;
+        let payload = providers::with_list(self.client.games(year)?, "/games").map_err(client::Error::from)?;
         let teams_by_id = match self.client.teams() {
             Ok(teams_payload) => parse::teams_by_id(&teams_payload, code, sport),
-            Err(err) if err.backoff_until().is_some() => return Err(err.into()),
             Err(err) => {
                 warn!("squiggle teams of `{code}` failed: {err}");
                 std::collections::HashMap::new()
@@ -90,7 +91,7 @@ impl Provider {
     /// Every team of `league`.
     pub fn teams(&self, league: &str) -> Result<Vec<Team>, Error> {
         let (code, sport) = resolve_league(league)?;
-        let payload = self.client.teams()?;
+        let payload = providers::with_list(self.client.teams()?, "/teams").map_err(client::Error::from)?;
         Ok(parse::teams(&payload, code, sport))
     }
 }
@@ -149,5 +150,29 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].home.name, "Sydney");
         assert_eq!(events[0].home.logo_url, None);
+    }
+
+    #[test]
+    fn a_wait_on_the_teams_view_keeps_the_fetched_games() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &format!("{BASE}?q=games&year=2026"), 200, GAMES);
+        mock::http_respond(http::Method::Get, &format!("{BASE}?q=teams"), 429, "");
+
+        assert_eq!(provider.season("afl", 2026).expect("the games are kept").len(), 3);
+        let again = provider.season("afl", 2026).expect_err("the wait holds back the next request");
+        assert!(again.backoff_until().is_some());
+    }
+
+    #[test]
+    fn an_answer_without_its_list_is_an_error() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &format!("{BASE}?q=games&year=2026"), 200, "{}");
+        mock::http_respond(http::Method::Get, &format!("{BASE}?q=teams"), 200, r#"{"teams":{}}"#);
+        assert!(provider.season("afl", 2026).is_err());
+        assert!(provider.teams("afl").is_err());
+        mock::http_respond(http::Method::Get, &format!("{BASE}?q=games&year=2026"), 200, r#"{"games":[]}"#);
+        assert_eq!(provider.season("afl", 2026), Ok(Vec::new()));
     }
 }

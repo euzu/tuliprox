@@ -38,6 +38,16 @@ pub(crate) enum HttpError {
     Decode(String),
 }
 
+/// Passes on an answer that carries the list at `pointer`. An answer without
+/// it is an error, so it never replaces cached data like an empty list would.
+pub(crate) fn with_list(payload: Value, pointer: &str) -> Result<Value, HttpError> {
+    if payload.pointer(pointer).is_some_and(Value::is_array) {
+        Ok(payload)
+    } else {
+        Err(HttpError::Decode(format!("the list `{pointer}` is missing")))
+    }
+}
+
 /// `GET url`, parsed as JSON, with bounded retry on transient failures and
 /// per-provider backoff via `gate`.
 pub(crate) fn http_get_json(gate: Gate, url: &str, route: &str, user_agent: Option<&str>) -> Result<Value, HttpError> {
