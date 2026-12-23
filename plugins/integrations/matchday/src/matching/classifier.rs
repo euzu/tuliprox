@@ -1356,12 +1356,17 @@ pub fn clean_fighter_name(name: &str, keywords: &DetectionKeywords) -> Option<St
 }
 
 /// Removes the holes a stripped badge leaves behind: empty brackets,
-/// doubled separators, and separators at the ends.
+/// separator runs, and separators at the ends. A run of slashes collapses to
+/// ` // `, the channel delimiter the team cleaning cuts at; collapsing it to a
+/// single `/` would keep the channel in the team name. Other runs keep their
+/// first separator.
 fn feed_badge_cleanup(text: &str) -> String {
     static EMPTY_BRACKETS: OnceLock<Option<Regex>> = OnceLock::new();
+    static SLASH_RUN: OnceLock<Option<Regex>> = OnceLock::new();
     static DEBRIS: OnceLock<Option<Regex>> = OnceLock::new();
     let text = sub(&EMPTY_BRACKETS, r"[\(\[]\s*[\)\]]", text, " ");
-    let text = sub(&DEBRIS, r"(\s*[-|:;/•·–—])(?:\s*[-|:;/•·–—])+\s*", &text, "$1 ");
+    let text = sub(&SLASH_RUN, r"\s*(?:/\s*){2,}", &text, " // ");
+    let text = sub(&DEBRIS, r"(\s*[-|:;•·–—])(?:\s*[-|:;/•·–—])+\s*", &text, "$1 ");
     let text = text.trim().trim_matches(|c: char| c.is_whitespace() || "-|:;/_•·–—".contains(c));
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1415,6 +1420,9 @@ pub fn detect_and_strip_feed_hint(
 ) -> (String, Option<FeedSide>) {
     for (terms, side) in [(home_terms, FeedSide::Home), (away_terms, FeedSide::Away)] {
         for term in terms {
+            // The text is normalized before this runs, accents included, so the
+            // configured term goes through the same normalization as the names.
+            let term = normalizer::translate_cities(term.trim());
             let term = term.trim();
             if term.is_empty() {
                 continue;

@@ -15,6 +15,7 @@
 //! | `matchcache:<input>` | the matcher cache of one input |
 //! | `matchcache:meta:inputs` | the inputs that hold a cache, for a sweep |
 //! | `matchcache:meta:settings` | the settings fingerprint the caches were written under |
+//! | `matchcache:meta:feed-terms` | the feed badge terms fingerprint the caches were written under |
 //! | `matchcache:meta:epoch` | the invalidation epoch, advanced when matches and failures are dropped |
 //!
 //! A `playlist.loaded` batch loads its input's cache, matches and saves it, so
@@ -34,6 +35,7 @@ use crate::matching::matcher::StreamMatchCache;
 
 const INPUTS_KEY: &str = "matchcache:meta:inputs";
 const SETTINGS_KEY: &str = "matchcache:meta:settings";
+const FEED_TERMS_KEY: &str = "matchcache:meta:feed-terms";
 const EPOCH_KEY: &str = "matchcache:meta:epoch";
 
 /// The KV key of an input's matcher cache.
@@ -158,11 +160,13 @@ pub fn clear_unpinned(input: &str) -> Result<usize, String> {
 /// Drops every non-pinned entry (matches and failures) of every input, leaving
 /// user corrections. A batch that loaded its cache before this call loses its
 /// unpinned entries when it saves.
-pub fn clear_all_unpinned() -> Result<usize, String> {
+pub fn clear_all_unpinned() -> Result<usize, String> { clear_unpinned_of(&inputs()) }
+
+fn clear_unpinned_of(inputs: &[String]) -> Result<usize, String> {
     advance_epoch()?;
     let mut cleared = 0usize;
-    for input in inputs() {
-        cleared += clear_unpinned(&input)?;
+    for input in inputs {
+        cleared += clear_unpinned(input)?;
     }
     Ok(cleared)
 }
@@ -179,6 +183,21 @@ pub fn invalidate_on_settings_change(fingerprint: &str) -> Result<bool, String> 
     }
     clear_all_failed()?;
     chunk::store(SETTINGS_KEY, &fingerprint.to_string())?;
+    Ok(true)
+}
+
+/// Drops every non-pinned entry when `fingerprint` differs from the feed terms
+/// the caches were written under; `Ok(true)` when they were cleared. Successful
+/// matches were scored with the old terms, so they do not survive a terms change.
+pub fn invalidate_on_feed_terms_change(fingerprint: &str) -> Result<bool, String> {
+    let stored = chunk::load::<String>(FEED_TERMS_KEY)?;
+    if stored.as_deref() == Some(fingerprint) {
+        return Ok(false);
+    }
+    // An unreadable list of inputs must not pass for an empty one: their caches would keep the old terms.
+    let inputs = chunk::load::<Vec<String>>(INPUTS_KEY)?.unwrap_or_default();
+    clear_unpinned_of(&inputs)?;
+    chunk::store(FEED_TERMS_KEY, &fingerprint.to_string())?;
     Ok(true)
 }
 
@@ -349,6 +368,35 @@ mod tests {
         for input in ["Provider A", "Provider B"] {
             assert!(load(input).expect("the cache reads").is_empty(), "the failure of `{input}` is gone");
         }
+    }
+
+    #[test]
+    fn a_feed_terms_change_clears_successful_matches_and_keeps_user_pins() {
+        mock::reset();
+        mock::set_now(9_000);
+        let ev = event();
+        let mut cache = StreamMatchCache::new();
+        cache.set_match("fp-match", &ev, "nfl", MatchMethod::Fuzzy, 1);
+        cache.set_failed("fp-fail", crate::matching::result::FailedReason::Team1NotFound, None, 1, "schedule-1");
+        cache.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &cache).expect("the mock store accepts it");
+
+        assert!(invalidate_on_feed_terms_change("terms-1").expect("the first terms invalidate"));
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1, "only the user pin survives");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"));
+
+        let mut again = load("Provider A").expect("the cache reads");
+        again.set_match("fp-match", &ev, "nfl", MatchMethod::Fuzzy, 2);
+        save("Provider A", &again).expect("the mock store accepts it");
+        assert!(!invalidate_on_feed_terms_change("terms-1").expect("unchanged terms are quiet"));
+        assert!(load("Provider A").expect("the cache reads").get("fp-match").is_some());
+
+        assert!(invalidate_on_feed_terms_change("terms-2").expect("changed terms invalidate"));
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("fp-match"), None, "the successful match is gone");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"));
     }
 
     #[test]

@@ -495,6 +495,7 @@ fn redirect_signing_options(
                     name="redirect_signing_ttl_secs"
                     field_id={Some(crate::app::components::dto_field_id(&state.form, "redirect_signing_ttl_secs"))}
                     value={i64::try_from(signing.ttl_secs).unwrap_or(i64::MAX)}
+                    min_i64={Some(0)}
                     on_change={Callback::from(move |value: Option<i64>| {
                         let ttl = value.and_then(|value| u64::try_from(value).ok());
                         if let (Some(ttl), Some(mut signing)) = (ttl, state_ttl.form.redirect_signing.clone()) {
