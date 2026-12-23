@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Fixed: a broken mapping file no longer locks the Web UI. It loads without mappings, and **Settings > Mappings**
-  shows the error of the file at once.
+- Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
+  **Settings > Mappings** shows the error of a mapping file at once.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
   its last download. With `A-IM: item-delta` and the tag in `If-None-Match` the server answers `226 IM Used` with only
   the added, changed and removed items and the new order, `304` when nothing changed, or the full list when a delta makes
@@ -13,6 +13,9 @@
   its planned input is full, and an MPEG-TS recording switches to the next member when its source ends, stalls or is
   too slow, instead of ending early. Limits for recordings and maintenance apply to every member. See
   [Failover Groups](docs/src/configuration/failover-groups.md#recordings).
+- Fixed: saving the sources in the Web UI while `source.yml` still had inline templates replaced `template.yml` with
+  only those templates. The templates of the file now stay, and `${env:VAR}` references are no longer written out as
+  their values.
 - Fixed: a recording whose input was removed from the configuration went out over the global proxy route. It now fails
   with a clear message instead.
 - Fixed: a recording of a channel that was fetched through an alias now uses the proxy and the settings of the input
