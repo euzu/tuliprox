@@ -49,7 +49,11 @@ impl SlowProvider {
                         request.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
                     log.lock().unwrap().push((path.clone(), "start", Instant::now()));
                     tokio::time::sleep(Duration::from_millis(delays.get(&path).copied().unwrap_or(0))).await;
-                    let body = format!("#EXTM3U\n#EXTINF:-1,Channel {path}\nhttp://stream.example{path}\n");
+                    let body = if std::path::Path::new(&path).extension().is_some_and(|extension| extension == "xml") {
+                        format!("<tv><channel id=\"{path}\"><display-name>{path}</display-name></channel></tv>")
+                    } else {
+                        format!("#EXTM3U\n#EXTINF:-1,Channel {path}\nhttp://stream.example{path}\n")
+                    };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: audio/x-mpegurl\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -70,6 +74,10 @@ impl SlowProvider {
         let first = log.iter().filter(|entry| entry.0 == path && entry.1 == "start").map(|entry| entry.2).min()?;
         let last = log.iter().filter(|entry| entry.0 == path && entry.1 == "end").map(|entry| entry.2).max()?;
         Some((first, last))
+    }
+
+    fn requests(&self, path: &str) -> usize {
+        self.log.lock().unwrap().iter().filter(|entry| entry.0 == path && entry.1 == "start").count()
     }
 
     fn overlap(&self, first: &str, second: &str) -> bool {
@@ -227,6 +235,99 @@ async fn updates_run_one_at_a_time_while_process_parallel_is_off() {
 
     assert!(jobs.iter().all(|job| job.state == JobState::Succeeded), "{jobs:?}");
     assert!(!provider.overlap("/a.m3u", "/b.m3u"), "process_parallel off: strictly sequential");
+}
+
+/// `input` with one EPG source called `guide-<input>` at `/<input>.xml`.
+fn with_guide(input: &ConfigInput, provider: &SlowProvider) -> Arc<ConfigInput> {
+    use shared::utils::Internable;
+    let mut input = input.clone();
+    input.epg = Some(tuliprox_core::model::EpgConfig {
+        sources: vec![tuliprox_core::model::EpgSource {
+            name: Some(format!("guide-{}", input.name).intern()),
+            source_type: tuliprox_core::model::EpgSourceType::Xmltv,
+            url: provider.url(&format!("/{}.xml", input.name)),
+            priority: 0,
+            logo_override: false,
+            channel_id: None,
+            channel_title: None,
+            match_names: Vec::new(),
+            ics: None,
+            cache_duration_seconds: None,
+        }],
+        configured_sources: None,
+        smart_match: None,
+    });
+    Arc::new(input)
+}
+
+fn epg_job(sources: &SourcesConfig, targets: Option<&[&str]>, guides: Option<&[&str]>) -> PlaylistUpdateJob {
+    let names = |names: Option<&[&str]>| names.map(|names| names.iter().map(ToString::to_string).collect());
+    let mut job = PlaylistUpdateJob::new(Arc::new(sources.validate_targets(None).expect("targets")));
+    job.resolve_on_start = Some(ScheduleTargets(names(targets)));
+    job.epg_refresh = Some(EpgRefresh { sources: names(guides) });
+    job
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_epg_update_downloads_the_named_guide_and_no_playlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = SlowProvider::start(&[]).await;
+    let inputs = ["a", "b"].map(|name| {
+        let id = if name == "a" { 1 } else { 2 };
+        with_guide(&input(id, name, provider.url(&format!("/{name}.m3u")), None), &provider)
+    });
+    let sources = sources(&inputs, dir.path());
+    let (_state, queue) =
+        create_test_app_state_with_playlist_lane(config(dir.path(), true, false), sources.clone()).await;
+    let first = run_together(&queue, &sources, &inputs).await;
+    assert!(first.iter().all(|job| job.state == JobState::Succeeded), "{first:?}");
+    let playlist = std::fs::read_to_string(dir.path().join("t-a.m3u")).expect("published playlist");
+
+    let id = queue.submit(api(), epg_job(&sources, None, Some(&["guide-a"]))).expect("accepted").id;
+    let job = finished(&queue, &id).await;
+
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    assert_eq!((provider.requests("/a.xml"), provider.requests("/b.xml")), (2, 1), "only the named guide");
+    assert_eq!((provider.requests("/a.m3u"), provider.requests("/b.m3u")), (1, 1), "no provider is asked");
+    assert_eq!(std::fs::read_to_string(dir.path().join("t-a.m3u")).expect("playlist"), playlist);
+}
+
+#[test]
+fn an_epg_update_reaches_only_the_targets_that_use_its_guides() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = SlowProvider { base: "http://127.0.0.1:1".to_string(), log: Arc::default() };
+    let inputs = [
+        with_guide(&input(1, "a", provider.url("/a.m3u"), None), &provider),
+        with_guide(&input(2, "b", provider.url("/b.m3u"), None), &provider),
+        input(3, "c", provider.url("/c.m3u"), None),
+    ];
+    let sources = sources(&inputs, dir.path());
+    let names = |job: &PlaylistUpdateJob| scheduled_targets(&sources, job).expect("schedule").0;
+
+    assert_eq!(names(&epg_job(&sources, None, None)), None, "every guide concerns every target");
+    assert_eq!(names(&epg_job(&sources, None, Some(&["guide-a"]))), Some(vec!["t-a".to_string()]));
+    assert_eq!(
+        names(&epg_job(&sources, Some(&["T-B", "t-c"]), Some(&["guide-a", "guide-b"]))),
+        Some(vec!["t-b".into()])
+    );
+    assert_eq!(names(&epg_job(&sources, None, Some(&["gone"]))), Some(Vec::new()));
+
+    let forced = sources.validate_targets(None).expect("targets");
+    let unused = epg_job(&sources, None, Some(&["gone"]));
+    assert!(resolve_targets(&sources, &forced, &unused).is_err(), "a run without a target would do nothing");
+}
+
+#[test]
+fn queued_epg_updates_merge_only_when_they_name_the_same_guides() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = sources(&[input(1, "a", "http://127.0.0.1:1/a.m3u".to_string(), None)], dir.path());
+    let key = |guides: Option<&[&str]>| job_dedupe_key(&epg_job(&sources, None, guides));
+    let mut playlist = epg_job(&sources, None, None);
+    playlist.epg_refresh = None;
+
+    assert_eq!(key(Some(&["x"])), key(Some(&["x"])));
+    assert_ne!(key(Some(&["x"])), key(Some(&["y"])));
+    assert_ne!(key(None), job_dedupe_key(&playlist), "an EPG update never stands in for a playlist update");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

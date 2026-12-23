@@ -150,6 +150,8 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     let own_artifact = ctx.epg_downloads.lock().await.get(&download_key).cloned();
     let cached_artifact = match own_artifact {
         Some(artifact) => Some(artifact),
+        // A guide refresh wants the current guide, not the one another run fetched a minute ago.
+        None if ctx.epg_refresh.is_some() => None,
         None => RecentEpgDownloads::shared().lock().await.get(&download_key),
     };
 
@@ -1613,6 +1615,82 @@ mod tests {
         assert_eq!(server.request_count(), 2, "Input C reuses immutable alpha artifact");
         assert_eq!(bytes_c, body_a.as_bytes(), "Input C must receive content A");
         assert_ne!(bytes_c, body_b.as_bytes(), "Input C must never receive content B");
+    }
+
+    /// An input with the EPG sources `sport` and `news` whose files are fresh for an hour.
+    fn input_with_two_named_guides(base_url: &str) -> ConfigInput {
+        let mut input = xmltv_input("tv", &format!("{base_url}/sport.xml"));
+        input.cache_duration_seconds = 3600;
+        let epg = input.epg.as_mut().expect("epg");
+        epg.sources.push(source(EpgSourceType::Xmltv, &format!("{base_url}/news.xml"), None));
+        for (source, name) in epg.sources.iter_mut().zip(["sport", "news"]) {
+            source.name = Some(name.intern());
+        }
+        input
+    }
+
+    async fn stored_guides(input: &ConfigInput, storage_dir: &str) -> Vec<String> {
+        let mut bodies = Vec::new();
+        for source in &input.epg.as_ref().expect("epg").sources {
+            let path = stored_epg_file(source, input, storage_dir).await.expect("stored guide");
+            bodies.push(tokio::fs::read_to_string(path).await.expect("read guide"));
+        }
+        bodies
+    }
+
+    fn refresh_of(names: Option<&[&str]>) -> Option<std::sync::Arc<crate::processor::EpgRefresh>> {
+        let sources = names.map(|names| names.iter().map(ToString::to_string).collect());
+        Some(std::sync::Arc::new(crate::processor::EpgRefresh { sources }))
+    }
+
+    #[tokio::test]
+    async fn a_guide_refresh_downloads_only_the_named_source_and_ignores_its_cache() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let responses = ["sport-1", "news-1", "sport-2"].map(|id| MockEpgResponse::ok(xmltv_body(id))).into();
+        let server = RecordingEpgServer::start_with_responses(responses, xmltv_body("unexpected")).await;
+        let input = input_with_two_named_guides(&server.base_url);
+
+        let (_, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let (_, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(server.request_count(), 2, "a normal run is answered by the cache");
+
+        let mut refresh = test_epg_context(dir.path());
+        refresh.epg_refresh = refresh_of(Some(&["sport"]));
+        let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(server.request_count(), 3, "only the named source is downloaded");
+        assert_eq!(guide.expect("guide").get_epg_sources().len(), 2, "the other source is read from its file");
+        assert_eq!(stored_guides(&input, &storage_dir).await, [xmltv_body("sport-2"), xmltv_body("news-1")]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_guide_refresh_keeps_the_stored_guide() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let mut responses: Vec<_> = ["sport-1", "news-1"].map(|id| MockEpgResponse::ok(xmltv_body(id))).into();
+        responses.extend((0..4).map(|_| MockEpgResponse::error("404 Not Found")));
+        let server = RecordingEpgServer::start_with_responses(responses, String::new()).await;
+        let mut input = input_with_two_named_guides(&server.base_url);
+        let (_, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let mut refresh = test_epg_context(dir.path());
+        refresh.epg_refresh = refresh_of(None);
+        let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
+
+        assert_eq!(errors.len(), 2, "both downloads are reported: {errors:?}");
+        assert_eq!(guide.expect("guide").get_epg_sources().len(), 2);
+        assert_eq!(stored_guides(&input, &storage_dir).await, [xmltv_body("sport-1"), xmltv_body("news-1")]);
+
+        // Without a stored file the source is simply missing.
+        input.name = "other".intern();
+        let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
+        assert_eq!(errors.len(), 2);
+        assert!(guide.is_none_or(|guide| guide.get_epg_sources().is_empty()));
     }
 
     #[test]
