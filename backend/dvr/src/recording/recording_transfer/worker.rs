@@ -306,11 +306,6 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     vec![Arc::clone(&input_name)]
                                 };
                                 loop {
-                                    if inputs.is_empty() {
-                                        break ProviderAcquireResult::InputRemoved(format!(
-                                            "Recording input {input_name} is not configured"
-                                        ));
-                                    }
                                     if let Some(stopped) = acquire_result_for_control(*control_signal.read().await) {
                                         break stopped;
                                     }
