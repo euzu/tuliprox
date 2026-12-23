@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed: mapping scripts count only the values of a split result toward the 1 MiB text limit, and a limit failure
+  inside `for_each` or a block is reported instead of silently dropped.
+- Fixed: saving users keeps `${env:VAR}` references of a changed rule when another rule is added or removed, and
+  entries with the same value keep their own spelling and position.
+- Fixed: a policy-only edit (for example `proxy_by_network`) that lands while users move between `api-proxy.yml` and
+  the user database is no longer overwritten with the older state.
+- Fixed: a `proxy_by_network` rule with an IPv4-mapped network such as `::ffff:192.168.0.0/112` now matches IPv4
+  clients.
+- Fixed: when the stored MusicBrainz facts cannot be read, the music index keeps the previous index (with a warning)
+  instead of rebuilding albums without year, genre and cover.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
