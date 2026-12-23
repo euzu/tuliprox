@@ -16,7 +16,9 @@ use crate::{
     cache, leagues, logos,
     model::{Event, Team},
     pipeline::update,
-    providers::{espn, hockeytech, jolpica, mlbstats, nascar, openligadb, squiggle, thesportsdb, ProviderKind},
+    providers::{
+        bellmedia, espn, hockeytech, jolpica, mlbstats, nascar, openligadb, squiggle, thesportsdb, ProviderKind,
+    },
     state::registry,
     stats::{self, StatsConfig, TeamRef},
     team::{self, TeamCatalog},
@@ -184,6 +186,15 @@ fn fetch_event_card(
     Ok(espn::parse_scoreboard(&payload, code, &route.sport, day, tz))
 }
 
+/// One memoized range fetch of a run, keyed by league and season.
+type SeasonMemo = BTreeMap<(String, i32), Option<Vec<Event>>>;
+
+/// One fetched range, with the error split into a wait end and the error.
+type RangeFetch<E> = Result<Vec<Event>, (Option<i64>, E)>;
+
+/// One fetched team list, with the error split the same way.
+type TeamListFetch<E> = Result<Vec<Team>, (Option<i64>, E)>;
+
 /// What one team refresh did.
 #[derive(Default)]
 struct TeamRefresh {
@@ -202,6 +213,8 @@ struct TeamRefresh {
     hockeytech_backoff: Option<i64>,
     /// The end of the wait Squiggle answered, when the step met one.
     squiggle_backoff: Option<i64>,
+    /// The end of the wait Bell Media answered, when the step met one.
+    bellmedia_backoff: Option<i64>,
 }
 
 /// Fetches and caches every missing league day and every configured team's
@@ -234,6 +247,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let hockeytech = hockeytech::Provider::new(settings.hockeytech_base_url());
     let nascar = nascar::Provider::new(settings.nascar_base_url());
     let squiggle = squiggle::Provider::new(settings.squiggle_base_url());
+    let bellmedia = bellmedia::Provider::new(settings.bellmedia_base_url());
     let days_ahead = i64::from(settings.days_ahead());
     let deadline = run_deadline(started);
 
@@ -250,6 +264,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let mut hockeytech_backoff_until: Option<i64> = None;
     let mut nascar_backoff_until: Option<i64> = None;
     let mut squiggle_backoff_until: Option<i64> = None;
+    let mut bellmedia_backoff_until: Option<i64> = None;
     let mut in_run_seasons: BTreeMap<(String, i32), Option<Vec<Event>>> = BTreeMap::new();
     let window = RefreshWindow {
         today,
@@ -271,7 +286,8 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
                 | ProviderKind::MlbStats
                 | ProviderKind::HockeyTech
                 | ProviderKind::Nascar
-                | ProviderKind::Squiggle,
+                | ProviderKind::Squiggle
+                | ProviderKind::BellMedia,
             ) => {
                 // Leagues of other providers are refreshed by their own path.
                 debug!("skipping `{code}` in the ESPN refresh path");
@@ -461,51 +477,71 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         if ProviderKind::of(code) != Some(ProviderKind::HockeyTech) {
             continue;
         }
-        let stale_days = collect_stale_days(code, today, days_ahead, &mut skipped);
-        if stale_days.is_empty() {
+        let step = refresh_range_window_league(
+            "hockeytech",
+            code,
+            today,
+            days_ahead,
+            &tz,
+            deadline,
+            &|league| hockeytech.season(league).map_err(|err| (err.backoff_until(), err)),
+            &|league| format!("{league} season"),
+            Some(&mut in_run_seasons),
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+            &mut skipped,
+        );
+        match step {
+            RangeStep::Next => {}
+            RangeStep::Deadline => {
+                stopped_early = true;
+                break 'hockeytech;
+            }
+            RangeStep::Backoff(until) => {
+                hockeytech_backoff_until = Some(until);
+                break 'hockeytech;
+            }
+        }
+    }
+
+    // Bell Media groups by the North American day, which can be a day off the
+    // local one, so the range is a day wider than the days that are stored.
+    let bellmedia_from = time::shift(today, -3).unwrap_or(today);
+    let bellmedia_to = time::shift(today, days_ahead.saturating_add(2)).unwrap_or(today);
+    'bellmedia: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::BellMedia) {
             continue;
         }
-        if clock::now_unix() >= deadline {
-            stopped_early = true;
-            break 'hockeytech;
-        }
-        let events = match hockeytech.season(code) {
-            Ok(events) => events,
-            Err(err) => {
-                if let Some(until) = err.backoff_until() {
-                    info!("hockeytech asked to slow down; the run fetches nothing before {until}");
-                    hockeytech_backoff_until = Some(until);
-                    break 'hockeytech;
-                }
-                warn!("could not fetch {code} season: {err}");
-                in_run_seasons.insert((code.clone(), 0), None);
-                failures.push(format!("{code} season"));
-                continue;
+        let step = refresh_range_window_league(
+            "bellmedia",
+            code,
+            today,
+            days_ahead,
+            &tz,
+            deadline,
+            &|league| {
+                bellmedia
+                    .events_between(league, bellmedia_from, bellmedia_to, deadline)
+                    .map_err(|err| (err.backoff_until(), err))
+            },
+            &|league| format!("{league} {bellmedia_from}..{bellmedia_to}"),
+            None,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+            &mut skipped,
+        );
+        match step {
+            RangeStep::Next => {}
+            RangeStep::Deadline => {
+                stopped_early = true;
+                break 'bellmedia;
             }
-        };
-        let stale_keys: BTreeSet<i64> = stale_days.iter().map(|&(_, day, _)| day).collect();
-        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
-        for event in &events {
-            if let Some(local_date) = time::local_date(&tz, event.start_unix) {
-                let day = time::key_of(local_date);
-                if stale_keys.contains(&day) {
-                    buckets.entry(day).or_default().push(event.clone());
-                }
+            RangeStep::Backoff(until) => {
+                bellmedia_backoff_until = Some(until);
+                break 'bellmedia;
             }
-        }
-        in_run_seasons.insert((code.clone(), 0), Some(events));
-        for (offset, day, _) in &stale_days {
-            let day_events = buckets.remove(day).unwrap_or_default();
-            store_day_cached(
-                code,
-                *offset,
-                *day,
-                &day_events,
-                cache::all_final(&day_events),
-                &mut refreshed,
-                &mut stored_events,
-                &mut failures,
-            );
         }
     }
 
@@ -618,8 +654,8 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     }
 
     // A wait stops only the provider that asked for it: ESPN, OpenLigaDB,
-    // Jolpica-F1, TheSportsDB, MLB Stats, HockeyTech and Squiggle keep
-    // independent gates, and steps that need no provider still run.
+    // Jolpica-F1, TheSportsDB, MLB Stats, HockeyTech, Squiggle and Bell Media
+    // keep independent gates, and steps that need no provider still run.
     let mut teams = TeamRefresh::default();
     if !team_configs.is_empty() {
         if espn_backoff_until.is_none() {
@@ -663,6 +699,9 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
                 &mut teams,
             );
         }
+        if !teams.stopped && bellmedia_backoff_until.is_none() {
+            refresh_bellmedia_teams(&bellmedia, window, &team_configs, deadline, &mut failures, &mut teams);
+        }
     }
     refreshed += tsdb_days.refreshed;
     skipped += tsdb_days.skipped;
@@ -674,6 +713,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     mlbstats_backoff_until = mlbstats_backoff_until.or(teams.mlbstats_backoff);
     hockeytech_backoff_until = hockeytech_backoff_until.or(teams.hockeytech_backoff);
     squiggle_backoff_until = squiggle_backoff_until.or(teams.squiggle_backoff);
+    bellmedia_backoff_until = bellmedia_backoff_until.or(teams.bellmedia_backoff);
 
     let records = if espn_backoff_until.is_none() {
         refresh_stats(&provider, &codes, &team_configs, today, days_ahead, started, &StatsConfig::default())
@@ -718,6 +758,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         ("hockeytech", hockeytech_backoff_until),
         ("nascar", nascar_backoff_until),
         ("squiggle", squiggle_backoff_until),
+        ("bellmedia", bellmedia_backoff_until),
     ] {
         if let Some(until) = until {
             let at = time::iso8601(until).unwrap_or_else(|| until.to_string());
@@ -734,7 +775,8 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         || mlbstats_backoff_until.is_some()
         || hockeytech_backoff_until.is_some()
         || nascar_backoff_until.is_some()
-        || squiggle_backoff_until.is_some();
+        || squiggle_backoff_until.is_some()
+        || bellmedia_backoff_until.is_some();
     if !any_backoff && refreshed == 0 && teams.schedules == 0 && teams.lists == 0 && !failures.is_empty() {
         return Err(report);
     }
@@ -1053,37 +1095,45 @@ fn refresh_espn_teams(
     }
 }
 
-fn refresh_openligadb_teams(
-    openligadb: &openligadb::Provider,
-    today: chrono::NaiveDate,
+/// The team refresh of a provider whose team schedules derive from one
+/// memoized range fetch per league: the team list resolves the configured
+/// team, then the fetch (a season, or a date range keyed with season 0)
+/// filters down to its games. `subject` names the fetch in the warning.
+/// Returns the end of a wait that stopped the step, when one did.
+#[allow(clippy::too_many_arguments)]
+fn refresh_season_teams<E: std::fmt::Display>(
+    kind: ProviderKind,
+    label: &str,
     configs: &[crate::team::TeamSettings],
     deadline: i64,
-    in_run_seasons: &mut BTreeMap<(String, i32), Option<Vec<Event>>>,
+    in_run_seasons: &mut SeasonMemo,
     failures: &mut Vec<String>,
     out: &mut TeamRefresh,
-) {
-    let season = openligadb::season_for_date(today);
+    season_of: &dyn Fn(&str) -> i32,
+    teams: &dyn Fn(&str) -> TeamListFetch<E>,
+    fetch: &dyn Fn(&str, i32) -> RangeFetch<E>,
+    subject: &dyn Fn(&str, i32) -> String,
+) -> Option<i64> {
+    let mut backoff: Option<i64> = None;
     let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
     for config in configs {
         let league = config.league.as_str();
-        if ProviderKind::of(league) != Some(ProviderKind::OpenLigaDb) {
+        if ProviderKind::of(league) != Some(kind) {
             continue;
         }
-        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
-            openligadb.teams(league, season).map_err(|err| (err.backoff_until(), err))
-        }) {
+        match ensure_team_list(league, &mut lists, deadline, failures, out, || teams(league)) {
             TeamListStep::Ready => {}
-            TeamListStep::Stopped => return,
+            TeamListStep::Stopped => return backoff,
             TeamListStep::Backoff(until) => {
-                stop_at_backoff("openligadb", Some(until), "the team refresh", &mut out.openligadb_backoff);
-                return;
+                stop_at_backoff(label, Some(until), "the team refresh", &mut backoff);
+                return backoff;
             }
         }
     }
 
     for config in configs {
         let league = config.league.as_str();
-        if ProviderKind::of(league) != Some(ProviderKind::OpenLigaDb) {
+        if ProviderKind::of(league) != Some(kind) {
             continue;
         }
         let list = lists.get(league).map_or(&[][..], Vec::as_slice);
@@ -1093,26 +1143,22 @@ fn refresh_openligadb_teams(
         if cache::is_team_schedule_fresh(league, &provider_id) {
             continue;
         }
+        let season = season_of(league);
         let key = (league.to_string(), season);
         if !in_run_seasons.contains_key(&key) {
             if clock::now_unix() >= deadline {
                 out.stopped = true;
-                return;
+                return backoff;
             }
-            match openligadb.season(league, season, clock::now_unix()) {
+            match fetch(league, season) {
                 Ok(events) => {
                     in_run_seasons.insert(key.clone(), Some(events));
                 }
-                Err(err) => {
-                    if stop_at_backoff(
-                        "openligadb",
-                        err.backoff_until(),
-                        "the team refresh",
-                        &mut out.openligadb_backoff,
-                    ) {
-                        return;
+                Err((until, err)) => {
+                    if stop_at_backoff(label, until, "the team refresh", &mut backoff) {
+                        return backoff;
                     }
-                    warn!("could not fetch `{league}` season {season} for team `{provider_id}`: {err}");
+                    warn!("could not fetch {} for team `{provider_id}`: {err}", subject(league, season));
                     in_run_seasons.insert(key, None);
                     failures.push(format!("{league} {provider_id}"));
                     continue;
@@ -1129,6 +1175,37 @@ fn refresh_openligadb_teams(
             .cloned()
             .collect();
         store_team_schedule_cached(league, &provider_id, &team_events, failures, out);
+    }
+    backoff
+}
+
+fn refresh_openligadb_teams(
+    openligadb: &openligadb::Provider,
+    today: chrono::NaiveDate,
+    configs: &[crate::team::TeamSettings],
+    deadline: i64,
+    in_run_seasons: &mut BTreeMap<(String, i32), Option<Vec<Event>>>,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    let season = openligadb::season_for_date(today);
+    let backoff = refresh_season_teams(
+        ProviderKind::OpenLigaDb,
+        "openligadb",
+        configs,
+        deadline,
+        in_run_seasons,
+        failures,
+        out,
+        &|_| season,
+        &|league| openligadb.teams(league, season).map_err(|err| (err.backoff_until(), err)),
+        &|league, season| {
+            openligadb.season(league, season, clock::now_unix()).map_err(|err| (err.backoff_until(), err))
+        },
+        &|league, season| format!("`{league}` season {season}"),
+    );
+    if backoff.is_some() {
+        out.openligadb_backoff = backoff;
     }
 }
 
@@ -1199,73 +1276,22 @@ fn refresh_hockeytech_teams(
     failures: &mut Vec<String>,
     out: &mut TeamRefresh,
 ) {
-    let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
-    for config in configs {
-        let league = config.league.as_str();
-        if ProviderKind::of(league) != Some(ProviderKind::HockeyTech) {
-            continue;
-        }
-        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
-            provider.teams(league).map_err(|err| (err.backoff_until(), err))
-        }) {
-            TeamListStep::Ready => {}
-            TeamListStep::Stopped => return,
-            TeamListStep::Backoff(until) => {
-                stop_at_backoff("hockeytech", Some(until), "the team refresh", &mut out.hockeytech_backoff);
-                return;
-            }
-        }
-    }
-
-    for config in configs {
-        let league = config.league.as_str();
-        if ProviderKind::of(league) != Some(ProviderKind::HockeyTech) {
-            continue;
-        }
-        let list = lists.get(league).map_or(&[][..], Vec::as_slice);
-        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
-            continue;
-        };
-        if cache::is_team_schedule_fresh(league, &provider_id) {
-            continue;
-        }
-        // The schedule view carries no season, so the run memo keys it with 0.
-        let key = (league.to_string(), 0);
-        if !in_run_seasons.contains_key(&key) {
-            if clock::now_unix() >= deadline {
-                out.stopped = true;
-                return;
-            }
-            match provider.season(league) {
-                Ok(events) => {
-                    in_run_seasons.insert(key.clone(), Some(events));
-                }
-                Err(err) => {
-                    if stop_at_backoff(
-                        "hockeytech",
-                        err.backoff_until(),
-                        "the team refresh",
-                        &mut out.hockeytech_backoff,
-                    ) {
-                        return;
-                    }
-                    warn!("could not fetch `{league}` season for team `{provider_id}`: {err}");
-                    in_run_seasons.insert(key, None);
-                    failures.push(format!("{league} {provider_id}"));
-                    continue;
-                }
-            }
-        }
-        let Some(Some(season_events)) = in_run_seasons.get(&key) else {
-            failures.push(format!("{league} {provider_id}"));
-            continue;
-        };
-        let team_events: Vec<Event> = season_events
-            .iter()
-            .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
-            .cloned()
-            .collect();
-        store_team_schedule_cached(league, &provider_id, &team_events, failures, out);
+    // The schedule view carries no season, so the run memo keys it with 0.
+    let backoff = refresh_season_teams(
+        ProviderKind::HockeyTech,
+        "hockeytech",
+        configs,
+        deadline,
+        in_run_seasons,
+        failures,
+        out,
+        &|_| 0,
+        &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| provider.season(league).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| format!("`{league}` season"),
+    );
+    if backoff.is_some() {
+        out.hockeytech_backoff = backoff;
     }
 }
 
@@ -1279,67 +1305,53 @@ fn refresh_squiggle_teams(
     out: &mut TeamRefresh,
 ) {
     let season = squiggle::season_for_date(today);
-    let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
-    for config in configs {
-        let league = config.league.as_str();
-        if ProviderKind::of(league) != Some(ProviderKind::Squiggle) {
-            continue;
-        }
-        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
-            provider.teams(league).map_err(|err| (err.backoff_until(), err))
-        }) {
-            TeamListStep::Ready => {}
-            TeamListStep::Stopped => return,
-            TeamListStep::Backoff(until) => {
-                stop_at_backoff("squiggle", Some(until), "the team refresh", &mut out.squiggle_backoff);
-                return;
-            }
-        }
+    let backoff = refresh_season_teams(
+        ProviderKind::Squiggle,
+        "squiggle",
+        configs,
+        deadline,
+        in_run_seasons,
+        failures,
+        out,
+        &|_| season,
+        &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
+        &|league, season| provider.season(league, season).map_err(|err| (err.backoff_until(), err)),
+        &|league, season| format!("`{league}` season {season}"),
+    );
+    if backoff.is_some() {
+        out.squiggle_backoff = backoff;
     }
+}
 
-    for config in configs {
-        let league = config.league.as_str();
-        if ProviderKind::of(league) != Some(ProviderKind::Squiggle) {
-            continue;
-        }
-        let list = lists.get(league).map_or(&[][..], Vec::as_slice);
-        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
-            continue;
-        };
-        if cache::is_team_schedule_fresh(league, &provider_id) {
-            continue;
-        }
-        let key = (league.to_string(), season);
-        if !in_run_seasons.contains_key(&key) {
-            if clock::now_unix() >= deadline {
-                out.stopped = true;
-                return;
-            }
-            match provider.season(league, season) {
-                Ok(events) => {
-                    in_run_seasons.insert(key.clone(), Some(events));
-                }
-                Err(err) => {
-                    if stop_at_backoff("squiggle", err.backoff_until(), "the team refresh", &mut out.squiggle_backoff) {
-                        return;
-                    }
-                    warn!("could not fetch `{league}` season {season} for team `{provider_id}`: {err}");
-                    in_run_seasons.insert(key, None);
-                    failures.push(format!("{league} {provider_id}"));
-                    continue;
-                }
-            }
-        }
-        let Some(Some(season_events)) = in_run_seasons.get(&key) else {
-            failures.push(format!("{league} {provider_id}"));
-            continue;
-        };
-        let team_events: Vec<Event> = season_events
-            .iter()
-            .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
-            .cloned()
-            .collect();
-        store_team_schedule_cached(league, &provider_id, &team_events, failures, out);
+fn refresh_bellmedia_teams(
+    provider: &bellmedia::Provider,
+    window: RefreshWindow<'_>,
+    configs: &[crate::team::TeamSettings],
+    deadline: i64,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    // A week back and the configured team lookahead, as the Python team
+    // schedule reads it. The range differs from the league window fetch, so
+    // it memoizes on its own map under season 0.
+    let start = time::shift(window.today, -7).unwrap_or(window.today);
+    let end = time::shift(window.today, window.team_schedule_days_ahead).unwrap_or(window.today);
+    let mut in_run_ranges: BTreeMap<(String, i32), Option<Vec<Event>>> = BTreeMap::new();
+    let backoff = refresh_season_teams(
+        ProviderKind::BellMedia,
+        "bellmedia",
+        configs,
+        deadline,
+        &mut in_run_ranges,
+        failures,
+        out,
+        &|_| 0,
+        &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| provider.events_between(league, start, end, deadline).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| format!("`{league}` schedule {start}..{end}"),
+    );
+    if backoff.is_some() {
+        out.bellmedia_backoff = backoff;
     }
 }
 
@@ -1862,6 +1874,88 @@ fn collect_stale_season_days(
     (stale_days, needed_seasons)
 }
 
+/// What one range-window league refresh ended with.
+enum RangeStep {
+    /// The league is done; the run carries on with the next league.
+    Next,
+    /// The run budget ended before the fetch; the league loop stops.
+    Deadline,
+    /// The provider asked for a pause until the named second; the loop stops.
+    Backoff(i64),
+}
+
+/// Refreshes one league whose provider answers a whole date range at once
+/// (a season schedule, or the calendar groupings of the window): one fetch,
+/// bucketed by local day into the stale window days. `subject` names the
+/// fetch in the failure report. A range the league loop already fetched for
+/// the team step goes into `in_run_seasons` under season 0 when given.
+#[allow(clippy::too_many_arguments)]
+fn refresh_range_window_league<E: std::fmt::Display>(
+    label: &str,
+    code: &str,
+    today: chrono::NaiveDate,
+    days_ahead: i64,
+    tz: &chrono_tz::Tz,
+    deadline: i64,
+    fetch: &dyn Fn(&str) -> RangeFetch<E>,
+    subject: &dyn Fn(&str) -> String,
+    mut in_run_seasons: Option<&mut SeasonMemo>,
+    refreshed: &mut u32,
+    stored_events: &mut usize,
+    failures: &mut Vec<String>,
+    skipped: &mut u32,
+) -> RangeStep {
+    let stale_days = collect_stale_days(code, today, days_ahead, skipped);
+    if stale_days.is_empty() {
+        return RangeStep::Next;
+    }
+    if clock::now_unix() >= deadline {
+        return RangeStep::Deadline;
+    }
+    let events = match fetch(code) {
+        Ok(events) => events,
+        Err((Some(until), _)) => {
+            info!("{label} asked to slow down; the run fetches nothing before {until}");
+            return RangeStep::Backoff(until);
+        }
+        Err((None, err)) => {
+            warn!("could not fetch {}: {err}", subject(code));
+            if let Some(seasons) = in_run_seasons.as_mut() {
+                seasons.insert((code.to_string(), 0), None);
+            }
+            failures.push(subject(code));
+            return RangeStep::Next;
+        }
+    };
+    let stale_keys: BTreeSet<i64> = stale_days.iter().map(|&(_, day, _)| day).collect();
+    let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+    for event in &events {
+        if let Some(local_date) = time::local_date(tz, event.start_unix) {
+            let day = time::key_of(local_date);
+            if stale_keys.contains(&day) {
+                buckets.entry(day).or_default().push(event.clone());
+            }
+        }
+    }
+    if let Some(seasons) = in_run_seasons.as_mut() {
+        seasons.insert((code.to_string(), 0), Some(events));
+    }
+    for (offset, day, _) in &stale_days {
+        let day_events = buckets.remove(day).unwrap_or_default();
+        store_day_cached(
+            code,
+            *offset,
+            *day,
+            &day_events,
+            cache::all_final(&day_events),
+            refreshed,
+            stored_events,
+            failures,
+        );
+    }
+    RangeStep::Next
+}
+
 #[derive(Default)]
 struct JolpicaRefresh {
     refreshed: u32,
@@ -2082,7 +2176,8 @@ fn team_endpoints_in(table: &[crate::model::League], league: &str) -> TeamEndpoi
             | ProviderKind::TheSportsDb
             | ProviderKind::MlbStats
             | ProviderKind::HockeyTech
-            | ProviderKind::Squiggle,
+            | ProviderKind::Squiggle
+            | ProviderKind::BellMedia,
         ) => TeamEndpoints::OtherProvider,
         Some(ProviderKind::Jolpica | ProviderKind::Nascar) => TeamEndpoints::Absent,
         Some(ProviderKind::Espn) => match leagues::route_in(table, league) {
@@ -3565,6 +3660,170 @@ mod tests {
         assert!(report.contains("1 team schedule(s), 1 team list(s) refreshed"), "{report}");
         let schedule = cache::load_team_schedule("afl", "16").expect("team schedule is cached");
         assert_eq!(schedule.len(), 2);
+    }
+
+    #[test]
+    fn bellmedia_refresh_buckets_the_range_by_utc_day_and_skips_when_fresh() {
+        const BM_BASE: &str = "http://127.0.0.1:18995";
+        const COMPETITORS: &str = include_str!("../tests/fixtures/bellmedia_competitors.json");
+        const CALENDAR: &str = include_str!("../tests/fixtures/bellmedia_calendar.json");
+        const SCHEDULE: &str = include_str!("../tests/fixtures/bellmedia_schedule.json");
+
+        mock::reset();
+        let now = time::rfc3339_unix("2026-08-13T12:00:00Z").expect("now parses");
+        mock::set_now(now);
+        let settings = configured(&format!(
+            r#"{{"leagues":["cfl"],"days_ahead":1,"timezone":"UTC","bellmedia_base_url":"{BM_BASE}"}}"#
+        ));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/competitor/football/cfl?brand=tsn&lang=en"),
+            200,
+            COMPETITORS,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/leagueCalendar/sports/football/leagues/cfl?brand=tsn&lang=en"),
+            200,
+            CALENDAR,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!(
+                "{BM_BASE}/schedule/sports/football/leagues/cfl?brand=tsn&lang=en&grouping=11&nbDaysOrWeeksToShow=1&season=2026"
+            ),
+            200,
+            SCHEDULE,
+        );
+
+        let report = refresh(&settings).expect("bellmedia refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 4 events");
+        assert_eq!(mock::http_requests().len(), 3, "competitors, calendar and one grouping, once per run");
+        let day14 = cache::load("cfl", 20260814).expect("day 14 is cached");
+        assert_eq!(day14.len(), 2);
+        assert_eq!(day14[0].id, "bellmedia-13419712");
+        assert_eq!(cache::load("cfl", 20260815).expect("day 15 is cached")[0].id, "bellmedia-13419714");
+        assert_eq!(cache::load("cfl", 20260813), Some(Vec::new()));
+
+        let again = refresh(&settings).expect("fresh days need no fetch");
+        assert!(again.contains("5 already fresh"), "{again}");
+        assert_eq!(mock::http_requests().len(), 3, "a fresh run sends nothing");
+    }
+
+    #[test]
+    fn bellmedia_refresh_buckets_by_the_configured_timezone() {
+        const BM_BASE: &str = "http://127.0.0.1:18995";
+        const COMPETITORS: &str = include_str!("../tests/fixtures/bellmedia_competitors.json");
+        const CALENDAR: &str = include_str!("../tests/fixtures/bellmedia_calendar.json");
+        const SCHEDULE: &str = include_str!("../tests/fixtures/bellmedia_schedule.json");
+
+        mock::reset();
+        let now = time::rfc3339_unix("2026-08-13T12:00:00Z").expect("now parses");
+        mock::set_now(now);
+        let settings = configured(&format!(
+            r#"{{"leagues":["cfl"],"days_ahead":1,"timezone":"Europe/Berlin","bellmedia_base_url":"{BM_BASE}"}}"#
+        ));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/competitor/football/cfl?brand=tsn&lang=en"),
+            200,
+            COMPETITORS,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/leagueCalendar/sports/football/leagues/cfl?brand=tsn&lang=en"),
+            200,
+            CALENDAR,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!(
+                "{BM_BASE}/schedule/sports/football/leagues/cfl?brand=tsn&lang=en&grouping=11&nbDaysOrWeeksToShow=1&season=2026"
+            ),
+            200,
+            SCHEDULE,
+        );
+
+        let report = refresh(&settings).expect("bellmedia refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 3 events");
+        // 2026-08-14T23:30Z is already 2026-08-15 in Berlin; the cancelled
+        // game at 22:00Z on the 15th falls outside the window there.
+        let day15 = cache::load("cfl", 20260815).expect("day 15 is cached");
+        assert_eq!(day15.len(), 2);
+        assert_eq!(day15[0].id, "bellmedia-13419713");
+        assert_eq!(cache::load("cfl", 20260814).expect("day 14 is cached").len(), 1);
+    }
+
+    #[test]
+    fn bellmedia_team_schedule_derives_from_the_range() {
+        const BM_BASE: &str = "http://127.0.0.1:18995";
+        const COMPETITORS: &str = include_str!("../tests/fixtures/bellmedia_competitors.json");
+        const CALENDAR: &str = include_str!("../tests/fixtures/bellmedia_calendar.json");
+        const SCHEDULE: &str = include_str!("../tests/fixtures/bellmedia_schedule.json");
+
+        mock::reset();
+        let now = time::rfc3339_unix("2026-08-13T12:00:00Z").expect("now parses");
+        mock::set_now(now);
+        let settings = configured(&format!(
+            r#"{{"timezone":"UTC","bellmedia_base_url":"{BM_BASE}","teams":[{{"league":"cfl","team":"BC Lions"}}]}}"#
+        ));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/competitor/football/cfl?brand=tsn&lang=en"),
+            200,
+            COMPETITORS,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/leagueCalendar/sports/football/leagues/cfl?brand=tsn&lang=en"),
+            200,
+            CALENDAR,
+        );
+        for grouping in ["11", "12"] {
+            let body = if grouping == "11" { SCHEDULE } else { "{}" };
+            mock::http_respond(
+                http::Method::Get,
+                &format!(
+                    "{BM_BASE}/schedule/sports/football/leagues/cfl?brand=tsn&lang=en&grouping={grouping}&nbDaysOrWeeksToShow=1&season=2026"
+                ),
+                200,
+                body,
+            );
+        }
+
+        let report = refresh(&settings).expect("bellmedia team refresh succeeds");
+        assert!(report.contains("1 team schedule(s), 1 team list(s) refreshed"), "{report}");
+        assert_eq!(mock::http_requests().len(), 4, "competitors once, calendar once, two groupings");
+        let schedule = cache::load_team_schedule("cfl", "93775").expect("team schedule is cached");
+        assert_eq!(schedule.len(), 3);
+    }
+
+    #[test]
+    fn bellmedia_403_starts_the_wait_and_caches_no_day() {
+        const BM_BASE: &str = "http://127.0.0.1:18995";
+        const COMPETITORS: &str = include_str!("../tests/fixtures/bellmedia_competitors.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings =
+            configured(&format!(r#"{{"leagues":["cfl"],"timezone":"UTC","bellmedia_base_url":"{BM_BASE}"}}"#));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/competitor/football/cfl?brand=tsn&lang=en"),
+            200,
+            COMPETITORS,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BM_BASE}/leagueCalendar/sports/football/leagues/cfl?brand=tsn&lang=en"),
+            403,
+            "",
+        );
+
+        let report = refresh(&settings).expect("a wait keeps the run ok");
+        let until = time::iso8601(NOW + crate::providers::backoff::FIRST_WAIT_SECS).expect("until renders");
+        assert_eq!(report, format!("refreshed 0 day(s) of 1 league(s), 0 events, bellmedia backoff until {until}"));
+        assert!(!cache::is_present("cfl", 20261129), "a refused range caches no day");
     }
 
     #[test]

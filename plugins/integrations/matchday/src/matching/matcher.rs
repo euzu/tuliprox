@@ -338,6 +338,10 @@ pub struct MatcherConfig {
     pub tennis: TennisSettings,
     /// Per-sport durations, for session and segment windows.
     pub sport_durations: BTreeMap<String, f64>,
+    /// Extra whole terms that name the home feed.
+    pub feed_home_terms: Vec<String>,
+    /// Extra whole terms that name the away feed.
+    pub feed_away_terms: Vec<String>,
 }
 
 impl Default for MatcherConfig {
@@ -359,6 +363,8 @@ impl Default for MatcherConfig {
             racing: RacingSettings::default(),
             tennis: TennisSettings::default(),
             sport_durations: BTreeMap::new(),
+            feed_home_terms: Vec::new(),
+            feed_away_terms: Vec::new(),
         }
     }
 }
@@ -560,6 +566,7 @@ impl<'a> StreamMatcher<'a> {
         if let Some(event_type) = self.dominant_event_type() {
             options = options.with_event_type(event_type);
         }
+        options = options.with_feed_terms(&self.config.feed_home_terms, &self.config.feed_away_terms);
         options
     }
 

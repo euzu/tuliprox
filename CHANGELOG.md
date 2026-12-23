@@ -27,9 +27,13 @@
   Filters and sequence entries are checked live, and untouched values save exactly as they were loaded.
 - **Matchday gains four keyless providers.** The matchday plugin now also reads Minor League Baseball from MLB Stats,
   the ECHL, the USHL and Canadian junior hockey from HockeyTech, NASCAR race weekends with practice, qualifying and
-  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. The league codes are listed in the
-  README of the plugin.
+  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. Bell Media's TSN widget API adds
+  the CFL and the CHL, OHL, WHL, QMJHL, AHL and PWHL, also without a key. The league codes are listed in the README of
+  the plugin.
 
+- Fixed: Matchday now recognizes home and away feed badges in stream names (such as `(Home)` or `Away Feed`), so
+  `feed_separation` splits those feeds into their own labelled channels. Extra badge terms can be configured with
+  `home_terms` and `away_terms`.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
 - Fixed: a cancel right after a failed recording download is no longer ignored until the next retry, and checking a

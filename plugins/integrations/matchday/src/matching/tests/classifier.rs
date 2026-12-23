@@ -4,9 +4,9 @@
 use crate::{
     matching::{
         classifier::{
-            classify_stream, clean_team_name, detect_card_segment, detect_league_hint, detect_sport_hint,
-            extract_event_card_hint, extract_teams_from_separator, find_game_separator, narrow_by_gender,
-            ClassifyOptions, CustomRegexConfig, StreamCategory,
+            classify_stream, clean_team_name, detect_and_strip_feed_hint, detect_card_segment, detect_league_hint,
+            detect_sport_hint, extract_event_card_hint, extract_teams_from_separator, find_game_separator,
+            narrow_by_gender, ClassifyOptions, CustomRegexConfig, FeedSide, StreamCategory,
         },
         detection::{DetectionKeywords, UserKeyword, UserKeywords},
         tests::reference_day,
@@ -513,4 +513,71 @@ fn a_masked_iso_date_never_reaches_a_team_side() {
     let result = classify("(US) (BTN+ 010) | Field Hockey: Iowa at Michigan (2026-10-02 16:50:00)");
     assert_eq!(result.category, StreamCategory::TeamVsTeam, "{:?}", result.team1);
     assert_eq!(result.team2.as_deref(), Some("Michigan"));
+}
+
+#[test]
+fn feed_badges_are_detected_and_stripped() {
+    let positives: [(&str, FeedSide, &str); 16] = [
+        ("NHL 01: Bruins @ Rangers (Home)", FeedSide::Home, "NHL 01: Bruins @ Rangers"),
+        ("MLB | Yankees vs Red Sox - Away Feed", FeedSide::Away, "MLB | Yankees vs Red Sox"),
+        ("NBA: Lakers at Celtics [AWAY]", FeedSide::Away, "NBA: Lakers at Celtics"),
+        ("Home Feed: NYY @ BOS 7:05 PM", FeedSide::Home, "NYY @ BOS 7:05 PM"),
+        ("Bruins @ Rangers - Home", FeedSide::Home, "Bruins @ Rangers"),
+        ("Away | Lakers at Celtics", FeedSide::Away, "Lakers at Celtics"),
+        ("Yankees vs Red Sox (Away Broadcast)", FeedSide::Away, "Yankees vs Red Sox"),
+        ("BOS @ NYY Visitor Feed", FeedSide::Away, "BOS @ NYY"),
+        ("Lakers at Celtics - Road Commentary", FeedSide::Away, "Lakers at Celtics"),
+        ("Home Team Feed: Bruins @ Rangers", FeedSide::Home, "Bruins @ Rangers"),
+        ("Rangers vs Bruins [Home Stream]", FeedSide::Home, "Rangers vs Bruins"),
+        ("Visiting Team Feed - Yankees vs Red Sox", FeedSide::Away, "Yankees vs Red Sox"),
+        ("NBA: Lakers at Celtics (Visitor Call)", FeedSide::Away, "NBA: Lakers at Celtics"),
+        ("Home Call: Lakers at Celtics", FeedSide::Home, "Lakers at Celtics"),
+        ("Yankees vs Red Sox - away-feed", FeedSide::Away, "Yankees vs Red Sox"),
+        ("US (Peacock 057): Home Feed: NYY", FeedSide::Home, "US (Peacock 057): NYY"),
+    ];
+    for (name, side, cleaned) in positives {
+        assert_eq!(detect_and_strip_feed_hint(name, &[], &[]), (cleaned.to_string(), Some(side)), "{name}");
+    }
+
+    let negatives = [
+        "Home Run Derby",
+        "Home Nations Championship",
+        "Away Days",
+        "The Home Team Show",
+        "Road Trip Rally",
+        "Visiting Scholars Panel",
+        "Bruins vs Rangers",
+        "Homefield Advantage",
+        "Away Goals Rule Book",
+        "Visiting Team Doctors",
+        "Streams: Home Improvement Hour",
+        "Home",
+    ];
+    for name in negatives {
+        assert_eq!(detect_and_strip_feed_hint(name, &[], &[]), (name.to_string(), None), "{name}");
+    }
+}
+
+#[test]
+fn classify_strips_the_badge_before_the_teams_are_parsed() {
+    let result = classify("Detroit Lions at Kansas City Chiefs (Away)");
+    assert_eq!(result.feed_hint, Some(FeedSide::Away));
+    assert_eq!(result.team2.as_deref(), Some("Kansas City Chiefs"));
+}
+
+#[test]
+fn custom_feed_terms_are_matched_before_the_built_in_patterns() {
+    let home = vec!["Home Dugout".to_string()];
+    assert_eq!(
+        detect_and_strip_feed_hint("Yankees vs Red Sox [Home Dugout]", &home, &[]),
+        ("Yankees vs Red Sox".to_string(), Some(FeedSide::Home))
+    );
+    let away = vec!["Premium".to_string()];
+    assert_eq!(
+        detect_and_strip_feed_hint("Game Premium Feed", &[], &away),
+        ("Game Feed".to_string(), Some(FeedSide::Away))
+    );
+    let options = ClassifyOptions::new(reference_day()).with_feed_terms(&home, &away);
+    let result = classify_stream("Yankees vs Red Sox Home Dugout", &options);
+    assert_eq!(result.feed_hint, Some(FeedSide::Home));
 }

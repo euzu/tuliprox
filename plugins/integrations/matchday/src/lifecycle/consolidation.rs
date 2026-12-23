@@ -314,6 +314,12 @@ pub struct FeedSeparationSettings {
     pub sports: Vec<String>,
     pub label_style: FeedLabelStyle,
     pub unlabeled: UnlabeledStreams,
+    /// Extra whole terms that name the home feed, ahead of the built-in patterns.
+    #[serde(default)]
+    pub home_terms: Vec<String>,
+    /// Extra whole terms that name the away feed, ahead of the built-in patterns.
+    #[serde(default)]
+    pub away_terms: Vec<String>,
 }
 
 impl Default for FeedSeparationSettings {
@@ -323,6 +329,8 @@ impl Default for FeedSeparationSettings {
             sports: Vec::new(),
             label_style: FeedLabelStyle::TeamName,
             unlabeled: UnlabeledStreams::Separate,
+            home_terms: Vec::new(),
+            away_terms: Vec::new(),
         }
     }
 }

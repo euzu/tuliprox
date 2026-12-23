@@ -37,14 +37,20 @@ channel per event with a pregame, event and postgame guide.
   per run when a window day is stale (HockeyTech adds the seasons view for playoff
   flags, Squiggle adds the teams view, and NASCAR stores each race under every day
   its sessions touch). The team schedules of HockeyTech and Squiggle come from the
-  season payload with no extra request. The task runs only
+  season payload with no extra request. For Bell Media leagues (`cfl`, `chl`, `ohl`,
+  `whl`, `qmjhl`, `ahl` and `pwhl`, `https://next-gen.sports.bellmedia.ca/v2`, no API
+  key), it reads the league calendar and the competitor list once per run and sends
+  one schedule request per calendar grouping overlapping the window (a week for the
+  CFL, a day for the hockey leagues); team schedules derive from the same range
+  fetch. The task runs only
   when an administrator adds a `schedules:` entry of
   type `plugin_task` for it in `config.yml`; the `default_schedule` in
   `manifest.yml` is a suggestion the host does not apply by itself. A day that
   is cached and still inside its TTL is skipped, so a run costs only the
   requests for stale days. The same run caches the team list of every league
   named by a `teams` entry (24 hours; from `getavailableteams` for OpenLigaDB,
-  from the teams endpoint for MLB Stats, HockeyTech and Squiggle)
+  from the teams endpoint for MLB Stats, HockeyTech and Squiggle, from the
+  competitor list for Bell Media)
   and the schedule of every configured team (`team_schedule_days_ahead`, 8-hour
   TTL; OpenLigaDB team schedules come from the season payload, with no extra
   request, and an unfinished match 3 hours past kickoff counts as final). Team
@@ -60,7 +66,7 @@ channel per event with a pregame, event and postgame guide.
 - **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A
   429 on any provider, 403 answers from three different leagues in a row on
   ESPN, or a single 403 on OpenLigaDB, Jolpica-F1, TheSportsDB, MLB Stats,
-  HockeyTech, NASCAR or Squiggle starts one wait for every request to that
+  HockeyTech, NASCAR, Squiggle or Bell Media starts one wait for every request to that
   provider (on ESPN the limit is per IP, where a single league that answers
   403 is only a failed day; the other providers each share one host without
   per-league access rules). The wait is the `Retry-After` value, kept between
@@ -68,8 +74,9 @@ channel per event with a pregame, event and postgame guide.
   repeat up to 6 hours. ESPN stores its wait in KV key `espn:backoff`,
   OpenLigaDB in `openligadb:backoff`, Jolpica-F1 in `jolpica:backoff`,
   TheSportsDB in `thesportsdb:backoff`, MLB Stats in `mlbstats:backoff`,
-  HockeyTech in `hockeytech:backoff`, NASCAR in `nascar:backoff` and Squiggle
-  in `squiggle:backoff`, so a wait outlasts the run and a restart, and a wait
+  HockeyTech in `hockeytech:backoff`, NASCAR in `nascar:backoff`, Squiggle
+  in `squiggle:backoff` and Bell Media in `bellmedia:backoff`, so a wait outlasts
+  the run and a restart, and a wait
   of one provider never stops another. While a wait runs, the task fetches
   nothing from that provider, keeps the cached days and reports
   `espn backoff until <time>` (and the same form for every other provider); a
@@ -212,7 +219,7 @@ with a stable id, `DetroitLions.nfl` by default:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`, `echl`, `afl`, `milb-aaa`, `nascar-cup`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
+| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`, `echl`, `afl`, `milb-aaa`, `nascar-cup`, `cfl`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
 | `timezone` | `UTC` | IANA timezone name (`Europe/Berlin`) or a whole-hour offset (`UTC+1`, `GMT-5`, `+02:00`). It decides which calendar day an event belongs to. Offsets have no daylight saving time; prefer the IANA name. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
@@ -224,12 +231,13 @@ with a stable id, `DetroitLions.nfl` by default:
 | `hockeytech_base_url` | `https://lscluster.hockeytech.com/feed` | HockeyTech feed API base URL, for a proxy or a test server. |
 | `nascar_base_url` | `https://cf.nascar.com/cacher` | NASCAR schedule feed base URL, for a proxy or a test server. |
 | `squiggle_base_url` | `https://api.squiggle.com.au` | Squiggle API base URL, for a proxy or a test server. |
+| `bellmedia_base_url` | `https://next-gen.sports.bellmedia.ca/v2` | Bell Media (TSN widget) API base URL, for a proxy or a test server. |
 | `teams` | empty | Team channels: `league`, `team`, optional `channel_id`, `mode` (`guide`/`managed`), `lifecycle` (`persistent`/`in_season`/`game_days`) and `template`. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
 | `channel_id_format` | `{team_name\|pascal}.{league_id}` | The id template of a team channel. Tokens: `{team_name\|pascal}`, `{team_name_pascal}`, `{team_name}`, `{team_abbrev}`, `{provider_team_id}`, `{league_id}`, `{league}`, `{sport}`. |
 | `cache_logos` | `true` | Serve every emitted logo (channel logo, guide icon, programme art, league and team logos) through the host image cache. A failed fetch keeps the upstream URL. |
 | `sources` | empty | Inputs to scan: `input`, `groups` (group regexes; empty scans all), `include`/`exclude` (stream-name regexes), optional `leagues` and custom extraction regexes (`teams`, `date`, `month`, `day`, `time`, `league`, `fighters`, `event_name`). |
-| `lifecycle` | see below | `create`/`delete` timing, `pre_buffer_minutes`, `post_buffer_minutes`, `default_duration_hours`, `sport_durations`, `include_final_events`, `create_postponed`, per-league `league_overrides`, `duplicate_mode` (consolidate/separate/ignore), `keywords`, `feed_separation`, `ordering`. |
+| `lifecycle` | see below | `create`/`delete` timing, `pre_buffer_minutes`, `post_buffer_minutes`, `default_duration_hours`, `sport_durations`, `include_final_events`, `create_postponed`, per-league `league_overrides`, `duplicate_mode` (consolidate/separate/ignore), `keywords`, `feed_separation` (with `home_terms`/`away_terms` for extra feed-badge terms), `ordering`. |
 | `numbering` | see below | `range_start` (101), `range_end` (open), `stability` (compact/gap/strict), `gap_size`, `order`, `sport_order`, `league_order`, `priority_teams`, `pins`, `reset_enabled`, `reset_time_minutes`, `timezone`. |
 | `channel_group` | `{sport} \| {league}` | The group pattern, a string. Tokens: `{sport}`, `{league}`, `{league_id}`, `{league_abbrev}`, `{exception_keyword}`. |
 | `fallback_streams` | `best_only` | `best_only` or `failover`. |
@@ -269,8 +277,9 @@ public site keys) serves the ECHL and the Canadian junior leagues below,
 NASCAR (`nascar`, `https://cf.nascar.com/cacher`, no API key) serves the three
 NASCAR series with practice, qualifying and race sessions (the feed carries
 no classifications or driver roster, so race sessions keep empty results),
-and Squiggle (`squiggle`, `https://api.squiggle.com.au`, no API key) serves
-the AFL:
+and Squiggle (`squiggle`, `https://api.squiggle.com.au`, no API key) serves the AFL,
+and Bell Media (`bellmedia`, `https://next-gen.sports.bellmedia.ca/v2`, no API
+key) serves the CFL and the Canadian hockey leagues below:
 
 | League code | League | Provider / ID |
 | --- | --- | --- |
@@ -289,6 +298,13 @@ the AFL:
 | `mhl` | Maritime Junior Hockey League | `hockeytech` (`mhl`) |
 | `gohl` | Greater Ontario Hockey League | `hockeytech` (`gojhl`) |
 | `afl` | Australian Football League | `squiggle` (`afl`) |
+| `cfl` | Canadian Football League | `bellmedia` (`cfl`) |
+| `chl` | Canadian Hockey League | `bellmedia` (`chl`) |
+| `ohl` | Ontario Hockey League | `bellmedia` (`ohl`) |
+| `whl` | Western Hockey League | `bellmedia` (`whl`) |
+| `qmjhl` | Quebec Major Junior Hockey League | `bellmedia` (`lhjmq`) |
+| `ahl` | American Hockey League | `bellmedia` (`ahl`) |
+| `pwhl` | Professional Women's Hockey League | `bellmedia` (`pwhl`) |
 | `milb-aaa` | Triple-A | `mlbstats` (`11`) |
 | `milb-aa` | Double-A | `mlbstats` (`12`) |
 | `milb-high-a` | High-A | `mlbstats` (`13`) |
@@ -308,7 +324,7 @@ a break week (no game in the window) fills once the next game enters the window.
 The HockeyTech keys are the public keys the official league websites embed;
 they ride in the request URL and stay out of log lines. Team stats and records
 are not available for OpenLigaDB, Jolpica-F1, TheSportsDB, MLB Stats,
-HockeyTech, NASCAR or Squiggle leagues (the stats step is ESPN only).
+HockeyTech, NASCAR, Squiggle or Bell Media leagues (the stats step is ESPN only).
 OpenLigaDB is community-maintained, and a league shortcut can change between
 seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in 2026), so the row
 is updated when OpenLigaDB renames it.
@@ -355,7 +371,7 @@ each `title` and `description` in `config-schema.json` is a locale key.
 `state:seen` (the last-seen generation of the sweepable keys), `espn:backoff`,
 `openligadb:backoff`, `jolpica:backoff`, `thesportsdb:backoff`,
 `mlbstats:backoff`, `hockeytech:backoff`, `nascar:backoff`,
-`squiggle:backoff` (per-provider rate-limit waits), `aliases`,
+`squiggle:backoff`, `bellmedia:backoff` (per-provider rate-limit waits), `aliases`,
 `corrections`, `logos/map` (upstream logo URL to cached URL). Values over 1 MiB are split over
 numbered keys with an index. Reading a cache entry never deletes it: an expired
 day stays readable ("stale but present") and only the refresh task's sweep
@@ -380,4 +396,5 @@ filler modules are ports of `teamarr/providers/espn`,
 `teamarr/database/channel_numbers.py`, `teamarr/templates`,
 `teamarr/consumers/filler`, `teamarr/consumers/team_processor.py`,
 `teamarr/consumers/team_epg.py`, `teamarr/services/team_channel_manager.py`,
-`teamarr/database/teams.py` and `teamarr/providers/{mlbstats,hockeytech,nascar,squiggle}`.
+`teamarr/database/teams.py` and
+`teamarr/providers/{mlbstats,hockeytech,nascar,squiggle,bellmedia}`.
