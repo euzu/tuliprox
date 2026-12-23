@@ -107,6 +107,8 @@
     for (var next = 0; next < names.length; next += 1) {
       style.setProperty(names[next], state.theme[names[next]]);
     }
+    // The tones use light-dark(), which follows the colour scheme of the frame.
+    style.colorScheme = state.theme['--color-scheme'] || '';
   }
 
   // Keep only well-formed entries: a custom property name and a string value.
