@@ -8,6 +8,9 @@
   the CFL and the CHL, OHL, WHL, QMJHL, AHL and PWHL, also without a key. The league codes are listed in the README of
   the plugin.
 
+- Fixed: Matchday now recognizes home and away feed badges in stream names (such as `(Home)` or `Away Feed`), so
+  `feed_separation` splits those feeds into their own labelled channels. Extra badge terms can be configured with
+  `home_terms` and `away_terms`.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** shows the error of a mapping file at once.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since

@@ -624,6 +624,18 @@ fn parse_feed_separation(value: &Value) -> FeedSeparationSettings {
         sports: section.strings("sports").iter().map(|sport| sport.trim().to_ascii_lowercase()).collect(),
         label_style,
         unlabeled,
+        home_terms: section
+            .strings("home_terms")
+            .iter()
+            .map(|term| term.trim().to_string())
+            .filter(|term| !term.is_empty())
+            .collect(),
+        away_terms: section
+            .strings("away_terms")
+            .iter()
+            .map(|term| term.trim().to_string())
+            .filter(|term| !term.is_empty())
+            .collect(),
     }
 }
 
@@ -1273,7 +1285,9 @@ pub fn defaults_json() -> Value {
                 "enabled": false,
                 "sports": [],
                 "label_style": "team_name",
-                "unlabeled": "separate"
+                "unlabeled": "separate",
+                "home_terms": [],
+                "away_terms": []
             },
             "ordering": {
                 "rules": [],
@@ -1893,7 +1907,7 @@ mod tests {
                         {"terms": ["ignored"]},
                         "junk"
                     ],
-                    "feed_separation": {"enabled": true, "sports": ["Hockey"], "label_style": "home_away", "unlabeled": "ignore"},
+                    "feed_separation": {"enabled": true, "sports": ["Hockey"], "label_style": "home_away", "unlabeled": "ignore", "home_terms": [" HomeOf ", ""], "away_terms": "AwayOf"},
                     "ordering": {"pin_top_stream_while_live": false, "rules": [{"type": "regex", "value": "4K", "priority": 1, "mode": "priority"}]},
                     "untagged_keyword_label": "Other"
                 }
@@ -1918,6 +1932,8 @@ mod tests {
         assert_eq!(lifecycle.feed_separation.sports, ["hockey"]);
         assert_eq!(lifecycle.feed_separation.label_style, FeedLabelStyle::HomeAway);
         assert_eq!(lifecycle.feed_separation.unlabeled, UnlabeledStreams::Ignore);
+        assert_eq!(lifecycle.feed_separation.home_terms, ["HomeOf"], "terms are trimmed and empty ones dropped");
+        assert_eq!(lifecycle.feed_separation.away_terms, ["AwayOf"], "a single string reads as one term");
         assert!(!lifecycle.ordering.pin_top_stream_while_live);
         assert_eq!(lifecycle.ordering.rules.len(), 1);
         assert_eq!(lifecycle.untagged_keyword_label.as_deref(), Some("Other"));

@@ -710,7 +710,9 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             event_id: effective_id,
             segment: stream.segment.clone(),
             keyword: keyword_label,
-            feed_side: stream.feed_side,
+            // The channel side labels the channel only when feeds split.
+            // Ordering still reads the side of each member stream.
+            feed_side: if separated { stream.feed_side } else { None },
             feed_team_id,
             template,
             create_at_unix: window.create_at_unix,

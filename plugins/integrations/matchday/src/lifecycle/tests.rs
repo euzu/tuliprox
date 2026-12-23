@@ -215,6 +215,7 @@ fn feed_separation_that_is_off_keys_by_the_event_only() {
     let plan = plan_channels(input(vec![event], vec![home, away], settings()));
     assert_eq!(plan.ids(), vec!["matchday-event-e1"]);
     assert_eq!(plan.channels[0].members.len(), 2);
+    assert_eq!(plan.channels[0].feed_side, None, "a side on a member must not label the shared channel");
 }
 
 #[test]

@@ -1355,7 +1355,58 @@ pub fn clean_fighter_name(name: &str, keywords: &DetectionKeywords) -> Option<St
     }
 }
 
+/// Removes the holes a stripped badge leaves behind: empty brackets,
+/// doubled separators, and separators at the ends.
+fn feed_badge_cleanup(text: &str) -> String {
+    static EMPTY_BRACKETS: OnceLock<Option<Regex>> = OnceLock::new();
+    static DEBRIS: OnceLock<Option<Regex>> = OnceLock::new();
+    let text = sub(&EMPTY_BRACKETS, r"[\(\[]\s*[\)\]]", text, " ");
+    let text = sub(&DEBRIS, r"(\s*[-|:;/•·–—])(?:\s*[-|:;/•·–—])+\s*", &text, "$1 ");
+    let text = text.trim().trim_matches(|c: char| c.is_whitespace() || "-|:;/_•·–—".contains(c));
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strips a built-in badge: a side word with a feed noun, a side word alone
+/// in brackets, or a side word alone at either end behind a separator.
+/// A plain side word inside the name is not a badge.
+fn strip_builtin_feed_badge(text: &str) -> Option<(String, FeedSide)> {
+    static HOME_COMBO: OnceLock<Option<Regex>> = OnceLock::new();
+    static AWAY_COMBO: OnceLock<Option<Regex>> = OnceLock::new();
+    static HOME_BRACKET: OnceLock<Option<Regex>> = OnceLock::new();
+    static AWAY_BRACKET: OnceLock<Option<Regex>> = OnceLock::new();
+    static HOME_START: OnceLock<Option<Regex>> = OnceLock::new();
+    static HOME_END: OnceLock<Option<Regex>> = OnceLock::new();
+    static AWAY_START: OnceLock<Option<Regex>> = OnceLock::new();
+    static AWAY_END: OnceLock<Option<Regex>> = OnceLock::new();
+    let feed_noun = r"(?:feed|broadcast|call|commentary|stream)";
+    let patterns: [(&OnceLock<Option<Regex>>, String, FeedSide); 8] = [
+        (&HOME_COMBO, format!(r"\bhome[\s\-_/]+(?:team[\s\-_/]+)?{feed_noun}\b"), FeedSide::Home),
+        (
+            &AWAY_COMBO,
+            format!(r"\b(?:away|visitors?|visiting|road)[\s\-_/]+(?:team[\s\-_/]+)?{feed_noun}\b"),
+            FeedSide::Away,
+        ),
+        (&HOME_BRACKET, r"[\(\[]\s*home\s*[\)\]]".to_string(), FeedSide::Home),
+        (&AWAY_BRACKET, r"[\(\[]\s*away\s*[\)\]]".to_string(), FeedSide::Away),
+        (&HOME_START, r"^\s*home(?:\s*[-|:;/•·–—])+\s*".to_string(), FeedSide::Home),
+        (&HOME_END, r"(?:\s*[-|:;/•·–—])+\s*home\s*$".to_string(), FeedSide::Home),
+        (&AWAY_START, r"^\s*away(?:\s*[-|:;/•·–—])+\s*".to_string(), FeedSide::Away),
+        (&AWAY_END, r"(?:\s*[-|:;/•·–—])+\s*away\s*$".to_string(), FeedSide::Away),
+    ];
+    for (cell, pattern, side) in &patterns {
+        let Some(regex) = cached(cell, pattern) else { continue };
+        if regex.is_match(text).unwrap_or(false) {
+            let cleaned = regex.replace_all(text, "").into_owned();
+            return Some((feed_badge_cleanup(&cleaned), *side));
+        }
+    }
+    None
+}
+
 /// Detects a home/away feed badge, removes it, and reports which side it names.
+///
+/// Custom terms match as whole terms first. The built-in patterns run next,
+/// also without custom terms, so the side is known for ordering rules too.
 #[must_use]
 pub fn detect_and_strip_feed_hint(
     text: &str,
@@ -1364,6 +1415,7 @@ pub fn detect_and_strip_feed_hint(
 ) -> (String, Option<FeedSide>) {
     for (terms, side) in [(home_terms, FeedSide::Home), (away_terms, FeedSide::Away)] {
         for term in terms {
+            let term = term.trim();
             if term.is_empty() {
                 continue;
             }
@@ -1371,11 +1423,14 @@ pub fn detect_and_strip_feed_hint(
             let Some(regex) = compile_ci(&pattern) else { continue };
             if regex.is_match(text).unwrap_or(false) {
                 let cleaned = regex.replace_all(text, "").into_owned();
-                return (cleaned.split_whitespace().collect::<Vec<_>>().join(" "), Some(side));
+                return (feed_badge_cleanup(&cleaned), Some(side));
             }
         }
     }
-    (text.to_string(), None)
+    match strip_builtin_feed_badge(text) {
+        Some((cleaned, side)) => (cleaned, Some(side)),
+        None => (text.to_string(), None),
+    }
 }
 
 // =============================================================================
@@ -1686,13 +1741,11 @@ pub fn classify_stream(stream_name: &str, options: &ClassifyOptions<'_>) -> Clas
         };
     }
 
-    let mut text = normalized.normalized.clone();
-    let mut feed_hint = None;
-    if !options.feed_home_terms.is_empty() || !options.feed_away_terms.is_empty() {
-        let (cleaned, hint) = detect_and_strip_feed_hint(&text, options.feed_home_terms, options.feed_away_terms);
-        text = cleaned;
-        feed_hint = hint;
-    }
+    // The badge comes out before any team is parsed from the text. Built-in
+    // patterns run without custom terms as well, so ordering rules can
+    // still tell the feeds apart when separation itself is off.
+    let (text, feed_hint) =
+        detect_and_strip_feed_hint(&normalized.normalized, options.feed_home_terms, options.feed_away_terms);
     let (league_hint, sport_hint) = resolve_hints(&text, stream_name, options);
 
     let ctx = Context {

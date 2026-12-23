@@ -319,10 +319,29 @@ configuration never aborts the instance.
 | `duplicate_mode` | `consolidate` | `consolidate` merges every stream of an event into one channel, `separate` gives each stream its own, `ignore` keeps the first. |
 | `keywords` | `[]` | Exception keywords that override the consolidation mode per stream. A row has `label` (required), `terms`, `stream_pattern`, `group_pattern`, `group_names`, `stream_keys`, `behavior`, `sort_order`, `enabled`. |
 | `race_feed_keywords` | `{}` | League code to its own keyword rows, added before the global ones. |
-| `feed_separation` | `{enabled: false, sports: [], label_style: team_name, unlabeled: separate}` | Put home and away feeds of one event on their own channels. The channel name gets `(<label>)` appended per `label_style` unless the template already uses a feed variable. |
+| `feed_separation` | `{enabled: false, sports: [], label_style: team_name, unlabeled: separate, home_terms: [], away_terms: []}` | Put home and away feeds of one event on their own channels. The channel name gets `(<label>)` appended per `label_style` unless the template already uses a feed variable. `home_terms` and `away_terms` add whole terms that name a feed. |
 | `ordering` | `{rules: [], pin_top_stream_while_live: true}` | Which stream of a channel plays first. |
 | `untagged_keyword_label` | `null` | The `{exception_keyword}` value of a channel no keyword matched. |
 | `timezone` | `""` | Empty follows the plugin `timezone`. |
+
+#### Feed badges
+
+A stream names its feed with a badge. Matchday strips the badge before it reads the teams, so the badge never
+pollutes a team name. A badge is one of:
+
+- `home` or `away` followed by `feed`, `team feed`, `broadcast`, `call`, `commentary` or `stream`, anywhere in the
+  name. For away, `visitor`, `visiting` or `road` count instead of `away` (`Visitor Feed`, `Road Commentary`).
+- `home` or `away` alone in round or square brackets, such as `(Home)` or `[AWAY]`.
+- `home` or `away` alone at the very start or the very end of the name, set off by a separator such as `-`, `|`,
+  `:` or `/`.
+
+A plain word inside the name is not a badge: `Home Run Derby`, `Home Nations` and `Away Days` stay untouched. For
+example, `NHL 01: Bruins @ Rangers (Home)` is the home feed of that game, and `MLB | Yankees vs Red Sox - Away Feed`
+is its away feed. `home_terms` and `away_terms` add whole terms of your own, matched before the built-in patterns;
+add them when your provider marks its feeds differently, for example `home_terms: ["HomeOf"]` for a name that ends
+in `(HomeOf)`. Detection also runs while `feed_separation` is disabled, so the `home_feed` and `away_feed` ordering
+rules can still prefer a feed; with separation disabled, channels, ids and names are unchanged. A stream without a
+badge follows `unlabeled`.
 
 ### `numbering`
 
@@ -421,13 +440,19 @@ An unknown variable stays literal as `{name}`, so a typo is visible; a known var
 | `lifecycle` | `persistent` | `persistent`, `in_season` or `game_days`. |
 | `template` | starter for the sport | The team template name. |
 
-### Providers, OpenLigaDB, Jolpica-F1 and TheSportsDB leagues
+### Providers and their leagues
 
 Each row in `data/leagues.json` names its provider; ESPN (`espn`) stays the default, and unknown dotted codes route
 to ESPN soccer. OpenLigaDB (`openligadb`, `https://api.openligadb.de`, no API key) serves two built-in leagues,
 Jolpica-F1 (`jolpica`, `https://api.jolpi.ca/ergast/f1`, Ergast-compatible, no API key) serves Formula 1 with full
 session calendars, qualifying grids, sprint/race classifications and pre-race driver rosters, and TheSportsDB
-(`thesportsdb`, `https://www.thesportsdb.com/api/v1/json`) serves Rugby League Super League and the RFL Championship:
+(`thesportsdb`, `https://www.thesportsdb.com/api/v1/json`) serves Rugby League Super League and the RFL Championship.
+MLB Stats (`mlbstats`, `https://statsapi.mlb.com/api/v1`, no API key) serves the Minor League Baseball levels,
+HockeyTech (`hockeytech`, `https://lscluster.hockeytech.com/feed`, public site keys) serves the ECHL and the
+Canadian junior hockey leagues below, NASCAR (`nascar`, `https://cf.nascar.com/cacher`, no API key) serves the
+three NASCAR series with practice, qualifying and race sessions, Squiggle (`squiggle`,
+`https://api.squiggle.com.au`, no API key) serves the AFL, and Bell Media (`bellmedia`,
+`https://next-gen.sports.bellmedia.ca/v2`, no API key) serves the CFL and the Canadian hockey leagues below:
 
 | League code | League | Provider / ID |
 | --- | --- | --- |
@@ -436,14 +461,39 @@ session calendars, qualifying grids, sprint/race classifications and pre-race dr
 | `f1-jolpica` | Formula 1 (Jolpica) | `jolpica` (`f1`) |
 | `super-league` | Super League | `thesportsdb` (`4415`, `English Rugby League Super League`) |
 | `rfl-championship` | RFL Championship | `thesportsdb` (`4589`, `English RFL Championship`) |
+| `echl` | East Coast Hockey League | `hockeytech` (`echl`) |
+| `ushl` | United States Hockey League | `hockeytech` (`ushl`) |
+| `ojhl` | Ontario Junior Hockey League | `hockeytech` (`ojhl`) |
+| `bchl` | British Columbia Hockey League | `hockeytech` (`bchl`) |
+| `sjhl` | Saskatchewan Junior Hockey League | `hockeytech` (`sjhl`) |
+| `ajhl` | Alberta Junior Hockey League | `hockeytech` (`ajhl`) |
+| `mjhl` | Manitoba Junior Hockey League | `hockeytech` (`mjhl`) |
+| `mhl` | Maritime Junior Hockey League | `hockeytech` (`mhl`) |
+| `gohl` | Greater Ontario Hockey League | `hockeytech` (`gojhl`) |
+| `afl` | Australian Football League | `squiggle` (`afl`) |
+| `cfl` | Canadian Football League | `bellmedia` (`cfl`) |
+| `chl` | Canadian Hockey League | `bellmedia` (`chl`) |
+| `ohl` | Ontario Hockey League | `bellmedia` (`ohl`) |
+| `whl` | Western Hockey League | `bellmedia` (`whl`) |
+| `qmjhl` | Quebec Major Junior Hockey League | `bellmedia` (`lhjmq`) |
+| `ahl` | American Hockey League | `bellmedia` (`ahl`) |
+| `pwhl` | Professional Women's Hockey League | `bellmedia` (`pwhl`) |
+| `milb-aaa` | Triple-A | `mlbstats` (`11`) |
+| `milb-aa` | Double-A | `mlbstats` (`12`) |
+| `milb-high-a` | High-A | `mlbstats` (`13`) |
+| `milb-a` | Single-A | `mlbstats` (`14`) |
+| `rookie` | Rookie | `mlbstats` (`16`) |
+| `nascar-cup` | NASCAR Cup Series | `nascar` (`1`) |
+| `nascar-xfinity` | NASCAR O'Reilly Auto Parts Series | `nascar` (`2`) |
+| `nascar-truck` | NASCAR Craftsman Truck Series | `nascar` (`3`) |
 
 The default free TheSportsDB API key (`123`) caps `eventsday.php` at 3 events and lists at 10; Matchday completes
 capped days and forward team schedules via `eventsround.php`, merges `search_all_teams.php` with the home and away
 teams of cached events (deduplicated by team id), and configuring a premium `thesportsdb_api_key` avoids the caps.
 Forward rounds start from a round seen in the window or in the stored team schedule, so a team schedule first set up in
 a break week (no game in the window) fills once the next game enters the window. Team
-stats and records are not available for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues (the stats step runs for ESPN
-leagues only).
+stats and records are not available for OpenLigaDB, Jolpica-F1, TheSportsDB, MLB Stats, HockeyTech, NASCAR, Squiggle
+or Bell Media leagues (the stats step runs for ESPN leagues only).
 OpenLigaDB is community-maintained, and a league shortcut can change between seasons (the Frauen-Bundesliga was `fbl1`
 in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it.
 
@@ -696,8 +746,8 @@ comes from Teamarr's league seed and the default templates from its template see
 ## Not yet supported
 
 - **EPG-title matching**: matching a stream through the programme titles of a real guide instead of its name.
-- **Further providers**: ESPN, OpenLigaDB, Jolpica-F1 and TheSportsDB are implemented. Other Teamarr providers (MLB Stats API,
-  HockeyTech, NASCAR, Squiggle, Bell Media) and their extra sports are follow-ups.
+- **Further providers**: ESPN, OpenLigaDB, Jolpica-F1, TheSportsDB, MLB Stats, HockeyTech, NASCAR, Squiggle and
+  Bell Media are implemented. Other Teamarr providers and their extra sports are not supported yet.
 - **DVR recordings**: Matchday does not schedule recordings of the events it knows.
 - **Teamarr configuration import**: settings are not migrated from a Teamarr installation.
 
