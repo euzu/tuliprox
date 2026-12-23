@@ -240,7 +240,7 @@ pub fn TargetSortEditor(props: &TargetSortEditorProps) -> Html {
             draft_field_touched.set(false);
             draft_order.set(SortOrder::Asc);
             draft_natural.set(false);
-            draft_filter.set(String::new());
+            draft_filter.set(r#"Group ~ ".*""#.to_string());
             draft_sequence.set(Vec::new());
             draft_sequence_touched.set(false);
             seq_text.set(String::new());
