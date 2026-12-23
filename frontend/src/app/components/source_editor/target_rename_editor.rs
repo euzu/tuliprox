@@ -6,6 +6,7 @@
 //! writable fields from `shared` while existing rules for other
 //! fields stay visible and editable.
 
+use super::list_ops::{delete_at, list_to_option, move_down, move_up};
 use crate::{
     app::components::{
         define_table_columns, input::Input, make_translated_header_callback, selection_first, ContentDialog,
@@ -35,30 +36,6 @@ define_table_columns! {
         NewName => ("new_name", "LABEL.NEW_NAME") { can_hide: false },
     }
 }
-
-/// Move the item at `index` one step towards the front. A no-op at 0.
-pub fn move_up<T>(items: &mut [T], index: usize) {
-    if index > 0 && index < items.len() {
-        items.swap(index, index - 1);
-    }
-}
-
-/// Move the item at `index` one step towards the back. A no-op at the last index.
-pub fn move_down<T>(items: &mut [T], index: usize) {
-    if index + 1 < items.len() {
-        items.swap(index, index + 1);
-    }
-}
-
-/// Remove the item at `index`. A no-op when `index` is out of range.
-pub fn delete_at<T>(items: &mut Vec<T>, index: usize) {
-    if index < items.len() {
-        items.remove(index);
-    }
-}
-
-/// Save shape of a list field: an empty list is stored as `None`.
-pub fn list_to_option<T>(items: Vec<T>) -> Option<Vec<T>> { (!items.is_empty()).then_some(items) }
 
 /// Why a rename pattern cannot be applied.
 #[derive(Debug, Clone, PartialEq)]
@@ -477,7 +454,7 @@ pub fn TargetRenameEditor(props: &TargetRenameEditorProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_mapping_id, default_sample_field, delete_at, list_to_option, mapping_display_label, move_down, move_up,
+        super::list_ops::list_to_option, add_mapping_id, default_sample_field, mapping_display_label,
         rename_pattern_error, rename_sample, RenamePatternError,
     };
     use shared::model::{ConfigRenameDto, ItemField, PatternTemplate, TemplateValue};
@@ -492,51 +469,6 @@ mod tests {
             rule(ItemField::Name, "Sports", "News"),
             rule(ItemField::Group, "DE", "XX"),
         ]
-    }
-
-    #[test]
-    fn move_up_at_first_rule_is_noop_and_in_middle_swaps() {
-        let mut rules = three_rules();
-        move_up(&mut rules, 0);
-        assert_eq!(rules[0].pattern, "^DE");
-        move_up(&mut rules, 2);
-        assert_eq!(rules[1].pattern, "DE");
-        assert_eq!(rules[2].pattern, "Sports");
-        move_up(&mut rules, 9);
-        assert_eq!(rules.len(), 3);
-    }
-
-    #[test]
-    fn move_down_at_last_rule_is_noop_and_in_middle_swaps() {
-        let mut rules = three_rules();
-        move_down(&mut rules, 2);
-        assert_eq!(rules[2].pattern, "DE");
-        move_down(&mut rules, 0);
-        assert_eq!(rules[0].pattern, "Sports");
-        assert_eq!(rules[1].pattern, "^DE");
-        move_down(&mut rules, 9);
-        assert_eq!(rules.len(), 3);
-    }
-
-    #[test]
-    fn delete_removes_exactly_the_indexed_rule() {
-        let mut rules = three_rules();
-        delete_at(&mut rules, 1);
-        assert_eq!(rules.len(), 2);
-        assert_eq!(rules[1].pattern, "DE");
-        delete_at(&mut rules, 5);
-        assert_eq!(rules.len(), 2);
-        delete_at(&mut rules, 1);
-        delete_at(&mut rules, 0);
-        assert_eq!(rules.len(), 0);
-    }
-
-    #[test]
-    fn empty_rule_list_becomes_none() {
-        assert_eq!(list_to_option(Vec::<ConfigRenameDto>::new()), None);
-        let rules = three_rules();
-        assert_eq!(list_to_option(rules.clone()), Some(rules));
-        assert_eq!(list_to_option(Vec::<String>::new()), None);
     }
 
     #[test]
