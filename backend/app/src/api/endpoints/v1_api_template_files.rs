@@ -300,6 +300,35 @@ mod tests {
     fn save_body(text: &str, hash: &str) -> serde_json::Value { serde_json::json!({ "text": text, "hash": hash }) }
 
     #[tokio::test]
+    async fn a_broken_user_database_does_not_block_templates_without_api_proxy_file() {
+        // No api-proxy.yml: the stored users are never checked, so their broken
+        // database must not block the template check.
+        let setup1 = setup(&[("a.yml", KEEP_ONLY)], EMPTY_SOURCES, EMPTY_MAPPING, None, false);
+        std::fs::create_dir(setup1.file("api_user.db")).expect("write broken user db marker");
+        let (status, body) = call(
+            setup1.router.clone(),
+            Method::POST,
+            "/config/template-files/check",
+            Some(serde_json::json!({ "name": "a.yml", "text": KEEP_ONLY, "hash": hash_of_text(KEEP_ONLY) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        // With an api-proxy.yml the stored users are checked, so the broken
+        // database blocks the check again.
+        let setup2 = setup(&[("a.yml", KEEP_ONLY)], EMPTY_SOURCES, EMPTY_MAPPING, Some("user: []\n"), false);
+        std::fs::create_dir(setup2.file("api_user.db")).expect("write broken user db marker");
+        let (status, body) = call(
+            setup2.router.clone(),
+            Method::POST,
+            "/config/template-files/check",
+            Some(serde_json::json!({ "name": "a.yml", "text": KEEP_ONLY, "hash": hash_of_text(KEEP_ONLY) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+    }
+
+    #[tokio::test]
     async fn get_lists_directory_in_merge_order_with_names_text_and_hash() {
         let beta = "templates:\n  - name: BETA\n    value: 'Beta'\n";
         let setup = setup(&[("b.yml", beta), ("a.yml", KEEP_GROUP)], EMPTY_SOURCES, EMPTY_MAPPING, None, false);

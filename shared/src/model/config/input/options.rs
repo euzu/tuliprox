@@ -292,14 +292,35 @@ impl RedirectSigningDto {
         }
     }
 
+    /// Like [`Self::redact_secret`], with a tag behind the mask that tells which secret it stands for.
+    /// `tag_of` gets the secret and must return hex digits that do not reveal it.
+    pub fn redact_secret_with_tag(&mut self, tag_of: impl FnOnce(&str) -> String) {
+        let tag = tag_of(&self.secret);
+        self.redact_secret();
+        if self.secret_is_redacted() {
+            self.secret = format!("{}:{tag}", crate::model::REDACTED_SECRET);
+        }
+    }
+
     /// Put back the stored secret when the client returned the mask unchanged.
     pub fn restore_secret(&mut self, stored: &str) {
-        if self.secret.trim() == crate::model::REDACTED_SECRET {
+        if self.secret_is_redacted() {
             self.secret = stored.to_string();
         }
     }
 
-    pub fn secret_is_redacted(&self) -> bool { self.secret.trim() == crate::model::REDACTED_SECRET }
+    pub fn secret_is_redacted(&self) -> bool {
+        self.secret.trim() == crate::model::REDACTED_SECRET || self.redaction_tag().is_some()
+    }
+
+    /// The tag of a mask written by [`Self::redact_secret_with_tag`].
+    pub fn redaction_tag(&self) -> Option<&str> {
+        self.secret
+            .trim()
+            .strip_prefix(crate::model::REDACTED_SECRET)?
+            .strip_prefix(':')
+            .filter(|tag| !tag.is_empty() && tag.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    }
 
     fn validate(&mut self) -> Result<(), TuliproxError> {
         if is_blank_string(&self.secret) {

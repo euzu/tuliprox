@@ -395,6 +395,11 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     // The plugin `keep` last shown, so switching it away and back in
     // this form still offers it.
     let remembered_plugin_keep = use_mut_ref(|| None::<PluginRef>);
+    let remembered_block_id = use_mut_ref(|| None::<BlockId>);
+    // Another block starts without the plugin of the block before it.
+    if remembered_block_id.replace(Some(props.block_id)) != Some(props.block_id) {
+        *remembered_plugin_keep.borrow_mut() = None;
+    }
 
     let view_visible = use_state(|| TargetFormPage::Main);
     let bouquet_status = use_state(|| BouquetStatus::Loading);

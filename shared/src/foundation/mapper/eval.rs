@@ -170,13 +170,13 @@ fn concat_args(args: &[EvalResult]) -> Vec<Cow<'_, str>> {
 
 fn title_case_args(text: &EvalResult, acronyms: &[&str]) -> EvalResult {
     match text {
-        Value(_) | Number(_) | Named(_) => Value(
+        Value(_) | Number(_) | Named(_) => limit_text(Value(
             concat_args(std::slice::from_ref(text))
                 .iter()
                 .map(|s| s.title_case_with_acronyms(acronyms))
                 .collect::<Vec<_>>()
                 .join(" "),
-        ),
+        )),
         Undefined | AnyValue | Failure(_) => Undefined,
     }
 }
@@ -202,6 +202,21 @@ fn format_arg(arg: &EvalResult) -> Option<String> {
     match arg {
         Number(value) => Some(format_number(*value)),
         _ => text_arg(arg).map(String::from),
+    }
+}
+
+/// The longest text a script function may build. A short script could otherwise fill the memory.
+pub(super) const MAX_TEXT_LEN: usize = 1024 * 1024;
+
+fn text_too_long() -> EvalResult { Failure(format!("The text is longer than {MAX_TEXT_LEN} bytes.")) }
+
+fn limit_text(result: EvalResult) -> EvalResult {
+    match result {
+        Value(text) if text.len() > MAX_TEXT_LEN => text_too_long(),
+        Named(values) if values.iter().map(|(key, value)| key.len() + value.len()).sum::<usize>() > MAX_TEXT_LEN => {
+            text_too_long()
+        }
+        result => result,
     }
 }
 
@@ -234,9 +249,11 @@ fn pad_values(args: &[EvalResult]) -> EvalResult {
     if width <= text.len() {
         return Value(text);
     }
-
     let fill_str = fill.chars().next().unwrap_or(' ').to_string();
     let count = width - text.len();
+    if count.saturating_mul(fill_str.len()).saturating_add(text.len()) > MAX_TEXT_LEN {
+        return text_too_long();
+    }
     match args.get(3).and_then(pad_text_value).as_deref() {
         Some("^") => {
             let left = count / 2;
@@ -256,6 +273,12 @@ fn replace_values(args: &[EvalResult]) -> EvalResult {
         // An unknown pattern or substitution leaves the first argument as it was.
         return args.first().cloned().unwrap_or(Undefined);
     };
+    if substitution.len() > pattern.len() {
+        let growth = text.matches(pattern).count().saturating_mul(substitution.len() - pattern.len());
+        if text.len().saturating_add(growth) > MAX_TEXT_LEN {
+            return text_too_long();
+        }
+    }
     Value(text.replace(pattern, substitution))
 }
 
@@ -275,6 +298,9 @@ fn format_values(args: &[EvalResult]) -> EvalResult {
             match arguments.next().and_then(format_arg) {
                 Some(argument) => formatted.push_str(&argument),
                 None => formatted.push_str("{}"),
+            }
+            if formatted.len() > MAX_TEXT_LEN {
+                return text_too_long();
             }
         } else {
             formatted.push(ch);
@@ -472,7 +498,7 @@ impl Expression {
                 };
                 if let Some(evaluate) = positional {
                     return match eval_args_in_place(name, args, ctx, accessor) {
-                        Ok(values) => evaluate(&values),
+                        Ok(values) => limit_text(evaluate(&values)),
                         Err(failure) => failure,
                     };
                 }
@@ -490,7 +516,7 @@ impl Expression {
                     }
                     Undefined
                 } else {
-                    match name {
+                    limit_text(match name {
                         BuiltInFunction::Concat => Value(concat_args(&evaluated_args).join("")),
                         BuiltInFunction::Uppercase => Value(concat_args(&evaluated_args).join(" ").to_uppercase()),
                         BuiltInFunction::Trim => Value(
@@ -597,7 +623,7 @@ impl Expression {
                             }
                             Undefined
                         }
-                    }
+                    })
                 }
             }
             Expression::MatchBlock(cases) => {

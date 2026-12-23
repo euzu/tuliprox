@@ -3,7 +3,7 @@ use crate::{
         ApiProxyConfig, ApiProxyServerInfo, CompiledMappings, Config, ConfigInput, ConfigInputFlags,
         ConfigInputOptions, ConfigTarget, CustomStreamResponse, FailoverOverrides, GracePeriodOptions, HdHomeRunConfig,
         HdHomeRunFlags, MediaToolCapabilities, PluginsConfig, ProxyUserCredentials, ReverseProxyDisabledHeaderConfig,
-        SourcesConfig, TargetOutput, TargetOverridesEntry, VodCatalogueSources,
+        ScheduleConfig, SourcesConfig, TargetOutput, TargetOverridesEntry, VodCatalogueSources,
     },
     utils,
 };
@@ -617,9 +617,16 @@ impl AppConfig {
 
     /// A schedule may name a source that no input uses any more. Only that schedule has nothing to do then, so this
     /// is a warning and not a reason to refuse the configuration.
-    fn warn_unused_scheduled_epg_sources(&self) {
+    fn warn_unused_scheduled_epg_sources(&self, sources: &SourcesConfig) {
         let config = self.config.load();
-        let sources = self.sources.load();
+        let schedules: &[ScheduleConfig] = config.schedules.as_deref().unwrap_or(&[]);
+        for name in Self::unused_scheduled_epg_source_names(schedules, sources) {
+            warn!("No input uses the EPG source '{name}' that a schedule names");
+        }
+    }
+
+    /// The names the schedules carry that no input of `sources` uses, in schedule order.
+    fn unused_scheduled_epg_source_names(schedules: &[ScheduleConfig], sources: &SourcesConfig) -> Vec<String> {
         let is_used = |name: &str| {
             sources
                 .inputs
@@ -628,11 +635,13 @@ impl AppConfig {
                 .flat_map(|epg| &epg.sources)
                 .any(|source| source.name.as_deref() == Some(name))
         };
-        for name in config.schedules.iter().flatten().filter_map(|schedule| schedule.epg_sources.as_ref()).flatten() {
-            if !is_used(name) {
-                warn!("No input uses the EPG source '{name}' that a schedule names");
-            }
-        }
+        schedules
+            .iter()
+            .filter_map(|schedule| schedule.epg_sources.as_ref())
+            .flatten()
+            .filter(|name| !is_used(name))
+            .cloned()
+            .collect()
     }
 
     fn check_scheduled_targets(&self, target_names: &HashSet<Cow<str>>) -> Result<(), TuliproxError> {
@@ -717,7 +726,7 @@ impl AppConfig {
         }
         let target_names = sources.get_unique_target_names();
         self.check_scheduled_targets(&target_names)?;
-        self.warn_unused_scheduled_epg_sources();
+        self.warn_unused_scheduled_epg_sources(sources);
         Self::check_unique_input_names(&sources.inputs)?;
         Self::check_target_storage_collisions(sources)?;
         let config = self.config.load();
@@ -991,6 +1000,57 @@ mod tests {
             Some("portal".to_string())
         );
         assert!(app_config.get_input_by_member_name(&"unknown".intern()).is_none());
+    }
+
+    #[test]
+    fn unused_scheduled_epg_sources_are_checked_against_the_candidate() {
+        use shared::model::ScheduleTaskType;
+        let schedule = |epg_sources: Option<Vec<String>>| ScheduleConfig {
+            schedule: "0 0 5 * * * *".to_string(),
+            task_type: ScheduleTaskType::EpgUpdate,
+            targets: None,
+            epg_sources,
+            plugin: None,
+            task: None,
+        };
+        let schedules = vec![schedule(Some(vec!["sport".to_string(), "news".to_string()])), schedule(None)];
+        let named_source = |name: &str| crate::model::EpgSource {
+            name: Some(name.intern()),
+            source_type: crate::model::EpgSourceType::Xmltv,
+            url: "https://example.invalid/guide.xml".to_string(),
+            priority: 0,
+            logo_override: false,
+            channel_id: None,
+            channel_title: None,
+            match_names: Vec::new(),
+            ics: None,
+            cache_duration_seconds: None,
+        };
+        let candidate_sources = |names: &[&str]| SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput {
+                epg: Some(crate::model::EpgConfig {
+                    sources: names.iter().map(|name| named_source(name)).collect(),
+                    configured_sources: None,
+                    smart_match: None,
+                }),
+                ..ConfigInput::default()
+            })],
+            ..SourcesConfig::default()
+        };
+
+        // The candidate dropped the last link to sport: the warning names it.
+        assert_eq!(
+            AppConfig::unused_scheduled_epg_source_names(&schedules, &candidate_sources(&["news"])),
+            vec!["sport".to_string()]
+        );
+        assert_eq!(
+            AppConfig::unused_scheduled_epg_source_names(&schedules, &candidate_sources(&["sport", "news"])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            AppConfig::unused_scheduled_epg_source_names(&schedules, &SourcesConfig::default()),
+            vec!["sport".to_string(), "news".to_string()]
+        );
     }
 
     #[test]

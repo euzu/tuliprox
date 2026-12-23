@@ -277,7 +277,7 @@ impl MusicBrainzClient {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MusicBrainzRunSummary {
     pub looked_up: usize,
-    /// Albums with new facts, which show after an index rebuild.
+    /// Albums with new facts that are stored, which show after an index rebuild.
     pub found: usize,
     pub stopped: bool,
 }
@@ -307,6 +307,19 @@ pub async fn run_musicbrainz_lookups(
     summary
 }
 
+/// Counts only what reached the disk: a count without a stored record would rebuild the index and
+/// look up the same albums again and again.
+async fn store_facts(
+    path: &Path,
+    pending: &mut Vec<(String, AlbumFacts)>,
+    found: &mut usize,
+    summary: &mut MusicBrainzRunSummary,
+) -> io::Result<()> {
+    flush(path, pending).await?;
+    summary.found += std::mem::take(found);
+    Ok(())
+}
+
 async fn look_up_albums(
     client: &MusicBrainzClient,
     dir: &Path,
@@ -330,6 +343,7 @@ async fn look_up_albums(
         }
     }
     let mut pending = Vec::new();
+    let mut found = 0;
     let mut failures = 0;
     for (key, lookup) in lookups {
         if cancelled() {
@@ -360,7 +374,7 @@ async fn look_up_albums(
             }
         }
         if facts.release_group_id.is_some() {
-            summary.found += 1;
+            found += 1;
         }
         let (tree_path, tree_key): (PathBuf, String) = (path.clone(), key.clone());
         if let Some(older) = blocking(move || Ok(read_record::<AlbumFacts>(&tree_path, &tree_key))).await? {
@@ -368,18 +382,18 @@ async fn look_up_albums(
         }
         pending.push((key, facts));
         if pending.len() >= WRITE_INTERVAL {
-            flush(&path, &mut pending).await?;
+            store_facts(&path, &mut pending, &mut found, summary).await?;
         }
     }
-    flush(&path, &mut pending).await
+    store_facts(&path, &mut pending, &mut found, summary).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         super::deezer::tests::{start_mock, MockServer, REAL_JPEG},
-        album_lookups, genre_title, is_archive_host, run_musicbrainz_lookups, year_of, AlbumFacts, MusicBrainzClient,
-        MusicBrainzFacts, DAY_SECS,
+        album_lookups, genre_title, is_archive_host, run_musicbrainz_lookups, store_facts, year_of, AlbumFacts,
+        MusicBrainzClient, MusicBrainzFacts, MusicBrainzRunSummary, DAY_SECS, MUSICBRAINZ_ALBUMS_FILE,
     };
     use crate::library::{
         music_index::MusicCover, DeezerArtwork, MediaMetadata, MetadataCacheEntry, MusicIndex, MusicLookups,
@@ -463,6 +477,21 @@ mod tests {
         let summary =
             run_musicbrainz_lookups(&client(&server.base), dir, &CONFIG, album_lookups(index), now, &|| false).await;
         (summary.looked_up, summary.found, summary.stopped)
+    }
+
+    #[tokio::test]
+    async fn only_stored_facts_count_as_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut summary = MusicBrainzRunSummary::default();
+        let record = || vec![("artist album".to_string(), AlbumFacts::default())];
+
+        let missing = dir.path().join("missing").join(MUSICBRAINZ_ALBUMS_FILE);
+        store_facts(&missing, &mut record(), &mut 1, &mut summary).await.expect_err("the directory is missing");
+        assert_eq!(summary.found, 0);
+
+        let path = dir.path().join(MUSICBRAINZ_ALBUMS_FILE);
+        store_facts(&path, &mut record(), &mut 1, &mut summary).await.expect("stored");
+        assert_eq!(summary.found, 1);
     }
 
     #[tokio::test]

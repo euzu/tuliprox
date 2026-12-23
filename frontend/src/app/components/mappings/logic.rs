@@ -186,6 +186,13 @@ pub fn is_current_answer(
 /// Whether the draft differs from the text on disk.
 pub fn is_dirty(draft_text: &str, saved_text: &str) -> bool { draft_text != saved_text }
 
+/// Whether a reload must keep the draft: while a save is pending the saved
+/// text still describes the file before that save, so a draft edited back to
+/// it is not clean yet and a reload must not replace it with the saved file.
+pub fn draft_survives_load(draft_text: &str, saved_text: &str, saving: bool) -> bool {
+    saving || is_dirty(draft_text, saved_text)
+}
+
 /// What an edit needs: a text edited back to the saved text restores the check result the
 /// saved text itself received, because the file on disk can be broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,10 +349,10 @@ pub const fn is_current_test_run(seq: u64, latest_seq: u64) -> bool { seq == lat
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        retain_saved_check, save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk,
-        text_for_editor, update_saved_file, CheckState, ConfigFileDto, ConfigFileErrorDto, EditAction, ErrorPosition,
-        SaveApply,
+        apply_save, draft_survives_load, edit_action, error_position, focus_position, is_current_answer, is_dirty,
+        marked_line, next_seq, retain_saved_check, save_enabled, save_still_current, select_after_load,
+        should_check_on_show, text_for_disk, text_for_editor, update_saved_file, CheckState, ConfigFileDto,
+        ConfigFileErrorDto, EditAction, ErrorPosition, SaveApply,
     };
     fn dto(error: &str, file: Option<&str>, line: Option<usize>, column: Option<usize>) -> ConfigFileErrorDto {
         ConfigFileErrorDto {
@@ -501,6 +508,16 @@ mod tests {
     fn the_next_sequence_number_wraps_around() {
         assert_eq!(next_seq(41), 42);
         assert_eq!(next_seq(u64::MAX), 0);
+    }
+
+    #[test]
+    fn a_load_keeps_the_draft_while_a_save_is_pending() {
+        // Edited back to the pre-save text while the save runs: the draft is
+        // not clean against the coming saved text and must survive the load.
+        assert!(draft_survives_load("old", "old", true));
+        assert!(!draft_survives_load("old", "old", false));
+        assert!(draft_survives_load("new", "old", false));
+        assert!(!draft_survives_load("same", "same", false));
     }
 
     #[test]
