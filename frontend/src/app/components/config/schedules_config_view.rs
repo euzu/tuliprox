@@ -21,7 +21,7 @@ use crate::{
     services::DialogService,
 };
 use cron::Schedule;
-use shared::model::{PluginTaskDto, ScheduleConfigDto, ScheduleTaskType, SchedulesConfigDto};
+use shared::model::{permission::Permission, PluginTaskDto, ScheduleConfigDto, ScheduleTaskType, SchedulesConfigDto};
 use std::{rc::Rc, str::FromStr};
 use yew::{platform::spawn_local, prelude::*};
 
@@ -315,9 +315,18 @@ pub fn SchedulesConfigView() -> Html {
     let handle_target_selection = selection_handler(&selected_targets, ALL_TARGETS_SENTINEL);
     let handle_epg_source_selection = selection_handler(&selected_epg_sources, ALL_EPG_SOURCES_SENTINEL);
 
-    let stale_targets = matches!(*selected_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate)
+    // Without the right to read a list it arrives empty, which says nothing about the stored names.
+    let auth = &services_ctx.auth;
+    let can_read_epg_sources = auth.has_permission(Permission::SourceRead);
+    let can_read_targets = can_read_epg_sources
+        || auth.has_any_permissions(
+            Permission::UserRead | Permission::UserWrite | Permission::PlaylistRead | Permission::PlaylistWrite,
+        );
+    let stale_targets = can_read_targets
+        && matches!(*selected_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate)
         && !stale_names(selected_targets.as_deref(), &all_targets, ALL_TARGETS_SENTINEL).is_empty();
-    let stale_epg_sources = *selected_type == ScheduleTaskType::EpgUpdate
+    let stale_epg_sources = can_read_epg_sources
+        && *selected_type == ScheduleTaskType::EpgUpdate
         && !stale_names(selected_epg_sources.as_deref(), &all_epg_sources, ALL_EPG_SOURCES_SENTINEL).is_empty();
     let handle_add_schedule = {
         let services = services_ctx.clone();
@@ -763,7 +772,7 @@ pub fn SchedulesConfigView() -> Html {
                             options={epg_options.clone()}
                         /> }
                     })}
-                    {html_if!(all_epg_sources.is_empty(), {
+                    {html_if!(can_read_epg_sources && all_epg_sources.is_empty(), {
                         <p>{translate.t("LABEL.EPG_SOURCES_EMPTY_HINT")}</p>
                     })}
                 </>
