@@ -594,10 +594,8 @@ pub fn PluginFrame(props: &PluginFrameProps) -> Html {
         use_effect_with((), move |()| {
             let callback =
                 Closure::<dyn FnMut(js_sys::Array, MutationObserver)>::wrap(Box::new(move |_records, _observer| {
-                    let next = read_theme();
-                    if next != *theme {
-                        theme.set(next);
-                    }
+                    // The handle still holds the theme of the first render, so there is nothing to compare with.
+                    theme.set(read_theme());
                 }));
             let observer = MutationObserver::new(callback.as_ref().unchecked_ref()).ok();
             if let (Some(observer), Some(body)) =
