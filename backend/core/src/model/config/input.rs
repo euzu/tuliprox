@@ -348,13 +348,21 @@ impl ConfigInput {
     /// Resolves the declared `auto` sources of the `changed` accounts again. `inputs` provides the accounts of linked
     /// sources. An account that has no usable credentials at the moment keeps its last address.
     fn refresh_auto_epg_sources(&mut self, inputs: &[Arc<Self>], changed: &[Arc<str>]) -> Result<(), TuliproxError> {
-        let Some(sources) = self.epg.as_ref().and_then(|epg| epg.configured_sources.clone()) else {
+        let Some(mut sources) = self.epg.as_ref().and_then(|epg| epg.configured_sources.clone()) else {
             return Ok(());
         };
         let mut input = self.epg_account();
-        let has_own_auto = sources.iter().any(|source| source.is_auto() && source.t_name.is_none());
-        if has_own_auto && input.generate_auto_epg_url().is_err() {
-            return Ok(());
+        if input.generate_auto_epg_url().is_err() {
+            let known = self.epg.iter().flat_map(|epg| &epg.sources);
+            let last = known
+                .filter(|known| known.name.is_none())
+                .find(|known| known.account_input.as_deref() == Some(&*self.name));
+            if let Some(last) = last {
+                for own in sources.iter_mut().filter(|source| source.is_auto() && source.t_name.is_none()) {
+                    own.url.clone_from(&last.url);
+                    own.t_input = Some(self.name.to_string());
+                }
+            }
         }
         let mut addresses = Vec::new();
         for source in sources.iter().filter(|source| source.is_auto()) {

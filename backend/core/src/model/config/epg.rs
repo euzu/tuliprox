@@ -230,7 +230,9 @@ mod tests {
         let account = Arc::make_mut(&mut inputs[1]);
         (account.username, account.password, account.url) = (None, None, "http://b.invalid".into());
         crate::model::refresh_auto_epg_sources(&mut inputs, &["b".intern()]).unwrap();
-        assert_eq!(urls(&inputs, 2), [guide("b", "old"), guide("a", "new")], "without credentials the address stays");
+        assert_eq!(urls(&inputs, 1), [guide("b", "old")], "without credentials the address stays");
+        assert_eq!(urls(&inputs, 2), [guide("b", "old"), guide("a", "new")]);
+        assert_eq!(inputs[1].epg.as_ref().unwrap().sources[0].account_input.as_deref(), Some("b"));
     }
 
     #[test]
