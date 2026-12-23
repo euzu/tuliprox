@@ -418,8 +418,10 @@ no other server sees a valid token.
 
 Lists of a signed input never contain the raw provider URL, whatever `mask_redirect_url` says:
 M3U lists link back to Tuliprox, Xtream lists publish no `direct_source`, and items of a signed
-input stay out of the static M3U file, because a file has no viewer to sign for. Turning signing
-on changes the delivered lists and their tags, so players pick up the change on the next refresh.
+input stay out of the static M3U file, because a file has no viewer to sign for. The same goes for
+STRM files of an output without `username`. Files written before signing was turned on keep their
+content until the next playlist update. Turning signing on changes the delivered lists and their
+tags, so players pick up the change on the next refresh.
 
 ```yaml
 inputs:
@@ -460,7 +462,11 @@ Without a template, the HMAC schemes place `expires` and the signature as query 
 The `secure_link` signature covers, in this order, the expiry, the request path, the client IP
 (only with `bind_client_ip`) and the secret, MD5-hashed and base64url-encoded without padding,
 which is the format the nginx module produces. The `hmac_sha256` signature covers the request
-path and the expiry separated by `:`, plus `:` and the client IP when bound. Existing query
+path and the expiry separated by `:`, plus `:` and the client IP when bound. Both sign the path of
+the provider URL, also when a template puts the signature into the path. The client IP comes from
+`X-Real-IP` or `X-Forwarded-For` when present, so use `bind_client_ip` only behind a reverse proxy
+that sets these headers itself. Stream previews of Stalker channels in the Web UI are signed without
+a client IP. Existing query
 parameters, IPv6 hosts and percent-encoding of the final URL stay intact; only a parameter with
 the name of a signing parameter is replaced. The template applies to stream URLs only.
 

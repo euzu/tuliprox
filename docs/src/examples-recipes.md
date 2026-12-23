@@ -348,8 +348,9 @@ inputs:
 
 Tuliprox appends `?token=<jwt>` to the final provider URL. The token carries `sub` (by default a
 32 character hex HMAC-SHA256 of the user name, or the plain name with `subject: username`),
-`stream` (input name and provider stream id, for example `my-provider/81356`), `exp`, `iat`,
-`jti`, and the optional `aud`, `iss` and `ip` claims. The origin verifies the HS256 signature
-with the same secret, checks `exp` against its own clock within the configured `ttl_secs`, and
-forwards accepted requests. Any JWT library with HS256 support works; no Tuliprox-specific code
+`stream` (input name and provider stream id, for example `my-provider/81356`), `path` (the path of
+the signed URL), `exp`, `iat`, `jti`, and the optional `aud`, `iss` and `ip` claims. The origin
+verifies the HS256 signature with the same secret, checks `exp` against its own clock, compares
+`path` with the path of the request, and forwards accepted requests. Without the `path` check a
+token opens every stream of the origin until it expires. Any JWT library with HS256 support works; no Tuliprox-specific code
 is needed on the origin.
