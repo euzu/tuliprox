@@ -34,27 +34,19 @@ pub(super) fn read_record<V: LookupRecord>(path: &Path, key: &str) -> Option<V> 
     })
 }
 
-/// Reads every record. Blocking. Records behind a damaged part are left out.
-pub(super) fn read_all<V: LookupRecord>(path: &Path) -> Vec<(String, V)> {
+/// Reads every record. Blocking. A missing file reads as empty; any
+/// other failure is an error, so a damaged part is not read as a
+/// shorter list.
+pub(super) fn read_all<V: LookupRecord>(path: &Path) -> io::Result<Vec<(String, V)>> {
     if !path.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let mut query = BPlusTreeQuery::<String, V>::try_new(path)?;
     let mut records = Vec::new();
-    match BPlusTreeQuery::<String, V>::try_new(path) {
-        Ok(mut query) => {
-            for record in query.iter() {
-                match record {
-                    Ok(record) => records.push(record),
-                    Err(err) => {
-                        error!("Failed to read the lookup records of {}: {err}", path.display());
-                        break;
-                    }
-                }
-            }
-        }
-        Err(err) => error!("Failed to open the lookup records of {}: {err}", path.display()),
+    for record in query.iter() {
+        records.push(record?);
     }
-    records
+    Ok(records)
 }
 
 fn open_for_update<V: LookupRecord>(path: &Path) -> io::Result<BPlusTreeUpdate<String, V>> {

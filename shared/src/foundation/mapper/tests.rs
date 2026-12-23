@@ -1201,6 +1201,82 @@ fn script_functions_never_build_huge_texts() {
     assert_eq!(name_after("a = pad(\"\", 500000, \"\u{130}\")\n@Name = title_case(a)").as_ref(), "kept");
 }
 
+#[test]
+fn split_text_of_exactly_the_limit_passes_first() {
+    let text = "a".repeat(1024 * 1024);
+    let script = MapperScript::parse(r#"@Title = first(split(@Name, ","))"#, None).expect("script parses");
+    let mut channel = PlaylistItem { header: PlaylistItemHeader { name: text.clone().into(), ..Default::default() } };
+    let mut accessor =
+        ValueAccessor { pli: &mut channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+
+    let outcome = script.eval(&mut accessor, None);
+
+    assert_eq!(outcome.diagnostics, []);
+    assert_eq!(channel.header.title.as_ref(), text.as_str());
+}
+
+#[test]
+fn a_limit_failure_inside_for_each_reaches_the_caller() {
+    let script = MapperScript::parse(
+        "genres = split(@Genre, \",\")\n\
+         genres.for_each((_, gen) => {\n\
+             @Title = concat(@Name, @Name)\n\
+         })",
+        None,
+    )
+    .expect("script parses");
+    let mut video = PlaylistItem {
+        header: PlaylistItemHeader {
+            title: "kept".into(),
+            name: "a".repeat(600_000).into(),
+            additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                details: Some(VideoStreamDetailProperties {
+                    genre: Some("A, B".intern()),
+                    ..VideoStreamDetailProperties::default()
+                }),
+                ..VideoStreamProperties::default()
+            }))),
+            ..Default::default()
+        },
+    };
+    let mut accessor =
+        ValueAccessor { pli: &mut video, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+
+    let outcome = script.eval(&mut accessor, None);
+
+    assert_eq!(outcome.diagnostics.len(), 1);
+    assert_eq!(outcome.diagnostics[0].statement, 1);
+    assert!(outcome.diagnostics[0].message.contains("longer than 1048576 bytes"), "{}", outcome.diagnostics[0].message);
+    assert_eq!(video.header.title.as_ref(), "kept");
+}
+
+#[test]
+fn a_limit_failure_inside_a_block_reaches_the_caller() {
+    let script = MapperScript::parse(
+        "match {\n\
+             _ => {\n\
+                 @Title = concat(@Name, @Name)\n\
+                 @Group = \"News\"\n\
+             }\n\
+         }",
+        None,
+    )
+    .expect("script parses");
+    let mut channel = PlaylistItem {
+        header: PlaylistItemHeader { title: "kept".into(), name: "a".repeat(600_000).into(), ..Default::default() },
+    };
+    let mut accessor =
+        ValueAccessor { pli: &mut channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+
+    let outcome = script.eval(&mut accessor, None);
+
+    assert_eq!(outcome.diagnostics.len(), 1);
+    assert_eq!(outcome.diagnostics[0].statement, 0);
+    assert!(outcome.diagnostics[0].message.contains("longer than 1048576 bytes"), "{}", outcome.diagnostics[0].message);
+    assert_eq!(channel.header.title.as_ref(), "kept");
+    assert_eq!(channel.header.group.as_ref(), "News", "the statement after the failed one still runs");
+}
+
 /// The `.pest` file is the documentation copy of the `#[grammar_inline = ...]` block in `parser.rs`.
 #[test]
 fn mapper_pest_matches_inline_grammar() {

@@ -6,7 +6,7 @@ use crate::{
         MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups, MusicOverrideStore, MusicScanDir,
     },
 };
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail, PlaylistUpdateRunId};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -359,8 +359,8 @@ impl AppState {
             .as_ref()
             .is_some_and(|update| update.musicbrainz.enabled)
             .then(|| storage.musicbrainz_dir());
-        let built = tokio::task::spawn_blocking(move || {
-            let facts = facts_dir.as_deref().map(MusicBrainzFacts::load).unwrap_or_default();
+        let built = tokio::task::spawn_blocking(move || -> Result<MusicIndex, std::io::Error> {
+            let facts = facts_dir.as_deref().map(MusicBrainzFacts::load).transpose()?.unwrap_or_default();
             let lookups = MusicLookups { deezer: &deezer, facts: &facts };
             let mut index =
                 MusicIndex::build_with_lookups(&entries, &scan_dirs, &ignored_articles, lookups, &overrides);
@@ -368,32 +368,43 @@ impl AppState {
             if let Err(err) = index.page_out_track_tags(&index_dir) {
                 error!("Music track tags stay in memory, their file could not be written: {err}");
             }
-            index
+            Ok(index)
         })
         .await;
         match built {
-            Ok(index) => {
-                let count = index.track_count();
-                let published_refs = index.custom_cover_files();
-                if self.music_index.publish(generation, index) {
-                    info!("Music index rebuilt: {count} tracks");
-                    // Superseded cover files retire only now that
-                    // the new snapshot is live; a sweep failure
-                    // leaves them for the next rebuild.
-                    if let Err(err) = overrides_store.sweep_unreferenced_cover_files(&published_refs).await {
-                        error!("Music cover sweep failed: {err}");
-                    }
-                    self.spawn_deezer_artwork_job();
-                } else {
-                    debug!("Music index rebuild dropped: a newer rebuild superseded it");
-                }
-                true
+            Ok(Err(err)) => {
+                warn!("Music index rebuild keeps the previous index, the MusicBrainz facts could not be read: {err}");
+                false
             }
+            Ok(Ok(index)) => self.publish_music_index(generation, index, &overrides_store).await,
             Err(err) => {
                 error!("Music index rebuild failed: {err}");
                 false
             }
         }
+    }
+
+    async fn publish_music_index(
+        self: &Arc<Self>,
+        generation: u64,
+        index: MusicIndex,
+        overrides_store: &MusicOverrideStore,
+    ) -> bool {
+        let count = index.track_count();
+        let published_refs = index.custom_cover_files();
+        if self.music_index.publish(generation, index) {
+            info!("Music index rebuilt: {count} tracks");
+            // Superseded cover files retire only now that
+            // the new snapshot is live; a sweep failure
+            // leaves them for the next rebuild.
+            if let Err(err) = overrides_store.sweep_unreferenced_cover_files(&published_refs).await {
+                error!("Music cover sweep failed: {err}");
+            }
+            self.spawn_deezer_artwork_job();
+        } else {
+            debug!("Music index rebuild dropped: a newer rebuild superseded it");
+        }
+        true
     }
 
     /// Starts the online music lookups in the background. One job
