@@ -8,6 +8,9 @@ pub(crate) fn create_cors_layer<const N: usize>(methods: [axum::http::Method; N]
         .allow_methods(methods)
         .allow_headers(tower_http::cors::Any)
         .expose_headers([
+            axum::http::header::ETAG,
+            axum::http::HeaderName::from_static(super::endpoints::list_etag::HEADER_DELTA),
+            axum::http::HeaderName::from_static(super::endpoints::list_etag::HEADER_DELTA_BASE),
             axum::http::HeaderName::from_static(HEADER_TULIPROX_FALLBACK),
             axum::http::HeaderName::from_static(HEADER_TULIPROX_REJECTION),
             axum::http::HeaderName::from_static(HEADER_TULIPROX_STREAM_UID),
@@ -66,6 +69,11 @@ mod tests {
         assert!(
             expose.contains(HEADER_TULIPROX_STREAM_UID),
             "expected expose headers to contain {HEADER_TULIPROX_STREAM_UID}, got {expose}"
+        );
+        let names: Vec<_> = expose.split(',').map(str::trim).collect();
+        assert!(
+            names.contains(&"etag") && names.contains(&"im"),
+            "a player reads the tag and the delta kind: {expose}"
         );
         assert!(
             expose.contains(HEADER_TULIPROX_PLAYER_API_PATH),

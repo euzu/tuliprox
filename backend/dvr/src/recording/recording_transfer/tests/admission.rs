@@ -618,3 +618,20 @@ async fn a_capture_waiting_for_capacity_fails_when_maintenance_starts() {
     assert_eq!(settled.error.as_deref(), Some(MAINTENANCE_REASON));
     assert_eq!(stub.acquire_count(), 1, "no further slot was requested");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_capture_whose_input_was_removed_fails_with_the_input_name() {
+    let dir = TempDir::new().expect("tempdir");
+    let queue = queued_live_capture(&dir).await;
+    let stub = StubCapacity::with_room();
+    stub.set_removed("provider", true);
+
+    start_worker_with(&stub, &queue).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let finished = queue.finished.read().await;
+    let settled = finished.first().expect("the capture reached a terminal state");
+    assert_eq!(settled.state, RecordingTaskState::Failed);
+    assert_eq!(settled.error.as_deref(), Some("Recording input provider is not configured"), "and it says why");
+    assert_eq!(stub.acquire_count(), 0, "no provider slot was requested");
+}

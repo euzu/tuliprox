@@ -20,6 +20,8 @@ mod guide_visibility;
 mod imdb;
 mod library_repository;
 mod lineup_guide_index;
+mod list_delta;
+mod list_state;
 mod live_stream_metadata_repository;
 mod m3u_playlist_iterator;
 mod m3u_repository;
@@ -65,6 +67,7 @@ pub use geoip::*;
 pub use imdb::*;
 pub use library_repository::*;
 pub use lineup_guide_index::*;
+pub use list_delta::*;
 pub use live_stream_metadata_repository::{
     load_input_live_bitrate_bps, persist_input_live_bitrate_bps, LiveBitratePersistenceOutcome,
 };
