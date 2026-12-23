@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Messages in the Web UI are a neutral box with a coloured line at the side instead of a fully coloured one, and stay
+  inside the screen on a phone.
 - **EPG sources are separate from inputs.** Every guide is defined once in `epg_sources` with a name, and an input only
   links the ones it uses, with priority and logo override. `url: auto` works there too: `input` names the account that
   delivers the guide, and other inputs can use the same guide. Guides that are defined inside inputs move to

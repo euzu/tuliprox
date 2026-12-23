@@ -76,6 +76,7 @@ body {
   --source-editor-sidebar-collapsed-width: 2rem;
   --source-editor-sidebar-expanded-width: 10rem;
   --source-editor-block-marker-width: 4px;
+  --toastr-marker-width: 5px;
   --source-editor-form-width: 56rem;
   --source-editor-form-sections-width: 13rem;
 
@@ -595,14 +596,10 @@ body {
   --metadata-queue-oldest-color: var(--theme-warning);
   --metadata-queue-pause-color: var(--theme-info);
 
-  --toastr-success-color: var(--theme-contrast-inverse);
-  --toastr-success-background-color: color-mix(in srgb, var(--theme-success) 70%, transparent);
-  --toastr-error-color: var(--theme-contrast-inverse);
-  --toastr-error-background-color: color-mix(in srgb, var(--theme-danger-strong) 70%, transparent);
-  --toastr-info-color: var(--theme-contrast-inverse);
-  --toastr-info-background-color: color-mix(in srgb, var(--theme-primary-border) 70%, transparent);
-  --toastr-warning-color: var(--theme-contrast-inverse);
-  --toastr-warning-background-color: color-mix(in srgb, var(--theme-warning-bright) 70%, transparent);
+  --toastr-success-color: var(--theme-success);
+  --toastr-error-color: var(--theme-danger-strong);
+  --toastr-info-color: var(--theme-primary-border);
+  --toastr-warning-color: var(--theme-warning-bright);
   --toastr-shadow: var(--theme-shadow-toast);
 
   --spinner-color: color-mix(in srgb, var(--theme-contrast-inverse) 40%, transparent);
