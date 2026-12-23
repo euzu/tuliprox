@@ -134,6 +134,10 @@ impl RecordingCapacityPort for ProviderCapacityAdapter {
             if crate::api::api_utils::recording_headers_differ(app_config, &resolved.input) {
                 return false;
             }
+            let inputs = self.inputs_for_recording(target_name, &resolved.input.name, virtual_id).await;
+            if crate::api::api_utils::recording_headers_differ_for_inputs(app_config, &inputs) {
+                return false;
+            }
 
             if !crate::api::api_utils::is_stream_share_enabled(shared::model::PlaylistItemType::Live, &resolved.target)
             {

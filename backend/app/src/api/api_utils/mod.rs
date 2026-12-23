@@ -241,7 +241,7 @@ pub(crate) mod tests;
 
 mod activation;
 pub(crate) mod auth;
-pub(crate) use auth::recording_headers_differ;
+pub(crate) use auth::{recording_headers_differ, recording_headers_differ_for_inputs};
 mod catchup;
 mod clock;
 pub(crate) mod failover_group;

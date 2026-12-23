@@ -1,20 +1,21 @@
 use crate::{
     frame::{FrameDecoder, FrameValidator},
-    hls_probe::{parse_key_tag, parse_map_tag, HlsDownloadContext, HlsKeyState},
+    hls_probe::{extract_account_token, parse_key_tag, parse_map_tag, HlsDownloadContext, HlsKeyState},
     protocol::RunId,
     TestkitError,
 };
 use bytes::BytesMut;
 use futures::StreamExt;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use tokio::sync::watch;
 use url::Url;
 
 const SEGMENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MANIFEST_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const MANIFEST_RELOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-/// Consecutive `503 Service Unavailable` manifest responses a player reloads through, as
-/// hls.js and ffmpeg do for a live media playlist.
-const MANIFEST_UNAVAILABLE_RETRIES: usize = 3;
+/// Consecutive `503 Service Unavailable` manifest responses a player reloads through. With the
+/// reload interval this is about 3 seconds, the time hls.js keeps retrying a live media playlist.
+const MANIFEST_UNAVAILABLE_RETRIES: usize = 6;
 
 pub async fn read_segments(
     manifest_url: &str,
@@ -24,7 +25,8 @@ pub async fn read_segments(
     headers: &BTreeMap<String, String>,
 ) -> Result<u64, TestkitError> {
     let mut manifest_url = parse_manifest_url(manifest_url)?;
-    read_playlist(&mut manifest_url, expected_run_id, expected_marker, minimum_frames, headers).await
+    let accounts = watch::Sender::default();
+    read_playlist(&mut manifest_url, expected_run_id, expected_marker, minimum_frames, headers, &accounts).await
 }
 
 pub fn parse_manifest_url(manifest_url: &str) -> Result<Url, TestkitError> {
@@ -34,7 +36,7 @@ pub fn parse_manifest_url(manifest_url: &str) -> Result<Url, TestkitError> {
 /// Reads segments until `minimum_frames` were decoded. `manifest_url` is advanced to the media
 /// playlist a player keeps reloading: the target of redirects and of a master playlist's first
 /// variant. Continuing a playback from it never re-enters the entry URL, which would start a new
-/// playback session.
+/// playback session. `accounts` collects the origin accounts whose segments were decoded and validated.
 #[allow(clippy::too_many_lines)]
 pub async fn read_playlist(
     manifest_url: &mut Url,
@@ -42,6 +44,7 @@ pub async fn read_playlist(
     expected_marker: u32,
     minimum_frames: u64,
     headers: &BTreeMap<String, String>,
+    accounts: &watch::Sender<BTreeSet<String>>,
 ) -> Result<u64, TestkitError> {
     let client = reqwest::Client::builder().http1_only().build()?;
     let mut frames = 0;
@@ -135,9 +138,19 @@ pub async fn read_playlist(
                 body_bytes.extend_from_slice(&chunk);
             }
             let encrypted = matches!(key_state, HlsKeyState::Aes { .. });
-            let plaintext = download
-                .prepare_segment(manifest_url, &segment, segment_sequence, &key_state, map_uri.as_deref(), &body_bytes)
-                .await?;
+            let plaintext = tokio::time::timeout_at(
+                deadline,
+                download.prepare_segment(
+                    manifest_url,
+                    &segment,
+                    segment_sequence,
+                    &key_state,
+                    map_uri.as_deref(),
+                    &body_bytes,
+                ),
+            )
+            .await
+            .map_err(|_| TestkitError::Protocol("HLS key or init request exceeded overall deadline".to_owned()))??;
             let mut segment_frames = 0_u64;
             for frame in FrameDecoder::default().push(&plaintext)? {
                 validator.validate(&frame)?;
@@ -151,6 +164,9 @@ pub async fn read_playlist(
                 } else {
                     format!("HLS segment {segment} contains no valid frame")
                 }));
+            }
+            if let Some(account) = extract_account_token(&plaintext) {
+                accounts.send_if_modified(|seen| seen.insert(account));
             }
             frames += segment_frames;
             if frames >= minimum_frames {

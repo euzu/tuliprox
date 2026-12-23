@@ -566,7 +566,8 @@ pub(crate) async fn stream_response_with_provider_handle(
 
     // A recording whose headers change the upstream request must neither join nor publish a share.
     let recording_request_differs = user.is_recording_proxy_user()
-        && crate::api::api_utils::auth::recording_headers_differ(&app_state.app_config, &initial_input);
+        && (crate::api::api_utils::auth::recording_headers_differ(&app_state.app_config, &initial_input)
+            || crate::api::api_utils::auth::recording_headers_differ_for_source(&app_state.app_config, &source));
     let dedicated_active = dedicated && user.player_features.source_switch;
     let allow_shared_reuse = !dedicated_active
         && !recording_request_differs

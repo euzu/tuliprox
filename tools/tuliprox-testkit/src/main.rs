@@ -13,7 +13,7 @@ use futures::StreamExt;
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
     net::SocketAddr,
     path::PathBuf,
@@ -1674,6 +1674,9 @@ async fn profiled_hls_response(
     let mut combined = BytesMut::with_capacity(parts.0.len() + parts.1.len());
     combined.extend_from_slice(&parts.0);
     combined.extend_from_slice(&parts.1);
+    if account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::MpegTs {
+        combined.extend_from_slice(&tuliprox_testkit::hls_probe::account_token_bytes(label));
+    }
     let clear_ts = account_profile.encryption == tuliprox_testkit::hls_probe::HlsEncryption::None
         && account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::MpegTs;
     let (payload, content_type): (Bytes, &'static str) = if clear_ts {
@@ -2089,6 +2092,7 @@ async fn run_hls_until_released(
     assert_headers: Option<BTreeMap<String, String>>,
     ready: oneshot::Sender<Option<String>>,
     mut release: oneshot::Receiver<()>,
+    accounts: watch::Sender<BTreeSet<String>>,
 ) -> Result<PlaybackOutcome, TestkitError> {
     let mut ready = Some(ready);
     // Later rounds reload the resolved media playlist like a player; re-entering the entry URL
@@ -2130,7 +2134,7 @@ async fn run_hls_until_released(
                     PlaybackOutcome::UnexpectedEof { frames: 0, bytes: 0 }
                 });
             }
-            result = read_playlist(&mut playlist_url, &expected_run_id, expected_marker, required_frames, &headers) => {
+            result = read_playlist(&mut playlist_url, &expected_run_id, expected_marker, required_frames, &headers, &accounts) => {
                 if let Err(err) = result {
                     return Ok(if ready.is_none() {
                         PlaybackOutcome::StreamInterrupted {
@@ -2160,11 +2164,22 @@ fn is_hls_manifest_url(url: &str) -> bool {
     })
 }
 
+const VALIDATED_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(20);
+
 struct HeldPlayback {
     playback_id: String,
     release: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<PlaybackOutcome, TestkitError>>,
     resolved_url: Option<String>,
+    /// Origin accounts whose segments an HLS viewer validated; closed for every other viewer.
+    accounts: watch::Receiver<BTreeSet<String>>,
+}
+
+/// Waits until a held HLS viewer validated a segment of `account`; false when it ended or took too long.
+async fn wait_for_validated_account(accounts: &mut watch::Receiver<BTreeSet<String>>, account: &str) -> bool {
+    tokio::time::timeout(VALIDATED_ACCOUNT_TIMEOUT, accounts.wait_for(|seen| seen.contains(account)))
+        .await
+        .is_ok_and(|seen| seen.is_ok())
 }
 
 fn matches_expected_eviction(
@@ -2535,7 +2550,13 @@ async fn start_held_vod_playback(
                     Err(err) => Err(TestkitError::Protocol(format!("task error: {err}"))),
                 }
             } else {
-                Ok(Ok(HeldPlayback { playback_id, release: release_tx, task, resolved_url: None }))
+                Ok(Ok(HeldPlayback {
+                    playback_id,
+                    release: release_tx,
+                    task,
+                    resolved_url: None,
+                    accounts: watch::channel(BTreeSet::new()).1,
+                }))
             }
         }
         Ok(Err(_)) => match task.await {
@@ -2562,6 +2583,7 @@ async fn start_held_playback(
 ) -> Result<Result<HeldPlayback, PlaybackOutcome>, TestkitError> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
+    let (accounts_tx, accounts) = watch::channel(BTreeSet::new());
     let task = if is_hls_manifest_url(url) {
         tokio::spawn(run_hls_until_released(
             url.to_owned(),
@@ -2572,6 +2594,7 @@ async fn start_held_playback(
             assert_headers,
             ready_tx,
             release_rx,
+            accounts_tx,
         ))
     } else {
         tokio::spawn(run_agent_until_released(
@@ -2586,7 +2609,7 @@ async fn start_held_playback(
         ))
     };
     match tokio::time::timeout(Duration::from_secs(10), ready_rx).await {
-        Ok(Ok(resolved_url)) => Ok(Ok(HeldPlayback { playback_id, release: release_tx, task, resolved_url })),
+        Ok(Ok(resolved_url)) => Ok(Ok(HeldPlayback { playback_id, release: release_tx, task, resolved_url, accounts })),
         Ok(Err(_)) => match task.await {
             Ok(Ok(outcome)) => Ok(Err(outcome)),
             Ok(Err(error)) => Err(error),
@@ -5064,6 +5087,17 @@ async fn execute_scenario_steps_with_probe<'a>(
                             .release(&stop.playback_id)?;
                     }
                 }
+                if let Some(account) = stop.after_account.as_deref() {
+                    let validated = match held_playbacks.get_mut(&stop.playback_id) {
+                        Some(held) => wait_for_validated_account(&mut held.accounts, account).await,
+                        None => false,
+                    };
+                    if !validated {
+                        eprintln!("stop step {}: the viewer validated no segment of {account}", step.command_id);
+                        any_failed = true;
+                        events.push((stop.playback_id.as_str(), "account_not_validated_before_stop"));
+                    }
+                }
                 if let Some(ts) = tv_ts_playbacks.remove(&stop.playback_id) {
                     abort_playback_task(ts.task).await;
                     events.push((stop.playback_id.as_str(), "stopped"));
@@ -5078,7 +5112,10 @@ async fn execute_scenario_steps_with_probe<'a>(
                         Ok(Ok(PlaybackOutcome::ExplicitStop | PlaybackOutcome::Streaming { .. })) => {
                             events.push((stop.playback_id.as_str(), "stopped"));
                         }
-                        Ok(Ok(_) | Err(_)) | Err(_) => any_failed = true,
+                        ended => {
+                            eprintln!("stop step {}: the playback had already ended: {ended:?}", step.command_id);
+                            any_failed = true;
+                        }
                     }
                 } else if let Some(agent) = remote_playbacks.remove(&stop.playback_id) {
                     let outcome = dispatch_remote_stop(
@@ -6821,7 +6858,11 @@ mod tests {
             .await
             .map_err(|error| TestkitError::Protocol(error.to_string()))?;
         let slow_elapsed = started.elapsed();
-        assert_eq!(fast_body, slow_body);
+        // The bodies carry the same frames and end with the name of their own account.
+        let frames = |body: &[u8], account: &str| {
+            body.strip_suffix(tuliprox_testkit::hls_probe::account_token_bytes(account).as_slice()).map(<[u8]>::to_vec)
+        };
+        assert!(frames(&slow_body, "input-a").is_some_and(|slow| Some(slow) == frames(&fast_body, "input-b")));
         assert!(slow_elapsed >= Duration::from_millis(300), "profile delivery was too fast: {slow_elapsed:?}");
         Ok(())
     }
