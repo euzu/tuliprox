@@ -1,6 +1,6 @@
 use super::{
     commit_ordered_page_refs_under_existing_lock, encode_value, invalid_data, invalid_input, is_verified,
-    mark_verified, query_transaction, recover_pending_under_existing_lock, stage_delete, stage_upsert,
+    mark_verified, query_transaction, recover_pending_under_existing_lock, recovery_error, stage_delete, stage_upsert,
     validate_transaction_links, verify_full, with_exclusive_sidecar, BPlusTree, BPlusTreeMetadata, BPlusTreeQuery,
     BPlusTreeUpdate, DatabaseHeader, DatabaseImage, ExclusiveSidecarGuard, FlushPolicy, VerifiedIdentity,
     WalOperationError, WalOutcome, WriteScratch, WriteTransaction, PAGE_SIZE,
@@ -64,7 +64,8 @@ where
             return Ok(());
         }
         let guard = ExclusiveSidecarGuard::acquire(&self.filepath)?;
-        recover_pending_under_existing_lock(&self.filepath)?;
+        // Marked as recovery: a cleanup that still fails belongs to an earlier batch, nothing of this one is written.
+        recover_pending_under_existing_lock(&self.filepath).map_err(recovery_error)?;
         let (base, header) = DatabaseImage::open(&self.filepath)?;
         if header.database_id != self.database_id
             || header.generation != self.verified_generation

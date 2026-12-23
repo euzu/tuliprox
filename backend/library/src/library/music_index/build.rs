@@ -350,7 +350,17 @@ pub(super) fn build_index(
             owned_metadata.as_ref().unwrap_or(metadata)
         };
         let custom_cover = track_override.and_then(|override_| override_.cover_file.as_deref());
-        push_track(&mut builders, &mut tracks, entry, effective, folder_id, lookups, custom_cover);
+        // An override that names the genres, even with an empty list, must not gain the stored ones back.
+        let genres_overridden = track_override.is_some_and(|override_| override_.genres.is_some());
+        push_track(
+            &mut builders,
+            &mut tracks,
+            entry,
+            effective,
+            folder_id,
+            lookups,
+            &TrackExtras { custom_cover, genres_overridden },
+        );
     }
 
     let genre_names = sort_genres(&builders.genre_names, &mut tracks);
@@ -543,6 +553,12 @@ fn resolve_album(
     album_idx
 }
 
+/// The per-track inputs that come from an override rather than the tags.
+struct TrackExtras<'a> {
+    custom_cover: Option<&'a str>,
+    genres_overridden: bool,
+}
+
 fn push_track(
     builders: &mut Builders,
     tracks: &mut Vec<MusicTrack>,
@@ -550,8 +566,10 @@ fn push_track(
     m: &MusicMetadata,
     folder_id: Option<u32>,
     lookups: MusicLookups<'_>,
-    custom_cover: Option<&str>,
+    extras: &TrackExtras<'_>,
 ) {
+    let custom_cover = extras.custom_cover;
+    let genres_overridden = extras.genres_overridden;
     let mut artist_names = effective_artists(m);
     if artist_names.is_empty() {
         artist_names.push(UNKNOWN_ARTIST.to_string());
@@ -566,7 +584,7 @@ fn push_track(
 
     let facts = lookups.facts.album(primary_album_name, non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM));
     let mut genres = effective_genres(m);
-    if genres.is_empty() {
+    if genres.is_empty() && !genres_overridden {
         genres.extend(facts.and_then(|facts| facts.genre.clone()));
     }
     let genre_ids = genres.iter().map(|name| builders.genre_idx(name)).collect::<Vec<_>>();

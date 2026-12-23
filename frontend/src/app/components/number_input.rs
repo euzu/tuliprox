@@ -445,6 +445,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_lifetime_field_restores_empty_and_negative_input() {
+        // The signing lifetime field passes min 0 without an empty allowance:
+        // empty and negative text restores the saved value instead of staying.
+        assert_eq!(decide_i64_input("", false, false, Some(0), None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("-5", false, false, Some(0), None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("-", false, false, Some(0), None), I64InputDecision::Restore);
+        assert_eq!(decide_i64_input("120", false, false, Some(0), None), I64InputDecision::Emit(Some(120)));
+    }
+
+    #[test]
     fn decide_float_input_rejects_scientific_notation_and_letters() {
         // Scientific notation must not collapse to its digits.
         assert_eq!(decide_float_input("1e2"), FloatInputDecision::Restore);

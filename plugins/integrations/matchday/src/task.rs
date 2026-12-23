@@ -755,9 +755,11 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         ("jolpica", jolpica_backoff_until),
         ("thesportsdb", thesportsdb_backoff_until),
         ("mlbstats", mlbstats_backoff_until),
-        ("hockeytech", hockeytech_backoff_until),
+        // An optional request can ask for a wait although the games arrived, and the wait of an earlier run can
+        // still last. Both only go into the report, they do not excuse the failures of this run.
+        ("hockeytech", hockeytech_backoff_until.or_else(|| hockeytech.backoff_until())),
         ("nascar", nascar_backoff_until),
-        ("squiggle", squiggle_backoff_until),
+        ("squiggle", squiggle_backoff_until.or_else(|| squiggle.backoff_until())),
         ("bellmedia", bellmedia_backoff_until),
     ] {
         if let Some(until) = until {
@@ -1919,6 +1921,11 @@ fn refresh_range_window_league<E: std::fmt::Display>(
             return RangeStep::Backoff(until);
         }
         Err((None, err)) => {
+            // A fetch that runs into the budget (the Bell Media schedule groups do) ends
+            // the step like the deadline checks of the other providers, not as a failure.
+            if clock::now_unix() >= deadline {
+                return RangeStep::Deadline;
+            }
             warn!("could not fetch {}: {err}", subject(code));
             if let Some(seasons) = in_run_seasons.as_mut() {
                 seasons.insert((code.to_string(), 0), None);
@@ -2384,6 +2391,22 @@ mod tests {
         );
         assert_eq!(mock::http_requests().len(), 4, "the 5xx is retried three times, the 429 is asked once");
         assert!(!cache::is_present("nfl", 20261128), "a wait is never cached as an empty day");
+    }
+
+    #[test]
+    fn the_wait_of_an_earlier_run_does_not_excuse_a_failed_run() {
+        mock::reset();
+        mock::set_now(NOW);
+        let until = crate::providers::backoff::Gate::HOCKEYTECH.start(NOW, None);
+        for day in [20261127, 20261128, 20261129] {
+            for _ in 0..3 {
+                mock::http_respond(http::Method::Get, &url(day), 500, "");
+            }
+        }
+
+        let report = refresh(&nfl_settings()).expect_err("every day failed and this run was not asked to wait");
+        let until = time::iso8601(until).expect("the wait renders");
+        assert!(report.ends_with(&format!(", hockeytech backoff until {until}")), "{report}");
     }
 
     #[test]
@@ -2922,6 +2945,40 @@ mod tests {
         let today = time::date_of_key(20261129).expect("the day resolves");
         assert_eq!(Some(days[0]), cache::day_key_offset(today, -2), "the window starts two days before today");
         assert_eq!(Some(days[6]), cache::day_key_offset(today, 4), "and ends one day past the lookahead");
+    }
+
+    #[test]
+    fn a_fetch_that_runs_into_the_deadline_ends_the_step_without_a_failure() {
+        mock::reset();
+        mock::set_now(NOW);
+        let today = time::date_of_key(20261129).expect("the day resolves");
+        let deadline = NOW + 5;
+        let fetch = |_code: &str| -> Result<Vec<crate::model::Event>, (Option<i64>, String)> {
+            mock::set_now(NOW + 10);
+            Err((None, "no time left in this run".to_string()))
+        };
+        let mut refreshed = 0_u32;
+        let mut stored_events = 0_usize;
+        let mut failures: Vec<String> = Vec::new();
+        let mut skipped = 0_u32;
+        let step = refresh_range_window_league(
+            "bellmedia",
+            "cfl",
+            today,
+            1,
+            &chrono_tz::Tz::UTC,
+            deadline,
+            &fetch,
+            &|league| format!("{league} range"),
+            None,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+            &mut skipped,
+        );
+        assert!(matches!(step, RangeStep::Deadline), "the budget end is no ordinary failure");
+        assert_eq!(failures, Vec::<String>::new());
+        assert_eq!(refreshed, 0);
     }
 
     #[test]
