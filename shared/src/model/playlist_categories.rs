@@ -29,10 +29,15 @@ pub struct PlaylistClusterBouquetDto {
 }
 
 impl PlaylistClusterBouquetDto {
-    pub fn canonicalize_for_target(&mut self) {
+    /// Sorts the lists and drops repeated entries.
+    pub fn sort_and_dedup(&mut self) {
         Self::canonicalize_cluster_list(&mut self.live);
         Self::canonicalize_cluster_list(&mut self.vod);
         Self::canonicalize_cluster_list(&mut self.series);
+    }
+
+    pub fn canonicalize_for_target(&mut self) {
+        self.sort_and_dedup();
 
         // An empty cluster is meaningful when another cluster has a selection:
         // it excludes that entire cluster. Only an entirely empty target means

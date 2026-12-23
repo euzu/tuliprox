@@ -1423,9 +1423,9 @@ pub(crate) async fn execute_pipe_with_insertions_and_loss_tracker<'a, P: PluginH
         // gate, but they never claim a dedup slot: a visible
         // duplicate later in the batch keeps its place.
         if is_hidden_item(item, &hidden_uuids) {
-            return bouquet_filter.is_none_or(|filter| filter.allows(item.header.xtream_cluster, &item.header.group));
+            return bouquet_filter.is_none_or(|filter| filter.allows_item(&item.header));
         }
-        if bouquet_filter.is_some_and(|filter| !filter.allows(item.header.xtream_cluster, &item.header.group)) {
+        if bouquet_filter.is_some_and(|filter| !filter.allows_item(&item.header)) {
             if had_catchup {
                 if let Some(tracker) = catchup_loss.as_deref_mut() {
                     tracker.record_loss_item(item, "bouquet", "bouquet_rejected");

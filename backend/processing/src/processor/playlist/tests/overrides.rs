@@ -514,7 +514,8 @@ async fn hidden_managed_item_moved_to_excluded_group_still_counts_eligible() {
     let pipe = get_processing_pipe(&target);
 
     let bouquet_dto = PlaylistClusterBouquetDto { live: Some(vec!["Allowed".to_string()]), vod: None, series: None };
-    let filter = TargetBouquetFilter::from_dto(TargetBouquetDto::whitelist(bouquet_dto)).expect("bouquet filter");
+    let filter = TargetBouquetFilter::from_dto(TargetBouquetDto::whitelist(bouquet_dto), Arc::default())
+        .expect("bouquet filter");
 
     // The managed item starts in the allowed group, so the
     // pre-override gate keeps it; its override then hides it and
@@ -789,7 +790,8 @@ async fn bouquet_filter_sees_edited_group() {
     let target = ConfigTarget::from(&ConfigTargetDto::default());
 
     let bouquet_dto = PlaylistClusterBouquetDto { live: Some(vec!["Allowed".to_string()]), vod: None, series: None };
-    let filter = TargetBouquetFilter::from_dto(TargetBouquetDto::whitelist(bouquet_dto)).expect("bouquet filter");
+    let filter = TargetBouquetFilter::from_dto(TargetBouquetDto::whitelist(bouquet_dto), Arc::default())
+        .expect("bouquet filter");
 
     let key = OverrideKey::new(OverrideItemKind::Live, "99");
     let mut target_map = HashMap::new();
@@ -810,6 +812,39 @@ async fn bouquet_filter_sees_edited_group() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].channels.len(), 1);
     assert_eq!(groups[0].channels[0].header.group.as_ref(), "Allowed");
+}
+
+#[tokio::test]
+async fn a_chosen_channel_is_published_without_its_group_and_new_channels_stay_out() {
+    let input = ConfigInput { name: "input-bq".intern(), ..ConfigInput::default() };
+    let aliases = Arc::new(InputAliasMap::from_inputs(&[Arc::new(input.clone())]));
+    let mut bouquet = TargetBouquetDto::default();
+    bouquet.channels.entry("input-bq".to_string()).or_default().live.insert("2".to_string());
+    let filter = TargetBouquetFilter::from_dto(bouquet, aliases).expect("bouquet filter");
+
+    let source = MemoryPlaylistSource::new(vec![PlaylistGroup {
+        id: 1,
+        title: "News".intern(),
+        channels: vec![
+            make_live_item("1", "input-bq", "One", "News"),
+            make_live_item("2", "input-bq", "Renamed by the provider", "News"),
+            make_live_item("3", "input-bq", "New", "News"),
+        ],
+        xtream_cluster: XtreamCluster::Live,
+    }])
+    .into_source();
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
+    let mut duplicates = std::collections::HashSet::new();
+    let target = ConfigTarget::from(&ConfigTargetDto::default());
+
+    let (mut processed, _) =
+        execute_pipe(&target, &vec![], &mut fetched, &mut duplicates, false, Some(&filter), &NoPlugins, None)
+            .await
+            .expect("pipe execution must succeed");
+
+    let groups = processed.source.take_groups();
+    let ids: Vec<&str> = groups.iter().flat_map(|group| &group.channels).map(|item| item.header.id.as_ref()).collect();
+    assert_eq!(ids, ["2"]);
 }
 
 #[test]

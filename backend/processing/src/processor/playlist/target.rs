@@ -605,13 +605,17 @@ pub(crate) struct PreparedTarget {
 async fn load_target_bouquet_filter<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
     target_name: &str,
+    aliases: &Arc<tuliprox_core::model::InputAliasMap>,
 ) -> Result<Option<tuliprox_core::model::TargetBouquetFilter>, TuliproxError> {
     let bouquet_file = tuliprox_repository::load_target_bouquet(&ctx.config, target_name).await?;
-    let bouquet_filter =
-        bouquet_file.and_then(|file| tuliprox_core::model::TargetBouquetFilter::from_dto(file.bouquet));
+    let bouquet_filter = bouquet_file
+        .and_then(|file| tuliprox_core::model::TargetBouquetFilter::from_dto(file.bouquet, Arc::clone(aliases)));
     if let Some(ref filter) = bouquet_filter {
         let (live, vod, series) = filter.cluster_counts();
-        debug!("Loaded target bouquet for '{target_name}': live={live:?}, vod={vod:?}, series={series:?}");
+        debug!(
+            "Loaded target bouquet for '{target_name}': live={live:?}, vod={vod:?}, series={series:?}, channels={}",
+            filter.channel_count()
+        );
     }
     Ok(bouquet_filter)
 }
@@ -677,7 +681,8 @@ pub(crate) async fn prepare_playlist_for_target<
     debug!("Executing processing pipes");
     let broadcast_step = create_broadcast_callback(&ctx.events, &ctx.run_id, ctx.execution_order);
     ensure_filter_plugins_available(&ctx.plugins, target).map_err(|err| vec![err])?;
-    let bouquet_filter = load_target_bouquet_filter(ctx, &target.name).await.map_err(|err| vec![err])?;
+    let bouquet_filter =
+        load_target_bouquet_filter(ctx, &target.name, &input_overrides.aliases).await.map_err(|err| vec![err])?;
     let target_input_names: Vec<&str> = playlists.iter().map(|p| p.input.name.as_ref()).collect();
     let target_overrides =
         Arc::new(TargetOverrideSet::load_for_target(input_overrides, &ctx.config, target, &target_input_names).await);
@@ -2871,10 +2876,7 @@ pub(crate) async fn reconcile_target_managed<P: PluginHost>(
                     reason: "managed channel source input is not available to this target".to_string(),
                 });
             }
-            if bouquet_filter
-                .as_ref()
-                .is_some_and(|filter| !filter.allows(item.header.xtream_cluster, &item.header.group))
-            {
+            if bouquet_filter.as_ref().is_some_and(|filter| !filter.allows_item(&item.header)) {
                 continue;
             }
             item.header.source_ordinal = u32::MAX;
