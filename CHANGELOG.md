@@ -10,6 +10,9 @@
   failure answers `503` instead of an unsigned URL.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
+- **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged
+  inputs count when the lines are untangled, and many independent sources use the width of the page instead of one long
+  column. Large configurations are arranged faster.
 - **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and
   operators are coloured while typing, in the colours of the chosen theme.
 - **Tidier Web UI pages.** The Playlist EPG page shows its targets on a phone, marks the chosen one and gives the guide
