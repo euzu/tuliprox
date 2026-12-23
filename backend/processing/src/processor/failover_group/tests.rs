@@ -1923,6 +1923,9 @@ fn forced_group_copy_clears_chno_to_zero() {
     assert_eq!(playlist[1].channels[0].header.chno, 0);
 }
 
+/// Input, channel number, and whether the row is a group channel.
+type ChannelRow = (String, u32, bool);
+
 #[test]
 fn keep_members_leaves_them_behind_the_group_channel_with_own_ids() {
     let playlist = || {
@@ -1938,7 +1941,6 @@ fn keep_members_leaves_them_behind_the_group_channel_with_own_ids() {
     let mut hidden = playlist();
     let without = group_playlist(&cfg(), None, "T", &mut hidden).groups;
 
-    type ChannelRow = (String, u32, bool);
     let rows = |playlist: &[PlaylistGroup]| -> Vec<(String, Vec<ChannelRow>)> {
         playlist
             .iter()
