@@ -753,6 +753,11 @@
   flex-direction: column;
   gap: var(--margin-small);
 
+  p {
+    margin: 0;
+    font-size: var(--font-size-sm);
+  }
+
   fieldset {
     display: flex;
     flex-wrap: wrap;

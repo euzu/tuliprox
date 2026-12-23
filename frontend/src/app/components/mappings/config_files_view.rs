@@ -1065,7 +1065,11 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
 
     html! {
         <div class="tp__mappings">
-            <PageHeader title={translate.t(kind.breadcrumb_key())}>
+            <PageHeader title={translate.t(kind.breadcrumb_key())}
+                subtitle={(!selected_name.is_empty()).then(|| selected_name.clone())}>
+                if current_dirty {
+                    <span class="tp__mappings__status">{ translate.t("LABEL.MAPPINGS_UNSAVED") }</span>
+                }
                 if matches!(*check, CheckState::Checking) {
                     <span class="tp__mappings__status">{ translate.t("MESSAGES.MAPPINGS_CHECKING") }</span>
                 }
@@ -1074,14 +1078,6 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                         title={translate.t("LABEL.SAVE")} disabled={!save_ready} onclick={on_save.clone()}/>
                 }
             </PageHeader>
-            if !selected_name.is_empty() {
-                <div class="tp__mappings__toolbar">
-                    <span class="tp__mappings__selected-file">{ selected_name.clone() }</span>
-                    if current_dirty {
-                        <span class="tp__mappings__status">{ translate.t("LABEL.MAPPINGS_UNSAVED") }</span>
-                    }
-                </div>
-            }
             if !can_write {
                 <p class="tp__mappings__hint">{ translate.t(kind.read_only_key()) }</p>
             }

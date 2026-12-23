@@ -42,7 +42,7 @@
           z-index: 2;
           font-size: var(--font-size-md);
           font-weight: bold;
-          //text-align: center;
+          text-align: start;
           padding: var(--padding-mini);
           line-height: 1.2;
           background-color: var(--table-header-background-color);
@@ -63,7 +63,7 @@
            flex-flow: row;
            gap: var(--gap-small);
            align-items: center;
-           justify-content: center;
+           justify-content: flex-start;
            cursor: pointer;
            width: 100%;
            background: var(--table-header-background-color);

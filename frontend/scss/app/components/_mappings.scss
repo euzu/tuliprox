@@ -11,19 +11,6 @@
   padding: var(--padding-default) 0;
   color: var(--text-color);
 
-  &__toolbar {
-    display: flex;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: var(--gap-default);
-  }
-
-  &__selected-file {
-    font-family: size.$mono-font;
-    font-weight: bold;
-    overflow-wrap: anywhere;
-  }
-
   &__status {
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);

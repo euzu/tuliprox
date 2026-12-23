@@ -1,7 +1,9 @@
 @use "../../../size" as size;
 
-.tp__user-management__user-list {
-  padding-top: var(--padding-default);
+.tp__rbac__actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: var(--padding-default);
 }
 
 .tp__user-management__user-edit {

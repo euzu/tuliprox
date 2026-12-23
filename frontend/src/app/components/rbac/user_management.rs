@@ -428,16 +428,15 @@ pub fn UserManagement(props: &UserManagementProps) -> Html {
     html! {
      <>
        <Panel value={USER_DISPLAY_PANEL.intern()} active={active_panel.clone()}>
-           <Card class="tp__user-management__user-list">
-                <div class="tp__config-view__header">
-                    <h2>{ translate.t("LABEL.RBAC_USERS") }</h2>
-                    { html_if!(can_write_users, {
+           <Card>
+                { html_if!(can_write_users, {
+                    <div class="tp__rbac__actions">
                         <TextButton class="primary" name="add_user"
                             icon="Add"
                             title={translate.t("LABEL.RBAC_ADD_USER")}
                             onclick={on_add_click.clone()} />
-                    })}
-                </div>
+                    </div>
+                })}
 
                 <Table::<WebUiUserDto> definition={table_definition} />
            </Card>

@@ -1063,22 +1063,27 @@ pub fn FailoverGroupsView() -> Html {
                             preselect={(*active_preselect).clone().filter(|active| active.preselect.target == *name)}
                             on_preselect_applied={on_preselect_applied}/>
                     },
-                    (Some(found), None) => html! {
+                    (Some(found), None) => {
+                        let orphans = sections_in_state(found, FailoverTargetState::Orphan);
+                        let disabled = sections_in_state(found, FailoverTargetState::Disabled);
+                        let has_sections = !orphans.is_empty() || !disabled.is_empty();
+                        html! {
                         <>
                             <NoContent text={translate.t("MESSAGES.FAILOVER_GROUPS_NO_TARGETS")}/>
-                            <DiagnosticsPanel
+                            if has_sections { <DiagnosticsPanel
                                 diagnostics={shared::model::FailoverOverrideDiagnosticsDto::default()}
                                 findings={Vec::new()}
                                 draft={Rc::new(shared::model::TargetFailoverOverridesDto::new(""))}
-                                orphans={sections_in_state(found, FailoverTargetState::Orphan)}
-                                disabled={sections_in_state(found, FailoverTargetState::Disabled)}
+                                orphans={orphans}
+                                disabled={disabled}
                                 assignable={Vec::new()}
                                 read_only={read_only}
                                 on_op={Callback::noop()}
                                 on_select={Callback::noop()}
                                 on_assign={on_assign}
-                                on_delete_orphan={on_delete_orphan}/>
+                                on_delete_orphan={on_delete_orphan}/> }
                         </>
+                        }
                     },
                 }
             }
