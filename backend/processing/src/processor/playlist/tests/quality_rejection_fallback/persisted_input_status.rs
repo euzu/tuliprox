@@ -10,6 +10,7 @@ fn local_epg_config(root: &Path, names: &[&str]) -> EpgConfig {
             let path = root.join(name);
             std::fs::write(&path, "<tv></tv>").unwrap();
             EpgSource {
+                name: None,
                 source_type: EpgSourceType::Xmltv,
                 url: path.to_string_lossy().into_owned(),
                 priority: 0,

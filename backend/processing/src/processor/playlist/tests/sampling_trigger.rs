@@ -122,6 +122,7 @@ fn context(
         provider_manager: None::<Arc<ActiveProviderManager>>,
         metadata_manager: Some(Arc::new(sink)),
         pre_processed_inputs: None,
+        epg_refresh: None,
         stalker_refresh_mode: StalkerRefreshMode::Complete,
         partial_refresh: Arc::default(),
         had_quality_rejections: Arc::default(),

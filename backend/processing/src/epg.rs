@@ -54,6 +54,7 @@ pub async fn get_input_raw_xmltv_file_path(
     storage_dir: &str,
 ) -> std::io::Result<PathBuf> {
     let source = EpgSource {
+        name: None,
         source_type: EpgSourceType::Xmltv,
         url: url.to_string(),
         priority: 0,
@@ -113,7 +114,12 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
         .await
         .map_err(|e| TuliproxError::Io(format!("Could not access epg file download directory: {e}")))?;
 
-    let cache_duration_seconds = epg_source.cache_duration_seconds.unwrap_or(input.cache_duration_seconds);
+    // A guide refresh was asked for, so a valid cache does not answer it.
+    let cache_duration_seconds = if ctx.epg_refresh.is_some() {
+        0
+    } else {
+        epg_source.cache_duration_seconds.unwrap_or(input.cache_duration_seconds)
+    };
     if cache_duration_seconds > 0 {
         let _cache_lock = ctx.config.file_locks.read_lock(&persist_file_path).await;
         if let Ok(metadata) = tokio::fs::metadata(&persist_file_path).await {
@@ -144,6 +150,8 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     let own_artifact = ctx.epg_downloads.lock().await.get(&download_key).cloned();
     let cached_artifact = match own_artifact {
         Some(artifact) => Some(artifact),
+        // A guide refresh wants the current guide, not the one another run fetched a minute ago.
+        None if ctx.epg_refresh.is_some() => None,
         None => RecentEpgDownloads::shared().lock().await.get(&download_key),
     };
 
@@ -496,6 +504,18 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
                 let label = epg_source_label(&epg_source.url);
                 let now = shared::utils::current_time_secs();
+                let is_kept =
+                    ctx.epg_refresh.as_deref().is_some_and(|refresh| !refresh.selects(epg_source.name.as_deref()));
+                if is_kept {
+                    if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
+                        stored_file_paths.push(path.clone());
+                        match persisted_source_from_config(epg_source, source_idx, path) {
+                            Ok(persisted) => file_paths.push(persisted),
+                            Err(err) => errors.push(err),
+                        }
+                        continue;
+                    }
+                }
                 match download_epg_file(epg_source, ctx, input, headers, storage_dir).await {
                     Ok(file_path) => {
                         fetch_outcomes.push(EpgFetchOutcome::Success { source_idx, label, timestamp: now });
@@ -516,6 +536,13 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
                             error: short_err,
                         });
                         errors.push(err);
+                        // A refresh of the guide must not take away the guide the target already has.
+                        if ctx.epg_refresh.is_some() {
+                            if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
+                                stored_file_paths.push(path.clone());
+                                file_paths.extend(persisted_source_from_config(epg_source, source_idx, path).ok());
+                            }
+                        }
                     }
                 }
             }
@@ -556,6 +583,12 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
     }
 }
 
+/// The file of the last successful download of `epg_source`, when there is one.
+async fn stored_epg_file(epg_source: &EpgSource, input: &ConfigInput, storage_dir: &str) -> Option<PathBuf> {
+    let path = get_input_raw_epg_file_path(epg_source, input, storage_dir).await.ok()?;
+    tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()).then_some(path)
+}
+
 /// The EPG files fetched last, without contacting any source and without cleanup:
 /// deleting "unlisted" files here would throw away exactly what maintenance keeps.
 async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -568,10 +601,7 @@ async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: Metada
     let mut errors = vec![];
     let mut file_paths = vec![];
     for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
-        let Ok(path) = get_input_raw_epg_file_path(epg_source, input, storage_dir).await else {
-            continue;
-        };
-        if tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()) {
+        if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
             match persisted_source_from_config(epg_source, source_idx, path) {
                 Ok(persisted) => file_paths.push(persisted),
                 Err(err) => errors.push(err),
@@ -624,6 +654,7 @@ mod tests {
 
     fn source(source_type: EpgSourceType, url: &str, channel_id: Option<&str>) -> EpgSource {
         EpgSource {
+            name: None,
             source_type,
             url: url.to_string(),
             priority: 0,
@@ -1078,7 +1109,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        dto_a.prepare_epg(true).expect("prepare auto epg");
+        dto_a.prepare_epg(true, &[]).expect("prepare auto epg");
         let input_a = ConfigInput::from(&dto_a);
         let expanded_url = format!("{}/xmltv.php?username=u&password=p", server.base_url);
         let input_b = xmltv_input("input-b", &expanded_url);
@@ -1584,6 +1615,82 @@ mod tests {
         assert_eq!(server.request_count(), 2, "Input C reuses immutable alpha artifact");
         assert_eq!(bytes_c, body_a.as_bytes(), "Input C must receive content A");
         assert_ne!(bytes_c, body_b.as_bytes(), "Input C must never receive content B");
+    }
+
+    /// An input with the EPG sources `sport` and `news` whose files are fresh for an hour.
+    fn input_with_two_named_guides(base_url: &str) -> ConfigInput {
+        let mut input = xmltv_input("tv", &format!("{base_url}/sport.xml"));
+        input.cache_duration_seconds = 3600;
+        let epg = input.epg.as_mut().expect("epg");
+        epg.sources.push(source(EpgSourceType::Xmltv, &format!("{base_url}/news.xml"), None));
+        for (source, name) in epg.sources.iter_mut().zip(["sport", "news"]) {
+            source.name = Some(name.intern());
+        }
+        input
+    }
+
+    async fn stored_guides(input: &ConfigInput, storage_dir: &str) -> Vec<String> {
+        let mut bodies = Vec::new();
+        for source in &input.epg.as_ref().expect("epg").sources {
+            let path = stored_epg_file(source, input, storage_dir).await.expect("stored guide");
+            bodies.push(tokio::fs::read_to_string(path).await.expect("read guide"));
+        }
+        bodies
+    }
+
+    fn refresh_of(names: Option<&[&str]>) -> std::sync::Arc<crate::processor::EpgRefresh> {
+        let sources = names.map(|names| names.iter().map(ToString::to_string).collect());
+        std::sync::Arc::new(crate::processor::EpgRefresh { sources })
+    }
+
+    #[tokio::test]
+    async fn a_guide_refresh_downloads_only_the_named_source_and_ignores_its_cache() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let responses = ["sport-1", "news-1", "sport-2"].map(|id| MockEpgResponse::ok(xmltv_body(id))).into();
+        let server = RecordingEpgServer::start_with_responses(responses, xmltv_body("unexpected")).await;
+        let input = input_with_two_named_guides(&server.base_url);
+
+        let (_, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let (_, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(server.request_count(), 2, "a normal run is answered by the cache");
+
+        let mut refresh = test_epg_context(dir.path());
+        refresh.epg_refresh = Some(refresh_of(Some(&["sport"])));
+        let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(server.request_count(), 3, "only the named source is downloaded");
+        assert_eq!(guide.expect("guide").get_epg_sources().len(), 2, "the other source is read from its file");
+        assert_eq!(stored_guides(&input, &storage_dir).await, [xmltv_body("sport-2"), xmltv_body("news-1")]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_guide_refresh_keeps_the_stored_guide() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let mut responses: Vec<_> = ["sport-1", "news-1"].map(|id| MockEpgResponse::ok(xmltv_body(id))).into();
+        responses.extend((0..4).map(|_| MockEpgResponse::error("404 Not Found")));
+        let server = RecordingEpgServer::start_with_responses(responses, String::new()).await;
+        let mut input = input_with_two_named_guides(&server.base_url);
+        let (_, errors) = get_xmltv(&test_epg_context(dir.path()), &input, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let mut refresh = test_epg_context(dir.path());
+        refresh.epg_refresh = Some(refresh_of(None));
+        let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
+
+        assert_eq!(errors.len(), 2, "both downloads are reported: {errors:?}");
+        assert_eq!(guide.expect("guide").get_epg_sources().len(), 2);
+        assert_eq!(stored_guides(&input, &storage_dir).await, [xmltv_body("sport-1"), xmltv_body("news-1")]);
+
+        // Without a stored file the source is simply missing.
+        input.name = "other".intern();
+        let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
+        assert_eq!(errors.len(), 2);
+        assert!(guide.is_none_or(|guide| guide.get_epg_sources().is_empty()));
     }
 
     #[test]

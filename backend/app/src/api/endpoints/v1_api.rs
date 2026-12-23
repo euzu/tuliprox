@@ -25,6 +25,7 @@ use crate::{
                 v1_api_playlist_register_protected, v1_api_playlist_register_public,
                 v1_api_playlist_register_with_permissions,
             },
+            v1_api_template_files::{v1_api_template_files_register, v1_api_template_files_register_with_permissions},
             v1_api_user::{v1_api_user_register, v1_api_user_register_with_permissions},
         },
         model::AppState,
@@ -241,6 +242,7 @@ pub fn v1_api_register(
             .merge(system_write.layer(permission_layer!(app_state, Permission::SystemWrite)))
             .merge(v1_api_config_register_with_permissions(app_state))
             .merge(v1_api_mapping_files_register_with_permissions(app_state))
+            .merge(v1_api_template_files_register_with_permissions(app_state))
             .merge(v1_api_user_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(v1_api_playlist_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(media_server_api_register_with_permissions(axum::routing::Router::new(), app_state))
@@ -273,6 +275,7 @@ pub fn v1_api_register(
             .merge(system_write)
             .merge(v1_api_config_register(axum::routing::Router::new()))
             .merge(v1_api_mapping_files_register(axum::routing::Router::new()))
+            .merge(v1_api_template_files_register(axum::routing::Router::new()))
             .merge(v1_api_user_register(axum::routing::Router::new()))
             .merge(v1_api_playlist_register_protected(axum::routing::Router::new()))
             .merge(media_server_api_register_protected(axum::routing::Router::new()))

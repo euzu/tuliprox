@@ -147,20 +147,23 @@ async fn handle_connection<M, S>(
         trace!("Connection opened: {addr}");
         connection_manager.add_connection(&addr).await;
 
+        // Every branch drops `conn` before it releases the connection. A request that was still running
+        // may be queued for a lock the release needs, and nothing polls it any more to pass that lock on.
         loop {
             tokio::select! {
                 result = conn.as_mut() => {
                     if let Err(err) = result {
                         trace!("failed to serve connection: {err:#}");
                     }
+                    drop(conn);
                     connection_manager_clone.release_connection(&addr).await;
                     break;
                 }
                 () = &mut signal_closed => {
-                    connection_manager_clone.release_connection(&addr).await;
-                    debug!("Connection gracefully closed: {remote_addr}");
                     conn.as_mut().graceful_shutdown();
                     drop(conn);
+                    connection_manager_clone.release_connection(&addr).await;
+                    debug!("Connection gracefully closed: {remote_addr}");
                     break;
                 }
                 Ok(reason) = &mut close_rx => {
@@ -238,7 +241,10 @@ mod tests {
         task::{Context, Poll},
         time::Duration,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+    };
     use tokio_util::sync::CancellationToken;
 
     fn configure_test_provider(app_state: &Arc<AppState>) {
@@ -417,6 +423,75 @@ mod tests {
             .await
             .expect("server shutdown timeout")
             .expect("server task");
+    }
+
+    type GatedRequestState = (Arc<AppState>, Arc<Notify>, Arc<Notify>, Arc<Notify>);
+
+    async fn count_connections_after_gate(
+        State((app_state, entered, gate, waiting)): State<GatedRequestState>,
+    ) -> String {
+        entered.notify_one();
+        gate.notified().await;
+        let mut lookup = std::pin::pin!(app_state.active_users.user_connections("viewer"));
+        assert!(futures::poll!(lookup.as_mut()).is_pending(), "the test holds the connection table");
+        waiting.notify_one();
+        lookup.await.to_string()
+    }
+
+    /// The aborted request waits for the connection table and must not keep its turn while the
+    /// closed connection is released.
+    async fn assert_aborted_request_frees_the_connection_table(stop_server: bool) {
+        let app_state = create_test_app_state(Config::default());
+        let (entered, gate, waiting) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let router = Router::new().route("/count", get(count_connections_after_gate)).with_state((
+            Arc::clone(&app_state),
+            Arc::clone(&entered),
+            Arc::clone(&gate),
+            Arc::clone(&waiting),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("test listener");
+        let server_addr = listener.local_addr().expect("listener address");
+        let server_cancel = CancellationToken::new();
+        let server_cancel_task = server_cancel.clone();
+        let connection_manager = Arc::clone(&app_state.connection_manager);
+        let server = tokio::spawn(async move {
+            serve(listener, router, Some(server_cancel_task), &connection_manager).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(server_addr).await.expect("test client connection");
+        client.write_all(b"GET /count HTTP/1.1\r\nHost: localhost\r\n\r\n").await.expect("test request");
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("request reaches the handler");
+
+        let table = app_state.active_users.lock_shared_stream_provider_projection(0).await;
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), waiting.notified()).await.expect("handler waits for the table");
+        let client = if stop_server {
+            server_cancel.cancel();
+            Some(client)
+        } else {
+            drop(client);
+            None
+        };
+        // Lets the server notice the end while the table is still locked.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(table);
+
+        tokio::time::timeout(Duration::from_secs(5), app_state.active_users.add_connection(&server_addr))
+            .await
+            .expect("the connection table must stay usable after an aborted request");
+        drop(client);
+        server_cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server).await.expect("server shutdown timeout").expect("server");
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_does_not_lock_the_connection_table() {
+        assert_aborted_request_frees_the_connection_table(false).await;
+    }
+
+    #[tokio::test]
+    async fn server_stop_does_not_lock_the_connection_table() {
+        assert_aborted_request_frees_the_connection_table(true).await;
     }
 
     #[tokio::test]

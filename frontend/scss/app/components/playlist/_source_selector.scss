@@ -42,9 +42,8 @@
      flex-flow: row wrap;
      gap: var(--gap-default);
     @media (max-width: size.$mobile-breakpoint) {
-      flex-flow: row nowrap;
-      overflow-x: auto;
-      min-height: 4rem;
+      max-height: 12rem;
+      overflow-y: auto;
     }
   }
 
@@ -79,6 +78,29 @@
       box-sizing: border-box;
       width: 100%;
 
+    }
+  }
+}
+
+// The guide needs the height, so the kind of source and the sources share one row.
+.tp__epg-source-selector .tp__card {
+  @media (min-width: calc(size.$mobile-breakpoint + 1px)) {
+    display: flex;
+    flex-flow: row;
+    align-items: flex-start;
+    gap: var(--gap-large);
+
+    .tp__playlist-source-selector__source-picker__header {
+      flex: 0 0 auto;
+      margin: 0;
+      padding: 0;
+      border-bottom: 0;
+    }
+
+    .tp__playlist-source-selector__source-picker__body {
+      flex: 1 1 auto;
+      min-width: 0;
+      margin: 0;
     }
   }
 }

@@ -175,7 +175,7 @@ function sync(list):
         delta = json(answer.body)
         with lock(list), db.transaction:               # nobody else writes this list meanwhile
             if db.tag(list) != answer.header("Delta-Base"):
-                return                                 # another sync was faster, ask again later
+                return sync_again                      # another sync was faster: the caller calls sync(list) again
             for item in delta.changed:
                 db.put(list, id_of(item), item)        # a known item keeps its place
             for id in delta.removed:

@@ -108,7 +108,7 @@ pub struct ConfigSortRuleDto {
     /// Compare embedded numbers numerically ("Chan 2" before "Chan 10").
     #[serde(default)]
     pub natural: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<Vec<String>>,
     pub filter: String,
     #[serde(skip)]

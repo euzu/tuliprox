@@ -3,12 +3,30 @@ use crate::recording::recording_queue::{RecordingControl, RecordingQueue, Record
 use shared::model::RecordingKind;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::RwLock,
+    sync::{Notify, RwLock},
     time::{Duration, Instant},
 };
 
 pub(super) fn current_download_control(control_signal: &RwLock<RecordingControl>) -> RecordingControl {
     control_signal.try_read().map_or(RecordingControl::None, |control| *control)
+}
+
+/// Waits for a pause, cancel or restart. One that was given before the wait counts as well: `notify_waiters` only
+/// wakes who already waits, so the signal is read after the registration.
+pub(super) async fn next_download_control(
+    control_signal: &RwLock<RecordingControl>,
+    control_notify: &Notify,
+) -> RecordingControl {
+    loop {
+        let notified = control_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let control = *control_signal.read().await;
+        if control != RecordingControl::None {
+            return control;
+        }
+        notified.await;
+    }
 }
 
 pub(super) fn should_exit_worker_after_preempt(control: RecordingControl) -> bool {
@@ -66,5 +84,37 @@ pub(super) fn preemption_reason_for(download: &RecordingTask) -> &'static str {
     match download.kind {
         RecordingKind::Vod | RecordingKind::Series => DOWNLOAD_PREEMPTED_REASON,
         RecordingKind::Live => RECORDING_PREEMPTED_REASON,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_download_control;
+    use crate::recording::recording_queue::RecordingControl;
+    use tokio::{
+        sync::{Notify, RwLock},
+        time::{timeout, Duration},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_before_the_wait_is_not_lost() {
+        let (signal, notify) = (RwLock::new(RecordingControl::Cancel), Notify::new());
+        notify.notify_waiters();
+        let control = timeout(Duration::from_secs(60), next_download_control(&signal, &notify)).await;
+        assert_eq!(control.ok(), Some(RecordingControl::Cancel));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wakeup_without_an_order_keeps_waiting() {
+        let (signal, notify) = (RwLock::new(RecordingControl::None), Notify::new());
+        let orders = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            notify.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            *signal.write().await = RecordingControl::Pause;
+            notify.notify_waiters();
+        };
+        let (control, ()) = tokio::join!(next_download_control(&signal, &notify), orders);
+        assert_eq!(control, RecordingControl::Pause);
     }
 }

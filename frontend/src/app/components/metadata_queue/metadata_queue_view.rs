@@ -12,9 +12,10 @@ use super::format::{
 };
 use crate::{
     app::components::{
-        define_table_columns, input::Input, selection_first_owned, Breadcrumbs, BulkActionBar, Checkbox,
-        DropDownIconButton, DropDownOption, DropDownSelection, KpiCard, LoadingIndicator, PagedTable, RegexSelectField,
+        define_table_columns, input::Input, selection_first_owned, Breadcrumbs, BulkActionBar, DropDownIconButton,
+        DropDownOption, DropDownSelection, FieldLabel, KpiCard, LoadingIndicator, PagedTable, RegexSelectField,
         RegexSelectValue, Select, Selection, SelectionPageCheckbox, SelectionRowCheckbox, TableDefinition, TextButton,
+        ToggleSwitch,
     },
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
@@ -412,12 +413,10 @@ pub fn MetadataQueueView() -> Html {
     let on_tmdb_toggle = {
         let filter = filter.clone();
         let apply_filter = apply_filter.clone();
-        Callback::from(move |event: Event| {
-            if let Some(target) = event.target_dyn_into::<web_sys::HtmlInputElement>() {
-                let mut next = (*filter).clone();
-                next.tmdb = target.checked();
-                apply_filter.emit(next);
-            }
+        Callback::from(move |tmdb: bool| {
+            let mut next = (*filter).clone();
+            next.tmdb = tmdb;
+            apply_filter.emit(next);
         })
     };
 
@@ -931,31 +930,30 @@ pub fn MetadataQueueView() -> Html {
 
     html! {
         <div class="tp__metadata-queue">
-            <Breadcrumbs items={breadcrumbs} />
-            <div class="tp__metadata-queue__header">
-                <h1>{ translate.t("LABEL.METADATA_QUEUE") }</h1>
-            </div>
-            { stats_header(&stats, &translate) }
-            <div class="tp__metadata-queue__filters">
-                <Input name="metadata_queue_input_filter" label={Some(translate.t("LABEL.INPUT"))}
-                    value={(*input_text).clone()} on_change={Some(on_input_change.clone())} />
-                <div class="tp__metadata-queue__filter-select">
-                    <span class="tp__metadata-queue__filter-label">{ translate.t("LABEL.METADATA_QUEUE_COL_TYPE") }</span>
-                    <Select name="metadata_queue_type_filter" options={type_options} on_select={on_type_select.clone()} />
-                </div>
-                <div class="tp__metadata-queue__filter-tmdb">
-                    <Checkbox checked={filter.tmdb} aria_label={Some(translate.t("LABEL.METADATA_QUEUE_TMDB_ONLY"))}
-                        onchange={on_tmdb_toggle.clone()} />
-                    <span>{ translate.t("LABEL.METADATA_QUEUE_TMDB_ONLY") }</span>
-                </div>
-                <RegexSelectField label={Some(translate.t("LABEL.REGEXP"))} pattern={(*regex_pattern).clone()}
-                    target={(*regex_target).clone()} targets={regex_targets} on_change={on_regex_change.clone()} />
+            <div class="tp__list-view__title-row">
+                <Breadcrumbs items={breadcrumbs} />
                 if actions_visible(can_write) {
                     <DropDownIconButton name="queue_pause_menu" icon="Pause"
                         aria_label={Some(translate.t("LABEL.METADATA_QUEUE_PAUSE_MENU"))}
                         options={pause_options.clone()}
                         disabled_ids={Some(pause_disabled_ids.clone())} on_select={on_bulk_pause.clone()} />
                 }
+            </div>
+            { stats_header(&stats, &translate) }
+            <div class="tp__metadata-queue__filters">
+                <Input name="metadata_queue_input_filter" label={Some(translate.t("LABEL.INPUT"))}
+                    value={(*input_text).clone()} on_change={Some(on_input_change.clone())} />
+                <div class="tp__form-field tp__form-field__text">
+                    <FieldLabel label={translate.t("LABEL.METADATA_QUEUE_COL_TYPE")} field_id="METADATA_QUEUE.TYPE" />
+                    <Select name="metadata_queue_type_filter" options={type_options} on_select={on_type_select.clone()} />
+                </div>
+                <div class="tp__form-field tp__form-field__bool">
+                    <ToggleSwitch value={filter.tmdb} aria_label={Some(translate.t("LABEL.METADATA_QUEUE_TMDB_ONLY"))}
+                        on_change={on_tmdb_toggle.clone()} />
+                    <FieldLabel label={translate.t("LABEL.METADATA_QUEUE_TMDB_ONLY")} field_id="METADATA_QUEUE.TMDB_ONLY" />
+                </div>
+                <RegexSelectField label={Some(translate.t("LABEL.REGEXP"))} pattern={(*regex_pattern).clone()}
+                    target={(*regex_target).clone()} targets={regex_targets} on_change={on_regex_change.clone()} />
             </div>
             { if shows_refresh_error(*fetch_failed, true) {
                 html! {

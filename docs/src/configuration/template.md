@@ -99,13 +99,37 @@ quality = uppercase(@Caption ~ "!QUALITY!")
 By default, the template file is `template.yml` in the config directory of Tuliprox. This can be changed by setting `template_path` in `config.yml`.
 
 For complex IPTV setups, it is highly recommended to set the `template_path` to a directory rather than a single file.
-If `template_path` points to a directory, Tuliprox reads all `*.yml` files in **alphanumeric** order and merges them into one massive global macro catalog.
+If `template_path` points to a directory, Tuliprox reads all `.yml` and `.yaml` files below it recursively -
+hidden entries, `~` backup files, and `.swp` editor temp files are ignored - in order of file name, with ties
+broken by the full path, and merges them into one massive global macro catalog.
 
 ```yaml
 template_path: ./config/template.d
 ```
 
 *Important: The names of the templates (`name`) must be globally unique across all files!*
+
+## Editing template files
+
+Template files can be read and saved over the API, like the mapping files: `GET /api/v1/config/template-files`
+lists the files behind `template_path` (one file or a directory) in merge order with raw text, content hash and
+the template names each file defines. `${env:VAR}` references are served unresolved.
+`PUT /api/v1/config/template-files/{name}` saves one file hash-checked (409 on conflict) after validating the
+complete set in memory - the template files, the inline templates of `source.yml` and the mapping files, the
+target filters, the mappings and the user filters of `api-proxy.yml` - and
+`POST /api/v1/config/template-files/check` runs the same validation without writing.
+Removing or renaming a template that is still used is refused. Nothing invalid reaches the disk; a valid save is
+written byte for byte (comments stay), backed up and reloaded once, like a hand edit of the file.
+Reading needs the **config read** permission (`config.read`), saving and checking need **config write**
+(`config.write`). See the [REST API cookbook](../rest-api-cookbook.md#configuration) for the endpoint list.
+
+The Web UI edits these files on the page **Settings > Templates** (`#templates`). It lists the files behind
+`template_path` in merge order with the template names each file defines, and edits one file as raw YAML.
+While typing, the complete set is checked on the server about 800 ms after the last key pressed; errors name
+line and column, and a click on an error in the file being edited moves the cursor there. An error that names
+another file (a mapping file or `source.yml`) is shown as a message only, without a marked line. Saving needs
+the config write permission and never overwrites a file that changed elsewhere; without that permission the
+page is read-only. The page works like the [Mappings page](./mappings.md).
 
 ### CLI Overrides
 

@@ -409,6 +409,12 @@ body {
   --theme-brand-brick-input-jellyfin: var(--theme-palette-graph-input-jellyfin);
   --theme-brand-brick-input-emby: var(--theme-palette-graph-input-emby);
   --theme-brand-brick-input-plex: var(--theme-palette-graph-input-plex);
+  /* Between the hues of an input and an output, so a guide never looks like a stream source. */
+  --theme-brand-brick-epg-source: color-mix(
+    in srgb,
+    var(--theme-palette-graph-input-library) 50%,
+    var(--theme-palette-graph-output-strm)
+  );
   --theme-brand-brick-target: var(--theme-palette-graph-target);
   --theme-brand-brick-output: var(--theme-palette-graph-output);
   --theme-brand-brick-output-xtream: var(--theme-palette-graph-output-xtream);
@@ -763,6 +769,9 @@ body {
   --brick-input-plex-border-color: color-mix(in srgb, var(--theme-brand-brick-input-plex) 80%, transparent);
   --brick-input-plex-background-color: color-mix(in srgb, var(--theme-brand-brick-input-plex) 53%, transparent);
   --brick-input-plex-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-plex) 50%, transparent);
+  --brick-epg-source-border-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 80%, transparent);
+  --brick-epg-source-background-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 53%, transparent);
+  --brick-epg-source-shadow-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 50%, transparent);
   --brick-target-border-color: color-mix(in srgb, var(--theme-brand-brick-target) 80%, transparent);
   --brick-target-background-color: color-mix(in srgb, var(--theme-brand-brick-target) 53%, transparent);
   --brick-target-shadow-color: color-mix(in srgb, var(--theme-brand-brick-target) 50%, transparent);

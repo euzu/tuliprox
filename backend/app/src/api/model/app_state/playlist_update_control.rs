@@ -10,6 +10,7 @@
 use crate::{
     api::model::{AppState, UpdateGuard},
     model::{ProcessTargets, SourcesConfig},
+    processing::processor::EpgRefresh,
 };
 use arc_swap::ArcSwap;
 use shared::model::{
@@ -31,6 +32,8 @@ pub struct PlaylistUpdateJob {
     pub replace_target_contents: bool,
     /// Inputs this run treats as already fetched (metadata-triggered updates).
     pub pre_processed_inputs: Option<HashSet<Arc<str>>>,
+    /// Downloads only these guides; every input is read from its stored playlist.
+    pub epg_refresh: Option<EpgRefresh>,
     /// Re-resolve `targets` when the job starts, from the then-current sources:
     /// a schedule names targets, and their ids may change while the job waits.
     pub resolve_on_start: Option<ScheduleTargets>,
@@ -67,6 +70,7 @@ impl PlaylistUpdateJob {
             expected_scope: None,
             replace_target_contents: false,
             pre_processed_inputs: None,
+            epg_refresh: None,
             resolve_on_start: None,
             sources_revision: None,
             prepared: None,
@@ -226,13 +230,60 @@ impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
 /// cannot leave it guarding the wrong targets.
 fn job_resources(sources: &SourcesConfig, job: &PlaylistUpdateJob) -> JobResources {
     use crate::processing::processor::{playlist_update_resources, UpdateSelection};
-    let selection = match &job.resolve_on_start {
+    let schedule = scheduled_targets(sources, job);
+    let selection = match &schedule {
         Some(ScheduleTargets(None)) => return JobResources::Exclusive,
         Some(ScheduleTargets(Some(names))) => UpdateSelection::Named(Some(names)),
         None if !job.targets.enabled => return JobResources::Exclusive,
         None => UpdateSelection::Targets(&job.targets),
     };
     JobResources::Shared(playlist_update_resources(sources, selection))
+}
+
+/// The targets a scheduled job names. An EPG update that names sources reaches only the targets that use them.
+fn scheduled_targets(sources: &SourcesConfig, job: &PlaylistUpdateJob) -> Option<ScheduleTargets> {
+    let schedule = job.resolve_on_start.as_ref()?;
+    let Some(refresh) = job.epg_refresh.as_ref().filter(|refresh| refresh.sources.is_some()) else {
+        return Some(schedule.clone());
+    };
+    let is_wanted = |name: &str| {
+        schedule.0.as_ref().is_none_or(|names| names.iter().any(|wanted| wanted.eq_ignore_ascii_case(name)))
+    };
+    let uses_source = |input_name: &Arc<str>| {
+        sources
+            .get_input_by_name(input_name)
+            .and_then(|input| input.epg.as_ref())
+            .is_some_and(|epg| epg.sources.iter().any(|source| refresh.selects(source.name.as_deref())))
+    };
+    let names = sources
+        .sources
+        .iter()
+        .filter(|source| source.inputs.iter().any(uses_source))
+        .flat_map(|source| &source.targets)
+        .filter(|target| target.enabled && is_wanted(&target.name))
+        .map(|target| target.name.clone())
+        .collect();
+    Some(ScheduleTargets(Some(names)))
+}
+
+/// Every input (and input alias) the selected targets read, by name.
+pub(super) fn stored_input_names(sources: &SourcesConfig, targets: &ProcessTargets) -> HashSet<Arc<str>> {
+    let mut names = HashSet::new();
+    for source in &sources.sources {
+        if !source.targets.iter().any(|target| targets.has_target(target.id)) {
+            continue;
+        }
+        for input in sources.inputs.iter().filter(|input| source.inputs.contains(&input.name)) {
+            if !targets.has_input(input.id) {
+                continue;
+            }
+            names.insert(Arc::clone(&input.name));
+            for alias in input.aliases.iter().flatten() {
+                names.insert(Arc::clone(&alias.name));
+            }
+        }
+    }
+    names
 }
 
 fn job_summary(job: &PlaylistUpdateJob) -> String {
@@ -242,6 +293,10 @@ fn job_summary(job: &PlaylistUpdateJob) -> String {
         Some(ScheduleTargets(None)) | None => Vec::new(),
     };
     let mut summary = if names.is_empty() { "All targets".to_string() } else { names.join(", ") };
+    if let Some(refresh) = &job.epg_refresh {
+        let guides = refresh.sources.as_ref().map_or_else(|| "all sources".to_string(), |names| names.join(", "));
+        let _ = write!(summary, " (EPG: {guides})");
+    }
     if let Some(action) = job.input_action {
         let _ = write!(summary, " (input {}: {})", action.input_id, input_action_label(action.action));
     }
@@ -276,6 +331,7 @@ fn job_dedupe_key(job: &PlaylistUpdateJob) -> String {
         "scope": job.expected_scope.as_ref().map(PlaylistUpdateScopeDto::revision),
         "replace": job.replace_target_contents,
         "pre_processed": pre_processed,
+        "epg_refresh": job.epg_refresh,
         "schedule": job.resolve_on_start,
         "sources_revision": job.sources_revision,
     })
@@ -329,7 +385,10 @@ fn resolve_targets(
     forced: &ProcessTargets,
     job: &PlaylistUpdateJob,
 ) -> Result<ProcessTargets, String> {
-    if let Some(ScheduleTargets(names)) = &job.resolve_on_start {
+    if let Some(ScheduleTargets(names)) = scheduled_targets(sources, job) {
+        if job.epg_refresh.is_some() && names.as_ref().is_some_and(Vec::is_empty) {
+            return Err("No target uses the EPG sources of this schedule".to_string());
+        }
         return resolve_schedule_targets(sources, forced, names.as_ref());
     }
     let revision = sources.playlist_update_scope().revision();
@@ -383,6 +442,8 @@ struct PersistedPlaylistUpdateJob {
     expected_scope: Option<PlaylistUpdateScopeDto>,
     replace_target_contents: bool,
     pre_processed_inputs: Option<Vec<String>>,
+    #[serde(default)]
+    epg_refresh: Option<EpgRefresh>,
     resolve_on_start: Option<ScheduleTargets>,
     /// The revision the ids were resolved against.
     #[serde(default, alias = "revision")]
@@ -443,6 +504,7 @@ impl JobExecutor for PlaylistUpdateExecutor {
                 .pre_processed_inputs
                 .as_ref()
                 .map(|inputs| inputs.iter().map(ToString::to_string).collect()),
+            epg_refresh: job.epg_refresh.clone(),
             resolve_on_start: job.resolve_on_start.clone(),
             sources_revision: job.sources_revision.clone(),
         })
@@ -468,6 +530,7 @@ impl JobExecutor for PlaylistUpdateExecutor {
             pre_processed_inputs: persisted
                 .pre_processed_inputs
                 .map(|inputs| inputs.into_iter().map(|input| Arc::from(input.as_str())).collect()),
+            epg_refresh: persisted.epg_refresh,
             resolve_on_start: persisted.resolve_on_start,
             sources_revision: persisted.sources_revision,
             prepared: None,
@@ -504,6 +567,9 @@ async fn run_playlist_update_job(
     } else {
         format!("Updating {}", targets.target_names.join(", "))
     });
+    let is_epg_refresh = job.epg_refresh.is_some();
+    let stored_inputs =
+        if is_epg_refresh { Some(stored_input_names(&prepared.sources, &targets)) } else { job.pre_processed_inputs };
     // Routing is pinned with the sources: a reload during the run reaches only later runs.
     let http_clients =
         match crate::api::model::pin_http_clients(&app_state.http_clients, &app_state.app_config, &prepared.sources) {
@@ -535,12 +601,18 @@ async fn run_playlist_update_job(
         .with_expected_scope(job.expected_scope)
         .with_replace_target_contents(job.replace_target_contents)
         .with_manual_input_update(job.input_action)
-        .with_pre_processed_inputs(job.pre_processed_inputs)
+        .with_pre_processed_inputs(stored_inputs)
+        .with_epg_refresh(job.epg_refresh)
         .with_bootstrap({
             let state = Arc::clone(app_state);
             move || {
                 let state = Arc::clone(&state);
-                async move { crate::api::sync_panel_api_exp_dates(&state).await }
+                async move {
+                    // Asks the provider panels, which a guide refresh has no reason to do.
+                    if !is_epg_refresh {
+                        crate::api::sync_panel_api_exp_dates(&state).await;
+                    }
+                }
             }
         })
         .with_playlist_state(Arc::clone(&app_state.playlists))

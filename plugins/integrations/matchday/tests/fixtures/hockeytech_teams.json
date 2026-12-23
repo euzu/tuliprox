@@ -1,0 +1,23 @@
+{
+  "SiteKit": {
+    "Teamsbyseason": [
+      {
+        "id": "74",
+        "name": "Adirondack Thunder",
+        "city": "Adirondack",
+        "nickname": "Thunder",
+        "code": "ADK"
+      },
+      {
+        "id": "99",
+        "city": "Trois-Rivieres",
+        "nickname": "Lions",
+        "code": "TR"
+      },
+      {
+        "city": "No Ids",
+        "nickname": "Club"
+      }
+    ]
+  }
+}

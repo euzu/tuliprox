@@ -92,6 +92,7 @@ async fn setup_fixture() -> Fixture {
         ScheduleConfig {
             schedule: "0 0 12 * * * *".to_string(),
             task_type: ScheduleTaskType::PlaylistUpdate,
+            epg_sources: None,
             targets: Some(vec!["target-alpha".to_string()]),
             plugin: None,
             task: None,
@@ -99,6 +100,7 @@ async fn setup_fixture() -> Fixture {
         ScheduleConfig {
             schedule: "0 0 18 * * * *".to_string(),
             task_type: ScheduleTaskType::PlaylistUpdate,
+            epg_sources: None,
             targets: None,
             plugin: None,
             task: None,
@@ -106,6 +108,7 @@ async fn setup_fixture() -> Fixture {
         ScheduleConfig {
             schedule: "0 0 6 * * * *".to_string(),
             task_type: ScheduleTaskType::LibraryScan,
+            epg_sources: None,
             targets: None,
             plugin: None,
             task: None,
@@ -327,6 +330,7 @@ fn test_schedule_filtering_and_next_run_helper() {
         ScheduleConfig {
             schedule: "0 0 12 * * * *".to_string(), // next: 12:00 (timestamp: 1761912000)
             task_type: ScheduleTaskType::PlaylistUpdate,
+            epg_sources: None,
             targets: Some(vec!["target-alpha".to_string()]),
             plugin: None,
             task: None,
@@ -334,6 +338,7 @@ fn test_schedule_filtering_and_next_run_helper() {
         ScheduleConfig {
             schedule: "0 0 14 * * * *".to_string(), // next: 14:00 (timestamp: 1761919200)
             task_type: ScheduleTaskType::PlaylistUpdate,
+            epg_sources: None,
             targets: None, // applies to all
             plugin: None,
             task: None,
@@ -341,6 +346,7 @@ fn test_schedule_filtering_and_next_run_helper() {
         ScheduleConfig {
             schedule: "0 0 11 * * * *".to_string(),   // next: 11:00
             task_type: ScheduleTaskType::LibraryScan, // must be ignored
+            epg_sources: None,
             targets: None,
             plugin: None,
             task: None,

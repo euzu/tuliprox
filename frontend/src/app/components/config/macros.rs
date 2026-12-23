@@ -882,7 +882,7 @@ macro_rules! generate_form_reducer {
                         $action_name::$set_name(v) => {
                             let mut new_data = self.$data_field.clone();
                             new_data.$field_name = v.into();
-                            if !modified { modified = true; }
+                            if new_data != self.$data_field { modified = true; }
                             new_data
                         },
                     )*

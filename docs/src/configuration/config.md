@@ -58,7 +58,7 @@ failover_groups:
 | `default_user_agent`                  | String | No       | `Tuliprox/...`         | Fallback HTTP `User-Agent` used for upstream provider requests if the input definition or client request does not explicitly provide one.                                                                                                                                                                                                                                                                                                                                                                               |
 | `backup_dir`                          | String | No       | `{storage_dir}/backup` | Storage location for config backups (e.g., triggered via "Save Configuration" in the Web UI).                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `user_config_dir`                     | String | No       | `{storage_dir}/user`   | Storage location for user-specific configurations (like favorites or custom bouquets created via the Web UI).                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `mapping_path`                        | String | No       | `mapping.yml`          | Path to the mapping file. **Pro-Tip:** If you specify a folder path here (e.g., `./config/mappings/`), Tuliprox loads *all* `.yml` files in that folder in **alphanumeric** order and merges them. Note: This is a lexicographic sort, meaning `m_10.yml` comes before `m_2.yml`. Name files carefully (e.g., `m_01.yml`, `m_02.yml`).                                                                                                                                                                                  |
+| `mapping_path`                        | String | No       | `mapping.yml`          | Path to the mapping file. **Pro-Tip:** If you specify a folder path here (e.g., `./config/mappings/`), Tuliprox loads *all* `.yml` and `.yaml` files below that folder recursively, sorted by file name (full path breaks ties) and merges them. Lexicographic sort: `m_10.yml` before `m_2.yml` - use padded names (`m_01.yml`).                                                                                                                                                                                       |
 | `template_path`                       | String | No       | `template.yml`         | Path to the template macro file. Specifying a folder here is also possible and highly recommended (see above).                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `failover_path`                       | String | No       | auto-detected          | Failover override files: a single file or a directory with `.yml` / `.yaml` files, relative to the config directory. Holds corrections of automatic failover groups and your own groups, see [Failover Groups](./failover-groups.md#corrections-and-own-groups-failover-files). Default: `failover.yml` if it exists, else directory `failover.d`, else `failover.yml` (created by the Web UI on first save). CLI: `--failover <PATH>`.                                                                                 |
 | `update_on_boot`                      | Bool   | No       | `false`                | Forces Tuliprox to immediately query all providers and rebuild all playlists upon startup. If `false`, the proxy serves the local DB cache from the last run until the scheduler triggers the next update.                                                                                                                                                                                                                                                                                                              |
@@ -762,13 +762,19 @@ schedules:
   # Every day at 04:00:00 (IMDb ratings index refresh)
   - schedule: "0 0 4 * * * *"
     type: ImdbRatingsUpdate
+
+  # Every day at 05:00:00 (EPG update for the named guide)
+  - schedule: "0 0 5 * * * *"
+    type: EpgUpdate
+    epg_sources: [ "guide" ]
 ```
 
-| Parameter  | Type   | Default          | Description                                                                                                                        |
-| :--------- | :----- | :--------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule` | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                     |
-| `type`     | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                          |
-| `targets`  | List   | -                | *(Optional, only for PlaylistUpdate)* List of target names to restrict the update to. If omitted, all enabled targets are updated. |
+| Parameter     | Type   | Default          | Description                                                                                                                                                                   |
+| :------------ | :----- | :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule`    | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                                                                |
+| `type`        | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                                                                     |
+| `targets`     | List   | -                | *(Optional, only for PlaylistUpdate and EpgUpdate)* List of target names to restrict the task to. If omitted, all enabled targets are used.                                   |
+| `epg_sources` | List   | -                | *(Optional, only for EpgUpdate)* Names from [`epg_sources`](source.md#named-epg-sources-epg_sources) in `source.yml` to download. If omitted, all EPG sources are downloaded. |
 
 ### Task Types
 
@@ -776,6 +782,14 @@ schedules:
   It downloads provider data, applies filters/maps, and updates the local databases.
   Each fire queues a job in the [playlist update queue](./jobs.md); a fire while the
   schedule's previous job is still waiting is merged into it.
+* **`EpgUpdate`**: Downloads EPG guides and assigns them to the targets whose inputs use them.
+  It reads the stored playlists from disk and never asks a provider for a playlist.
+  `epg_sources` restricts the download to the named guides; without it every EPG source is
+  downloaded, including sources with an own URL. The `targets` list narrows the run to those
+  targets, like with `PlaylistUpdate`. A scheduled download runs even when `cache_duration`
+  would still reuse the stored guide, and a failed download keeps the last guide. A guide that is
+  not named but was never stored is downloaded too, because the target would lose it otherwise.
+  The aliases `epg_update` and `epg` are accepted.
 * **`LibraryScan`**: Initiates a scan of the local media library.
   *Note: This requires the `library` configuration to be enabled.*
 * **`GeoIpUpdate`**: Downloads the latest MaxMind/Geo-IP database and rebuilds

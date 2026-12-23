@@ -532,6 +532,7 @@ fn build_epg_source_rows(
                     fetched_at,
                     failed_at,
                     error,
+                    name: epg_source.name.as_deref().map(ToString::to_string),
                 });
             }
         }

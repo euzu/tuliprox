@@ -419,6 +419,7 @@ mod tests {
                 fetched_at: Some(now_u64 - 3600),
                 failed_at: None,
                 error: None,
+                name: None,
             }],
             missing_by_group: Vec::new(),
             missing_other: 10,

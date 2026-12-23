@@ -1,5 +1,6 @@
+mod config_files_view;
+mod highlight;
 mod logic;
-mod mappings_view;
 mod text_editor;
 
-pub use mappings_view::MappingsView;
+pub use config_files_view::{MappingsView, TemplatesView};

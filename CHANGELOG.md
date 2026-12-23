@@ -8,8 +8,37 @@
   without the provider credentials. The secret comes from an env reference or a file and stays
   masked in the API. Lists of a signed input never publish the raw provider URL, and a signing
   failure answers `503` instead of an unsigned URL.
+- Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
+  middle of a request, for example while switching HLS channels. Only a restart helped.
+- **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and
+  operators are coloured while typing, in the colours of the chosen theme.
+- **Tidier Web UI pages.** The Playlist EPG page shows its targets on a phone, marks the chosen one and gives the guide
+  more room; **TV Channels** stands above **Overview** in the menu and its fields have help texts; the filters of the
+  Metadata Queue stand in one line.
+- Fixed: scan directories used only by a `tv_channel` or `music_radio` input were skipped by the library scan, so
+  these channels stayed off air without a library input next to them.
+- **Sort, favourites and deduplicate in the source editor.** The target form gains a Sort page (rules with
+  target, field, order, natural flag, filter and sequence, plus `match_as_ascii`; a plugin `strategy` is shown
+  read-only and kept), a Favourites page (cluster, group, filter, `match_as_ascii`), and deduplicate controls
+  on the Options page (on/off, `match_by`, `keep`, `match_as_ascii`; a saved plugin keep stays available).
+  Filters and sequence entries are checked live, and untouched values save exactly as they were loaded.
+- **Matchday gains four keyless providers.** The matchday plugin now also reads Minor League Baseball from MLB Stats,
+  the ECHL, the USHL and Canadian junior hockey from HockeyTech, NASCAR race weekends with practice, qualifying and
+  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. The league codes are listed in the
+  README of the plugin.
+
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
-  **Settings > Mappings** shows the error of a mapping file at once.
+  **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
+- Fixed: a cancel right after a failed recording download is no longer ignored until the next retry, and checking a
+  template file no longer shows user tokens from environment variables in its error text.
+- **Named EPG sources.** A guide that several inputs use is defined once in `epg_sources` of `source.yml` and linked by
+  name; priority and logo override stay with each input. The Source Editor shows it as an EPG block that is connected to
+  the inputs. Existing sources with an own URL keep working. See
+  [Named EPG sources](docs/src/configuration/source.md#named-epg-sources-epg_sources).
+- **Scheduled EPG updates.** A schedule with `type: EpgUpdate` downloads the named EPG guides (or all of them) on its
+  cron and assigns them from the stored playlists, without asking a provider for a playlist. See
+  [Schedules](docs/src/configuration/config.md#4-schedules-schedules). In the schedule form a single target or guide
+  can now be picked directly while "All" is selected.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
   its last download. With `A-IM: item-delta` and the tag in `If-None-Match` the server answers `226 IM Used` with only
   the added, changed and removed items and the new order, `304` when nothing changed, or the full list when a delta makes
@@ -22,6 +51,8 @@
 - Fixed: saving the sources in the Web UI while `source.yml` still had inline templates replaced `template.yml` with
   only those templates. The templates of the file now stay, and `${env:VAR}` references are no longer written out as
   their values.
+- Fixed: a recording that was cancelled in the moment it failed was listed as failed or tried again. It is now listed
+  as cancelled.
 - Fixed: a recording whose input was removed from the configuration went out over the global proxy route. It now fails
   with a clear message instead.
 - Fixed: a recording of a channel that was fetched through an alias now uses the proxy and the settings of the input
@@ -51,6 +82,12 @@
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.
   A changed template also takes effect in the target filters that use it.
+- **Template files can be read and saved over the API.** `GET /api/v1/config/template-files` lists the files behind
+  `template_path` in merge order with raw text, content hash and template names; `PUT` saves one file hash-checked
+  (409 on conflict) and `POST .../check` validates without writing. A save validates target filters, mappings and
+  user filters, then reloads the config once. The Web UI edits the files on **Settings > Templates** like the
+  Mappings page edits the mapping files: list in merge order with template names, check while typing, save
+  hash-checked. See [Templates](docs/src/configuration/template.md#editing-template-files).
 - **Mapper syntax errors carry a position.** The shared mapper parser now has a detailed variant that reports the
   line and column in the typed script text when one exists.
 - **Mappings page in the Web UI.** **Settings > Mappings** lists the files behind `mapping_path` in merge order

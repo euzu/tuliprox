@@ -2,7 +2,7 @@ use super::{ConfigInputAliasDto, ConfigInputDto, InputType, StagedInputType};
 use crate::{
     check_input_connections, check_input_credentials,
     error::TuliproxError,
-    model::{is_valid_plugin_id, PatternTemplate, Prepare},
+    model::{is_valid_plugin_id, NamedEpgSourceDto, PatternTemplate, Prepare},
     utils::{
         get_credentials_from_url_str, get_trimmed_string, is_non_blank_optional_string, parse_duration_seconds,
         parse_provider_scheme_url_parts, sanitize_sensitive_info, trim_last_slash, Internable, BATCH_SCHEME_PREFIX,
@@ -507,7 +507,11 @@ impl ConfigInputDto {
         }
     }
 
-    pub fn prepare_epg(&mut self, include_computed: bool) -> Result<(), TuliproxError> {
+    pub fn prepare_epg(
+        &mut self,
+        include_computed: bool,
+        named_sources: &[NamedEpgSourceDto],
+    ) -> Result<(), TuliproxError> {
         if let Some(mut epg) = self.epg.take() {
             if self.input_type.is_library() {
                 warn!("EPG is not supported for library inputs {}, skipping", self.name);
@@ -515,7 +519,7 @@ impl ConfigInputDto {
                 return Ok(());
             }
 
-            epg.prepare(|| self.generate_auto_epg_url(), include_computed)?;
+            epg.prepare(named_sources, || self.generate_auto_epg_url(), include_computed)?;
             epg.t_sources = {
                 let mut seen_sources = HashSet::new();
                 epg.t_sources.drain(..).filter(|src| seen_sources.insert(src.source_identity())).collect()
@@ -630,7 +634,7 @@ mod plugin_input_tests {
         };
         prepare(&mut dto).expect("music_library prepares without url or credentials");
         assert_eq!(dto.input_type, InputType::MusicLibrary);
-        dto.prepare_epg(false).expect("epg preparation runs");
+        dto.prepare_epg(false, &[]).expect("epg preparation runs");
         assert!(dto.epg.is_none(), "epg is not supported for music_library inputs");
     }
 

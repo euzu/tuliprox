@@ -199,6 +199,15 @@ impl AppState {
     }
 }
 
+/// Whether two name lists hold the same names in any order; a missing list is not an empty one.
+fn names_match(a: Option<&Vec<String>>, b: Option<&Vec<String>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => small_vecs_equal_unordered(a, b),
+        _ => false,
+    }
+}
+
 pub(super) fn schedules_changed(a: &[ScheduleConfig], b: &[ScheduleConfig]) -> bool {
     if a.len() != b.len() {
         return true;
@@ -212,15 +221,11 @@ pub(super) fn schedules_changed(a: &[ScheduleConfig], b: &[ScheduleConfig]) -> b
                 || candidate.task_type != schedule.task_type
                 || candidate.plugin != schedule.plugin
                 || candidate.task != schedule.task
+                || !names_match(schedule.epg_sources.as_ref(), candidate.epg_sources.as_ref())
             {
                 return None;
             }
-            let targets_match = match (schedule.targets.as_ref(), candidate.targets.as_ref()) {
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
-                (Some(a_targets), Some(b_targets)) => small_vecs_equal_unordered(a_targets, b_targets),
-            };
-            if targets_match {
+            if names_match(schedule.targets.as_ref(), candidate.targets.as_ref()) {
                 Some(idx)
             } else {
                 None

@@ -101,6 +101,7 @@ async fn load_epg_channels_for_input_prefers_high_priority_ics_dummy_policy() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![low_priority.clone(), high_priority.clone()]),
+            t_declared: Vec::new(),
             t_sources: vec![low_priority, high_priority],
             smart_match: None,
         })),
@@ -144,6 +145,7 @@ async fn playlist_epg_input_route_merges_multiple_cached_sources_by_priority() {
                 xmltv_source_dto(primary_url, 0),
                 xmltv_source_dto("provider://demo/xmltv-same-priority.php?username=user&password=pass", 0),
             ]),
+            t_declared: Vec::new(),
             t_sources: vec![
                 xmltv_source_dto(secondary_url, 10),
                 xmltv_source_dto(primary_url, 0),

@@ -30,6 +30,7 @@ async fn load_epg_channels_for_input_uses_resolved_provider_epg_cache_file() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)]),
+            t_declared: Vec::new(),
             t_sources: vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)],
             smart_match: None,
         })),
@@ -91,6 +92,7 @@ async fn load_epg_channels_for_input_reads_cached_ics_source() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![ics_dto.clone()]),
+            t_declared: Vec::new(),
             t_sources: vec![ics_dto],
             smart_match: None,
         })),
@@ -143,6 +145,7 @@ async fn load_epg_channels_for_input_redownloads_invalid_cached_ics_source() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![ics_dto.clone()]),
+            t_declared: Vec::new(),
             t_sources: vec![ics_dto],
             smart_match: None,
         })),
@@ -187,6 +190,7 @@ async fn load_epg_channels_for_input_preserves_invalid_cache_when_refresh_fails(
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![ics_dto.clone()]),
+            t_declared: Vec::new(),
             t_sources: vec![ics_dto],
             smart_match: None,
         })),
@@ -235,6 +239,7 @@ async fn load_epg_channels_for_input_applies_ics_dummy_policy_in_preview() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![ics_dto.clone()]),
+            t_declared: Vec::new(),
             t_sources: vec![ics_dto],
             smart_match: None,
         })),
@@ -290,6 +295,7 @@ async fn playlist_epg_input_route_returns_cached_provider_epg() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)]),
+            t_declared: Vec::new(),
             t_sources: vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)],
             smart_match: None,
         })),

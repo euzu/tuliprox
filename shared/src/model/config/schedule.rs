@@ -9,6 +9,8 @@ pub enum ScheduleTaskType {
     /// (plan §7 *Scheduled plugin tasks*). A unit variant, like `InputType::Plugin`
     /// (§18 Q6), so the enum stays `Copy`.
     PluginTask,
+    /// Downloads EPG sources and assigns them to the stored playlists.
+    EpgUpdate,
 }
 
 const fn default_schedule_task_type() -> ScheduleTaskType { ScheduleTaskType::PlaylistUpdate }
@@ -24,6 +26,7 @@ fn parse_schedule_task_type(value: &str) -> Option<ScheduleTaskType> {
             Some(ScheduleTaskType::ImdbRatingsUpdate)
         }
         "plugintask" | "plugin_task" | "plugin-task" => Some(ScheduleTaskType::PluginTask),
+        "epgupdate" | "epg_update" | "epg-update" | "epg" => Some(ScheduleTaskType::EpgUpdate),
         _ => None,
     }
 }
@@ -52,7 +55,7 @@ where
                 Ok(task_type)
             } else {
                 Err(serde::de::Error::custom(format!(
-                    "invalid schedule type '{raw}', expected one of: PlaylistUpdate, LibraryScan, GeoIpUpdate, ImdbRatingsUpdate, PluginTask"
+                    "invalid schedule type '{raw}', expected one of: PlaylistUpdate, LibraryScan, GeoIpUpdate, ImdbRatingsUpdate, PluginTask, EpgUpdate"
                 )))
             }
         }
@@ -73,6 +76,9 @@ pub struct ScheduleConfigDto {
     pub task_type: ScheduleTaskType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    /// `type: EpgUpdate` only: names from `epg_sources` of `source.yml`. Without it every EPG source is downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_sources: Option<Vec<String>>,
     /// `type: plugin_task` only: the plugin id and its manifest `tasks[].id`.
     /// Checked against the loaded plugins after they load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +129,16 @@ mod tests {
             let yaml = format!("schedule: \"0 0 * * * * *\"\ntype: {alias}");
             let dto: ScheduleConfigDto = serde_saphyr::from_str(&yaml).expect("imdb alias should parse");
             assert_eq!(dto.task_type, ScheduleTaskType::ImdbRatingsUpdate, "failed for alias: {alias}");
+        }
+    }
+
+    #[test]
+    fn parses_an_epg_update_schedule() {
+        for alias in ["EpgUpdate", "epg_update", "epg-update", "epg"] {
+            let yaml = format!("schedule: \"0 0 * * * * *\"\ntype: {alias}\nepg_sources: [main]");
+            let dto: ScheduleConfigDto = serde_saphyr::from_str(&yaml).expect("epg schedule should parse");
+            assert_eq!(dto.task_type, ScheduleTaskType::EpgUpdate, "failed for alias: {alias}");
+            assert_eq!(dto.epg_sources, Some(vec!["main".to_string()]));
         }
     }
 

@@ -399,6 +399,7 @@ fn filter_app_config_by_permissions(
             if can_read_targets {
                 app_config.sources.inputs.clear();
                 app_config.sources.provider = None;
+                app_config.sources.epg_sources = None;
                 app_config.sources.templates = None;
                 for source in &mut app_config.sources.sources {
                     source.inputs.clear();
@@ -4091,6 +4092,7 @@ mod tests {
         let mut app_config = AppConfigDto {
             config: ConfigDto { storage_dir: Some(String::from("storage")), ..ConfigDto::default() },
             sources: SourcesConfigDto {
+                epg_sources: None,
                 inputs: vec![],
                 sources: vec![],
                 provider: Some(vec![]),
@@ -4168,6 +4170,7 @@ mod tests {
         let mut app_config = AppConfigDto {
             config: ConfigDto { storage_dir: Some(String::from("storage")), ..ConfigDto::default() },
             sources: SourcesConfigDto {
+                epg_sources: None,
                 inputs: vec![shared::model::ConfigInputDto {
                     name: Arc::from("secret-provider"),
                     url: String::from("http://secret-provider/get.php?username=foo&password=bar"),

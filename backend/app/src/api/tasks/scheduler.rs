@@ -7,6 +7,7 @@ use crate::{
         tasks::plugin_task_queues_fires,
     },
     model::ScheduleConfig,
+    processing::processor::EpgRefresh,
     utils::exit,
 };
 use chrono::{DateTime, Local, TimeZone};
@@ -53,7 +54,7 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
         if let Some(schedules) = &config.schedules { schedules.clone() } else { vec![] };
     for schedule in schedules {
         let task_enabled = match schedule.task_type {
-            ScheduleTaskType::PlaylistUpdate => true,
+            ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => true,
             ScheduleTaskType::LibraryScan => config.library.as_ref().is_some_and(|library| library.enabled),
             ScheduleTaskType::GeoIpUpdate => config
                 .reverse_proxy
@@ -86,12 +87,20 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
         let plugin_task = schedule.plugin.clone().zip(schedule.task.clone());
 
         match task_type {
-            ScheduleTaskType::PlaylistUpdate => {
+            ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => {
+                let epg_refresh = (task_type == ScheduleTaskType::EpgUpdate)
+                    .then(|| EpgRefresh { sources: schedule.epg_sources.clone().filter(|names| !names.is_empty()) });
                 // Each fire queues one job. A fire while this schedule's previous
                 // job still waits folds into it, so slow updates never pile up.
                 tokio::spawn(async move {
-                    start_playlist_trigger(expression.as_str(), cancel_token, &app_state_clone, schedule_target_names)
-                        .await;
+                    start_playlist_trigger(
+                        expression.as_str(),
+                        cancel_token,
+                        &app_state_clone,
+                        schedule_target_names,
+                        epg_refresh,
+                    )
+                    .await;
                 });
             }
             ScheduleTaskType::LibraryScan
@@ -106,7 +115,7 @@ pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
     }
 }
 
-/// Cron trigger for playlist updates: queues one job per fire.
+/// Cron trigger for playlist and EPG updates: queues one job per fire.
 ///
 /// The job names the schedule's targets and resolves them against the sources
 /// current when it starts, so a hot reload while it waits is picked up. A fire
@@ -116,6 +125,7 @@ async fn start_playlist_trigger(
     cancel: CancellationToken,
     app_state: &Arc<AppState>,
     schedule_target_names: Option<Vec<String>>,
+    epg_refresh: Option<EpgRefresh>,
 ) {
     match Schedule::from_str(expression) {
         Ok(schedule) => loop {
@@ -124,7 +134,7 @@ async fn start_playlist_trigger(
                     biased;
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
-                        queue_scheduled_playlist_update(app_state, expression, schedule_target_names.clone());
+                        queue_scheduled_playlist_update(app_state, expression, schedule_target_names.clone(), epg_refresh.clone());
                     }
                 }
             }
@@ -133,9 +143,16 @@ async fn start_playlist_trigger(
     }
 }
 
-fn queue_scheduled_playlist_update(app_state: &Arc<AppState>, expression: &str, targets: Option<Vec<String>>) {
+fn queue_scheduled_playlist_update(
+    app_state: &Arc<AppState>,
+    expression: &str,
+    targets: Option<Vec<String>>,
+    epg_refresh: Option<EpgRefresh>,
+) {
+    let task_type = if epg_refresh.is_some() { ScheduleTaskType::EpgUpdate } else { ScheduleTaskType::PlaylistUpdate };
     let mut job = PlaylistUpdateJob::new(Arc::clone(&app_state.playlist_updates.forced_targets.load()));
     job.resolve_on_start = Some(ScheduleTargets(targets));
+    job.epg_refresh = epg_refresh;
     let source = JobSourceDto::with_id(JobSourceKind::Schedule, expression);
     match app_state.playlist_updates.queue.submit(source, job) {
         Ok(accepted) if accepted.merged => {
@@ -145,8 +162,7 @@ fn queue_scheduled_playlist_update(app_state: &Arc<AppState>, expression: &str, 
         Err(rejection) => {
             log::warn!("Scheduled playlist update ({expression}) was not queued: {}", rejection.message());
             let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
-                ScheduledTaskFailure::new(ScheduleTaskType::PlaylistUpdate, rejection.message())
-                    .with_schedule(expression.to_string()),
+                ScheduledTaskFailure::new(task_type, rejection.message()).with_schedule(expression.to_string()),
             ));
         }
     }
@@ -167,7 +183,7 @@ async fn start_scheduler(
             tokio::select! {
                 () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
                     match task_type {
-                        ScheduleTaskType::PlaylistUpdate => unreachable!("handled by channel-based path"),
+                        ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => unreachable!("handled by channel-based path"),
                         ScheduleTaskType::LibraryScan => {
                             run_library_scan(&app_state, expression);
                         }

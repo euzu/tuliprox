@@ -25,6 +25,13 @@ export TULIPROX_TESTKIT_SUT_BINARY="${SUT_BINARY}"
 
 SUITE_RUN_ID="${TULIPROX_TESTKIT_RUN_ID:-$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "suite-$(date +%s)")}"
 
+# A scenario that hangs must fail with its log instead of blocking the whole suite.
+SCENARIO_TIMEOUT_SECS="${TULIPROX_TESTKIT_SCENARIO_TIMEOUT:-600}"
+LIMIT=()
+if command -v timeout >/dev/null 2>&1; then
+  LIMIT=(timeout --kill-after=10 "${SCENARIO_TIMEOUT_SECS}")
+fi
+
 FAILED_SCENARIOS=()
 PASSED_COUNT=0
 
@@ -38,7 +45,7 @@ for scenario_path in test/fixtures/testkit/scenarios/*.yml; do
   echo "  ▶ Running scenario: ${scenario_name}"
   
   set +e
-  "${TESTKIT_BINARY}" controller --scenario "${scenario_path}" --report-directory "${scenario_dir}" --run-id "${SUITE_RUN_ID}" > "${scenario_dir}/scenario.log" 2>&1
+  ${LIMIT[@]+"${LIMIT[@]}"} "${TESTKIT_BINARY}" controller --scenario "${scenario_path}" --report-directory "${scenario_dir}" --run-id "${SUITE_RUN_ID}" > "${scenario_dir}/scenario.log" 2>&1
   exit_code=$?
   set -e
 
@@ -46,6 +53,9 @@ for scenario_path in test/fixtures/testkit/scenarios/*.yml; do
     echo "    ✅ ${scenario_name} PASSED"
     PASSED_COUNT=$((PASSED_COUNT + 1))
   else
+    if [[ ${exit_code} -eq 124 || ${exit_code} -eq 137 ]]; then
+      echo "    ⏱ ${scenario_name} was stopped after ${SCENARIO_TIMEOUT_SECS} seconds"
+    fi
     echo "    ❌ ${scenario_name} FAILED (exit code ${exit_code})"
     FAILED_SCENARIOS+=("${scenario_name}")
     if [[ ! -f "${scenario_dir}/run.json" ]]; then

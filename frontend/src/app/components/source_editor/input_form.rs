@@ -58,8 +58,8 @@ use std::{
 };
 use web_sys::MouseEvent;
 use yew::{
-    component, html, platform::spawn_local, use_context, use_effect_with, use_reducer, use_state, Callback, Html,
-    Properties, UseReducerHandle,
+    component, html, platform::spawn_local, use_context, use_effect_with, use_mut_ref, use_reducer, use_state,
+    Callback, Html, Properties, UseReducerHandle,
 };
 
 const LABEL_NAME: &str = "LABEL.NAME";
@@ -276,6 +276,36 @@ fn provider_on_connect_error_text(provider: &ConfigProviderDto) -> &'static str 
 
 fn provider_refresh_secs_text(provider: &ConfigProviderDto) -> String {
     provider.dns.as_ref().filter(|dns| dns.enabled).map_or_else(|| "-".to_string(), |dns| dns.refresh_secs.to_string())
+}
+
+/// The providers shown for an input: its own providers first, with any missing global
+/// providers appended; without input providers, the global list.
+fn display_providers(
+    input_providers: Option<&[ConfigProviderDto]>,
+    global_providers: &[ConfigProviderDto],
+) -> Vec<ConfigProviderDto> {
+    let mut display_providers =
+        input_providers.map_or_else(|| global_providers.to_vec(), <[ConfigProviderDto]>::to_vec);
+    if input_providers.is_some() && !display_providers.is_empty() && !global_providers.is_empty() {
+        let mut seen: HashSet<String> = display_providers.iter().map(|provider| provider.name.to_string()).collect();
+        for provider in global_providers {
+            if seen.insert(provider.name.to_string()) {
+                display_providers.push(provider.clone());
+            }
+        }
+    }
+    display_providers
+}
+
+/// What a change of the global provider list may do: it refreshes the shown providers only
+/// while the user has not edited them, so unapplied provider text survives a config change
+/// that came from elsewhere.
+fn providers_for_global_change(
+    providers_dirty: bool,
+    input_providers: Option<&[ConfigProviderDto]>,
+    global_providers: &[ConfigProviderDto],
+) -> Option<Vec<ConfigProviderDto>> {
+    (!providers_dirty).then(|| display_providers(input_providers, global_providers))
 }
 const LABEL_PROVIDER: &str = "LABEL.PROVIDER";
 const LABEL_LIVE_STREAMS: &str = "LABEL.LIVE_STREAMS";
@@ -499,6 +529,14 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
     let translate = use_translation();
     let source_editor_ctx = use_context::<SourceEditorContext>();
     let config_ctx = use_context::<ConfigContext>();
+    let global_providers = config_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.config.as_ref())
+        .and_then(|cfg| cfg.sources.provider.clone())
+        .unwrap_or_default();
+    // Latest global list for the reset effect, which must not depend on the whole config.
+    let global_providers_latest = use_mut_ref(Vec::<ConfigProviderDto>::new);
+    *global_providers_latest.borrow_mut() = global_providers.clone();
     let view_visible = use_state(|| InputFormPage::Main);
 
     let services = use_service_context();
@@ -572,14 +610,12 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let providers_dirty_state = providers_dirty_state.clone();
         let stalker_config_state = stalker_config_state.clone();
         let stalker_device_state = stalker_device_state.clone();
-        let deps = (props.block_id, props.input.clone(), config_ctx.clone());
+        let global_providers_latest = global_providers_latest.clone();
+        // Not the whole config: a reload that changed something else must not drop text that is not applied yet.
+        let deps = (props.block_id, props.input.clone());
         let view_visible = view_visible.clone();
-        use_effect_with(deps, move |(_, cfg, config_ctx)| {
-            let global_providers = config_ctx
-                .as_ref()
-                .and_then(|ctx| ctx.config.as_ref())
-                .and_then(|cfg| cfg.sources.provider.clone())
-                .unwrap_or_default();
+        use_effect_with(deps, move |(_, cfg)| {
+            let global_providers = global_providers_latest.borrow().clone();
             if let Some(input) = cfg {
                 let current_page = *view_visible;
                 if !input_form_pages(input.input_type).contains(&current_page) {
@@ -604,25 +640,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 // Load aliases
                 aliases_state.set(input.aliases.clone().unwrap_or_default());
 
-                // Load providers:
-                // - Prefer explicit input-level providers.
-                // - If missing, fall back to source-level providers from source.yml.
-                // - If both exist, keep input providers first and append missing source-level providers.
-                let mut display_providers = if let Some(input_providers) = input.provider.as_ref() {
-                    input_providers.clone()
-                } else {
-                    global_providers.clone()
-                };
-                if input.provider.is_some() && !display_providers.is_empty() && !global_providers.is_empty() {
-                    let mut seen: HashSet<String> =
-                        display_providers.iter().map(|provider| provider.name.to_string()).collect();
-                    for provider in global_providers {
-                        if seen.insert(provider.name.to_string()) {
-                            display_providers.push(provider);
-                        }
-                    }
-                }
-                providers_state.set(display_providers);
+                providers_state.set(display_providers(input.provider.as_deref(), &global_providers));
                 providers_dirty_state.set(false);
                 stalker_config_state.set(input.stalker.clone().unwrap_or_default());
                 stalker_device_state.dispatch(StalkerDeviceFormAction::SetAll(
@@ -639,6 +657,22 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 providers_dirty_state.set(false);
                 stalker_config_state.set(StalkerInputConfigDto::default());
                 stalker_device_state.dispatch(StalkerDeviceFormAction::SetAll(StalkerDeviceProfileDto::default()));
+            }
+            || ()
+        });
+    }
+
+    // The global provider list in its own effect: a change there refreshes the shown
+    // providers only while they were not edited (see providers_for_global_change).
+    {
+        let providers_state = providers_state.clone();
+        let providers_dirty_state = providers_dirty_state.clone();
+        let input_providers = props.input.as_ref().and_then(|input| input.provider.clone());
+        use_effect_with(global_providers.clone(), move |global_providers| {
+            if let Some(display) =
+                providers_for_global_change(*providers_dirty_state, input_providers.as_deref(), global_providers)
+            {
+                providers_state.set(display);
             }
             || ()
         });
@@ -1265,7 +1299,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                                             </div>
                                             <div class="tp__form-list__item-content">
                                                 <span>
-                                                    {&source.url}
+                                                    {source.link_name().unwrap_or(&source.url)}
                                                     {" ("}
                                                     {source.priority}
                                                     {", "}
@@ -1845,6 +1879,31 @@ mod tests {
         let libraries = libraries_from_text("Movies, Kids", &previous);
 
         assert_eq!(libraries, vec![detailed, MediaServerLibrarySelector::Name("Kids".to_string())]);
+    }
+
+    fn provider(name: &str) -> ConfigProviderDto {
+        ConfigProviderDto {
+            name: name.intern(),
+            urls: Vec::new(),
+            provider_url_selection_policy: ProviderUrlSelectionPolicy::default(),
+            dns: None,
+        }
+    }
+
+    #[test]
+    fn display_providers_prefers_input_providers_and_appends_missing_global_ones() {
+        let input = vec![provider("a")];
+        let global = vec![provider("a"), provider("b")];
+        assert_eq!(display_providers(Some(&input), &global), vec![provider("a"), provider("b")]);
+        assert_eq!(display_providers(None, &global), global);
+        assert_eq!(display_providers(Some(&[]), &global), Vec::<ConfigProviderDto>::new());
+    }
+
+    #[test]
+    fn a_global_provider_change_keeps_edited_providers() {
+        let global = vec![provider("b")];
+        assert_eq!(providers_for_global_change(true, None, &global), None);
+        assert_eq!(providers_for_global_change(false, None, &global), Some(global));
     }
 }
 

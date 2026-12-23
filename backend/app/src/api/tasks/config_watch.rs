@@ -182,7 +182,7 @@ fn start_config_watch(app_state: &Arc<AppState>, cancel_token: &CancellationToke
 
 /// Files the server rewrites itself and records via `mark_internal_write_content`.
 const fn skips_internal_writes(config_file: ConfigFile) -> bool {
-    matches!(config_file, ConfigFile::Sources | ConfigFile::Failover)
+    matches!(config_file, ConfigFile::Sources | ConfigFile::Template | ConfigFile::Failover)
 }
 
 /// Maps a changed path to the config file it belongs to: an exact match, or a `.yml` / `.yaml` file
@@ -329,6 +329,7 @@ mod tests {
     fn only_server_written_files_skip_internal_writes() {
         assert!(skips_internal_writes(ConfigFile::Failover));
         assert!(skips_internal_writes(ConfigFile::Sources));
+        assert!(skips_internal_writes(ConfigFile::Template));
         assert!(!skips_internal_writes(ConfigFile::Mapping));
         assert!(!skips_internal_writes(ConfigFile::Config));
     }

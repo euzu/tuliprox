@@ -1,4 +1,4 @@
-use crate::app::components::{Block, BlockId, BlockInstance, Connection};
+use crate::app::components::{Block, BlockId, BlockInstance, BlockType, Connection};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const CANVAS_OFFSET: f32 = 10.0;
@@ -20,6 +20,9 @@ pub fn plugin_tile_origin(blocks: &[Block]) -> (f32, f32) {
     let bottom = blocks.iter().map(|block| block.position.1).fold(0.0_f32, f32::max);
     (CANVAS_OFFSET, bottom + BLOCK_HEIGHT + Y_GAP * 2.0)
 }
+
+/// Blocks left of the targets: inputs and the EPG sources that feed them.
+fn is_input_side(block: &Block) -> bool { block.block_type.is_input() || block.block_type == BlockType::EpgSource }
 
 struct TargetBlock {
     id: BlockId,
@@ -67,7 +70,7 @@ type EdgeMap = HashMap<BlockId, Vec<BlockId>>;
 
 struct InputTargetMaps {
     input_to_targets: EdgeMap,
-    /// Staged input -> provider input edges.
+    /// Staged input or EPG source -> provider input edges.
     input_to_child_inputs: EdgeMap,
     adjacency: EdgeMap,
 }
@@ -111,8 +114,8 @@ fn build_input_target_maps(blocks: &[Block], connections: &[Connection]) -> Inpu
             push_unique(&mut input_to_targets, con.to, con.from);
             push_unique(&mut adjacency, con.from, con.to);
             push_unique(&mut adjacency, con.to, con.from);
-        } else if from.block_type.is_input() && to.block_type.is_input() {
-            // Staged input chain: parent input feeds a child (staged) input.
+        } else if is_input_side(from) && to.block_type.is_input() {
+            // A staged input or an EPG source feeds a provider input.
             push_unique(&mut input_to_child_inputs, con.from, con.to);
             push_unique(&mut adjacency, con.from, con.to);
             push_unique(&mut adjacency, con.to, con.from);
@@ -122,35 +125,27 @@ fn build_input_target_maps(blocks: &[Block], connections: &[Connection]) -> Inpu
     InputTargetMaps { input_to_targets, input_to_child_inputs, adjacency }
 }
 
+/// Every input stands next to the targets, and what feeds it one column further left. Counted from the left, an input
+/// without a feeder would get a line that runs through the input in front of it.
 fn compute_input_columns(input_ids: &[BlockId], input_to_child_inputs: &EdgeMap) -> HashMap<BlockId, usize> {
-    let input_set: HashSet<BlockId> = input_ids.iter().copied().collect();
-    let mut columns: HashMap<BlockId, usize> = input_ids.iter().map(|&id| (id, 0usize)).collect();
-
-    let max_iterations = input_ids.len() + 1;
-    for _ in 0..max_iterations {
+    let mut distances: HashMap<BlockId, usize> = input_ids.iter().map(|&id| (id, 0usize)).collect();
+    // One pass per block is enough for the longest chain, and it ends even if the connections form a circle.
+    for _ in 0..input_ids.len() {
         let mut changed = false;
-        for (&parent, children) in input_to_child_inputs {
-            if !input_set.contains(&parent) {
-                continue;
-            }
-            let parent_column = columns.get(&parent).copied().unwrap_or(0);
-            for &child in children {
-                if !input_set.contains(&child) {
-                    continue;
-                }
-                let candidate = parent_column + 1;
-                if candidate > columns.get(&child).copied().unwrap_or(0) {
-                    columns.insert(child, candidate);
-                    changed = true;
-                }
+        for (parent, children) in input_to_child_inputs {
+            let Some(&current) = distances.get(parent) else { continue };
+            let distance = children.iter().filter_map(|child| distances.get(child)).map(|child| child + 1).max();
+            if let Some(distance) = distance.filter(|distance| *distance > current) {
+                distances.insert(*parent, distance);
+                changed = true;
             }
         }
         if !changed {
             break;
         }
     }
-
-    columns
+    let widest = distances.values().copied().max().unwrap_or(0);
+    distances.into_iter().map(|(id, distance)| (id, widest - distance)).collect()
 }
 
 fn build_connected_components(
@@ -407,7 +402,7 @@ pub fn barycentric_sort(
     iterations: usize,
 ) -> (Vec<BlockId>, Vec<BlockId>) {
     // Initiale Reihenfolge
-    let mut input_order: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_input()).map(|b| b.id).collect();
+    let mut input_order: Vec<BlockId> = blocks.iter().filter(|b| is_input_side(b)).map(|b| b.id).collect();
     let mut target_order: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_target()).map(|b| b.id).collect();
 
     let mut input_to_targets: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
@@ -487,7 +482,7 @@ pub fn layout(blocks: &mut [Block], connections: &[Connection]) {
         build_target_blocks(blocks, connections).into_iter().map(|target| (target.id, target)).collect();
     let target_heights: HashMap<BlockId, f32> = target_blocks.iter().map(|(id, target)| (*id, target.height)).collect();
 
-    let input_ids: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_input()).map(|b| b.id).collect();
+    let input_ids: Vec<BlockId> = blocks.iter().filter(|b| is_input_side(b)).map(|b| b.id).collect();
     let target_ids: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_target()).map(|b| b.id).collect();
     let input_extra_heights: HashMap<BlockId, f32> = input_ids
         .iter()
@@ -547,5 +542,18 @@ pub fn layout(blocks: &mut [Block], connections: &[Connection]) {
         }
 
         start_y += component_height + Y_GAP;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inputs_stand_next_to_the_targets_and_their_feeders_left_of_them() {
+        let feeders = EdgeMap::from([(3, vec![1]), (4, vec![1, 2])]);
+        let columns = compute_input_columns(&[1, 2, 3, 4, 5], &feeders);
+        assert_eq!(columns, HashMap::from([(1, 1), (2, 1), (3, 0), (4, 0), (5, 1)]));
+        assert_eq!(compute_input_columns(&[1, 2], &EdgeMap::new()), HashMap::from([(1, 0), (2, 0)]));
     }
 }

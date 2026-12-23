@@ -1,214 +1,41 @@
-use crate::api::{
-    api_utils::internal_server_error,
-    auth_middleware::permission_layer,
-    config_file::{ConfigFile, CONFIG_SOURCES_SAVE_LOCK},
-    endpoints::v1_api_config::file_revision_from_bytes as hash_of,
-    model::AppState,
+use super::v1_api_config_files::{
+    file_for_path_in_message, read_sources_dto, register_config_files, register_config_files_with_permissions,
+    validation_error, yaml_error_position, ConfigFileKind, ValidationError,
 };
-use axum::{
-    extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::{get, post, put},
-    Json, Router,
-};
-use log::error;
+pub(crate) use super::v1_api_config_files::{redact_env_values, related_texts};
+#[cfg(test)]
+pub(crate) use crate::api::config_file::ConfigFile;
+pub(crate) use crate::api::model::AppState;
+#[cfg(test)]
+pub(crate) use axum::http::StatusCode;
+use axum::Router;
+#[cfg(test)]
+pub(crate) use shared::model::{ConfigFileCheckResultDto, ConfigFileDto, ConfigFileErrorDto, ConfigFileSavedDto};
 use shared::{
     foundation::{MapperParsePosition, MapperScript},
-    model::{
-        permission::Permission, HdHomeRunDeviceOverview, MappingFileCheckDto, MappingFileCheckResultDto,
-        MappingFileDto, MappingFileErrorDto, MappingFileSaveDto, MappingFileSavedDto, MappingsDto, PatternTemplate,
-        Prepare, SourcesConfigDto,
-    },
-    utils::CONSTANTS,
+    model::{HdHomeRunDeviceOverview, MappingsDto, PatternTemplate, Prepare, SourcesConfigDto},
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::{Component, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 use tuliprox_core::model::CompiledMappings;
 
-/// Largest accepted mapping file text, in bytes.
-const MAX_MAPPING_FILE_TEXT_BYTES: usize = 1024 * 1024;
-/// Largest accepted request body, in bytes. The JSON body carries the text
-/// escaped, so it may exceed the text limit itself.
-const MAX_MAPPING_FILE_BODY_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(test)]
+const MAX_MAPPING_FILE_TEXT_BYTES: usize = super::v1_api_config_files::MAX_CONFIG_FILE_TEXT_BYTES;
 
-#[derive(Debug, Clone)]
-struct MappingFileEntry {
-    name: String,
-    path: PathBuf,
-}
-
-/// Resolved mapping and template locations plus the backup directory,
-/// copied out of the live snapshots before any lock is taken.
-#[derive(Debug, Clone)]
-struct MappingFilesContext {
-    template_path: String,
-    mapping_path: String,
-    backup_dir: String,
-    sources_path: String,
-}
-
-fn mapping_files_context(app_state: &AppState) -> MappingFilesContext {
-    let paths = app_state.app_config.paths.load();
-    let config = app_state.app_config.config.load();
-    let (template_path, mapping_path) = crate::config_loader::resolve_template_and_mapping_paths(
-        &paths,
-        config.template_path.as_deref(),
-        config.mapping_path.as_deref(),
-    );
-    MappingFilesContext {
-        template_path,
-        mapping_path,
-        backup_dir: config.get_backup_dir().into_owned(),
-        sources_path: paths.sources_file_path.clone(),
-    }
-}
-
-fn error_response(status: StatusCode, dto: MappingFileErrorDto) -> Response { (status, Json(dto)).into_response() }
-
-fn plain_error(status: StatusCode, error: String) -> Response {
-    error_response(status, MappingFileErrorDto { error, ..Default::default() })
-}
-
-fn file_error(status: StatusCode, error: String, file: &str) -> Response {
-    error_response(status, MappingFileErrorDto { error, file: Some(file.to_string()), ..Default::default() })
-}
-
-/// A client supplied name is only usable when it cannot leave the mapping
-/// directory by construction: no absolute prefix, no parent or current
-/// directory segment and no backslash separator.
-fn is_well_formed_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('\\')
-        && std::path::Path::new(name).components().all(|component| matches!(component, Component::Normal(_)))
-}
-
-/// The directory a mapping file must stay inside: the configured directory,
-/// or the parent of the configured file for a single file configuration.
-fn containment_root(mapping_path: &str) -> PathBuf {
-    let path = PathBuf::from(mapping_path);
-    if path.is_dir() {
-        path
-    } else {
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
-    }
-}
-
-/// True when `entry` resolves (symlinks followed) inside `root`.
-fn resolves_inside(entry: &std::path::Path, root: &std::path::Path) -> bool {
-    match (std::fs::canonicalize(entry), std::fs::canonicalize(root)) {
-        (Ok(file), Ok(root)) => file.starts_with(&root),
-        _ => false,
-    }
-}
-
-async fn list_entries(mapping_path: &str) -> Result<Vec<MappingFileEntry>, Box<Response>> {
-    let path = mapping_path.to_string();
-    match tokio::task::spawn_blocking(move || tuliprox_core::utils::list_mapping_files(&path)).await {
-        Ok(Ok(files)) => Ok(files.into_iter().map(|(name, path)| MappingFileEntry { name, path }).collect()),
-        Ok(Err(err)) => {
-            error!("Failed to list mapping files: {err}");
-            Err(Box::new(internal_server_error!()))
-        }
-        Err(err) => {
-            error!("Failed to list mapping files: {err}");
-            Err(Box::new(internal_server_error!()))
-        }
-    }
-}
-
-/// Replaces every resolved `${env:VAR}` value occurring in `message` with
-/// its reference, so a validation error built from env-resolved text can
-/// never carry a secret into an answer or a log line. A value is also
-/// matched in the forms a YAML parser prints it: double-quoted escapes,
-/// single-quote doubling, both combined, and a plain multiline scalar
-/// folded onto one line.
-pub(crate) fn redact_env_values(message: &str, texts: &[String]) -> String {
-    let mut replacements: Vec<(String, String)> = Vec::new();
-    for text in texts {
-        for captures in CONSTANTS.re_env_var.captures_iter(text) {
-            let Some(var) = captures.name("var").map(|value| value.as_str().to_string()) else {
-                continue;
-            };
-            if let Ok(value) = std::env::var(&var) {
-                if value.is_empty() {
-                    continue;
-                }
-                let placeholder = format!("${{env:{var}}}");
-                let escaped = value
-                    .replace('\\', "\\\\")
-                    .replace('\r', "\\r")
-                    .replace('\n', "\\n")
-                    .replace('\t', "\\t")
-                    .replace('"', "\\\"");
-                let doubled = escaped.replace('\'', "''");
-                let folded = value.split('\n').map(str::trim).collect::<Vec<_>>().join(" ");
-                // A snippet of the parser numbers its lines, so a multiline value is also matched line by line.
-                let lines = value.lines().map(str::trim).filter(|line| value.contains('\n') && line.len() > 3);
-                let whole = [value.clone(), escaped, doubled, value.replace('\'', "''"), folded];
-                for variant in whole.into_iter().chain(lines.map(str::to_string)) {
-                    if !variant.is_empty() && !replacements.iter().any(|(known, _)| known == &variant) {
-                        replacements.push((variant, placeholder.clone()));
-                    }
-                }
-            }
-        }
-    }
-    replacements.sort_by_key(|item| std::cmp::Reverse(item.0.len()));
-    let mut redacted = message.to_string();
-    for (value, placeholder) in &replacements {
-        redacted = redacted.replace(value.as_str(), placeholder.as_str());
-    }
-    redacted
-}
-
-/// The 1-based line and column of a YAML error in `text`, when the parser
-/// reports one. The position is read from the text as written, because a
-/// position in the env-resolved text shifts columns behind a reference. A
-/// text that only fails once resolved has no position in the written text.
-fn yaml_error_position(text: &str) -> (Option<usize>, Option<usize>) {
-    // A reference may stand for a number or a flag, so only the syntax of such a text can be checked.
-    let checked = if CONSTANTS.re_env_var.is_match(text) {
-        shared::utils::yaml_from_str::<serde_json::Value>(text).map(|_| ())
-    } else {
-        shared::utils::yaml_from_str::<MappingsDto>(text).map(|_| ())
-    };
-    match checked {
-        Ok(()) => (None, None),
-        Err(err) => err.location().map_or((None, None), |location| {
-            (usize::try_from(location.line()).ok(), usize::try_from(location.column()).ok())
-        }),
-    }
-}
-
-struct MappingValidationInput {
+pub(crate) struct MappingValidationInput {
     /// Name, path and text (with the replacement applied) of every file.
-    files: Vec<(String, PathBuf, String)>,
-    replaced_name: String,
-    replaced_previous_text: Option<String>,
+    pub(crate) files: Vec<(String, PathBuf, String)>,
+    pub(crate) replaced_name: String,
+    pub(crate) replaced_previous_text: Option<String>,
     /// Ids of the mappings compiled into the live targets. Used when the
     /// previous file cannot be parsed and its ids are otherwise unknown.
-    live_mapping_ids: Vec<String>,
-    template_path: String,
-    sources_path: String,
-    hdhr: Option<HdHomeRunDeviceOverview>,
-}
-
-struct MappingValidationError {
-    message: String,
-    file: Option<String>,
-    line: Option<usize>,
-    column: Option<usize>,
-    in_script: bool,
-}
-
-fn validation_error(message: String, file: Option<String>) -> MappingValidationError {
-    MappingValidationError { message, file, line: None, column: None, in_script: false }
+    pub(crate) live_mapping_ids: Vec<String>,
+    pub(crate) template_path: String,
+    pub(crate) sources_path: String,
+    pub(crate) hdhr: Option<HdHomeRunDeviceOverview>,
 }
 
 /// Finds the file whose own preparation fails and, for a mapper syntax
@@ -217,7 +44,7 @@ fn validation_error(message: String, file: Option<String>) -> MappingValidationE
 /// script as written in `raw_texts` (aligned with `parsed`): a resolved
 /// reference before the error would shift its column. Without a raw script
 /// that fails the same way, no position is reported.
-fn attribute_prepare_error(
+pub(crate) fn attribute_prepare_error(
     parsed: &[(String, PathBuf, MappingsDto)],
     prepared_templates: Option<&[PatternTemplate]>,
     raw_texts: &[String],
@@ -254,11 +81,21 @@ fn attribute_prepare_error(
     (None, None, None)
 }
 
-fn mapping_id_in_message(message: &str) -> Option<String> {
+pub(crate) fn mapping_id_in_message(message: &str) -> Option<String> {
     let start = message.find("Mapping '")? + "Mapping '".len();
     let rest = &message[start..];
     let end = rest.find('\'')?;
     Some(rest[..end].to_string())
+}
+
+/// The file holding the mapping a compile error names, when known.
+pub(crate) fn mapping_compile_file(message: &str, parsed: &[(String, PathBuf, MappingsDto)]) -> Option<String> {
+    mapping_id_in_message(message).and_then(|id| {
+        parsed
+            .iter()
+            .find(|(_, _, dto)| dto.mappings.mapping.iter().any(|mapping| mapping.id == id))
+            .map(|(name, _, _)| name.clone())
+    })
 }
 
 /// Validates the complete mapping set held in `input`, in memory, with the
@@ -266,31 +103,25 @@ fn mapping_id_in_message(message: &str) -> Option<String> {
 /// preparation, sources preparation, mapping merge (stage conflicts),
 /// filter and mapper preparation, Rhai compilation, and the check that no
 /// mapping removed by the replacement is still used by a target.
-fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), MappingValidationError> {
+pub(crate) fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), ValidationError> {
     let mut parsed: Vec<(String, PathBuf, MappingsDto)> = Vec::with_capacity(input.files.len());
     for (name, path, text) in &input.files {
         match tuliprox_core::utils::parse_mappings_text(text, true) {
             Ok(dto) => parsed.push((name.clone(), path.clone(), dto)),
             Err(err) => {
-                let (line, column) = yaml_error_position(text);
+                let (line, column) = yaml_error_position::<MappingsDto>(text);
                 // The parser quotes the text around an error. Only the edited text may come back.
                 let message = if name == &input.replaced_name {
                     err.to_string()
                 } else {
                     format!("Mapping file '{name}' can't be read, correct it first")
                 };
-                return Err(MappingValidationError {
-                    message,
-                    file: Some(name.clone()),
-                    line,
-                    column,
-                    in_script: false,
-                });
+                return Err(ValidationError { message, file: Some(name.clone()), line, column, in_script: false });
             }
         }
     }
 
-    let mut sources_dto = read_sources_dto(input)?;
+    let mut sources_dto = read_sources_dto(&input.sources_path)?;
     let target_usage = target_mapping_usage(sources_dto.as_ref());
     let sources_inline = sources_dto.as_ref().and_then(|dto| dto.templates.clone());
     let mut mapping_inline: Vec<PatternTemplate> = Vec::new();
@@ -319,12 +150,9 @@ fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), MappingVal
         parsed.iter().map(|(_, path, dto)| (path.clone(), dto.clone())).collect();
     let merged = tuliprox_core::utils::merge_mapping_definitions(merge_input).map_err(|err| {
         let message = err.to_string();
-        let file = input
-            .files
-            .iter()
-            .filter_map(|(name, path, _)| message.rfind(&path.display().to_string()).map(|pos| (pos, name.clone())))
-            .max_by_key(|(pos, _)| *pos)
-            .map(|(_, name)| name);
+        let candidates: Vec<(String, PathBuf)> =
+            input.files.iter().map(|(name, path, _)| (name.clone(), path.clone())).collect();
+        let file = file_for_path_in_message(&message, &candidates);
         validation_error(message, file)
     })?;
 
@@ -332,36 +160,15 @@ fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), MappingVal
     if let Err(err) = prepared_merged.mappings.prepare(prepared_templates.as_deref()) {
         let raw_texts: Vec<String> = input.files.iter().map(|(_, _, text)| text.clone()).collect();
         let (file, line, column) = attribute_prepare_error(&parsed, prepared_templates.as_deref(), &raw_texts);
-        return Err(MappingValidationError { message: err.to_string(), file, line, column, in_script: line.is_some() });
+        return Err(ValidationError { message: err.to_string(), file, line, column, in_script: line.is_some() });
     }
     CompiledMappings::try_from(&prepared_merged).map_err(|err| {
         let message = err.to_string();
-        let file = mapping_id_in_message(&message).and_then(|id| {
-            parsed
-                .iter()
-                .find(|(_, _, dto)| dto.mappings.mapping.iter().any(|mapping| mapping.id == id))
-                .map(|(name, _, _)| name.clone())
-        });
+        let file = mapping_compile_file(&message, &parsed);
         validation_error(message, file)
     })?;
 
     check_removed_ids(input, &parsed, &merged, &target_usage)
-}
-
-/// The sources DTO of the file on disk, env-resolved and unprepared, for
-/// its inline templates and its target mapping references. The normal load
-/// needs a readable sources file, so the validation does too.
-fn read_sources_dto(input: &MappingValidationInput) -> Result<Option<SourcesConfigDto>, MappingValidationError> {
-    if input.sources_path.is_empty() {
-        return Ok(None);
-    }
-    let unreadable = || validation_error("source.yml can't be read, correct it first".to_string(), None);
-    let text = std::fs::read_to_string(&input.sources_path).map_err(|_| unreadable())?;
-    let resolved = tuliprox_core::utils::resolve_env_var(&text);
-    shared::utils::yaml_from_str::<SourcesConfigDto>(&resolved)
-        .map(Some)
-        // The parser quotes the text around an error, which can hold provider credentials.
-        .map_err(|_| unreadable())
 }
 
 /// Mapping id to the names of the targets that use it, in source order.
@@ -389,7 +196,7 @@ fn check_removed_ids(
     parsed: &[(String, PathBuf, MappingsDto)],
     merged: &MappingsDto,
     target_usage: &HashMap<String, Vec<String>>,
-) -> Result<(), MappingValidationError> {
+) -> Result<(), ValidationError> {
     let new_ids: HashSet<&str> = merged.mappings.mapping.iter().map(|mapping| mapping.id.as_str()).collect();
     let mut old_ids: HashSet<String> = HashSet::new();
     for (name, _, dto) in parsed {
@@ -421,347 +228,12 @@ fn check_removed_ids(
     Ok(())
 }
 
-/// Texts of the source file and the template files, whose resolved values can show up in an error.
-pub(crate) fn related_texts(sources_path: &str, template_path: &str) -> Vec<String> {
-    let templates = tuliprox_core::utils::list_mapping_files(template_path).unwrap_or_default();
-    std::iter::once(PathBuf::from(sources_path))
-        .chain(templates.into_iter().map(|(_, path)| path))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .collect()
-}
-
-struct ReadTexts {
-    /// Name, path and text of every file, with the new text in place of the
-    /// replaced file. Other files are served exactly as read from disk.
-    files: Vec<(String, PathBuf, String)>,
-    /// The replaced file as it is on disk, for the hash check and rollback.
-    target_bytes: Vec<u8>,
-}
-
-async fn resolve_entry(
-    ctx: &MappingFilesContext,
-    name: &str,
-) -> Result<(MappingFileEntry, Vec<MappingFileEntry>), Box<Response>> {
-    if !is_well_formed_name(name) {
-        return Err(Box::new(file_error(StatusCode::BAD_REQUEST, format!("invalid mapping file name '{name}'"), name)));
-    }
-    let entries = list_entries(&ctx.mapping_path).await?;
-    let Some(mut entry) = entries.iter().find(|candidate| candidate.name == name).cloned() else {
-        return Err(Box::new(file_error(StatusCode::NOT_FOUND, format!("unknown mapping file '{name}'"), name)));
-    };
-    let root = containment_root(&ctx.mapping_path);
-    if !resolves_inside(&entry.path, &root) {
-        return Err(Box::new(file_error(
-            StatusCode::BAD_REQUEST,
-            format!("mapping file '{name}' resolves outside the mapping directory"),
-            name,
-        )));
-    }
-    // Write through a link inside the directory instead of replacing it with a file.
-    if let Ok(resolved) = std::fs::canonicalize(&entry.path) {
-        entry.path = resolved;
-    }
-    Ok((entry, entries))
-}
-
-/// Reads every mapping file with `new_text` in place of `replaced`. A second
-/// name that links to the replaced file gets the new text too.
-async fn read_texts(
-    entries: &[MappingFileEntry],
-    replaced: &MappingFileEntry,
-    new_text: &str,
-) -> Result<ReadTexts, Box<Response>> {
-    let mut files = Vec::with_capacity(entries.len());
-    let mut target_bytes = Vec::new();
-    for entry in entries {
-        let bytes = match tokio::fs::read(&entry.path).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                error!("Failed to read mapping file '{}': {err}", entry.name);
-                return Err(Box::new(internal_server_error!()));
-            }
-        };
-        let same_file = std::fs::canonicalize(&entry.path).is_ok_and(|path| path == replaced.path);
-        if entry.name == replaced.name || same_file {
-            target_bytes = bytes;
-            files.push((entry.name.clone(), entry.path.clone(), new_text.to_string()));
-        } else {
-            match String::from_utf8(bytes) {
-                Ok(text) => files.push((entry.name.clone(), entry.path.clone(), text)),
-                Err(_) => {
-                    return Err(Box::new(file_error(
-                        StatusCode::BAD_REQUEST,
-                        format!("mapping file '{}' is not valid UTF-8", entry.name),
-                        &entry.name,
-                    )));
-                }
-            }
-        }
-    }
-    Ok(ReadTexts { files, target_bytes })
-}
-
-/// The ids of the mappings compiled into the live targets, without duplicates.
-fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
-    let sources = app_state.app_config.sources.load();
-    let mut ids = Vec::new();
-    for source in &sources.sources {
-        for target in &source.targets {
-            if let Some(mappings) = target.mapping.load_full() {
-                ids.extend(mappings.all.iter().map(|mapping| mapping.id.clone()));
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
-}
-
-async fn run_validation(
-    ctx: &MappingFilesContext,
-    texts: ReadTexts,
-    replaced_name: &str,
-    hdhr: Option<HdHomeRunDeviceOverview>,
-    live_mapping_ids: Vec<String>,
-) -> Result<(), Box<Response>> {
-    let input = MappingValidationInput {
-        files: texts.files,
-        replaced_name: replaced_name.to_string(),
-        replaced_previous_text: String::from_utf8(texts.target_bytes).ok(),
-        live_mapping_ids,
-        template_path: ctx.template_path.clone(),
-        sources_path: ctx.sources_path.clone(),
-        hdhr,
-    };
-    let validation = tokio::task::spawn_blocking(move || {
-        validate_mapping_set(&input).map_err(|mut err| {
-            let mut texts = related_texts(&input.sources_path, &input.template_path);
-            texts.extend(input.replaced_previous_text);
-            texts.extend(input.files.into_iter().map(|(_, _, text)| text));
-            err.message = redact_env_values(&err.message, &texts);
-            err
-        })
-    });
-    match validation.await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(Box::new(error_response(
-            StatusCode::BAD_REQUEST,
-            MappingFileErrorDto {
-                error: err.message,
-                file: err.file,
-                line: err.line,
-                column: err.column,
-                in_script: err.in_script,
-                hash: None,
-            },
-        ))),
-        Err(err) => {
-            error!("Mapping validation failed: {err}");
-            Err(Box::new(internal_server_error!()))
-        }
-    }
-}
-
-fn check_text_size(text: &str) -> Result<(), Box<Response>> {
-    if text.len() > MAX_MAPPING_FILE_TEXT_BYTES {
-        Err(Box::new(plain_error(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "mapping file text is too large: {} bytes, at most {MAX_MAPPING_FILE_TEXT_BYTES} are allowed",
-                text.len()
-            ),
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-fn conflict_response(name: &str, current_hash: &str) -> Response {
-    error_response(
-        StatusCode::CONFLICT,
-        MappingFileErrorDto {
-            error: format!("mapping file '{name}' changed on server; reload and retry"),
-            file: Some(name.to_string()),
-            line: None,
-            column: None,
-            in_script: false,
-            hash: Some(current_hash.to_string()),
-        },
-    )
-}
-
-async fn list_mapping_files(State(app_state): State<Arc<AppState>>) -> Response {
-    let ctx = mapping_files_context(&app_state);
-    let entries = match list_entries(&ctx.mapping_path).await {
-        Ok(entries) => entries,
-        Err(response) => return *response,
-    };
-    let mut files = Vec::with_capacity(entries.len());
-    let root = containment_root(&ctx.mapping_path);
-    // A link that leaves the mapping directory is loaded as a mapping, but its content is not served.
-    for entry in entries.iter().filter(|entry| resolves_inside(&entry.path, &root)) {
-        let bytes = match tokio::fs::read(&entry.path).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                error!("Failed to read mapping file '{}': {err}", entry.name);
-                files.push(MappingFileDto { name: entry.name.clone(), unreadable: true, ..Default::default() });
-                continue;
-            }
-        };
-        let hash = hash_of(&bytes);
-        // One file that is not valid UTF-8 marks only itself unreadable; the others stay usable.
-        let Ok(text) = String::from_utf8(bytes) else {
-            files.push(MappingFileDto {
-                name: entry.name.clone(),
-                text: String::new(),
-                hash,
-                mapping_ids: Vec::new(),
-                unreadable: true,
-            });
-            continue;
-        };
-        let mapping_ids = tuliprox_core::utils::parse_mappings_text(&text, false)
-            .map(|dto| dto.mappings.mapping.iter().map(|mapping| mapping.id.clone()).collect())
-            .unwrap_or_default();
-        files.push(MappingFileDto { name: entry.name.clone(), text, hash, mapping_ids, unreadable: false });
-    }
-    Json(files).into_response()
-}
-
-/// Writes the previous file content back after a failed reload. The atomic
-/// write replaces the file, so its former mode is restored on Unix.
-async fn restore_previous_mapping_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    let former_mode = {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
-    };
-    // Private until the former mode is back, the file can hold secrets.
-    tuliprox_core::utils::write_file_atomic_owner_only(path, bytes).await?;
-    #[cfg(unix)]
-    if let Some(mode) = former_mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
-}
-
-async fn save_mapping_file(
-    State(app_state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-    Json(dto): Json<MappingFileSaveDto>,
-) -> Response {
-    if let Err(response) = check_text_size(&dto.text) {
-        return *response;
-    }
-    let _save_lock = app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await;
-    let ctx = mapping_files_context(&app_state);
-    let (entry, entries) = match resolve_entry(&ctx, &name).await {
-        Ok(resolved) => resolved,
-        Err(response) => return *response,
-    };
-    let _file_lock = app_state.app_config.file_locks.write_lock(&entry.path).await;
-    let texts = match read_texts(&entries, &entry, &dto.text).await {
-        Ok(texts) => texts,
-        Err(response) => return *response,
-    };
-    let current_hash = hash_of(&texts.target_bytes);
-    if current_hash != dto.hash {
-        return conflict_response(&name, &current_hash);
-    }
-    let current_bytes = texts.target_bytes.clone();
-    let all_texts: Vec<String> = texts.files.iter().map(|(_, _, text)| text.clone()).collect();
-    let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
-    if let Err(response) = run_validation(&ctx, texts, &name, hdhr, live_mapping_ids(&app_state)).await {
-        return *response;
-    }
-
-    let path_str = entry.path.to_string_lossy().into_owned();
-    let default_name =
-        entry.path.file_name().map_or_else(|| name.clone(), |value| value.to_string_lossy().into_owned());
-    if let Err(err) =
-        crate::config_loader::write_config_text_file(&path_str, &ctx.backup_dir, &dto.text, &default_name, None).await
-    {
-        let message = redact_env_values(&err.to_string(), &all_texts);
-        error!("Failed to save mapping file '{name}': {message}");
-        return plain_error(StatusCode::INTERNAL_SERVER_ERROR, message);
-    }
-
-    match ConfigFile::load_mapping(&app_state).await {
-        Ok(sources_reloaded) => ConfigFile::announce_mapping_load(&app_state, sources_reloaded),
-        Err(err) => {
-            let mut all_texts = all_texts;
-            all_texts.extend(related_texts(&ctx.sources_path, &ctx.template_path));
-            all_texts.extend(String::from_utf8(current_bytes.clone()));
-            let message = redact_env_values(&err.to_string(), &all_texts);
-            error!("Failed to reload mappings after saving '{name}': {message}");
-            let answer = match restore_previous_mapping_file(&entry.path, &current_bytes).await {
-                Err(restore_err) => {
-                    error!("Failed to restore mapping file '{name}': {restore_err}");
-                    format!("Mapping file '{name}' could not be loaded and the previous file could not be written back")
-                }
-                Ok(()) => match ConfigFile::load_mapping(&app_state).await {
-                    Err(reload_err) => {
-                        let message = redact_env_values(&reload_err.to_string(), &all_texts);
-                        error!("Failed to reload restored mapping file '{name}': {message}");
-                        format!(
-                            "Mapping file '{name}' could not be loaded; the previous file was written back, but reloading it failed"
-                        )
-                    }
-                    Ok(_) => format!("Mapping file '{name}' could not be loaded, the previous file was restored"),
-                },
-            };
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
-        }
-    }
-    Json(MappingFileSavedDto { name: name.clone(), hash: hash_of(dto.text.as_bytes()) }).into_response()
-}
-
-async fn check_mapping_file(State(app_state): State<Arc<AppState>>, Json(dto): Json<MappingFileCheckDto>) -> Response {
-    if let Err(response) = check_text_size(&dto.text) {
-        return *response;
-    }
-    let _save_lock = app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await;
-    let ctx = mapping_files_context(&app_state);
-    let (entry, entries) = match resolve_entry(&ctx, &dto.name).await {
-        Ok(resolved) => resolved,
-        Err(response) => return *response,
-    };
-    let texts = match read_texts(&entries, &entry, &dto.text).await {
-        Ok(texts) => texts,
-        Err(response) => return *response,
-    };
-    if let Some(hash) = &dto.hash {
-        let current_hash = hash_of(&texts.target_bytes);
-        if current_hash != *hash {
-            return conflict_response(&dto.name, &current_hash);
-        }
-    }
-    let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
-    if let Err(response) = run_validation(&ctx, texts, &dto.name, hdhr, live_mapping_ids(&app_state)).await {
-        return *response;
-    }
-    Json(MappingFileCheckResultDto { valid: true }).into_response()
-}
-
 pub fn v1_api_mapping_files_register(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
-    router
-        .route("/config/mapping-files", get(list_mapping_files))
-        .route("/config/mapping-files/check", post(check_mapping_file))
-        .route("/config/mapping-files/{*name}", put(save_mapping_file))
-        .layer(DefaultBodyLimit::max(MAX_MAPPING_FILE_BODY_BYTES))
+    register_config_files(ConfigFileKind::Mapping, router)
 }
 
 pub fn v1_api_mapping_files_register_with_permissions(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    let read = Router::new()
-        .route("/config/mapping-files", get(list_mapping_files))
-        .layer(permission_layer!(app_state, Permission::ConfigRead));
-    let write = Router::new()
-        .route("/config/mapping-files/check", post(check_mapping_file))
-        .route("/config/mapping-files/{*name}", put(save_mapping_file))
-        .layer(permission_layer!(app_state, Permission::ConfigWrite))
-        .layer(DefaultBodyLimit::max(MAX_MAPPING_FILE_BODY_BYTES));
-    Router::new().merge(read).merge(write)
+    register_config_files_with_permissions(ConfigFileKind::Mapping, app_state)
 }
 
 #[cfg(test)]
@@ -870,14 +342,14 @@ mod tests {
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
 
         assert_eq!(status, StatusCode::OK);
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].name, "a.yml");
         assert_eq!(files[0].text, SPORTS);
         assert_eq!(files[0].hash, hash_of_text(SPORTS));
-        assert_eq!(files[0].mapping_ids, vec!["sports".to_string()]);
+        assert_eq!(files[0].names, vec!["sports".to_string()]);
         assert_eq!(files[1].name, "b.yml");
-        assert_eq!(files[1].mapping_ids, vec!["beta".to_string()]);
+        assert_eq!(files[1].names, vec!["beta".to_string()]);
     }
 
     #[tokio::test]
@@ -919,7 +391,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let saved: MappingFileSavedDto = serde_json::from_str(&body).expect("saved body");
+        let saved: ConfigFileSavedDto = serde_json::from_str(&body).expect("saved body");
         assert_eq!(saved.name, "a.yml");
         assert_eq!(saved.hash, hash_of_text(&updated));
         assert_eq!(setup.read("mappings.d/a.yml"), updated.as_bytes());
@@ -941,7 +413,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.hash.as_deref(), Some(hash_of_text(SPORTS).as_str()));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -961,7 +433,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.line.is_some() && !error.in_script, "the position is in the file");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -981,7 +453,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.line, Some(1));
         assert!(error.in_script, "the position is in the script");
@@ -1003,7 +475,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
     }
@@ -1022,7 +494,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the mapping: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
     }
@@ -1042,7 +514,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the mapping: {}", error.error);
         assert!(error.error.contains("conflicting stages"), "unexpected error: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -1065,7 +537,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the removed id: {}", error.error);
         assert!(error.error.contains("Main"), "error must name the target: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -1095,7 +567,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let result: MappingFileCheckResultDto = serde_json::from_str(&body).expect("check body");
+        let result: ConfigFileCheckResultDto = serde_json::from_str(&body).expect("check body");
         assert!(result.valid);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes(), "check must not write");
     }
@@ -1155,10 +627,10 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "mapping.yml");
-        assert_eq!(files[0].mapping_ids, vec!["sports".to_string()]);
+        assert_eq!(files[0].names, vec!["sports".to_string()]);
 
         let updated = SPORTS.replace("\"Sports\"", "\"News\"");
         let (status, body) = call(
@@ -1330,7 +802,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.line, Some(1));
         assert!(error.in_script, "the position is in the script");
         assert_eq!(error.column, Some(expected_column), "body: {body}");
@@ -1379,7 +851,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the removed id: {}", error.error);
         assert!(error.error.contains("Main"), "error must name the target: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), broken.as_bytes());
@@ -1468,8 +940,8 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("resolved-id"), "body: {body}");
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
-        assert_eq!(files[0].mapping_ids, vec!["${env:TULIPROX_MF_LISTED_ID}".to_string()]);
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files[0].names, vec!["${env:TULIPROX_MF_LISTED_ID}".to_string()]);
         std::env::remove_var("TULIPROX_MF_LISTED_ID");
     }
 
@@ -1560,7 +1032,7 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
         assert_eq!(status, StatusCode::OK);
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), vec!["a.yml"]);
         assert!(!body.contains("outside-secret"), "body: {body}");
 

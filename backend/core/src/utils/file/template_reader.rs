@@ -91,6 +91,17 @@ fn read_templates_from_directory(
     Ok(merge_template_definitions(definitions).map(|definition| (loaded_template_files, definition)))
 }
 
+/// Parses one template file from its text, with the same `${env:VAR}`
+/// resolution the file reader applies when `resolve_env` is set.
+pub fn parse_templates_text(text: &str, resolve_env: bool) -> Result<TemplateDefinitionDto, TuliproxError> {
+    if resolve_env {
+        let resolved = crate::utils::resolve_env_var(text);
+        shared::utils::yaml_from_str(&resolved).map_err(|err| TuliproxError::Config(format!("{err}")))
+    } else {
+        shared::utils::yaml_from_str(text).map_err(|err| TuliproxError::Config(format!("{err}")))
+    }
+}
+
 pub fn read_templates_file(
     templates_file: &str,
     resolve_env: bool,

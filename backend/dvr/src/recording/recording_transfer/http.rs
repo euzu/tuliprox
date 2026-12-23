@@ -1,9 +1,10 @@
 use super::{
     classify_download_open_error, classify_download_stream_io_error, current_download_control, handle_download_control,
-    handle_download_control_without_writer, publish_recording_change, publish_recording_progress,
-    update_active_download_for_worker, DownloadExecutionResult, QuotaGate, DOWNLOAD_CONTROL_POLL_INTERVAL,
-    DOWNLOAD_PROGRESS_LOG_BYTES, DOWNLOAD_PROGRESS_LOG_INTERVAL, DOWNLOAD_SNAPSHOT_UPDATE_BYTES,
-    DOWNLOAD_SNAPSHOT_UPDATE_INTERVAL, QUOTA_EXCEEDED_DURING_TRANSFER, RANGE_UNSUPPORTED_ERROR,
+    handle_download_control_without_writer, next_download_control, publish_recording_change,
+    publish_recording_progress, update_active_download_for_worker, DownloadExecutionResult, QuotaGate,
+    DOWNLOAD_CONTROL_POLL_INTERVAL, DOWNLOAD_PROGRESS_LOG_BYTES, DOWNLOAD_PROGRESS_LOG_INTERVAL,
+    DOWNLOAD_SNAPSHOT_UPDATE_BYTES, DOWNLOAD_SNAPSHOT_UPDATE_INTERVAL, QUOTA_EXCEEDED_DURING_TRANSFER,
+    RANGE_UNSUPPORTED_ERROR,
 };
 use crate::{
     http_transfer::{
@@ -142,8 +143,8 @@ pub(super) async fn send_download_request(
     loop {
         tokio::select! {
             biased;
-            () = control_notify.notified() => {
-                if let Some(result) = handle_download_control_without_writer(*control_signal.read().await) {
+            control = next_download_control(control_signal, control_notify) => {
+                if let Some(result) = handle_download_control_without_writer(control) {
                     return Err(result);
                 }
             }

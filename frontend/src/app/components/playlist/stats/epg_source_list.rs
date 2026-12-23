@@ -54,7 +54,7 @@ pub fn epg_source_list(sources: &[EpgSourceAnalytics], now: u64, translate: &Yew
                 html! {
                     <div class="tp__playlist-stats__source-list-row" key={format!("{}/{}", src.input, src.label)}>
                         <div class="source-info">
-                            <span class="source-name">{&src.label}</span>
+                            <span class="source-name">{src.name.as_ref().unwrap_or(&src.label)}</span>
                             if !src.url.is_empty() && src.url != src.label {
                                 <span class="source-url" title={src.url.clone()}>{&src.url}</span>
                             }

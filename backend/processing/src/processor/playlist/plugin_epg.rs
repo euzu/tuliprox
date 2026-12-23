@@ -63,6 +63,9 @@ pub(crate) async fn with_plugin_epg<E: EventSink + Clone + 'static, M: MetadataU
     let reuse = if ctx.is_input_in_maintenance(&input.name) {
         debug!("Input '{}' is in maintenance; using its persisted plugin epg", input.name);
         true
+    } else if let Some(refresh) = ctx.epg_refresh.as_deref() {
+        // The guide of a plugin has no name, so only a run for every source asks the plugin again.
+        !refresh.selects(None) && tokio::fs::try_exists(&path).await.unwrap_or(false)
     } else {
         is_fresh(&path, input.cache_duration_seconds).await
     };
@@ -505,6 +508,7 @@ mod tests {
                 provider_manager: None,
                 metadata_manager: None,
                 pre_processed_inputs: None,
+                epg_refresh: None,
                 stalker_refresh_mode: crate::processor::stalker_refresh::StalkerRefreshMode::Complete,
                 partial_refresh: Arc::default(),
                 had_quality_rejections: Arc::default(),
@@ -605,6 +609,7 @@ mod tests {
                 provider_manager: None,
                 metadata_manager: None,
                 pre_processed_inputs: None,
+                epg_refresh: None,
                 stalker_refresh_mode: crate::processor::stalker_refresh::StalkerRefreshMode::Complete,
                 partial_refresh: Arc::default(),
                 had_quality_rejections: Arc::default(),
