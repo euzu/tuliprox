@@ -1437,12 +1437,14 @@ fn take_env_scalars(value: &mut Value, scalars: &mut Vec<String>) {
 /// one that an env reference resolved to, and are left out.
 fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
     let message = err.render_with_options(serde_saphyr::render_options! { snippets: serde_saphyr::SnippetMode::Off });
-    // The parser takes the name of a missing field from the schema, unless an unknown field stands before it.
+    // The parser takes the name of a missing field from the schema. Behind any other reason the same words can
+    // come from a value of the file.
     let reason = if message.contains("unknown field `") {
         "unknown field".to_string()
     } else {
         message
             .split_once("missing field `")
+            .filter(|(before, _)| !before.contains(['`', '"', '\'']) && !before.contains("invalid"))
             .and_then(|(_, rest)| rest.split_once('`'))
             .filter(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
             .map_or_else(
@@ -4278,7 +4280,8 @@ plans:
         let unknown = message("inputs:\n  - name: demo\n    passwort: plainsecret9\nsources: []\n");
         assert!(unknown.starts_with("unknown field at line 3"), "{unknown}");
         assert!(!unknown.contains("passwort") && !unknown.contains("plainsecret9"), "{unknown}");
-        for value in ["plainsecret9", "'plain\"secret9'", "47119"] {
+        assert!(message("inputs:\n  - type: m3u\nsources: []\n").starts_with("missing field `name` at line"));
+        for value in ["plainsecret9", "'plain\"secret9'", "47119", "'missing field `plainsecret9`'"] {
             let wrong_type = message(&format!("inputs: {value}\nsources: []\n"));
             assert!(wrong_type.contains("line 1"), "{wrong_type}");
             assert!(!wrong_type.contains("secret9") && !wrong_type.contains("47119"), "{wrong_type}");

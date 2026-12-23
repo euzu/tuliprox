@@ -445,6 +445,8 @@ pub fn MappingsView() -> Html {
         let guard = save_guard.clone();
         let latest_seq = latest_seq.clone();
         let timer = check_timer.clone();
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
         let schedule_check = schedule_check.clone();
         let services = services.clone();
         let translate = translate.clone();
@@ -474,6 +476,8 @@ pub fn MappingsView() -> Html {
                 saving,
                 guard,
                 latest_seq,
+                load_tick,
+                load_tick_ref,
                 schedule_check,
                 services,
                 translate,
@@ -491,6 +495,8 @@ pub fn MappingsView() -> Html {
                 saving.clone(),
                 guard.clone(),
                 latest_seq.clone(),
+                load_tick.clone(),
+                load_tick_ref.clone(),
                 schedule_check.clone(),
                 services.clone(),
                 translate.clone(),
@@ -507,6 +513,8 @@ pub fn MappingsView() -> Html {
                     if update_saved_file(&mut updated, &name, &disk_text, &saved.hash) {
                         store_files(&files_ref, &files, Some(Rc::new(updated)));
                     }
+                    // A list requested before the save still has the old text. Only a newer one may apply.
+                    bump_load_tick(&load_tick_ref, &load_tick);
                 }
                 let Some(now) = draft_ref.borrow().clone() else { return };
                 if now.name != name {

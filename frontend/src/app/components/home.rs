@@ -259,7 +259,7 @@ pub fn Home() -> Html {
                             ToastOptions { close_mode: ToastCloseMode::Manual },
                         );
                     }
-                    if !setup_mode && config_type == ConfigType::Sources {
+                    if !setup_mode && matches!(config_type, ConfigType::Sources | ConfigType::Mapping) {
                         let services = services_ctx_clone.clone();
                         wasm_bindgen_futures::spawn_local(async move {
                             services.config.get_server_config().await;
