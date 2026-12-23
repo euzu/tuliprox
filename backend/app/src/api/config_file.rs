@@ -201,7 +201,16 @@ impl ConfigFile {
         paths: &ConfigPaths,
         config: &Config,
     ) -> Result<Option<Vec<PatternTemplate>>, TuliproxError> {
-        crate::config_loader::load_prepared_global_templates(paths, config).await
+        crate::config_loader::load_prepared_global_templates(paths, config).await.map_err(|err| {
+            // This reads the mapping files too, so a broken one already fails here.
+            let (template_path, mapping_path) = crate::config_loader::resolve_template_and_mapping_paths(
+                paths,
+                config.template_path.as_deref(),
+                config.mapping_path.as_deref(),
+            );
+            let paths = ConfigPaths { template_file_path: Some(template_path), ..paths.clone() };
+            TuliproxError::Config(redacted_mapping_error(&err, &mapping_path, &paths))
+        })
     }
 
     // -----------------------------------------------------------------
@@ -1546,6 +1555,26 @@ mod tests {
             }
         }
         assert_eq!(types, [shared::model::ConfigType::Mapping, shared::model::ConfigType::Sources]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reload_of_a_broken_mapping_or_template_file_shows_no_env_value() -> Result<(), Box<dyn std::error::Error>>
+    {
+        std::env::set_var("TULIPROX_TEST_B4_SECRET", "b4secretvalue");
+        for (file, broken) in [
+            ("mapping.yml", "mappings:\n  mapping:\n    - id: \"${env:TULIPROX_TEST_B4_SECRET}\n"),
+            ("template.yml", "templates:\n  - name: \"${env:TULIPROX_TEST_B4_SECRET}\n"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let app_state = state_with_template_files(dir.path());
+            std::fs::write(dir.path().join(file), broken)?;
+            for changed in [ConfigFile::Mapping, ConfigFile::Sources] {
+                let err = changed.reload(&dir.path().join(file), &app_state).await.expect_err("the file is broken");
+                assert!(!err.to_string().contains("b4secretvalue"), "secret of {file} in the error: {err}");
+            }
+        }
+        std::env::remove_var("TULIPROX_TEST_B4_SECRET");
         Ok(())
     }
 
