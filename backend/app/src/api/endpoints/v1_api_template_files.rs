@@ -5,9 +5,15 @@ use super::{
     },
     v1_api_mapping_files::{attribute_prepare_error, mapping_compile_file},
 };
-use crate::api::model::AppState;
+use crate::{
+    api::model::AppState,
+    model::{ApiProxyConfig, TargetUser},
+};
 use axum::Router;
-use shared::model::{HdHomeRunDeviceOverview, MappingsDto, PatternTemplate, Prepare, TemplateDefinitionDto};
+use shared::{
+    foundation::get_filter,
+    model::{ApiProxyConfigDto, HdHomeRunDeviceOverview, MappingsDto, PatternTemplate, Prepare, TemplateDefinitionDto},
+};
 use std::{path::PathBuf, sync::Arc};
 use tuliprox_core::model::CompiledMappings;
 
@@ -21,6 +27,7 @@ pub(crate) struct TemplateValidationInput {
     pub(crate) sources_path: String,
     pub(crate) mapping_path: String,
     pub(crate) api_proxy_path: String,
+    pub(crate) stored_users: Vec<TargetUser>,
     pub(crate) hdhr: Option<HdHomeRunDeviceOverview>,
 }
 
@@ -106,7 +113,7 @@ fn validate_mappings_with_templates(
 /// file, duplicate check and template preparation across the template
 /// files and the inline templates of `source.yml` and the mapping files,
 /// sources preparation, mapping merge, filter and mapper preparation and
-/// compilation, and the user filters of `api-proxy.yml`.
+/// compilation, and the user filters of `api-proxy.yml` and the user database.
 pub(crate) fn validate_template_set(input: &TemplateValidationInput) -> Result<(), ValidationError> {
     let parsed_files = parse_template_files(input)?;
     let mut sources_dto = read_sources_dto(&input.sources_path)?;
@@ -138,12 +145,36 @@ pub(crate) fn validate_template_set(input: &TemplateValidationInput) -> Result<(
 
     validate_mappings_with_templates(&parsed_mappings, &raw_mapping_texts, prepared_templates.as_deref())?;
 
-    crate::config_loader::read_api_proxy_file_with_templates(
+    let api_proxy = crate::config_loader::read_api_proxy_file_with_templates(
         &input.api_proxy_path,
         true,
         prepared_templates.as_deref(),
     )
     .map_err(|err| validation_error(err.to_string(), None))?;
+    if let Some(api_proxy) = api_proxy {
+        validate_stored_user_filters(&api_proxy, &input.stored_users, prepared_templates)?;
+    }
+    Ok(())
+}
+
+/// The filters of the accounts that take effect after the merge with the user database.
+fn validate_stored_user_filters(
+    api_proxy: &ApiProxyConfigDto,
+    stored_users: &[TargetUser],
+    templates: Option<Vec<PatternTemplate>>,
+) -> Result<(), ValidationError> {
+    if stored_users.is_empty() {
+        return Ok(());
+    }
+    let templates: Option<Arc<[PatternTemplate]>> = templates.map(Arc::from);
+    let file_users = ApiProxyConfig::from_dto_with_templates(api_proxy, templates.clone()).user;
+    let merged = crate::config_loader::merged_user_candidate(&file_users, stored_users, api_proxy.use_user_db);
+    for user in merged.iter().flat_map(|target| &target.credentials) {
+        if let Some(filter) = &user.filter {
+            get_filter(filter, templates.as_deref())
+                .map_err(|err| validation_error(format!("Filter of user {}: {err}", user.username), None))?;
+        }
+    }
     Ok(())
 }
 
@@ -566,6 +597,36 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert_eq!(std::fs::read(&outside).expect("read outside"), KEEP_GROUP.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_template_used_by_a_stored_user_can_not_be_removed() {
+        let api_proxy = API_PROXY_USING_KEEP
+            .replace("        filter: 'Group ~ \"!KEEP!\"'\n", "")
+            .replace("user:\n", "use_user_db: true\nuser:\n");
+        let setup = setup(&[("a.yml", KEEP_GROUP)], EMPTY_SOURCES, EMPTY_MAPPING, Some(&api_proxy), false);
+        let mut carol = crate::model::ProxyUserCredentials::default();
+        carol.username = "carol".to_string();
+        carol.password = "pw".to_string();
+        carol.filter = Some("Group ~ \"!KEEP!\"".to_string());
+        let stored = TargetUser { target: "Main".to_string(), credentials: vec![Arc::new(carol)] };
+        crate::repository::store_api_user(&setup.app_state.app_config, &[stored]).await.expect("store user");
+        let check = |text: &str| {
+            call(
+                setup.router.clone(),
+                Method::POST,
+                "/config/template-files/check",
+                Some(serde_json::json!({ "name": "a.yml", "text": text })),
+            )
+        };
+
+        let (status, body) = check("templates:\n  - name: GROUP\n    value: '\"Sports\"'\n").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert!(error.error.contains("carol"), "error must name the user: {}", error.error);
+
+        let (status, body) = check(&KEEP_GROUP.replace("value: 'Sports'", "value: 'News'")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
     }
 
     #[tokio::test]

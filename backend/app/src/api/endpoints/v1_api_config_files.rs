@@ -1,9 +1,13 @@
-use crate::api::{
-    api_utils::internal_server_error,
-    auth_middleware::permission_layer,
-    config_file::{ConfigFile, CONFIG_SOURCES_SAVE_LOCK},
-    endpoints::v1_api_config::file_revision_from_bytes as hash_of,
-    model::{AppState, EventMessage},
+use crate::{
+    api::{
+        api_utils::internal_server_error,
+        auth_middleware::permission_layer,
+        config_file::{ConfigFile, CONFIG_SOURCES_SAVE_LOCK},
+        endpoints::v1_api_config::file_revision_from_bytes as hash_of,
+        model::{AppState, EventMessage},
+    },
+    model::TargetUser,
+    repository::{get_api_user_db_path, load_api_user},
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -400,6 +404,18 @@ fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
     ids
 }
 
+/// The accounts of the user database. Their filters can use templates like those of `api-proxy.yml`.
+async fn stored_users(app_state: &AppState) -> Result<Vec<TargetUser>, Box<Response>> {
+    let db_path = get_api_user_db_path(&app_state.app_config);
+    if !tokio::fs::try_exists(&db_path).await.unwrap_or(true) {
+        return Ok(Vec::new());
+    }
+    load_api_user(&app_state.app_config).await.map_err(|err| {
+        error!("Failed to load the user database for the template check: {err}");
+        Box::new(internal_server_error!())
+    })
+}
+
 async fn run_validation(
     kind: ConfigFileKind,
     ctx: &ConfigFilesContext,
@@ -407,6 +423,7 @@ async fn run_validation(
     replaced_name: &str,
     hdhr: Option<HdHomeRunDeviceOverview>,
     live_ids: Vec<String>,
+    stored_users: Vec<TargetUser>,
 ) -> Result<(), Box<Response>> {
     let previous_text = String::from_utf8(texts.target_bytes).ok();
     let files = texts.files;
@@ -442,6 +459,7 @@ async fn run_validation(
                     sources_path,
                     mapping_path,
                     api_proxy_path,
+                    stored_users,
                     hdhr,
                 },
             ),
@@ -674,7 +692,14 @@ async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, 
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
         ConfigFileKind::Template => Vec::new(),
     };
-    if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids).await {
+    let stored_users = match kind {
+        ConfigFileKind::Mapping => Vec::new(),
+        ConfigFileKind::Template => match stored_users(app_state).await {
+            Ok(users) => users,
+            Err(response) => return *response,
+        },
+    };
+    if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
         return *response;
     }
 
@@ -736,7 +761,14 @@ async fn check_file(
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
         ConfigFileKind::Template => Vec::new(),
     };
-    if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids).await {
+    let stored_users = match kind {
+        ConfigFileKind::Mapping => Vec::new(),
+        ConfigFileKind::Template => match stored_users(app_state).await {
+            Ok(users) => users,
+            Err(response) => return *response,
+        },
+    };
+    if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
         return *response;
     }
     Json(ConfigFileCheckResultDto { valid: true }).into_response()
