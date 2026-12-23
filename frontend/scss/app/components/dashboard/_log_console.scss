@@ -226,6 +226,8 @@
   &__message {
     color: var(--log-console-text-color);
     flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
 
     &--error {
       color: var(--log-console-error-color);
@@ -244,5 +246,37 @@
     color: var(--log-console-muted-color);
     font-style: italic;
     font-size: var(--font-size-sm);
+  }
+
+  // Time, level and source take the whole width of a phone, so the text goes below them.
+  @media (max-width: size.$mobile-breakpoint) {
+    &__controls,
+    &__search {
+      flex: 1 1 100%;
+    }
+
+    &__search .tp__input {
+      flex: 1 1 100%;
+    }
+
+    &__output {
+      overflow-x: hidden;
+    }
+
+    &__row {
+      flex-wrap: wrap;
+      gap: var(--gap-micro) var(--gap-small);
+      padding: var(--padding-micro) 0;
+    }
+
+    &__target {
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    &__message {
+      flex-basis: 100%;
+    }
   }
 }

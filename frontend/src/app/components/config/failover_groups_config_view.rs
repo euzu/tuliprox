@@ -288,6 +288,8 @@ pub fn FailoverGroupsConfigView() -> Html {
                         config.epg_conflict, |config, value| config.epg_conflict = value) }
                     { toggle("LABEL.FAILOVER_GROUPS_NAME_STRIP_QUALITY", "FAILOVER_GROUPS_CONFIG.NAME_STRIP_QUALITY",
                         config.name_strip_quality, |config, value| config.name_strip_quality = value) }
+                    { toggle("LABEL.FAILOVER_GROUPS_KEEP_MEMBERS", "FAILOVER_GROUPS_CONFIG.KEEP_MEMBERS",
+                        config.keep_members, |config, value| config.keep_members = value) }
                     { enum_select!("LABEL.FAILOVER_GROUPS_POLICY", "FAILOVER_GROUPS_CONFIG.POLICY", FailoverGroupPolicy,
                         config.policy, |config, value| config.policy = value) }
                 </Card>
