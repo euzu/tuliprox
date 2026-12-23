@@ -13,11 +13,7 @@ use crate::library::lookup_store::{
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io, path::Path};
 use tuliprox_core::model::DeezerConfig;
 
 /// File name of the records inside the Deezer directory.
@@ -81,12 +77,14 @@ impl DeezerClient {
 impl DeezerService {
     /// Looks up the relations of every artist without a fresh record.
     /// `cancelled` is polled between artists. Finished artists stay stored
-    /// when the run stops, so the next run continues behind them.
+    /// when the run stops, so the next run continues behind them. `drop_gone`
+    /// removes the records of artists that are not in `artists`.
     pub async fn run_relations(
         &self,
         config: &DeezerConfig,
         artists: impl IntoIterator<Item = String>,
         now_secs: i64,
+        drop_gone: bool,
         cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> RelationsRunSummary {
         let mut summary = RelationsRunSummary::default();
@@ -104,9 +102,8 @@ impl DeezerService {
             summary.stopped = true;
             return summary;
         };
-        let path = self.dir.join(DEEZER_RELATIONS_FILE);
-        if let Err(err) = self.look_up_relations(config, &path, wanted, now_secs, cancelled, &mut summary).await {
-            warn!("Artist relations in {} could not be stored: {err}", path.display());
+        if let Err(err) = self.look_up_relations(config, wanted, now_secs, drop_gone, cancelled, &mut summary).await {
+            warn!("Artist relations in {} could not be stored: {err}", self.dir.display());
             summary.stopped = true;
         }
         if summary.looked_up > 0 {
@@ -118,17 +115,20 @@ impl DeezerService {
     async fn look_up_relations(
         &self,
         config: &DeezerConfig,
-        path: &Path,
         wanted: BTreeMap<String, Option<String>>,
         now_secs: i64,
+        drop_gone: bool,
         cancelled: &(dyn Fn() -> bool + Send + Sync),
         summary: &mut RelationsRunSummary,
     ) -> io::Result<()> {
         tokio::fs::create_dir_all(&self.dir).await?;
         let max_age = i64::from(config.cache_days.max(1)) * DAY_SECS;
-        let tree_path: PathBuf = path.to_path_buf();
+        let path = self.dir.join(DEEZER_RELATIONS_FILE);
+        let tree_path = path.clone();
         let stale =
-            blocking(move || take_stale::<ArtistRelations, _>(&tree_path, wanted, now_secs, max_age)).await?.lookups;
+            blocking(move || take_stale::<ArtistRelations, _>(&tree_path, wanted, now_secs, max_age, drop_gone))
+                .await?
+                .lookups;
         let mut pending = Vec::new();
         let mut failures = 0;
         for (key, artist) in stale {
@@ -142,7 +142,7 @@ impl DeezerService {
                     summary.looked_up += 1;
                     pending.push((key, relations));
                     if pending.len() >= WRITE_INTERVAL {
-                        flush(path, &mut pending).await?;
+                        flush(&path, &mut pending).await?;
                     }
                 }
                 Err(err) => {
@@ -155,7 +155,7 @@ impl DeezerService {
                 }
             }
         }
-        flush(path, &mut pending).await
+        flush(&path, &mut pending).await
     }
 }
 
@@ -195,7 +195,7 @@ mod tests {
         let service = DeezerService::new(test_client(&server.base), dir.path().to_path_buf());
         let artists = names(&["Nilufer", "NILUFER", "Unknown Artist", "Various Artists"]);
 
-        let first = service.run_relations(&config(), artists.clone(), NOW, &|| false).await;
+        let first = service.run_relations(&config(), artists.clone(), NOW, true, &|| false).await;
         assert_eq!((first.looked_up, first.stopped), (1, false));
         assert_eq!(
             read_artist_relations(dir.path(), "nilüfer"),
@@ -206,12 +206,14 @@ mod tests {
             })
         );
 
-        let fresh = service.run_relations(&config(), artists.clone(), NOW + 29 * DAY_SECS, &|| false).await;
+        let fresh = service.run_relations(&config(), artists.clone(), NOW + 29 * DAY_SECS, true, &|| false).await;
         assert_eq!(fresh.looked_up, 0);
-        let expired = service.run_relations(&config(), artists, NOW + 30 * DAY_SECS, &|| false).await;
+        let expired = service.run_relations(&config(), artists, NOW + 30 * DAY_SECS, true, &|| false).await;
         assert_eq!(expired.looked_up, 1);
 
-        service.run_relations(&config(), Vec::new(), NOW, &|| false).await;
+        service.run_relations(&config(), Vec::new(), NOW, false, &|| false).await;
+        assert!(read_artist_relations(dir.path(), "Nilufer").is_some());
+        service.run_relations(&config(), Vec::new(), NOW, true, &|| false).await;
         assert_eq!(read_artist_relations(dir.path(), "Nilufer"), None);
         server.stop();
     }
@@ -221,7 +223,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let server = relations_server().await;
         let service = DeezerService::new(test_client(&server.base), dir.path().to_path_buf());
-        service.run_relations(&config(), names(&["Nobody"]), NOW, &|| false).await;
+        service.run_relations(&config(), names(&["Nobody"]), NOW, true, &|| false).await;
         assert_eq!(
             read_artist_relations(dir.path(), "Nobody"),
             Some(ArtistRelations { updated_at: NOW, ..ArtistRelations::default() })
@@ -235,7 +237,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let server = relations_server().await;
         let service = DeezerService::new(test_client(&server.base), dir.path().to_path_buf());
-        service.run_relations(&enabled_config(), names(&["Nilufer"]), NOW, &|| false).await;
+        service.run_relations(&enabled_config(), names(&["Nilufer"]), NOW, true, &|| false).await;
         assert_eq!(server.count("/"), 0);
         assert!(!dir.path().join(DEEZER_RELATIONS_FILE).exists());
         server.stop();
@@ -253,7 +255,7 @@ mod tests {
         })
         .await;
         let service = DeezerService::new(test_client(&server.base), dir.path().to_path_buf());
-        let summary = service.run_relations(&config(), names(&["Alpha", "Beta", "Gamma"]), NOW, &|| false).await;
+        let summary = service.run_relations(&config(), names(&["Alpha", "Beta", "Gamma"]), NOW, true, &|| false).await;
         assert_eq!((summary.looked_up, summary.stopped), (1, true));
         assert!(read_artist_relations(dir.path(), "Alpha").is_some());
         assert!(read_artist_relations(dir.path(), "Beta").is_none());
@@ -268,7 +270,7 @@ mod tests {
         assert_eq!(read_artist_relations(dir.path(), "Nilufer"), None);
         let server = relations_server().await;
         let service = DeezerService::new(test_client(&server.base), dir.path().to_path_buf());
-        let summary = service.run_relations(&config(), names(&["Nilufer"]), NOW, &|| false).await;
+        let summary = service.run_relations(&config(), names(&["Nilufer"]), NOW, true, &|| false).await;
         assert_eq!((summary.looked_up, summary.stopped), (1, false));
         assert!(read_artist_relations(dir.path(), "Nilufer").is_some());
         server.stop();

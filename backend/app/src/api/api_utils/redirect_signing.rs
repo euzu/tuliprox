@@ -105,6 +105,7 @@ fn remote_addr<'a>(config: &RedirectSigningConfig, ctx: &RedirectSigningContext<
 struct JwtClaims {
     sub: String,
     stream: String,
+    path: String,
     exp: i64,
     iat: i64,
     jti: String,
@@ -119,6 +120,7 @@ struct JwtClaims {
 fn jwt_token(
     config: &RedirectSigningConfig,
     url: &str,
+    path: &str,
     ctx: &RedirectSigningContext<'_>,
     now: i64,
     expires: i64,
@@ -136,6 +138,7 @@ fn jwt_token(
     let claims = JwtClaims {
         sub,
         stream: ctx.stream_identity.to_string(),
+        path: path.to_string(),
         exp: expires,
         iat: now,
         jti,
@@ -243,7 +246,7 @@ pub(crate) fn sign_redirect_url(
     let path = parsed.path().to_string();
     let sub = subject_value(config, ctx.username)?;
     let credential = match config.scheme {
-        RedirectSigningScheme::Jwt => jwt_token(config, url, ctx, now, expires)?,
+        RedirectSigningScheme::Jwt => jwt_token(config, url, &path, ctx, now, expires)?,
         RedirectSigningScheme::SecureLink => secure_link_signature(config, &path, ctx, expires),
         RedirectSigningScheme::HmacSha256 => hmac_signature(config, &path, ctx, expires)?,
     };
@@ -363,6 +366,7 @@ mod tests {
     struct TestClaims {
         sub: String,
         stream: String,
+        path: String,
         exp: i64,
         iat: i64,
     }
@@ -381,6 +385,7 @@ mod tests {
         )
         .expect("token verifies");
         assert_eq!(decoded.claims.stream, "main/81356");
+        assert_eq!(decoded.claims.path, "/live/81356.ts");
         assert_eq!(decoded.claims.exp - decoded.claims.iat, 120);
         assert_eq!(decoded.claims.sub.len(), 32);
         assert_ne!(decoded.claims.sub, "alice");

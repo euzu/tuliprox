@@ -126,8 +126,9 @@ impl fmt::Debug for RedirectSigningConfig {
 }
 
 /// Resolves the configured secret value: an `${env:VAR}` reference through the environment, an
-/// existing file path through the file content, anything else as a literal value. An unresolved
-/// reference or an unreadable file resolves to an empty secret, which fails closed at signing time.
+/// absolute or existing file path through the file content, anything else as a literal value. An
+/// unresolved reference or an unreadable file resolves to an empty secret, which fails closed at
+/// signing time.
 fn resolve_signing_secret(raw: &str) -> String {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -138,7 +139,7 @@ fn resolve_signing_secret(raw: &str) -> String {
         return if shared::model::is_env_reference(&resolved) { String::new() } else { resolved };
     }
     let path = PathBuf::from(raw);
-    if path.is_file() {
+    if path.is_absolute() || path.is_file() {
         return std::fs::read_to_string(&path).map_or_else(|_| String::new(), |content| content.trim().to_string());
     }
     crate::utils::resolve_env_var(raw)
@@ -1908,6 +1909,17 @@ fn assemble_provider_url_at_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_secret_file_never_becomes_the_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("signing-secret");
+        let path = file.to_string_lossy().into_owned();
+        assert_eq!(resolve_signing_secret(&path), "");
+        std::fs::write(&file, "from-file\n").expect("write secret file");
+        assert_eq!(resolve_signing_secret(&path), "from-file");
+        assert_eq!(resolve_signing_secret("literal"), "literal");
+    }
 
     #[test]
     fn plugin_input_carries_its_plugin_and_names_the_fetch_hook() {

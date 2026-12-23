@@ -150,6 +150,68 @@
     overflow-wrap: anywhere;
   }
 
+  &__test-panel {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+    padding: var(--padding-small) var(--padding-default);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+  }
+
+  &__test-head {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+  }
+
+  &__test-title {
+    margin: 0;
+    font-size: var(--font-size-sm);
+  }
+
+  &__test-outdated {
+    padding: var(--padding-micro) var(--padding-small);
+    border: 1px solid var(--warn-color);
+    border-radius: var(--border-radius-small);
+    background-color: var(--warn-background-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__test-controls {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: flex-end;
+    gap: var(--gap-default);
+
+    .tp__form-field {
+      margin: 0;
+    }
+  }
+
+  &__test-cell {
+    overflow-wrap: anywhere;
+  }
+
+  &__test-change {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+
+  &__test-field {
+    font-weight: bold;
+  }
+
+  &__test-old {
+    color: var(--modest-text-color);
+    text-decoration: line-through;
+  }
+
+  &__test-muted {
+    color: var(--modest-text-color);
+  }
+
   &__editor-pane {
     display: flex;
     height: 100%;

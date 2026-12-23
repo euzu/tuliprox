@@ -5,7 +5,7 @@ use crate::{
 use shared::{
     model::{
         ConfigFileCheckDto, ConfigFileCheckResultDto, ConfigFileDto, ConfigFileErrorDto, ConfigFileSaveDto,
-        ConfigFileSavedDto,
+        ConfigFileSavedDto, MappingTestRequestDto, MappingTestResultDto,
     },
     utils::{concat_path_leading_slash, percent_encode_unreserved},
 };
@@ -28,6 +28,16 @@ pub enum ConfigFileSaveOutcome {
     Invalid(ConfigFileErrorDto),
     /// The file changed on disk since the hash was read; carries the current hash.
     Conflict(ConfigFileErrorDto),
+}
+
+/// Result of a mapping test run; the failure answers keep their message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MappingTestOutcome {
+    Finished(MappingTestResultDto),
+    /// The edited text is invalid; carries the server error with line and column.
+    Invalid(ConfigFileErrorDto),
+    /// Another test run is already running; carries the server message.
+    Busy(String),
 }
 
 fn error_message(body: &str) -> String {
@@ -79,6 +89,23 @@ fn check_outcome(response: &RawResponse) -> Result<ConfigFileCheckOutcome, Error
     }
 }
 
+/// Maps the answer of the test route to its outcome; statuses outside the contract become errors.
+fn test_outcome(response: &RawResponse) -> Result<MappingTestOutcome, Error> {
+    let body = response.body.as_str();
+    match response.status {
+        200 => {
+            let result: MappingTestResultDto = serde_json::from_str(body).map_err(|_| Error::DeserializeError)?;
+            Ok(MappingTestOutcome::Finished(result))
+        }
+        400 => Ok(MappingTestOutcome::Invalid(error_dto(body, "400"))),
+        429 => {
+            let message = error_message(body);
+            Ok(MappingTestOutcome::Busy(if message.is_empty() { "429".to_string() } else { message }))
+        }
+        _ => Err(status_error(response)),
+    }
+}
+
 /// Maps the answer of the save route to its outcome; statuses outside the contract become errors.
 fn save_outcome(response: &RawResponse) -> Result<ConfigFileSaveOutcome, Error> {
     let body = response.body.as_str();
@@ -113,6 +140,8 @@ impl ConfigFilesKind {
         concat_path_leading_slash(&self.collection_url(base_href), "check")
     }
 
+    fn test_url(self, base_href: &str) -> String { concat_path_leading_slash(&self.collection_url(base_href), "test") }
+
     /// The file URL with every path segment of `name` percent-encoded; the slash
     /// between segments of a subdirectory name stays a separator.
     fn file_url(self, base_href: &str, name: &str) -> String {
@@ -133,6 +162,29 @@ impl ConfigFilesKind {
         let dto = ConfigFileCheckDto { name: name.to_string(), text: text.to_string(), hash: hash.map(str::to_string) };
         let response = request_post_raw(&self.check_url(&get_base_href()), dto).await?;
         check_outcome(&response)
+    }
+
+    /// Previews `text` as the new content of `name` on the stored playlist of `input_name`,
+    /// without writing anything.
+    pub async fn test_run(
+        self,
+        name: &str,
+        text: &str,
+        mapping_id: &str,
+        input_name: &str,
+        search: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<MappingTestOutcome, Error> {
+        let dto = MappingTestRequestDto {
+            name: name.to_string(),
+            text: text.to_string(),
+            mapping_id: mapping_id.to_string(),
+            input_name: input_name.to_string(),
+            search: search.map(str::trim).filter(|text| !text.is_empty()).map(str::to_string),
+            limit,
+        };
+        let response = request_post_raw(&self.test_url(&get_base_href()), dto).await?;
+        test_outcome(&response)
     }
 
     /// Writes `text` as the new content of `name`, guarded by the hash the caller read.

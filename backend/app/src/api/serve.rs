@@ -425,11 +425,25 @@ mod tests {
             .expect("server task");
     }
 
-    type GatedRequestState = (Arc<AppState>, Arc<Notify>, Arc<Notify>, Arc<Notify>);
+    #[derive(Clone)]
+    struct GatedRequestState {
+        app_state: Arc<AppState>,
+        entered: Arc<Notify>,
+        gate: Arc<Notify>,
+        waiting: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) { self.0.notify_one(); }
+    }
 
     async fn count_connections_after_gate(
-        State((app_state, entered, gate, waiting)): State<GatedRequestState>,
+        State(GatedRequestState { app_state, entered, gate, waiting, dropped }): State<GatedRequestState>,
     ) -> String {
+        let _dropped = NotifyOnDrop(dropped);
         entered.notify_one();
         gate.notified().await;
         let mut lookup = std::pin::pin!(app_state.active_users.user_connections("viewer"));
@@ -442,13 +456,15 @@ mod tests {
     /// closed connection is released.
     async fn assert_aborted_request_frees_the_connection_table(stop_server: bool) {
         let app_state = create_test_app_state(Config::default());
-        let (entered, gate, waiting) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let router = Router::new().route("/count", get(count_connections_after_gate)).with_state((
-            Arc::clone(&app_state),
-            Arc::clone(&entered),
-            Arc::clone(&gate),
-            Arc::clone(&waiting),
-        ));
+        let state = GatedRequestState {
+            app_state: Arc::clone(&app_state),
+            entered: Arc::new(Notify::new()),
+            gate: Arc::new(Notify::new()),
+            waiting: Arc::new(Notify::new()),
+            dropped: Arc::new(Notify::new()),
+        };
+        let router = Router::new().route("/count", get(count_connections_after_gate)).with_state(state.clone());
+        let GatedRequestState { entered, gate, waiting, dropped, .. } = state;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("test listener");
         let server_addr = listener.local_addr().expect("listener address");
         let server_cancel = CancellationToken::new();
@@ -472,8 +488,9 @@ mod tests {
             drop(client);
             None
         };
-        // Lets the server notice the end while the table is still locked.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), dropped.notified())
+            .await
+            .expect("the aborted request is dropped while the table is still locked");
         drop(table);
 
         tokio::time::timeout(Duration::from_secs(5), app_state.active_users.add_connection(&server_addr))

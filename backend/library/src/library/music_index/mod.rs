@@ -336,6 +336,8 @@ pub struct MusicIndex {
     artist_search: Vec<Arc<str>>,
     built_at_ms: i64,
     ignored_articles: String,
+    /// Entries of the catalog could not be read, so tracks may be missing.
+    partial: bool,
 }
 
 impl MusicIndex {
@@ -415,6 +417,13 @@ impl MusicIndex {
             .and_then(|position| u32::try_from(*position).ok())
             .map_or_else(MusicTrackTags::default, |position| self.track_tags.get(position))
     }
+
+    /// Marks an index whose catalog had unreadable entries.
+    pub fn set_partial(&mut self, partial: bool) { self.partial = partial; }
+
+    /// What is missing in a partial index may still be in the library.
+    #[must_use]
+    pub fn is_partial(&self) -> bool { self.partial }
 
     /// Moves the track tags from memory into a file in `dir`. After
     /// an error they stay in memory and the index works as before.

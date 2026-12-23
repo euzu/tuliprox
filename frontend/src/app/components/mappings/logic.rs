@@ -3,7 +3,7 @@
 //! without a browser.
 
 use crate::services::ConfigFilesKind;
-use shared::model::{ConfigFileDto, ConfigFileErrorDto, ConfigType};
+use shared::model::{ConfigFileDto, ConfigFileErrorDto, ConfigType, MappingTestResultDto};
 
 /// What differs between the pages: the event and the wording.
 impl ConfigFilesKind {
@@ -284,6 +284,61 @@ pub fn text_for_disk(editor_text: &str, crlf: bool) -> String {
     }
 }
 
+/// The mapping ids the edited text defines, in text order and without
+/// duplicates. The scan reads the `id:` key of each list entry; quoted
+/// values keep their content without the quotes.
+pub fn mapping_ids_in_text(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("- id:").or_else(|| trimmed.strip_prefix("id:")) else {
+            continue;
+        };
+        let value = rest.trim();
+        let id = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or_default()
+        } else if let Some(quoted) = value.strip_prefix('\'') {
+            quoted.split('\'').next().unwrap_or_default()
+        } else {
+            value.split_whitespace().next().unwrap_or_default()
+        };
+        if !id.is_empty() && !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// The selected entry when it is still offered, else the first one.
+pub fn selected_or_first<'a>(options: &'a [String], selected: &str) -> Option<&'a str> {
+    options.iter().find(|option| option.as_str() == selected).or_else(|| options.first()).map(String::as_str)
+}
+
+/// The test run limit of the input text: the server default for text that
+/// is no number, clamped to the same bounds the server applies.
+pub fn parse_test_limit(text: &str) -> usize {
+    match text.trim().parse::<usize>() {
+        Ok(limit) => limit.clamp(1, 100),
+        Err(_) => 20,
+    }
+}
+
+/// A finished test run and the editor text and file it ran on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRunFinished {
+    pub result: MappingTestResultDto,
+    pub text: String,
+    pub file_name: String,
+}
+
+/// Whether a finished test run no longer belongs to the shown text: any
+/// edit after the run marks it outdated, while the result itself stays.
+pub fn test_result_outdated(run_text: &str, current_text: &str) -> bool { run_text != current_text }
+
+/// Whether a test run answer still belongs to the newest run. An answer
+/// that arrives after a newer run started is dropped.
+pub const fn is_current_test_run(seq: u64, latest_seq: u64) -> bool { seq == latest_seq }
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -545,5 +600,60 @@ mod tests {
         assert_eq!(ConfigFilesKind::Mapping.storage_key(), "tp-mappings-list-width");
         assert_eq!(ConfigFilesKind::Template.storage_key(), "tp-templates-list-width");
         assert_ne!(ConfigFilesKind::Mapping.storage_key(), ConfigFilesKind::Template.storage_key());
+    }
+
+    #[test]
+    fn mapping_ids_come_from_the_edited_text_in_order_without_duplicates() {
+        use super::mapping_ids_in_text;
+        let text = "mappings:\n  mapping:\n    - id: sports\n      mapper: []\n    - stage: processing\n      id: \"news tonight\"\n    - id: sports\n    - id: 'docs'\n";
+        assert_eq!(
+            mapping_ids_in_text(text),
+            vec!["sports".to_string(), "news tonight".to_string(), "docs".to_string()]
+        );
+        assert_eq!(mapping_ids_in_text("mappings:\n  mapping: []\n"), Vec::<String>::new());
+        assert_eq!(mapping_ids_in_text(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_test_run_result_is_outdated_after_the_text_changes_and_current_before() {
+        use super::{test_result_outdated, TestRunFinished};
+        use shared::model::MappingTestResultDto;
+        let finished = TestRunFinished {
+            result: MappingTestResultDto { inspected: 0, stopped_early: false, channels: vec![] },
+            text: "run text".to_string(),
+            file_name: "a.yml".to_string(),
+        };
+        assert!(!test_result_outdated(&finished.text, "run text"));
+        assert!(test_result_outdated(&finished.text, "run text plus more"));
+        assert!(test_result_outdated(&finished.text, "run tex"));
+    }
+
+    #[test]
+    fn a_test_run_answer_counts_only_for_the_newest_run() {
+        use super::is_current_test_run;
+        assert!(is_current_test_run(7, 7));
+        assert!(!is_current_test_run(6, 7));
+        assert!(!is_current_test_run(8, 7));
+    }
+
+    #[test]
+    fn the_test_run_limit_defaults_and_clamps_like_the_server() {
+        use super::parse_test_limit;
+        assert_eq!(parse_test_limit("20"), 20);
+        assert_eq!(parse_test_limit(" 5 "), 5);
+        assert_eq!(parse_test_limit("0"), 1);
+        assert_eq!(parse_test_limit("101"), 100);
+        assert_eq!(parse_test_limit(""), 20);
+        assert_eq!(parse_test_limit("many"), 20);
+    }
+
+    #[test]
+    fn the_selected_option_wins_and_a_stale_selection_falls_back_to_the_first() {
+        use super::selected_or_first;
+        let options = vec!["sports".to_string(), "news".to_string()];
+        assert_eq!(selected_or_first(&options, "news"), Some("news"));
+        assert_eq!(selected_or_first(&options, "gone"), Some("sports"));
+        assert_eq!(selected_or_first(&options, ""), Some("sports"));
+        assert_eq!(selected_or_first(&[], "sports"), None);
     }
 }

@@ -153,6 +153,44 @@ async fn replacement_rejects_an_unindexed_strm_hard_link_and_retires_the_indexed
 }
 
 #[tokio::test]
+async fn strm_files_without_a_user_leave_out_inputs_with_signed_redirects() {
+    use shared::model::{ConfigInputOptionsDto, RedirectSigningDto};
+    use tuliprox_core::model::ConfigInputOptions;
+
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let output =
+        StrmTargetOutput::from(&StrmTargetOutputDto { directory: "strm".into(), flat: true, ..Default::default() });
+    let target = Arc::new(target_with_options("selected", vec![TargetOutput::Strm(output)], false));
+    let mut signed = target_group(XtreamCluster::Live, 1, "signed");
+    signed.channels[0].header.url = "https://example.test/signed".intern();
+    signed.channels[0].header.input_name = "signed-input".intern();
+    let mut plain = target_group(XtreamCluster::Live, 2, "plain");
+    plain.channels[0].header.url = "https://example.test/plain".intern();
+    plain.channels[0].header.input_name = "plain-input".intern();
+    let options = ConfigInputOptions::from(&ConfigInputOptionsDto {
+        redirect_signing: Some(RedirectSigningDto { secret: "s3cr3t-value".into(), ..Default::default() }),
+        ..Default::default()
+    });
+    app.sources.store(Arc::new(SourcesConfig {
+        inputs: vec![Arc::new(ConfigInput {
+            name: "signed-input".intern(),
+            options: Some(options),
+            ..Default::default()
+        })],
+        sources: vec![ConfigSource { inputs: vec![], targets: vec![target.clone()] }],
+        ..Default::default()
+    }));
+
+    for replace_target_contents in [false, true] {
+        let options = TargetPlaylistPersistOptions { replace_target_contents, ..Default::default() };
+        persist_playlist(&app, &mut [signed.clone(), plain.clone()], None, &target, None, options).await.unwrap();
+        assert!(!directory.path().join("strm/signed.strm").exists());
+        assert_eq!(fs::read_to_string(directory.path().join("strm/plain.strm")).unwrap(), "https://example.test/plain");
+    }
+}
+
+#[tokio::test]
 async fn replacement_waits_for_ordinary_strm_to_finish_updating_ownership() {
     use crate::{storage::TARGET_EXPORT_LOCK, strm_repository::write_strm_playlist};
     use std::time::Duration;

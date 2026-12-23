@@ -127,7 +127,7 @@ async fn read_stored_users(cfg: &AppConfig) -> StoredUsers {
 /// id the other store already has. The DB merge keeps a stored id
 /// by username alone, so in DB mode the candidate looks the id up
 /// by username too; in file mode the lookup stays per target.
-fn merged_user_candidate(users: &[TargetUser], stored_users: &[TargetUser], use_user_db: bool) -> Vec<TargetUser> {
+pub fn merged_user_candidate(users: &[TargetUser], stored_users: &[TargetUser], use_user_db: bool) -> Vec<TargetUser> {
     let mut candidate = users.to_vec();
     if use_user_db {
         let known: HashSet<&str> =
