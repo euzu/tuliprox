@@ -3883,7 +3883,7 @@
       "WHITELIST_HIDES_CLUSTER": "Eine Whitelist kann nicht alle Gruppen einer Kategorie ausblenden. Entferne in jeder Kategorie, in der alle Gruppen ausgeblendet sind, bei mindestens einer Gruppe den Haken und wechsle dann zur Whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Für dieses Target befindet sich bereits ein Playlist-Update in der Warteschlange.",
-    "FAILOVER_GROUPS_APPLY_HINT": "Gespeichert, wartet aber auf ein Playlist-Update. Anwenden startet es; der Input-Cache wird beachtet. Gruppen aus festen Kanälen nutzen eine neue Reihenfolge schon jetzt für neue Streams.",
+    "FAILOVER_GROUPS_APPLY_HINT": "Gespeichert, wartet aber auf ein Playlist-Update. Anwenden startet es; der Input-Cache wird beachtet. Gruppen aus festen Kanälen nutzen eine neue Reihenfolge für neue Streams nur dann sofort, wenn keine andere Änderung wartet.",
     "FAILOVER_GROUPS_APPLY_QUEUED": "Playlist-Update in die Warteschlange eingereiht.",
     "FAILOVER_GROUPS_CANDIDATES_FAILED": "Kanäle konnten nicht geladen werden.",
     "FAILOVER_GROUPS_CHANGED_ELSEWHERE": "Die Failover-Korrekturen dieses Targets wurden an anderer Stelle geändert (Datei oder anderer Tab). Neu laden und deine Änderungen verwerfen oder weiter bearbeiten? Speichern wird abgelehnt, bis du neu lädst.",

@@ -3883,7 +3883,7 @@
       "WHITELIST_HIDES_CLUSTER": "Une liste blanche ne peut pas masquer tous les groupes d'une catégorie. Dans chaque catégorie où tous les groupes sont masqués, décochez au moins un groupe, puis passez en liste blanche."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Une mise à jour de playlist est déjà en file d'attente pour cette cible.",
-    "FAILOVER_GROUPS_APPLY_HINT": "Enregistré, mais en attente d'une mise à jour de playlist. Appliquer la démarre ; le cache d'entrée est respecté. Les groupes de chaînes fixes utilisent déjà le nouvel ordre pour les nouveaux flux.",
+    "FAILOVER_GROUPS_APPLY_HINT": "Enregistré, mais en attente d'une mise à jour de playlist. Appliquer la démarre ; le cache d'entrée est respecté. Les groupes de chaînes fixes n'utilisent tout de suite un nouvel ordre pour les nouveaux flux que si aucune autre modification n'est en attente.",
     "FAILOVER_GROUPS_APPLY_QUEUED": "Mise à jour de playlist mise en file d'attente.",
     "FAILOVER_GROUPS_CANDIDATES_FAILED": "Impossible de charger les chaînes.",
     "FAILOVER_GROUPS_CHANGED_ELSEWHERE": "Les substitutions de basculement de cette cible ont été modifiées ailleurs (fichier ou autre onglet). Recharger et abandonner vos modifications, ou continuer l'édition ? L'enregistrement est refusé tant que vous n'avez pas rechargé.",

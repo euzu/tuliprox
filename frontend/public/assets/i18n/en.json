@@ -3883,7 +3883,7 @@
       "WHITELIST_HIDES_CLUSTER": "A whitelist cannot hide every group of a category. In each category where all groups are hidden, uncheck at least one group, then switch to whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "A playlist update is already queued for this target.",
-    "FAILOVER_GROUPS_APPLY_HINT": "Saved, but it waits for a playlist update. Apply starts one; the input cache is respected. Groups of fixed channels already use a new order for new streams.",
+    "FAILOVER_GROUPS_APPLY_HINT": "Saved, but it waits for a playlist update. Apply starts one; the input cache is respected. Groups of fixed channels use a new order for new streams right away only when no other change is waiting.",
     "FAILOVER_GROUPS_APPLY_QUEUED": "Playlist update queued.",
     "FAILOVER_GROUPS_CANDIDATES_FAILED": "Channels could not be loaded.",
     "FAILOVER_GROUPS_CHANGED_ELSEWHERE": "The failover overrides of this target were changed elsewhere (file or another tab). Reload and discard your changes, or keep editing? Saving is rejected until you reload.",
