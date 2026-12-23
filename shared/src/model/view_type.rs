@@ -27,6 +27,7 @@ const RECORDING_RULE_FORM: &str = "recording_rule_form";
 const PLUGINS: &str = "plugins";
 const METADATA_QUEUE: &str = "metadata_queue";
 const MAPPINGS: &str = "mappings";
+const TEMPLATES: &str = "templates";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, EnumIter)]
 pub enum ViewType {
@@ -55,6 +56,7 @@ pub enum ViewType {
     Plugins,
     MetadataQueue,
     Mappings,
+    Templates,
 }
 
 impl ViewType {
@@ -85,6 +87,7 @@ impl ViewType {
             ViewType::Plugins => PLUGINS,
             ViewType::MetadataQueue => METADATA_QUEUE,
             ViewType::Mappings => MAPPINGS,
+            ViewType::Templates => TEMPLATES,
         }
     }
 }
@@ -118,6 +121,7 @@ impl FromStr for ViewType {
             PLUGINS => Ok(ViewType::Plugins),
             METADATA_QUEUE => Ok(ViewType::MetadataQueue),
             MAPPINGS => Ok(ViewType::Mappings),
+            TEMPLATES => Ok(ViewType::Templates),
             _ => Err(TuliproxError::Config(format!("Unknown view type: {s}"))),
         }
     }
@@ -185,6 +189,8 @@ mod tests {
     fn mappings_route_round_trips() {
         assert_eq!(ViewType::Mappings.as_str(), "mappings");
         assert_eq!(ViewType::from_str("mappings").unwrap(), ViewType::Mappings);
+        assert_eq!(ViewType::Templates.as_str(), "templates");
+        assert_eq!(ViewType::from_str("templates").unwrap(), ViewType::Templates);
     }
 
     #[test]

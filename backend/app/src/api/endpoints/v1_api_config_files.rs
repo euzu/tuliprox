@@ -13,11 +13,10 @@ use axum::{
     Json, Router,
 };
 use log::error;
-use serde::Deserialize;
 use shared::{
     model::{
-        permission::Permission, ConfigType, HdHomeRunDeviceOverview, MappingFileCheckResultDto, MappingFileErrorDto,
-        MappingFileSavedDto, SourcesConfigDto, TemplateFileCheckResultDto, TemplateFileErrorDto, TemplateFileSavedDto,
+        permission::Permission, ConfigFileCheckDto, ConfigFileCheckResultDto, ConfigFileErrorDto, ConfigFileSaveDto,
+        ConfigFileSavedDto, ConfigType, HdHomeRunDeviceOverview, SourcesConfigDto,
     },
     utils::CONSTANTS,
 };
@@ -114,65 +113,33 @@ pub(crate) fn validation_error(message: String, file: Option<String>) -> Validat
     ValidationError { message, file, line: None, column: None, in_script: false }
 }
 
-struct FileErrorBody {
-    error: String,
-    file: Option<String>,
-    line: Option<usize>,
-    column: Option<usize>,
-    in_script: bool,
-    hash: Option<String>,
-}
+fn error_response(status: StatusCode, body: ConfigFileErrorDto) -> Response { (status, Json(body)).into_response() }
 
-fn error_response(kind: ConfigFileKind, status: StatusCode, body: FileErrorBody) -> Response {
-    match kind {
-        ConfigFileKind::Mapping => (
-            status,
-            Json(MappingFileErrorDto {
-                error: body.error,
-                file: body.file,
-                line: body.line,
-                column: body.column,
-                in_script: body.in_script,
-                hash: body.hash,
-            }),
-        )
-            .into_response(),
-        ConfigFileKind::Template => (
-            status,
-            Json(TemplateFileErrorDto {
-                error: body.error,
-                file: body.file,
-                line: body.line,
-                column: body.column,
-                in_script: body.in_script,
-                hash: body.hash,
-            }),
-        )
-            .into_response(),
-    }
-}
-
-fn plain_error(kind: ConfigFileKind, status: StatusCode, error: String) -> Response {
+fn plain_error(status: StatusCode, error: String) -> Response {
     error_response(
-        kind,
         status,
-        FileErrorBody { error, file: None, line: None, column: None, in_script: false, hash: None },
+        ConfigFileErrorDto { error, file: None, line: None, column: None, in_script: false, hash: None },
     )
 }
 
-fn file_error(kind: ConfigFileKind, status: StatusCode, error: String, file: &str) -> Response {
+fn file_error(status: StatusCode, error: String, file: &str) -> Response {
     error_response(
-        kind,
         status,
-        FileErrorBody { error, file: Some(file.to_string()), line: None, column: None, in_script: false, hash: None },
+        ConfigFileErrorDto {
+            error,
+            file: Some(file.to_string()),
+            line: None,
+            column: None,
+            in_script: false,
+            hash: None,
+        },
     )
 }
 
 fn conflict_response(kind: ConfigFileKind, name: &str, current_hash: &str) -> Response {
     error_response(
-        kind,
         StatusCode::CONFLICT,
-        FileErrorBody {
+        ConfigFileErrorDto {
             error: format!("{} file '{name}' changed on server; reload and retry", kind.label()),
             file: Some(name.to_string()),
             line: None,
@@ -343,7 +310,6 @@ async fn resolve_entry(
 ) -> Result<(ConfigFileEntry, Vec<ConfigFileEntry>), Box<Response>> {
     if !is_well_formed_name(name) {
         return Err(Box::new(file_error(
-            kind,
             StatusCode::BAD_REQUEST,
             format!("invalid {} file name '{name}'", kind.label()),
             name,
@@ -352,7 +318,6 @@ async fn resolve_entry(
     let entries = list_entries(kind, kind.path(ctx)).await?;
     let Some(mut entry) = entries.iter().find(|candidate| candidate.name == name).cloned() else {
         return Err(Box::new(file_error(
-            kind,
             StatusCode::NOT_FOUND,
             format!("unknown {} file '{name}'", kind.label()),
             name,
@@ -361,7 +326,6 @@ async fn resolve_entry(
     let root = containment_root(kind.path(ctx));
     if !resolves_inside(&entry.path, &root) {
         return Err(Box::new(file_error(
-            kind,
             StatusCode::BAD_REQUEST,
             format!("{} file '{name}' resolves outside the {} directory", kind.label(), kind.label()),
             name,
@@ -409,7 +373,6 @@ async fn read_texts(
                 Ok(text) => files.push((entry.name.clone(), entry.path.clone(), text)),
                 Err(_) => {
                     return Err(Box::new(file_error(
-                        kind,
                         StatusCode::BAD_REQUEST,
                         format!("{} file '{}' is not valid UTF-8", kind.label(), entry.name),
                         &entry.name,
@@ -490,9 +453,8 @@ async fn run_validation(
     match validation.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(Box::new(error_response(
-            kind,
             StatusCode::BAD_REQUEST,
-            FileErrorBody {
+            ConfigFileErrorDto {
                 error: err.message,
                 file: err.file,
                 line: err.line,
@@ -511,7 +473,6 @@ async fn run_validation(
 fn check_text_size(kind: ConfigFileKind, text: &str) -> Result<(), Box<Response>> {
     if text.len() > MAX_CONFIG_FILE_TEXT_BYTES {
         Err(Box::new(plain_error(
-            kind,
             StatusCode::BAD_REQUEST,
             format!(
                 "{} file text is too large: {} bytes, at most {MAX_CONFIG_FILE_TEXT_BYTES} are allowed",
@@ -723,7 +684,7 @@ async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, 
     {
         let message = redact_env_values(&err.to_string(), &all_texts);
         error!("Failed to save {} file '{name}': {message}", kind.label());
-        return plain_error(kind, StatusCode::INTERNAL_SERVER_ERROR, message);
+        return plain_error(StatusCode::INTERNAL_SERVER_ERROR, message);
     }
 
     let rollback = ReloadRollback {
@@ -737,16 +698,9 @@ async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, 
         all_texts,
     };
     if let Err(answer) = reload_or_rollback(rollback).await {
-        return plain_error(kind, StatusCode::INTERNAL_SERVER_ERROR, answer);
+        return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
     }
-    match kind {
-        ConfigFileKind::Mapping => {
-            Json(MappingFileSavedDto { name: name.to_string(), hash: hash_of(text.as_bytes()) }).into_response()
-        }
-        ConfigFileKind::Template => {
-            Json(TemplateFileSavedDto { name: name.to_string(), hash: hash_of(text.as_bytes()) }).into_response()
-        }
-    }
+    Json(ConfigFileSavedDto { name: name.to_string(), hash: hash_of(text.as_bytes()) }).into_response()
 }
 
 async fn check_file(
@@ -783,41 +737,31 @@ async fn check_file(
     if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids).await {
         return *response;
     }
-    match kind {
-        ConfigFileKind::Mapping => Json(MappingFileCheckResultDto { valid: true }).into_response(),
-        ConfigFileKind::Template => Json(TemplateFileCheckResultDto { valid: true }).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct SaveBody {
-    text: String,
-    hash: String,
-}
-
-#[derive(Deserialize)]
-struct CheckBody {
-    name: String,
-    text: String,
-    #[serde(default)]
-    hash: Option<String>,
+    Json(ConfigFileCheckResultDto { valid: true }).into_response()
 }
 
 pub(crate) fn register_config_files(kind: ConfigFileKind, router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     let prefix = kind.route_prefix();
     router
-        .route(prefix, get(move |State(app_state): State<Arc<AppState>>| async move { list_files(kind, &app_state).await }))
+        .route(
+            prefix,
+            get(move |State(app_state): State<Arc<AppState>>| async move { list_files(kind, &app_state).await }),
+        )
         .route(
             format!("{prefix}/check").as_str(),
-            post(move |State(app_state): State<Arc<AppState>>, Json(dto): Json<CheckBody>| async move {
+            post(move |State(app_state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
                 check_file(kind, &app_state, &dto.name, &dto.text, dto.hash.as_deref()).await
             }),
         )
         .route(
             format!("{prefix}/{{*name}}").as_str(),
-            put(move |State(app_state): State<Arc<AppState>>, Path(name): Path<String>, Json(dto): Json<SaveBody>| async move {
-                save_file(kind, &app_state, &name, &dto.text, &dto.hash).await
-            }),
+            put(
+                move |State(app_state): State<Arc<AppState>>,
+                      Path(name): Path<String>,
+                      Json(dto): Json<ConfigFileSaveDto>| async move {
+                    save_file(kind, &app_state, &name, &dto.text, &dto.hash).await
+                },
+            ),
         )
         .layer(DefaultBodyLimit::max(MAX_CONFIG_FILE_BODY_BYTES))
 }
@@ -833,15 +777,19 @@ pub(crate) fn register_config_files_with_permissions(
     let write = Router::new()
         .route(
             format!("{prefix}/check").as_str(),
-            post(move |State(state): State<Arc<AppState>>, Json(dto): Json<CheckBody>| async move {
+            post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
                 check_file(kind, &state, &dto.name, &dto.text, dto.hash.as_deref()).await
             }),
         )
         .route(
             format!("{prefix}/{{*name}}").as_str(),
-            put(move |State(state): State<Arc<AppState>>, Path(name): Path<String>, Json(dto): Json<SaveBody>| async move {
-                save_file(kind, &state, &name, &dto.text, &dto.hash).await
-            }),
+            put(
+                move |State(state): State<Arc<AppState>>,
+                      Path(name): Path<String>,
+                      Json(dto): Json<ConfigFileSaveDto>| async move {
+                    save_file(kind, &state, &name, &dto.text, &dto.hash).await
+                },
+            ),
         )
         .layer(permission_layer!(app_state, Permission::ConfigWrite))
         .layer(DefaultBodyLimit::max(MAX_CONFIG_FILE_BODY_BYTES));

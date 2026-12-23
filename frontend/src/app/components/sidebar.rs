@@ -183,6 +183,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.config_read, NavEntry::new(ViewType::Plans, "Group", "LABEL.PLANS")),
                 (access.source_read, NavEntry::new(ViewType::SourceEditor, "SourceEditor", "LABEL.SOURCE_EDITOR")),
                 (access.config_read, NavEntry::new(ViewType::Mappings, "Mapping", "LABEL.MAPPINGS")),
+                (access.config_read, NavEntry::new(ViewType::Templates, "Text", "LABEL.TEMPLATES")),
                 (access.playlist_read, NavEntry::new(ViewType::FailoverGroups, "Failover", "LABEL.FAILOVER_GROUPS")),
             ],
         ),
@@ -591,6 +592,7 @@ mod tests {
                 ViewType::Plans,
                 ViewType::SourceEditor,
                 ViewType::Mappings,
+                ViewType::Templates,
                 ViewType::FailoverGroups,
                 ViewType::PlaylistUpdate,
                 ViewType::PlaylistStats,
@@ -635,7 +637,7 @@ mod tests {
         let config_reader = NavAccess { config_read: true, ..NavAccess::default() };
         assert_eq!(
             views(&nav_sections(&config_reader)),
-            vec![ViewType::Dashboard, ViewType::Config, ViewType::Plans, ViewType::Mappings]
+            vec![ViewType::Dashboard, ViewType::Config, ViewType::Plans, ViewType::Mappings, ViewType::Templates]
         );
     }
 

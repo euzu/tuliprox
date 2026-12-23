@@ -1,7 +1,91 @@
-//! Pure decisions of the mappings page: which check answer is current, where an error points,
-//! and when saving is allowed. Keeping them here lets the tests pin the behavior without a browser.
+//! Pure decisions of the mappings and templates pages: which check answer is current, where an
+//! error points, and when saving is allowed. Keeping them here lets the tests pin the behavior
+//! without a browser.
 
-use shared::model::{MappingFileDto, MappingFileErrorDto};
+use crate::services::ConfigFilesKind;
+use shared::model::{ConfigFileDto, ConfigFileErrorDto, ConfigType};
+
+/// What differs between the pages: the event and the wording.
+impl ConfigFilesKind {
+    pub const fn config_type(self) -> ConfigType {
+        match self {
+            Self::Mapping => ConfigType::Mapping,
+            Self::Template => ConfigType::Template,
+        }
+    }
+
+    /// The word in button names, such as `save_mapping_file`.
+    pub const fn file_word(self) -> &'static str {
+        match self {
+            Self::Mapping => "mapping",
+            Self::Template => "template",
+        }
+    }
+
+    pub const fn breadcrumb_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "LABEL.MAPPINGS",
+            Self::Template => "LABEL.TEMPLATES",
+        }
+    }
+
+    pub const fn saved_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_SAVED",
+            Self::Template => "MESSAGES.TEMPLATES_SAVED",
+        }
+    }
+
+    pub const fn no_files_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_NO_FILES",
+            Self::Template => "MESSAGES.TEMPLATES_NO_FILES",
+        }
+    }
+
+    pub const fn no_files_hint_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_NO_FILES_HINT",
+            Self::Template => "MESSAGES.TEMPLATES_NO_FILES_HINT",
+        }
+    }
+
+    pub const fn changed_elsewhere_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_CHANGED_ELSEWHERE",
+            Self::Template => "MESSAGES.TEMPLATES_CHANGED_ELSEWHERE",
+        }
+    }
+
+    pub const fn external_change_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_EXTERNAL_CHANGE",
+            Self::Template => "MESSAGES.TEMPLATES_EXTERNAL_CHANGE",
+        }
+    }
+
+    pub const fn read_only_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_READ_ONLY",
+            Self::Template => "MESSAGES.TEMPLATES_READ_ONLY",
+        }
+    }
+
+    /// The `SplitPane` width slot of this page; the mappings slot keeps its name.
+    pub const fn storage_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "tp-mappings-list-width",
+            Self::Template => "tp-templates-list-width",
+        }
+    }
+
+    pub const fn empty_icon(self) -> &'static str {
+        match self {
+            Self::Mapping => "Mapping",
+            Self::Template => "Text",
+        }
+    }
+}
 
 /// Where the line and column of an error answer point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +97,7 @@ pub enum ErrorPosition {
 }
 
 /// The position of an error answer, when it carries line and column.
-pub fn error_position(error: &MappingFileErrorDto) -> Option<ErrorPosition> {
+pub fn error_position(error: &ConfigFileErrorDto) -> Option<ErrorPosition> {
     let (line, column) = (error.line?, error.column?);
     if error.in_script {
         Some(ErrorPosition::Script { line, column })
@@ -24,7 +108,7 @@ pub fn error_position(error: &MappingFileErrorDto) -> Option<ErrorPosition> {
 
 /// The file line to mark in the editor: only a file position in the file being edited.
 /// Script positions point into a script, so they never mark a file line.
-pub fn marked_line(error: &MappingFileErrorDto, current_file: &str) -> Option<usize> {
+pub fn marked_line(error: &ConfigFileErrorDto, current_file: &str) -> Option<usize> {
     if error.file.as_deref() != Some(current_file) {
         return None;
     }
@@ -35,7 +119,7 @@ pub fn marked_line(error: &MappingFileErrorDto, current_file: &str) -> Option<us
 }
 
 /// Whether an error answer can move the editor cursor: only a file position in the edited file.
-pub fn focus_position(error: &MappingFileErrorDto, current_file: &str) -> Option<(usize, usize)> {
+pub fn focus_position(error: &ConfigFileErrorDto, current_file: &str) -> Option<(usize, usize)> {
     if error.file.as_deref() != Some(current_file) {
         return None;
     }
@@ -55,9 +139,9 @@ pub enum CheckState {
     /// The current text passed the check.
     Valid,
     /// The current text failed the check.
-    Invalid(MappingFileErrorDto),
+    Invalid(ConfigFileErrorDto),
     /// The file changed on disk while checking.
-    Conflict(MappingFileErrorDto),
+    Conflict(ConfigFileErrorDto),
 }
 
 impl CheckState {
@@ -130,7 +214,7 @@ pub fn save_still_current(current_name: &str, current_text: &str, name: &str, te
 
 /// Updates the list entry of a saved file with its new text and hash. Returns false when
 /// the file is not in the list.
-pub fn update_saved_file(files: &mut [MappingFileDto], name: &str, text: &str, hash: &str) -> bool {
+pub fn update_saved_file(files: &mut [ConfigFileDto], name: &str, text: &str, hash: &str) -> bool {
     let Some(file) = files.iter_mut().find(|file| file.name == name) else { return false };
     file.text = text.to_string();
     file.hash = hash.to_string();
@@ -170,17 +254,15 @@ mod tests {
     use super::{
         apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
         save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk, text_for_editor,
-        update_saved_file, CheckState, EditAction, ErrorPosition, SaveApply,
+        update_saved_file, CheckState, ConfigFileDto, ConfigFileErrorDto, EditAction, ErrorPosition, SaveApply,
     };
-    use shared::model::{MappingFileDto, MappingFileErrorDto};
-
-    fn dto(error: &str, file: Option<&str>, line: Option<usize>, column: Option<usize>) -> MappingFileErrorDto {
-        MappingFileErrorDto {
+    fn dto(error: &str, file: Option<&str>, line: Option<usize>, column: Option<usize>) -> ConfigFileErrorDto {
+        ConfigFileErrorDto {
             error: error.to_string(),
             file: file.map(str::to_string),
             line,
             column,
-            ..MappingFileErrorDto::default()
+            ..ConfigFileErrorDto::default()
         }
     }
 
@@ -194,7 +276,7 @@ mod tests {
 
     #[test]
     fn script_error_position_points_into_the_script_and_marks_no_file_line() {
-        let error = MappingFileErrorDto {
+        let error = ConfigFileErrorDto {
             in_script: true,
             ..dto(" --> 1:8\n  |\n1 | @Name =\n  |        ^---", Some("a.yml"), Some(1), Some(8))
         };
@@ -278,17 +360,17 @@ mod tests {
     #[test]
     fn saving_updates_only_the_saved_file_in_the_list() {
         let mut files = vec![
-            MappingFileDto {
+            ConfigFileDto {
                 name: "a.yml".to_string(),
                 text: "old a".to_string(),
                 hash: "ha".to_string(),
-                ..MappingFileDto::default()
+                ..ConfigFileDto::default()
             },
-            MappingFileDto {
+            ConfigFileDto {
                 name: "b.yml".to_string(),
                 text: "old b".to_string(),
                 hash: "hb".to_string(),
-                ..MappingFileDto::default()
+                ..ConfigFileDto::default()
             },
         ];
         assert!(update_saved_file(&mut files, "b.yml", "new b", "hb2"));
@@ -338,5 +420,67 @@ mod tests {
             assert!(!editor.contains('\r'));
             assert_eq!(text_for_disk(&editor, crlf), disk);
         }
+    }
+
+    #[test]
+    fn template_error_in_source_yml_marks_no_line_and_takes_no_focus() {
+        let from_source = ConfigFileErrorDto {
+            error: "unknown template !FOO!".to_string(),
+            file: Some("source.yml".to_string()),
+            line: Some(12),
+            column: Some(3),
+            ..ConfigFileErrorDto::default()
+        };
+        assert_eq!(marked_line(&from_source, "template.yml"), None);
+        assert_eq!(focus_position(&from_source, "template.yml"), None);
+        let from_mapping = ConfigFileErrorDto {
+            error: "bad script".to_string(),
+            file: Some("mappings.yml".to_string()),
+            line: Some(2),
+            column: Some(1),
+            in_script: true,
+            ..ConfigFileErrorDto::default()
+        };
+        assert_eq!(marked_line(&from_mapping, "template.yml"), None);
+        assert_eq!(focus_position(&from_mapping, "template.yml"), None);
+        let without_file = ConfigFileErrorDto {
+            error: "broken".to_string(),
+            line: Some(1),
+            column: Some(1),
+            ..ConfigFileErrorDto::default()
+        };
+        assert_eq!(marked_line(&without_file, "template.yml"), None);
+        assert_eq!(focus_position(&without_file, "template.yml"), None);
+    }
+
+    #[test]
+    fn template_error_in_the_edited_file_marks_its_line() {
+        let error = ConfigFileErrorDto {
+            error: "bad yaml".to_string(),
+            file: Some("template.yml".to_string()),
+            line: Some(4),
+            column: Some(2),
+            ..ConfigFileErrorDto::default()
+        };
+        assert_eq!(marked_line(&error, "template.yml"), Some(4));
+        assert_eq!(focus_position(&error, "template.yml"), Some((4, 2)));
+    }
+
+    #[test]
+    fn each_kind_names_its_config_type_keys_and_storage_slot() {
+        use super::ConfigFilesKind;
+        use shared::model::ConfigType;
+        assert_eq!(ConfigFilesKind::Mapping.config_type(), ConfigType::Mapping);
+        assert_eq!(ConfigFilesKind::Template.config_type(), ConfigType::Template);
+        assert_eq!(ConfigFilesKind::Mapping.breadcrumb_key(), "LABEL.MAPPINGS");
+        assert_eq!(ConfigFilesKind::Template.breadcrumb_key(), "LABEL.TEMPLATES");
+        assert_eq!(ConfigFilesKind::Mapping.saved_key(), "MESSAGES.MAPPINGS_SAVED");
+        assert_eq!(ConfigFilesKind::Template.saved_key(), "MESSAGES.TEMPLATES_SAVED");
+        assert_eq!(ConfigFilesKind::Mapping.no_files_hint_key(), "MESSAGES.MAPPINGS_NO_FILES_HINT");
+        assert_eq!(ConfigFilesKind::Template.no_files_hint_key(), "MESSAGES.TEMPLATES_NO_FILES_HINT");
+        assert_eq!(ConfigFilesKind::Template.read_only_key(), "MESSAGES.TEMPLATES_READ_ONLY");
+        assert_eq!(ConfigFilesKind::Mapping.storage_key(), "tp-mappings-list-width");
+        assert_eq!(ConfigFilesKind::Template.storage_key(), "tp-templates-list-width");
+        assert_ne!(ConfigFilesKind::Mapping.storage_key(), ConfigFilesKind::Template.storage_key());
     }
 }

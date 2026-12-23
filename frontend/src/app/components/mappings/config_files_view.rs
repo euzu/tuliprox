@@ -1,5 +1,6 @@
-//! The "Mappings" page: pick a mapping file, edit its text, check it while typing and save it.
-//! Saving is hash-guarded by the server; a change elsewhere is offered as reload or keep editing.
+//! The shared config file page behind "Mappings" and "Templates": pick a file, edit its text,
+//! check it while typing and save it. Saving is hash-guarded by the server; a change elsewhere
+//! is offered as reload or keep editing.
 
 use super::{
     logic::{
@@ -14,11 +15,11 @@ use crate::{
     hooks::{use_service_context, use_unsaved_changes_guard},
     i18n::use_translation,
     model::{DialogResult, EventMessage},
-    services::{MappingCheckOutcome, MappingFilesService, MappingSaveOutcome},
+    services::{ConfigFileCheckOutcome, ConfigFileSaveOutcome, ConfigFilesKind},
     utils::in_body,
 };
 use gloo_timers::callback::Timeout;
-use shared::model::{permission::Permission, ConfigType, MappingFileDto, MappingFileErrorDto};
+use shared::model::{permission::Permission, ConfigFileDto, ConfigFileErrorDto};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -43,7 +44,7 @@ struct FileDraft {
 }
 
 impl FileDraft {
-    fn from_file(file: &MappingFileDto) -> Self {
+    fn from_file(file: &ConfigFileDto) -> Self {
         Self {
             name: file.name.clone(),
             saved_text: text_for_editor(&file.text),
@@ -60,7 +61,7 @@ impl FileDraft {
 }
 
 /// The editor text of `file` after a reload.
-fn draft_after_load(files: &[MappingFileDto], current: Option<&str>) -> Option<FileDraft> {
+fn draft_after_load(files: &[ConfigFileDto], current: Option<&str>) -> Option<FileDraft> {
     let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
     let name = select_after_load(&names, current)?;
     files.iter().find(|file| file.name == name).map(FileDraft::from_file)
@@ -76,9 +77,9 @@ fn store_draft(draft_ref: &DraftRef, draft: &UseStateHandle<Option<Rc<FileDraft>
 }
 
 fn store_files(
-    files_ref: &Rc<RefCell<Option<Rc<Vec<MappingFileDto>>>>>,
-    files: &UseStateHandle<Option<Rc<Vec<MappingFileDto>>>>,
-    value: Option<Rc<Vec<MappingFileDto>>>,
+    files_ref: &Rc<RefCell<Option<Rc<Vec<ConfigFileDto>>>>>,
+    files: &UseStateHandle<Option<Rc<Vec<ConfigFileDto>>>>,
+    value: Option<Rc<Vec<ConfigFileDto>>>,
 ) {
     *files_ref.borrow_mut() = value.clone();
     files.set(value);
@@ -90,9 +91,9 @@ fn store_check(check_ref: &Rc<RefCell<CheckState>>, check: &UseStateHandle<Check
 }
 
 fn store_conflict(
-    conflict_ref: &Rc<RefCell<Option<Rc<MappingFileErrorDto>>>>,
-    conflict: &UseStateHandle<Option<Rc<MappingFileErrorDto>>>,
-    value: Option<Rc<MappingFileErrorDto>>,
+    conflict_ref: &Rc<RefCell<Option<Rc<ConfigFileErrorDto>>>>,
+    conflict: &UseStateHandle<Option<Rc<ConfigFileErrorDto>>>,
+    value: Option<Rc<ConfigFileErrorDto>>,
 ) {
     *conflict_ref.borrow_mut() = value.clone();
     conflict.set(value);
@@ -127,19 +128,25 @@ fn cancel_pending_check(timer: &Rc<RefCell<Option<Timeout>>>, latest_seq: &Rc<Re
     raise_seq(latest_seq);
 }
 
+#[derive(Properties, Clone, PartialEq, Debug)]
+pub struct ConfigFilesViewProps {
+    pub kind: ConfigFilesKind,
+}
+
 #[component]
-pub fn MappingsView() -> Html {
+pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
+    let kind = props.kind;
     let services = use_service_context();
     let translate = use_translation();
     let can_write = services.auth.has_permission(Permission::ConfigWrite);
     let breadcrumbs = use_memo((), {
         let translate = translate.clone();
-        move |()| Rc::new(vec![translate.t("LABEL.MAPPINGS")])
+        move |()| Rc::new(vec![translate.t(kind.breadcrumb_key())])
     });
-    let files = use_state(|| None::<Rc<Vec<MappingFileDto>>>);
+    let files = use_state(|| None::<Rc<Vec<ConfigFileDto>>>);
     let draft = use_state(|| None::<Rc<FileDraft>>);
     let check = use_state(|| CheckState::Idle);
-    let conflict = use_state(|| None::<Rc<MappingFileErrorDto>>);
+    let conflict = use_state(|| None::<Rc<ConfigFileErrorDto>>);
     let dismissed_conflict = use_state(|| None::<Option<String>>);
     let external_hint = use_state(|| false);
     let pending_switch = use_state(|| None::<String>);
@@ -153,9 +160,9 @@ pub fn MappingsView() -> Html {
     // Mirrors of the state handles that callbacks, timers and async blocks read or write.
     // A captured state handle keeps the value of its render, a ref always shows the latest.
     let draft_ref = use_mut_ref(|| None::<Rc<FileDraft>>);
-    let files_ref = use_mut_ref(|| None::<Rc<Vec<MappingFileDto>>>);
+    let files_ref = use_mut_ref(|| None::<Rc<Vec<ConfigFileDto>>>);
     let check_ref = use_mut_ref(|| CheckState::Idle);
-    let conflict_ref = use_mut_ref(|| None::<Rc<MappingFileErrorDto>>);
+    let conflict_ref = use_mut_ref(|| None::<Rc<ConfigFileErrorDto>>);
     let pending_ref = use_mut_ref(|| None::<String>);
     let load_tick_ref = use_mut_ref(|| 0_u32);
 
@@ -186,17 +193,17 @@ pub fn MappingsView() -> Html {
             *timer.borrow_mut() = Some(Timeout::new(CHECK_DEBOUNCE_MS, move || {
                 spawn_local(async move {
                     let FileDraft { name, text, saved_hash, crlf, .. } = &*checked;
-                    let outcome = MappingFilesService::check(name, &text_for_disk(text, *crlf), Some(saved_hash)).await;
+                    let outcome = kind.check(name, &text_for_disk(text, *crlf), Some(saved_hash)).await;
                     let Some(now) = draft_ref.borrow().clone() else { return };
                     if !is_current_answer(seq, *latest_seq.borrow(), name, &now.name, text, &now.text) {
                         return;
                     }
                     match outcome {
-                        Ok(MappingCheckOutcome::Valid) => store_check(&check_ref, &check, CheckState::Valid),
-                        Ok(MappingCheckOutcome::Invalid(dto)) => {
+                        Ok(ConfigFileCheckOutcome::Valid) => store_check(&check_ref, &check, CheckState::Valid),
+                        Ok(ConfigFileCheckOutcome::Invalid(dto)) => {
                             store_check(&check_ref, &check, CheckState::Invalid(dto));
                         }
-                        Ok(MappingCheckOutcome::Conflict(dto)) => {
+                        Ok(ConfigFileCheckOutcome::Conflict(dto)) => {
                             store_check(&check_ref, &check, CheckState::Conflict(dto.clone()));
                             store_conflict(&conflict_ref, &conflict, Some(Rc::new(dto)));
                         }
@@ -230,7 +237,7 @@ pub fn MappingsView() -> Html {
             let outdated = Rc::new(Cell::new(false));
             let is_outdated = Rc::clone(&outdated);
             spawn_local(async move {
-                match MappingFilesService::list_files().await {
+                match kind.list_files().await {
                     Ok(found) => {
                         if is_outdated.get() {
                             return;
@@ -278,9 +285,10 @@ pub fn MappingsView() -> Html {
         let load_tick = load_tick.clone();
         let load_tick_ref = load_tick_ref.clone();
         let events = services.event.clone();
+        let config_type = kind.config_type();
         use_effect_with((), move |()| {
             let subscription = events.subscribe(move |message| {
-                if message == EventMessage::ConfigChange(ConfigType::Mapping) {
+                if message == EventMessage::ConfigChange(config_type) {
                     bump_load_tick(&load_tick_ref, &load_tick);
                 }
             });
@@ -503,12 +511,12 @@ pub fn MappingsView() -> Html {
             );
             spawn_local(async move {
                 let disk_text = text_for_disk(&text, current.crlf);
-                let outcome = MappingFilesService::save(&name, &disk_text, &hash).await;
+                let outcome = kind.save(&name, &disk_text, &hash).await;
                 *guard.borrow_mut() = false;
                 saving.set(false);
                 // Taken before the `if let`, which would hold the borrow for its whole block.
                 let known_files = files_ref.borrow().clone();
-                if let (Ok(MappingSaveOutcome::Saved(saved)), Some(found)) = (&outcome, known_files) {
+                if let (Ok(ConfigFileSaveOutcome::Saved(saved)), Some(found)) = (&outcome, known_files) {
                     let mut updated = (*found).clone();
                     if update_saved_file(&mut updated, &name, &disk_text, &saved.hash) {
                         store_files(&files_ref, &files, Some(Rc::new(updated)));
@@ -521,7 +529,7 @@ pub fn MappingsView() -> Html {
                     return;
                 }
                 match outcome {
-                    Ok(MappingSaveOutcome::Saved(saved)) => {
+                    Ok(ConfigFileSaveOutcome::Saved(saved)) => {
                         let applied = apply_save(&now.text, &text, saved.hash);
                         let mut next = (*now).clone();
                         next.saved_text = applied.saved_text.clone();
@@ -538,14 +546,14 @@ pub fn MappingsView() -> Html {
                         } else {
                             store_check(&check_ref, &check, CheckState::Valid);
                         }
-                        services.toastr.success(translate.t("MESSAGES.MAPPINGS_SAVED"));
+                        services.toastr.success(translate.t(kind.saved_key()));
                     }
-                    Ok(MappingSaveOutcome::Invalid(dto)) => {
+                    Ok(ConfigFileSaveOutcome::Invalid(dto)) => {
                         if save_still_current(&now.name, &now.text, &name, &text) {
                             store_check(&check_ref, &check, CheckState::Invalid(dto));
                         }
                     }
-                    Ok(MappingSaveOutcome::Conflict(dto)) => {
+                    Ok(ConfigFileSaveOutcome::Conflict(dto)) => {
                         store_conflict(&conflict_ref, &conflict, Some(Rc::new(dto)));
                     }
                     Err(err) => services.toastr.error(err.to_string()),
@@ -613,7 +621,7 @@ pub fn MappingsView() -> Html {
             <div class="tp__mappings__error" role="alert">
                 <span class="tp__mappings__error-text">{ text.clone() }</span>
                 if can_focus {
-                    <TextButton name="mapping_error_goto" class="tertiary"
+                    <TextButton name={format!("{}_error_goto", kind.file_word())} class="tertiary"
                         title={translate.t("LABEL.MAPPINGS_GO_TO_LINE")} onclick={on_error_click.clone()}/>
                 }
             </div>
@@ -636,7 +644,7 @@ pub fn MappingsView() -> Html {
                     initial_size="18rem"
                     min_size="12rem"
                     min_other_size="20rem"
-                    storage_key="tp-mappings-list-width"
+                    storage_key={kind.storage_key()}
                     stack_on_mobile={true}
                     first={html! {
                         <ul class="tp__mappings__files">
@@ -661,8 +669,8 @@ pub fn MappingsView() -> Html {
                                                     <span class="tp__mappings__dirty-dot" title={translate.t("LABEL.MAPPINGS_UNSAVED")}></span>
                                                 }
                                             </span>
-                                            if !file.mapping_ids.is_empty() {
-                                                <span class="tp__mappings__file-ids">{ file.mapping_ids.join(", ") }</span>
+                                            if !file.names.is_empty() {
+                                                <span class="tp__mappings__file-ids">{ file.names.join(", ") }</span>
                                             }
                                         </button>
                                     </li>
@@ -680,8 +688,8 @@ pub fn MappingsView() -> Html {
             }
         }
         (Some(found), _) if found.is_empty() => html! {
-            <NoContent icon="Mapping" text={translate.t("MESSAGES.MAPPINGS_NO_FILES")}
-                hint={translate.t("MESSAGES.MAPPINGS_NO_FILES_HINT")}/>
+            <NoContent icon={kind.empty_icon()} text={translate.t(kind.no_files_key())}
+                hint={translate.t(kind.no_files_hint_key())}/>
         },
         _ => html! { <LoadingIndicator loading={true}/> },
     };
@@ -699,12 +707,12 @@ pub fn MappingsView() -> Html {
                 }
                 <span class="tp__mappings__spacer"></span>
                 if can_write {
-                    <TextButton name="save_mapping_file" icon="Save" class="primary"
+                    <TextButton name={format!("save_{}_file", kind.file_word())} icon="Save" class="primary"
                         title={translate.t("LABEL.SAVE")} disabled={!save_ready} onclick={on_save.clone()}/>
                 }
             </div>
             if !can_write {
-                <p class="tp__mappings__hint">{ translate.t("MESSAGES.MAPPINGS_READ_ONLY") }</p>
+                <p class="tp__mappings__hint">{ translate.t(kind.read_only_key()) }</p>
             }
             if draft.as_ref().is_some_and(|draft| draft.unreadable) {
                 <p class="tp__mappings__banner tp__mappings__banner--error" role="alert">
@@ -713,15 +721,15 @@ pub fn MappingsView() -> Html {
             }
             if *external_hint && current_dirty {
                 <p class="tp__mappings__banner" role="alert">
-                    { translate.t("MESSAGES.MAPPINGS_EXTERNAL_CHANGE") }
-                    <TextButton name="reload_mapping_files" icon="Refresh" class="tertiary"
+                    { translate.t(kind.external_change_key()) }
+                    <TextButton name={format!("reload_{}_files", kind.file_word())} icon="Refresh" class="tertiary"
                         title={translate.t("LABEL.MAPPINGS_RELOAD_DISCARD")} onclick={reload_files.clone()}/>
                 </p>
             }
             if conflict.is_some() && !conflict_open {
                 <p class="tp__mappings__banner tp__mappings__banner--error" role="alert">
                     { translate.t("MESSAGES.MAPPINGS_CHANGED_ELSEWHERE_BANNER") }
-                    <TextButton name="reload_mapping_files" icon="Refresh" class="tertiary"
+                    <TextButton name={format!("reload_{}_files", kind.file_word())} icon="Refresh" class="tertiary"
                         title={translate.t("LABEL.MAPPINGS_RELOAD_DISCARD")} onclick={reload_files.clone()}/>
                 </p>
             }
@@ -737,11 +745,21 @@ pub fn MappingsView() -> Html {
             }
             if conflict_open {
                 { in_body(html! {
-                    <ConfirmDialog title={translate.t("MESSAGES.MAPPINGS_CHANGED_ELSEWHERE")}
+                    <ConfirmDialog title={translate.t(kind.changed_elsewhere_key())}
                         ok_caption="LABEL.MAPPINGS_RELOAD_DISCARD" cancel_caption="LABEL.MAPPINGS_KEEP_EDITING"
                         close_on_backdrop_click={false} on_confirm={on_conflict_confirm.clone()}/>
                 }) }
             }
         </div>
     }
+}
+
+#[component]
+pub fn MappingsView() -> Html {
+    html! { <ConfigFilesView kind={ConfigFilesKind::Mapping}/> }
+}
+
+#[component]
+pub fn TemplatesView() -> Html {
+    html! { <ConfigFilesView kind={ConfigFilesKind::Template}/> }
 }

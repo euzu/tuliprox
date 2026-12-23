@@ -163,7 +163,7 @@ mod tests {
         body::{to_bytes, Body},
         http::{Method, Request, StatusCode},
     };
-    use shared::model::{TemplateFileCheckResultDto, TemplateFileDto, TemplateFileErrorDto, TemplateFileSavedDto};
+    use shared::model::{ConfigFileCheckResultDto, ConfigFileDto, ConfigFileErrorDto, ConfigFileSavedDto};
     use std::{path::PathBuf, sync::Arc};
     use tower::ServiceExt;
 
@@ -276,14 +276,14 @@ mod tests {
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/template-files", None).await;
 
         assert_eq!(status, StatusCode::OK);
-        let files: Vec<TemplateFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].name, "a.yml");
         assert_eq!(files[0].text, KEEP_GROUP);
         assert_eq!(files[0].hash, hash_of_text(KEEP_GROUP));
-        assert_eq!(files[0].template_names, vec!["KEEP".to_string(), "GROUP".to_string()]);
+        assert_eq!(files[0].names, vec!["KEEP".to_string(), "GROUP".to_string()]);
         assert_eq!(files[1].name, "b.yml");
-        assert_eq!(files[1].template_names, vec!["BETA".to_string()]);
+        assert_eq!(files[1].names, vec!["BETA".to_string()]);
     }
 
     #[tokio::test]
@@ -321,10 +321,10 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/template-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let files: Vec<TemplateFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "template.yml");
-        assert_eq!(files[0].template_names, vec!["KEEP".to_string(), "GROUP".to_string()]);
+        assert_eq!(files[0].names, vec!["KEEP".to_string(), "GROUP".to_string()]);
 
         let updated = KEEP_GROUP.replace("'Sports'\n  - name: GROUP", "'News'\n  - name: GROUP");
         let (status, body) = call(
@@ -352,7 +352,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let saved: TemplateFileSavedDto = serde_json::from_str(&body).expect("saved body");
+        let saved: ConfigFileSavedDto = serde_json::from_str(&body).expect("saved body");
         assert_eq!(saved.name, "a.yml");
         assert_eq!(saved.hash, hash_of_text(&updated));
         assert_eq!(setup.read("templates.d/a.yml"), updated.as_bytes());
@@ -374,7 +374,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
-        let error: TemplateFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.hash.as_deref(), Some(hash_of_text(KEEP_GROUP).as_str()));
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes());
@@ -394,7 +394,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: TemplateFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.line, Some(3));
         assert_eq!(error.column, Some(12));
@@ -416,7 +416,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: TemplateFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("KEEP"), "error must name the duplicate: {}", error.error);
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes());
         assert_eq!(setup.read("templates.d/b.yml"), duplicate.as_bytes());
@@ -438,7 +438,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: TemplateFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("!KEEP!"), "error must name the placeholder: {}", error.error);
         assert!(error.error.contains("source.yml"), "error must name the place: {}", error.error);
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes());
@@ -459,7 +459,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: TemplateFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("mapping.yml"), "body: {body}");
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes());
     }
@@ -480,7 +480,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: TemplateFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("alice"), "error must name the user: {}", error.error);
         assert!(error.error.contains("!KEEP!"), "error must name the placeholder: {}", error.error);
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes());
@@ -510,7 +510,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let result: TemplateFileCheckResultDto = serde_json::from_str(&body).expect("check body");
+        let result: ConfigFileCheckResultDto = serde_json::from_str(&body).expect("check body");
         assert!(result.valid);
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes(), "check must not write");
     }
@@ -546,7 +546,7 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/template-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let files: Vec<TemplateFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), vec!["a.yml"]);
 
         let (status, body) = call(
@@ -623,8 +623,8 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("resolved-name"), "body: {body}");
-        let files: Vec<TemplateFileDto> = serde_json::from_str(&body).expect("list body");
-        assert_eq!(files[0].template_names[0], "${env:TULIPROX_TF_LISTED_NAME}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files[0].names[0], "${env:TULIPROX_TF_LISTED_NAME}");
         std::env::remove_var("TULIPROX_TF_LISTED_NAME");
     }
 
@@ -658,11 +658,11 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/template-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let files: Vec<TemplateFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].text, broken);
         assert_eq!(files[0].hash, hash_of_text(broken));
-        assert_eq!(files[0].template_names, Vec::<String>::new());
+        assert_eq!(files[0].names, Vec::<String>::new());
 
         let (status, body) = call(
             setup.router.clone(),
@@ -676,8 +676,8 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/template-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let files: Vec<TemplateFileDto> = serde_json::from_str(&body).expect("list body");
-        assert_eq!(files[0].template_names, vec!["KEEP".to_string(), "GROUP".to_string()]);
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files[0].names, vec!["KEEP".to_string(), "GROUP".to_string()]);
     }
 
     #[tokio::test]

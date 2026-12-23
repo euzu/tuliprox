@@ -10,7 +10,7 @@ pub(crate) use crate::api::model::AppState;
 pub(crate) use axum::http::StatusCode;
 use axum::Router;
 #[cfg(test)]
-pub(crate) use shared::model::{MappingFileCheckResultDto, MappingFileDto, MappingFileErrorDto, MappingFileSavedDto};
+pub(crate) use shared::model::{ConfigFileCheckResultDto, ConfigFileDto, ConfigFileErrorDto, ConfigFileSavedDto};
 use shared::{
     foundation::{MapperParsePosition, MapperScript},
     model::{HdHomeRunDeviceOverview, MappingsDto, PatternTemplate, Prepare, SourcesConfigDto},
@@ -342,14 +342,14 @@ mod tests {
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
 
         assert_eq!(status, StatusCode::OK);
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].name, "a.yml");
         assert_eq!(files[0].text, SPORTS);
         assert_eq!(files[0].hash, hash_of_text(SPORTS));
-        assert_eq!(files[0].mapping_ids, vec!["sports".to_string()]);
+        assert_eq!(files[0].names, vec!["sports".to_string()]);
         assert_eq!(files[1].name, "b.yml");
-        assert_eq!(files[1].mapping_ids, vec!["beta".to_string()]);
+        assert_eq!(files[1].names, vec!["beta".to_string()]);
     }
 
     #[tokio::test]
@@ -391,7 +391,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let saved: MappingFileSavedDto = serde_json::from_str(&body).expect("saved body");
+        let saved: ConfigFileSavedDto = serde_json::from_str(&body).expect("saved body");
         assert_eq!(saved.name, "a.yml");
         assert_eq!(saved.hash, hash_of_text(&updated));
         assert_eq!(setup.read("mappings.d/a.yml"), updated.as_bytes());
@@ -413,7 +413,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.hash.as_deref(), Some(hash_of_text(SPORTS).as_str()));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -433,7 +433,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.line.is_some() && !error.in_script, "the position is in the file");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -453,7 +453,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.line, Some(1));
         assert!(error.in_script, "the position is in the script");
@@ -475,7 +475,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
     }
@@ -494,7 +494,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the mapping: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
     }
@@ -514,7 +514,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the mapping: {}", error.error);
         assert!(error.error.contains("conflicting stages"), "unexpected error: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -537,7 +537,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the removed id: {}", error.error);
         assert!(error.error.contains("Main"), "error must name the target: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
@@ -567,7 +567,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let result: MappingFileCheckResultDto = serde_json::from_str(&body).expect("check body");
+        let result: ConfigFileCheckResultDto = serde_json::from_str(&body).expect("check body");
         assert!(result.valid);
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes(), "check must not write");
     }
@@ -627,10 +627,10 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "mapping.yml");
-        assert_eq!(files[0].mapping_ids, vec!["sports".to_string()]);
+        assert_eq!(files[0].names, vec!["sports".to_string()]);
 
         let updated = SPORTS.replace("\"Sports\"", "\"News\"");
         let (status, body) = call(
@@ -802,7 +802,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.line, Some(1));
         assert!(error.in_script, "the position is in the script");
         assert_eq!(error.column, Some(expected_column), "body: {body}");
@@ -851,7 +851,7 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert!(error.error.contains("sports"), "error must name the removed id: {}", error.error);
         assert!(error.error.contains("Main"), "error must name the target: {}", error.error);
         assert_eq!(setup.read("mappings.d/a.yml"), broken.as_bytes());
@@ -940,8 +940,8 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("resolved-id"), "body: {body}");
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
-        assert_eq!(files[0].mapping_ids, vec!["${env:TULIPROX_MF_LISTED_ID}".to_string()]);
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files[0].names, vec!["${env:TULIPROX_MF_LISTED_ID}".to_string()]);
         std::env::remove_var("TULIPROX_MF_LISTED_ID");
     }
 
@@ -1032,7 +1032,7 @@ mod tests {
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
         assert_eq!(status, StatusCode::OK);
-        let files: Vec<MappingFileDto> = serde_json::from_str(&body).expect("list body");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), vec!["a.yml"]);
         assert!(!body.contains("outside-secret"), "body: {body}");
 

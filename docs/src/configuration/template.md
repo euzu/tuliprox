@@ -121,6 +121,14 @@ written byte for byte (comments stay), backed up and reloaded once, like a hand 
 Reading needs the **config read** permission (`config.read`), saving and checking need **config write**
 (`config.write`). See the [REST API cookbook](../rest-api-cookbook.md#configuration) for the endpoint list.
 
+The Web UI edits these files on the page **Settings > Templates** (`#templates`). It lists the files behind
+`template_path` in merge order with the template names each file defines, and edits one file as raw YAML.
+While typing, the complete set is checked on the server about 800 ms after the last key pressed; errors name
+line and column, and a click on an error in the file being edited moves the cursor there. An error that names
+another file (a mapping file or `source.yml`) is shown as a message only, without a marked line. Saving needs
+the config write permission and never overwrites a file that changed elsewhere; without that permission the
+page is read-only. The page works like the [Mappings page](./mappings.md).
+
 ### CLI Overrides
 
 You can override template loading via CLI:
