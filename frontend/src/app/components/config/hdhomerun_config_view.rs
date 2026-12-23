@@ -44,6 +44,9 @@ pub fn HdHomerunConfigView() -> Html {
 
     let form_state: UseReducerHandle<HdHomeRunConfigFormState> =
         use_reducer(|| HdHomeRunConfigFormState { form: HdHomeRunConfigDto::default(), modified: false });
+    // Every device form keeps its own state. A new revision rebuilds them all when the list is replaced
+    // or a device in the middle goes away, so no form continues with the values of another device.
+    let revision = use_state(|| 0_u32);
 
     {
         use_emit_config_form(&form_state, config_view_ctx.on_form_change.clone(), ConfigForm::HdHomerun);
@@ -51,6 +54,7 @@ pub fn HdHomerunConfigView() -> Html {
 
     {
         let form_state = form_state.clone();
+        let revision = revision.clone();
         let hdhr_config = config_ctx.config.as_ref().and_then(|c| c.config.hdhomerun.clone());
 
         use_effect_with((hdhr_config, *config_view_ctx.edit_mode), move |(hdhr_cfg, _mode)| {
@@ -59,6 +63,7 @@ pub fn HdHomerunConfigView() -> Html {
             } else {
                 form_state.dispatch(HdHomeRunConfigFormAction::SetAll(HdHomeRunConfigDto::default()));
             }
+            revision.set(revision.wrapping_add(1));
             || ()
         });
     }
@@ -97,10 +102,12 @@ pub fn HdHomerunConfigView() -> Html {
 
     let handle_remove_device = {
         let form_state = form_state.clone();
+        let revision = revision.clone();
         Callback::from(move |device_idx| {
             let mut devices = form_state.form.devices.clone();
             devices.remove(device_idx);
             form_state.dispatch(HdHomeRunConfigFormAction::Devices(devices));
+            revision.set(revision.wrapping_add(1));
         })
     };
 
@@ -127,7 +134,7 @@ pub fn HdHomerunConfigView() -> Html {
             html! {
                 for (idx, entry) in devices.iter().enumerate() {
                     <HdHomerunDeviceView
-                        key={format!("{idx}-{}", entry.port)}
+                        key={format!("{}-{idx}", *revision)}
                         device_id={idx}
                         device={entry.clone()}
                         edit_mode={edit_mode}

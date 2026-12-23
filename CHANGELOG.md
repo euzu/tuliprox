@@ -10,6 +10,8 @@
   tooltip on the resolution. Channels with catch-up carry a clock in the Playlist Explorer.
 - Fixed: on a phone the search field of the Playlist Explorer was too narrow to type in, and the log page showed
   every letter of a message in a line of its own.
+- Fixed: in the settings of HDHomeRun devices the port field lost the focus while typing, and after removing one of
+  several devices with an automatic port the next one showed its values.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead

@@ -1938,7 +1938,8 @@ fn keep_members_leaves_them_behind_the_group_channel_with_own_ids() {
     let mut hidden = playlist();
     let without = group_playlist(&cfg(), None, "T", &mut hidden).groups;
 
-    let rows = |playlist: &[PlaylistGroup]| -> Vec<(String, Vec<(String, u32, bool)>)> {
+    type ChannelRow = (String, u32, bool);
+    let rows = |playlist: &[PlaylistGroup]| -> Vec<(String, Vec<ChannelRow>)> {
         playlist
             .iter()
             .map(|group| {
