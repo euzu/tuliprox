@@ -1087,6 +1087,14 @@ fn other_target_strm_files(
     Ok(files)
 }
 
+fn write_strm_index(path: &Path, files: &std::collections::BTreeSet<String>) -> std::io::Result<()> {
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for relative in files {
+        writeln!(writer, "{relative}")?;
+    }
+    writer.flush()
+}
+
 /// Stage owned STRM paths. The caller holds the export lock through publication.
 pub(crate) async fn stage_strm_playlist(
     app: &Arc<AppConfig>,
@@ -1184,11 +1192,7 @@ pub(crate) async fn stage_strm_playlist(
             }
             let mut file = TargetFileReplacement::staged_file(&index, token);
             file.expect_previous_identity(index_identity);
-            let mut writer = std::io::BufWriter::new(std::fs::File::create(file.staging_path()).map_err(io_error)?);
-            for relative in processed {
-                writeln!(writer, "{relative}").map_err(io_error)?;
-            }
-            writer.flush().map_err(io_error)?;
+            write_strm_index(file.staging_path(), &processed).map_err(io_error)?;
             files.push(file);
             Ok(files)
         }

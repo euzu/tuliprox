@@ -1,26 +1,39 @@
 use super::v1_api_config_files::{
-    file_for_path_in_message, read_sources_dto, register_config_files, register_config_files_with_permissions,
-    validation_error, yaml_error_position, ConfigFileKind, ValidationError,
+    check_text_size, config_files_context, error_response, file_error, file_for_path_in_message, live_mapping_ids,
+    plain_error, read_sources_dto, read_texts, register_config_files, register_config_files_with_permissions,
+    resolve_entry, validation_error, yaml_error_position, ConfigFileKind, ConfigFilesContext, ReadTexts,
+    ValidationError,
 };
 pub(crate) use super::v1_api_config_files::{redact_env_values, related_texts};
 #[cfg(test)]
 pub(crate) use crate::api::config_file::ConfigFile;
 pub(crate) use crate::api::model::AppState;
-#[cfg(test)]
 pub(crate) use axum::http::StatusCode;
-use axum::Router;
+use axum::{
+    extract::State,
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+use log::error;
 #[cfg(test)]
-pub(crate) use shared::model::{ConfigFileCheckResultDto, ConfigFileDto, ConfigFileErrorDto, ConfigFileSavedDto};
+pub(crate) use shared::model::{ConfigFileCheckResultDto, ConfigFileDto, ConfigFileSavedDto};
 use shared::{
-    foundation::{MapperParsePosition, MapperScript},
-    model::{HdHomeRunDeviceOverview, MappingsDto, PatternTemplate, Prepare, SourcesConfigDto},
+    foundation::{get_field_value, MapperParsePosition, MapperScript},
+    model::{
+        ConfigFileErrorDto, FieldGetAccessor, HdHomeRunDeviceOverview, HeaderField, ItemField,
+        MappingTestAddedChannelDto, MappingTestChangedFieldDto, MappingTestChannelDto, MappingTestRequestDto,
+        MappingTestResultDto, MappingsDto, PatternTemplate, PlaylistItem, Prepare, SourcesConfigDto,
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
+    time::{Duration, Instant},
 };
-use tuliprox_core::model::CompiledMappings;
+use tuliprox_core::model::{CompiledMapping, CompiledMappings};
+use tuliprox_processing::processor::{map_channel, ChannelMappingOutcome};
+use tuliprox_repository::{load_input_playlist_as, PlaylistSource};
 
 #[cfg(test)]
 const MAX_MAPPING_FILE_TEXT_BYTES: usize = super::v1_api_config_files::MAX_CONFIG_FILE_TEXT_BYTES;
@@ -104,6 +117,14 @@ pub(crate) fn mapping_compile_file(message: &str, parsed: &[(String, PathBuf, Ma
 /// filter and mapper preparation, Rhai compilation, and the check that no
 /// mapping removed by the replacement is still used by a target.
 pub(crate) fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), ValidationError> {
+    validate_and_compile_mapping_set(input).map(|_| ())
+}
+
+/// The validation of [`validate_mapping_set`], keeping the compiled
+/// mappings for callers that preview a mapping without saving it.
+pub(crate) fn validate_and_compile_mapping_set(
+    input: &MappingValidationInput,
+) -> Result<CompiledMappings, ValidationError> {
     let mut parsed: Vec<(String, PathBuf, MappingsDto)> = Vec::with_capacity(input.files.len());
     for (name, path, text) in &input.files {
         match tuliprox_core::utils::parse_mappings_text(text, true) {
@@ -162,13 +183,14 @@ pub(crate) fn validate_mapping_set(input: &MappingValidationInput) -> Result<(),
         let (file, line, column) = attribute_prepare_error(&parsed, prepared_templates.as_deref(), &raw_texts);
         return Err(ValidationError { message: err.to_string(), file, line, column, in_script: line.is_some() });
     }
-    CompiledMappings::try_from(&prepared_merged).map_err(|err| {
+    let compiled = CompiledMappings::try_from(&prepared_merged).map_err(|err| {
         let message = err.to_string();
         let file = mapping_compile_file(&message, &parsed);
         validation_error(message, file)
     })?;
 
-    check_removed_ids(input, &parsed, &merged, &target_usage)
+    check_removed_ids(input, &parsed, &merged, &target_usage)?;
+    Ok(compiled)
 }
 
 /// Mapping id to the names of the targets that use it, in source order.
@@ -234,6 +256,296 @@ pub fn v1_api_mapping_files_register(router: Router<Arc<AppState>>) -> Router<Ar
 
 pub fn v1_api_mapping_files_register_with_permissions(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
     register_config_files_with_permissions(ConfigFileKind::Mapping, app_state)
+}
+
+/// Lock key of the one-at-a-time guard for mapping test runs.
+pub(crate) const MAPPING_TEST_RUN_LOCK_KEY: &str = "mapping-test-run";
+/// Most stored channels one test run inspects.
+const TEST_RUN_MAX_INSPECTED: usize = 20_000;
+/// Time budget of one test run.
+const TEST_RUN_TIME_BUDGET: Duration = Duration::from_secs(5);
+/// Matched channels collected when the request carries no limit.
+const TEST_RUN_DEFAULT_LIMIT: usize = 20;
+
+/// The config fields a test run compares before and after the mapping.
+/// Caption and quality only project the name and title, so they follow
+/// those fields instead of listing as separate changes; a script that sets
+/// the caption still reports it through the changed-field names.
+const TEST_RUN_FIELDS: [ItemField; 12] = [
+    ItemField::Group,
+    ItemField::Name,
+    ItemField::Title,
+    ItemField::Genre,
+    ItemField::Url,
+    ItemField::Input,
+    ItemField::Type,
+    ItemField::EpgId,
+    ItemField::Chno,
+    ItemField::Rating,
+    ItemField::Votes,
+    ItemField::Year,
+];
+
+/// Previews the edited mapping text on the stored playlist of one input.
+/// Only one run holds the guard; a second request answers 429 at once. The
+/// guard binding lives until the answer is built, so every early return
+/// releases it.
+pub(crate) async fn mapping_test_run(
+    State(app_state): State<Arc<AppState>>,
+    Json(dto): Json<MappingTestRequestDto>,
+) -> Response {
+    let Ok(_run_guard) = app_state.app_config.file_locks.try_write_lock_str(MAPPING_TEST_RUN_LOCK_KEY).await else {
+        return plain_error(StatusCode::TOO_MANY_REQUESTS, "a mapping test run is already running".to_string());
+    };
+    run_mapping_test(&app_state, &dto).await
+}
+
+async fn run_mapping_test(app_state: &Arc<AppState>, dto: &MappingTestRequestDto) -> Response {
+    if let Err(response) = check_text_size(ConfigFileKind::Mapping, &dto.text) {
+        return *response;
+    }
+    let limit = dto.limit.unwrap_or(TEST_RUN_DEFAULT_LIMIT).clamp(1, 100);
+    let search = dto.search.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_lowercase);
+    let ctx = config_files_context(app_state);
+    let (entry, entries) = match resolve_entry(ConfigFileKind::Mapping, &ctx, &dto.name).await {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
+    let texts = match read_texts(ConfigFileKind::Mapping, &entries, &entry, &dto.text).await {
+        Ok(texts) => texts,
+        Err(response) => return *response,
+    };
+    let (compiled, redaction_texts) = match compile_edited_mapping(app_state, &dto.name, &ctx, texts).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    let Some(mapping) = compiled.get_mapping(&dto.mapping_id) else {
+        return file_error(StatusCode::BAD_REQUEST, format!("unknown mapping '{}'", dto.mapping_id), &dto.name);
+    };
+    let input = {
+        let sources = app_state.app_config.sources.load();
+        sources.inputs.iter().find(|input| input.name.as_ref() == dto.input_name).map(Arc::clone)
+    };
+    let Some(input) = input else {
+        return plain_error(StatusCode::NOT_FOUND, format!("unknown input '{}'", dto.input_name));
+    };
+    let persistence = input.get_download_input_type().persistence();
+    let mut source = match load_input_playlist_as(&app_state.app_config, &input, None, persistence).await {
+        Ok(source) => source,
+        Err(err) => {
+            return plain_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "input '{}' has no stored playlist: {}",
+                    dto.input_name,
+                    redact_env_values(&err.to_string(), &redaction_texts)
+                ),
+            );
+        }
+    };
+    if source.is_empty() {
+        return plain_error(
+            StatusCode::BAD_REQUEST,
+            format!("input '{}' has no stored playlist; refresh the input first", dto.input_name),
+        );
+    }
+    match tokio::task::spawn_blocking(move || {
+        run_mapping_test_preview(source, &mapping, search.as_deref(), limit, &redaction_texts)
+    })
+    .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => {
+            error!("Mapping test run failed: {err}");
+            plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error".to_string())
+        }
+    }
+}
+
+/// Validates the complete mapping set with the edited text in place of its
+/// file, on a blocking task, and keeps the compiled mappings and the
+/// redaction texts. A validation failure answers like the check endpoint.
+async fn compile_edited_mapping(
+    app_state: &Arc<AppState>,
+    replaced_name: &str,
+    ctx: &ConfigFilesContext,
+    texts: ReadTexts,
+) -> Result<(CompiledMappings, Vec<String>), Box<Response>> {
+    let previous_text = String::from_utf8(texts.target_bytes).ok();
+    let files = texts.files;
+    let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
+    let live_ids = live_mapping_ids(app_state);
+    let sources_path = ctx.sources_path.clone();
+    let template_path = ctx.template_path.clone();
+    let replaced_name = replaced_name.to_string();
+    let validation = tokio::task::spawn_blocking(move || {
+        let mut redaction_texts = related_texts(&sources_path, &template_path);
+        if let Some(previous) = &previous_text {
+            redaction_texts.push(previous.clone());
+        }
+        redaction_texts.extend(files.iter().map(|(_, _, text)| text.clone()));
+        let result = validate_and_compile_mapping_set(&MappingValidationInput {
+            files,
+            replaced_name,
+            replaced_previous_text: previous_text,
+            live_mapping_ids: live_ids,
+            template_path,
+            sources_path,
+            hdhr,
+        });
+        match result {
+            Ok(compiled) => Ok((compiled, redaction_texts)),
+            Err(mut err) => {
+                err.message = redact_env_values(&err.message, &redaction_texts);
+                Err(err)
+            }
+        }
+    })
+    .await;
+    match validation {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(err)) => Err(Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            ConfigFileErrorDto {
+                error: err.message,
+                file: err.file,
+                line: err.line,
+                column: err.column,
+                in_script: err.in_script,
+                hash: None,
+            },
+        ))),
+        Err(err) => {
+            error!("Mapping test validation failed: {err}");
+            Err(Box::new(plain_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error".to_string())))
+        }
+    }
+}
+
+/// Streams the stored playlist of one input through the compiled mapping
+/// and keeps only the matched channels, until the result limit, the
+/// inspection cap, or the time budget ends the run.
+fn run_mapping_test_preview(
+    mut source: PlaylistSource,
+    mapping: &CompiledMapping,
+    search: Option<&str>,
+    limit: usize,
+    redaction_texts: &[String],
+) -> MappingTestResultDto {
+    let started = Instant::now();
+    let mut inspected = 0_usize;
+    let mut matched = 0_usize;
+    let mut stopped_early = false;
+    let mut channels: Vec<MappingTestChannelDto> = Vec::new();
+    for item in source.into_items() {
+        if inspected >= TEST_RUN_MAX_INSPECTED || started.elapsed() > TEST_RUN_TIME_BUDGET {
+            stopped_early = true;
+            break;
+        }
+        inspected += 1;
+        if let Some(needle) = search {
+            let in_name = item.header.name.to_lowercase().contains(needle);
+            let in_group = item.header.group.to_lowercase().contains(needle);
+            if !in_name && !in_group {
+                continue;
+            }
+        }
+        let before = item.clone();
+        let outcome = map_channel(item, mapping);
+        if outcome.matched_rules == 0 {
+            continue;
+        }
+        matched += 1;
+        channels.push(test_channel_dto(&before, &outcome, redaction_texts));
+        if matched >= limit {
+            stopped_early = true;
+            break;
+        }
+    }
+    MappingTestResultDto { inspected, stopped_early, channels }
+}
+
+fn test_field_key(field: ItemField) -> &'static str {
+    match field {
+        ItemField::Group => "group",
+        ItemField::Name => "name",
+        ItemField::Title => "title",
+        ItemField::Genre => "genre",
+        ItemField::Url => "url",
+        ItemField::Input => "input",
+        ItemField::Type => "type",
+        ItemField::Caption => "caption",
+        ItemField::EpgId => "epg_id",
+        ItemField::Chno => "chno",
+        ItemField::Quality => "quality",
+        ItemField::Rating => "rating",
+        ItemField::Votes => "votes",
+        ItemField::Year => "year",
+    }
+}
+
+fn test_channel_dto(
+    before: &PlaylistItem,
+    outcome: &ChannelMappingOutcome,
+    redaction_texts: &[String],
+) -> MappingTestChannelDto {
+    let mut changed_fields: Vec<MappingTestChangedFieldDto> = Vec::new();
+    if let Some(after) = &outcome.channel {
+        for field in TEST_RUN_FIELDS {
+            let old_value = get_field_value(before, field);
+            let new_value = get_field_value(after, field);
+            if old_value != new_value {
+                let key = test_field_key(field);
+                let (old_text, new_text) = if field == ItemField::Url {
+                    (String::new(), String::new())
+                } else {
+                    (old_value.to_string(), new_value.to_string())
+                };
+                changed_fields.push(MappingTestChangedFieldDto {
+                    field: key.to_string(),
+                    old_value: redact_env_values(&old_text, redaction_texts),
+                    new_value: redact_env_values(&new_text, redaction_texts),
+                });
+            }
+        }
+        for name in &outcome.changed_fields {
+            let key = HeaderField::parse(name).map_or_else(|| name.to_lowercase(), |field| field.as_str().to_string());
+            if changed_fields.iter().any(|changed| changed.field == key) {
+                continue;
+            }
+            let old_value = before.header.get_field(name).map_or_else(String::new, |value| value.to_string());
+            let new_value = after.header.get_field(name).map_or_else(String::new, |value| value.to_string());
+            if old_value == new_value {
+                continue;
+            }
+            let (old_text, new_text) = if key == "url" || key == "input_url" {
+                (String::new(), String::new())
+            } else {
+                (old_value, new_value)
+            };
+            changed_fields.push(MappingTestChangedFieldDto {
+                field: key,
+                old_value: redact_env_values(&old_text, redaction_texts),
+                new_value: redact_env_values(&new_text, redaction_texts),
+            });
+        }
+        changed_fields.sort_by(|a, b| a.field.cmp(&b.field));
+    }
+    MappingTestChannelDto {
+        name: redact_env_values(&before.header.name, redaction_texts),
+        group: redact_env_values(&before.header.group, redaction_texts),
+        changed_fields,
+        added_channels: outcome
+            .virtual_items
+            .iter()
+            .map(|item| MappingTestAddedChannelDto {
+                name: redact_env_values(&item.header.name, redaction_texts),
+                group: redact_env_values(&item.header.group, redaction_texts),
+            })
+            .collect(),
+        matched_rules: outcome.matched_rules,
+        diagnostics: outcome.diagnostics.iter().map(|text| redact_env_values(text, redaction_texts)).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -1046,5 +1358,206 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert!(setup.file("mappings.d/a.yml").is_symlink(), "the link stays a link");
         assert_eq!(setup.read("mappings.d/.data/a.txt"), SPORTS_WITH_COMMENT.as_bytes());
+    }
+
+    const TEST_SOURCES: &str = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/list.m3u\n  - name: empty\n    type: m3u\n    url: http://provider.example/empty.m3u\nsources: []\n";
+
+    const TEST_MAPPING_PREVIEW: &str = "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \"Alpha\"'\n          script: |\n            @Name = \"Alpha HD\"\n            @Group = \"Sports\"\n        - filter: 'Name ~ \"Beta\"'\n          script: |\n            add_favourite(\"Favourites\")\n        - filter: 'Name ~ \"Gamma\"'\n          script: |\n            @Name = @Name\n";
+
+    fn test_channel(id: &str, name: &str) -> shared::model::PlaylistItem {
+        use shared::{
+            model::{PlaylistItem, PlaylistItemHeader, PlaylistItemType, XtreamCluster},
+            utils::Internable as _,
+        };
+        PlaylistItem {
+            header: PlaylistItemHeader {
+                id: id.intern(),
+                input_stream_id: id.intern(),
+                name: name.intern(),
+                group: "News".intern(),
+                url: format!("http://provider.example/secret-token/{id}.m3u8").intern(),
+                input_name: "demo".intern(),
+                xtream_cluster: XtreamCluster::Live,
+                item_type: PlaylistItemType::Live,
+                ..PlaylistItemHeader::default()
+            },
+        }
+    }
+
+    async fn setup_with_stored_playlist(file_text: &str) -> Setup {
+        use shared::{
+            model::{PlaylistGroup, XtreamCluster},
+            utils::Internable as _,
+        };
+        let setup = setup(&[("a.yml", file_text)], TEST_SOURCES, false);
+        let dto: shared::model::SourcesConfigDto =
+            shared::utils::yaml_from_str(TEST_SOURCES).expect("live sources dto");
+        let sources = tuliprox_core::model::SourcesConfig::try_from(&dto).expect("live sources");
+        setup.app_state.app_config.sources.store(Arc::new(sources));
+        let storage_dir = setup.root().join("storage");
+        let storage_path = tuliprox_repository::get_input_storage_path("demo", storage_dir.to_string_lossy().as_ref())
+            .await
+            .expect("storage path");
+        let file = tuliprox_repository::get_input_m3u_playlist_file_path(&storage_path, &"demo".intern());
+        let groups = vec![PlaylistGroup {
+            id: 1,
+            title: "News".intern(),
+            channels: vec![
+                test_channel("ch-a", "Alpha"),
+                test_channel("ch-b", "Beta"),
+                test_channel("ch-d", "Delta"),
+                test_channel("ch-g", "Gamma"),
+            ],
+            xtream_cluster: XtreamCluster::Live,
+        }];
+        tuliprox_repository::persist_input_m3u_playlist(&setup.app_state.app_config, &file, &groups)
+            .await
+            .expect("persist stored playlist");
+        setup
+    }
+
+    fn test_body(text: &str, mapping_id: &str, input_name: &str) -> serde_json::Value {
+        serde_json::json!({ "name": "a.yml", "text": text, "mapping_id": mapping_id, "input_name": input_name })
+    }
+
+    async fn call_test(setup: &Setup, body: serde_json::Value) -> (StatusCode, String) {
+        call(setup.router.clone(), Method::POST, "/config/mapping-files/test", Some(body)).await
+    }
+
+    fn channel_named<'a>(result: &'a MappingTestResultDto, name: &str) -> &'a MappingTestChannelDto {
+        result.channels.iter().find(|channel| channel.name == name).expect("channel in result")
+    }
+
+    #[tokio::test]
+    async fn test_run_shows_changes_added_and_matched_unchanged_without_writing() {
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        let live_before = setup.app_state.app_config.sources.load();
+
+        let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "sports", "demo")).await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        assert_eq!(result.inspected, 4);
+        assert!(!result.stopped_early);
+        assert_eq!(result.channels.len(), 3);
+        let alpha = channel_named(&result, "Alpha");
+        assert_eq!(alpha.group, "News");
+        assert_eq!(alpha.matched_rules, 1);
+        assert_eq!(alpha.changed_fields.len(), 2);
+        let name_change = alpha.changed_fields.iter().find(|field| field.field == "name").expect("name change");
+        assert_eq!((name_change.old_value.as_str(), name_change.new_value.as_str()), ("Alpha", "Alpha HD"));
+        let group_change = alpha.changed_fields.iter().find(|field| field.field == "group").expect("group change");
+        assert_eq!((group_change.old_value.as_str(), group_change.new_value.as_str()), ("News", "Sports"));
+        let beta = channel_named(&result, "Beta");
+        assert_eq!(beta.added_channels.len(), 1);
+        assert_eq!(beta.added_channels[0].name, "Beta");
+        assert_eq!(beta.added_channels[0].group, "Favourites");
+        let gamma = channel_named(&result, "Gamma");
+        assert_eq!(gamma.matched_rules, 1);
+        assert!(gamma.changed_fields.is_empty(), "a matched channel without a change stays listed");
+        assert!(!body.contains("provider.example"), "stream urls must not reach the answer: {body}");
+        assert!(!body.contains("secret-token"), "stream urls must not reach the answer: {body}");
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes(), "the file on disk stays unchanged");
+        let live_after = setup.app_state.app_config.sources.load();
+        assert!(Arc::ptr_eq(&live_before, &live_after), "the live config stays unchanged");
+    }
+
+    #[tokio::test]
+    async fn test_run_errors_match_the_check_answers() {
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        let invalid = SPORTS.replace("@Group = \"Sports\"", "@Group =");
+
+        let (status, body) = call_test(&setup, test_body(&invalid, "sports", "demo")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert_eq!(error.file.as_deref(), Some("a.yml"));
+        assert_eq!(error.line, Some(1));
+        assert_eq!(error.column, Some(9));
+        assert!(error.in_script);
+
+        let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "nope", "demo")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("unknown mapping 'nope'"), "body: {body}");
+
+        let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "sports", "nope")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+        assert!(body.contains("unknown input 'nope'"), "body: {body}");
+
+        let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "sports", "empty")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("has no stored playlist"), "body: {body}");
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_run_search_is_case_insensitive_and_limit_clamps_to_the_bounds() {
+        let setup = setup_with_stored_playlist(SPORTS).await;
+
+        let mut searched = test_body(TEST_MAPPING_PREVIEW, "sports", "demo");
+        searched["search"] = serde_json::json!("ALPHA");
+        let (status, body) = call_test(&setup, searched).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        assert_eq!(result.channels.len(), 1);
+        assert_eq!(result.channels[0].name, "Alpha");
+
+        let mut limited = test_body(TEST_MAPPING_PREVIEW, "sports", "demo");
+        limited["limit"] = serde_json::json!(1);
+        let (status, body) = call_test(&setup, limited).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        assert_eq!(result.channels.len(), 1);
+        assert!(result.stopped_early);
+
+        let mut zero = test_body(TEST_MAPPING_PREVIEW, "sports", "demo");
+        zero["limit"] = serde_json::json!(0);
+        let (status, body) = call_test(&setup, zero).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        assert_eq!(result.channels.len(), 1, "a limit of 0 clamps to 1");
+    }
+
+    #[tokio::test]
+    async fn test_run_never_returns_env_values_or_stream_urls() {
+        std::env::set_var("TULIPROX_TEST_RUN_SECRET", "env-secret-value");
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        let preview = "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \"Alpha\"'\n          script: |\n            @Group = \"${env:TULIPROX_TEST_RUN_SECRET}\"\n        - filter: 'Name ~ \"Delta\"'\n          script: |\n            @Url = \"http://other.example/changed?token=zzz\"\n";
+
+        let (status, body) = call_test(&setup, test_body(preview, "sports", "demo")).await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(!body.contains("env-secret-value"), "env value leaked: {body}");
+        assert!(!body.contains("other.example"), "changed url leaked: {body}");
+        assert!(!body.contains("provider.example"), "stored url leaked: {body}");
+        assert!(body.contains("${env:TULIPROX_TEST_RUN_SECRET}"), "body: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        let delta = channel_named(&result, "Delta");
+        let url_change = delta.changed_fields.iter().find(|field| field.field == "url").expect("url change");
+        assert!(url_change.old_value.is_empty() && url_change.new_value.is_empty());
+        std::env::remove_var("TULIPROX_TEST_RUN_SECRET");
+    }
+
+    #[tokio::test]
+    async fn test_run_second_run_gets_429_and_the_guard_is_free_after_an_error() {
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        let held = setup
+            .app_state
+            .app_config
+            .file_locks
+            .try_write_lock_str(MAPPING_TEST_RUN_LOCK_KEY)
+            .await
+            .expect("hold the test run guard");
+
+        let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "sports", "demo")).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+        assert!(body.contains("already running"), "body: {body}");
+        drop(held);
+
+        let invalid = SPORTS.replace("@Group = \"Sports\"", "@Group =");
+        let (status, _) = call_test(&setup, test_body(&invalid, "sports", "demo")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "sports", "demo")).await;
+        assert_eq!(status, StatusCode::OK, "the guard is free after an error: {body}");
     }
 }

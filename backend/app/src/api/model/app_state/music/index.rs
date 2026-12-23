@@ -364,6 +364,7 @@ impl AppState {
             let lookups = MusicLookups { deezer: &deezer, facts: &facts };
             let mut index =
                 MusicIndex::build_with_lookups(&entries, &scan_dirs, &ignored_articles, lookups, &overrides);
+            index.set_partial(!catalog_complete);
             if let Err(err) = index.page_out_track_tags(&index_dir) {
                 error!("Music track tags stay in memory, their file could not be written: {err}");
             }
@@ -521,6 +522,7 @@ impl AppState {
         // way for a waiting job, which continues where this stopped.
         let index = self.music_index.load();
         let artists: Vec<String> = index.artists().iter().map(|artist| artist.name.to_string()).collect();
+        let drop_gone = !index.is_partial();
         drop(index);
         let music_index = Arc::clone(&self.music_index);
         let app_config = self.app_config.clone();
@@ -529,7 +531,7 @@ impl AppState {
                 || music_index.deezer_job_requested()
                 || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.deezer.similar_artists)
         };
-        service.run_relations(&deezer_config, artists, now_secs, &interrupted).await;
+        service.run_relations(&deezer_config, artists, now_secs, drop_gone, &interrupted).await;
         false
     }
 

@@ -397,8 +397,8 @@ Artist info, similar songs and top songs use the lookups of `metadata_update.dee
 [Metadata Update](./metadata-update.md)). They read stored data only and return only artists and songs that are in the
 library and visible for the user:
 
-* `getArtistInfo` and `getArtistInfo2` answer the similar artists (`count`, default 20) and the MusicBrainz id of the
-  file tags. `includeNotPresent` has no effect. There is no biography.
+* `getArtistInfo` and `getArtistInfo2` answer the similar artists (`count`, default 20) and the MusicBrainz id from the
+  file tags or the MusicBrainz lookup. `includeNotPresent` has no effect. There is no biography.
 * `getSimilarSongs` and `getSimilarSongs2` take an artist, album or song id and mix random songs of the artist and its
   similar artists. When these are too few, songs of the same genre follow. Without the lookup only the artist and the
   genre count, so an artist radio works in every library.

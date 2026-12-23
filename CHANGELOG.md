@@ -8,6 +8,12 @@
   without the provider credentials. The secret comes from an env reference or a file and stays
   masked in the API. Lists of a signed input never publish the raw provider URL, and a signing
   failure answers `503` instead of an unsigned URL.
+- **Mapping test runs in the Web UI.** The mappings page gains a test run panel that previews the edited
+  mapping text on the stored playlist of a chosen input, without saving and without asking a provider.
+  The result lists the changed fields with old and new values, added channels, matched rules, and
+  diagnostics, and marks itself outdated once the text changes. Only one run at a time is allowed; the
+  server inspects at most 20000 channels or about 5 seconds and never returns stream addresses or resolved
+  environment values.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged

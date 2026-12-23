@@ -56,9 +56,9 @@ pub(super) fn is_unknown_album(album: &str) -> bool {
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case(UNKNOWN_ALBUM)
 }
 
-/// A search term without the double quotes that delimit it in the
-/// advanced Deezer query syntax.
-pub(super) fn query_term(value: &str) -> String { value.replace('"', " ").trim().to_string() }
+/// A search term without the characters that end or escape a quoted
+/// term in the Deezer and `MusicBrainz` query syntax.
+pub(super) fn query_term(value: &str) -> String { value.replace(['"', '\\'], " ").trim().to_string() }
 
 /// Folds text for Deezer matching: diacritics fold to ASCII,
 /// case folds, punctuation is removed, and space runs collapse.

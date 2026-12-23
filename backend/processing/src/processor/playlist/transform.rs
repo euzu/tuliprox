@@ -433,14 +433,15 @@ pub(crate) fn exec_rename(pli: &mut PlaylistItem, rename: Option<&Vec<ConfigRena
     changed_fields
 }
 
-pub(crate) struct ChannelMappingOutcome {
+/// The result of running one compiled mapping on one channel.
+pub struct ChannelMappingOutcome {
     /// `None` only when a Rhai script overwrote the reserved `item` variable. The item cannot be
     /// recovered in that case, so the channel is discarded instead of reappearing unmodified.
-    pub(crate) channel: Option<PlaylistItem>,
-    pub(crate) virtual_items: Vec<PlaylistItem>,
-    pub(crate) matched_rules: usize,
-    pub(crate) changed_fields: HashSet<String>,
-    pub(crate) diagnostics: Vec<String>,
+    pub channel: Option<PlaylistItem>,
+    pub virtual_items: Vec<PlaylistItem>,
+    pub matched_rules: usize,
+    pub changed_fields: HashSet<String>,
+    pub diagnostics: Vec<String>,
 }
 
 pub(crate) const MAPPING_DIAGNOSTIC_LIMIT: usize = 10;
@@ -476,7 +477,11 @@ impl MappingStageOutcome {
     }
 }
 
-pub(crate) fn map_channel(mut channel: PlaylistItem, mapping: &CompiledMapping) -> ChannelMappingOutcome {
+/// Runs one compiled mapping on one channel and reports the matched rules,
+/// the changed fields, the added virtual channels, and the diagnostics.
+/// This is the entry point the live pipeline and the mapping test preview
+/// share, so a preview always shows the behaviour a save would publish.
+pub fn map_channel(mut channel: PlaylistItem, mapping: &CompiledMapping) -> ChannelMappingOutcome {
     let mut matched_rules = 0;
     let mut virtual_items = vec![];
     let mut changed_fields = HashSet::new();

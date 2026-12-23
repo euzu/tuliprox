@@ -78,12 +78,13 @@ pub(super) struct StaleRecords<T> {
 
 /// Compares the file with the library. `library` names every key that may keep
 /// its record; a key with a value is looked up unless its record is younger
-/// than `max_age`. Records of other keys are dropped.
+/// than `max_age`. Records of other keys are dropped with `drop_gone`.
 pub(super) fn take_stale<V: LookupRecord, T>(
     path: &Path,
     mut library: BTreeMap<String, Option<T>>,
     now_secs: i64,
     max_age: i64,
+    drop_gone: bool,
 ) -> io::Result<StaleRecords<T>> {
     let mut tree = open_for_update::<V>(path)?;
     let mut gone = Vec::new();
@@ -91,7 +92,9 @@ pub(super) fn take_stale<V: LookupRecord, T>(
     for record in query.iter() {
         let (key, value) = record?;
         if !library.contains_key(&key) {
-            gone.push(key);
+            if drop_gone {
+                gone.push(key);
+            }
         } else if now_secs.saturating_sub(value.updated_at()) < max_age {
             library.remove(&key);
         }

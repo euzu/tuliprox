@@ -381,6 +381,7 @@ pub(super) fn build_index(
         artist_search: search_strings.artists,
         built_at_ms: 0,
         ignored_articles: ignored_articles.to_string(),
+        partial: false,
     }
 }
 

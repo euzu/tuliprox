@@ -213,7 +213,7 @@ the media files stay untouched. The MusicBrainz artist id is filled as well, for
 keeps its id, its ratings and its play counts.
 
 The job runs after a library scan, behind the Deezer job. MusicBrainz allows one request per second, and an album needs
-one or two, so 1000 incomplete albums take about half an hour. Every album is stored when it is finished: a restart or a
+one or two, so 1000 incomplete albums take about half an hour. Finished albums are stored in steps of 20: a restart or a
 new scan continues with the albums that are missing. The artist and the title must match after folding case, diacritics
 and punctuation. Only artist and album names leave the server. HTTP 429 and 5xx answers stop the run until the next one.
 
