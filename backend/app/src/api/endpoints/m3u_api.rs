@@ -12,7 +12,7 @@ use crate::{
             resource_redirect_or_proxy, separate_number_and_remainder, should_allow_exhausted_shared_reconnect,
             stream_response_with_provider_handle, try_option_bad_request, try_result_bad_request, try_result_not_found,
             try_unwrap_body, tv_channel_id_for, tv_entry_head_response, tv_stream_response_guarded, PlaybackSource,
-            RedirectParams, StreamPlaybackOutcome,
+            RedirectParams, RedirectSigningItem, StreamPlaybackOutcome,
         },
         endpoints::{
             hls_api::{
@@ -811,6 +811,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         stream_ext: effective_stream_ext,
         req_context: context,
         action_path: "", // TODO is there timeshift or something like that ?
+        client_ip: &fingerprint.client_ip,
         provider_allocation_id,
     };
 
@@ -1754,8 +1755,21 @@ async fn m3u_api_resource(
                 let redirect_url = crate::api::api_utils::resolve_redirect_location(input.as_deref(), &url);
                 match redirect_url {
                     Ok(redirect_url) => {
-                        resource_redirect_or_proxy(&app_state, redirect_url.as_ref(), &req_headers, input.as_deref())
-                            .await
+                        let item = RedirectSigningItem {
+                            input_name: &m3u_item.input_name,
+                            provider_id: m3u_item.get_provider_id(),
+                            virtual_id: m3u_item.virtual_id.get(),
+                            username: &user.username,
+                            client_ip: &fingerprint.client_ip,
+                        };
+                        resource_redirect_or_proxy(
+                            &app_state,
+                            redirect_url.as_ref(),
+                            &req_headers,
+                            input.as_deref(),
+                            Some(item),
+                        )
+                        .await
                     }
                     Err(err) => {
                         error!("Failed to resolve redirect url: {}", sanitize_sensitive_info(&err.to_string()));

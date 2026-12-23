@@ -425,6 +425,7 @@ fn rendered_get_series_json_contains_no_seasons_or_episodes() {
         sampled_container_extensions: Arc::default(),
         default_container_extensions: Arc::default(),
         replace_rating: false,
+        signed_inputs: Arc::default(),
     };
 
     let doc = item.to_document(&options);

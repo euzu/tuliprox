@@ -36,6 +36,7 @@ impl StreamProperties {
         item_url: &str,
         sampled_extension: Option<&Arc<str>>,
         configured_extension: Option<&Arc<str>>,
+        input_name: &Arc<str>,
     ) -> XtreamInfoDocument {
         match self {
             StreamProperties::Live(_live) => {
@@ -43,7 +44,8 @@ impl StreamProperties {
                 XtreamInfoDocument::Empty(XtreamEmptyDoc {})
             }
             StreamProperties::Video(video) => {
-                let mut document = self.video_to_info_document(options, video, item_type, virtual_id, category_id);
+                let mut document =
+                    self.video_to_info_document(options, video, item_type, virtual_id, category_id, input_name);
                 // `StreamProperties` carries no URL, so the provider value is normalized and a blank one
                 // is filled here, where the item URL, sampled extension and configured default are known.
                 // Without this, a movie served from cached provider details publishes an empty or
@@ -65,6 +67,7 @@ impl StreamProperties {
                 virtual_id,
                 category_id,
                 configured_extension,
+                input_name,
             )),
             StreamProperties::Episode(_episode) => {
                 // Episode streams don't expose info documents through the Xtream API.

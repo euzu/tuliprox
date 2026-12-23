@@ -128,11 +128,19 @@ fn get_xtream_item_stream_url(
         )
     });
     let container_extension = item.get_container_extension();
-    match base_url {
+    // A signed input always comes back to Tuliprox, whose stream endpoint issues the signed
+    // redirect; the lineup never publishes the raw provider URL for it.
+    let signed = cfg.signed_input_names().contains(&item.input_name);
+    let signed_base_url = (base_url.is_none() && signed)
+        .then(|| cfg.get_user_server_info(credentials).map(|info| info.get_base_url()))
+        .flatten();
+    let effective_base_url =
+        base_url.map(std::borrow::Cow::Borrowed).or_else(|| signed_base_url.map(std::borrow::Cow::Owned));
+    match effective_base_url {
         None => item.url.clone(),
         Some(url) => get_xtream_url(
             cluster,
-            url,
+            url.as_ref(),
             &credentials.username,
             &credentials.password,
             item.virtual_id.get(),

@@ -133,6 +133,7 @@ pub struct XtreamSeriesEpisodeInfoData {
 }
 
 impl StreamProperties {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn series_to_info_document(
         &self,
         options: &XtreamMappingOptions,
@@ -141,6 +142,7 @@ impl StreamProperties {
         virtual_id: VirtualId,
         category_id: u32,
         configured_extension: Option<&Arc<str>>,
+        input_name: &Arc<str>,
     ) -> XtreamSeriesInfoDoc {
         let replaced_rating = options.replaced_rating(series.effective_rating);
         XtreamSeriesInfoDoc {
@@ -186,7 +188,14 @@ impl StreamProperties {
                 category_ids: vec![category_id],
             },
             episodes: if let Some(episodes) = series.details.as_ref().and_then(|d| d.episodes.as_ref()) {
-                self.series_episodes_to_info_document(options, item_type, virtual_id, episodes, configured_extension)
+                self.series_episodes_to_info_document(
+                    options,
+                    item_type,
+                    virtual_id,
+                    episodes,
+                    configured_extension,
+                    input_name,
+                )
             } else {
                 IndexMap::new()
             },
@@ -268,6 +277,7 @@ impl StreamProperties {
         virtual_id: VirtualId,
         episodes: &[SeriesStreamDetailEpisodeProperties],
         configured_extension: Option<&Arc<str>>,
+        input_name: &Arc<str>,
     ) -> IndexMap<String, Vec<XtreamSeriesEpisodeInfoDoc>> {
         let empty_str = "".intern();
         let mut map: IndexMap<u32, Vec<XtreamSeriesEpisodeInfoDoc>> = IndexMap::new();
@@ -309,7 +319,9 @@ impl StreamProperties {
                 custom_sid: ep.custom_sid.as_ref().map(Arc::clone),
                 added: Arc::clone(&ep.added),
                 season: ep.season,
-                direct_source: if options.flags.contains(XtreamMappingFlags::SkipSeriesDirectSource) {
+                direct_source: if options.flags.contains(XtreamMappingFlags::SkipSeriesDirectSource)
+                    || options.is_signed_input(input_name)
+                {
                     Arc::clone(&empty_str)
                 } else {
                     Arc::clone(&ep.direct_source)

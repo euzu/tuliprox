@@ -895,6 +895,23 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_sensitive_info_masks_bare_token_and_signature_values() {
+        let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = SanitizationSettingGuard::set(true);
+        let secret_value = ["abc123", "def456"].concat();
+        for input in [
+            format!("redirect token={secret_value} status=302"),
+            format!("redirect signature={secret_value} status=302"),
+            format!("redirect sig={secret_value} status=302"),
+            "signed https://cdn.example/live/1.m3u8?expires=1893456000&md5=Zm9vYmFy".to_string(),
+        ] {
+            let output = sanitize_sensitive_info(&input);
+            assert!(!output.contains(&secret_value), "secret value leaked: {output}");
+            assert!(!output.contains("Zm9vYmFy"), "md5 value leaked: {output}");
+        }
+    }
+
+    #[test]
     fn sanitize_sensitive_info_preserves_diagnostics_around_multiple_urls() {
         let _serial = SANITIZATION_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = SanitizationSettingGuard::set(true);

@@ -13,10 +13,11 @@ use shared::{
         ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup,
         InputFetchMethod, InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
         MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy, RadioFormat,
-        RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, TvChannelDto,
-        TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto,
-        TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
+        RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto, RedirectSigningDto, RedirectSigningScheme,
+        RedirectSigningSubject, StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference,
+        StalkerInputConfigDto, StalkerMagPreset, TvChannelDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto,
+        TvResolution, TvScheduleItemDto, TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto,
+        TvScheduleStartSimple, TvSlate,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -85,6 +86,93 @@ pub struct ConfigInputOptions {
     pub pool_strategy: ProviderPoolStrategy,
     /// Overrides the global `shared_burst_secs` for shared streams of this input.
     pub shared_burst_secs: Option<u64>,
+    /// Signed redirects to an operator origin or CDN for this input.
+    pub redirect_signing: Option<RedirectSigningConfig>,
+}
+
+/// Resolved signed-redirect configuration of one input. The secret holds the resolved value and
+/// stays out of `Debug` output.
+#[derive(Clone)]
+pub struct RedirectSigningConfig {
+    pub scheme: RedirectSigningScheme,
+    pub secret: String,
+    pub ttl_secs: u64,
+    pub token_param: String,
+    pub expires_param: String,
+    pub signature_param: String,
+    pub template: Option<String>,
+    pub aud: Option<String>,
+    pub iss: Option<String>,
+    pub subject: RedirectSigningSubject,
+    pub bind_client_ip: bool,
+}
+
+impl fmt::Debug for RedirectSigningConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedirectSigningConfig")
+            .field("scheme", &self.scheme)
+            .field("secret", &if self.secret.is_empty() { "" } else { "[redacted]" })
+            .field("ttl_secs", &self.ttl_secs)
+            .field("token_param", &self.token_param)
+            .field("expires_param", &self.expires_param)
+            .field("signature_param", &self.signature_param)
+            .field("template", &self.template)
+            .field("aud", &self.aud)
+            .field("iss", &self.iss)
+            .field("subject", &self.subject)
+            .field("bind_client_ip", &self.bind_client_ip)
+            .finish()
+    }
+}
+
+/// Resolves the configured secret value: an `${env:VAR}` reference through the environment, an
+/// existing file path through the file content, anything else as a literal value. An unresolved
+/// reference or an unreadable file resolves to an empty secret, which fails closed at signing time.
+fn resolve_signing_secret(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if shared::model::is_env_reference(raw) {
+        let resolved = crate::utils::resolve_env_var(raw);
+        return if shared::model::is_env_reference(&resolved) { String::new() } else { resolved };
+    }
+    let path = PathBuf::from(raw);
+    if path.is_file() {
+        return std::fs::read_to_string(&path).map_or_else(|_| String::new(), |content| content.trim().to_string());
+    }
+    crate::utils::resolve_env_var(raw)
+}
+
+impl From<&RedirectSigningDto> for RedirectSigningConfig {
+    fn from(dto: &RedirectSigningDto) -> Self {
+        let name = |value: &Option<String>, default: &str| {
+            value.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_string()
+        };
+        let token_param = name(&dto.token_param, "token");
+        let expires_param = name(&dto.expires_param, "expires");
+        let default_signature = if dto.scheme == RedirectSigningScheme::SecureLink { "md5" } else { "sig" };
+        let signature_param = name(&dto.signature_param, default_signature);
+        Self {
+            scheme: dto.scheme,
+            secret: resolve_signing_secret(&dto.secret),
+            ttl_secs: dto
+                .ttl_secs
+                .clamp(shared::model::MIN_REDIRECT_SIGNING_TTL_SECS, shared::model::MAX_REDIRECT_SIGNING_TTL_SECS),
+            token_param,
+            expires_param,
+            signature_param,
+            template: dto.template.clone().filter(|v| !v.trim().is_empty()),
+            aud: dto.aud.clone().filter(|v| !v.trim().is_empty()),
+            iss: dto.iss.clone().filter(|v| !v.trim().is_empty()),
+            subject: dto.subject,
+            bind_client_ip: dto.bind_client_ip,
+        }
+    }
+}
+
+impl From<RedirectSigningDto> for RedirectSigningConfig {
+    fn from(dto: RedirectSigningDto) -> Self { Self::from(&dto) }
 }
 
 macros::from_impl!(ConfigInputOptions);
@@ -138,6 +226,7 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             container_extension_sampling: dto.container_extension_sampling,
             pool_strategy: dto.pool_strategy,
             shared_burst_secs: dto.shared_burst_secs,
+            redirect_signing: dto.redirect_signing.as_ref().map(RedirectSigningConfig::from),
         }
     }
 }
@@ -178,6 +267,13 @@ impl MediaServerInputConfig {
 }
 
 impl ConfigInput {
+    /// Signed-redirect configuration of this input, when configured. Aliases carry the options of
+    /// their input, so they answer with the same configuration.
+    #[inline]
+    pub fn redirect_signing(&self) -> Option<&RedirectSigningConfig> {
+        self.options.as_ref()?.redirect_signing.as_ref()
+    }
+
     /// Configured `options.default_container_extension`, when the input publishes one.
     ///
     /// The value is applied while a playlist document is built and never stored, so it stays the

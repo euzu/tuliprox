@@ -546,6 +546,23 @@ impl AppConfig {
         None
     }
 
+    /// Names of inputs and their aliases that sign redirects. An item carries the name of the
+    /// account that fetched it, and an alias inherits the signing of its input, so both names
+    /// are keys of the set.
+    pub fn signed_input_names(&self) -> Arc<HashSet<Arc<str>>> {
+        let sources = self.sources.load();
+        let mut names: HashSet<Arc<str>> = HashSet::new();
+        for input in &sources.inputs {
+            if input.redirect_signing().is_some() {
+                names.insert(Arc::clone(&input.name));
+                for alias in input.aliases.iter().flatten() {
+                    names.insert(Arc::clone(&alias.name));
+                }
+            }
+        }
+        Arc::new(names)
+    }
+
     pub fn get_input_by_id(&self, input_id: u16) -> Option<Arc<ConfigInput>> {
         let sources = self.sources.load();
         for input in &sources.inputs {

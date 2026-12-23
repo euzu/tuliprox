@@ -119,6 +119,18 @@ const LABEL_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS: &str = "LABEL.CONTAINER_EXTE
 const LABEL_CONTAINER_EXTENSION_SAMPLING_MIN_INTERVAL: &str = "LABEL.CONTAINER_EXTENSION_SAMPLING_MIN_INTERVAL";
 const LABEL_CONTAINER_EXTENSION_SAMPLING_STOP_AFTER_REFUSALS: &str =
     "LABEL.CONTAINER_EXTENSION_SAMPLING_STOP_AFTER_REFUSALS";
+const LABEL_REDIRECT_SIGNING: &str = "LABEL.REDIRECT_SIGNING";
+const LABEL_REDIRECT_SIGNING_SCHEME: &str = "LABEL.REDIRECT_SIGNING_SCHEME";
+const LABEL_REDIRECT_SIGNING_SECRET: &str = "LABEL.REDIRECT_SIGNING_SECRET";
+const LABEL_REDIRECT_SIGNING_TTL_SECS: &str = "LABEL.REDIRECT_SIGNING_TTL_SECS";
+const LABEL_REDIRECT_SIGNING_TOKEN_PARAM: &str = "LABEL.REDIRECT_SIGNING_TOKEN_PARAM";
+const LABEL_REDIRECT_SIGNING_EXPIRES_PARAM: &str = "LABEL.REDIRECT_SIGNING_EXPIRES_PARAM";
+const LABEL_REDIRECT_SIGNING_SIGNATURE_PARAM: &str = "LABEL.REDIRECT_SIGNING_SIGNATURE_PARAM";
+const LABEL_REDIRECT_SIGNING_TEMPLATE: &str = "LABEL.REDIRECT_SIGNING_TEMPLATE";
+const LABEL_REDIRECT_SIGNING_AUD: &str = "LABEL.REDIRECT_SIGNING_AUD";
+const LABEL_REDIRECT_SIGNING_ISS: &str = "LABEL.REDIRECT_SIGNING_ISS";
+const LABEL_REDIRECT_SIGNING_SUBJECT: &str = "LABEL.REDIRECT_SIGNING_SUBJECT";
+const LABEL_REDIRECT_SIGNING_BIND_CLIENT_IP: &str = "LABEL.REDIRECT_SIGNING_BIND_CLIENT_IP";
 const LABEL_RESOLVE_VOD: &str = "LABEL.RESOLVE_VOD";
 const LABEL_RESOLVE_SERIES: &str = "LABEL.RESOLVE_SERIES";
 const LABEL_METADATA: &str = "LABEL.METADATA";
@@ -427,6 +439,7 @@ generate_form_reducer!(
       DefaultContainerExtension => default_container_extension: Option<String>,
       ContainerExtensionSampling => container_extension_sampling: shared::model::ContainerExtensionSamplingDto,
       SharedBurstSecs => shared_burst_secs: Option<u64>,
+      RedirectSigning => redirect_signing: Option<shared::model::RedirectSigningDto>,
     }
 );
 
@@ -1748,6 +1761,27 @@ mod tests {
         assert!(state.modified());
         let applied = state.form.clone();
         assert_eq!(applied.update_quality, updated);
+    }
+
+    #[test]
+    fn redirect_signing_reducer_keeps_the_loaded_block_when_other_fields_change() {
+        let signing = shared::model::RedirectSigningDto {
+            scheme: shared::model::RedirectSigningScheme::SecureLink,
+            secret: "${env:TULIPROX_SIGNING_SECRET}".to_string(),
+            ttl_secs: 300,
+            bind_client_ip: true,
+            ..Default::default()
+        };
+        let loaded =
+            ConfigInputOptionsDto { redirect_signing: Some(signing.clone()), ..ConfigInputOptionsDto::default() };
+        let state = Rc::new(ConfigInputOptionsDtoFormState { form: ConfigInputOptionsDto::default(), modified: false })
+            .reduce(ConfigInputOptionsFormAction::SetAll(loaded.clone()));
+        assert_eq!(state.form.redirect_signing, Some(signing.clone()));
+        assert!(!state.modified());
+
+        let state = state.reduce(ConfigInputOptionsFormAction::SkipLive(true));
+        assert_eq!(state.form.redirect_signing, Some(signing));
+        assert!(state.modified());
     }
 
     #[test]

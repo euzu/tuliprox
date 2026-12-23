@@ -1,7 +1,7 @@
 use super::playlist_webplayer;
 use crate::{
     api::{
-        api_utils::{resource_input_match, resource_proxy_response_with_selection},
+        api_utils::{resource_input_match, resource_proxy_response_with_selection, RedirectSigningItem},
         endpoints::api_playlist_utils::STALKER_RESOURCE_SCHEME,
         model::AppState,
     },
@@ -240,7 +240,19 @@ async fn stalker_resource_response(
             if validate_public_playable_url(&url).await.is_err() {
                 return axum::http::StatusCode::BAD_GATEWAY.into_response();
             }
-            axum::response::Redirect::temporary(url.as_str()).into_response()
+            // A preview has no proxy user or proven client IP; the stream identity still binds
+            // the token to this channel, and a signing failure fails closed.
+            let item = RedirectSigningItem {
+                input_name: &input.name,
+                provider_id: Some(provider_id),
+                virtual_id: provider_id,
+                username: "",
+                client_ip: "",
+            };
+            match item.sign(&input, url.as_str()) {
+                Ok(signed_url) => axum::response::Redirect::temporary(&signed_url).into_response(),
+                Err(status) => status.into_response(),
+            }
         }
         Ok(None) => axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(err) => {

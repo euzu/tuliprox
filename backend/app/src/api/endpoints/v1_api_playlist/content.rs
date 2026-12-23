@@ -110,6 +110,7 @@ pub(super) async fn playlist_series_info(
                         &target,
                         &virtual_id,
                         XtreamCluster::Series,
+                        "",
                     )
                     .await
                     .into_response();

@@ -53,6 +53,10 @@ pub struct XtreamMappingOptions {
     /// Publish the stored effective rating as `rating` and half of it as `rating_5based`
     /// (`metadata_update.imdb.replace_rating`). Off by default: the Xtream responses stay as they are.
     pub replace_rating: bool,
+    /// Names of inputs and their aliases that sign redirects. Their items publish no
+    /// `direct_source`: the viewer always comes back to Tuliprox, whose stream endpoint issues
+    /// the signed redirect.
+    pub signed_inputs: Arc<std::collections::HashSet<Arc<str>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +81,10 @@ impl XtreamMappingOptions {
 
     #[inline]
     pub fn is_reverse(&self, item_type: PlaylistItemType) -> bool { self.reverse_item_types.is_set(item_type) }
+
+    /// Whether the input that owns an item signs redirects.
+    #[inline]
+    pub fn is_signed_input(&self, input_name: &Arc<str>) -> bool { self.signed_inputs.contains(input_name) }
 
     /// The rating to publish instead of the stored provider rating.
     ///
@@ -543,6 +551,7 @@ impl PlaylistEntry for XtreamPlaylistItem {
                     &self.url,
                     options.sampled_container_extension(&self.input_name, self.provider_id),
                     options.default_container_extension(&self.input_name),
+                    &self.input_name,
                 )
             })
         } else {

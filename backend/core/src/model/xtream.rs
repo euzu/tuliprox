@@ -97,6 +97,7 @@ pub fn xtream_mapping_option_from_target_options(
         default_container_extensions: default_container_extensions(app_config),
         // Read per request, so a config change applies to the next response.
         replace_rating: app_config.config.load().replace_xtream_rating(),
+        signed_inputs: app_config.signed_input_names(),
     })
 }
 

@@ -134,6 +134,231 @@ impl ContainerExtensionSamplingDto {
     }
 }
 
+pub const DEFAULT_REDIRECT_SIGNING_TTL_SECS: u64 = 120;
+pub const MIN_REDIRECT_SIGNING_TTL_SECS: u64 = 10;
+pub const MAX_REDIRECT_SIGNING_TTL_SECS: u64 = 86_400;
+
+const fn default_redirect_signing_ttl_secs() -> u64 { DEFAULT_REDIRECT_SIGNING_TTL_SECS }
+
+fn is_default_redirect_signing_ttl_secs(value: &u64) -> bool { *value == DEFAULT_REDIRECT_SIGNING_TTL_SECS }
+
+fn is_blank_string(value: &str) -> bool { value.chars().all(char::is_whitespace) }
+
+/// Scheme of a signed redirect to an operator origin or CDN.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    strum_macros::Display,
+    strum_macros::EnumString,
+    strum_macros::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RedirectSigningScheme {
+    /// JSON Web Token with HS256.
+    #[default]
+    Jwt,
+    /// nginx `secure_link` compatible MD5 signature.
+    SecureLink,
+    /// HMAC-SHA256 over the request path and expiry.
+    HmacSha256,
+}
+
+impl RedirectSigningScheme {
+    pub fn is_jwt(self) -> bool { matches!(self, Self::Jwt) }
+
+    pub fn is_default(value: &RedirectSigningScheme) -> bool { *value == Self::Jwt }
+}
+
+/// Value written into the JWT `sub` claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectSigningSubject {
+    /// Stable opaque HMAC-SHA256 of the user name, hex encoded.
+    #[default]
+    Opaque,
+    /// The plain user name.
+    Username,
+}
+
+impl RedirectSigningSubject {
+    pub fn is_opaque(value: &RedirectSigningSubject) -> bool { matches!(value, Self::Opaque) }
+}
+
+/// Whether the whole option equals an `${env:VAR}` reference, which holds no secret itself.
+pub fn is_env_reference(value: &str) -> bool {
+    let Some(inner) = value.trim().strip_prefix("${env:").and_then(|rest| rest.strip_suffix('}')) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.bytes().next().is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && inner.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn valid_param_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'&' | b'=' | b'?' | b'#' | b'%'))
+}
+
+const REDIRECT_TEMPLATE_PLACEHOLDERS: [&str; 9] =
+    ["url", "path", "stream_id", "stream", "token", "signature", "expires", "sub", "remote_addr"];
+
+/// Signed redirect configuration of one input.
+///
+/// The secret is written as an `${env:VAR}` reference or as the path of a file that holds the
+/// secret. A literal value loads as well, but the API masks it wherever other secrets are masked.
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RedirectSigningDto {
+    #[serde(default, skip_serializing_if = "RedirectSigningScheme::is_default")]
+    pub scheme: RedirectSigningScheme,
+    #[serde(default, skip_serializing_if = "is_blank_string")]
+    pub secret: String,
+    #[serde(
+        default = "default_redirect_signing_ttl_secs",
+        skip_serializing_if = "is_default_redirect_signing_ttl_secs"
+    )]
+    pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    #[serde(default, skip_serializing_if = "RedirectSigningSubject::is_opaque")]
+    pub subject: RedirectSigningSubject,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bind_client_ip: bool,
+}
+
+impl std::fmt::Debug for RedirectSigningDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedirectSigningDto")
+            .field("scheme", &self.scheme)
+            .field("secret", &if self.secret.trim().is_empty() { "" } else { "[redacted]" })
+            .field("ttl_secs", &self.ttl_secs)
+            .field("token_param", &self.token_param)
+            .field("expires_param", &self.expires_param)
+            .field("signature_param", &self.signature_param)
+            .field("template", &self.template)
+            .field("aud", &self.aud)
+            .field("iss", &self.iss)
+            .field("subject", &self.subject)
+            .field("bind_client_ip", &self.bind_client_ip)
+            .finish()
+    }
+}
+
+impl Default for RedirectSigningDto {
+    fn default() -> Self {
+        Self {
+            scheme: RedirectSigningScheme::Jwt,
+            secret: String::new(),
+            ttl_secs: DEFAULT_REDIRECT_SIGNING_TTL_SECS,
+            token_param: None,
+            expires_param: None,
+            signature_param: None,
+            template: None,
+            aud: None,
+            iss: None,
+            subject: RedirectSigningSubject::Opaque,
+            bind_client_ip: false,
+        }
+    }
+}
+
+impl RedirectSigningDto {
+    /// `true` when the block holds nothing but defaults, so it is omitted from the document.
+    pub fn is_disabled(&self) -> bool { *self == Self::default() }
+
+    pub fn clean(&mut self) { *self = Self::default(); }
+
+    /// Replace a literal secret with the redaction mask. An `${env:VAR}` reference stays visible.
+    pub fn redact_secret(&mut self) {
+        if !self.secret.trim().is_empty() && !is_env_reference(&self.secret) {
+            self.secret = crate::model::REDACTED_SECRET.to_string();
+        }
+    }
+
+    /// Put back the stored secret when the client returned the mask unchanged.
+    pub fn restore_secret(&mut self, stored: &str) {
+        if self.secret.trim() == crate::model::REDACTED_SECRET {
+            self.secret = stored.to_string();
+        }
+    }
+
+    pub fn secret_is_redacted(&self) -> bool { self.secret.trim() == crate::model::REDACTED_SECRET }
+
+    fn validate(&mut self) -> Result<(), TuliproxError> {
+        if is_blank_string(&self.secret) {
+            return Err(TuliproxError::ConfigInput(
+                "options.redirect_signing.secret must not be empty; use an ${env:VAR} reference or a secret file path"
+                    .to_string(),
+            ));
+        }
+        self.ttl_secs = self.ttl_secs.clamp(MIN_REDIRECT_SIGNING_TTL_SECS, MAX_REDIRECT_SIGNING_TTL_SECS);
+        for (field, value) in [
+            ("token_param", &self.token_param),
+            ("expires_param", &self.expires_param),
+            ("signature_param", &self.signature_param),
+        ] {
+            if let Some(name) = value {
+                if !valid_param_name(name.trim()) {
+                    return Err(TuliproxError::ConfigInput(format!(
+                        "options.redirect_signing.{field} '{name}' is not a valid query parameter name"
+                    )));
+                }
+            }
+        }
+        if !self.scheme.is_jwt() && (self.aud.is_some() || self.iss.is_some()) {
+            return Err(TuliproxError::ConfigInput(
+                "options.redirect_signing.aud and iss only apply to the jwt scheme".to_string(),
+            ));
+        }
+        if let Some(template) = &self.template {
+            if is_blank_string(template) {
+                return Err(TuliproxError::ConfigInput(
+                    "options.redirect_signing.template must not be empty".to_string(),
+                ));
+            }
+            let required = if self.scheme.is_jwt() { "{token}" } else { "{signature}" };
+            if !template.contains(required) {
+                return Err(TuliproxError::ConfigInput(format!(
+                    "options.redirect_signing.template must contain the {required} placeholder"
+                )));
+            }
+            let mut rest = template.as_str();
+            while let Some(open) = rest.find('{') {
+                let Some(close) = rest[open + 1..].find('}') else {
+                    return Err(TuliproxError::ConfigInput(
+                        "options.redirect_signing.template has an unclosed placeholder".to_string(),
+                    ));
+                };
+                let name = &rest[open + 1..open + 1 + close];
+                if !REDIRECT_TEMPLATE_PLACEHOLDERS.contains(&name) {
+                    return Err(TuliproxError::ConfigInput(format!(
+                        "options.redirect_signing.template uses unknown placeholder {{{name}}}"
+                    )));
+                }
+                rest = &rest[open + 1 + close + 1..];
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How a multi-account input picks the next account for a new stream.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +455,9 @@ pub struct ConfigInputOptionsDto {
     /// `reverse_proxy.stream.shared_burst_secs` for shared streams of this input; unset uses the global value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_burst_secs: Option<u64>,
+    /// Signed redirects to an operator origin or CDN for this input. Aliases inherit the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_signing: Option<RedirectSigningDto>,
 }
 
 impl Default for ConfigInputOptionsDto {
@@ -265,6 +493,7 @@ impl Default for ConfigInputOptionsDto {
             default_container_extension: None,
             container_extension_sampling: ContainerExtensionSamplingDto::default(),
             shared_burst_secs: None,
+            redirect_signing: None,
         }
     }
 }
@@ -299,6 +528,7 @@ impl ConfigInputOptionsDto {
             && self.default_container_extension.as_ref().is_none_or(|s| s.trim().is_empty())
             && self.container_extension_sampling.is_disabled()
             && self.shared_burst_secs.is_none()
+            && self.redirect_signing.is_none()
     }
 
     pub fn clean(&mut self) {
@@ -331,6 +561,7 @@ impl ConfigInputOptionsDto {
         self.default_container_extension = None;
         self.container_extension_sampling.clean();
         self.shared_burst_secs = None;
+        self.redirect_signing = None;
     }
 }
 
@@ -351,6 +582,9 @@ impl Prepare for ConfigInputOptionsDto {
             self.t_probe_filter = Some(get_filter(raw_filter, templates)?);
         }
         self.container_extension_sampling.validate()?;
+        if let Some(signing) = self.redirect_signing.as_mut() {
+            signing.validate()?;
+        }
         if let Some(raw_extension) = self.default_container_extension.as_deref() {
             if raw_extension.trim().is_empty() {
                 self.default_container_extension = None;
@@ -378,5 +612,91 @@ mod pool_strategy_tests {
         assert!(options.is_empty());
         options.pool_strategy = ProviderPoolStrategy::EarliestExpiryFirst;
         assert!(!options.is_empty());
+    }
+
+    #[test]
+    fn redirect_signing_defaults_to_absent_and_serializes_without_default_fields() {
+        let mut options = ConfigInputOptionsDto::default();
+        assert!(options.is_empty());
+        options.redirect_signing =
+            Some(RedirectSigningDto { secret: "s3cr3t-value".to_string(), ..Default::default() });
+        assert!(!options.is_empty());
+
+        let serialized = serde_json::to_string(&options).expect("serializes");
+        assert!(!serialized.contains("ttl_secs"), "default ttl stays out: {serialized}");
+        assert!(!serialized.contains("scheme"), "default scheme stays out: {serialized}");
+        assert!(serialized.contains("redirect_signing"), "{serialized}");
+
+        let restored: ConfigInputOptionsDto = serde_json::from_str(&serialized).expect("parses");
+        assert_eq!(restored, options);
+    }
+
+    #[test]
+    fn redirect_signing_debug_never_shows_the_secret() {
+        let dto = RedirectSigningDto { secret: "s3cr3t-value".to_string(), ..Default::default() };
+        let rendered = format!("{dto:?}");
+        assert!(!rendered.contains("s3cr3t-value"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+    }
+
+    #[test]
+    fn redirect_signing_prepare_clamps_ttl_and_rejects_missing_secret() {
+        let mut dto = RedirectSigningDto { secret: "s3cr3t-value".to_string(), ttl_secs: 5, ..Default::default() };
+        dto.validate().expect("valid");
+        assert_eq!(dto.ttl_secs, MIN_REDIRECT_SIGNING_TTL_SECS);
+
+        let mut dto =
+            RedirectSigningDto { secret: "s3cr3t-value".to_string(), ttl_secs: 999_999, ..Default::default() };
+        dto.validate().expect("valid");
+        assert_eq!(dto.ttl_secs, MAX_REDIRECT_SIGNING_TTL_SECS);
+
+        let mut dto = RedirectSigningDto::default();
+        let err = dto.validate().expect_err("missing secret must fail");
+        assert!(err.to_string().contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn redirect_signing_prepare_rejects_bad_template_and_params() {
+        let mut dto = RedirectSigningDto {
+            secret: "s3cr3t-value".to_string(),
+            template: Some("https://cdn.example{path}".to_string()),
+            ..Default::default()
+        };
+        assert!(dto.validate().is_err(), "jwt template without token placeholder must fail");
+
+        let mut dto = RedirectSigningDto {
+            secret: "s3cr3t-value".to_string(),
+            template: Some("https://cdn.example/{token}/{bogus}".to_string()),
+            ..Default::default()
+        };
+        assert!(dto.validate().is_err(), "unknown placeholder must fail");
+
+        let mut dto = RedirectSigningDto {
+            secret: "s3cr3t-value".to_string(),
+            token_param: Some("a&b".to_string()),
+            ..Default::default()
+        };
+        assert!(dto.validate().is_err(), "invalid parameter name must fail");
+
+        let mut dto = RedirectSigningDto {
+            scheme: RedirectSigningScheme::SecureLink,
+            secret: "s3cr3t-value".to_string(),
+            aud: Some("api".to_string()),
+            ..Default::default()
+        };
+        assert!(dto.validate().is_err(), "aud outside jwt must fail");
+    }
+
+    #[test]
+    fn redirect_signing_secret_redaction_keeps_env_references() {
+        let mut dto = RedirectSigningDto { secret: "s3cr3t-value".to_string(), ..Default::default() };
+        dto.redact_secret();
+        assert!(dto.secret_is_redacted());
+        dto.restore_secret("s3cr3t-value");
+        assert_eq!(dto.secret, "s3cr3t-value");
+
+        let mut dto = RedirectSigningDto { secret: "${env:TULIPROX_SIGNING_SECRET}".to_string(), ..Default::default() };
+        dto.redact_secret();
+        assert_eq!(dto.secret, "${env:TULIPROX_SIGNING_SECRET}");
     }
 }

@@ -1621,6 +1621,7 @@ mod provider_info_tests {
             sampled_container_extensions: Arc::default(),
             default_container_extensions: Arc::default(),
             replace_rating: false,
+            signed_inputs: Arc::default(),
         }
     }
 

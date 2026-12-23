@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
+  (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
+  scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback
+  without the provider credentials. The secret comes from an env reference or a file and stays
+  masked in the API. Lists of a signed input never publish the raw provider URL, and a signing
+  failure answers `503` instead of an unsigned URL.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** shows the error of a mapping file at once.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since

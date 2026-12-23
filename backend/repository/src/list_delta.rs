@@ -108,6 +108,7 @@ fn list_scope(
         sampled_container_extensions,
         default_container_extensions,
         replace_rating,
+        signed_inputs,
     } = options;
     let mut hasher = blake3::Hasher::new();
     for text in [RELEASE, target, cluster.as_str(), username, password, base_url] {
@@ -126,6 +127,14 @@ fn list_scope(
         ]);
     }
 
+    // Turning signing on changes the delivered lists, so a delta base from before the change
+    // must not match: the signed names are part of the scope.
+    let mut signed: Vec<_> = signed_inputs.iter().collect();
+    signed.sort_unstable();
+    hasher.update(&(signed.len() as u64).to_le_bytes());
+    for input in signed {
+        feed(&mut hasher, input.as_bytes());
+    }
     let mut defaults: Vec<_> = default_container_extensions.iter().collect();
     defaults.sort_unstable();
     hasher.update(&(defaults.len() as u64).to_le_bytes());
@@ -187,6 +196,7 @@ fn plain_options() -> XtreamMappingOptions {
         sampled_container_extensions: Arc::default(),
         default_container_extensions: Arc::default(),
         replace_rating: false,
+        signed_inputs: Arc::default(),
     }
 }
 

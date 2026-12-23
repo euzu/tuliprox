@@ -5194,6 +5194,7 @@ dependencies = [
  "fastrand 2.5.0",
  "futures",
  "hex",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",

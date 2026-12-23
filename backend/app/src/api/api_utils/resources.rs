@@ -2,7 +2,8 @@ use super::{
     force_stream_response, get_headers_from_request, get_hls_playback_ttl_secs, is_hop_by_hop_response_header,
     media_server_image_error_status, open_media_server_image_resource, redirect,
     resource_limiter::acquire_resource_host_permit, serve_file, try_unwrap_body, ForceStreamRequestContext,
-    HeaderFilter, ResourceFetchPolicy, StreamResponseMode, RESOURCE_ATTEMPT_TIMEOUT, RESOURCE_REDIRECT_LIMIT,
+    HeaderFilter, RedirectSigningItem, ResourceFetchPolicy, StreamResponseMode, RESOURCE_ATTEMPT_TIMEOUT,
+    RESOURCE_REDIRECT_LIMIT,
 };
 use crate::{
     api::model::{tee_stream, AppState, StreamDetails, StreamError, UserSession},
@@ -505,11 +506,14 @@ async fn cached_resource_response(app_state: &Arc<AppState>, cache_key: &str) ->
     )
 }
 
-pub async fn resource_redirect_or_proxy(
+/// `signing` names the item for signed redirects. Only a redirect to a server of the input itself is
+/// signed: a logo often lies on a public image host, which must not receive a valid token.
+pub(crate) async fn resource_redirect_or_proxy(
     app_state: &Arc<AppState>,
     resource_url: &str,
     req_headers: &HeaderMap,
     input: Option<&ConfigInput>,
+    signing: Option<RedirectSigningItem<'_>>,
 ) -> axum::response::Response {
     let Some(resource_url) = shared::model::persisted_resource_url(resource_url) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -533,6 +537,14 @@ pub async fn resource_redirect_or_proxy(
         return StatusCode::BAD_REQUEST.into_response();
     };
     if classify_resource_destination(host).await == ResourceDestination::Public {
+        if let (Some(item), Some(input)) = (signing, input) {
+            if resource_input_match(input, &url).is_some() {
+                return match item.sign_without_template(input, resource_url) {
+                    Ok(signed_url) => redirect(&signed_url).into_response(),
+                    Err(status) => status.into_response(),
+                };
+            }
+        }
         redirect(resource_url).into_response()
     } else {
         resource_proxy_response(app_state, resource_url, req_headers, input).await

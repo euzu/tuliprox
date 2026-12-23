@@ -16,6 +16,7 @@ mod provider_urls;
 mod resource_proxy;
 mod serialization;
 mod session_identity;
+mod signing;
 mod stalker;
 mod stream_responses;
 mod support;
