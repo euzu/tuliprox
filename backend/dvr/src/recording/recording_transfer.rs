@@ -79,8 +79,8 @@ use self::{
     },
     control::{
         continue_after_pause, current_download_control, handle_download_control,
-        handle_download_control_without_writer, preemption_reason_for, recording_deadline_instant,
-        should_exit_worker_after_preempt,
+        handle_download_control_without_writer, next_download_control, preemption_reason_for,
+        recording_deadline_instant, should_exit_worker_after_preempt,
     },
     http::{download_file, recording_execution_download},
     notifications::{

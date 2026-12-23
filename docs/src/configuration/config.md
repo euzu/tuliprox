@@ -787,8 +787,9 @@ schedules:
   `epg_sources` restricts the download to the named guides; without it every EPG source is
   downloaded, including sources with an own URL. The `targets` list narrows the run to those
   targets, like with `PlaylistUpdate`. A scheduled download runs even when `cache_duration`
-  would still reuse the stored guide, and a failed download keeps the last guide. The aliases
-  `epg_update` and `epg` are accepted.
+  would still reuse the stored guide, and a failed download keeps the last guide. A guide that is
+  not named but was never stored is downloaded too, because the target would lose it otherwise.
+  The aliases `epg_update` and `epg` are accepted.
 * **`LibraryScan`**: Initiates a scan of the local media library.
   *Note: This requires the `library` configuration to be enabled.*
 * **`GeoIpUpdate`**: Downloads the latest MaxMind/Geo-IP database and rebuilds

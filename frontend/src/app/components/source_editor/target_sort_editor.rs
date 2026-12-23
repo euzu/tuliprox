@@ -123,8 +123,7 @@ pub fn saved_rule(
     } else {
         match original {
             Some(rule) if rule.target == target => rule.field,
-            Some(_) if target == SortTarget::Group => ItemField::Group,
-            Some(rule) => rule.field,
+            Some(rule) => field_after_target_change(rule.field, target),
             None => draft_field,
         }
     };
@@ -879,6 +878,21 @@ mod tests {
         );
         assert_eq!(switched.field, ItemField::Group);
         assert_eq!(switched.sequence, Some(vec!["^DE".to_string()]));
+
+        // The dialog shows the title for the new channel rule; the group would give every channel the same key.
+        let group = rule(SortTarget::Group, ItemField::Group, None);
+        let to_channel = saved_rule(
+            Some(&group),
+            SortTarget::Channel,
+            ItemField::Title,
+            false,
+            SortOrder::Asc,
+            false,
+            group.filter.clone(),
+            &[],
+            false,
+        );
+        assert_eq!(to_channel.field, ItemField::Title);
 
         let retouched = saved_rule(
             Some(&original),

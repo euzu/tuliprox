@@ -569,6 +569,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_error_of_the_api_proxy_file_does_not_show_a_resolved_token() {
+        std::env::set_var("TULIPROX_TF_SECRET_C", "shared-user-token");
+        let user = |name: &str| {
+            format!("      - username: {name}\n        password: pw\n        token: '${{env:TULIPROX_TF_SECRET_C}}'\n        server: default\n")
+        };
+        let head = API_PROXY_USING_KEEP.split("      - username").next().expect("server part");
+        let api_proxy = format!("{head}{}{}", user("alice"), user("bob"));
+        let setup = setup(&[("a.yml", KEEP_GROUP)], EMPTY_SOURCES, EMPTY_MAPPING, Some(&api_proxy), false);
+        let (status, body) = call(
+            setup.router.clone(),
+            Method::PUT,
+            "/config/template-files/a.yml",
+            Some(save_body(KEEP_ONLY, &hash_of_text(KEEP_GROUP))),
+        )
+        .await;
+        std::env::remove_var("TULIPROX_TF_SECRET_C");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("Non unique user token"), "body: {body}");
+        assert!(!body.contains("shared-user-token"), "secret leaked in body: {body}");
+    }
+
+    #[tokio::test]
     async fn env_references_are_never_resolved_in_answers_or_on_disk() {
         std::env::set_var("TULIPROX_TF_SECRET_A", "topsecret-value-a");
         let with_env = KEEP_GROUP.replace("value: 'Sports'", "value: '${env:TULIPROX_TF_SECRET_A}'");

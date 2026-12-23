@@ -1,5 +1,6 @@
 use super::highlight::{tokens, TokenKind};
-use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent};
+use wasm_bindgen::{closure::Closure, JsCast};
+use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent, ResizeObserver};
 use yew::{
     component, html, use_effect_with, use_mut_ref, use_node_ref, use_state_eq, Callback, Html, NodeRef, Properties,
     TargetCast,
@@ -9,6 +10,8 @@ use yew::{
 /// scrolling within a step renders nothing.
 const WINDOW_STEP: usize = 40;
 const WINDOW_LINES: usize = 240;
+/// Steps of the window that are above and below the visible lines.
+const WINDOW_SPARE_STEPS: usize = 3;
 
 /// Asks the editor to place the cursor at a line and column; `seq` tells repeated asks apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,11 +145,21 @@ fn focus_line(textarea: &HtmlTextAreaElement, text: &str, target: CursorTarget) 
 /// The first line of the coloured window for the line at the top of the view.
 const fn window_start(top_line: usize) -> usize { (top_line / WINDOW_STEP).saturating_sub(1) * WINDOW_STEP }
 
-/// The coloured window: its first line and the height of the lines above it.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// The number of lines in the coloured window for a view with `visible` lines.
+fn window_lines(visible: usize) -> usize {
+    ((visible.div_ceil(WINDOW_STEP) + WINDOW_SPARE_STEPS) * WINDOW_STEP).max(WINDOW_LINES)
+}
+
+/// The coloured window: its lines and the height of the text above it.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ColorWindow {
     first: usize,
+    lines: usize,
     offset: f64,
+}
+
+impl Default for ColorWindow {
+    fn default() -> Self { Self { first: 0, lines: WINDOW_LINES, offset: 0.0 } }
 }
 
 /// Moves the coloured text along with the textarea and returns the window to render.
@@ -161,11 +174,12 @@ fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize) -
         .and_then(|value| value.trim_end_matches("px").parse::<f64>().ok())
         .unwrap_or_default();
     let line_height = (f64::from(textarea.scroll_height()) - 2.0 * padding) / lines.max(1) as f64;
-    if textarea.scroll_top() <= 0 || line_height <= 0.0 {
+    if line_height <= 0.0 {
         return ColorWindow::default();
     }
-    let first = window_start((f64::from(textarea.scroll_top()) / line_height) as usize);
-    ColorWindow { first, offset: first as f64 * line_height }
+    let first = window_start((f64::from(textarea.scroll_top().max(0)) / line_height) as usize);
+    let visible = (f64::from(textarea.client_height()) / line_height) as usize;
+    ColorWindow { first, lines: window_lines(visible), offset: first as f64 * line_height }
 }
 
 fn colored_line(line: &str) -> Html {
@@ -286,6 +300,35 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
         });
     }
 
+    // A new size can bring another font size and with it other line heights.
+    {
+        let textarea_ref = textarea_ref.clone();
+        let colors_ref = colors_ref.clone();
+        let window = window.clone();
+        use_effect_with(lines, move |&lines| {
+            let textarea = textarea_ref.cast::<HtmlTextAreaElement>();
+            let update = {
+                let textarea = textarea.clone();
+                move || {
+                    if let Some(textarea) = &textarea {
+                        window.set(sync_colors(textarea, &colors_ref, lines));
+                    }
+                }
+            };
+            let callback = Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(move |_, _| update());
+            let observer = ResizeObserver::new(callback.as_ref().unchecked_ref()).ok();
+            if let (Some(observer), Some(textarea)) = (&observer, &textarea) {
+                observer.observe(textarea);
+            }
+            move || {
+                if let Some(observer) = observer {
+                    observer.disconnect();
+                }
+                drop(callback);
+            }
+        });
+    }
+
     let handle_scroll = {
         let textarea_ref = textarea_ref.clone();
         let colors_ref = colors_ref.clone();
@@ -321,7 +364,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
             <div class="tp__mappings-editor__code">
             <pre class="tp__mappings-editor__colors" ref={colors_ref} aria-hidden="true">
                 <div style={format!("height:{}px", window.offset)}></div>
-                { for props.value.split('\n').skip(window.first).take(WINDOW_LINES).map(colored_line) }
+                { for props.value.split('\n').skip(window.first).take(window.lines).map(colored_line) }
             </pre>
             <textarea
                 class="tp__mappings-editor__textarea"
@@ -345,7 +388,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
 mod tests {
     use super::{
         byte_offset_for_line_column, byte_offset_for_utf16, gutter_parts, insert_indent, line_count, selection_offset,
-        window_start, WINDOW_STEP,
+        window_lines, window_start, WINDOW_LINES, WINDOW_STEP,
     };
 
     #[test]
@@ -354,6 +397,16 @@ mod tests {
         assert_eq!(window_start(WINDOW_STEP * 2 - 1), 0);
         assert_eq!(window_start(WINDOW_STEP * 2), WINDOW_STEP);
         assert_eq!(window_start(1_000), 960);
+    }
+
+    #[test]
+    fn the_coloured_window_reaches_the_end_of_a_tall_view() {
+        assert_eq!(window_lines(0), WINDOW_LINES);
+        for visible in [40, 161, 300, 1_000] {
+            for top in [0, 79, 80, 999] {
+                assert!(window_start(top) + window_lines(visible) > top + visible, "{visible} {top}");
+            }
+        }
     }
 
     #[test]

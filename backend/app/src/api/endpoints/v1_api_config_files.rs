@@ -419,6 +419,7 @@ async fn run_validation(
         let mut redaction_texts = related_texts(&sources_path, &template_path);
         if kind == ConfigFileKind::Template {
             redaction_texts.extend(file_texts_at(&mapping_path));
+            redaction_texts.extend(std::fs::read_to_string(&api_proxy_path));
         }
         redaction_texts.extend(previous_text.clone());
         redaction_texts.extend(files.iter().map(|(_, _, text)| text.clone()));
@@ -554,6 +555,7 @@ async fn reload_or_rollback(input: ReloadRollback<'_>) -> Result<(), String> {
             texts.extend(related_texts(&ctx.sources_path, &ctx.template_path));
             if kind == ConfigFileKind::Template {
                 texts.extend(file_texts_at(&ctx.mapping_path));
+                texts.extend(std::fs::read_to_string(&ctx.api_proxy_path));
             }
             texts.extend(String::from_utf8(current_bytes.to_vec()));
             let message = redact_env_values(&err.to_string(), &texts);

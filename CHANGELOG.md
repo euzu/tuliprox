@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
+  middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and
   operators are coloured while typing, in the colours of the chosen theme.
 - **Tidier Web UI pages.** The Playlist EPG page shows its targets on a phone, marks the chosen one and gives the guide
@@ -16,6 +18,8 @@
   Filters and sequence entries are checked live, and untouched values save exactly as they were loaded.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
+- Fixed: a cancel right after a failed recording download is no longer ignored until the next retry, and checking a
+  template file no longer shows user tokens from environment variables in its error text.
 - **Named EPG sources.** A guide that several inputs use is defined once in `epg_sources` of `source.yml` and linked by
   name; priority and logo override stay with each input. The Source Editor shows it as an EPG block that is connected to
   the inputs. Existing sources with an own URL keep working. See
