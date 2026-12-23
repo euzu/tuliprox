@@ -31,39 +31,6 @@
   box-sizing: border-box;
   overflow: hidden;
 
-  &__header {
-    display: flex;
-    flex-flow: row wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: var(--gap-default);
-    width: 100%;
-    box-sizing: border-box;
-
-    &-left {
-      display: flex;
-      flex-flow: column;
-      gap: var(--gap-micro);
-
-      p {
-        margin: 0;
-        font-size: var(--font-size-sm);
-        color: var(--modest-text-color);
-      }
-    }
-
-    &-tools {
-      display: flex;
-      flex-flow: row wrap;
-      align-items: center;
-      gap: var(--gap-default);
-
-      .tp__target-select {
-        min-width: 14rem;
-      }
-    }
-  }
-
   &__body {
     display: flex;
     flex-flow: column;

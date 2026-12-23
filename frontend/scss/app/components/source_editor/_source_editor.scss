@@ -8,17 +8,8 @@
    width: 100%;
    height: 100%;
    gap: var(--gap-default);
+   padding-top: var(--padding-default);
    font-size: var(--font-size-norm);
-
-   &__header {
-      position: relative;
-      display: flex;
-      flex-flow: row nowrap;
-      box-sizing: border-box;
-      width: 100%;
-      gap: var(--gap-default);
-      font-size: var(--font-size-norm);
-   }
 
    &__content {
       position: relative;

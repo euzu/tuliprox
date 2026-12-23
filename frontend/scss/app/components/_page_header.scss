@@ -1,0 +1,44 @@
+@use '../../size';
+
+.tp__page-header {
+  display: flex;
+  flex: 0 0 auto;
+  flex-flow: row wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap-default) var(--gap-large);
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--page-header-height);
+
+  &__text {
+    min-width: 0;
+
+    h1,
+    p {
+      margin: 0;
+    }
+
+    p {
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+    }
+  }
+
+  &__actions {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--gap-default);
+    min-width: 0;
+
+    @media (max-width: size.$mobile-breakpoint) {
+      flex: 1 1 auto;
+
+      .tp__search {
+        flex: 1 1 100%;
+      }
+    }
+  }
+}

@@ -5,7 +5,7 @@ use crate::{
                 ensure_recording_available, epg_programme_to_prefill, target_name_for_id, EpgProgrammePrefillInput,
                 PaddingBounds, RecordingForm,
             },
-            use_plugin_ui, Breadcrumbs, EpgSourceSelector, IconButton, NoContent, PluginSlot, Search, SplitPane,
+            use_plugin_ui, EpgSourceSelector, IconButton, NoContent, PageHeader, PluginSlot, Search, SplitPane,
         },
         context::{ConfigContext, PlaylistContext},
     },
@@ -230,7 +230,6 @@ pub fn EpgView() -> Html {
     let playlist_revision = use_context::<PlaylistContext>().and_then(|ctx| ctx.revision);
     let dialog = use_context::<DialogService>().expect("Dialog service not found");
     let translate = use_translation();
-    let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.PLAYLIST_EPG")]));
     let grid_model = use_state(|| None::<ModelRef>);
     let container_ref = use_node_ref();
     let channels_ref = use_node_ref();
@@ -1349,10 +1348,9 @@ pub fn EpgView() -> Html {
 
     html! {
         <div class="tp__epg tp__list-view">
-            <div class="tp__list-view__title-row">
-                <Breadcrumbs items={&*breadcrumbs}/>
+            <PageHeader title={translate.t("LABEL.PLAYLIST_EPG")}>
                 <Search onsearch={handle_search}/>
-            </div>
+            </PageHeader>
             <EpgSourceSelector on_select={handle_select_source} hide_title=true
                 selected={(*selected_epg_source).clone()} />
             { if stale_target {

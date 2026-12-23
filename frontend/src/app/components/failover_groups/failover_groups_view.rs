@@ -14,7 +14,7 @@ use crate::{
     app::{
         components::{
             job_rejected_message, select::Select, selection_first, Chip, ConfirmDialog, DropDownOption, FieldLabel,
-            LoadingIndicator, NoContent, SplitPane, TabItem, TabSet, TextButton,
+            LoadingIndicator, NoContent, PageHeader, SplitPane, TabItem, TabSet, TextButton,
         },
         context::FailoverGroupsNavigation,
     },
@@ -1034,15 +1034,14 @@ pub fn FailoverGroupsView() -> Html {
 
     html! {
         <div class="tp__failover-groups">
-            <div class="tp__failover-groups__header">
-                <h2>{ translate.t("LABEL.FAILOVER_GROUPS") }</h2>
+            <PageHeader title={translate.t("LABEL.FAILOVER_GROUPS")}>
                 if !names.is_empty() {
                     <div class="tp__failover-groups__target">
                         <FieldLabel label={translate.t("LABEL.TARGET")} field_id="FAILOVER_GROUP_TARGET.TARGET"/>
                         <Select name="failover_group_target" multi_select={false} on_select={on_target_select} options={options}/>
                     </div>
                 }
-            </div>
+            </PageHeader>
             if let Some(error) = load_error {
                 <p class="tp__failover-groups__banner tp__failover-groups__banner--error" role="alert">
                     { format!("{}: {error}", translate.t("MESSAGES.FAILOVER_GROUPS_FILE_ERROR")) }

@@ -7,7 +7,8 @@
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
   of icons only, and keep the buttons in view while the fields scroll. Scrollbars follow the theme everywhere.
   Blocks of the source editor are neutral cards with a narrow colour marker, wide enough for longer names, and the
-  tiles at the side take less room.
+  tiles at the side take less room. Every page starts with the same head: the title on one side, its actions on the
+  other.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

@@ -3,16 +3,13 @@
 .tp__streams {
   display: flex;
   flex-flow: column;
+  gap: var(--gap-default);
+  padding-top: var(--padding-default);
   flex: 1 1 auto;
   min-height: 0;
   box-sizing: border-box;
   width: 100%;
   overflow: hidden;
-
-  &__header {
-    display: flex;
-    flex-flow: row nowrap;
-  }
 
   &__body {
     display: flex;

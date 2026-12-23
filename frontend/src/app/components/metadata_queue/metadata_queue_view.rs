@@ -12,8 +12,8 @@ use super::format::{
 };
 use crate::{
     app::components::{
-        define_table_columns, input::Input, selection_first_owned, Breadcrumbs, BulkActionBar, DropDownIconButton,
-        DropDownOption, DropDownSelection, FieldLabel, KpiCard, LoadingIndicator, PagedTable, RegexSelectField,
+        define_table_columns, input::Input, selection_first_owned, BulkActionBar, DropDownIconButton, DropDownOption,
+        DropDownSelection, FieldLabel, KpiCard, LoadingIndicator, PageHeader, PagedTable, RegexSelectField,
         RegexSelectValue, Select, Selection, SelectionPageCheckbox, SelectionRowCheckbox, TableDefinition, TextButton,
         ToggleSwitch,
     },
@@ -694,7 +694,7 @@ pub fn MetadataQueueView() -> Html {
         })
     };
 
-    let breadcrumbs = Rc::new(vec![translate.t("LABEL.METADATA_QUEUE")]);
+    let title = translate.t("LABEL.METADATA_QUEUE");
 
     let retry_now = {
         let reload_now = reload_now.clone();
@@ -705,7 +705,7 @@ pub fn MetadataQueueView() -> Html {
         if shows_load_error(*fetch_failed, false) {
             return html! {
                 <div class="tp__metadata-queue">
-                    <Breadcrumbs items={breadcrumbs} />
+                    <PageHeader title={title} />
                     <div class="tp__metadata-queue__note" role="alert">
                         <span>{ translate.t("LABEL.METADATA_QUEUE_LOAD_FAILED") }</span>
                         { " " }
@@ -717,7 +717,7 @@ pub fn MetadataQueueView() -> Html {
         }
         return html! {
             <div class="tp__metadata-queue">
-                <Breadcrumbs items={breadcrumbs} />
+                <PageHeader title={title} />
                 <LoadingIndicator loading={true} />
             </div>
         };
@@ -930,15 +930,14 @@ pub fn MetadataQueueView() -> Html {
 
     html! {
         <div class="tp__metadata-queue">
-            <div class="tp__list-view__title-row">
-                <Breadcrumbs items={breadcrumbs} />
+            <PageHeader title={title}>
                 if actions_visible(can_write) {
                     <DropDownIconButton name="queue_pause_menu" icon="Pause"
                         aria_label={Some(translate.t("LABEL.METADATA_QUEUE_PAUSE_MENU"))}
                         options={pause_options.clone()}
                         disabled_ids={Some(pause_disabled_ids.clone())} on_select={on_bulk_pause.clone()} />
                 }
-            </div>
+            </PageHeader>
             { stats_header(&stats, &translate) }
             <div class="tp__metadata-queue__filters">
                 <Input name="metadata_queue_input_filter" label={Some(translate.t("LABEL.INPUT"))}

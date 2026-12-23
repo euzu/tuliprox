@@ -1,6 +1,6 @@
 use crate::{
     app::components::{
-        userlist::user_table::UserTable, DropDownOption, Search, TextButton, UserlistContext, UserlistPage,
+        userlist::user_table::UserTable, DropDownOption, PageHeader, Search, TextButton, UserlistContext, UserlistPage,
     },
     hooks::use_service_context,
     html_if,
@@ -49,9 +49,7 @@ pub fn UserlistList() -> Html {
 
     html! {
       <div class="tp__userlist-list tp__list-list">
-        <div class="tp__userlist-list__header tp__list-list__header">
-          <h1>{ translate.t("LABEL.USERS")}</h1>
-          <div class="tp__userlist-list__header-toolbar">
+        <PageHeader title={translate.t("LABEL.USERS")}>
               <Search min_length={1} onsearch={handle_search} options={search_fields.clone()}/>
               { html_if!(services.auth.has_permission(Permission::UserWrite), {
                   <TextButton class="primary" name="new_userlist"
@@ -59,8 +57,7 @@ pub fn UserlistList() -> Html {
                     title={ translate.t("LABEL.NEW_USER")}
                     onclick={handle_create}></TextButton>
               })}
-          </div>
-        </div>
+        </PageHeader>
         <div class="tp__userlist-list__body tp__list-list__body">
            { userlist_body }
         </div>

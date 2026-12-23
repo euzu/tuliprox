@@ -6,7 +6,7 @@
 use super::recording_rule_form::RecordingRuleForm;
 use crate::{
     app::{
-        components::{text_button::TextButton, NoContent, Table, TableDefinition, ToggleSwitch},
+        components::{text_button::TextButton, NoContent, PageHeader, Table, TableDefinition, ToggleSwitch},
         ConfigContext,
     },
     hooks::use_service_context,
@@ -505,9 +505,8 @@ pub fn recording_rules_view(props: &RecordingRulesViewProps) -> Html {
             <div class="tp__recording-rules-view tp__list-view">
                 <div class="tp__recording-rules-view__body tp__list-view__body">
                     <div class="tp__recording-rules tp__list-list">
-                        <div class="tp__recording-rules__header tp__list-list__header">
-                            <h1>{ translate.t("LABEL.RECORDING_RULES") }</h1>
-                        </div>
+                        <PageHeader title={translate.t("LABEL.RECORDING_RULES")}>
+                        </PageHeader>
                         <div class="tp__recording-rules__body tp__list-list__body">
                             <NoContent text={translate.t("LABEL.RECORDING_DISABLED_HINT")} />
                         </div>
@@ -521,10 +520,9 @@ pub fn recording_rules_view(props: &RecordingRulesViewProps) -> Html {
         <div class="tp__recording-rules-view tp__list-view">
             <div class="tp__recording-rules-view__body tp__list-view__body">
                 <div class="tp__recording-rules tp__list-list">
-                    <div class="tp__recording-rules__header tp__list-list__header">
-                        <h1>{ translate.t("LABEL.RECORDING_RULES") }</h1>
+                    <PageHeader title={translate.t("LABEL.RECORDING_RULES")}>
                         <TextButton name="rule_create" icon="" title={format!("+ {}", translate.t("LABEL.RECORDING_RULES"))} onclick={on_create_click} />
-                    </div>
+                    </PageHeader>
                     <div class="tp__recording-rules__body tp__list-list__body">
                         { form }
                         if is_empty {

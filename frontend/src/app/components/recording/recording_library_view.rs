@@ -8,7 +8,8 @@
 use crate::{
     app::{
         components::{
-            IconButton, LoadingIndicator, NoContent, RadioButtonGroup, Table, TableDefinition, TaskStatusBadge,
+            IconButton, LoadingIndicator, NoContent, PageHeader, RadioButtonGroup, Table, TableDefinition,
+            TaskStatusBadge,
         },
         ConfigContext,
     },
@@ -631,9 +632,8 @@ pub fn recording_library_view(props: &RecordingLibraryViewProps) -> Html {
             <div class="tp__recording-view tp__list-view">
                 <div class="tp__recording-view__body tp__list-view__body">
                     <div class="tp__recording-list tp__list-list">
-                        <div class="tp__recording-list__header tp__list-list__header">
-                            <h1>{translate.t("LABEL.RECORDING_LIBRARY")}</h1>
-                        </div>
+                        <PageHeader title={translate.t("LABEL.RECORDING_LIBRARY")}>
+                        </PageHeader>
                         <div class="tp__recording-list__body tp__list-list__body">
                             <NoContent text={translate.t("LABEL.RECORDING_UNAVAILABLE")} hint={translate.t("LABEL.RECORDING_DISABLED_HINT")} />
                         </div>
@@ -647,10 +647,9 @@ pub fn recording_library_view(props: &RecordingLibraryViewProps) -> Html {
         <div class="tp__recording-view tp__list-view">
             <div class="tp__recording-view__body tp__list-view__body">
                 <div class="tp__recording-list tp__list-list">
-                    <div class="tp__recording-list__header tp__list-list__header">
-                        <h1>{translate.t("LABEL.RECORDING_LIBRARY")}</h1>
+                    <PageHeader title={translate.t("LABEL.RECORDING_LIBRARY")}>
                         <RadioButtonGroup options={filter_options} selected={selected_filter} on_select={on_filter} />
-                    </div>
+                    </PageHeader>
                     <div class="tp__recording-list__status">
                         <span class="tp__recording-list__quota">
                             { format!("{}: {}", translate.t("LABEL.RECORDING_QUOTA_PRIVATE"),

@@ -1,8 +1,8 @@
 use super::stream_display::is_background_transfer_stream;
 use crate::{
     app::components::{
-        use_metrics_history, Card, CollapsePanel, MetricsHistory, PlaylistProgressStatusCard, PluginMetricCards,
-        Sparkline, SparklineFormat, SparklineSeries, StatusCard, StatusContext, StreamsView,
+        use_metrics_history, Card, CollapsePanel, MetricsHistory, PageHeader, PlaylistProgressStatusCard,
+        PluginMetricCards, Sparkline, SparklineFormat, SparklineSeries, StatusCard, StatusContext, StreamsView,
     },
     i18n::use_translation,
     utils::format_uptime,
@@ -229,9 +229,7 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
 
         html! {
           <div class="tp__stats">
-            <div class="tp__stats__header">
-             <h1>{ translate.t("LABEL.STATS")}</h1>
-            </div>
+            <PageHeader title={translate.t("LABEL.STATS")} />
             <div class="tp__stats__body">
                 { render_system_stats(cache) }
                 <div class="tp__stats__body-group tp__stats__body-group-provider">

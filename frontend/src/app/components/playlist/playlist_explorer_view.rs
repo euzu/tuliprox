@@ -8,7 +8,7 @@ use crate::{
             },
             playlist::playlist_explorer::PlaylistExplorer,
             recording::target_name_for_id,
-            Breadcrumbs, ErrorBoundary, MusicTab, PlaylistSourceSelector, TabItem, TabSet,
+            ErrorBoundary, MusicTab, PageHeader, PlaylistSourceSelector, TabItem, TabSet,
         },
         context::{ConfigContext, PlaylistExplorerContext},
     },
@@ -110,7 +110,6 @@ pub fn AdminMusicView(props: &AdminMusicViewProps) -> Html {
 #[component]
 pub fn PlaylistExplorerView() -> Html {
     let translate = use_translation();
-    let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.EXPLORER")]));
     let playlist = use_state(|| None::<Rc<UiPlaylistCategories>>);
     let playlist_req = use_state(|| None::<PlaylistRequest>);
     let error = use_state(|| None::<String>);
@@ -182,10 +181,7 @@ pub fn PlaylistExplorerView() -> Html {
     html! {
         <ContextProvider<PlaylistExplorerContext> context={context}>
           <div class="tp__playlist-explorer-view tp__list-view">
-            <Breadcrumbs items={&*breadcrumbs}/>
-            <div class="tp__playlist-explorer-view__header">
-                <h1>{ translate.t("LABEL.EXPLORER") }</h1>
-            </div>
+            <PageHeader title={translate.t("LABEL.EXPLORER")} />
             <div class="tp__playlist-explorer-view__body tp__list-view__body">
                 <div class={"tp__panel"}>
                     <PlaylistSourceSelector hide_title=true />

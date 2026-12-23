@@ -3,6 +3,8 @@
 .tp__stats {
   display: flex;
   flex-flow: column;
+  gap: var(--gap-default);
+  padding-top: var(--padding-default);
   flex: 1 1 auto;
   box-sizing: border-box;
   width: 100%;

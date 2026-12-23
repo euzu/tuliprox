@@ -7,21 +7,8 @@
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
-  padding: var(--padding-default);
+  padding: var(--padding-default) 0;
   color: var(--text-color);
-
-  &__header {
-    display: flex;
-    flex-flow: row wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--gap-default);
-
-    h2 {
-      margin: 0;
-      font-size: var(--font-size-xl);
-    }
-  }
 
   &__target {
     display: flex;

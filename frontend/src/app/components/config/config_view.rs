@@ -15,8 +15,8 @@ use crate::{
                 ReverseProxyConfigView, SchedulesConfigView, SubsonicConfigView, WebUiConfigView,
             },
             input::Input,
-            plugin_available, plugin_id_of_tab, use_plugin_ui, validate_credentials, Card, NoSubmitForm, TabItem,
-            TabSet, TextButton,
+            plugin_available, plugin_id_of_tab, use_plugin_ui, validate_credentials, Card, NoSubmitForm, PageHeader,
+            TabItem, TabSet, TextButton,
         },
         ConfigContext,
     },
@@ -545,16 +545,13 @@ pub fn ConfigView() -> Html {
                     </div>
            })}
 
-            <div class="tp__config-view__header">
-                <h1>{ translate.t(LABEL_CONFIG) } </h1>
-                <div class="tp__config-view__header-tools">
+            <PageHeader title={translate.t(LABEL_CONFIG)}>
                 {html_if!(services_ctx.auth.has_permission(Permission::SystemWrite) && geo_ip_enabled, {
                     <TextButton class="tertiary" name={ACTION_UPDATE_GEO_IP}
                         icon="Refresh"
                         title={ translate.t(LABEL_UPDATE_GEOIP)}
                         onclick={handle_update_content.clone()}></TextButton>
                 })}
-                </div>
                { html_if!(!setup_mode && can_edit_config, {
                    <TextButton name="config_edit"
                         class={ if *edit_mode { "secondary" } else { "primary" }}
@@ -562,8 +559,7 @@ pub fn ConfigView() -> Html {
                         title={ if *edit_mode { translate.t(LABEL_EDIT) } else { translate.t(LABEL_VIEW) }}
                         onclick={handle_config_edit}></TextButton>
                })}
-
-            </div>
+            </PageHeader>
             <div class="tp__config-view__body">
             <Card>
                 { html_if!(setup_mode, {

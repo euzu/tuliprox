@@ -7,9 +7,9 @@ use crate::{
             rename_link,
             source_editor::layout::{layout, plugin_tile_origin},
             sync_epg_connections, target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block,
-            BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PluginTileKind,
-            PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar, SubsonicApiHint,
-            TargetMediaKind, TextButton, BLOCK_HEIGHT, BLOCK_WIDTH, TOAST_IPTV_AUTO_UNLINKED,
+            BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PageHeader,
+            PluginTileKind, PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar,
+            SubsonicApiHint, TargetMediaKind, TextButton, BLOCK_HEIGHT, BLOCK_WIDTH, TOAST_IPTV_AUTO_UNLINKED,
             TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
         },
         ConfigContext, PlaylistContext,
@@ -2550,24 +2550,12 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
     html! {
         <ContextProvider<SourceEditorContext> context={editor_context}>
         <div class={classes!("tp__source-editor", if *is_mobile { "mobile" } else { "" })}>
-            <div class="tp__source-editor__header tp__config-view__header">
-                <h1>{ translate.t(LABEL_SOURCE_EDITOR) } </h1>
-                <div class="tp__config-view__header-tools">
-                </div>
-                {
-                    if props.show_save_button && services.auth.has_permission(Permission::SourceWrite) {
-                        html! {
-                            <TextButton name="sources_save"
-                                class={ "secondary" }
-                                icon={ "Save" }
-                                title={ translate.t(LABEL_SAVE) }
-                                onclick={handle_confirm_save.clone()}></TextButton>
-                        }
-                    } else {
-                        html! {}
-                    }
+            <PageHeader title={translate.t(LABEL_SOURCE_EDITOR)}>
+                if props.show_save_button && services.auth.has_permission(Permission::SourceWrite) {
+                    <TextButton name="sources_save" class="secondary" icon="Save"
+                        title={translate.t(LABEL_SAVE)} onclick={handle_confirm_save.clone()} />
                 }
-            </div>
+            </PageHeader>
         <div class="tp__source-editor__content">
             <SourceEditorSidebar
                 allow_write={can_write_sources}

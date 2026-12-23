@@ -20,16 +20,6 @@
   overflow-x: hidden;
   overscroll-behavior: contain;
 
-  &__header {
-    display: flex;
-    flex-flow: row wrap;
-    box-sizing: border-box;
-    width: 100%;
-    justify-content: space-between;
-    align-items: center;
-    gap: var(--gap-default);
-  }
-
   &__library-status {
     padding: var(--gap-small) var(--gap-default);
     border-left: 2px solid var(--tag-active-color);
@@ -660,7 +650,7 @@ body[data-theme="bright"] .tp__playlist-update-view {
   .tp__playlist-update-view {
     --update-card-spacing: 16px;
 
-    &__header .tp__text-button {
+    .tp__page-header .tp__text-button {
       min-height: 44px;
       max-height: none;
       overflow-wrap: anywhere;

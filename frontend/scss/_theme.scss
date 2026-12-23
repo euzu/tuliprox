@@ -66,6 +66,7 @@ body {
   --epg-channels-width: 300px;
   --border-radius: 8px;
   --border-radius-small: 6px;
+  --page-header-height: 2.5rem;
   --segment-height: 2.25rem;
   --segment-padding: 0.9rem;
   --segment-track-gap: 0.2rem;
@@ -139,7 +140,6 @@ body {
   --theme-palette-surface-menu: var(--theme-palette-neutral-surface-840);
   --theme-palette-surface-tabset: var(--theme-palette-neutral-surface-820);
   --theme-palette-surface-tab: var(--theme-palette-neutral-surface-620);
-  --theme-palette-surface-breadcrumbs: var(--theme-palette-neutral-surface-600);
   --theme-palette-surface-breadcrumb: var(--theme-palette-neutral-surface-580);
   --theme-palette-surface-showcase: var(--theme-palette-neutral-surface-560);
   --theme-palette-surface-toolbar: var(--theme-palette-neutral-surface-540);
@@ -235,7 +235,6 @@ body {
   --theme-brand-surface-menu: var(--theme-palette-surface-menu);
   --theme-brand-surface-tabset: var(--theme-palette-surface-tabset);
   --theme-brand-surface-tab: var(--theme-palette-surface-tab);
-  --theme-brand-surface-breadcrumbs: var(--theme-palette-surface-breadcrumbs);
   --theme-brand-surface-breadcrumb: var(--theme-palette-surface-breadcrumb);
   --theme-brand-surface-showcase: var(--theme-palette-surface-showcase);
   --theme-brand-surface-toolbar: var(--theme-palette-surface-toolbar);
@@ -558,7 +557,6 @@ body {
   --option-active-background-color: var(--theme-brand-surface-option-active);
   --option-active-color: var(--theme-brand-text-option-active);
   --showcase-card-background: var(--theme-brand-surface-showcase);
-  --breadcrumbs-background-color: var(--theme-brand-surface-breadcrumbs);
   --breadcrumb-background-color: var(--theme-brand-surface-breadcrumb);
   --breadcrumb-active-background-color: var(--theme-brand-positive-soft);
   --breadcrumb-color: var(--theme-brand-text-breadcrumb);
