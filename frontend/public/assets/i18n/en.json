@@ -3770,6 +3770,7 @@
     "MAPPINGS_EXTERNAL_CHANGE": "The mapping files changed elsewhere. Reload to get the current text, or keep editing your unsaved text.",
     "MAPPINGS_CONFIRM_SWITCH": "You have unsaved changes in {file}. Switching to another file discards them.",
     "MAPPINGS_CHECKING": "Checking...",
+    "MAPPINGS_UNREADABLE": "This file is not valid UTF-8 text. Correct it on disk, then it can be edited here.",
     "MAPPINGS_READ_ONLY": "Read only: you need the config write permission to edit mapping files.",
     "MAPPINGS_ERROR_IN_FILE": "in {file}",
     "MAPPINGS_ERROR_IN_SCRIPT": "in the script",

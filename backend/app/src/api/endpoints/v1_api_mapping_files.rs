@@ -204,10 +204,11 @@ struct MappingValidationError {
     file: Option<String>,
     line: Option<usize>,
     column: Option<usize>,
+    in_script: bool,
 }
 
 fn validation_error(message: String, file: Option<String>) -> MappingValidationError {
-    MappingValidationError { message, file, line: None, column: None }
+    MappingValidationError { message, file, line: None, column: None, in_script: false }
 }
 
 /// Finds the file whose own preparation fails and, for a mapper syntax
@@ -278,7 +279,13 @@ fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), MappingVal
                 } else {
                     format!("Mapping file '{name}' can't be read, correct it first")
                 };
-                return Err(MappingValidationError { message, file: Some(name.clone()), line, column });
+                return Err(MappingValidationError {
+                    message,
+                    file: Some(name.clone()),
+                    line,
+                    column,
+                    in_script: false,
+                });
             }
         }
     }
@@ -325,7 +332,7 @@ fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), MappingVal
     if let Err(err) = prepared_merged.mappings.prepare(prepared_templates.as_deref()) {
         let raw_texts: Vec<String> = input.files.iter().map(|(_, _, text)| text.clone()).collect();
         let (file, line, column) = attribute_prepare_error(&parsed, prepared_templates.as_deref(), &raw_texts);
-        return Err(MappingValidationError { message: err.to_string(), file, line, column });
+        return Err(MappingValidationError { message: err.to_string(), file, line, column, in_script: line.is_some() });
     }
     CompiledMappings::try_from(&prepared_merged).map_err(|err| {
         let message = err.to_string();
@@ -539,7 +546,14 @@ async fn run_validation(
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(Box::new(error_response(
             StatusCode::BAD_REQUEST,
-            MappingFileErrorDto { error: err.message, file: err.file, line: err.line, column: err.column, hash: None },
+            MappingFileErrorDto {
+                error: err.message,
+                file: err.file,
+                line: err.line,
+                column: err.column,
+                in_script: err.in_script,
+                hash: None,
+            },
         ))),
         Err(err) => {
             error!("Mapping validation failed: {err}");
@@ -570,6 +584,7 @@ fn conflict_response(name: &str, current_hash: &str) -> Response {
             file: Some(name.to_string()),
             line: None,
             column: None,
+            in_script: false,
             hash: Some(current_hash.to_string()),
         },
     )
@@ -947,6 +962,7 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert!(error.line.is_some() && !error.in_script, "the position is in the file");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
     }
@@ -968,6 +984,7 @@ mod tests {
         let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.file.as_deref(), Some("a.yml"));
         assert_eq!(error.line, Some(1));
+        assert!(error.in_script, "the position is in the script");
         assert_eq!(error.column, Some(9));
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
     }
@@ -1315,6 +1332,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
         assert_eq!(error.line, Some(1));
+        assert!(error.in_script, "the position is in the script");
         assert_eq!(error.column, Some(expected_column), "body: {body}");
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
         std::env::remove_var("TULIPROX_MF_C5");

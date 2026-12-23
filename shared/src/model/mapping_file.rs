@@ -52,8 +52,8 @@ pub struct MappingFileCheckResultDto {
 /// Error answer of the mapping-file API.
 ///
 /// `line` and `column` are 1-based when known. For YAML errors they point
-/// into the file text; for mapper script errors they point into the script
-/// text. `hash` carries the current hash of the file on a conflict answer.
+/// into the file text; for mapper script errors (`in_script`) they point into
+/// the script text. `hash` carries the current hash of the file on a conflict answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MappingFileErrorDto {
     pub error: String,
@@ -63,6 +63,8 @@ pub struct MappingFileErrorDto {
     pub line: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column: Option<usize>,
+    #[serde(default)]
+    pub in_script: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
 }

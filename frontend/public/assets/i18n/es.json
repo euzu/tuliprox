@@ -3762,6 +3762,7 @@
     "MAPPINGS_EXTERNAL_CHANGE": "Los archivos de mapeo cambiaron en otro lugar. Recarga para obtener el texto actual o sigue editando tu texto sin guardar.",
     "MAPPINGS_CONFIRM_SWITCH": "Tienes cambios sin guardar en {file}. Cambiar a otro archivo los descarta.",
     "MAPPINGS_CHECKING": "Comprobando...",
+    "MAPPINGS_UNREADABLE": "Este archivo no es un texto UTF-8 válido. Corrígelo en el disco y después podrás editarlo aquí.",
     "MAPPINGS_READ_ONLY": "Solo lectura: necesitas el permiso de escritura de configuración para editar archivos de mapeo.",
     "MAPPINGS_ERROR_IN_FILE": "en {file}",
     "MAPPINGS_ERROR_IN_SCRIPT": "en el script",

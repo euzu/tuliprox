@@ -38,6 +38,8 @@ struct FileDraft {
     text: String,
     /// The file has Windows line ends. The browser editor drops them, so saving puts them back.
     crlf: bool,
+    /// The file is no valid UTF-8 text and can only be repaired on disk.
+    unreadable: bool,
 }
 
 impl FileDraft {
@@ -48,10 +50,13 @@ impl FileDraft {
             saved_hash: file.hash.clone(),
             text: text_for_editor(&file.text),
             crlf: file.text.contains("\r\n"),
+            unreadable: file.unreadable,
         }
     }
 
     fn dirty(&self) -> bool { is_dirty(&self.text, &self.saved_text) }
+
+    fn without_edits(&self) -> Self { Self { text: self.saved_text.clone(), ..self.clone() } }
 }
 
 /// The editor text of `file` after a reload.
@@ -287,7 +292,7 @@ pub fn MappingsView() -> Html {
                 return;
             }
             let Some(current) = draft_ref.borrow().clone() else { return };
-            if text == current.text {
+            if text == current.text || current.unreadable {
                 return;
             }
             let mut next = (*current).clone();
@@ -386,7 +391,9 @@ pub fn MappingsView() -> Html {
         let latest_seq = latest_seq.clone();
         Callback::from(move |_: String| {
             cancel_pending_check(&timer, &latest_seq);
-            store_draft(&draft_ref, &draft, None);
+            // The file stays selected, and its last known text stays on screen when the request fails.
+            let kept = draft_ref.borrow().clone();
+            store_draft(&draft_ref, &draft, kept.map(|draft| Rc::new(draft.without_edits())));
             store_conflict(&conflict_ref, &conflict, None);
             dismissed.set(None);
             hint.set(false);
@@ -572,7 +579,7 @@ pub fn MappingsView() -> Html {
                 None => {}
             }
             let text =
-                if parts.is_empty() { dto.error.clone() } else { format!("{} ({})", dto.error, parts.join(", ")) };
+                if parts.is_empty() { dto.error.clone() } else { format!("{}\n{}", parts.join(", "), dto.error) };
             (marked_line(dto, &current.name), focus_position(dto, &current.name).is_some(), Some(text))
         }
         _ => (None, false, None),
@@ -641,7 +648,7 @@ pub fn MappingsView() -> Html {
                     }}
                     second={html! {
                         <div class="tp__mappings__editor-pane">
-                            <TextEditor value={current.text.clone()} readonly={!can_write}
+                            <TextEditor value={current.text.clone()} readonly={!can_write || current.unreadable}
                                 error_line={marked} cursor_target={cursor_target} on_change={on_text_change.clone()}/>
                         </div>
                     }}
@@ -674,6 +681,11 @@ pub fn MappingsView() -> Html {
             </div>
             if !can_write {
                 <p class="tp__mappings__hint">{ translate.t("MESSAGES.MAPPINGS_READ_ONLY") }</p>
+            }
+            if draft.as_ref().is_some_and(|draft| draft.unreadable) {
+                <p class="tp__mappings__banner tp__mappings__banner--error" role="alert">
+                    { translate.t("MESSAGES.MAPPINGS_UNREADABLE") }
+                </p>
             }
             if *external_hint && current_dirty {
                 <p class="tp__mappings__banner" role="alert">

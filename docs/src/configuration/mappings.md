@@ -45,6 +45,7 @@ confirms with a toast, keeps the new hash for the next save, and reloads the map
 file.
 
 Windows line ends of a file are kept.
+A file that is not valid UTF-8 text is listed, but can only be corrected on disk.
 
 When the mapping files change elsewhere (another tab, a save through the API, a hand edit), the page reloads
 the list if nothing is unsaved. With unsaved text it only shows a hint; the reload button there discards the

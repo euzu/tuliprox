@@ -1289,7 +1289,8 @@ the blake3 `hash` of the raw bytes, and the `mapping_ids` the file defines. A sa
 plus the `hash` that was read; the server answers `409` with the current hash when the file changed in the
 meantime, and `400` with `error`, `file` and, when known, `line`/`column` when the complete set (YAML,
 templates, filters, mapper and Rhai scripts, stage conflicts, removal of an id a target still uses) does
-not validate. Nothing invalid reaches the disk; a valid save is written byte for byte (comments stay),
+not validate. With `in_script: true` the position counts from the start of the mapper script, otherwise from
+the start of the file. Nothing invalid reaches the disk; a valid save is written byte for byte (comments stay),
 backed up, and reloaded. Reading needs `config.read`, saving and checking need `config.write`.
 
 ### Personal settings (`me`)

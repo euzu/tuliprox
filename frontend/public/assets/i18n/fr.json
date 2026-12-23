@@ -3770,6 +3770,7 @@
     "MAPPINGS_EXTERNAL_CHANGE": "Les fichiers de mappage ont été modifiés ailleurs. Recharge pour obtenir le texte actuel ou continue d'éditer ton texte non enregistré.",
     "MAPPINGS_CONFIRM_SWITCH": "Tu as des modifications non enregistrées dans {file}. Changer de fichier les ignorera.",
     "MAPPINGS_CHECKING": "Vérification...",
+    "MAPPINGS_UNREADABLE": "Ce fichier n'est pas un texte UTF-8 valide. Corrigez-le sur le disque pour pouvoir le modifier ici.",
     "MAPPINGS_READ_ONLY": "Lecture seule : tu as besoin de la permission d'écriture de la configuration pour éditer les fichiers de mappage.",
     "MAPPINGS_ERROR_IN_FILE": "dans {file}",
     "MAPPINGS_ERROR_IN_SCRIPT": "dans le script",

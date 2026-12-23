@@ -3770,6 +3770,7 @@
     "MAPPINGS_EXTERNAL_CHANGE": "Mapping dosyaları başka bir yerde değişti. Güncel metni almak için yenile ya da kaydedilmemiş metnini düzenlemeye devam et.",
     "MAPPINGS_CONFIRM_SWITCH": "{file} içinde kaydedilmemiş değişikliklerin var. Başka bir dosyaya geçmek bunları atar.",
     "MAPPINGS_CHECKING": "Kontrol ediliyor...",
+    "MAPPINGS_UNREADABLE": "Bu dosya geçerli bir UTF-8 metni değil. Diskte düzelttikten sonra burada düzenleyebilirsiniz.",
     "MAPPINGS_READ_ONLY": "Salt okunur: mapping dosyalarını düzenlemek için config yazma iznine ihtiyacın var.",
     "MAPPINGS_ERROR_IN_FILE": "{file} içinde",
     "MAPPINGS_ERROR_IN_SCRIPT": "script içinde",

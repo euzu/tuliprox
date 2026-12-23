@@ -12,15 +12,10 @@ pub enum ErrorPosition {
     Script { line: usize, column: usize },
 }
 
-/// The mapper parser formats syntax errors with a pest location arrow (` --> 1:8` plus the
-/// script line). YAML errors never carry that marker, so it tells script positions from file
-/// positions; the server sends both shapes in the same DTO fields.
-pub fn is_script_error_message(message: &str) -> bool { message.contains("-->") }
-
 /// The position of an error answer, when it carries line and column.
 pub fn error_position(error: &MappingFileErrorDto) -> Option<ErrorPosition> {
     let (line, column) = (error.line?, error.column?);
-    if is_script_error_message(&error.error) {
+    if error.in_script {
         Some(ErrorPosition::Script { line, column })
     } else {
         Some(ErrorPosition::File { line, column })
@@ -174,12 +169,18 @@ mod tests {
     use shared::model::{MappingFileDto, MappingFileErrorDto};
 
     fn dto(error: &str, file: Option<&str>, line: Option<usize>, column: Option<usize>) -> MappingFileErrorDto {
-        MappingFileErrorDto { error: error.to_string(), file: file.map(str::to_string), line, column, hash: None }
+        MappingFileErrorDto {
+            error: error.to_string(),
+            file: file.map(str::to_string),
+            line,
+            column,
+            ..MappingFileErrorDto::default()
+        }
     }
 
     #[test]
     fn yaml_error_position_points_into_the_file() {
-        let error = dto("mapping: did not find expected key at line 3 column 5", Some("a.yml"), Some(3), Some(5));
+        let error = dto("error: line 3 column 5: bad\n --> <input>:3:5\n", Some("a.yml"), Some(3), Some(5));
         assert_eq!(error_position(&error), Some(ErrorPosition::File { line: 3, column: 5 }));
         assert_eq!(marked_line(&error, "a.yml"), Some(3));
         assert_eq!(focus_position(&error, "a.yml"), Some((3, 5)));
@@ -187,7 +188,10 @@ mod tests {
 
     #[test]
     fn script_error_position_points_into_the_script_and_marks_no_file_line() {
-        let error = dto(" --> 1:8\n  |\n1 | @Name =\n  |        ^---", Some("a.yml"), Some(1), Some(8));
+        let error = MappingFileErrorDto {
+            in_script: true,
+            ..dto(" --> 1:8\n  |\n1 | @Name =\n  |        ^---", Some("a.yml"), Some(1), Some(8))
+        };
         assert_eq!(error_position(&error), Some(ErrorPosition::Script { line: 1, column: 8 }));
         assert_eq!(marked_line(&error, "a.yml"), None);
         assert_eq!(focus_position(&error, "a.yml"), None);
@@ -272,13 +276,13 @@ mod tests {
                 name: "a.yml".to_string(),
                 text: "old a".to_string(),
                 hash: "ha".to_string(),
-                mapping_ids: vec![],
+                ..MappingFileDto::default()
             },
             MappingFileDto {
                 name: "b.yml".to_string(),
                 text: "old b".to_string(),
                 hash: "hb".to_string(),
-                mapping_ids: vec![],
+                ..MappingFileDto::default()
             },
         ];
         assert!(update_saved_file(&mut files, "b.yml", "new b", "hb2"));
