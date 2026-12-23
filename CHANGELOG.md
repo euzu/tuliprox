@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The figures on the input cards of the update page now say that they count the entries loaded from the provider,
+  before any filter of a target, and a question mark explains them.
+- The update page shows for each target how many live channels, movies and series the last update published, with
+  the time of that update.
+- The playlist page has one name everywhere: Playlist Explorer as the page title, Explorer in the menu below Playlist.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead

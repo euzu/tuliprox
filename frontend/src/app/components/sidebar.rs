@@ -188,7 +188,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
             &[
                 (access.playlist_write, NavEntry::new(ViewType::PlaylistUpdate, "Refresh", "LABEL.UPDATE")),
                 (access.playlist_read, NavEntry::new(ViewType::PlaylistStats, "Stats", "LABEL.PLAYLIST_STATS")),
-                (access.playlist_read, NavEntry::new(ViewType::PlaylistExplorer, "Live", "LABEL.PLAYLIST_VIEWER")),
+                (access.playlist_read, NavEntry::new(ViewType::PlaylistExplorer, "Live", "LABEL.EXPLORER")),
                 (access.playlist_read, NavEntry::new(ViewType::MetadataQueue, "Metadata", "LABEL.METADATA_QUEUE")),
                 (access.epg_read, NavEntry::new(ViewType::PlaylistEpg, "Epg", "LABEL.PLAYLIST_EPG")),
                 (
@@ -639,6 +639,46 @@ mod tests {
             views(&nav_sections(&config_reader)),
             vec![ViewType::Dashboard, ViewType::Config, ViewType::Plans, ViewType::Mappings, ViewType::Templates]
         );
+    }
+
+    #[test]
+    fn explorer_keeps_one_name_in_menu_title_and_locales() {
+        let source = include_str!("sidebar.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("NavEntry::new(ViewType::PlaylistExplorer, \"Live\", \"LABEL.EXPLORER\")"));
+        let page = include_str!("playlist/playlist_explorer_view.rs");
+        assert!(page.contains("translate.t(\"LABEL.VIEW_TYPE_PLAYLIST_EXPLORER\")"));
+        assert!(!page.contains("LABEL.EXPLORER\""));
+        let home = include_str!("home.rs");
+        assert!(home.contains("translate.t(\"LABEL.VIEW_TYPE_PLAYLIST_EXPLORER\")"));
+
+        let locales: [(&str, &str, &str, &str); 7] = [
+            ("en", "Explorer", "Playlist Explorer", include_str!("../../../public/assets/i18n/en.json")),
+            ("de", "Explorer", "Playlist Explorer", include_str!("../../../public/assets/i18n/de.json")),
+            (
+                "es",
+                "Explorador",
+                "Explorador de listas de reproducción",
+                include_str!("../../../public/assets/i18n/es.json"),
+            ),
+            ("fr", "Explorateur", "Explorateur de playlists", include_str!("../../../public/assets/i18n/fr.json")),
+            ("ru", "Обозреватель", "Обозреватель плейлистов", include_str!("../../../public/assets/i18n/ru.json")),
+            ("ar", "المستكشف", "مستكشف قائمة التشغيل", include_str!("../../../public/assets/i18n/ar.json")),
+            ("tr", "Gezgin", "Playlist Gezgini", include_str!("../../../public/assets/i18n/tr.json")),
+        ];
+        for (locale, short, full, source) in locales {
+            let values: serde_json::Value = serde_json::from_str(source).unwrap();
+            assert_eq!(values["LABEL"]["EXPLORER"].as_str(), Some(short), "{locale} LABEL.EXPLORER");
+            assert_eq!(
+                values["LABEL"]["VIEW_TYPE_PLAYLIST_EXPLORER"].as_str(),
+                Some(full),
+                "{locale} LABEL.VIEW_TYPE_PLAYLIST_EXPLORER"
+            );
+            for removed in ["PLAYLIST_VIEWER", "PLAYLIST_EXPLORER", "PLAYLIST_BROWSER"] {
+                assert!(values["LABEL"].get(removed).is_none(), "{locale} LABEL.{removed} is unused and removed");
+            }
+        }
+        let en: serde_json::Value = serde_json::from_str(include_str!("../../../public/assets/i18n/en.json")).unwrap();
+        assert!(en["LABEL"].get("EXPLORE").is_none(), "the menu word is Explorer, not Explore");
     }
 
     #[test]

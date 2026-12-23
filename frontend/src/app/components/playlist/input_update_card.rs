@@ -3,7 +3,7 @@ use crate::{
     app::components::{
         job_rejected_message,
         popup_menu::{PopupMenuPlacement, PopupMenuWidth},
-        Card, DropDownOption, DropDownSelection, PlaylistProcessing, Select, TextButton, ToggleSwitch,
+        Card, DropDownOption, DropDownSelection, FieldLabel, PlaylistProcessing, Select, TextButton, ToggleSwitch,
     },
     error::Error,
     hooks::use_service_context,
@@ -570,11 +570,20 @@ fn population_details(cluster: &InputClusterRunView, translate: &impl Fn(&str) -
         return Html::default();
     }
     let difference = population_difference(cluster.baseline_count, cluster.candidate_count);
+    let rows: Vec<(&str, usize)> =
+        counts.into_iter().filter_map(|(label, value)| value.map(|value| (label, value))).collect();
     html! {
         <dl class="tp__playlist-update-view__population">
-            {for counts.into_iter().filter_map(|(label, value)| value.map(|value| html! {
+            {for rows.into_iter().enumerate().map(|(index, (label, value))| html! {
                 <div>
-                    <dt>{translate(label)}</dt>
+                    <dt>
+                        if index == 0 {
+                            <FieldLabel label={translate(label)} field_id="PLAYLIST_UPDATE_POPULATION"
+                                hint_key={Some("PLAYLIST_UPDATE_POPULATION".to_string())} />
+                        } else {
+                            {translate(label)}
+                        }
+                    </dt>
                     <dd>
                         <bdi dir="ltr">{value}</bdi>
                         if label == "MESSAGES.PLAYLIST_UPDATE.CANDIDATE" {
@@ -588,7 +597,7 @@ fn population_details(cluster: &InputClusterRunView, translate: &impl Fn(&str) -
                         }
                     </dd>
                 </div>
-            }))}
+            })}
         </dl>
     }
 }
@@ -2694,6 +2703,7 @@ mod tests {
             "/MESSAGES/PLAYLIST_UPDATE/REQUIRED",
             "/MESSAGES/PLAYLIST_UPDATE/RUN_DETAILS",
             "/MESSAGES/PLAYLIST_UPDATE/UPDATE_DETAILS",
+            "/EXPLANATION/PLAYLIST_UPDATE_POPULATION",
         ];
 
         for (locale, source) in locales {

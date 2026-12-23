@@ -759,7 +759,7 @@ pub fn Home() -> Html {
                                        })}
                                        { html_if!(can_read_playlist, {
                                        <Panel class="tp__full-width" value={ViewType::PlaylistExplorer.intern()} active={view_page.clone()}>
-                                         <ErrorBoundary name={translate.t("LABEL.PLAYLIST_VIEWER")}>
+                                         <ErrorBoundary name={translate.t("LABEL.VIEW_TYPE_PLAYLIST_EXPLORER")}>
                                            <PlaylistExplorerView/>
                                          </ErrorBoundary>
                                        </Panel>

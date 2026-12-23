@@ -847,3 +847,128 @@ fn pipeline_transparency_compact_labels_exist_in_every_product_locale() {
         }
     }
 }
+
+fn count_components(node: &VNode) -> usize {
+    match node {
+        VNode::VComp(_) => 1,
+        VNode::VTag(tag) => tag.children().map_or(0, count_components),
+        VNode::VList(list) => list.iter().map(count_components).sum(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn population_details_shows_one_field_help_for_the_provider_counts() {
+    let (_, mut view) = card_view(InputType::Xtream);
+    let cluster = &mut view.cluster_results[0];
+    cluster.baseline_count = Some(100);
+    cluster.candidate_count = Some(90);
+    cluster.active_count = Some(80);
+    let rendered = population_details(cluster, &str::to_string);
+    assert_eq!(count_components(&rendered), 1, "one field help question mark explains all three counts");
+    assert_eq!(tags(&rendered).iter().filter(|t| t.tag() == "dt").count(), 3);
+    let text = visible_text(&rendered, true);
+    // The first label rides on the field help component, so its text is a prop, not a text node.
+    assert!(text.contains("CANDIDATE") && text.contains("ACTIVE_POPULATION"));
+    assert!(text.contains("−10"));
+    cluster.baseline_count = None;
+    cluster.candidate_count = None;
+    cluster.active_count = None;
+    let rendered = population_details(cluster, &str::to_string);
+    assert_eq!(count_components(&rendered), 0);
+    assert_eq!(tags(&rendered).len(), 0);
+}
+
+#[test]
+fn population_labels_name_the_provider_counts_in_every_locale() {
+    let locales: [(&str, &str); 7] = [
+        ("en", include_str!("../../../../public/assets/i18n/en.json")),
+        ("de", include_str!("../../../../public/assets/i18n/de.json")),
+        ("es", include_str!("../../../../public/assets/i18n/es.json")),
+        ("fr", include_str!("../../../../public/assets/i18n/fr.json")),
+        ("ru", include_str!("../../../../public/assets/i18n/ru.json")),
+        ("ar", include_str!("../../../../public/assets/i18n/ar.json")),
+        ("tr", include_str!("../../../../public/assets/i18n/tr.json")),
+    ];
+    type ExpectedRow =
+        (Option<&'static str>, Option<&'static str>, Option<&'static str>, Option<&'static str>, Option<&'static str>);
+    let expected: [ExpectedRow; 7] = [
+        (
+            Some("Loaded from provider before"),
+            Some("Loaded from provider now"),
+            Some("In use"),
+            Some("Loaded from provider now minus loaded from provider before: {difference}"),
+            Some(
+                "Entries of this input as the provider delivers them. Filters, bouquets and mappings of a target do not change these numbers.",
+            ),
+        ),
+        (
+            Some("Vorher vom Anbieter geladen"),
+            Some("Jetzt vom Anbieter geladen"),
+            Some("In Verwendung"),
+            Some("Jetzt vom Anbieter geladen minus vorher vom Anbieter geladen: {difference}"),
+            Some(
+                "Einträge dieser Eingabe, wie der Anbieter sie liefert. Filter, Bouquets und Zuordnungen eines Ziels ändern diese Zahlen nicht.",
+            ),
+        ),
+        (
+            Some("Cargado del proveedor, antes"),
+            Some("Cargado del proveedor, ahora"),
+            Some("En uso"),
+            Some("Cargado del proveedor ahora menos cargado del proveedor antes: {difference}"),
+            Some(
+                "Entradas de esta entrada tal como las entrega el proveedor. Los filtros, paquetes y asignaciones de un destino no cambian estas cifras.",
+            ),
+        ),
+        (
+            Some("Chargé du fournisseur, avant"),
+            Some("Chargé du fournisseur, maintenant"),
+            Some("En utilisation"),
+            Some("Chargé du fournisseur maintenant moins chargé du fournisseur avant : {difference}"),
+            Some(
+                "Entrées de cette entrée telles que le fournisseur les fournit. Les filtres, bouquets et correspondances d'une cible ne modifient pas ces chiffres.",
+            ),
+        ),
+        (
+            Some("Загружено от провайдера, раньше"),
+            Some("Загружено от провайдера, сейчас"),
+            Some("В использовании"),
+            Some("Загружено от провайдера сейчас минус загружено от провайдера раньше: {difference}"),
+            Some(
+                "Записи этого входа в том виде, как их отдаёт провайдер. Фильтры, букеты и сопоставления цели не меняют эти числа.",
+            ),
+        ),
+        (
+            Some("تم التحميل من المزود، قبل"),
+            Some("تم التحميل من المزود، الآن"),
+            Some("قيد الاستخدام"),
+            Some("المحمل من المزود الآن ناقص المحمل من المزود قبل: {difference}"),
+            Some(
+                "إدخالات هذا الإدخال كما يسلمها المزود. لا تغير مرشحات الهدف وباقاته وتعييناته هذه الأرقام.",
+            ),
+        ),
+        (
+            Some("Önce sağlayıcıdan yüklendi"),
+            Some("Şimdi sağlayıcıdan yüklendi"),
+            Some("Kullanımda"),
+            Some("Şimdi sağlayıcıdan yüklenen eksi önce sağlayıcıdan yüklenen: {difference}"),
+            Some(
+                "Bu girdinin sağlayıcının teslim ettiği girdileri. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
+            ),
+        ),
+    ];
+    for ((locale, source), (baseline, candidate, active, difference, explanation)) in locales.into_iter().zip(expected)
+    {
+        let values: serde_json::Value = serde_json::from_str(source).unwrap();
+        let update = &values["MESSAGES"]["PLAYLIST_UPDATE"];
+        assert_eq!(update["BASELINE"].as_str(), baseline, "{locale} BASELINE");
+        assert_eq!(update["CANDIDATE"].as_str(), candidate, "{locale} CANDIDATE");
+        assert_eq!(update["ACTIVE_POPULATION"].as_str(), active, "{locale} ACTIVE_POPULATION");
+        assert_eq!(update["POPULATION_DIFFERENCE"].as_str(), difference, "{locale} POPULATION_DIFFERENCE");
+        assert_eq!(
+            values["EXPLANATION"]["PLAYLIST_UPDATE_POPULATION"].as_str(),
+            explanation,
+            "{locale} EXPLANATION.PLAYLIST_UPDATE_POPULATION"
+        );
+    }
+}
