@@ -276,6 +276,22 @@ async fn a_damaged_state_makes_clients_load_the_list_again() {
 }
 
 #[tokio::test]
+async fn a_lost_index_makes_clients_load_the_list_again() {
+    let env = env();
+    let mut list = CHANNELS.to_vec();
+    (list[0].1, list[9].1) = (list[9].1, list[0].1);
+    publish(&env, &list);
+    let mut client = Client::default();
+    client.sync(&env).await;
+    // The playlist itself is untouched, but without the index its order is another one.
+    std::fs::remove_file(crate::repository::get_file_path_for_db_index(&env.live_db)).expect("remove the index");
+    assert_eq!(client.sync(&env).await, StatusCode::OK);
+    assert_eq!(client.sync(&env).await, StatusCode::NOT_MODIFIED);
+    publish(&env, &list);
+    assert_eq!(client.sync(&env).await, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_new_password_or_filter_makes_clients_load_the_list_again() {
     let env = env();
     publish(&env, &CHANNELS);

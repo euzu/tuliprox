@@ -69,8 +69,8 @@ pub(crate) struct LiveGuideScope {
 /// The playlist iterator and the single-item lookup below have to answer with the same item for
 /// the same user, so the per-item checks live here and both use them.
 pub(crate) struct XtreamItemFilter {
-    cluster: XtreamCluster,
-    category_id: Option<u32>,
+    pub(crate) cluster: XtreamCluster,
+    pub(crate) category_id: Option<u32>,
     pub(crate) bouquet_filter: Option<UserBouquetFilter>,
     pub(crate) vod_sources: Option<VodCatalogueSources>,
     pub(crate) user_filter: Option<Arc<shared::foundation::Filter>>,

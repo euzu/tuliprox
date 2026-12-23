@@ -128,6 +128,9 @@ be worth it:
 - more than a third of the list changed
 - the data of the server was restored or rebuilt
 
+One thing is never reported: when only the network address of an image host changes, the server may write the image
+links of a full list differently. The client keeps the old links until the item changes for another reason.
+
 A client needs no special handling for this. `200` always means: replace everything.
 
 ## Rules for clients

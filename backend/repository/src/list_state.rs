@@ -16,6 +16,8 @@ const HEADER_LEN: usize = 180;
 const ROW_LEN: usize = 29;
 /// Removed items are remembered this long. A client that was away longer loads the full list.
 const REMOVAL_MEMORY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// A clock that was set back further than this starts a new state.
+const CLOCK_TOLERANCE_MS: u64 = 60 * 1000;
 /// Number of times that are remembered as given out.
 const MAX_TIMES: usize = 4096;
 
@@ -41,7 +43,7 @@ struct Row {
 pub(crate) struct Header {
     /// Key of the tags. A new state gets a new one, which makes all tags given out before unknown.
     pub key: [u8; 32],
-    /// Time of the last change in milliseconds. It always rises, also when the clock is set back.
+    /// Time of the last change in milliseconds. It always rises, also when the clock is set back a little.
     pub updated_at: u64,
     /// Changes before this time are incomplete, because older removals were dropped.
     usable_from: u64,
@@ -203,6 +205,9 @@ impl ListState {
     pub fn advance(previous: Option<Self>, published: Published, now_ms: u64) -> Self {
         let Published { mut items, order, database } = published;
         items.sort_unstable_by_key(|(id, _)| *id);
+        // Without a clock that goes on, times are only counted up. After a backup came back they would repeat, and
+        // a client could hold the same time with another content.
+        let previous = previous.filter(|state| state.header.updated_at <= now_ms.saturating_add(CLOCK_TOLERANCE_MS));
         let Some(previous) = previous else {
             let rows = items
                 .into_iter()
@@ -355,6 +360,16 @@ mod tests {
         let state = ListState::advance(Some(state), published(&[(1, 2)]), 10);
         assert_eq!(state.header.updated_at, 1_001);
         assert_eq!(state.changes_since(1_000).expect("known time").changed, vec![1]);
+    }
+
+    #[test]
+    fn a_clock_set_far_back_starts_over_with_a_new_key() {
+        let ahead = ListState::advance(None, published(&[(1, 1)]), 1_001 + CLOCK_TOLERANCE_MS);
+        let next = ListState::advance(Some(ahead.clone()), published(&[(1, 2)]), 1_000);
+        assert_ne!(next.header.key, ahead.header.key);
+        assert_eq!((next.header.updated_at, next.times.as_slice()), (1_000, [1_000].as_slice()));
+        let near = ListState::advance(Some(ahead.clone()), published(&[(1, 2)]), 1_001);
+        assert_eq!(near.header.key, ahead.header.key);
     }
 
     #[test]

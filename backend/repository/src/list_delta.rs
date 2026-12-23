@@ -84,7 +84,8 @@ impl std::fmt::Display for Tag {
 
 /// Hash of the user, the settings and the filters behind a list.
 ///
-/// The policies of the image hosts are left out. They follow the DNS and are filled while the list is written.
+/// The policies of the image hosts are left out. They follow the DNS and are filled while the list is written. A
+/// client keeps the old link of an image when only the address of its host changed.
 fn list_scope(
     target: &str,
     cluster: XtreamCluster,
@@ -110,7 +111,10 @@ fn list_scope(
     for text in [RELEASE, target, cluster.as_str(), username, password, base_url] {
         feed(&mut hasher, text.as_bytes());
     }
-    hasher.update(encrypt_secret);
+    // Only links for the web UI contain it. Without a configured secret it is a new one after every restart.
+    if *web_ui_request {
+        hasher.update(encrypt_secret);
+    }
     hasher.update(&[flags.0, u8::from(*web_ui_request), u8::from(*replace_rating)]);
     for item_type in PlaylistItemType::iter() {
         hasher.update(&[
@@ -445,6 +449,8 @@ async fn try_list_delta(
             if !files.database.exists() {
                 return Ok(None);
             }
+            // Without the index the list is delivered in the order of the ids.
+            let scope = blake3::keyed_hash(scope.as_bytes(), &[u8::from(files.index.exists())]);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
             let now = u64::try_from(now).unwrap_or(u64::MAX);
             files.plan(&scope, &tags, order_matters, now).map(|plan| Some((plan, database_lock)))
@@ -475,4 +481,26 @@ async fn try_list_delta(
             ListDelta::Changes { etag, body: changes_body(receiver, options) }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_secret_only_counts_for_links_of_the_web_ui() {
+        let filter = XtreamItemFilter {
+            cluster: XtreamCluster::Video,
+            category_id: None,
+            bouquet_filter: None,
+            vod_sources: None,
+            user_filter: None,
+        };
+        let scope = |web_ui_request, encrypt_secret| {
+            let options = XtreamMappingOptions { web_ui_request, encrypt_secret, ..plain_options() };
+            list_scope("target", XtreamCluster::Video, &options, &filter)
+        };
+        assert_eq!(scope(false, [1; 16]), scope(false, [2; 16]), "a player keeps its tag after a restart");
+        assert_ne!(scope(true, [1; 16]), scope(true, [2; 16]));
+    }
 }
