@@ -16,9 +16,9 @@ use log::error;
 use shared::{
     foundation::{MapperParsePosition, MapperScript},
     model::{
-        permission::Permission, ConfigType, EventMessage, HdHomeRunDeviceOverview, MappingFileCheckDto,
-        MappingFileCheckResultDto, MappingFileDto, MappingFileErrorDto, MappingFileSaveDto, MappingFileSavedDto,
-        MappingsDto, PatternTemplate, Prepare, SourcesConfigDto,
+        permission::Permission, HdHomeRunDeviceOverview, MappingFileCheckDto, MappingFileCheckResultDto,
+        MappingFileDto, MappingFileErrorDto, MappingFileSaveDto, MappingFileSavedDto, MappingsDto, PatternTemplate,
+        Prepare, SourcesConfigDto,
     },
     utils::CONSTANTS,
 };
@@ -124,8 +124,11 @@ async fn list_entries(mapping_path: &str) -> Result<Vec<MappingFileEntry>, Box<R
 
 /// Replaces every resolved `${env:VAR}` value occurring in `message` with
 /// its reference, so a validation error built from env-resolved text can
-/// never carry a secret into an answer or a log line.
-fn redact_env_values(message: &str, texts: &[String]) -> String {
+/// never carry a secret into an answer or a log line. A value is also
+/// matched in the forms a YAML parser prints it: double-quoted escapes,
+/// single-quote doubling, both combined, and a plain multiline scalar
+/// folded onto one line.
+pub(crate) fn redact_env_values(message: &str, texts: &[String]) -> String {
     let mut replacements: Vec<(String, String)> = Vec::new();
     for text in texts {
         for captures in CONSTANTS.re_env_var.captures_iter(text) {
@@ -133,8 +136,25 @@ fn redact_env_values(message: &str, texts: &[String]) -> String {
                 continue;
             };
             if let Ok(value) = std::env::var(&var) {
-                if !value.is_empty() && !replacements.iter().any(|(known, _)| known == &value) {
-                    replacements.push((value, format!("${{env:{var}}}")));
+                if value.is_empty() {
+                    continue;
+                }
+                let placeholder = format!("${{env:{var}}}");
+                let escaped = value
+                    .replace('\\', "\\\\")
+                    .replace('\r', "\\r")
+                    .replace('\n', "\\n")
+                    .replace('\t', "\\t")
+                    .replace('"', "\\\"");
+                let doubled = escaped.replace('\'', "''");
+                let folded = value.split('\n').map(str::trim).collect::<Vec<_>>().join(" ");
+                // A snippet of the parser numbers its lines, so a multiline value is also matched line by line.
+                let lines = value.lines().map(str::trim).filter(|line| value.contains('\n') && line.len() > 3);
+                let whole = [value.clone(), escaped, doubled, value.replace('\'', "''"), folded];
+                for variant in whole.into_iter().chain(lines.map(str::to_string)) {
+                    if !variant.is_empty() && !replacements.iter().any(|(known, _)| known == &variant) {
+                        replacements.push((variant, placeholder.clone()));
+                    }
                 }
             }
         }
@@ -148,16 +168,22 @@ fn redact_env_values(message: &str, texts: &[String]) -> String {
 }
 
 /// The 1-based line and column of a YAML error in `text`, when the parser
-/// reports one. The text is env-resolved for the lookup, as the parse that
-/// failed was.
+/// reports one. The position is read from the text as written, because a
+/// position in the env-resolved text shifts columns behind a reference. A
+/// text that only fails once resolved has no position in the written text.
 fn yaml_error_position(text: &str) -> (Option<usize>, Option<usize>) {
-    let resolved = tuliprox_core::utils::resolve_env_var(text);
-    shared::utils::yaml_from_str::<MappingsDto>(&resolved)
-        .err()
-        .and_then(|err| err.location())
-        .map_or((None, None), |location| {
+    // A reference may stand for a number or a flag, so only the syntax of such a text can be checked.
+    let checked = if CONSTANTS.re_env_var.is_match(text) {
+        shared::utils::yaml_from_str::<serde_json::Value>(text).map(|_| ())
+    } else {
+        shared::utils::yaml_from_str::<MappingsDto>(text).map(|_| ())
+    };
+    match checked {
+        Ok(()) => (None, None),
+        Err(err) => err.location().map_or((None, None), |location| {
             (usize::try_from(location.line()).ok(), usize::try_from(location.column()).ok())
-        })
+        }),
+    }
 }
 
 struct MappingValidationInput {
@@ -165,6 +191,9 @@ struct MappingValidationInput {
     files: Vec<(String, PathBuf, String)>,
     replaced_name: String,
     replaced_previous_text: Option<String>,
+    /// Ids of the mappings compiled into the live targets. Used when the
+    /// previous file cannot be parsed and its ids are otherwise unknown.
+    live_mapping_ids: Vec<String>,
     template_path: String,
     sources_path: String,
     hdhr: Option<HdHomeRunDeviceOverview>,
@@ -182,21 +211,37 @@ fn validation_error(message: String, file: Option<String>) -> MappingValidationE
 }
 
 /// Finds the file whose own preparation fails and, for a mapper syntax
-/// error in that file, the position of the error in the script text.
+/// error in that file, the position of the error in the script text. The
+/// parsed DTOs hold env-resolved scripts, so the position is read from the
+/// script as written in `raw_texts` (aligned with `parsed`): a resolved
+/// reference before the error would shift its column. Without a raw script
+/// that fails the same way, no position is reported.
 fn attribute_prepare_error(
     parsed: &[(String, PathBuf, MappingsDto)],
     prepared_templates: Option<&[PatternTemplate]>,
+    raw_texts: &[String],
 ) -> (Option<String>, Option<usize>, Option<usize>) {
-    for (name, _, dto) in parsed {
+    for (index, (name, _, dto)) in parsed.iter().enumerate() {
         let mut candidate = dto.clone();
         if candidate.mappings.prepare(prepared_templates).is_err() {
-            for mapping in &dto.mappings.mapping {
-                for mapper in mapping.mapper.as_deref().unwrap_or_default() {
-                    if !mapper.mapper_type.is_dsl() {
+            let raw_dto =
+                raw_texts.get(index).and_then(|text| tuliprox_core::utils::parse_mappings_text(text, false).ok());
+            for (mapping_index, mapping) in dto.mappings.mapping.iter().enumerate() {
+                let raw_mappers = raw_dto
+                    .as_ref()
+                    .and_then(|raw| raw.mappings.mapping.get(mapping_index))
+                    .and_then(|raw| raw.mapper.as_deref());
+                for (mapper_index, mapper) in mapping.mapper.as_deref().unwrap_or_default().iter().enumerate() {
+                    if !mapper.mapper_type.is_dsl()
+                        || MapperScript::parse_detailed(&mapper.script, prepared_templates).is_ok()
+                    {
                         continue;
                     }
+                    let Some(raw_script) = raw_mappers.and_then(|mappers| mappers.get(mapper_index)) else {
+                        continue;
+                    };
                     if let Err((_, MapperParsePosition::Typed(position))) =
-                        MapperScript::parse_detailed(&mapper.script, prepared_templates)
+                        MapperScript::parse_detailed(&raw_script.script, prepared_templates)
                     {
                         return (Some(name.clone()), Some(position.line), Some(position.column));
                     }
@@ -278,7 +323,8 @@ fn validate_mapping_set(input: &MappingValidationInput) -> Result<(), MappingVal
 
     let mut prepared_merged = merged.clone();
     if let Err(err) = prepared_merged.mappings.prepare(prepared_templates.as_deref()) {
-        let (file, line, column) = attribute_prepare_error(&parsed, prepared_templates.as_deref());
+        let raw_texts: Vec<String> = input.files.iter().map(|(_, _, text)| text.clone()).collect();
+        let (file, line, column) = attribute_prepare_error(&parsed, prepared_templates.as_deref(), &raw_texts);
         return Err(MappingValidationError { message: err.to_string(), file, line, column });
     }
     CompiledMappings::try_from(&prepared_merged).map_err(|err| {
@@ -345,10 +391,15 @@ fn check_removed_ids(
         }
         old_ids.extend(dto.mappings.mapping.iter().map(|mapping| mapping.id.clone()));
     }
-    if let Some(previous) = &input.replaced_previous_text {
-        if let Ok(dto) = tuliprox_core::utils::parse_mappings_text(previous, true) {
-            old_ids.extend(dto.mappings.mapping.iter().map(|mapping| mapping.id.clone()));
-        }
+    match input
+        .replaced_previous_text
+        .as_deref()
+        .and_then(|previous| tuliprox_core::utils::parse_mappings_text(previous, true).ok())
+    {
+        Some(dto) => old_ids.extend(dto.mappings.mapping.iter().map(|mapping| mapping.id.clone())),
+        // The previous file cannot be parsed, so its ids are known only from the live mappings.
+        // Without them a repair could drop a mapping that a target still uses.
+        None => old_ids.extend(input.live_mapping_ids.iter().cloned()),
     }
     let mut removed: Vec<&String> = old_ids.iter().filter(|id| !new_ids.contains(id.as_str())).collect();
     removed.sort();
@@ -364,7 +415,7 @@ fn check_removed_ids(
 }
 
 /// Texts of the source file and the template files, whose resolved values can show up in an error.
-fn related_texts(sources_path: &str, template_path: &str) -> Vec<String> {
+pub(crate) fn related_texts(sources_path: &str, template_path: &str) -> Vec<String> {
     let templates = tuliprox_core::utils::list_mapping_files(template_path).unwrap_or_default();
     std::iter::once(PathBuf::from(sources_path))
         .chain(templates.into_iter().map(|(_, path)| path))
@@ -443,16 +494,34 @@ async fn read_texts(
     Ok(ReadTexts { files, target_bytes })
 }
 
+/// The ids of the mappings compiled into the live targets, without duplicates.
+fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
+    let sources = app_state.app_config.sources.load();
+    let mut ids = Vec::new();
+    for source in &sources.sources {
+        for target in &source.targets {
+            if let Some(mappings) = target.mapping.load_full() {
+                ids.extend(mappings.all.iter().map(|mapping| mapping.id.clone()));
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 async fn run_validation(
     ctx: &MappingFilesContext,
     texts: ReadTexts,
     replaced_name: &str,
     hdhr: Option<HdHomeRunDeviceOverview>,
+    live_mapping_ids: Vec<String>,
 ) -> Result<(), Box<Response>> {
     let input = MappingValidationInput {
         files: texts.files,
         replaced_name: replaced_name.to_string(),
         replaced_previous_text: String::from_utf8(texts.target_bytes).ok(),
+        live_mapping_ids,
         template_path: ctx.template_path.clone(),
         sources_path: ctx.sources_path.clone(),
         hdhr,
@@ -520,23 +589,46 @@ async fn list_mapping_files(State(app_state): State<Arc<AppState>>) -> Response 
             Ok(bytes) => bytes,
             Err(err) => {
                 error!("Failed to read mapping file '{}': {err}", entry.name);
-                return internal_server_error!();
+                files.push(MappingFileDto { name: entry.name.clone(), unreadable: true, ..Default::default() });
+                continue;
             }
         };
         let hash = hash_of(&bytes);
+        // One file that is not valid UTF-8 marks only itself unreadable; the others stay usable.
         let Ok(text) = String::from_utf8(bytes) else {
-            return file_error(
-                StatusCode::BAD_REQUEST,
-                format!("mapping file '{}' is not valid UTF-8", entry.name),
-                &entry.name,
-            );
+            files.push(MappingFileDto {
+                name: entry.name.clone(),
+                text: String::new(),
+                hash,
+                mapping_ids: Vec::new(),
+                unreadable: true,
+            });
+            continue;
         };
         let mapping_ids = tuliprox_core::utils::parse_mappings_text(&text, false)
             .map(|dto| dto.mappings.mapping.iter().map(|mapping| mapping.id.clone()).collect())
             .unwrap_or_default();
-        files.push(MappingFileDto { name: entry.name.clone(), text, hash, mapping_ids });
+        files.push(MappingFileDto { name: entry.name.clone(), text, hash, mapping_ids, unreadable: false });
     }
     Json(files).into_response()
+}
+
+/// Writes the previous file content back after a failed reload. The atomic
+/// write replaces the file, so its former mode is restored on Unix.
+async fn restore_previous_mapping_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let former_mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
+    };
+    // Private until the former mode is back, the file can hold secrets.
+    tuliprox_core::utils::write_file_atomic_owner_only(path, bytes).await?;
+    #[cfg(unix)]
+    if let Some(mode) = former_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 async fn save_mapping_file(
@@ -565,7 +657,7 @@ async fn save_mapping_file(
     let current_bytes = texts.target_bytes.clone();
     let all_texts: Vec<String> = texts.files.iter().map(|(_, _, text)| text.clone()).collect();
     let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
-    if let Err(response) = run_validation(&ctx, texts, &name, hdhr).await {
+    if let Err(response) = run_validation(&ctx, texts, &name, hdhr, live_mapping_ids(&app_state)).await {
         return *response;
     }
 
@@ -580,24 +672,33 @@ async fn save_mapping_file(
         return plain_error(StatusCode::INTERNAL_SERVER_ERROR, message);
     }
 
-    if let Err(err) = ConfigFile::load_mapping(&app_state).await {
-        let mut all_texts = all_texts;
-        all_texts.extend(related_texts(&ctx.sources_path, &ctx.template_path));
-        all_texts.extend(String::from_utf8(current_bytes.clone()));
-        let message = redact_env_values(&err.to_string(), &all_texts);
-        error!("Failed to reload mappings after saving '{name}': {message}");
-        if let Err(restore_err) = tuliprox_core::utils::write_file_atomic(&entry.path, &current_bytes).await {
-            error!("Failed to restore mapping file '{name}': {restore_err}");
-        } else if let Err(reload_err) = ConfigFile::load_mapping(&app_state).await {
-            let message = redact_env_values(&reload_err.to_string(), &all_texts);
-            error!("Failed to reload restored mapping file '{name}': {message}");
+    match ConfigFile::load_mapping(&app_state).await {
+        Ok(sources_reloaded) => ConfigFile::announce_mapping_load(&app_state, sources_reloaded),
+        Err(err) => {
+            let mut all_texts = all_texts;
+            all_texts.extend(related_texts(&ctx.sources_path, &ctx.template_path));
+            all_texts.extend(String::from_utf8(current_bytes.clone()));
+            let message = redact_env_values(&err.to_string(), &all_texts);
+            error!("Failed to reload mappings after saving '{name}': {message}");
+            let answer = match restore_previous_mapping_file(&entry.path, &current_bytes).await {
+                Err(restore_err) => {
+                    error!("Failed to restore mapping file '{name}': {restore_err}");
+                    format!("Mapping file '{name}' could not be loaded and the previous file could not be written back")
+                }
+                Ok(()) => match ConfigFile::load_mapping(&app_state).await {
+                    Err(reload_err) => {
+                        let message = redact_env_values(&reload_err.to_string(), &all_texts);
+                        error!("Failed to reload restored mapping file '{name}': {message}");
+                        format!(
+                            "Mapping file '{name}' could not be loaded; the previous file was written back, but reloading it failed"
+                        )
+                    }
+                    Ok(_) => format!("Mapping file '{name}' could not be loaded, the previous file was restored"),
+                },
+            };
+            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
         }
-        return plain_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Mapping file '{name}' could not be loaded, the previous file was restored"),
-        );
     }
-    app_state.event_manager.send_event(EventMessage::ConfigChange(ConfigType::Mapping));
     Json(MappingFileSavedDto { name: name.clone(), hash: hash_of(dto.text.as_bytes()) }).into_response()
 }
 
@@ -622,7 +723,7 @@ async fn check_mapping_file(State(app_state): State<Arc<AppState>>, Json(dto): J
         }
     }
     let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
-    if let Err(response) = run_validation(&ctx, texts, &dto.name, hdhr).await {
+    if let Err(response) = run_validation(&ctx, texts, &dto.name, hdhr, live_mapping_ids(&app_state)).await {
         return *response;
     }
     Json(MappingFileCheckResultDto { valid: true }).into_response()
@@ -1055,16 +1156,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_non_utf8_file_is_a_bad_request_naming_the_file() {
+    async fn get_non_utf8_file_is_marked_unreadable_while_others_stay_usable() {
         let setup = setup(&[("a.yml", SPORTS)], EMPTY_SOURCES, false);
-        std::fs::write(setup.file("mappings.d/a.yml"), [0xff, 0xfe]).expect("write non-utf8");
+        let broken: [u8; 3] = [0xff, 0xfe, 0x00];
+        std::fs::write(setup.file("mappings.d/b.yml"), broken).expect("write non-utf8");
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
 
-        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
-        assert_eq!(error.file.as_deref(), Some("a.yml"));
-        assert!(error.error.contains("not valid UTF-8"), "unexpected error: {}", error.error);
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let value: serde_json::Value = serde_json::from_str(&body).expect("list body");
+        let files = value.as_array().expect("list");
+        assert_eq!(files.len(), 2);
+        let (good, bad) = (&files[0], &files[1]);
+        assert_eq!(good["name"], "a.yml");
+        assert_eq!(good["text"], SPORTS);
+        assert_eq!(good["unreadable"], false);
+        assert_eq!(bad["name"], "b.yml");
+        assert_eq!(bad["unreadable"], true);
+        assert_eq!(bad["text"], "");
+        assert_eq!(bad["hash"], blake3::hash(&broken).to_hex().to_string());
     }
 
     #[tokio::test]
@@ -1182,6 +1292,122 @@ mod tests {
         assert!(!body.contains("s3cr3t"), "secret leaked in body: {body}");
         assert!(body.contains("${env:TULIPROX_MF_SECRET_B}"), "body: {body}");
         assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn put_invalid_dsl_after_an_env_reference_reports_the_raw_column() {
+        std::env::set_var("TULIPROX_MF_C5", "x");
+        let setup = setup(&[("a.yml", SPORTS)], EMPTY_SOURCES, false);
+        let raw_script = "@Group = \"${env:TULIPROX_MF_C5}\" ?";
+        let invalid = format!(
+            "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            {raw_script}\n"
+        );
+        let expected_column = raw_script.find('?').expect("question mark") + 1;
+
+        let (status, body) = call(
+            setup.router.clone(),
+            Method::PUT,
+            "/config/mapping-files/a.yml",
+            Some(save_body(&invalid, &hash_of_text(SPORTS))),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert_eq!(error.line, Some(1));
+        assert_eq!(error.column, Some(expected_column), "body: {body}");
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+        std::env::remove_var("TULIPROX_MF_C5");
+    }
+
+    #[test]
+    fn redaction_covers_multiline_and_escaped_env_values() {
+        std::env::set_var("TULIPROX_MF_C4", "first line\nsecond 'secret' line");
+        let texts = vec!["${env:TULIPROX_MF_C4}".to_string()];
+        let escaped = "error near first line\\nsecond ''secret'' line end";
+        let redacted = redact_env_values(escaped, &texts);
+        assert!(!redacted.contains("first line"), "escaped value leaked: {redacted}");
+        assert!(!redacted.contains("secret"), "escaped value leaked: {redacted}");
+        let raw = "error near first line\nsecond 'secret' line end";
+        let numbered = redact_env_values("3 | first line\n4 | second 'secret' line", &texts);
+        assert!(!numbered.contains("first line") && !numbered.contains("secret"), "snippet leaked: {numbered}");
+        let redacted = redact_env_values(raw, &texts);
+        assert!(!redacted.contains("first line"), "raw value leaked: {redacted}");
+        assert!(!redacted.contains("secret"), "raw value leaked: {redacted}");
+        std::env::remove_var("TULIPROX_MF_C4");
+    }
+
+    #[tokio::test]
+    async fn put_removing_a_used_id_is_refused_when_the_previous_file_is_broken() {
+        use tuliprox_core::model::{CompiledMapping, CompiledTargetMappings, SourcesConfig};
+        let broken = "mappings:\n  mapping: [broken\n";
+        let setup = setup(&[("a.yml", broken)], SOURCES_USING_SPORTS, false);
+        let dto: SourcesConfigDto = shared::utils::yaml_from_str(SOURCES_USING_SPORTS).expect("live sources dto");
+        let sources = SourcesConfig::try_from(&dto).expect("live sources");
+        let compiled = CompiledTargetMappings::new(vec![std::sync::Arc::new(CompiledMapping {
+            id: "sports".to_string(),
+            ..Default::default()
+        })]);
+        sources.sources[0].targets[0].mapping.store(Some(std::sync::Arc::new(compiled)));
+        setup.app_state.app_config.sources.store(std::sync::Arc::new(sources));
+        let without_sports = "mappings:\n  mapping:\n    - id: news\n";
+
+        let (status, body) = call(
+            setup.router.clone(),
+            Method::PUT,
+            "/config/mapping-files/a.yml",
+            Some(save_body(without_sports, &hash_of_text(broken))),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error: MappingFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert!(error.error.contains("sports"), "error must name the removed id: {}", error.error);
+        assert!(error.error.contains("Main"), "error must name the target: {}", error.error);
+        assert_eq!(setup.read("mappings.d/a.yml"), broken.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn put_rollback_keeps_the_former_mode_and_says_the_reload_failed() {
+        use tuliprox_core::model::NamedProxyConfig;
+        let setup = setup(&[("a.yml", SPORTS)], EMPTY_SOURCES, false);
+        let duplicate = || NamedProxyConfig {
+            name: "dup".into(),
+            direct: true,
+            proxy: None,
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let mut config = (*setup.app_state.app_config.config.load_full()).clone();
+        config.proxies = vec![duplicate(), duplicate()];
+        setup.app_state.app_config.config.store(std::sync::Arc::new(config));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(setup.file("mappings.d/a.yml"), std::fs::Permissions::from_mode(0o640))
+                .expect("set mode");
+        }
+        let with_template = "mappings:\n  templates:\n    - name: sports_group\n      value: Sports\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Group = \"Sports\"\n";
+
+        let (status, body) = call(
+            setup.router.clone(),
+            Method::PUT,
+            "/config/mapping-files/a.yml",
+            Some(save_body(with_template, &hash_of_text(SPORTS))),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+        assert!(body.contains("reloading it failed"), "body: {body}");
+        assert!(!body.contains("the previous file was restored"), "body: {body}");
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(setup.file("mappings.d/a.yml")).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
     }
 
     #[tokio::test]
