@@ -74,8 +74,8 @@ pub use self::{
 use self::{
     completion::{
         active_download_snapshot_for_worker, cancel_active_and_promote, commit_failed_active_download,
-        finish_active_and_promote, promote_ready_downloads, set_active_download_state, take_active,
-        update_active_download_for_worker, write_completion_sidecar,
+        finish_active_and_promote, is_cancel_pending, promote_ready_downloads, set_active_download_state,
+        settle_pending_cancel, take_active, update_active_download_for_worker, write_completion_sidecar,
     },
     control::{
         continue_after_pause, current_download_control, handle_download_control,

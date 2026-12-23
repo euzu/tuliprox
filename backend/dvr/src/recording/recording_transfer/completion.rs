@@ -8,7 +8,7 @@ use crate::recording::{
     recording_sidecar,
 };
 use log::warn;
-use shared::model::RecordingMetadata;
+use shared::model::{RecordingKind, RecordingMetadata};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -94,11 +94,43 @@ pub(super) async fn write_completion_sidecar(download_queue: &RecordingQueue, uu
     }
 }
 
+/// Whether the user cancelled this active task and the cancel decides how it ends.
+///
+/// The queue sets `Cancelling` under the same guard as every other commit, so a failure or a
+/// retry that checks this inside its own commit cannot overwrite the cancel.
+///
+/// Stopping a live capture that already started is how it ends normally, so there the outcome
+/// of the capture counts and a failure keeps its reason.
+pub(super) fn is_cancel_pending(active: &PersistedRecordingTask) -> bool {
+    active.state == RecordingTaskState::Cancelling
+        && !(active.kind == RecordingKind::Live && active.recording.provider_started)
+}
+
+/// Settle a cancel that arrived before the worker could commit another outcome.
+/// Returns `false` when no cancel is pending for `uuid`.
+pub(super) async fn settle_pending_cancel(
+    download_queue: &RecordingQueue,
+    uuid: &str,
+) -> Result<bool, QueueMutationError> {
+    let is_pending = download_queue
+        .active
+        .read()
+        .await
+        .iter()
+        .any(|task| task.uuid == uuid && task.state == RecordingTaskState::Cancelling);
+    if is_pending {
+        cancel_active_and_promote(download_queue, uuid).await
+    } else {
+        Ok(false)
+    }
+}
+
 pub(super) struct FailedActiveCommit {
     pub notification: RecordingNotificationPlan,
     pub metadata: Option<Arc<RecordingMetadata>>,
 }
 
+/// Commit a terminal failure, unless a cancel is pending: then nothing changes and the result is `None`.
 pub(super) async fn commit_failed_active_download(
     download_queue: &RecordingQueue,
     uuid: &str,
@@ -107,6 +139,9 @@ pub(super) async fn commit_failed_active_download(
 ) -> Result<Option<FailedActiveCommit>, QueueMutationError> {
     let outcome = download_queue
         .mutate_optional_and_clear_control(uuid, RecordingControl::Cancel, |candidate| {
+            if candidate.active.iter().any(|active| active.uuid == uuid && is_cancel_pending(active)) {
+                return Ok(None);
+            }
             let Some(mut failed) = take_active(candidate, uuid) else {
                 return Ok(None);
             };
