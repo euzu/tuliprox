@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Web UI reorder drags find the scroll container once per drag.** The lookup no longer runs on every pointer move.
 - **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.

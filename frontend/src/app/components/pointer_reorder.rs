@@ -388,6 +388,10 @@ struct ActiveDrag {
     block: Vec<String>,
     original: Vec<String>,
     row_drag: PointerRowDrag,
+    // Scroll container resolved once the drag became active. A resolved `None` is kept
+    // so the ancestor walk does not repeat during the same drag.
+    scroll_element: Option<HtmlElement>,
+    scroll_resolved: bool,
 }
 
 #[derive(Default)]
@@ -476,7 +480,7 @@ fn rebase_drag_original(dragged_id: &str, next_ids: &[String]) -> Option<Vec<Str
     next_ids.iter().any(|candidate| candidate == dragged_id).then(|| next_ids.to_vec())
 }
 
-fn is_scrollable_overflow_y(overflow_y: &str) -> bool { matches!(overflow_y, "auto" | "scroll") }
+fn is_scrollable_overflow_y(overflow_y: &str) -> bool { matches!(overflow_y.trim(), "auto" | "scroll") }
 
 fn find_scrollable_container(list: &HtmlElement) -> HtmlElement {
     let Some(window) = web_sys::window() else {
@@ -490,7 +494,7 @@ fn find_scrollable_container(list: &HtmlElement) -> HtmlElement {
             .ok()
             .flatten()
             .and_then(|style| style.get_property_value("overflow-y").ok())
-            .is_some_and(|value| is_scrollable_overflow_y(value.trim()));
+            .is_some_and(|value| is_scrollable_overflow_y(value.as_str()));
         if scrollable {
             if let Ok(html_el) = element.dyn_into::<HtmlElement>() {
                 return html_el;
@@ -507,6 +511,31 @@ fn resolve_scroll_element(options: &Rc<RefCell<PointerReorderOptions>>, list_ref
         return scroll_ref.cast::<HtmlElement>().or_else(|| list_ref.cast::<HtmlElement>());
     }
     list_ref.cast::<HtmlElement>().map(|list| find_scrollable_container(&list))
+}
+
+fn has_explicit_scroll_ref(options: &Rc<RefCell<PointerReorderOptions>>) -> bool {
+    options.borrow().scroll_ref.is_some()
+}
+
+/// Returns `true` when the cached scroll element must be resolved again: the drag has not
+/// resolved one yet, or the stored element is no longer connected to the document. A resolved
+/// `None` (no element stored) never needs a new resolution during the same drag.
+fn scroll_cache_needs_resolve(resolved: bool, has_element: bool, connected: bool) -> bool {
+    !resolved || (has_element && !connected)
+}
+
+/// Returns the stored scroll element, resolving it first when the cache is empty or stale.
+/// Only used without an explicit `scroll_ref`, which callers resolve fresh as before.
+fn cached_scroll_element(drag: &mut ActiveDrag, list_ref: &NodeRef) -> Option<HtmlElement> {
+    let connected = drag.scroll_element.as_ref().is_some_and(|element| element.is_connected());
+    if scroll_cache_needs_resolve(drag.scroll_resolved, drag.scroll_element.is_some(), connected) {
+        let resolved = list_ref.cast::<HtmlElement>().map(|list| find_scrollable_container(&list));
+        drag.scroll_element = resolved.clone();
+        drag.scroll_resolved = true;
+        resolved
+    } else {
+        drag.scroll_element.clone()
+    }
 }
 
 fn scroll_bounds(scroll_el: &Element, bottom_selector: Option<&str>) -> (f64, f64) {
@@ -607,7 +636,16 @@ fn start_pointer_frame_loop(
             };
             if let Some((id, block, current_y, scroll)) = step {
                 if scroll != 0 {
-                    if let Some(scroll_el) = resolve_scroll_element(&latest_options, &list_ref) {
+                    let scroll_el = if has_explicit_scroll_ref(&latest_options) {
+                        resolve_scroll_element(&latest_options, &list_ref)
+                    } else {
+                        let mut ctrl = controller.borrow_mut();
+                        ctrl.drag
+                            .as_mut()
+                            .filter(|drag| drag.row_drag.active && drag.row_drag.pointer.is_some())
+                            .and_then(|drag| cached_scroll_element(drag, &list_ref))
+                    };
+                    if let Some(scroll_el) = scroll_el {
                         scroll_el.set_scroll_top(scroll_el.scroll_top() + scroll);
                     }
                 }
@@ -694,7 +732,14 @@ impl PointerReorderHandle {
             }
             let row = focus_handle_and_find_row(&event, row_attr);
             let row_drag = PointerRowDrag::start(event.pointer_id(), f64::from(event.client_y()), row);
-            controller.borrow_mut().drag = Some(ActiveDrag { id: id.clone(), block, original, row_drag });
+            controller.borrow_mut().drag = Some(ActiveDrag {
+                id: id.clone(),
+                block,
+                original,
+                row_drag,
+                scroll_element: None,
+                scroll_resolved: false,
+            });
             let on_start = latest_options.borrow().on_drag_start.clone();
             if let Some(cb) = on_start {
                 cb.emit(());
@@ -753,6 +798,8 @@ impl PointerReorderHandle {
                         block,
                         original,
                         row_drag: PointerRowDrag { active: true, ..Default::default() },
+                        scroll_element: None,
+                        scroll_resolved: false,
                     });
                     let on_start = latest_options.borrow().on_drag_start.clone();
                     if let Some(cb) = on_start {
@@ -963,14 +1010,11 @@ pub fn use_pointer_reorder_with(
         let latest_options = latest_options.clone();
         let pointer_loop = pointer_loop.clone();
         Callback::from(move |event: PointerEvent| {
-            let Some(scroll_el) = resolve_scroll_element(&latest_options, &list_ref) else {
-                return;
-            };
+            let y = f64::from(event.client_y());
+            let explicit_scroll = has_explicit_scroll_ref(&latest_options);
             let bottom_selector = latest_options.borrow().scroll_bottom_selector;
-            let (top, bottom) = scroll_bounds(&scroll_el, bottom_selector);
             let started_seq = {
                 let mut ctrl = controller.borrow_mut();
-                let y = f64::from(event.client_y());
                 let newly_active = {
                     let Some(drag) =
                         ctrl.drag.as_mut().filter(|drag| drag.row_drag.pointer == Some(event.pointer_id()))
@@ -980,15 +1024,21 @@ pub fn use_pointer_reorder_with(
                     if !drag.row_drag.active && !exceeds_drag_threshold(drag.row_drag.start_y, y) {
                         return;
                     }
+                    let scroll_el = if explicit_scroll {
+                        resolve_scroll_element(&latest_options, &list_ref)
+                    } else {
+                        cached_scroll_element(drag, &list_ref)
+                    };
+                    let Some(scroll_el) = scroll_el else {
+                        return;
+                    };
+                    let (top, bottom) = scroll_bounds(&scroll_el, bottom_selector);
                     drag.row_drag.current_y = y;
                     drag.row_drag.dirty = true;
                     drag.row_drag.scroll = auto_scroll_step(y, top, bottom);
-                    if drag.row_drag.active {
-                        false
-                    } else {
-                        drag.row_drag.active = true;
-                        true
-                    }
+                    let newly_active = !drag.row_drag.active;
+                    drag.row_drag.active = true;
+                    newly_active
                 };
                 if newly_active {
                     ctrl.loop_seq = ctrl.loop_seq.wrapping_add(1);
