@@ -65,11 +65,12 @@ fn resolve_cvs_user_context(
         return Err(Box::new(app_state.app_config.get_auth_error_status().into_response()));
     };
 
-    if let Err(e) = app_state.resolve_api_user_context(user.clone(), target.clone(), fingerprint.clone()) {
-        return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status())));
-    }
+    let ctx = match app_state.resolve_api_user_context(user, target, fingerprint.clone()) {
+        Ok(ctx) => ctx,
+        Err(e) => return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status()))),
+    };
 
-    Ok((user, target))
+    Ok((ctx.user, ctx.target))
 }
 
 fn resolve_hls_cvs_user_context(
@@ -82,9 +83,10 @@ fn resolve_hls_cvs_user_context(
         return Err(Box::new(app_state.app_config.get_auth_error_status().into_response()));
     };
 
-    if let Err(e) = app_state.check_network_access(&user, fingerprint) {
-        return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status())));
-    }
+    let user = match app_state.check_network_access(&user, fingerprint) {
+        Ok(user) => user,
+        Err(e) => return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status()))),
+    };
 
     Ok((user, target))
 }
@@ -98,9 +100,10 @@ fn resolve_hls_cvs_access_user(
         return Err(Box::new(app_state.app_config.get_auth_error_status().into_response()));
     };
 
-    if let Err(e) = app_state.check_network_access(&user, fingerprint) {
-        return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status())));
-    }
+    let user = match app_state.check_network_access(&user, fingerprint) {
+        Ok(user) => user,
+        Err(e) => return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status()))),
+    };
 
     Ok((user, target))
 }

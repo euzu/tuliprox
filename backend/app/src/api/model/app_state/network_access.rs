@@ -17,12 +17,13 @@ use std::sync::Arc;
 
 impl AppState {
     /// Denies a user whose client address the network rules reject; an unavailable `GeoIp` database follows the
-    /// configured policy.
+    /// configured policy. On success this returns the user for this request, with its proxy mode resolved
+    /// from the client address.
     pub fn check_network_access(
         &self,
         user: &Arc<ProxyUserCredentials>,
         fingerprint: &Fingerprint,
-    ) -> Result<(), ApiUserAuthError> {
+    ) -> Result<Arc<ProxyUserCredentials>, ApiUserAuthError> {
         check_network_access_only(user, fingerprint, &self.app_config, &self.geoip)
     }
 
@@ -31,7 +32,7 @@ impl AppState {
         &self,
         user: &Arc<ProxyUserCredentials>,
         fingerprint: &Fingerprint,
-    ) -> Result<(), ApiUserAuthError> {
+    ) -> Result<Arc<ProxyUserCredentials>, ApiUserAuthError> {
         try_check_network_access_only(user, fingerprint, &self.app_config, &self.geoip)
     }
 
@@ -40,7 +41,7 @@ impl AppState {
         &self,
         user: &Arc<ProxyUserCredentials>,
         fingerprint: &Fingerprint,
-    ) -> Result<(), ApiUserAuthError> {
+    ) -> Result<Arc<ProxyUserCredentials>, ApiUserAuthError> {
         check_permission_and_network_access_only(user, fingerprint, &self.app_config, &self.geoip)
     }
 

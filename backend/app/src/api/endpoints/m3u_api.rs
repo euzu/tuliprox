@@ -84,7 +84,9 @@ async fn m3u_api(
                 XtreamCluster::Live,
             ));
             files.extend(list_etag::category_order_file(&app_state.app_config, &user.username, TargetType::M3u));
+            let proxy = user.proxy.to_string();
             let ctx = list_etag::ListFingerprint {
+                proxy: &proxy,
                 endpoint: "m3u",
                 action: "",
                 target: &target.name,
@@ -149,7 +151,7 @@ fn m3u_api_with_auth(
     api_req: &UserApiRequest,
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
     let (user, target) = get_user_target(api_req, app_state).ok_or(ApiUserAuthError::AuthFailed)?;
-    app_state.check_network_access(&user, fingerprint)?;
+    let user = app_state.check_network_access(&user, fingerprint)?;
     Ok((user, target))
 }
 
@@ -163,7 +165,7 @@ fn m3u_api_stream_network_auth(
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
     let (user, target) = get_user_target_by_credentials(stream_req.username, stream_req.password, api_req, app_state)
         .ok_or(ApiUserAuthError::AuthFailed)?;
-    app_state.check_network_access(&user, fingerprint)?;
+    let user = app_state.check_network_access(&user, fingerprint)?;
     Ok((user, target))
 }
 
@@ -1569,9 +1571,10 @@ async fn m3u_api_catchup(
     if target.id != target_id {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
-    if let Err(err) = app_state.check_network_access(&user, &fingerprint) {
-        return err.into_player_response(app_state.app_config.get_auth_error_status());
-    }
+    let user = match app_state.check_network_access(&user, &fingerprint) {
+        Ok(user) => user,
+        Err(err) => return err.into_player_response(app_state.app_config.get_auth_error_status()),
+    };
     if user.permission_denied(&app_state.app_config) || !target.has_output(TargetType::M3u) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
@@ -1697,8 +1700,8 @@ fn m3u_api_resource_auth(
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
     let (user, target) =
         get_user_target_by_credentials(username, password, api_req, app_state).ok_or(ApiUserAuthError::AuthFailed)?;
-    app_state.resolve_api_user_context(user.clone(), target.clone(), fingerprint.clone())?;
-    Ok((user, target))
+    let ctx = app_state.resolve_api_user_context(user, target, fingerprint.clone())?;
+    Ok((ctx.user, ctx.target))
 }
 
 async fn m3u_api_resource(
@@ -3225,5 +3228,196 @@ mod tests {
         assert_ne!(new_etag, etag);
         let body = axum::body::to_bytes(changed.into_body(), usize::MAX).await.expect("body");
         assert!(String::from_utf8(body.to_vec()).expect("utf8 body").contains("Channel Two"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn m3u_list_proxy_mode_depends_on_client_network() {
+        use super::m3u_api_get;
+        use crate::{
+            api::model::create_test_app_state,
+            auth::Fingerprint,
+            model::{
+                ApiProxyConfig, Config, ConfigInput, ConfigSource, ConfigTarget, M3uTargetOutput, SourcesConfig,
+                TargetOutput,
+            },
+            repository::BPlusTree,
+        };
+        use axum::{
+            http::{header, HeaderMap, HeaderValue, StatusCode},
+            response::IntoResponse,
+        };
+        use shared::model::{
+            ApiProxyConfigDto, ApiProxyServerInfoDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyByNetworkDto,
+            ProxyType, ProxyUserCredentialsDto, TargetUserDto,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage_dir = dir.path().join("storage");
+        let user_config_dir = dir.path().join("user_config");
+        std::fs::create_dir_all(&storage_dir).expect("storage dir");
+        std::fs::create_dir_all(&user_config_dir).expect("user config dir");
+        let config = Config {
+            storage_dir: storage_dir.to_string_lossy().into_owned(),
+            user_config_dir: Some(user_config_dir.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let dto = ApiProxyConfigDto {
+            server: vec![ApiProxyServerInfoDto {
+                name: "default".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: Some("8901".to_string()),
+                timezone: "UTC".to_string(),
+                message: "test".to_string(),
+                path: None,
+            }],
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    proxy: ProxyType::Reverse(None),
+                    proxy_by_network: Some(vec![ProxyByNetworkDto {
+                        networks: vec!["192.168.0.0/16".to_string()],
+                        proxy: ProxyType::Redirect,
+                    }]),
+                    ui_enabled: true,
+                    max_connections: 10,
+                    player_features: Some(PlayerFeaturesDto {
+                        recording: Some(PlayerRecordingLevel::None),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&dto);
+        for target_user in &mut api_proxy.user {
+            for credential in &mut target_user.credentials {
+                Arc::make_mut(credential).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        app_state.app_config.set_api_proxy(api_proxy).expect("api proxy");
+
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".to_string(),
+            options: None,
+            sort: None,
+            filter: shared::foundation::Filter::default().into(),
+            output: vec![TargetOutput::M3u(M3uTargetOutput {
+                filename: None,
+                include_type_in_url: false,
+                mask_redirect_url: false,
+                filter: None,
+            })],
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::new(arc_swap::ArcSwapOption::new(None)),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: crate::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        let input = Arc::new(ConfigInput { id: 1, name: "strong".intern(), enabled: true, ..ConfigInput::default() });
+        let sources = SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            sources: vec![ConfigSource { inputs: vec![Arc::clone(&input.name)], targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        };
+        app_state.app_config.sources.store(Arc::new(sources));
+
+        let target_path = crate::repository::get_target_storage_path(&app_state.app_config.config.load(), "main")
+            .expect("target path");
+        std::fs::create_dir_all(&target_path).expect("target dir");
+        let database = crate::repository::m3u_get_file_path_for_db(&target_path);
+        let item = shared::model::M3uPlaylistItem {
+            virtual_id: shared::model::VirtualId::new(100),
+            provider_id: "100".intern(),
+            name: "Channel One".intern(),
+            chno: 0,
+            logo: "".intern(),
+            logo_small: "".intern(),
+            group: "Sports".intern(),
+            title: "Channel One".intern(),
+            parent_code: "".intern(),
+            audio_track: "".intern(),
+            time_shift: "".intern(),
+            rec: "".intern(),
+            url: "http://provider.example/live.ts".intern(),
+            epg_channel_id: None,
+            input_name: "strong".intern(),
+            item_type: shared::model::PlaylistItemType::Live,
+            t_stream_url: "".intern(),
+            t_resource_url: None,
+            t_catchup_source: None,
+            t_catchup_mode: None,
+            source_ordinal: 0,
+            additional_properties: None,
+            input_stream_id: "100".intern(),
+            upstream_user_agent: None,
+            input_url: "".intern(),
+        };
+        let mut tree = BPlusTree::new();
+        tree.insert(item.virtual_id.get(), item);
+        std::fs::create_dir_all(database.parent().expect("storage dir")).expect("storage dir");
+        tree.store(&database).expect("store m3u db");
+        let file = std::fs::File::options().write(true).open(&database).expect("open for times");
+        let times = std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3600));
+        file.set_times(times).expect("set times");
+        drop(file);
+
+        let request = || UserApiRequest {
+            username: "alice".to_string(),
+            password: "pass".to_string(),
+            ..UserApiRequest::default()
+        };
+        let fingerprint = |ip: &str| {
+            Fingerprint::new(format!("{ip}|agent"), ip.to_string(), format!("{ip}:5001").parse().expect("addr"))
+        };
+        let get_list = |ip: String, etag: Option<String>| {
+            let state = Arc::clone(&app_state);
+            let mut headers = HeaderMap::new();
+            if let Some(etag) = &etag {
+                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(etag).expect("etag header"));
+            }
+            async move {
+                m3u_api_get(fingerprint(&ip), headers, axum::extract::Query(request()), axum::extract::State(state))
+                    .await
+                    .into_response()
+            }
+        };
+
+        // Inside the home network the rule mode (redirect) counts: the list carries the provider URL.
+        let inside = get_list("192.168.1.20".to_string(), None).await;
+        assert_eq!(inside.status(), StatusCode::OK);
+        let inside_etag =
+            inside.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).expect("etag header").to_string();
+        let body = axum::body::to_bytes(inside.into_body(), usize::MAX).await.expect("body");
+        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
+        assert!(body.contains("http://provider.example/live.ts"), "{body}");
+
+        // The same mode answers 304 to its own tag.
+        let unchanged = get_list("192.168.1.20".to_string(), Some(inside_etag.clone())).await;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+
+        // Outside the network the configured mode (reverse) counts: server URLs and a different tag.
+        let outside = get_list("203.0.113.9".to_string(), Some(inside_etag.clone())).await;
+        assert_eq!(outside.status(), StatusCode::OK, "the other mode must not answer 304 to the inside tag");
+        let outside_etag =
+            outside.headers().get(header::ETAG).and_then(|value| value.to_str().ok()).expect("etag header").to_string();
+        assert_ne!(outside_etag, inside_etag);
+        let body = axum::body::to_bytes(outside.into_body(), usize::MAX).await.expect("body");
+        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
+        assert!(!body.contains("http://provider.example/live.ts"), "{body}");
+        assert!(body.contains("alice/pass/100"), "{body}");
     }
 }

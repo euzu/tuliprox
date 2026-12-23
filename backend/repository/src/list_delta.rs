@@ -516,4 +516,23 @@ mod tests {
         assert_eq!(scope(false, [1; 16]), scope(false, [2; 16]), "a player keeps its tag after a restart");
         assert_ne!(scope(true, [1; 16]), scope(true, [2; 16]));
     }
+
+    #[test]
+    fn the_proxy_mode_counts_in_the_scope() {
+        let filter = XtreamItemFilter {
+            cluster: XtreamCluster::Live,
+            category_id: None,
+            bouquet_filter: None,
+            vod_sources: None,
+            user_filter: None,
+        };
+        let redirect = plain_options();
+        let mut reverse = plain_options();
+        reverse.reverse_item_types.insert(PlaylistItemType::Live);
+        assert_ne!(
+            list_scope("target", XtreamCluster::Live, &redirect, &filter),
+            list_scope("target", XtreamCluster::Live, &reverse, &filter),
+            "a delta base from the other mode must not match"
+        );
+    }
 }

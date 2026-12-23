@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- API users can pick the proxy mode by client network with `proxy_by_network`: the first rule whose networks
+  contain the client address wins, so players at home can get redirects while players outside get streams through
+  the server.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

@@ -294,10 +294,10 @@ async fn lineup_status(
     axum::extract::State(app_state): axum::extract::State<Arc<HdHomerunAppState>>,
 ) -> impl IntoResponse {
     let cfg = Arc::clone(&app_state.app_state.app_config);
-    let network_access_denied =
-        cfg.get_target_for_username(&app_state.device.t_username).is_none_or(|(credentials, _)| {
-            app_state.app_state.try_check_network_access(&credentials, &fingerprint).is_err()
-        });
+    let resolved = cfg.get_target_for_username(&app_state.device.t_username).and_then(|(credentials, target)| {
+        app_state.app_state.try_check_network_access(&credentials, &fingerprint).ok().map(|user| (user, target))
+    });
+    let network_access_denied = resolved.is_none();
     let current_state = app_state.hd_scan_state.load(std::sync::atomic::Ordering::Acquire);
     if network_access_denied || current_state < 0 {
         axum::Json(json!({
@@ -312,48 +312,47 @@ async fn lineup_status(
         let final_state = if new_state > 100 { 100 } else { new_state };
 
         let cfg = Arc::clone(&app_state.app_state.app_config);
-        let num_of_channels =
-            if let Some((credentials, target)) = cfg.get_target_for_username(&app_state.device.t_username) {
-                if target.has_output(TargetType::M3u) {
-                    if let Some(iter) = iter_raw_m3u_target_playlist(&cfg, &target, None).await {
-                        let cred = Arc::clone(&credentials);
-                        iter.filter_map(move |res| {
-                            let cred = Arc::clone(&cred);
-                            async move {
-                                let item = res.ok()?;
-                                cred.allows_item_type(item.item_type).then_some(item)
-                            }
-                        })
-                        .count()
-                        .await
-                    } else {
-                        0
-                    }
-                } else if target.has_output(TargetType::Xtream) {
-                    let mut count = 0;
-                    for cluster in [XtreamCluster::Live, XtreamCluster::Video] {
-                        if credentials.allows_cluster(cluster) {
-                            if let Ok(stream) = XtreamPlaylistIterator::new(
-                                cluster,
-                                &cfg,
-                                &app_state.app_state.playlists,
-                                &target,
-                                None,
-                                &credentials,
-                            )
-                            .await
-                            {
-                                count += stream.filter_map(|entry| async move { entry.ok() }).count().await;
-                            }
+        let num_of_channels = if let Some((credentials, target)) = resolved {
+            if target.has_output(TargetType::M3u) {
+                if let Some(iter) = iter_raw_m3u_target_playlist(&cfg, &target, None).await {
+                    let cred = Arc::clone(&credentials);
+                    iter.filter_map(move |res| {
+                        let cred = Arc::clone(&cred);
+                        async move {
+                            let item = res.ok()?;
+                            cred.allows_item_type(item.item_type).then_some(item)
                         }
-                    }
-                    count
+                    })
+                    .count()
+                    .await
                 } else {
                     0
                 }
+            } else if target.has_output(TargetType::Xtream) {
+                let mut count = 0;
+                for cluster in [XtreamCluster::Live, XtreamCluster::Video] {
+                    if credentials.allows_cluster(cluster) {
+                        if let Ok(stream) = XtreamPlaylistIterator::new(
+                            cluster,
+                            &cfg,
+                            &app_state.app_state.playlists,
+                            &target,
+                            None,
+                            &credentials,
+                        )
+                        .await
+                        {
+                            count += stream.filter_map(|entry| async move { entry.ok() }).count().await;
+                        }
+                    }
+                }
+                count
             } else {
                 0
-            };
+            }
+        } else {
+            0
+        };
 
         if final_state >= 100 {
             app_state.hd_scan_state.store(-1, std::sync::atomic::Ordering::Release);
@@ -505,7 +504,7 @@ fn authorize_device_user(
             return Err(Box::new(axum::http::StatusCode::UNAUTHORIZED.into_response()));
         }
     }
-    app_state
+    let credentials = app_state
         .app_state
         .try_check_network_access(&credentials, fingerprint)
         .map_err(|err| Box::new(err.into_player_response(cfg.get_auth_error_status())))?;

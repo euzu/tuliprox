@@ -25,7 +25,7 @@
 
 use crate::user_repository::StoredProxyUserCredentials;
 use serde_json::Value;
-use shared::model::{ClusterFlags, NetworkAccessDto, ProxyType, ProxyUserStatus};
+use shared::model::{ClusterFlags, NetworkAccessDto, ProxyByNetworkDto, ProxyType, ProxyUserStatus};
 use std::{io, path::Path};
 use tuliprox_btree::{
     BPlusTreeRecoveryJournal, RecoveryBatch, RecoveryOpenReport, RecoveryOperation, RecoveryPaths, RecoveryPolicy,
@@ -405,6 +405,10 @@ pub(crate) struct StoredApiUserV8 {
     pub music_id: Option<String>,
     #[serde(default)]
     pub exp_date_from_inputs: bool,
+    // Trailing slot for the proxy-by-network rules. Older 25-field rows
+    // decode with None here; see StoredProxyUserCredentials.
+    #[serde(default)]
+    pub proxy_by_network: Option<Vec<ProxyByNetworkDto>>,
 }
 
 impl StoredApiUserV8 {
@@ -435,6 +439,7 @@ impl StoredApiUserV8 {
             subsonic_password: None,
             music_id: None,
             exp_date_from_inputs: false,
+            proxy_by_network: None,
         }
     }
 
@@ -449,10 +454,10 @@ impl StoredApiUserV8 {
     pub(crate) fn from_v1(v1: &StoredApiUserV1) -> Self { Self::from_v7(StoredApiUserV7::from_v1(v1)) }
 }
 
-// The persisted credentials and the V8 layout carry the same 25 fields, so a
+// The persisted credentials and the V8 layout carry the same 26 fields, so a
 // recovery snapshot converts without a `MessagePack` round trip.
 impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
-    /// Copies all 25 stored fields; both types share the V8 layout.
+    /// Copies all 26 stored fields; both types share the V8 layout.
     fn from(stored: &StoredProxyUserCredentials) -> Self {
         Self {
             target: stored.target.clone(),
@@ -480,6 +485,7 @@ impl From<&StoredProxyUserCredentials> for StoredApiUserV8 {
             subsonic_password: stored.subsonic_password.clone(),
             music_id: stored.music_id.clone(),
             exp_date_from_inputs: stored.exp_date_from_inputs,
+            proxy_by_network: stored.proxy_by_network.clone(),
         }
     }
 }
@@ -522,7 +528,7 @@ pub(crate) fn classify_user_record(value: Value) -> io::Result<UserRecordDecode>
             return decode_record(Value::Array(fields))
                 .map(|user: StoredApiUserV7| UserRecordDecode::Complete(StoredApiUserV8::from_v7(user)))
         }
-        22..=25 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
+        22..=26 => return decode_record(Value::Array(fields)).map(UserRecordDecode::Complete),
         _ => return Err(invalid("stored user record has an unsupported field count")),
     }
     let trailing = fields.split_off(18);
@@ -612,6 +618,8 @@ pub(crate) struct ApiUserRecovery {
     pub music_id: Option<String>,
     #[serde(default)]
     pub exp_date_from_inputs: bool,
+    #[serde(default)]
+    pub proxy_by_network: Option<Vec<ProxyByNetworkDto>>,
 }
 
 impl From<&StoredApiUserV8> for ApiUserRecovery {
@@ -642,6 +650,7 @@ impl From<&StoredApiUserV8> for ApiUserRecovery {
             subsonic_password: v8.subsonic_password.clone(),
             music_id: v8.music_id.clone(),
             exp_date_from_inputs: v8.exp_date_from_inputs,
+            proxy_by_network: v8.proxy_by_network.clone(),
         }
     }
 }
@@ -674,6 +683,7 @@ impl From<&ApiUserRecovery> for StoredApiUserV8 {
             subsonic_password: recovery.subsonic_password.clone(),
             music_id: recovery.music_id.clone(),
             exp_date_from_inputs: recovery.exp_date_from_inputs,
+            proxy_by_network: recovery.proxy_by_network.clone(),
         }
     }
 }
@@ -706,6 +716,7 @@ impl From<&StoredApiUserV7> for ApiUserRecovery {
             subsonic_password: None,
             music_id: None,
             exp_date_from_inputs: false,
+            proxy_by_network: None,
         }
     }
 }
@@ -738,6 +749,7 @@ impl From<&StoredProxyUserCredentials> for ApiUserRecovery {
             subsonic_password: stored.subsonic_password.clone(),
             music_id: stored.music_id.clone(),
             exp_date_from_inputs: stored.exp_date_from_inputs,
+            proxy_by_network: stored.proxy_by_network.clone(),
         }
     }
 }
@@ -770,6 +782,7 @@ impl From<&ApiUserRecovery> for StoredProxyUserCredentials {
             subsonic_password: recovery.subsonic_password.clone(),
             music_id: recovery.music_id.clone(),
             exp_date_from_inputs: recovery.exp_date_from_inputs,
+            proxy_by_network: recovery.proxy_by_network.clone(),
         }
     }
 }
@@ -982,7 +995,9 @@ mod tests {
         SUPPORTED_VALUE_VERSIONS,
     };
     use serde_json::Value;
-    use shared::model::{ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType};
+    use shared::model::{
+        ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyByNetworkDto, ProxyType,
+    };
 
     fn user_to_value_array<T: serde::Serialize>(user: &T) -> Vec<Value> {
         let bytes = rmp_serde::to_vec(user).expect("serialize with rmp_serde");
@@ -1092,6 +1107,13 @@ mod tests {
         assert_eq!(decoded, recovery);
     }
 
+    fn complete_user_record(fields: Vec<Value>) -> StoredApiUserV8 {
+        match classify_user_record(Value::Array(fields)) {
+            Ok(UserRecordDecode::Complete(user)) => user,
+            other => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
     #[test]
     fn classify_user_record_complete_layouts() {
         let v1_record = v1();
@@ -1127,7 +1149,11 @@ mod tests {
         let arr_17 = user_to_value_array(&v4_record);
         let arr_21 = user_to_value_array(&v7_record);
         v8_record.exp_date_from_inputs = true;
-        let arr_25 = user_to_value_array(&v8_record);
+        v8_record.proxy_by_network =
+            Some(vec![ProxyByNetworkDto { networks: vec!["192.168.0.0/16".to_string()], proxy: ProxyType::Redirect }]);
+        let arr_26 = user_to_value_array(&v8_record);
+        let mut arr_25 = arr_26.clone();
+        arr_25.pop();
         let mut arr_24 = arr_25.clone();
         arr_24.pop();
         let mut arr_23 = arr_24.clone();
@@ -1144,58 +1170,48 @@ mod tests {
         assert_eq!(arr_23.len(), 23);
         assert_eq!(arr_24.len(), 24);
         assert_eq!(arr_25.len(), 25);
+        assert_eq!(arr_26.len(), 26);
 
         assert!(matches!(classify_user_record(Value::Array(arr_13)), Ok(UserRecordDecode::Complete(_))));
         assert!(matches!(classify_user_record(Value::Array(arr_14)), Ok(UserRecordDecode::Complete(_))));
         assert!(matches!(classify_user_record(Value::Array(arr_15)), Ok(UserRecordDecode::Complete(_))));
         assert!(matches!(classify_user_record(Value::Array(arr_17)), Ok(UserRecordDecode::Complete(_))));
-        match classify_user_record(Value::Array(arr_21)) {
-            Ok(UserRecordDecode::Complete(user)) => {
-                assert_eq!(user.network_access, Some(network_dto.clone()));
-                assert_eq!(user.plan.as_deref(), Some("gold"));
-                assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
-                assert_eq!(user.player_features, None);
-            }
-            other => panic!("expected Complete for 21 fields, got {other:?}"),
+        let user = complete_user_record(arr_21);
+        assert_eq!(user.network_access, Some(network_dto.clone()));
+        assert_eq!(user.plan.as_deref(), Some("gold"));
+        assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
+        assert_eq!(user.player_features, None);
+
+        let rules =
+            Some(vec![ProxyByNetworkDto { networks: vec!["192.168.0.0/16".to_string()], proxy: ProxyType::Redirect }]);
+        for (fields, expect_rules) in [(arr_26, rules), (arr_25, None)] {
+            let user = complete_user_record(fields);
+            assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
+            assert!(user.exp_date_from_inputs);
+            assert_eq!(user.proxy_by_network, expect_rules, "trailing rules slot");
         }
-        match classify_user_record(Value::Array(arr_25)) {
-            Ok(UserRecordDecode::Complete(user)) => {
-                assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
-                assert!(user.exp_date_from_inputs);
-            }
-            other => panic!("expected Complete for 25 fields, got {other:?}"),
-        }
-        match classify_user_record(Value::Array(arr_24)) {
-            Ok(UserRecordDecode::Complete(user)) => {
-                assert_eq!(user.network_access, Some(network_dto.clone()));
-                assert_eq!(user.plan.as_deref(), Some("gold"));
-                assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
-                assert_eq!(user.player_features, Some(features_dto.clone()));
-                assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
-                assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
-                assert!(!user.exp_date_from_inputs, "24-field rows decode without the switch");
-            }
-            other => panic!("expected Complete for 24 fields, got {other:?}"),
-        }
-        match classify_user_record(Value::Array(arr_23)) {
-            Ok(UserRecordDecode::Complete(user)) => {
-                assert_eq!(user.player_features, Some(features_dto.clone()));
-                assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
-                assert_eq!(user.music_id, None, "23-field rows decode without a music id");
-            }
-            other => panic!("expected Complete for 23 fields, got {other:?}"),
-        }
-        match classify_user_record(Value::Array(arr_22)) {
-            Ok(UserRecordDecode::Complete(user)) => {
-                assert_eq!(user.network_access, Some(network_dto));
-                assert_eq!(user.plan.as_deref(), Some("gold"));
-                assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
-                assert_eq!(user.player_features, Some(features_dto));
-                assert_eq!(user.subsonic_password, None);
-                assert_eq!(user.music_id, None);
-            }
-            other => panic!("expected Complete for 22 fields, got {other:?}"),
-        }
+
+        let user = complete_user_record(arr_24);
+        assert_eq!(user.network_access, Some(network_dto.clone()));
+        assert_eq!(user.plan.as_deref(), Some("gold"));
+        assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
+        assert_eq!(user.player_features, Some(features_dto.clone()));
+        assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+        assert_eq!(user.music_id.as_deref(), Some("music-id-1"));
+        assert!(!user.exp_date_from_inputs, "24-field rows decode without the switch");
+
+        let user = complete_user_record(arr_23);
+        assert_eq!(user.player_features, Some(features_dto.clone()));
+        assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+        assert_eq!(user.music_id, None, "23-field rows decode without a music id");
+
+        let user = complete_user_record(arr_22);
+        assert_eq!(user.network_access, Some(network_dto));
+        assert_eq!(user.plan.as_deref(), Some("gold"));
+        assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
+        assert_eq!(user.player_features, Some(features_dto));
+        assert_eq!(user.subsonic_password, None);
+        assert_eq!(user.music_id, None);
     }
 
     #[test]
@@ -1296,8 +1312,8 @@ mod tests {
             classify_user_record(Value::Array(arr_20_null_string)).expect_err("20 fields [Null, String] must fail");
         assert!(!err.to_string().contains(&password), "error message leaked password: {err}");
 
-        // Unsupported counts (12, 16, 26) -> Err
-        for count in [12, 16, 26] {
+        // Unsupported counts (12, 16, 27) -> Err
+        for count in [12, 16, 27] {
             let mut fields = arr_18_base.clone();
             fields.resize(count, Value::Null);
             let err = classify_user_record(Value::Array(fields)).expect_err("unsupported count must fail");

@@ -1569,10 +1569,19 @@ fn keep_env_references(target: &mut Value, raw: &Value, resolved: &Value, wanted
                 }
             }
         } else if target.len() == wanted.len() {
-            for (target, wanted) in target.iter_mut().zip(wanted) {
+            let target_len = target.len();
+            for (index, (target, wanted)) in target.iter_mut().zip(wanted).enumerate() {
                 let unchanged = resolved.iter().position(|resolved| resolved == wanted);
                 if let Some(raw) = unchanged.map(|position| &raw[position]).filter(|raw| has_env_reference(raw)) {
                     target.clone_from(raw);
+                } else if target_len == resolved.len() {
+                    // A changed object entry (for example one proxy_by_network rule) keeps the
+                    // references of its unchanged fields when the entries line up by position.
+                    if let (Some(raw_item), Some(resolved_item)) = (raw.get(index), resolved.get(index)) {
+                        if target.is_object() && resolved_item.is_object() {
+                            keep_env_references(target, raw_item, resolved_item, wanted, &[]);
+                        }
+                    }
                 }
             }
         }
@@ -4251,6 +4260,32 @@ plans:
         assert!(text.contains("${env:TULIPROX_TEST_SAVE_CIDR}"), "{text}");
         assert!(!text.contains("192.168.7.0/24"), "{text}");
         std::env::remove_var("TULIPROX_TEST_SAVE_CIDR");
+    }
+
+    #[tokio::test]
+    async fn adding_a_rule_network_keeps_the_env_reference_of_the_others() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_RULE_CIDR", "192.168.7.0/24");
+        let yaml = format!(
+            "{ALICE_YAML}        proxy_by_network:\n          - networks:\n              - ${{env:TULIPROX_TEST_SAVE_RULE_CIDR}}\n            proxy: redirect\n"
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let live = loaded_api_proxy(&app_config).await;
+        let mut wanted = shared::model::ApiProxyConfigDto::from(&live);
+        let rule =
+            wanted.user[0].credentials[0].proxy_by_network.as_mut().and_then(|rules| rules.first_mut()).expect("rule");
+        rule.networks.insert(0, "10.0.0.0/8".to_string());
+
+        super::save_api_proxy_preserving_env(&proxy_path.to_string_lossy(), &dir.path().to_string_lossy(), &wanted)
+            .await
+            .expect("save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("10.0.0.0/8"), "{text}");
+        assert!(text.contains("${env:TULIPROX_TEST_SAVE_RULE_CIDR}"), "{text}");
+        assert!(!text.contains("192.168.7.0/24"), "{text}");
+        std::env::remove_var("TULIPROX_TEST_SAVE_RULE_CIDR");
     }
 
     #[tokio::test]

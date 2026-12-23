@@ -160,6 +160,7 @@ whose `plan` cannot be resolved or whose `filter` is invalid is refused regardle
 | `username` / `password` | String   |   Yes    |            | The standard Xtream-Codes / M3U credentials used for authentication. Must be unique and must not start with `music:` (reserved prefix of the music state keys, see [Music API](<./music-api.md>)).                                                                                                                                                                                                                                    |
 | `token`                 | String   |    No    | `None`     | Allows login via a URL parameter (`?token=XYZ`) instead of user/pass. Must be globally unique if set.                                                                                                                                                                                                                                                                                                                                 |
 | `proxy`                 | Enum     |    No    | `redirect` | Defines the proxy mode for this user (see [proxy modes](#proxy-modes-proxy) below).                                                                                                                                                                                                                                                                                                                                                   |
+| `proxy_by_network`      | List     |    No    | `None`     | Proxy mode by client network: the first rule whose `networks` contain the client address wins, otherwise `proxy` counts. See [Proxy Mode by Network](#proxy-mode-by-network) below.                                                                                                                                                                                                                                                   |
 | `output_clusters`       | List     |    No    | `all`      | Optional per-user cluster filter for the assigned target. Supported values are `live`, `vod`, and `series`. This controls which clusters are exposed to the user in generated playlists and stream/API responses. At least one cluster should be selected for the filter to be meaningful. If the field is omitted, or resolves to no active cluster selection, the filter is treated as inactive and **all clusters are delivered**. |
 | `server`                | String   |    No    | `default`  | Which server block (host/port) is rendered into the playlist for this user.                                                                                                                                                                                                                                                                                                                                                           |
 | `epg_timeshift`         | String   |    No    | `None`     | Shifts EPG times for users in different time zones. Formats supported: `[-+]hh:mm` or `TimeZone`. Examples: `-2:30` (minus 2h30m), `1:45` (1h45m), `+0:15` (15m), `2` (2h), `:30` (30m), `:3` (3m), `Europe/Paris`, `America/New_York`. Only applies when `epg_url` is configured.                                                                                                                                                    |
@@ -245,6 +246,28 @@ reverse_proxy:
 **Operator logging:** Denied requests emit structured logs:
 `Network access denied: user="john" client_ip="203.0.113.5" reason=no_country_match`. Possible reasons:
 `no_cidr_match`, `no_country_match`, `geoip_unavailable`, `country_unknown`, `malformed_client_ip`.
+
+---
+
+### Proxy Mode by Network
+
+`proxy_by_network` picks the proxy mode of a user by the network of the client. The rules are checked in order; the
+first rule with a network that contains the client address wins. Without a match, or without a readable client
+address, the configured `proxy` counts. An IPv4-mapped IPv6 address counts as its IPv4 address. Every entry of
+`networks` needs CIDR notation (a plain address without a prefix length is not accepted, like in
+`network_access.networks`), and a rule without networks is a configuration error.
+
+```yaml
+proxy: reverse
+proxy_by_network:
+  - networks: ["192.168.0.0/16", "fd00::/8"]
+    proxy: redirect
+```
+
+With this setting, players at home get redirect URLs while players outside the home network get streams through the
+server. Two limits apply: a playlist that was loaded at home keeps its redirect URLs until the player loads it again,
+and behind a reverse proxy the client address must be forwarded (`X-Forwarded-For`), otherwise tuliprox only sees
+the address of the proxy.
 
 ---
 

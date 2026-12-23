@@ -291,9 +291,10 @@ pub(super) async fn hls_api_stream_leaked_relative(
     request_query: Option<&str>,
     is_head: bool,
 ) -> axum::response::Response {
-    if let Err(e) = app_state.check_network_access(&user, &fingerprint) {
-        return e.into_player_response(app_state.app_config.get_auth_error_status());
-    }
+    let user = match app_state.check_network_access(&user, &fingerprint) {
+        Ok(user) => user,
+        Err(e) => return e.into_player_response(app_state.app_config.get_auth_error_status()),
+    };
     let Some(origin_url) = resolve_leaked_hls_relative_origin(&session_stream_url, &relative_path, request_query)
     else {
         return StatusCode::NOT_FOUND.into_response();
