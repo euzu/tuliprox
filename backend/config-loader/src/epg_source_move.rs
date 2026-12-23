@@ -12,7 +12,7 @@ use shared::{
     error::TuliproxError,
     model::{ConfigDto, EpgSourceDto, NamedEpgSourceDto, SourcesConfigDto},
 };
-use std::{ops::Range, path::Path};
+use std::{collections::HashSet, ops::Range, path::Path};
 use tuliprox_core::{
     model::Config,
     utils::{resolve_env_var, EnvResolvingReader},
@@ -121,6 +121,11 @@ async fn guides(text: &str) -> Result<Vec<Vec<EpgSourceDto>>, TuliproxError> {
     let mut sources: SourcesConfigDto = shared::utils::yaml_from_reader(reader)
         .map_err(|_| refused("can not be read after its env values are resolved"))?;
     crate::prepare_sources_batch(&mut sources, true).await?;
+    // A name can come from an env value, which the move does not see.
+    let mut names = HashSet::new();
+    if !sources.epg_sources.iter().flatten().all(|source| names.insert(source.name.trim())) {
+        return Err(refused("two EPG sources would have the same name"));
+    }
     let guides = sources.inputs.into_iter().map(|input| {
         let sources = input.epg.map(|epg| epg.t_sources).unwrap_or_default();
         sources.into_iter().map(|source| EpgSourceDto { t_name: None, t_input: None, ..source }).collect()
@@ -402,6 +407,19 @@ sources: []
              inputs:\n- name: a\n  type: m3u\n  url: http://a.invalid/a.m3u\n  epg:\n    sources:\n\
              \x20   - source: guide\n    - source: \"own.xml\"\nsources: []"
         );
+    }
+
+    #[tokio::test]
+    async fn a_name_from_an_env_value_is_not_used_twice() {
+        // Without a value the reference stays as it is, `PATH` always has one.
+        let name = std::env::var("PATH").expect("PATH");
+        let text = format!(
+            "epg_sources:\n- name: ${{env:PATH}}\n  url: http://x.invalid/x.xml\n- name: '{name}'\n  url: /data/a.xml\n\
+             inputs:\n- name: a\n  type: m3u\n  url: http://a.invalid/a.m3u\n  epg:\n    sources:\n\
+             \x20   - url: /data/own.xml\nsources: []\n"
+        );
+        let err = moved_text(&text).await.expect_err("the same start would refuse the file");
+        assert!(err.to_string().contains("same name"), "{err}");
     }
 
     #[tokio::test]

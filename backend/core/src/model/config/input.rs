@@ -274,7 +274,7 @@ pub fn refresh_auto_epg_sources(inputs: &mut [Arc<ConfigInput>], changed: &[Arc<
     }
     let accounts = inputs.to_vec();
     for input in inputs.iter_mut().filter(|input| input.uses_auto_epg_of(changed)) {
-        Arc::make_mut(input).refresh_auto_epg_sources(&accounts)?;
+        Arc::make_mut(input).refresh_auto_epg_sources(&accounts, changed)?;
     }
     Ok(())
 }
@@ -345,23 +345,35 @@ impl ConfigInput {
         sources.filter(|source| source.is_auto()).map(|source| source.t_input.as_deref().unwrap_or(&self.name))
     }
 
-    /// Resolves the declared `auto` sources again. `inputs` provides the accounts of linked sources.
-    fn refresh_auto_epg_sources(&mut self, inputs: &[Arc<Self>]) -> Result<(), TuliproxError> {
+    /// Resolves the declared `auto` sources of the `changed` accounts again. `inputs` provides the accounts of linked
+    /// sources. An account that has no usable credentials at the moment keeps its last address.
+    fn refresh_auto_epg_sources(&mut self, inputs: &[Arc<Self>], changed: &[Arc<str>]) -> Result<(), TuliproxError> {
         let Some(sources) = self.epg.as_ref().and_then(|epg| epg.configured_sources.clone()) else {
             return Ok(());
         };
+        let mut input = self.epg_account();
+        let has_own_auto = sources.iter().any(|source| source.is_auto() && source.t_name.is_none());
+        if has_own_auto && input.generate_auto_epg_url().is_err() {
+            return Ok(());
+        }
         let mut addresses = Vec::new();
         for source in sources.iter().filter(|source| source.is_auto()) {
             let (Some(name), Some(account)) = (source.t_name.as_ref(), source.t_input.as_deref()) else { continue };
-            let url = inputs
-                .iter()
-                .find(|input| input.name.as_ref() == account)
-                .ok_or_else(|| format!("input '{account}' is not defined"))
-                .and_then(|input| input.epg_account().generate_auto_epg_url())
-                .map_err(|err| TuliproxError::ConfigEpg(format!("EPG source '{name}': {err}")))?;
+            let last =
+                self.epg.iter().flat_map(|epg| &epg.sources).find(|known| known.name.as_deref() == Some(&**name));
+            let last = last.map(|known| known.url.clone());
+            let url = match last {
+                Some(last) if !changed.iter().any(|changed| changed.as_ref() == account) => last,
+                last => inputs
+                    .iter()
+                    .find(|input| input.name.as_ref() == account)
+                    .ok_or_else(|| format!("input '{account}' is not defined"))
+                    .and_then(|input| input.epg_account().generate_auto_epg_url())
+                    .or_else(|err| last.ok_or(err))
+                    .map_err(|err| TuliproxError::ConfigEpg(format!("EPG source '{name}': {err}")))?,
+            };
             addresses.push(NamedEpgSourceDto { name: name.clone(), t_url: Some(url), ..Default::default() });
         }
-        let mut input = self.epg_account();
         input.epg = Some(EpgConfigDto { sources: Some(sources), ..Default::default() });
         // The declared sources hold no links any more, see `EpgConfigDto::t_declared`.
         input.prepare_epg(true, &addresses)?;

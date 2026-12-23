@@ -219,9 +219,18 @@ mod tests {
         let untouched = Arc::clone(&inputs[1]);
         crate::model::refresh_auto_epg_sources(&mut inputs, &["a".intern()]).unwrap();
 
-        assert_eq!(urls(&inputs, 2), [guide("b", "new"), guide("a", "new")]);
+        assert_eq!(
+            urls(&inputs, 2),
+            [guide("b", "old"), guide("a", "new")],
+            "only the changed account is resolved again"
+        );
         assert_eq!(inputs[2].epg.as_ref().unwrap().sources[1].priority, 5);
         assert!(Arc::ptr_eq(&untouched, &inputs[1]), "an input without a guide of this account stays as it is");
+
+        let account = Arc::make_mut(&mut inputs[1]);
+        (account.username, account.password, account.url) = (None, None, "http://b.invalid".into());
+        crate::model::refresh_auto_epg_sources(&mut inputs, &["b".intern()]).unwrap();
+        assert_eq!(urls(&inputs, 2), [guide("b", "old"), guide("a", "new")], "without credentials the address stays");
     }
 
     #[test]
