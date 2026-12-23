@@ -213,6 +213,9 @@ fn text_too_long() -> EvalResult { Failure(format!("The text is longer than {MAX
 fn limit_text(result: EvalResult) -> EvalResult {
     match result {
         Value(text) if text.len() > MAX_TEXT_LEN => text_too_long(),
+        Named(values) if values.iter().map(|(key, value)| key.len() + value.len()).sum::<usize>() > MAX_TEXT_LEN => {
+            text_too_long()
+        }
         result => result,
     }
 }

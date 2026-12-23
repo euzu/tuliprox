@@ -307,13 +307,15 @@ pub async fn parse_sources_file_from_path(
 const SIGNING_KEY: &[u8] = b"redirect_signing";
 
 /// A signing secret can also name a file. A reference stays a reference here, so the value behind it
-/// is always taken as the secret itself, also when it starts with a slash.
-fn keep_signing_secret_references(resolved: &mut SourcesConfigDto, written: &SourcesConfigDto) {
-    for (input, written) in resolved.inputs.iter_mut().zip(&written.inputs) {
-        let secret = written.options.as_ref().and_then(|options| options.redirect_signing.as_ref()).map(|s| &s.secret);
+/// is always taken as the secret itself, also when it starts with a slash. `written` is untyped: before
+/// the references are resolved, a number in the file can still be a text.
+fn keep_signing_secret_references(resolved: &mut SourcesConfigDto, written: &Value) {
+    let Some(written) = written.get("inputs").and_then(Value::as_array) else { return };
+    for (input, written) in resolved.inputs.iter_mut().zip(written) {
+        let secret = written.pointer("/options/redirect_signing/secret").and_then(Value::as_str);
         let signing = input.options.as_mut().and_then(|options| options.redirect_signing.as_mut());
         if let (Some(secret), Some(signing)) = (secret.filter(|s| shared::model::is_env_reference(s)), signing) {
-            signing.secret.clone_from(secret);
+            signing.secret = secret.to_string();
         }
     }
 }
@@ -336,7 +338,7 @@ async fn parse_sources_file_with_revision(
                 shared::utils::yaml_from_reader::<_, SourcesConfigDto>(utils::EnvResolvingReader::new(reader))?;
             if let Some(written) = written {
                 let reader = utils::file_reader(std::io::Cursor::new(written));
-                keep_signing_secret_references(&mut sources, &shared::utils::yaml_from_reader(reader)?);
+                keep_signing_secret_references(&mut sources, &shared::utils::yaml_from_reader::<_, Value>(reader)?);
             }
             Ok(sources)
         } else {
@@ -4331,18 +4333,21 @@ plans:
         let dir = tempdir().expect("temp dir");
         std::env::set_var("TULIPROX_TEST_SLASH_SECRET", "/s3cr3t/value");
         std::env::set_var("TULIPROX_TEST_SLASH_HOST", "http://provider.example");
+        std::env::set_var("TULIPROX_TEST_SLASH_LIMIT", "2");
         let path = dir.path().join("source.yml");
-        let yaml = "inputs:\n  - name: plain\n    type: m3u\n    url: http://provider.example/a.m3u\n  - name: signed\n    type: m3u\n    url: ${env:TULIPROX_TEST_SLASH_HOST}/b.m3u\n    options:\n      redirect_signing:\n        secret: ${env:TULIPROX_TEST_SLASH_SECRET}\nsources: []\n";
+        let yaml = "inputs:\n  - name: plain\n    type: m3u\n    url: http://provider.example/a.m3u\n  - name: signed\n    type: m3u\n    url: ${env:TULIPROX_TEST_SLASH_HOST}/b.m3u\n    max_connections: ${env:TULIPROX_TEST_SLASH_LIMIT}\n    options:\n      redirect_signing:\n        secret: ${env:TULIPROX_TEST_SLASH_SECRET}\nsources: []\n";
         tokio::fs::write(&path, yaml).await.expect("source.yml");
 
         let sources = super::parse_sources_file_from_path(&path, true).await.expect("sources");
         assert_eq!(sources.inputs[1].url, "http://provider.example/b.m3u");
+        assert_eq!(sources.inputs[1].max_connections, 2);
         let options = sources.inputs[1].options.as_ref().expect("options");
         let signing =
             tuliprox_core::model::RedirectSigningConfig::from(options.redirect_signing.as_ref().expect("signing"));
         assert_eq!(signing.secret, "/s3cr3t/value");
         std::env::remove_var("TULIPROX_TEST_SLASH_SECRET");
         std::env::remove_var("TULIPROX_TEST_SLASH_HOST");
+        std::env::remove_var("TULIPROX_TEST_SLASH_LIMIT");
     }
 
     #[tokio::test]
