@@ -44,8 +44,8 @@ use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::window;
 use yew::{platform::spawn_local, prelude::*, suspense::use_future};
 
-/// How long the note about a changed configuration stays. It comes without a click, so it stays a bit longer.
-const CONFIG_CHANGE_TOAST_MS: u32 = 6000;
+/// How long the note about a changed configuration stays. It comes without a click, so it stays longer.
+const CONFIG_CHANGE_TOAST_MS: u32 = 15_000;
 const LAST_HOME_VIEW_STORAGE_KEY: &str = "tp_last_home_view";
 /// The panel of a plugin menu page; it is shown while a `#plugin/...` route is active.
 const PLUGIN_PAGE_PANEL: &str = "plugin_page";
@@ -259,7 +259,7 @@ pub fn Home() -> Html {
                     if !services_ctx_clone.event.is_config_change_message_blocked() {
                         services_ctx_clone.toastr.warning_with_options(
                             format!("{}: {config_type}", translate_clone.t("MESSAGES.CONFIG_CHANGED")),
-                            ToastOptions { close_mode: ToastCloseMode::Auto(CONFIG_CHANGE_TOAST_MS) },
+                            ToastOptions { close_mode: ToastCloseMode::Countdown(CONFIG_CHANGE_TOAST_MS) },
                         );
                     }
                     if !setup_mode

@@ -67,8 +67,10 @@ pub enum ToastType {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastCloseMode {
+    /// Goes away after this many milliseconds.
     Auto(u32),
-    Manual,
+    /// The same, for a message that stays longer: it shows its remaining time and has a close button.
+    Countdown(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,10 +91,11 @@ pub struct Toast {
 }
 
 impl Toast {
-    pub fn duration_ms(&self) -> Option<u32> {
+    /// The time to show on a message with a countdown.
+    pub fn countdown_ms(&self) -> Option<u32> {
         match self.close_mode {
-            ToastCloseMode::Auto(ms) => Some(ms),
-            ToastCloseMode::Manual => None,
+            ToastCloseMode::Countdown(ms) => Some(ms),
+            ToastCloseMode::Auto(_) => None,
         }
     }
 }
@@ -157,18 +160,20 @@ impl ToastrService {
             close_mode: options.close_mode,
         };
         let toast_id = toast.id;
-        if let Some(replaced) = state.add_toast(toast) {
-            // The new one starts with its full time.
-            self.timers.borrow_mut().remove(&replaced);
-        }
+        // The message that takes the place of a visible one starts with its full time, and stays paused under the
+        // pointer: the browser does not report that it entered the new element.
+        let replaced = state.add_toast(toast).and_then(|id| self.timers.borrow_mut().remove(&id));
+        let is_paused = replaced.is_some_and(|timer| timer.timeout.is_none());
 
         if let Some(subscriber) = self.subscriber.borrow().as_ref() {
             subscriber(state.toasts.clone());
         }
         drop(state);
 
-        if let ToastCloseMode::Auto(duration_ms) = options.close_mode {
-            self.schedule_dismiss(toast_id, duration_ms);
+        let (ToastCloseMode::Auto(duration_ms) | ToastCloseMode::Countdown(duration_ms)) = options.close_mode;
+        self.schedule_dismiss(toast_id, duration_ms);
+        if is_paused {
+            self.pause(toast_id);
         }
     }
 

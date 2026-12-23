@@ -52,20 +52,6 @@ pub fn ToastrView() -> Html {
                                 ToastType::Error => "error",
                             };
 
-                            let on_close = {
-                                let service_ctx = service_ctx.clone();
-                                let id = toast.id;
-                                Callback::from(move |(_name, _e)| service_ctx.toastr.dismiss(id))
-                            };
-                            let close_btn = html! {
-                                <IconButton
-                                    name={"toastr-close"}
-                                    icon={"Close"}
-                                    aria_label={translate.t("LABEL.CLOSE")}
-                                    onclick={on_close}
-                                />
-                            };
-
                             let copy_btn = if matches!(toast.toast_type, ToastType::Error) && *clipboard.is_supported {
                                 let on_copy = {
                                     let clipboard = clipboard.clone();
@@ -106,16 +92,27 @@ pub fn ToastrView() -> Html {
                                 })
                             };
 
-                            // Auto-dismiss toasts get a progress bar whose duration matches the timer.
-                            let progress = match toast.duration_ms() {
-                                Some(duration_ms) => html! {
-                                    <div
-                                        class="tp__toast__progress"
-                                        style={format!("animation-duration: {duration_ms}ms")}
-                                    />
-                                },
-                                None => html! {},
-                            };
+                            let countdown = toast.countdown_ms().map(|duration_ms| {
+                                let on_close = {
+                                    let service_ctx = service_ctx.clone();
+                                    let id = toast.id;
+                                    Callback::from(move |(_name, _e)| service_ctx.toastr.dismiss(id))
+                                };
+                                html! {
+                                    <>
+                                        <IconButton
+                                            name={"toastr-close"}
+                                            icon={"Close"}
+                                            aria_label={translate.t("LABEL.CLOSE")}
+                                            onclick={on_close}
+                                        />
+                                        <div
+                                            class="tp__toast__progress"
+                                            style={format!("animation-duration: {duration_ms}ms")}
+                                        />
+                                    </>
+                                }
+                            });
 
                             let is_error = matches!(toast.toast_type, ToastType::Error);
                             let toast_role = if is_error { "alert" } else { "status" };
@@ -135,8 +132,7 @@ pub fn ToastrView() -> Html {
                                         { render_message(&toast.message) }
                                     </span>
                                     { copy_btn }
-                                    { close_btn }
-                                    { progress }
+                                    { countdown }
                                 </div>
                             }
                         }
