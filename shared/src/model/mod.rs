@@ -83,6 +83,7 @@ pub mod system_info;
 mod target_analytics;
 mod target_bouquet;
 mod target_type;
+mod template_file;
 mod transfer;
 mod tv_channels;
 mod ui_playlist_item;
@@ -114,9 +115,9 @@ pub use self::{
     scheduled_task_failure::*, search_fields::*, search_request::*, server_lifecycle::*, short_epg::*, stalker::*,
     stalker_item::*, stats::*, status_check::*, stream_history::*, stream_history_record::*, stream_info::*,
     stream_meter::*, stream_probe_failure::*, stream_properties::*, strm_export_style::*, system_info::*,
-    target_analytics::*, target_bouquet::*, target_type::*, transfer::*, tv_channels::*, ui_playlist_item::*,
-    user_command::*, user_failover::*, user_id::*, user_lifecycle::*, user_stream::*, uuidtype::*, watch_health::*,
-    watch_progress::*, web_socket::*, xtream::*,
+    target_analytics::*, target_bouquet::*, target_type::*, template_file::*, transfer::*, tv_channels::*,
+    ui_playlist_item::*, user_command::*, user_failover::*, user_id::*, user_lifecycle::*, user_stream::*, uuidtype::*,
+    watch_health::*, watch_progress::*, web_socket::*, xtream::*,
 };
 pub use ids::*;
 pub use prepare::*;

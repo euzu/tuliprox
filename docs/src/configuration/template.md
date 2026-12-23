@@ -107,6 +107,20 @@ template_path: ./config/template.d
 
 *Important: The names of the templates (`name`) must be globally unique across all files!*
 
+## Editing template files
+
+Template files can be read and saved over the API, like the mapping files: `GET /api/v1/config/template-files`
+lists the files behind `template_path` (one file or a directory) in merge order with raw text, content hash and
+the template names each file defines. `${env:VAR}` references are served unresolved.
+`PUT /api/v1/config/template-files/{name}` saves one file hash-checked (409 on conflict) after validating the
+complete set in memory - the template files, the inline templates of `source.yml` and the mapping files, the
+target filters, the mappings and the user filters of `api-proxy.yml` - and
+`POST /api/v1/config/template-files/check` runs the same validation without writing.
+Removing or renaming a template that is still used is refused. Nothing invalid reaches the disk; a valid save is
+written byte for byte (comments stay), backed up and reloaded once, like a hand edit of the file.
+Reading needs the **config read** permission (`config.read`), saving and checking need **config write**
+(`config.write`). See the [REST API cookbook](../rest-api-cookbook.md#configuration) for the endpoint list.
+
 ### CLI Overrides
 
 You can override template loading via CLI:

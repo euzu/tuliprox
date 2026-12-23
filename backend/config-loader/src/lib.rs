@@ -483,12 +483,11 @@ pub fn read_config_file(
     read_config_file_with_options(config_file, ReadConfigOptions { resolve_env, include_computed })
 }
 
-#[allow(clippy::too_many_lines)]
-pub fn read_templates(
-    template_file_path: Option<&str>,
-    resolve_env: bool,
-    sources_inline_templates: Option<&[PatternTemplate]>,
-    mappings_inline_templates: Option<&[PatternTemplate]>,
+/// Merges labeled template groups, refuses duplicate names across all
+/// groups and prepares the merged templates. The label names the source of
+/// a group in the duplicate answer.
+pub fn build_prepared_template_bundle(
+    groups: &[(String, Vec<PatternTemplate>)],
 ) -> Result<PreparedTemplateBundle, TuliproxError> {
     struct TemplateNameUsage {
         count: usize,
@@ -503,43 +502,11 @@ pub fn read_templates(
         entry.sources.insert(source.to_string());
     }
 
-    let mut loaded_template_files: Vec<String> = Vec::new();
     let mut merged_templates: Vec<PatternTemplate> = Vec::new();
     let mut template_name_usage: HashMap<String, TemplateNameUsage> = HashMap::new();
-
-    if let Some(path) = template_file_path {
-        if let Some((template_paths, definition)) = read_templates_file(path, resolve_env)? {
-            let file_source_label = if template_paths.is_empty() {
-                format!("template file: {path}")
-            } else if template_paths.len() == 1 {
-                format!("template file: {}", template_paths[0].display())
-            } else {
-                format!(
-                    "template files: {}",
-                    template_paths
-                        .iter()
-                        .map(|template_path| template_path.display().to_string())
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                )
-            };
-            for template in &definition.templates {
-                track_template_name(&mut template_name_usage, template.name.as_str(), file_source_label.as_str());
-            }
-            merged_templates.extend(definition.templates);
-            loaded_template_files.extend(template_paths.iter().map(|p| p.display().to_string()));
-        }
-    }
-
-    if let Some(templates) = sources_inline_templates {
+    for (label, templates) in groups {
         for template in templates {
-            track_template_name(&mut template_name_usage, template.name.as_str(), "source.yml inline templates");
-        }
-        merged_templates.extend(templates.iter().cloned());
-    }
-    if let Some(templates) = mappings_inline_templates {
-        for template in templates {
-            track_template_name(&mut template_name_usage, template.name.as_str(), "mapping.yml inline templates");
+            track_template_name(&mut template_name_usage, template.name.as_str(), label.as_str());
         }
         merged_templates.extend(templates.iter().cloned());
     }
@@ -564,10 +531,8 @@ pub fn read_templates(
         )));
     }
 
-    let files_used = if loaded_template_files.is_empty() { None } else { Some(loaded_template_files) };
-
     if merged_templates.is_empty() {
-        return Ok(PreparedTemplateBundle { definition: None, prepared: None, files_used });
+        return Ok(PreparedTemplateBundle { definition: None, prepared: None, files_used: None });
     }
 
     let mut prepared_templates = merged_templates.clone();
@@ -576,8 +541,51 @@ pub fn read_templates(
     Ok(PreparedTemplateBundle {
         definition: Some(TemplateDefinitionDto { templates: merged_templates }),
         prepared: Some(prepared_templates),
-        files_used,
+        files_used: None,
     })
+}
+
+pub fn read_templates(
+    template_file_path: Option<&str>,
+    resolve_env: bool,
+    sources_inline_templates: Option<&[PatternTemplate]>,
+    mappings_inline_templates: Option<&[PatternTemplate]>,
+) -> Result<PreparedTemplateBundle, TuliproxError> {
+    let mut loaded_template_files: Vec<String> = Vec::new();
+    let mut groups: Vec<(String, Vec<PatternTemplate>)> = Vec::new();
+
+    if let Some(path) = template_file_path {
+        if let Some((template_paths, definition)) = read_templates_file(path, resolve_env)? {
+            let file_source_label = if template_paths.is_empty() {
+                format!("template file: {path}")
+            } else if template_paths.len() == 1 {
+                format!("template file: {}", template_paths[0].display())
+            } else {
+                format!(
+                    "template files: {}",
+                    template_paths
+                        .iter()
+                        .map(|template_path| template_path.display().to_string())
+                        .collect::<Vec<String>>()
+                        .join(", ")
+                )
+            };
+            loaded_template_files.extend(template_paths.iter().map(|p| p.display().to_string()));
+            groups.push((file_source_label, definition.templates));
+        }
+    }
+
+    if let Some(templates) = sources_inline_templates {
+        groups.push(("source.yml inline templates".to_string(), templates.to_vec()));
+    }
+    if let Some(templates) = mappings_inline_templates {
+        groups.push(("mapping.yml inline templates".to_string(), templates.to_vec()));
+    }
+
+    let files_used = if loaded_template_files.is_empty() { None } else { Some(loaded_template_files) };
+    let mut bundle = build_prepared_template_bundle(&groups)?;
+    bundle.files_used = files_used;
+    Ok(bundle)
 }
 
 /// The warning for a tolerated mapping failure. The error itself never enters the text: it can
