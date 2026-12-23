@@ -297,6 +297,8 @@ External IPTV players can use gateway features with personal tokens, without adm
   endpoints, catchup with session tracking, XMLTV endpoints, panel API integration, GET and POST
   handling, virtual IDs, connection and bandwidth info, custom server messages, and multiple
   advertised server profiles.
+- **Delta updates for playlists** - a player that stores the lists itself loads only what changed since its last
+  download, see [Delta Updates for Playlists](docs/src/player-api-delta.md).
 - **Caller stream management** - list your own streams (`/api/v1/me/streams`) and stop playback on
   remote devices to free slots immediately.
 - **Failover source switching and diagnostics** - query failover group sources (with redacted health,
@@ -433,7 +435,8 @@ The detailed documentation lives in Markdown under `docs/` and renders as a stat
   [Playlist Overrides](docs/src/configuration/playlist-overrides.md),
   [Metadata Update](docs/src/configuration/metadata-update.md),
   [Mapping and Templates](docs/src/configuration/template.md),
-  [Player and Integration API](docs/src/player-api.md)
+  [Player and Integration API](docs/src/player-api.md),
+  [Delta Updates for Playlists](docs/src/player-api-delta.md)
 - [Examples and Recipes](docs/src/examples-recipes.md),
   [Operations and Debugging](docs/src/operations-debugging.md),
   [MCP Server](docs/src/operator/mcp.md),

@@ -246,6 +246,20 @@ impl Filter {
     #[must_use]
     pub fn node_count(&self) -> usize { self.nodes.len() }
 
+    /// Whether a term reads this field.
+    #[must_use]
+    pub fn reads_field(&self, field: ItemField) -> bool {
+        self.leaves.iter().any(|(_, leaf)| match leaf {
+            Leaf::FieldComparison(read, _)
+            | Leaf::TypeComparison(read, _)
+            | Leaf::StringComparison(read, ..)
+            | Leaf::PresenceComparison(read, _)
+            | Leaf::NumericComparison(read, ..)
+            | Leaf::SetComparison(read, _) => *read == field,
+            Leaf::PluginCall { .. } => false,
+        })
+    }
+
     /// The `plugin.<id>.<fn>(...)` terms, in term order. The host validates them against the
     /// plugin registry and prepares one decision vector per term.
     pub fn plugin_calls(&self) -> impl Iterator<Item = PluginCallRef<'_>> {

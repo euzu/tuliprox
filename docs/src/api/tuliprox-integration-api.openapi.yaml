@@ -3155,10 +3155,31 @@ paths:
           schema:
             type: string
           example: "1000000000"
+        - name: If-None-Match
+          in: header
+          required: false
+          description: |
+            `ETag` of the list the client holds. Lists that did not change answer `304`.
+          schema:
+            type: string
+          example: 'W/"1766443200123-9f3a61c2"'
+        - name: A-IM
+          in: header
+          required: false
+          description: |
+            `item-delta` asks for the changes since the list in `If-None-Match`. Works for `get_live_streams`,
+            `get_vod_streams` and `get_series` without `category_id`. Other actions ignore it.
+          schema:
+            type: string
+          example: item-delta
       responses:
         '200':
           description: JSON object or array matching requested Xtream Codes action.
           headers:
+            ETag:
+              description: Tag of a list for `If-None-Match`. Missing when the list has no tag.
+              schema:
+                type: string
             X-Tuliprox-Player-Api-Path:
               $ref: '#/components/headers/X-Tuliprox-Player-Api-Path'
           content:
@@ -3175,6 +3196,57 @@ paths:
                   port: 8901
                   # Deprecated: use the X-Tuliprox-Player-Api-Path response header instead.
                   player_api_path: /ui
+        '226':
+          description: The changes since the list in `If-None-Match`. Only after a request with `A-IM` `item-delta`.
+          headers:
+            ETag:
+              description: Tag of the list after the changes.
+              schema:
+                type: string
+            IM:
+              description: Always `item-delta`.
+              schema:
+                type: string
+            Delta-Base:
+              description: The tag of `If-None-Match` the changes start from.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - changed
+                  - removed
+                properties:
+                  changed:
+                    type: array
+                    description: Added and changed items, each one as in the full list.
+                    items:
+                      type: object
+                  removed:
+                    type: array
+                    description: Ids of the items that are gone.
+                    items:
+                      type: integer
+                  order:
+                    type: array
+                    description: Id and number of every item in list order. Missing when every item keeps its place.
+                    items:
+                      type: array
+                      items:
+                        type: integer
+                      minItems: 2
+                      maxItems: 2
+              example:
+                changed:
+                  - num: 1
+                    name: New Movie
+                    stream_id: 35
+                removed: [21]
+                order: [[35, 1], [17, 2]]
+        '304':
+          description: The list in `If-None-Match` is still current.
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':

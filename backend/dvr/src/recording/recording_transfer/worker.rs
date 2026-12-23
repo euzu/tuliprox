@@ -314,6 +314,11 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     if let Some(stopped) = acquire_result_for_control(*control_signal.read().await) {
                                         break stopped;
                                     }
+                                    if inputs.is_empty() {
+                                        break ProviderAcquireResult::InputRemoved(format!(
+                                            "Recording input {input_name} is not configured"
+                                        ));
+                                    }
                                     let attempt = {
                                         // Keep the policy check and allocation together so
                                         // concurrent recording starts respect background limits.

@@ -26,10 +26,10 @@ use std::{
 };
 use tempfile::{tempdir, TempDir};
 
-struct ListEtagEnv {
-    dir: TempDir,
-    app_state: Arc<AppState>,
-    live_db: PathBuf,
+pub(super) struct ListEtagEnv {
+    pub(super) dir: TempDir,
+    pub(super) app_state: Arc<AppState>,
+    pub(super) live_db: PathBuf,
 }
 
 fn test_api_proxy() -> ApiProxyConfig {
@@ -97,7 +97,7 @@ fn write_live_db(env: &ListEtagEnv, name: &str) {
     backdate(&env.live_db);
 }
 
-fn env() -> ListEtagEnv {
+pub(super) fn env() -> ListEtagEnv {
     let dir = tempdir().expect("temp dir");
     let storage_dir = dir.path().join("storage");
     let user_config_dir = dir.path().join("user_config");
@@ -302,8 +302,9 @@ async fn the_304_answer_does_not_read_the_database() {
     // Broken content under the old stamps: only an answer built from the database would notice it.
     let metadata = std::fs::metadata(&env.live_db).expect("metadata");
     let length = usize::try_from(metadata.len()).expect("length");
-    std::fs::write(&env.live_db, vec![0xFF_u8; length]).expect("break db");
-    let file = std::fs::File::options().write(true).open(&env.live_db).expect("open db");
+    // Written over the old bytes: the first answer can still read the mapped file, and that must not shrink.
+    let mut file = std::fs::File::options().write(true).open(&env.live_db).expect("open db");
+    std::io::Write::write_all(&mut file, &vec![0xFF_u8; length]).expect("break db");
     file.set_modified(metadata.modified().expect("mtime")).expect("restore mtime");
     let second = call(&env, crate::model::XC_ACTION_GET_LIVE_STREAMS, "alice", "pass", None, Some(&etag), true).await;
     assert_eq!(second.status(), StatusCode::NOT_MODIFIED);

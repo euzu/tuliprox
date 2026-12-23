@@ -1,3 +1,4 @@
+mod list_delta;
 mod list_etag;
 mod vod_catchup;
 
