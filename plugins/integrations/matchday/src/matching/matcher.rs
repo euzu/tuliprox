@@ -97,14 +97,17 @@ pub struct StreamCacheEntry {
 
 const fn is_false(value: &bool) -> bool { !*value }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u64) -> bool { *value == 0 }
+
 /// The stream match cache: fingerprint -> verdict.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamMatchCache {
     #[serde(default)]
     entries: BTreeMap<String, StreamCacheEntry>,
-    /// The invalidation epoch the cache was loaded under; the store compares it
-    /// on save. Never persisted with the value.
-    #[serde(skip)]
+    /// The invalidation epoch the cache was saved under; a blob from an older
+    /// epoch loses its unpinned entries on load.
+    #[serde(default, skip_serializing_if = "is_zero")]
     epoch: u64,
 }
 
