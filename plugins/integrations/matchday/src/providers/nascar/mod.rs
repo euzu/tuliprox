@@ -4,7 +4,7 @@
 pub mod client;
 pub mod parse;
 
-use crate::{leagues, model::Event};
+use crate::{leagues, model::Event, providers};
 use chrono::{Datelike, NaiveDate};
 pub use client::Client;
 
@@ -72,6 +72,8 @@ impl Provider {
     pub fn season(&self, league: &str, year: i32, now_unix: i64) -> Result<Vec<Event>, Error> {
         let (code, series, sport) = resolve_league(league)?;
         let payload = self.client.season(series, year)?;
+        let pointer = parse::list_pointer(&payload, series);
+        let payload = providers::with_list(payload, pointer).map_err(client::Error::from)?;
         Ok(parse::events(&payload, series, code, sport, now_unix))
     }
 }
@@ -118,5 +120,23 @@ mod tests {
         assert_eq!(truck.len(), 1);
         assert_eq!(truck[0].league, "nascar-truck");
         assert_eq!(mock::http_requests().len(), 2);
+    }
+
+    #[test]
+    fn a_season_without_its_race_list_is_an_error_and_an_empty_list_is_not() {
+        let cup = format!("{BASE}/2026/1/race_list_basic.json");
+        let shared = format!("{BASE}/2026/race_list_basic.json");
+        let season = |url: &str, league: &str, body: &str| {
+            mock::reset();
+            mock::http_respond(http::Method::Get, url, 200, body);
+            Provider::new(BASE).season(league, 2026, 0)
+        };
+        for body in ["{}", "null", r#"{"series_1":{}}"#] {
+            assert!(season(&cup, "nascar-cup", body).is_err(), "{body}");
+        }
+        assert!(season(&shared, "nascar-truck", r#"{"series_1":[],"series_2":[]}"#).is_err());
+        assert_eq!(season(&cup, "nascar-cup", "[]"), Ok(Vec::new()));
+        assert_eq!(season(&cup, "nascar-cup", r#"{"series_1":[]}"#), Ok(Vec::new()));
+        assert_eq!(season(&shared, "nascar-truck", r#"{"series_3":[]}"#), Ok(Vec::new()));
     }
 }
