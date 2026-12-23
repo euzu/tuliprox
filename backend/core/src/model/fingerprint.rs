@@ -33,23 +33,19 @@ fn is_local_address(ip: IpAddr) -> bool {
     }
 }
 
-/// The client in an `X-Forwarded-For` chain. Every proxy appends the address it saw, so the chain is
-/// read from the end: the first address that is not local is the client. The entries before it come
-/// from the client and prove nothing.
+/// The client in an `X-Forwarded-For` chain. Only the last entry comes from the proxy that talks to
+/// this server, the ones before it can come from the client. A local last entry behind other
+/// addresses is either a client that made them up or a second proxy, so the client stays unknown.
 fn client_ip_from_chain(chain: &str) -> Option<IpAddr> {
-    let mut client = None;
-    for entry in chain.rsplit(',') {
-        let ip = client_ip_from_header_value(entry)?.parse::<IpAddr>().ok()?;
-        client = Some(ip);
-        if !is_local_address(ip) {
-            break;
-        }
-    }
-    client
+    let parse = |entry: &str| client_ip_from_header_value(entry)?.parse::<IpAddr>().ok();
+    let mut entries = chain.rsplit(',');
+    let client = parse(entries.next()?)?;
+    (!is_local_address(client) || entries.all(|entry| parse(entry) == Some(client))).then_some(client)
 }
 
 /// The client address a rule may trust. Forwarding headers only count when the peer is local, and
-/// two headers that name different public addresses leave the client unknown.
+/// two headers that name different addresses leave the client unknown: a proxy that sets one of them
+/// can pass the other one on from the client.
 fn trusted_client_ip(peer: IpAddr, real_ip: Option<&str>, chain: Option<&str>) -> Option<IpAddr> {
     if !is_local_address(peer) {
         return Some(peer);
@@ -59,14 +55,7 @@ fn trusted_client_ip(peer: IpAddr, real_ip: Option<&str>, chain: Option<&str>) -
         (None, None) => Some(peer),
         (Some(real_ip), None) => parse(real_ip),
         (None, Some(chain)) => client_ip_from_chain(chain),
-        (Some(real_ip), Some(chain)) => {
-            let (real_ip, chained) = (parse(real_ip)?, client_ip_from_chain(chain)?);
-            match (is_local_address(real_ip), is_local_address(chained)) {
-                (false, true) => Some(real_ip),
-                (_, true) | (true, false) => Some(chained),
-                (false, false) => (real_ip == chained).then_some(chained),
-            }
-        }
+        (Some(real_ip), Some(chain)) => client_ip_from_chain(chain).filter(|client| parse(real_ip) == Some(*client)),
     }
 }
 
@@ -319,17 +308,21 @@ mod tests {
         assert_eq!(trusted("192.168.1.5", &[]), some("192.168.1.5"));
         // Behind a proxy the entry of the proxy counts, not the ones the client sent.
         assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5, 203.0.113.7")]), some("203.0.113.7"));
-        assert_eq!(
-            trusted("172.18.0.2", &[(chain, "192.168.1.5"), (chain, "203.0.113.7, 10.0.0.2")]),
-            some("203.0.113.7")
-        );
-        assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5, 172.18.0.3")]), some("192.168.1.5"));
+        assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5"), (chain, "203.0.113.7")]), some("203.0.113.7"));
+        assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5")]), some("192.168.1.5"));
+        assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5, 192.168.1.5")]), some("192.168.1.5"));
         assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5")]), some("192.168.1.5"));
-        // A proxy that sets one header can pass the other one on from the client.
-        assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5"), (chain, "203.0.113.7")]), some("203.0.113.7"));
-        assert_eq!(trusted("172.18.0.2", &[(real, "203.0.113.7"), (chain, "192.168.1.5")]), some("203.0.113.7"));
-        assert_eq!(trusted("172.18.0.2", &[(real, "198.51.100.1"), (chain, "203.0.113.7")]), None);
+        assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5"), (chain, "192.168.1.5")]), some("192.168.1.5"));
         assert_eq!(trusted("172.18.0.2", &[(real, "203.0.113.7"), (chain, "203.0.113.7")]), some("203.0.113.7"));
+        // A client at home cannot take an address from outside or of another local network.
+        assert_eq!(trusted("172.18.0.2", &[(chain, "198.51.100.9, 192.168.1.5")]), None);
+        assert_eq!(trusted("172.18.0.2", &[(chain, "10.0.0.5, 192.168.1.5")]), None);
+        assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5"), (chain, "198.51.100.9, 192.168.1.5")]), None);
+        // A proxy that sets one header can pass the other one on from the client.
+        assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5"), (chain, "203.0.113.7")]), None);
+        assert_eq!(trusted("172.18.0.2", &[(real, "203.0.113.7"), (chain, "192.168.1.5")]), None);
+        assert_eq!(trusted("172.18.0.2", &[(real, "198.51.100.1"), (chain, "203.0.113.7")]), None);
+        assert_eq!(trusted("172.18.0.2", &[(real, "unknown"), (chain, "203.0.113.7")]), None);
         assert_eq!(trusted("172.18.0.2", &[(chain, "unknown")]), None);
     }
 

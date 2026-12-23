@@ -271,17 +271,20 @@ server. A playlist that was loaded at home keeps its redirect URLs until the pla
 
 - Without a reverse proxy the address of the connection counts. `X-Forwarded-For` and `X-Real-IP` from a public
   address are ignored.
-- Behind a reverse proxy with a local address the headers count. `X-Forwarded-For` is read from the end, and the first
-  address that is not local is the client. If `X-Real-IP` and `X-Forwarded-For` name different public addresses, no
-  rule matches.
+- Behind a reverse proxy with a local address the headers count. The last entry of `X-Forwarded-For` is the client,
+  because the proxy appended it. If that entry is local and others stand before it, or if `X-Real-IP` and
+  `X-Forwarded-For` name different addresses, the client is unknown and no rule matches.
+- With two reverse proxies in a row the second one sees the first one instead of the player. Rules only match when the
+  first proxy sets the headers and the second one passes them on.
 - The reverse proxy must set `X-Real-IP` itself or append the address to `X-Forwarded-For`. A proxy that passes the
   headers of the player on unchanged lets the player choose its address.
 - Some container setups (for example Docker Desktop or rootless containers) hide the address of the player behind a
   local one. Use no network rules there unless a reverse proxy in front sets the headers.
 
 **Going back to an older version.** With `use_user_db: true` the user database gets this field with the next save, also
-for users without rules. A version without `proxy_by_network` cannot read such a database. Keep a copy of the storage
-directory from before the update if you may want to go back.
+for users without rules. A version without `proxy_by_network` cannot read such a database. If you may want to go back,
+stop the server before the update and copy the configuration directory, which holds `api_user.db`, and the storage
+directory.
 
 ---
 
