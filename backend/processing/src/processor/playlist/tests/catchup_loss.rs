@@ -384,6 +384,35 @@ fn failover_merge_shrinks_the_funnel_without_a_loss() {
     assert_eq!(summary.losses, Vec::<CatchupLossRow>::new());
 }
 
+#[test]
+fn a_member_of_two_groups_is_merged_once() {
+    let members = |uuid: u8| -> Vec<PlaylistItem> {
+        (1..=3)
+            .map(|index| {
+                let mut item = catchup_item(&format!("Member{index}"), "G1");
+                item.header.id = index.to_string().into();
+                item.header.uuid = shared::model::UUIDType([uuid + index; 32]);
+                item
+            })
+            .collect()
+    };
+    let group = |key: &str, members: &[PlaylistItem]| tuliprox_repository::PendingFailoverGroup {
+        group_uuid: shared::model::UUIDType::default(),
+        key: key.into(),
+        origin: shared::model::FailoverGroupOrigin::Auto,
+        policy: shared::model::FailoverGroupPolicy::default(),
+        members: members.to_vec(),
+        orphaned: Vec::new(),
+        epg_split: false,
+    };
+    // Three channels leave the list, two group channels take their place.
+    // The second group holds the same channels under alias uuids.
+    let groups = [group("one", &members(0)), group("two", &members(100))];
+    assert_eq!(super::target::merged_catchup_members(&groups), 1);
+    assert_eq!(super::target::merged_catchup_members(&groups[..1]), 2);
+    assert_eq!(super::target::merged_catchup_members(&[]), 0);
+}
+
 #[tokio::test]
 async fn loss_list_is_capped_and_the_csv_says_so() {
     let over_cap = CATCHUP_LOSS_LIST_LIMIT + 1;

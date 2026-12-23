@@ -1534,7 +1534,13 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
             InternalPlaybackSource::Recording(input) => (true, Some(input)),
         };
         if !recording_input_matches(expected_input.as_deref(), pli.input_name.as_ref()) {
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
+            // A recording of a group channel may have reserved the slot of another member.
+            let Some((group, index)) = expected_input.as_deref().and_then(|input| {
+                resolved_target.group().and_then(|group| Some((group, group.member_on(&input.name)?)))
+            }) else {
+                return axum::http::StatusCode::BAD_REQUEST.into_response();
+            };
+            pli = member_to_xtream_item(group, index);
         }
         let input_option = expected_input.or_else(|| app_state.app_config.get_input_by_name(&pli.input_name));
         let stream_ext = input_option
@@ -1787,9 +1793,7 @@ pub(in crate::api) async fn xtream_player_api_stream_with_resolved_target(
         if let Some(group) = resolved_target.group() {
             stream_channel.group_virtual_id = Some(group.group_vid.get());
         }
-        let is_live = preacquired_provider_handle.is_none()
-            && stream_req.context != ApiStreamContext::Timeshift
-            && pli.item_type != PlaylistItemType::Catchup;
+        let is_live = stream_req.context != ApiStreamContext::Timeshift && pli.item_type != PlaylistItemType::Catchup;
         let source = resolve_playback_source(&resolved_target, is_live, &input, &stream_url, None);
 
         let outcome = stream_response_with_provider_handle(

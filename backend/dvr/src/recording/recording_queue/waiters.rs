@@ -14,7 +14,8 @@ impl Drop for RecordingWaitRegistration {
 #[derive(Clone)]
 pub struct RecordingWaiterSnapshot {
     pub id: u64,
-    pub input_name: Option<Arc<str>>,
+    /// Inputs whose free slot ends the wait; empty for a wait that every change ends.
+    pub input_names: Vec<Arc<str>>,
     pub priority: i8,
 }
 
@@ -46,7 +47,7 @@ impl RecordingSlotWaitQueue {
     /// Register and block until this task is signalled or control flow requests pause/cancel.
     pub async fn wait(
         &self,
-        input_name: Option<Arc<str>>,
+        input_names: Vec<Arc<str>>,
         priority: i8,
         control_signal: &RwLock<RecordingControl>,
         control_notify: &Notify,
@@ -55,7 +56,7 @@ impl RecordingSlotWaitQueue {
         let notify = Arc::new(Notify::new());
         lock_unpoisoned(&self.waiters).push(RecordingWaiter {
             id: waiter_id,
-            input_name,
+            input_names,
             priority,
             notify: Arc::clone(&notify),
         });
@@ -103,7 +104,7 @@ impl RecordingSlotWaitQueue {
             .iter()
             .map(|waiter| RecordingWaiterSnapshot {
                 id: waiter.id,
-                input_name: waiter.input_name.clone(),
+                input_names: waiter.input_names.clone(),
                 priority: waiter.priority,
             })
             .collect()

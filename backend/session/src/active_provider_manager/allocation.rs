@@ -931,6 +931,26 @@ impl ActiveProviderManager {
         Some(handle)
     }
 
+    /// Records the close reason of `handle` in `reason` from now on. A recording that moved to another
+    /// provider keeps watching the reservation it started with; this is how it learns that the slot it
+    /// holds now was preempted.
+    pub fn report_close_reason_to(&self, handle: &ProviderHandle, reason: &Arc<AtomicU8>) {
+        {
+            let mut connections = self.write_connections();
+            if let Some(info) = connections.single.get_mut(&handle.allocation_id) {
+                info.close_reason = Arc::clone(reason);
+            } else if let Some(key) = connections.shared.shared_by_allocation_id.get(&handle.allocation_id).cloned() {
+                if let Some(shared) = connections.shared.by_key.get_mut(&key) {
+                    shared.close_reason = Arc::clone(reason);
+                }
+            }
+        }
+        // Preempted between the acquisition and the redirection above.
+        if handle.get_close_reason() == ProviderCloseReason::PriorityPreempted {
+            reason.store(ProviderCloseReason::PriorityPreempted as u8, Ordering::Release);
+        }
+    }
+
     /// The account a reserved download connection belongs to, when it still serves `input_name`.
     ///
     /// A caller that received the allocation id from a request must not read another input's

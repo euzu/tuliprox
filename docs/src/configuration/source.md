@@ -704,7 +704,7 @@ epg:
 | **`channel_id`**     | String | ICS only |         | Required for `type: ics`. Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.                          |
 | **`channel_title`**  | String |    No    |         | Optional display name for the generated ICS EPG channel. If omitted, `channel_id` is used as fallback. This value is also used as a Smart Match candidate.                                                             |
 | **`match_names`**    | List   |    No    | `[]`    | Optional additional names for matching the generated ICS channel to playlist entries. Useful when the playlist channel name differs from the calendar title, for example `F1`, `Formula One`, or `Formel 1`.           |
-| **`cache_duration`** | String |    No    | input   | How long a downloaded file of this source is reused, for example `12h` or `2d`. Without a value the `cache_duration` of the input applies. `0` downloads on every update.                                              |
+| **`cache_duration`** | String |    No    | input   | How long a downloaded file of this source is reused (`12h`, `2d`). Empty uses the input `cache_duration`. `0` downloads on every update, except a download of the same source from the last two minutes is reused.     |
 | **`ics`**            | Object | ICS only |         | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                                                                   |
 
 #### Shared EPG downloads

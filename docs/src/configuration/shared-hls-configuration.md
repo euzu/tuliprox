@@ -388,6 +388,16 @@ frame by `prefix_delay_millis`. `missing_head_segments` returns alternating HTTP
 `abort_segments` injects a body error after the prefix. `unknown_length` omits origin Content-Length.
 These frames test HTTP delivery and cache identity, not MPEG-TS decoding or picture startup.
 
+`origin.hls_profile.accounts` adds optional per-account `encryption` (`none` or `aes_128`) and `container`
+(`mpeg_ts` or `fmp4`) settings, keyed by input name. Accounts without an entry stay clear MPEG-TS. An
+`aes_128` account advertises an `EXT-X-KEY` tag with its own key and IV and encrypts its segments; an
+`fmp4` account advertises an `EXT-X-MAP` init segment and serves `.m4s` media segments. The testkit viewer
+follows both tags like a player and fails the playback when a segment does not decrypt under the playlist
+key or does not match the playlist init segment. The scenarios
+`hls-group-runtime-segment-404-switch-encrypted-to-encrypted`, `-encrypted-to-clear`, `-clear-to-encrypted`
+and `-fmp4-to-fmp4`, plus `hls-group-legacy-manifest-failure-switch-encrypted-to-encrypted` with
+`share_live_hls: false`, switch a failover group from `input-a` to `input-b` and read frames on both sides.
+
 ```bash
 cargo +stable build --package tuliprox --package tuliprox-testkit
 export TULIPROX_TESTKIT_SUT_BINARY="$PWD/target/debug/tuliprox"

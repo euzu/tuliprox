@@ -39,6 +39,17 @@ pub trait RecordingCapacityPort: Send + Sync {
     /// Whether the input is in maintenance; a recording on it must not start.
     fn is_input_in_maintenance(&self, input_name: &str) -> bool;
 
+    /// Inputs a live recording can be captured from, the planned one first. A channel of a failover
+    /// group can also be captured from the inputs of its other members.
+    fn inputs_for_recording<'a>(
+        &'a self,
+        _target_name: &'a str,
+        input_name: &'a Arc<str>,
+        _virtual_id: u32,
+    ) -> BoxFuture<'a, Vec<Arc<str>>> {
+        Box::pin(std::future::ready(vec![Arc::clone(input_name)]))
+    }
+
     /// Checks whether an existing shared stream is running and available to join.
     fn shared_stream_available<'a>(
         &'a self,

@@ -341,8 +341,10 @@ pub(crate) async fn create_active_client_stream(
 
     let cfg = &app_state.app_config;
     let custom_response = cfg.custom_stream_response.load();
+    // A recording must not capture a notice video.
+    let plays_notices = response_mode == StreamResponseMode::Stream && !user.is_recording_proxy_user();
     let custom_video_timeout_secs = cfg.config.load().custom_stream_response_timeout_secs;
-    let custom_video = custom_response.as_ref().filter(|_| response_mode == StreamResponseMode::Stream).map_or(
+    let custom_video = custom_response.as_ref().filter(|_| plays_notices).map_or(
         CustomVideoBuffers {
             user_exhausted: None,
             provider_exhausted: None,

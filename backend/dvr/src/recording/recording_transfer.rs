@@ -68,6 +68,7 @@ use self::worker::requeue_active_download_for_capacity_wait;
 use self::worker::start_recording_scheduler;
 pub use self::{
     completion::fail_active_download,
+    provider::background_download_should_wait,
     worker::{ensure_recording_worker_running, resume_recording_worker_if_needed, spawn_recording_services},
 };
 use self::{
@@ -88,9 +89,8 @@ use self::{
         spawn_recording_notification_after_persist, RecordingNotificationPlan,
     },
     provider::{
-        acquire_result_after_wait, acquire_result_for_control, background_download_should_wait,
-        capacities_have_free_slot, commit_acquired_download, wait_for_provider_slot, ProviderAcquireResult,
-        ProviderCapacities,
+        acquire_result_after_wait, acquire_result_for_control, capacities_have_free_slot, commit_acquired_download,
+        reserve_recording_slot, wait_for_provider_slot, ProviderAcquireResult, ProviderCapacities, SlotAttempt,
     },
     quota::{charge_waiting_siblings, refused_before_start, QuotaGate},
     retry::{

@@ -91,6 +91,16 @@ impl NetworkAccessDto {
     }
 }
 
+/// The canonical network form of a CIDR entry, or `None` when it is not one.
+pub fn canonical_cidr(network_str: &str) -> Option<String> {
+    let (ip, prefix) = NetworkAccessDto::parse_cidr(network_str).ok()?;
+    let prefix_valid = match ip {
+        std::net::IpAddr::V4(_) => prefix <= 32,
+        std::net::IpAddr::V6(_) => prefix <= 128,
+    };
+    prefix_valid.then(|| canonicalize_cidr(ip, prefix))
+}
+
 fn canonicalize_cidr(ip: std::net::IpAddr, prefix: u8) -> String {
     match ip {
         std::net::IpAddr::V4(ipv4) => {

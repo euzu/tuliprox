@@ -1692,6 +1692,24 @@ pub(super) async fn finalize_prepared_target_with_tmdb<
     (result, errors, report)
 }
 
+/// Channels with catch-up that disappear into their groups. A channel in several groups counts once.
+pub(super) fn merged_catchup_members(groups: &[tuliprox_repository::PendingFailoverGroup]) -> usize {
+    let mut members = HashSet::new();
+    let mut published = 0;
+    for group in groups {
+        // Not the uuid: from the second group on a member has an alias of it.
+        let mut carrying = group
+            .members
+            .iter()
+            .filter(|item| live_item_has_catchup(item))
+            .map(|item| (&item.header.input_name, &item.header.id, &item.header.url))
+            .peekable();
+        published += usize::from(carrying.peek().is_some());
+        members.extend(carrying);
+    }
+    members.len().saturating_sub(published)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: Arc<PlaylistProcessingContext<E, M, P>>,
@@ -1713,14 +1731,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         process_target_failover_groups(&ctx.config, target, &mut new_playlist, &mut step, &mut errors);
     // Members folded into their group channel are a merge, not a loss.
     if prepared.catchup_loss.is_active() {
-        let merged_catchup_members: usize = pending_failover_groups
-            .groups
-            .iter()
-            .map(|group| {
-                let carrying = group.members.iter().filter(|item| live_item_has_catchup(item)).count();
-                carrying.saturating_sub(usize::from(carrying > 0))
-            })
-            .sum();
+        let merged_catchup_members = merged_catchup_members(&pending_failover_groups.groups);
         prepared.catchup_loss.record_failover_merge(merged_catchup_members);
     }
     let adopt_guide_ids = target.options.as_ref().is_none_or(ConfigTargetOptions::adopt_guide_epg_id_case);

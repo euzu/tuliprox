@@ -311,6 +311,10 @@ impl<P: Pipeline + 'static> ChannelSupervisor<P> {
 
     pub async fn is_running(&self) -> bool { self.state.lock().await.handle.is_some() }
 
+    /// Whether a start, a stop or a boundary change is in progress. A stopping pipeline has already
+    /// given up its handle, so [`Self::is_running`] is false while the encoder still winds down.
+    pub fn is_transitioning(&self) -> bool { self.start_lock.try_lock().is_err() }
+
     pub async fn subscriber_count(&self) -> usize { self.state.lock().await.subscribers }
 
     /// Monotonic count of handles installed so far. A failure report

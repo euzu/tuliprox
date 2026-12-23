@@ -165,6 +165,10 @@ async fn save_channel_order(
 ) -> Result<ChannelOrderSaveResponse, ChannelOrderApiError> {
     let channels = resolve_parents(app_state, &request.channels);
     validate_channel_order(&request.group, &channels).map_err(ChannelOrderApiError::FieldErrors)?;
+    // A save of the sources removes the order files of deleted targets while it holds this lock, so a
+    // target found here still exists when its order is written.
+    let sources_file_path = app_state.app_config.paths.load().sources_file_path.clone();
+    let _sources_lock = app_state.app_config.file_locks.read_lock(std::path::Path::new(&sources_file_path)).await;
     resolve_target(&app_state.app_config, &request.target)?;
 
     let repo = app_state.channel_order_repository();
@@ -314,6 +318,29 @@ sources:
             v1_api_playlist_register_with_permissions(Router::new(), &app_state).with_state(Arc::clone(&app_state));
         let public_router = v1_api_playlist_register_protected(Router::new()).with_state(Arc::clone(&app_state));
         Fixture { _dir: dir, app_state, router, public_router, reader, playlist_writer, source_writer }
+    }
+
+    #[tokio::test]
+    async fn a_save_waits_for_a_running_change_of_the_sources() {
+        let fixture = fixture().await;
+        let sources_path = PathBuf::from(&fixture.app_state.app_config.paths.load().sources_file_path);
+        let request = super::ChannelOrderSaveRequest {
+            target: "kids".to_string(),
+            cluster: shared::model::TargetGroupCluster::Live,
+            group: "News".to_string(),
+            channels: vec![serde_json::from_value(entry("1")).expect("entry")],
+            base_revision: String::new(),
+        };
+        // The change holds the lock until the target and its order file are gone.
+        let change = fixture.app_state.app_config.file_locks.write_lock(&sources_path).await;
+        let app_state = Arc::clone(&fixture.app_state);
+        let save = tokio::spawn(async move { super::save_channel_order(&app_state, request).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!save.is_finished(), "the save must wait for the change");
+        fixture.app_state.app_config.sources.store(Arc::new(SourcesConfig::default()));
+        drop(change);
+
+        assert!(save.await.expect("save task").is_err(), "the target is gone");
     }
 
     fn entry(id: &str) -> Value { json!({ "input": "provider", "kind": "live", "id": id }) }

@@ -601,7 +601,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
     })
 }
 
-pub(in crate::api::api_utils::tests) fn create_test_fingerprint(addr: std::net::SocketAddr) -> Fingerprint {
+pub(crate) fn create_test_fingerprint(addr: std::net::SocketAddr) -> Fingerprint {
     Fingerprint::new(format!("fp-{addr}"), addr.ip().to_string(), addr)
 }
 

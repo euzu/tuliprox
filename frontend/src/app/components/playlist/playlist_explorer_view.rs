@@ -122,6 +122,7 @@ pub fn PlaylistExplorerView() -> Html {
     };
     let target_name = use_state(|| None::<String>);
     let load_generation = use_state(|| 0u32);
+    let channel_order_dirty = use_mut_ref(|| false);
     let stale_target = match playlist_req.as_ref() {
         Some(PlaylistRequest::Target(id)) => {
             let current = config.as_ref().and_then(|cfg| target_name_for_id(&cfg.sources, *id, None));
@@ -130,8 +131,14 @@ pub fn PlaylistExplorerView() -> Html {
         _ => false,
     };
     let current_load_generation = *load_generation;
-    let context =
-        PlaylistExplorerContext { playlist, playlist_request: playlist_req, error, target_name, load_generation };
+    let context = PlaylistExplorerContext {
+        playlist,
+        playlist_request: playlist_req,
+        error,
+        target_name,
+        load_generation,
+        channel_order_dirty,
+    };
 
     let playlist_body = html! { <PlaylistExplorer {stale_target} /> };
     let content = match tab_mode {

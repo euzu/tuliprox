@@ -783,7 +783,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let is_orphans_open = use_state(|| false);
     let pending_group_order_clusters = use_state(HashSet::<XtreamCluster>::new);
     let channel_reorder_open = use_state(|| false);
-    let channel_order_dirty = use_mut_ref(|| false);
+    let channel_order_dirty = Rc::clone(&context.channel_order_dirty);
 
     let is_target_view = matches!(context.playlist_request.as_ref(), Some(PlaylistRequest::Target(_)));
     let bulk_scope = use_state(|| default_bulk_scope(context.playlist_request.as_ref()));
@@ -1900,7 +1900,8 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         && channel_group_title.is_some()
         && target_name.is_some();
     let channel_order_over_limit = channel_order_panel::is_channel_order_over_limit(channel_order_group_items.len());
-    let shows_channel_order = *channel_reorder_open && can_reorder_channels && !channel_order_over_limit;
+    let shows_channel_order =
+        *channel_reorder_open && can_reorder_channels && !channel_order_over_limit && !props.stale_target;
 
     let handle_group_order_saved = {
         let pending_clusters = pending_group_order_clusters.clone();

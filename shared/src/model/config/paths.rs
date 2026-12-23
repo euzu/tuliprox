@@ -1,6 +1,6 @@
 use crate::{defaults::is_empty_optional_vec, utils::is_blank_optional_string};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ConfigPaths {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub home_path: String,

@@ -322,6 +322,7 @@ impl ActiveProviderManager {
                     }
 
                     if let Some(shared) = connections.shared.by_key.remove(&key) {
+                        shared.close_reason.store(ProviderCloseReason::PriorityPreempted as u8, Ordering::Release);
                         connections.shared.shared_by_allocation_id.remove(&shared.allocation_id);
                         Self::unindex_owner(&mut connections, shared.allocation_id, shared.session_owner.as_ref());
                         for subscriber_id in shared.connections.keys() {
@@ -434,6 +435,7 @@ impl ActiveProviderManager {
                     }
 
                     if let Some(shared) = connections.shared.by_key.remove(&key) {
+                        shared.close_reason.store(ProviderCloseReason::PriorityPreempted as u8, Ordering::Release);
                         connections.shared.shared_by_allocation_id.remove(&shared.allocation_id);
                         Self::unindex_owner(&mut connections, shared.allocation_id, shared.session_owner.as_ref());
                         for subscriber_id in shared.connections.keys() {
