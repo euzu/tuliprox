@@ -150,8 +150,8 @@ async fn token(
         return no_web_auth_token().into_response();
     }
 
-    let client_ip: Arc<str> = Arc::from(fingerprint.client_ip.as_str());
     let throttle_ip = fingerprint.trusted_addr().to_string();
+    let client_ip: Arc<str> = Arc::from(throttle_ip.as_str());
     let username = req.username.clone();
 
     // Before the argon2 verify, not after: the point is to stop a password

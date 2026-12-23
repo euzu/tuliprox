@@ -209,20 +209,4 @@ mod tests {
         }
         assert!(throttle.retry_after_at("alice", "10.0.0.99", now).is_some());
     }
-
-    #[test]
-    fn changing_forwarding_headers_stay_one_throttle_address() {
-        let throttle = LoginThrottle::new();
-        let now = Instant::now();
-        let peer: std::net::SocketAddr = "198.51.100.99:5000".parse().unwrap();
-        // One direct peer, a fresh faked header per attempt and a fresh username
-        // per attempt, so only the address dimension can block.
-        for (index, forwarded) in ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"].into_iter().enumerate() {
-            let mut headers = axum::http::HeaderMap::new();
-            headers.insert("x-forwarded-for", axum::http::HeaderValue::from_str(forwarded).unwrap());
-            let fingerprint = crate::Fingerprint::from_headers_and_addr(&headers, peer);
-            throttle.record_failure_at(&format!("user{index}"), &fingerprint.trusted_addr().to_string(), now);
-        }
-        assert_eq!(throttle.retry_after_at("nobody", "198.51.100.99", now), Some(BASE_BACKOFF));
-    }
 }

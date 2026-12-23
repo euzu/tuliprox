@@ -110,7 +110,7 @@ How the client is found behind a trusted proxy:
 * Without a list, only the last entry of `X-Forwarded-For` counts. If it is local and other addresses stand
   before it, it can be a second proxy or an invented chain, so the client is unknown.
 * If `X-Real-IP` and `X-Forwarded-For` name different clients, the client is unknown. An `X-Real-IP` with the
-  address of a listed proxy is ignored.
+  address of a listed proxy is ignored. If there is no `X-Forwarded-For` either, the client is unknown.
 * IPv4-mapped IPv6 addresses count as their IPv4 address.
 
 For an unknown client `network_access` denies the request, no `proxy_by_network` rule matches, and the

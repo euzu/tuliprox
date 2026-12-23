@@ -101,14 +101,14 @@ fn trusted_client_ip(
     if !proxies.is_proxy(peer) {
         return Some(peer.to_canonical());
     }
+    let is_hop = |ip: IpAddr| !proxies.is_empty() && proxies.is_proxy(ip);
     match (real_ip, chain) {
         (None, None) => Some(peer.to_canonical()),
-        (Some(real_ip), None) => parse_header_ip(real_ip),
+        (Some(real_ip), None) => parse_header_ip(real_ip).filter(|ip| !is_hop(*ip)),
         (None, Some(chain)) => client_ip_from_chain(chain, proxies),
         (Some(real_ip), Some(chain)) => {
             let (real_ip, client) = (parse_header_ip(real_ip)?, client_ip_from_chain(chain, proxies)?);
-            let is_hop = !proxies.is_empty() && proxies.is_proxy(real_ip);
-            (is_hop || real_ip == client).then_some(client)
+            (is_hop(real_ip) || real_ip == client).then_some(client)
         }
     }
 }
@@ -134,10 +134,9 @@ impl ForwardingWarningLimiter {
         }
         if !warned.contains_key(&peer) && warned.len() >= MAX_WARNED_PEERS {
             warned.retain(|_, last| now.checked_duration_since(*last).is_some_and(|ago| ago < WARNING_INTERVAL));
+            // Making room would let many peers in turn fill the log.
             if warned.len() >= MAX_WARNED_PEERS {
-                if let Some(oldest) = warned.iter().min_by_key(|(_, last)| *last).map(|(ip, _)| *ip) {
-                    warned.remove(&oldest);
-                }
+                return false;
             }
         }
         warned.insert(peer, now);
@@ -526,6 +525,14 @@ mod tests {
         assert_eq!(trusted(Some("203.0.113.7"), "203.0.113.7, 172.18.0.3", &listed), some("203.0.113.7"));
         assert_eq!(trusted(Some("192.168.1.5"), "203.0.113.7, 172.18.0.3", &listed), None);
         assert_eq!(trusted(None, "203.0.113.7, unknown, 172.18.0.3", &listed), None);
+        // Without a chain nothing names the client behind it.
+        let alone = |real_ip: &str, proxies| {
+            super::trusted_client_ip("172.18.0.2".parse().unwrap(), Some(real_ip), None, proxies)
+                .map(|ip| ip.to_string())
+        };
+        assert_eq!(alone("172.18.0.3", &listed), None);
+        assert_eq!(alone("203.0.113.7", &listed), some("203.0.113.7"));
+        assert_eq!(alone("172.18.0.3", &unset), some("172.18.0.3"));
     }
 
     #[test]
@@ -577,14 +584,15 @@ mod tests {
     fn forwarding_warning_limiter_stays_bounded() {
         let limiter = super::ForwardingWarningLimiter::default();
         let now = std::time::Instant::now();
-        for second in [10_u8, 11] {
-            for third in 0..150_u8 {
-                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(second, third, 1, 1));
-                assert!(limiter.should_warn(ip, now), "peer {ip} must warn");
-            }
-        }
-        let remembered = limiter.warned.lock().unwrap().len();
-        assert_eq!(remembered, super::MAX_WARNED_PEERS);
+        let warnings = |now| {
+            (0..300_u16)
+                .map(|peer| std::net::Ipv4Addr::from(0x0a00_0000 + u32::from(peer)))
+                .filter(|ip| limiter.should_warn(std::net::IpAddr::V4(*ip), now))
+                .count()
+        };
+        assert_eq!(warnings(now), super::MAX_WARNED_PEERS);
+        assert_eq!(warnings(now), 0);
+        assert_eq!(warnings(now + super::WARNING_INTERVAL), super::MAX_WARNED_PEERS);
     }
 
     // Serializes the tests that publish the process-wide list or read it through the extractor.

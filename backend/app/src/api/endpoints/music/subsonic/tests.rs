@@ -444,6 +444,25 @@ async fn throttled_requests_skip_the_credential_check() {
 }
 
 #[tokio::test]
+async fn changing_forwarding_headers_do_not_get_around_the_throttle() {
+    let state = test_state(true, false);
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let attempt = |peer: &str, forwarded: &str, user: &str, password: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-forwarded-for", forwarded.parse().unwrap());
+        let fingerprint = crate::auth::Fingerprint::from_headers_and_addr(&headers, peer.parse().unwrap());
+        let params = super::params::SubsonicParams::from_query_and_body(Some(&auth_query(user, password)), None);
+        super::auth::authenticate(&state, &params, &fingerprint, &config, super::auth::AuthKind::Authenticated).is_ok()
+    };
+    // Another name and another invented address each time, so only the address of the peer can block.
+    for index in 1..=4 {
+        assert!(!attempt("198.51.100.99:5000", &format!("203.0.113.{index}"), &format!("user{index}"), "wrong"));
+    }
+    assert!(!attempt("198.51.100.99:5000", "203.0.113.9", "bob", "bobpass"));
+    assert!(attempt("198.51.100.98:5000", "203.0.113.9", "bob", "bobpass"));
+}
+
+#[tokio::test]
 async fn subsonic_throttle_failures_do_not_block_web_login_and_reverse() {
     let state = test_state(true, false);
     for _ in 0..4 {

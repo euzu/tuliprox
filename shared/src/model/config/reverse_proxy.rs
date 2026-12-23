@@ -208,7 +208,12 @@ impl ReverseProxyConfigDto {
 /// Canonical CIDR form of one trusted-proxy entry: a CIDR stays a CIDR, a plain address becomes a host route.
 fn canonical_trusted_proxy(entry: &str) -> Option<String> {
     if entry.contains('/') {
-        crate::model::canonical_cidr(entry)
+        let network = crate::model::canonical_cidr(entry)?;
+        // Addresses are compared as IPv4 when they are IPv4-mapped, so such a network has to be one too.
+        let (ip, prefix) = network.split_once('/')?;
+        let mapped = ip.parse::<std::net::Ipv6Addr>().ok().and_then(|ip| ip.to_ipv4_mapped());
+        let prefix = prefix.parse::<u8>().ok()?.checked_sub(96);
+        Some(mapped.zip(prefix).map_or_else(|| network.clone(), |(ip, prefix)| format!("{ip}/{prefix}")))
     } else {
         let ip = entry.parse::<std::net::IpAddr>().ok()?.to_canonical();
         let prefix = if ip.is_ipv4() { 32 } else { 128 };
@@ -482,6 +487,16 @@ trusted_proxies:
 
         cfg.prepare("storage").expect("prepare should succeed");
         assert_eq!(cfg.trusted_proxies, Some(vec!["10.0.0.2/32".to_string(), "172.18.0.0/16".to_string()]));
+    }
+
+    #[test]
+    fn trusted_proxies_with_mapped_addresses_become_ipv4_networks() {
+        let canonical = |entry| super::canonical_trusted_proxy(entry).expect("a network");
+        assert_eq!(canonical("::ffff:10.0.0.0/104"), "10.0.0.0/8");
+        assert_eq!(canonical("::ffff:10.0.0.2/128"), "10.0.0.2/32");
+        assert_eq!(canonical("::ffff:10.0.0.2"), "10.0.0.2/32");
+        assert_eq!(canonical("fd00::1/8"), "fd00::/8");
+        assert_eq!(canonical("::/0"), "::/0");
     }
 
     #[test]
