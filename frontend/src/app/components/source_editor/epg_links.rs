@@ -91,7 +91,7 @@ pub(crate) fn share_source(source: &EpgSourceDto, taken: &[String]) -> Option<(N
     }
     let base = name_from_url(url);
     let name = std::iter::once(base.clone())
-        .chain((2..).map(|counter| format!("{base}_{counter}")))
+        .chain((2..=taken.len() + 1).map(|counter| format!("{base}_{counter}")))
         .find(|name| !taken.contains(name))?;
     let link = EpgSourceDto {
         source: Some(name.clone()),

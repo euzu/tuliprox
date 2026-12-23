@@ -3416,7 +3416,7 @@ mod tests {
 
         remove_block_from_graph(&mut state, 1);
         assert_eq!(saved_links(&state), [Vec::<String>::new(), Vec::new()]);
-        assert!(state.connections.is_empty());
+        assert_eq!(state.connections, Vec::<Connection>::new());
         assert_eq!(editor_state_to_sources_config(&SourcesConfigDto::default(), &state).epg_sources, None);
     }
 
