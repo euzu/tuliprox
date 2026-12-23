@@ -190,6 +190,22 @@ async fn recording_headers_missing_on_one_member_rule_out_sharing_for_the_whole_
 }
 
 #[tokio::test]
+async fn a_recording_on_a_removed_input_gets_no_failover_member() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+    let inputs =
+        env.app_state.recording.capacity.inputs_for_recording(&env.target.name, &"gone".intern(), env.group_vid).await;
+    assert_eq!(inputs, Vec::<Arc<str>>::new(), "failover must not resurrect a removed input on another member");
+}
+
+#[tokio::test]
+async fn a_recording_fetched_through_an_alias_keeps_its_input() {
+    let env = GroupPlaybackEnv::builder(&["solis"]).alias("solis", "solis_b").build().await;
+    let inputs =
+        env.app_state.recording.capacity.inputs_for_recording(&env.target.name, &"solis_b".intern(), u32::MAX).await;
+    assert_eq!(inputs, ["solis_b".intern()]);
+}
+
+#[tokio::test]
 async fn a_recording_never_moves_to_a_member_in_maintenance_or_records_a_notice() {
     let env = GroupPlaybackEnv::builder(&["solis", "korath"]).origin_status("solis", 503).build().await;
     env.app_state.maintenance.add("korath", None, 1).await.expect("maintenance");

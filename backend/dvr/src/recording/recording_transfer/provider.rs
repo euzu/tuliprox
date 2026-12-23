@@ -25,6 +25,8 @@ pub(super) enum ProviderAcquireResult {
     WindowClosed,
     /// The input is in maintenance; the recording must not contact its provider.
     Maintenance,
+    /// The planned input is no longer configured; the recording fails with this reason.
+    InputRemoved(String),
 }
 
 /// Whether a background transfer must leave the free slots of an input alone: its background limit

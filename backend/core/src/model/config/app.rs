@@ -532,13 +532,8 @@ impl AppConfig {
     }
 
     /// Resolves a member name — an input name or one of its alias names — to the owning input.
-    ///
-    /// A playlist item carries the name of the account that fetched it, so an item fetched through an
-    /// alias names the alias. Only the owning input holds the configuration the item inherits.
     pub fn get_input_by_member_name(&self, member_name: &Arc<str>) -> Option<Arc<ConfigInput>> {
-        let sources = self.sources.load();
-        let owner = sources.group_lookup.get(member_name).unwrap_or(member_name);
-        sources.inputs.iter().find(|input| &input.name == owner).map(Arc::clone)
+        self.sources.load().get_input_by_member_name(member_name).cloned()
     }
 
     pub fn get_input_options_by_name(&self, input_name: &Arc<str>) -> Option<ConfigInputOptions> {

@@ -82,7 +82,12 @@ pub enum MapperParsePosition {
 /// that position. Lines before the first differing line are identical in
 /// both texts; on the first differing line only a column inside the shared
 /// character prefix stays valid.
-fn map_typed_position(typed: &str, expanded: &str, position: FilterParsePosition) -> MapperParsePosition {
+fn map_typed_position(
+    typed: &str,
+    expanded: &str,
+    position: FilterParsePosition,
+    placeholders: &[String],
+) -> MapperParsePosition {
     if expanded == typed {
         return MapperParsePosition::Typed(position);
     }
@@ -104,7 +109,11 @@ fn map_typed_position(typed: &str, expanded: &str, position: FilterParsePosition
         // Expanded text can start with the same characters as its placeholder, so the shared
         // prefix can reach into the placeholder. Only the text before the first placeholder
         // start is guaranteed to be the same in both texts by construction.
-        let before_placeholder = typed_line.find('!').map_or(shared_prefix, |at| typed_line[..at].chars().count());
+        let before_placeholder = placeholders
+            .iter()
+            .filter_map(|placeholder| typed_line.find(placeholder.as_str()))
+            .min()
+            .map_or(shared_prefix, |at| typed_line[..at].chars().count());
         let valid_prefix = shared_prefix.min(before_placeholder);
         return if position.column <= valid_prefix {
             MapperParsePosition::Typed(position)
@@ -156,8 +165,21 @@ impl MapperScript {
                 .map_err(|error| (error, MapperParsePosition::Unknown))?,
             _ => input.to_string(),
         };
+        let placeholders: Vec<String> = templates.map_or_else(Vec::new, |templates| {
+            templates
+                .iter()
+                .map(|template| {
+                    if template.placeholder.is_empty() {
+                        format!("!{}!", template.name)
+                    } else {
+                        template.placeholder.clone()
+                    }
+                })
+                .collect()
+        });
         Self::parse_impl(&expanded, templates).map_err(|(error, position)| {
-            let mapped = position.map_or(MapperParsePosition::Unknown, |pos| map_typed_position(input, &expanded, pos));
+            let mapped = position
+                .map_or(MapperParsePosition::Unknown, |pos| map_typed_position(input, &expanded, pos, &placeholders));
             (error, mapped)
         })
     }
@@ -577,7 +599,8 @@ mod map_typed_position_tests {
     fn a_position_inside_expanded_text_stays_unknown_when_it_matches_the_placeholder() {
         let typed = "@Group = !GROUP!";
         let expanded = "@Group = !GROUP!x";
-        let mapped = map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 12 });
+        let mapped =
+            map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 12 }, &["!GROUP!".to_string()]);
         assert_eq!(mapped, MapperParsePosition::Unknown);
     }
 
@@ -585,7 +608,17 @@ mod map_typed_position_tests {
     fn a_position_before_the_placeholder_stays_typed() {
         let typed = "@Group = !GROUP!";
         let expanded = "@Group = !GROUP!x";
-        let mapped = map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 9 });
+        let mapped =
+            map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 9 }, &["!GROUP!".to_string()]);
         assert_eq!(mapped, MapperParsePosition::Typed(FilterParsePosition { line: 1, column: 9 }));
+    }
+
+    #[test]
+    fn a_literal_bang_before_the_placeholder_keeps_an_earlier_position() {
+        let typed = "@Name = \"!\"; @Group = ]; @Title = !GROUP!";
+        let expanded = "@Name = \"!\"; @Group = ]; @Title = \"News\"";
+        let mapped =
+            map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 23 }, &["!GROUP!".to_string()]);
+        assert_eq!(mapped, MapperParsePosition::Typed(FilterParsePosition { line: 1, column: 23 }));
     }
 }

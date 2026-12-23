@@ -10,6 +10,10 @@
   [Failover Groups](docs/src/configuration/failover-groups.md#recordings).
 - Fixed: a recording whose input was removed from the configuration went out over the global proxy route. It now fails
   with a clear message instead.
+- Fixed: a recording of a channel that was fetched through an alias now uses the proxy and the settings of the input
+  that owns the alias.
+- Fixed: a live recording whose planned input was removed no longer starts on another failover group member. It fails
+  at once, naming the removed input, instead of waiting for a slot.
 - Fixed: a changed `mapping_path` or `template_path` in `config.yml` was only read after a restart.
 - Fixed: a running HLS session of a failover group kept the old failover settings after a configuration reload.
 - Fixed: a radio channel could be released while its encoder was still stopping, so a new listener started a second
@@ -24,6 +28,8 @@
   templates from template.yml and the mapping files, not only the inline ones of source.yml.
 - **A mapping reload that reloads the sources announces both changes.**
 - **An unsaved channel order is not lost by choosing another source.** The Playlist Explorer asks first.
+- Fixed: after discarding an unsaved channel order in the Playlist Explorer, the source request could carry the
+  revision from before another session changed the sources and was rejected. It now uses the current revision.
 - **EPG source cache_duration help mentions the two-minute reuse.** With `0`, a download of the same source finished
   within the last two minutes is still reused.
 - **Web UI reorder drags find the scroll container once per drag.** The lookup no longer runs on every pointer move.
