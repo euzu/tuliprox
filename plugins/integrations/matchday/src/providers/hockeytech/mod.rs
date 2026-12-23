@@ -7,6 +7,7 @@ pub mod parse;
 use crate::{
     leagues,
     model::{Event, Team},
+    providers,
 };
 pub use client::Client;
 use tuliprox_plugin_sdk::prelude::*;
@@ -69,12 +70,13 @@ impl Provider {
     /// Every game of the current season schedule of `league`. Season types
     /// come from the `seasons` view; when it cannot be read, games parse
     /// without one, so a metadata failure never drops the schedule.
+    /// A wait it asks for holds back the next request only.
     pub fn season(&self, league: &str) -> Result<Vec<Event>, Error> {
         let (code, client_code, sport) = resolve_league(league)?;
-        let payload = self.client.schedule(client_code)?;
+        let payload = providers::with_list(self.client.schedule(client_code)?, "/SiteKit/Schedule")
+            .map_err(client::Error::from)?;
         let seasons = match self.client.seasons(client_code) {
             Ok(meta) => parse::seasons(&meta),
-            Err(err) if err.backoff_until().is_some() => return Err(err.into()),
             Err(err) => {
                 warn!("hockeytech seasons of `{code}` failed: {err}");
                 std::collections::HashMap::new()
@@ -86,7 +88,8 @@ impl Provider {
     /// Every team of the current season of `league`.
     pub fn teams(&self, league: &str) -> Result<Vec<Team>, Error> {
         let (code, client_code, sport) = resolve_league(league)?;
-        let payload = self.client.teams(client_code)?;
+        let payload = providers::with_list(self.client.teams(client_code)?, "/SiteKit/Teamsbyseason")
+            .map_err(client::Error::from)?;
         Ok(parse::teams(&payload, code, sport, client_code))
     }
 }
@@ -151,5 +154,22 @@ mod tests {
         let events = provider.season("echl").expect("season parses without metadata");
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].season_type, None);
+    }
+
+    #[test]
+    fn a_wait_on_the_seasons_view_keeps_the_fetched_schedule() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &url("schedule"), 200, SCHEDULE);
+        mock::http_respond(http::Method::Get, &url("seasons"), 429, "");
+        assert_eq!(provider.season("echl").expect("the schedule is kept").len(), 3);
+    }
+
+    #[test]
+    fn an_answer_without_its_list_is_an_error() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &url("schedule"), 200, r#"{"SiteKit":{}}"#);
+        assert!(provider.season("echl").is_err());
     }
 }

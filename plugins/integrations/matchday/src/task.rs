@@ -1231,6 +1231,9 @@ fn refresh_mlbstats_teams(
         }
     }
 
+    // The guide of a team may look a week back; one more day covers games the
+    // provider lists under the date before.
+    let start = time::shift(window.today, -8).unwrap_or(window.today);
     let end = time::shift(window.today, window.team_schedule_days_ahead).unwrap_or(window.today);
     for config in configs {
         let league = config.league.as_str();
@@ -1248,7 +1251,7 @@ fn refresh_mlbstats_teams(
             out.stopped = true;
             return;
         }
-        match provider.team_schedule(league, &provider_id, window.today, end) {
+        match provider.team_schedule(league, &provider_id, start, end) {
             Ok(events) => store_team_schedule_cached(league, &provider_id, &events, failures, out),
             Err(err) => {
                 if stop_at_backoff("mlbstats", err.backoff_until(), "the team refresh", &mut out.mlbstats_backoff) {
@@ -3503,7 +3506,7 @@ mod tests {
         mock::http_respond(
             http::Method::Get,
             &format!(
-                "{MLB_BASE}/schedule?sportId=11&startDate=2026-11-29&endDate=2026-12-29&teamId=512&hydrate=teams,venue"
+                "{MLB_BASE}/schedule?sportId=11&startDate=2026-11-21&endDate=2026-12-29&teamId=512&hydrate=teams,venue"
             ),
             200,
             SCHEDULE,

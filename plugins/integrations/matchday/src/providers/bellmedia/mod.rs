@@ -7,9 +7,11 @@ pub mod parse;
 use crate::{
     leagues,
     model::{Event, Team},
+    providers,
 };
 use chrono::NaiveDate;
 pub use client::Client;
+use serde_json::Value;
 use std::collections::HashSet;
 use tuliprox_plugin_sdk::prelude::*;
 
@@ -82,11 +84,17 @@ impl Provider {
             }
         };
         let calendar = self.client.calendar(sport, provider_league_id)?;
+        if !["weeklyCalendar", "monthlyCalendar"].iter().any(|key| calendar.get(*key).is_some_and(Value::is_object)) {
+            return Err(client::Error::Decode("the calendar is missing".to_string()).into());
+        }
         let (season, groupings) = parse::calendar_groups(&calendar, start, end);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for grouping in &groupings {
             let payload = self.client.schedule_group(sport, provider_league_id, grouping, season)?;
+            if !payload.is_object() {
+                return Err(client::Error::Decode("the schedule groups are missing".to_string()).into());
+            }
             for event in parse::events(&payload, code, sport, provider_league_id, &teams_by_id) {
                 if seen.insert(event.id.clone()) {
                     out.push(event);
@@ -99,7 +107,8 @@ impl Provider {
     /// Every team of `league`.
     pub fn teams(&self, league: &str) -> Result<Vec<Team>, Error> {
         let (code, sport, provider_league_id) = resolve_league(league)?;
-        let payload = self.client.competitors(sport, provider_league_id)?;
+        let payload = providers::with_list(self.client.competitors(sport, provider_league_id)?, "")
+            .map_err(client::Error::from)?;
         Ok(parse::teams(&payload, code, sport, provider_league_id))
     }
 }
@@ -195,5 +204,15 @@ mod tests {
         let events = provider.events_between("cfl", day(2026, 8, 16), day(2026, 8, 19)).expect("an empty range parses");
         assert_eq!(events, Vec::<Event>::new());
         assert_eq!(mock::http_requests().len(), 2, "no grouping overlaps the range");
+    }
+
+    #[test]
+    fn an_answer_without_its_list_is_an_error() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, "{}");
+        mock::http_respond(http::Method::Get, &calendar_url(), 200, "{}");
+        assert!(provider.teams("cfl").is_err());
+        assert!(provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15)).is_err());
     }
 }

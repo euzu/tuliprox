@@ -36,13 +36,13 @@ channel per event with a pregame, event and postgame guide.
   `https://cf.nascar.com/cacher`, no API key), it sends one season request per league
   per run when a window day is stale (HockeyTech adds the seasons view for playoff
   flags, Squiggle adds the teams view, and NASCAR stores each race under every day
-  its sessions touch) and derives team schedules from the season payload with no
-  extra request. For Bell Media leagues (`cfl`, `chl`, `ohl`, `whl`, `qmjhl`, `ahl`
-  and `pwhl`, `https://next-gen.sports.bellmedia.ca/v2`, no API key), it reads the
-  league calendar and the competitor list once per run and sends one schedule
-  request per calendar grouping overlapping the window (a week for the CFL, a day
-  for the hockey leagues); team schedules derive from the same range fetch. The
-  task runs only
+  its sessions touch). The team schedules of HockeyTech and Squiggle come from the
+  season payload with no extra request. For Bell Media leagues (`cfl`, `chl`, `ohl`,
+  `whl`, `qmjhl`, `ahl` and `pwhl`, `https://next-gen.sports.bellmedia.ca/v2`, no API
+  key), it reads the league calendar and the competitor list once per run and sends
+  one schedule request per calendar grouping overlapping the window (a week for the
+  CFL, a day for the hockey leagues); team schedules derive from the same range
+  fetch. The task runs only
   when an administrator adds a `schedules:` entry of
   type `plugin_task` for it in `config.yml`; the `default_schedule` in
   `manifest.yml` is a suggestion the host does not apply by itself. A day that

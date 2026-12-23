@@ -7,6 +7,7 @@ pub mod parse;
 use crate::{
     leagues,
     model::{Event, Team},
+    providers,
 };
 use chrono::NaiveDate;
 pub use client::Client;
@@ -69,7 +70,7 @@ impl Provider {
     /// Every game of `league` scheduled on `date`.
     pub fn day(&self, league: &str, date: NaiveDate) -> Result<Vec<Event>, Error> {
         let (code, sport_id, sport) = resolve_league(league)?;
-        let payload = self.client.day(sport_id, date)?;
+        let payload = providers::with_list(self.client.day(sport_id, date)?, "/dates").map_err(client::Error::from)?;
         Ok(parse::events(&payload, code, sport))
     }
 
@@ -82,14 +83,15 @@ impl Provider {
         end: NaiveDate,
     ) -> Result<Vec<Event>, Error> {
         let (code, sport_id, sport) = resolve_league(league)?;
-        let payload = self.client.team_schedule(sport_id, team_id, start, end)?;
+        let payload = providers::with_list(self.client.team_schedule(sport_id, team_id, start, end)?, "/dates")
+            .map_err(client::Error::from)?;
         Ok(parse::events(&payload, code, sport))
     }
 
     /// Every team of `league`.
     pub fn teams(&self, league: &str) -> Result<Vec<Team>, Error> {
         let (code, sport_id, sport) = resolve_league(league)?;
-        let payload = self.client.teams(sport_id)?;
+        let payload = providers::with_list(self.client.teams(sport_id)?, "/teams").map_err(client::Error::from)?;
         Ok(parse::teams(&payload, code, sport))
     }
 }

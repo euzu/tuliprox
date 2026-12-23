@@ -103,8 +103,14 @@ fn list_key(series: &str) -> Option<&'static str> {
     }
 }
 
+/// One session of a race weekend. A called-off one gives none: its new date
+/// is an entry of its own.
 fn session(entry: &Value) -> Option<RacingSession> {
     if !entry.is_object() {
+        return None;
+    }
+    let notes = text(entry, "notes").to_ascii_lowercase();
+    if ["postponed", "canceled", "cancelled"].iter().any(|word| notes.starts_with(word)) {
         return None;
     }
     let run_type = parse_i64(entry.get("run_type"))?;
@@ -247,5 +253,23 @@ mod tests {
             Vec::<Event>::new(),
             "an id with a slash is refused"
         );
+    }
+
+    #[test]
+    fn a_postponed_race_counts_with_its_new_date_only() {
+        let race = serde_json::json!({
+            "race_id": 5677,
+            "race_name": "Truck Race",
+            "schedule": [
+                { "event_name": "Practice", "notes": "Canceled", "start_time_utc": "2026-05-22T19:30:00", "run_type": 1 },
+                { "event_name": "Race", "notes": "Postponed", "start_time_utc": "2026-05-22T23:00:00", "run_type": 3 },
+                { "event_name": "Race", "notes": "Postponed", "start_time_utc": "2026-05-24T01:00:00", "run_type": 3 },
+                { "event_name": "Race", "notes": "Stages 30/60", "start_time_utc": "2026-05-24T14:00:00", "run_type": 3 }
+            ]
+        });
+        let parsed = event(&race, "nascar-truck", "racing", 0).expect("the race parses");
+        let expected = time::rfc3339_unix("2026-05-24T14:00:00Z").expect("time");
+        assert_eq!(parsed.sessions.len(), 1);
+        assert_eq!((parsed.start_unix, parsed.sessions[0].start_unix), (expected, expected));
     }
 }
