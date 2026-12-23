@@ -580,10 +580,49 @@ pub fn read_templates(
     })
 }
 
+/// Whether a filter or template refers to a template that is not loaded.
+fn is_missing_template(err: &TuliproxError) -> bool {
+    let message = err.to_string();
+    message.contains("Failed to load template") || message.contains("Unknown template placeholder")
+}
+
+/// Whether the template file fails on its own: unreadable, duplicate names or a cycle. A template that is only
+/// missing may be defined in the sources or the mappings, so it does not count.
+fn template_file_is_broken(template_path: &str, resolve_env: bool) -> bool {
+    read_templates(Some(template_path), resolve_env, None, None).is_err_and(|err| !is_missing_template(&err))
+}
+
+/// The warning for a tolerated mapping failure. The error itself never enters the text: it can
+/// quote resolved file content, including env values.
+fn mapping_failure_warning(mapping_path: &str, stage: &str) -> String {
+    format!("Failed to {stage} mapping file {mapping_path}; continuing without mappings")
+}
+
 pub async fn read_app_config_dto(
     paths: &ConfigPaths,
     resolve_env: bool,
     include_computed: bool,
+) -> Result<AppConfigDto, TuliproxError> {
+    read_app_config_dto_inner(paths, resolve_env, include_computed, false).await
+}
+
+/// Like [`read_app_config_dto`], but a mapping or template file that cannot be read or prepared only
+/// logs a warning and answers without its content. The config endpoint uses this so a hand-broken
+/// file does not lock the Web UI; its page stays reachable to repair it.
+pub async fn read_app_config_dto_tolerant(
+    paths: &ConfigPaths,
+    resolve_env: bool,
+    include_computed: bool,
+) -> Result<AppConfigDto, TuliproxError> {
+    read_app_config_dto_inner(paths, resolve_env, include_computed, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn read_app_config_dto_inner(
+    paths: &ConfigPaths,
+    resolve_env: bool,
+    include_computed: bool,
+    tolerant: bool,
 ) -> Result<AppConfigDto, TuliproxError> {
     let config_file = paths.config_file_path.as_str();
     let sources_file = paths.sources_file_path.as_str();
@@ -596,21 +635,88 @@ pub async fn read_app_config_dto(
         resolve_template_and_mapping_paths(paths, config.template_path.as_deref(), config.mapping_path.as_deref());
 
     let mut sources = parse_sources_file_from_path(&PathBuf::from(sources_file), resolve_env).await?;
-    let mut mappings = read_mappings_file_unprepared(&effective_mapping_path, resolve_env)?.map(|(_, mapping)| mapping);
+    let mut mapping_warning_logged = false;
+    let mut warn_mapping_failure = |stage: &str| {
+        if !mapping_warning_logged {
+            warn!("{}", mapping_failure_warning(&effective_mapping_path, stage));
+            mapping_warning_logged = true;
+        }
+    };
+    let mut templates_incomplete = false;
+    let mut mappings = match read_mappings_file_unprepared(&effective_mapping_path, resolve_env) {
+        Ok(mapping) => mapping.map(|(_, mapping)| mapping),
+        Err(_) if tolerant => {
+            warn_mapping_failure("read");
+            templates_incomplete = true;
+            None
+        }
+        Err(err) => return Err(err),
+    };
 
-    let template_bundle = read_templates(
+    let template_bundle = match read_templates(
         Some(&effective_template_path),
         resolve_env,
         sources.templates.as_deref(),
         mappings.as_ref().and_then(|mapping| mapping.mappings.templates.as_deref()),
-    )?;
+    ) {
+        Ok(bundle) => bundle,
+        Err(_) if tolerant && template_file_is_broken(&effective_template_path, resolve_env) => {
+            // The parser quotes the text around an error, which can hold env values.
+            warn!("Failed to load template file {effective_template_path}; continuing without templates");
+            templates_incomplete = true;
+            PreparedTemplateBundle { definition: None, prepared: None, files_used: None }
+        }
+        Err(err) if tolerant && mappings.is_some() => {
+            // The mapping templates may be the reason (duplicate or broken); retry without them.
+            match read_templates(Some(&effective_template_path), resolve_env, sources.templates.as_deref(), None) {
+                Ok(bundle) => {
+                    warn_mapping_failure("prepare");
+                    templates_incomplete = true;
+                    mappings = None;
+                    bundle
+                }
+                Err(_) => return Err(err),
+            }
+        }
+        Err(err) if tolerant && templates_incomplete && is_missing_template(&err) => {
+            // A template of the broken mapping file is missing; continue without the bundle.
+            PreparedTemplateBundle { definition: None, prepared: None, files_used: None }
+        }
+        Err(err) => return Err(err),
+    };
     let templates = template_bundle.definition;
     let prepared_templates = template_bundle.prepared;
 
     if resolve_env {
-        sources.prepare(include_computed, config.get_hdhr_device_overview().as_ref(), prepared_templates.as_deref())?;
+        let sources_before_prepare = (tolerant && templates_incomplete).then(|| sources.clone());
+        match sources.prepare(
+            include_computed,
+            config.get_hdhr_device_overview().as_ref(),
+            prepared_templates.as_deref(),
+        ) {
+            Ok(()) => {}
+            Err(err) if tolerant && templates_incomplete && is_missing_template(&err) => {
+                // Only a template of the broken file is missing: hand back the
+                // sources unprepared instead of failing the whole read.
+                if let Some(unprepared) = sources_before_prepare {
+                    sources = unprepared;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        let mut mapping_prepare_failed = false;
         if let Some(mapping) = mappings.as_mut() {
-            mapping.mappings.prepare(prepared_templates.as_deref())?;
+            match mapping.mappings.prepare(prepared_templates.as_deref()) {
+                Ok(()) => {}
+                Err(_) if tolerant => {
+                    warn_mapping_failure("prepare");
+                    mapping_prepare_failed = true;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if mapping_prepare_failed {
+            mappings = None;
         }
     }
 
@@ -1348,12 +1454,14 @@ fn take_env_scalars(value: &mut Value, scalars: &mut Vec<String>) {
 /// one that an env reference resolved to, and are left out.
 fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
     let message = err.render_with_options(serde_saphyr::render_options! { snippets: serde_saphyr::SnippetMode::Off });
-    // The parser takes the name of a missing field from the schema, unless an unknown field stands before it.
+    // The parser takes the name of a missing field from the schema. Behind any other reason the same words can
+    // come from a value of the file.
     let reason = if message.contains("unknown field `") {
         "unknown field".to_string()
     } else {
         message
             .split_once("missing field `")
+            .filter(|(before, _)| !before.contains(['`', '"', '\'']) && !before.contains("invalid"))
             .and_then(|(_, rest)| rest.split_once('`'))
             .filter(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
             .map_or_else(
@@ -1694,6 +1802,27 @@ pub async fn save_templates_config(
     write_config_file(file_path, backup_dir, config, TEMPLATE_FILE).await
 }
 
+/// The complete new content of the template file when a sources save moves the inline templates of
+/// `source.yml` there, or `None` when there is nothing to move. The templates the file already holds
+/// stay, and `${env:VAR}` references are kept as written.
+/// The templates of the sources file with their env references. The other sections stay unread: an env reference in
+/// a number does not fit the type of its field before it is resolved.
+async fn read_raw_inline_templates(sources_file: &Path) -> Result<Vec<PatternTemplate>, TuliproxError> {
+    #[derive(serde::Deserialize)]
+    struct InlineTemplates {
+        #[serde(default)]
+        templates: Option<Vec<PatternTemplate>>,
+    }
+    let read_error = |err: &dyn std::fmt::Display| {
+        TuliproxError::ConfigSource(format!("Can't read the templates of {}: {err}", sources_file.display()))
+    };
+    let content = fs::read(sources_file).await.map_err(|err| read_error(&err))?;
+    let reader = utils::file_reader(std::io::Cursor::new(content));
+    shared::utils::yaml_from_reader::<_, InlineTemplates>(reader)
+        .map(|sources| sources.templates.unwrap_or_default())
+        .map_err(|err| read_error(&yaml_error_without_content(&err)))
+}
+
 async fn build_templates_to_persist(
     app_config: &Arc<AppConfig>,
     dto: &SourcesConfigDto,
@@ -1732,17 +1861,21 @@ async fn build_templates_to_persist(
 
     new_dto.prepare(true, config.get_hdhr_device_overview().as_ref(), prepared_templates.as_deref())?;
 
-    if let Some(templates) = new_dto.templates.clone() {
-        if templates.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(TemplateDefinitionDto { templates }))
+    let moved = match &dto.templates {
+        Some(templates) => templates.clone(),
+        None if existing_source_inline_templates.is_some() => {
+            read_raw_inline_templates(Path::new(paths.sources_file_path.as_str())).await?
         }
-    } else {
-        Ok(existing_source_inline_templates
-            .filter(|templates| !templates.is_empty())
-            .map(|templates| TemplateDefinitionDto { templates }))
+        None => Vec::new(),
+    };
+    if moved.is_empty() {
+        return Ok(None);
     }
+    let template_file = utils::resolve_template_persist_file_path(template_file_path, &paths.config_path);
+    let mut templates =
+        read_templates_file(&template_file, false)?.map(|(_, definition)| definition.templates).unwrap_or_default();
+    templates.extend(moved);
+    Ok(Some(TemplateDefinitionDto { templates }))
 }
 
 pub async fn validate_source_config_for_persist(
@@ -4189,7 +4322,8 @@ plans:
         let unknown = message("inputs:\n  - name: demo\n    passwort: plainsecret9\nsources: []\n");
         assert!(unknown.starts_with("unknown field at line 3"), "{unknown}");
         assert!(!unknown.contains("passwort") && !unknown.contains("plainsecret9"), "{unknown}");
-        for value in ["plainsecret9", "'plain\"secret9'", "47119"] {
+        assert!(message("inputs:\n  - type: m3u\nsources: []\n").starts_with("missing field `name` at line"));
+        for value in ["plainsecret9", "'plain\"secret9'", "47119", "'missing field `plainsecret9`'"] {
             let wrong_type = message(&format!("inputs: {value}\nsources: []\n"));
             assert!(wrong_type.contains("line 1"), "{wrong_type}");
             assert!(!wrong_type.contains("secret9") && !wrong_type.contains("47119"), "{wrong_type}");
@@ -4257,6 +4391,152 @@ plans:
             .collect();
         names.sort();
         assert_eq!(names, ["file_group", "inline_group", "mapping_group"]);
+    }
+
+    const TOLERANT_READ_SOURCE_YAML: &str = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n";
+
+    const TOLERANT_READ_VALID_MAPPING: &str =
+        "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Group = \"Sports\"\n";
+
+    async fn tolerant_read_paths(config_dir: &Path, source_yaml: &str) -> (ConfigPaths, std::path::PathBuf) {
+        tokio::fs::create_dir_all(config_dir).await.expect("config dir");
+        tokio::fs::write(config_dir.join("config.yml"), "storage_dir: data\napi:\n  host: 127.0.0.1\n  port: 8901\n")
+            .await
+            .expect("config file");
+        tokio::fs::write(config_dir.join("source.yml"), source_yaml).await.expect("source file");
+        let mapping_path = config_dir.join("mapping.yml");
+        let paths = ConfigPaths {
+            home_path: config_dir.to_string_lossy().into_owned(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: String::new(),
+            config_file_path: config_dir.join("config.yml").to_string_lossy().into_owned(),
+            sources_file_path: config_dir.join("source.yml").to_string_lossy().into_owned(),
+            mapping_file_path: Some(mapping_path.to_string_lossy().into_owned()),
+            mapping_files_used: None,
+            template_file_path: Some(config_dir.join("template.yml").to_string_lossy().into_owned()),
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: config_dir.join("api-proxy.yml").to_string_lossy().into_owned(),
+            custom_stream_response_path: None,
+        };
+        (paths, mapping_path)
+    }
+
+    fn assert_tolerant_sources(sources: &shared::model::SourcesConfigDto) {
+        assert_eq!(sources.inputs[0].name.as_ref(), "demo");
+        assert_eq!(sources.sources[0].targets[0].name, "default");
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_returns_broken_mapping_files_without_mappings() {
+        let dir = tempdir().expect("temp dir");
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), TOLERANT_READ_SOURCE_YAML).await;
+        let broken_mapper =
+            "mappings:\n  mapping:\n    - id: broken\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Name =\n";
+        for bytes in [
+            "mappings:\n  mapping:\n    - id: \"sports\n".as_bytes().to_vec(),
+            broken_mapper.as_bytes().to_vec(),
+            vec![0xff, 0xfe, 0x00, 0x61],
+        ] {
+            tokio::fs::write(&mapping_path, &bytes).await.expect("mapping file");
+            let dto = super::read_app_config_dto_tolerant(&paths, true, false)
+                .await
+                .expect("a broken mapping file must not fail the tolerant read");
+            assert!(dto.mappings.is_none(), "mappings must be None for a broken mapping file");
+            assert_tolerant_sources(&dto.sources);
+        }
+        let strict = super::read_app_config_dto(&paths, true, false).await;
+        assert!(strict.is_err(), "the strict read must still fail for a broken mapping file");
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_keeps_a_valid_mapping_file() {
+        let dir = tempdir().expect("temp dir");
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), TOLERANT_READ_SOURCE_YAML).await;
+        tokio::fs::write(&mapping_path, TOLERANT_READ_VALID_MAPPING).await.expect("mapping file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false).await.expect("valid read");
+        let mappings = dto.mappings.expect("a valid mapping file stays in the answer");
+        assert_eq!(mappings.mappings.mapping[0].id, "sports");
+        assert_tolerant_sources(&dto.sources);
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_returns_unprepared_sources_when_a_mapping_template_is_missing() {
+        let dir = tempdir().expect("temp dir");
+        let source_yaml = "templates:\n  - name: source_group\n    value: \"!mapping_group!\"\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \"!source_group!\"'\n        output:\n          - type: m3u\n";
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), source_yaml).await;
+        let valid_mapping =
+            "mappings:\n  templates:\n    - name: mapping_group\n      value: Docs\n  mapping:\n    - id: sports\n";
+        tokio::fs::write(&mapping_path, valid_mapping).await.expect("mapping file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false).await.expect("valid read");
+        assert!(dto.mappings.is_some(), "a valid mapping file stays in the answer");
+        assert!(dto.templates.is_some(), "the mapping template stays in the answer");
+
+        let broken_mapping =
+            "mappings:\n  templates:\n    - name: mapping_group\n      value: Docs\n  mapping:\n    - id: \"sports\n";
+        tokio::fs::write(&mapping_path, broken_mapping).await.expect("mapping file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false)
+            .await
+            .expect("a missing mapping template must not fail the tolerant read");
+        assert!(dto.mappings.is_none());
+        assert!(dto.templates.is_none(), "the template bundle falls back to none");
+        assert!(dto.sources.templates.is_none(), "the inline templates move to the bundle as usual");
+        assert_tolerant_sources(&dto.sources);
+
+        let direct_use = source_yaml.replace("'Group ~ \"!source_group!\"'", "'!mapping_group!'");
+        let direct_use = direct_use.replace("\"!mapping_group!\"", "Docs");
+        tokio::fs::write(&paths.sources_file_path, direct_use).await.expect("source file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false)
+            .await
+            .expect("a target filter that uses the missing template must not fail the tolerant read");
+        assert_tolerant_sources(&dto.sources);
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_still_fails_for_a_broken_source_file() {
+        let dir = tempdir().expect("temp dir");
+        let broken_source = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [missing]\n    targets:\n      - name: default\n        output:\n          - type: m3u\n";
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), broken_source).await;
+        tokio::fs::write(&mapping_path, TOLERANT_READ_VALID_MAPPING).await.expect("mapping file");
+        let err = super::read_app_config_dto_tolerant(&paths, true, false)
+            .await
+            .expect_err("a broken source file must still fail");
+        assert!(err.to_string().contains("missing"), "the source error names the input: {err}");
+    }
+
+    #[tokio::test]
+    async fn tolerant_read_returns_a_broken_template_file_without_templates() {
+        let dir = tempdir().expect("temp dir");
+        let source_yaml = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: '!DOCS!'\n        output:\n          - type: m3u\n";
+        let (paths, mapping_path) = tolerant_read_paths(dir.path(), source_yaml).await;
+        let template_path = dir.path().join("template.yml");
+        tokio::fs::write(&mapping_path, TOLERANT_READ_VALID_MAPPING).await.expect("mapping file");
+        tokio::fs::write(&template_path, "templates:\n  - name: DOCS\n    value: 'Group ~ \"Docs\"'\n")
+            .await
+            .expect("template file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false).await.expect("valid read");
+        assert_eq!(dto.templates.expect("templates").templates[0].name, "DOCS");
+
+        tokio::fs::write(&template_path, "templates:\n  - name: \"broken\n").await.expect("template file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false)
+            .await
+            .expect("a broken template file must not fail the tolerant read");
+        assert!(dto.templates.is_none());
+        assert_eq!(dto.sources.sources[0].targets[0].filter, "!DOCS!".into(), "the filter stays as written");
+        assert_tolerant_sources(&dto.sources);
+        assert_eq!(dto.mappings.expect("the mappings use no template").mappings.mapping[0].id, "sports");
+        let strict = super::read_app_config_dto(&paths, true, false).await;
+        assert!(strict.is_err(), "the strict read must still fail for a broken template file");
+
+        let cyclic = "templates:\n  - name: A\n    value: '!B!'\n  - name: B\n    value: '!A!'\n";
+        tokio::fs::write(&template_path, cyclic).await.expect("template file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false)
+            .await
+            .expect("templates that refer to each other must not fail the tolerant read");
+        assert!(dto.templates.is_none());
+        assert_eq!(dto.mappings.expect("the mappings use no template").mappings.mapping[0].id, "sports");
+        assert_tolerant_sources(&dto.sources);
+        assert!(super::read_app_config_dto(&paths, true, false).await.is_err(), "the strict read rejects the cycle");
     }
 
     #[tokio::test]
@@ -4399,6 +4679,50 @@ plans:
 
         let stored = tuliprox_repository::load_api_user(&app_config).await.expect("user db");
         assert_eq!(user_names(&stored), ["alice"]);
+    }
+
+    #[tokio::test]
+    async fn a_sources_save_keeps_the_templates_of_the_template_file() {
+        use shared::model::TemplateValue;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let template_file = dir.path().join("template.yml");
+        let sources_file = dir.path().join("source.yml");
+        std::fs::write(&template_file, "templates:\n  - name: FILE\n    value: 'Group ~ \"${env:HOME}/file\"'\n")
+            .unwrap();
+        std::fs::write(
+            &sources_file,
+            "templates:\n  - name: INLINE\n    value: 'Group ~ \"${env:HOME}/inline\"'\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\n    max_connections: ${env:TULIPROX_TEST_TEMPLATE_LIMIT}\nsources: []\n",
+        )
+        .unwrap();
+        std::env::set_var("TULIPROX_TEST_TEMPLATE_LIMIT", "2");
+        let app_config = Arc::new(test_app_config_with_proxy(&dir.path().join("api-proxy.yml")));
+        let mut paths = app_config.paths.load_full().as_ref().clone();
+        paths.config_path = dir.path().to_string_lossy().into_owned();
+        paths.sources_file_path = sources_file.to_string_lossy().into_owned();
+        paths.template_file_path = Some(template_file.to_string_lossy().into_owned());
+        paths.mapping_file_path = None;
+        app_config.paths.store(Arc::new(paths));
+
+        // The web UI sends the sources without templates.
+        let templates = super::validate_source_config_for_persist(&app_config, &SourcesConfigDto::default())
+            .await
+            .expect("valid sources")
+            .expect("inline templates to move");
+        std::env::remove_var("TULIPROX_TEST_TEMPLATE_LIMIT");
+        super::persist_templates_config(&app_config, &templates).await.expect("templates saved");
+
+        let (_, saved) = super::read_templates_file(&template_file.to_string_lossy(), false).unwrap().unwrap();
+        let saved: Vec<_> =
+            saved.templates.iter().map(|template| (template.name.clone(), template.value.clone())).collect();
+        assert_eq!(
+            saved,
+            vec![
+                ("FILE".to_string(), TemplateValue::Single("Group ~ \"${env:HOME}/file\"".to_string())),
+                ("INLINE".to_string(), TemplateValue::Single("Group ~ \"${env:HOME}/inline\"".to_string())),
+            ]
+        );
     }
 
     fn disable_auto_write(app_config: &tuliprox_core::model::AppConfig) {

@@ -1410,7 +1410,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
 
     let read_result = {
         let paths = app_state.app_config.paths.load();
-        crate::config_loader::read_app_config_dto(&paths, true, false).await
+        crate::config_loader::read_app_config_dto_tolerant(&paths, true, false).await
     };
     // The plugin lists go out as written: the copy above is env-resolved, and a
     // `${env:VAR}` in a plugin setting or a marketplace source url must not
@@ -4766,5 +4766,87 @@ mod tests {
         let plan_names: Vec<String> = published.plans.iter().map(|plan| plan.name.clone()).collect();
         assert_eq!(plan_names, vec!["pro".to_string()], "the plans save still applies");
         Ok(())
+    }
+
+    const CONFIG_ENDPOINT_SOURCE_YAML: &str = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n";
+
+    const CONFIG_ENDPOINT_VALID_MAPPING: &str =
+        "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Group = \"Sports\"\n";
+
+    async fn config_endpoint_app(dir: &std::path::Path, source_yaml: &str) -> Arc<crate::api::model::AppState> {
+        let root = dir.to_string_lossy().into_owned();
+        tokio::fs::write(dir.join("config.yml"), "api:\n  host: 127.0.0.1\n  port: 8901\n").await.unwrap();
+        tokio::fs::write(dir.join("source.yml"), source_yaml).await.unwrap();
+        tokio::fs::write(dir.join("api-proxy.yml"), "").await.unwrap();
+        let app = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let mut paths = (*app.app_config.paths.load_full()).clone();
+        paths.home_path.clone_from(&root);
+        paths.config_path.clone_from(&root);
+        paths.storage_path = root;
+        paths.config_file_path = dir.join("config.yml").to_string_lossy().into_owned();
+        paths.sources_file_path = dir.join("source.yml").to_string_lossy().into_owned();
+        paths.api_proxy_file_path = dir.join("api-proxy.yml").to_string_lossy().into_owned();
+        paths.mapping_file_path = Some(dir.join("mapping.yml").to_string_lossy().into_owned());
+        paths.template_file_path = Some(dir.join("template.yml").to_string_lossy().into_owned());
+        app.app_config.paths.store(Arc::new(paths));
+        app
+    }
+
+    async fn config_endpoint_body(app: &Arc<crate::api::model::AppState>) -> (StatusCode, serde_json::Value) {
+        use axum::body::to_bytes;
+        let response = super::get_config_common(app, None).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn assert_sources_unchanged(body: &serde_json::Value) {
+        assert_eq!(body["sources"]["inputs"][0]["name"], "demo");
+        assert_eq!(body["sources"]["sources"][0]["targets"][0]["name"], "default");
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_tolerates_broken_mapping_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = config_endpoint_app(dir.path(), CONFIG_ENDPOINT_SOURCE_YAML).await;
+        let mapping_path = dir.path().join("mapping.yml");
+        let broken_mapper =
+            "mappings:\n  mapping:\n    - id: broken\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Name =\n";
+        for (label, bytes) in [
+            ("broken YAML", "mappings:\n  mapping:\n    - id: \"sports\n".as_bytes().to_vec()),
+            ("broken mapper script", broken_mapper.as_bytes().to_vec()),
+            ("invalid UTF-8", vec![0xff, 0xfe, 0x00, 0x61]),
+        ] {
+            tokio::fs::write(&mapping_path, &bytes).await.unwrap();
+            let (status, body) = config_endpoint_body(&app).await;
+            assert_eq!(status, StatusCode::OK, "{label} must not lock the Web UI");
+            assert!(body["mappings"].is_null(), "{label} must answer with mappings null: {body}");
+            assert_sources_unchanged(&body);
+        }
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_returns_mappings_for_a_valid_mapping_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = config_endpoint_app(dir.path(), CONFIG_ENDPOINT_SOURCE_YAML).await;
+        tokio::fs::write(dir.path().join("mapping.yml"), CONFIG_ENDPOINT_VALID_MAPPING).await.unwrap();
+        let (status, body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mappings"]["mappings"]["mapping"][0]["id"], "sports");
+        assert_sources_unchanged(&body);
+    }
+
+    #[tokio::test]
+    async fn config_endpoint_tolerates_broken_mapping_file_with_source_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_yaml = "templates:\n  - name: source_group\n    value: \"!mapping_group!\"\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        filter: 'Group ~ \"!source_group!\"'\n        output:\n          - type: m3u\n";
+        let app = config_endpoint_app(dir.path(), source_yaml).await;
+        let broken_mapping =
+            "mappings:\n  templates:\n    - name: mapping_group\n      value: Docs\n  mapping:\n    - id: \"sports\n";
+        tokio::fs::write(dir.path().join("mapping.yml"), broken_mapping).await.unwrap();
+        let (status, body) = config_endpoint_body(&app).await;
+        assert_eq!(status, StatusCode::OK, "a source template from the broken mapping file must not lock the Web UI");
+        assert!(body["mappings"].is_null(), "mappings must be null: {body}");
+        assert_sources_unchanged(&body);
     }
 }

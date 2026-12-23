@@ -7,6 +7,7 @@ use crate::{
             is_plugin_route,
             loading_indicator::BusyIndicator,
             map_sources_to_playlist_rows,
+            mappings::MappingsView,
             recording::{RecordingLibraryView, RecordingRulesView},
             theme::Theme,
             AppIcon, DashboardView, EpgView, ErrorBoundary, HealthBanner, IconButton, JobsView, LanguagePicker,
@@ -102,6 +103,7 @@ fn is_allowed_home_view(view: ViewType, access: HomeViewAccess) -> bool {
         ViewType::Users => access.can_read_users || access.can_write_users,
         ViewType::Plans => access.can_read_config,
         ViewType::Config => access.can_read_config,
+        ViewType::Mappings => access.can_read_config,
         ViewType::SourceEditor => access.can_read_sources,
         ViewType::PlaylistUpdate => access.can_write_playlist,
         ViewType::PlaylistStats => access.can_read_playlist,
@@ -130,6 +132,7 @@ fn first_allowed_home_view(access: HomeViewAccess) -> ViewType {
         ViewType::Config,
         ViewType::Users,
         ViewType::Plans,
+        ViewType::Mappings,
         ViewType::SourceEditor,
         ViewType::PlaylistUpdate,
         ViewType::PlaylistStats,
@@ -256,7 +259,7 @@ pub fn Home() -> Html {
                             ToastOptions { close_mode: ToastCloseMode::Manual },
                         );
                     }
-                    if !setup_mode && config_type == ConfigType::Sources {
+                    if !setup_mode && matches!(config_type, ConfigType::Sources | ConfigType::Mapping) {
                         let services = services_ctx_clone.clone();
                         wasm_bindgen_futures::spawn_local(async move {
                             services.config.get_server_config().await;
@@ -706,6 +709,13 @@ pub fn Home() -> Html {
                                        <Panel class="tp__full-width" value={ViewType::Plans.intern()} active={view_page.clone()}>
                                           <ErrorBoundary name={translate.t("LABEL.PLANS")}>
                                             <PlansView/>
+                                          </ErrorBoundary>
+                                       </Panel>
+                                       })}
+                                       { html_if!(can_read_config, {
+                                       <Panel class="tp__full-width tp__full-height" value={ViewType::Mappings.intern()} active={view_page.clone()}>
+                                          <ErrorBoundary name={translate.t("LABEL.MAPPINGS")}>
+                                            <MappingsView/>
                                           </ErrorBoundary>
                                        </Panel>
                                        })}

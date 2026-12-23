@@ -37,6 +37,9 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
     let translate = use_translation();
     let services_ctx = use_service_context();
     let playlist_ctx = use_context::<PlaylistContext>().expect("Playlist context not found");
+    // Latest context values for callbacks built by an earlier render.
+    let playlist_ctx_latest = use_mut_ref(|| playlist_ctx.clone());
+    *playlist_ctx_latest.borrow_mut() = playlist_ctx.clone();
     let playlist_explorer_ctx = use_context::<PlaylistExplorerContext>();
     let dialog = use_context::<DialogService>();
     let active_source = use_state(|| ExplorerSourceType::Hosted);
@@ -77,12 +80,14 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
             let playlist_explorer_ctx_clone =
                 playlist_explorer_ctx.expect("PlaylistExplorer context not found").clone();
             let translate = translate.clone();
-            let sources = playlist_ctx.sources.clone();
-            let revision = playlist_ctx.revision.clone();
+            let playlist_ctx_latest = playlist_ctx_latest.clone();
             Callback::from(move |request: PlaylistRequest| {
-                if matches!(request, PlaylistRequest::Target(_)) && revision.is_none() {
+                let current = playlist_ctx_latest.borrow().clone();
+                if matches!(request, PlaylistRequest::Target(_)) && current.revision.is_none() {
                     return;
                 }
+                let revision = current.revision;
+                let sources = current.sources;
                 if !*set_loading {
                     let revision = revision.clone();
                     let services = services.clone();

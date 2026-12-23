@@ -56,6 +56,8 @@ Everything can be set up and operated in the browser; the YAML files are written
   selection, batch editing, and bouquet whitelist/blacklist editing.
 - **Media server block** - pick Plex, Emby, Jellyfin, or Silo and only that server's fields appear.
 - **Failover Groups editor** - review automatic groups, correct them, and build your own.
+- **Mappings editor** - edit the YAML files behind `mapping_path` in the browser, with a live check of the
+  complete mapping set before saving.
 - **Editors for every area** - main settings, reverse proxy and streaming, connection admission,
   schedules, messaging templates, recordings, metadata and probing, HDHomeRun, logging, Web UI, MCP,
   and the panel API.

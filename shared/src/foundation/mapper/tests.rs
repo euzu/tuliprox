@@ -1146,6 +1146,19 @@ fn parse_detailed_reports_no_typed_position_inside_expanded_text() {
 }
 
 #[test]
+fn parse_detailed_keeps_position_after_a_literal_bang_before_a_placeholder() {
+    let templates = vec![PatternTemplate {
+        name: "GROUP".to_string(),
+        value: TemplateValue::Single("\"News\"".to_string()),
+        placeholder: "!GROUP!".to_string(),
+    }];
+    let script = "@Name = \"!\"; @Group = ]; @Title = !GROUP!";
+    let (_, position) =
+        MapperScript::parse_detailed(script, Some(&templates)).expect_err("bad bracket before placeholder");
+    assert_eq!(typed_position(&position), (1, 23));
+}
+
+#[test]
 fn parse_detailed_parses_expanded_templates_like_the_backend() {
     let templates = vec![PatternTemplate {
         name: "GROUP".to_string(),

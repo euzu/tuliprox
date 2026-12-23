@@ -1,0 +1,747 @@
+//! The "Mappings" page: pick a mapping file, edit its text, check it while typing and save it.
+//! Saving is hash-guarded by the server; a change elsewhere is offered as reload or keep editing.
+
+use super::{
+    logic::{
+        apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
+        save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk, text_for_editor,
+        update_saved_file, CheckState, EditAction, ErrorPosition,
+    },
+    text_editor::{CursorTarget, TextEditor},
+};
+use crate::{
+    app::components::{Breadcrumbs, ConfirmDialog, LoadingIndicator, NoContent, SplitPane, TextButton},
+    hooks::{use_service_context, use_unsaved_changes_guard},
+    i18n::use_translation,
+    model::{DialogResult, EventMessage},
+    services::{MappingCheckOutcome, MappingFilesService, MappingSaveOutcome},
+    utils::in_body,
+};
+use gloo_timers::callback::Timeout;
+use shared::model::{permission::Permission, ConfigType, MappingFileDto, MappingFileErrorDto};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use wasm_bindgen_futures::spawn_local;
+use yew::prelude::*;
+
+/// Delay between the last keystroke and the background check.
+const CHECK_DEBOUNCE_MS: u32 = 800;
+
+/// The text of the selected file: what is on disk, its hash, and the edited text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileDraft {
+    name: String,
+    saved_text: String,
+    saved_hash: String,
+    text: String,
+    /// The file has Windows line ends. The browser editor drops them, so saving puts them back.
+    crlf: bool,
+    /// The file is no valid UTF-8 text and can only be repaired on disk.
+    unreadable: bool,
+}
+
+impl FileDraft {
+    fn from_file(file: &MappingFileDto) -> Self {
+        Self {
+            name: file.name.clone(),
+            saved_text: text_for_editor(&file.text),
+            saved_hash: file.hash.clone(),
+            text: text_for_editor(&file.text),
+            crlf: file.text.contains("\r\n"),
+            unreadable: file.unreadable,
+        }
+    }
+
+    fn dirty(&self) -> bool { is_dirty(&self.text, &self.saved_text) }
+
+    fn without_edits(&self) -> Self { Self { text: self.saved_text.clone(), ..self.clone() } }
+}
+
+/// The editor text of `file` after a reload.
+fn draft_after_load(files: &[MappingFileDto], current: Option<&str>) -> Option<FileDraft> {
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    let name = select_after_load(&names, current)?;
+    files.iter().find(|file| file.name == name).map(FileDraft::from_file)
+}
+
+type DraftRef = Rc<RefCell<Option<Rc<FileDraft>>>>;
+
+/// Stores a new draft in the ref and the state together. Only this helper changes the draft;
+/// callbacks, timers and async blocks read the ref, never a captured state handle.
+fn store_draft(draft_ref: &DraftRef, draft: &UseStateHandle<Option<Rc<FileDraft>>>, value: Option<Rc<FileDraft>>) {
+    *draft_ref.borrow_mut() = value.clone();
+    draft.set(value);
+}
+
+fn store_files(
+    files_ref: &Rc<RefCell<Option<Rc<Vec<MappingFileDto>>>>>,
+    files: &UseStateHandle<Option<Rc<Vec<MappingFileDto>>>>,
+    value: Option<Rc<Vec<MappingFileDto>>>,
+) {
+    *files_ref.borrow_mut() = value.clone();
+    files.set(value);
+}
+
+fn store_check(check_ref: &Rc<RefCell<CheckState>>, check: &UseStateHandle<CheckState>, value: CheckState) {
+    *check_ref.borrow_mut() = value.clone();
+    check.set(value);
+}
+
+fn store_conflict(
+    conflict_ref: &Rc<RefCell<Option<Rc<MappingFileErrorDto>>>>,
+    conflict: &UseStateHandle<Option<Rc<MappingFileErrorDto>>>,
+    value: Option<Rc<MappingFileErrorDto>>,
+) {
+    *conflict_ref.borrow_mut() = value.clone();
+    conflict.set(value);
+}
+
+fn store_pending(
+    pending_ref: &Rc<RefCell<Option<String>>>,
+    pending: &UseStateHandle<Option<String>>,
+    value: Option<String>,
+) {
+    *pending_ref.borrow_mut() = value.clone();
+    pending.set(value);
+}
+
+/// Raises the load tick in the ref counter and the state together.
+fn bump_load_tick(tick_ref: &Rc<RefCell<u32>>, tick: &UseStateHandle<u32>) {
+    let next = tick_ref.borrow().wrapping_add(1);
+    *tick_ref.borrow_mut() = next;
+    tick.set(next);
+}
+
+fn raise_seq(latest_seq: &Rc<RefCell<u64>>) -> u64 {
+    let mut seq = latest_seq.borrow_mut();
+    *seq = next_seq(*seq);
+    *seq
+}
+
+/// Cancels the pending check timer and raises the check sequence, so an answer for an older
+/// text or file can no longer change the state.
+fn cancel_pending_check(timer: &Rc<RefCell<Option<Timeout>>>, latest_seq: &Rc<RefCell<u64>>) {
+    *timer.borrow_mut() = None;
+    raise_seq(latest_seq);
+}
+
+#[component]
+pub fn MappingsView() -> Html {
+    let services = use_service_context();
+    let translate = use_translation();
+    let can_write = services.auth.has_permission(Permission::ConfigWrite);
+    let breadcrumbs = use_memo((), {
+        let translate = translate.clone();
+        move |()| Rc::new(vec![translate.t("LABEL.MAPPINGS")])
+    });
+    let files = use_state(|| None::<Rc<Vec<MappingFileDto>>>);
+    let draft = use_state(|| None::<Rc<FileDraft>>);
+    let check = use_state(|| CheckState::Idle);
+    let conflict = use_state(|| None::<Rc<MappingFileErrorDto>>);
+    let dismissed_conflict = use_state(|| None::<Option<String>>);
+    let external_hint = use_state(|| false);
+    let pending_switch = use_state(|| None::<String>);
+    let cursor = use_state(|| None::<CursorTarget>);
+    let saving = use_state(|| false);
+    let save_guard = use_mut_ref(|| false);
+    let load_tick = use_state(|| 0_u32);
+    let latest_seq = use_mut_ref(|| 0_u64);
+    let cursor_seq = use_mut_ref(|| 0_u32);
+    let check_timer = use_mut_ref(|| None::<Timeout>);
+    // Mirrors of the state handles that callbacks, timers and async blocks read or write.
+    // A captured state handle keeps the value of its render, a ref always shows the latest.
+    let draft_ref = use_mut_ref(|| None::<Rc<FileDraft>>);
+    let files_ref = use_mut_ref(|| None::<Rc<Vec<MappingFileDto>>>);
+    let check_ref = use_mut_ref(|| CheckState::Idle);
+    let conflict_ref = use_mut_ref(|| None::<Rc<MappingFileErrorDto>>);
+    let pending_ref = use_mut_ref(|| None::<String>);
+    let load_tick_ref = use_mut_ref(|| 0_u32);
+
+    let current_dirty = draft.as_ref().is_some_and(|draft| draft.dirty());
+    use_unsaved_changes_guard(current_dirty);
+
+    // The debounced check of the current text. The timer is replaced on every keystroke, and a
+    // late answer applies only when it still belongs to the text on screen.
+    let schedule_check = {
+        let draft_ref = draft_ref.clone();
+        let check = check.clone();
+        let check_ref = check_ref.clone();
+        let conflict = conflict.clone();
+        let conflict_ref = conflict_ref.clone();
+        let latest_seq = latest_seq.clone();
+        let timer = check_timer.clone();
+        let services = services.clone();
+        Callback::from(move |(checked, seq): (Rc<FileDraft>, u64)| {
+            let (draft_ref, check, check_ref, conflict, conflict_ref, latest_seq, services) = (
+                draft_ref.clone(),
+                check.clone(),
+                check_ref.clone(),
+                conflict.clone(),
+                conflict_ref.clone(),
+                latest_seq.clone(),
+                services.clone(),
+            );
+            *timer.borrow_mut() = Some(Timeout::new(CHECK_DEBOUNCE_MS, move || {
+                spawn_local(async move {
+                    let FileDraft { name, text, saved_hash, crlf, .. } = &*checked;
+                    let outcome = MappingFilesService::check(name, &text_for_disk(text, *crlf), Some(saved_hash)).await;
+                    let Some(now) = draft_ref.borrow().clone() else { return };
+                    if !is_current_answer(seq, *latest_seq.borrow(), name, &now.name, text, &now.text) {
+                        return;
+                    }
+                    match outcome {
+                        Ok(MappingCheckOutcome::Valid) => store_check(&check_ref, &check, CheckState::Valid),
+                        Ok(MappingCheckOutcome::Invalid(dto)) => {
+                            store_check(&check_ref, &check, CheckState::Invalid(dto));
+                        }
+                        Ok(MappingCheckOutcome::Conflict(dto)) => {
+                            store_check(&check_ref, &check, CheckState::Conflict(dto.clone()));
+                            store_conflict(&conflict_ref, &conflict, Some(Rc::new(dto)));
+                        }
+                        Err(err) => {
+                            store_check(&check_ref, &check, CheckState::Idle);
+                            services.toastr.error(err.to_string());
+                        }
+                    }
+                });
+            }));
+        })
+    };
+
+    // Load the files; only the newest request may apply, and unsaved text is never replaced.
+    {
+        let files = files.clone();
+        let draft = draft.clone();
+        let check = check.clone();
+        let conflict = conflict.clone();
+        let dismissed = dismissed_conflict.clone();
+        let hint = external_hint.clone();
+        let files_ref = files_ref.clone();
+        let draft_ref = draft_ref.clone();
+        let check_ref = check_ref.clone();
+        let conflict_ref = conflict_ref.clone();
+        let timer = check_timer.clone();
+        let latest_seq = latest_seq.clone();
+        let services = services.clone();
+        let schedule_check = schedule_check.clone();
+        use_effect_with(*load_tick, move |_| {
+            let outdated = Rc::new(Cell::new(false));
+            let is_outdated = Rc::clone(&outdated);
+            spawn_local(async move {
+                match MappingFilesService::list_files().await {
+                    Ok(found) => {
+                        if is_outdated.get() {
+                            return;
+                        }
+                        let unsaved = draft_ref.borrow().clone().filter(|draft| draft.dirty());
+                        if let Some(kept) = unsaved {
+                            // The own save is reported as a change too. Only another content is worth a hint.
+                            let same = found.iter().any(|file| file.name == kept.name && file.hash == kept.saved_hash);
+                            hint.set(!same);
+                            if same {
+                                store_files(&files_ref, &files, Some(Rc::new(found)));
+                            }
+                            return;
+                        }
+                        cancel_pending_check(&timer, &latest_seq);
+                        let current = draft_ref.borrow().as_ref().map(|draft| draft.name.clone());
+                        let next_draft = draft_after_load(&found, current.as_deref()).map(Rc::new);
+                        store_draft(&draft_ref, &draft, next_draft.clone());
+                        store_files(&files_ref, &files, Some(Rc::new(found)));
+                        store_check(&check_ref, &check, CheckState::Idle);
+                        store_conflict(&conflict_ref, &conflict, None);
+                        dismissed.set(None);
+                        hint.set(false);
+                        if let Some(shown_draft) = next_draft {
+                            if should_check_on_show(can_write, &shown_draft.text, shown_draft.unreadable) {
+                                let seq = raise_seq(&latest_seq);
+                                store_check(&check_ref, &check, CheckState::Checking);
+                                schedule_check.emit((shown_draft, seq));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !is_outdated.get() {
+                            services.toastr.error(err.to_string());
+                        }
+                    }
+                }
+            });
+            move || outdated.set(true)
+        });
+    }
+
+    // Read the files again after every change. Unsaved text stays, see above.
+    {
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
+        let events = services.event.clone();
+        use_effect_with((), move |()| {
+            let subscription = events.subscribe(move |message| {
+                if message == EventMessage::ConfigChange(ConfigType::Mapping) {
+                    bump_load_tick(&load_tick_ref, &load_tick);
+                }
+            });
+            move || events.unsubscribe(subscription)
+        });
+    }
+
+    let on_text_change = {
+        let draft = draft.clone();
+        let draft_ref = draft_ref.clone();
+        let check = check.clone();
+        let check_ref = check_ref.clone();
+        let latest_seq = latest_seq.clone();
+        let timer = check_timer.clone();
+        let schedule_check = schedule_check.clone();
+        Callback::from(move |text: String| {
+            if !can_write {
+                return;
+            }
+            let Some(current) = draft_ref.borrow().clone() else { return };
+            if text == current.text || current.unreadable {
+                return;
+            }
+            let mut next = (*current).clone();
+            next.text = text.clone();
+            let next = Rc::new(next);
+            store_draft(&draft_ref, &draft, Some(Rc::clone(&next)));
+            match edit_action(&text, &current.saved_text) {
+                EditAction::ValidWithoutCheck => {
+                    cancel_pending_check(&timer, &latest_seq);
+                    store_check(&check_ref, &check, CheckState::Valid);
+                }
+                EditAction::ScheduleCheck => {
+                    let seq = raise_seq(&latest_seq);
+                    store_check(&check_ref, &check, CheckState::Checking);
+                    schedule_check.emit((next, seq));
+                }
+            }
+        })
+    };
+
+    let select_file = {
+        let files_ref = files_ref.clone();
+        let draft = draft.clone();
+        let draft_ref = draft_ref.clone();
+        let check = check.clone();
+        let check_ref = check_ref.clone();
+        let conflict = conflict.clone();
+        let conflict_ref = conflict_ref.clone();
+        let dismissed = dismissed_conflict.clone();
+        let hint = external_hint.clone();
+        let cursor = cursor.clone();
+        let timer = check_timer.clone();
+        let latest_seq = latest_seq.clone();
+        let schedule_check = schedule_check.clone();
+        Callback::from(move |name: String| {
+            let Some(found) = files_ref.borrow().clone() else { return };
+            let Some(file) = found.iter().find(|file| file.name == name) else { return };
+            cancel_pending_check(&timer, &latest_seq);
+            let next_draft = Rc::new(FileDraft::from_file(file));
+            store_draft(&draft_ref, &draft, Some(Rc::clone(&next_draft)));
+            store_check(&check_ref, &check, CheckState::Idle);
+            store_conflict(&conflict_ref, &conflict, None);
+            dismissed.set(None);
+            hint.set(false);
+            cursor.set(None);
+            if should_check_on_show(can_write, &next_draft.text, next_draft.unreadable) {
+                let seq = raise_seq(&latest_seq);
+                store_check(&check_ref, &check, CheckState::Checking);
+                schedule_check.emit((next_draft, seq));
+            }
+        })
+    };
+
+    let on_select_file = {
+        let draft_ref = draft_ref.clone();
+        let pending = pending_switch.clone();
+        let pending_ref = pending_ref.clone();
+        let select_file = select_file.clone();
+        Callback::from(move |name: String| {
+            let Some(current) = draft_ref.borrow().clone() else {
+                select_file.emit(name);
+                return;
+            };
+            if current.name == name {
+                return;
+            }
+            if current.dirty() {
+                store_pending(&pending_ref, &pending, Some(name));
+            } else {
+                select_file.emit(name);
+            }
+        })
+    };
+
+    let on_switch_confirm = {
+        let pending = pending_switch.clone();
+        let pending_ref = pending_ref.clone();
+        let select_file = select_file.clone();
+        Callback::from(move |result: DialogResult| {
+            let name = pending_ref.borrow().clone();
+            store_pending(&pending_ref, &pending, None);
+            if result == DialogResult::Ok {
+                if let Some(name) = name {
+                    select_file.emit(name);
+                }
+            }
+        })
+    };
+
+    // Throws the draft away and reads the files from disk again.
+    let reload_files = {
+        let draft = draft.clone();
+        let draft_ref = draft_ref.clone();
+        let conflict = conflict.clone();
+        let conflict_ref = conflict_ref.clone();
+        let dismissed = dismissed_conflict.clone();
+        let hint = external_hint.clone();
+        let check = check.clone();
+        let check_ref = check_ref.clone();
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
+        let timer = check_timer.clone();
+        let latest_seq = latest_seq.clone();
+        Callback::from(move |_: String| {
+            cancel_pending_check(&timer, &latest_seq);
+            // The file stays selected, and its last known text stays on screen when the request fails.
+            let kept = draft_ref.borrow().clone();
+            store_draft(&draft_ref, &draft, kept.map(|draft| Rc::new(draft.without_edits())));
+            store_conflict(&conflict_ref, &conflict, None);
+            dismissed.set(None);
+            hint.set(false);
+            store_check(&check_ref, &check, CheckState::Idle);
+            bump_load_tick(&load_tick_ref, &load_tick);
+        })
+    };
+
+    let on_conflict_confirm = {
+        let conflict_ref = conflict_ref.clone();
+        let dismissed = dismissed_conflict.clone();
+        let reload_files = reload_files.clone();
+        Callback::from(move |result: DialogResult| match result {
+            DialogResult::Ok => reload_files.emit(String::new()),
+            DialogResult::Cancel => {
+                dismissed.set(Some(conflict_ref.borrow().as_ref().and_then(|dto| dto.hash.clone())));
+            }
+        })
+    };
+
+    let on_save = {
+        let draft = draft.clone();
+        let draft_ref = draft_ref.clone();
+        let files = files.clone();
+        let files_ref = files_ref.clone();
+        let check = check.clone();
+        let check_ref = check_ref.clone();
+        let conflict = conflict.clone();
+        let conflict_ref = conflict_ref.clone();
+        let dismissed = dismissed_conflict.clone();
+        let hint = external_hint.clone();
+        let saving = saving.clone();
+        let guard = save_guard.clone();
+        let latest_seq = latest_seq.clone();
+        let timer = check_timer.clone();
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
+        let schedule_check = schedule_check.clone();
+        let services = services.clone();
+        let translate = translate.clone();
+        Callback::from(move |_: String| {
+            // The guard flips synchronously, so a second click cannot send a second request.
+            if std::mem::replace(&mut *guard.borrow_mut(), true) {
+                return;
+            }
+            let Some(current) = draft_ref.borrow().clone() else {
+                *guard.borrow_mut() = false;
+                return;
+            };
+            cancel_pending_check(&timer, &latest_seq);
+            saving.set(true);
+            let (name, text, hash) = (current.name.clone(), current.text.clone(), current.saved_hash.clone());
+            let (
+                draft,
+                draft_ref,
+                files,
+                files_ref,
+                check,
+                check_ref,
+                conflict,
+                conflict_ref,
+                dismissed,
+                hint,
+                saving,
+                guard,
+                latest_seq,
+                load_tick,
+                load_tick_ref,
+                schedule_check,
+                services,
+                translate,
+            ) = (
+                draft.clone(),
+                draft_ref.clone(),
+                files.clone(),
+                files_ref.clone(),
+                check.clone(),
+                check_ref.clone(),
+                conflict.clone(),
+                conflict_ref.clone(),
+                dismissed.clone(),
+                hint.clone(),
+                saving.clone(),
+                guard.clone(),
+                latest_seq.clone(),
+                load_tick.clone(),
+                load_tick_ref.clone(),
+                schedule_check.clone(),
+                services.clone(),
+                translate.clone(),
+            );
+            spawn_local(async move {
+                let disk_text = text_for_disk(&text, current.crlf);
+                let outcome = MappingFilesService::save(&name, &disk_text, &hash).await;
+                *guard.borrow_mut() = false;
+                saving.set(false);
+                // Taken before the `if let`, which would hold the borrow for its whole block.
+                let known_files = files_ref.borrow().clone();
+                if let (Ok(MappingSaveOutcome::Saved(saved)), Some(found)) = (&outcome, known_files) {
+                    let mut updated = (*found).clone();
+                    if update_saved_file(&mut updated, &name, &disk_text, &saved.hash) {
+                        store_files(&files_ref, &files, Some(Rc::new(updated)));
+                    }
+                    // A list requested before the save still has the old text. Only a newer one may apply.
+                    bump_load_tick(&load_tick_ref, &load_tick);
+                }
+                let Some(now) = draft_ref.borrow().clone() else { return };
+                if now.name != name {
+                    return;
+                }
+                match outcome {
+                    Ok(MappingSaveOutcome::Saved(saved)) => {
+                        let applied = apply_save(&now.text, &text, saved.hash);
+                        let mut next = (*now).clone();
+                        next.saved_text = applied.saved_text.clone();
+                        next.saved_hash = applied.saved_hash.clone();
+                        let next = Rc::new(next);
+                        store_draft(&draft_ref, &draft, Some(Rc::clone(&next)));
+                        store_conflict(&conflict_ref, &conflict, None);
+                        dismissed.set(None);
+                        hint.set(false);
+                        if applied.edited_since {
+                            let seq = raise_seq(&latest_seq);
+                            store_check(&check_ref, &check, CheckState::Checking);
+                            schedule_check.emit((next, seq));
+                        } else {
+                            store_check(&check_ref, &check, CheckState::Valid);
+                        }
+                        services.toastr.success(translate.t("MESSAGES.MAPPINGS_SAVED"));
+                    }
+                    Ok(MappingSaveOutcome::Invalid(dto)) => {
+                        if save_still_current(&now.name, &now.text, &name, &text) {
+                            store_check(&check_ref, &check, CheckState::Invalid(dto));
+                        }
+                    }
+                    Ok(MappingSaveOutcome::Conflict(dto)) => {
+                        store_conflict(&conflict_ref, &conflict, Some(Rc::new(dto)));
+                    }
+                    Err(err) => services.toastr.error(err.to_string()),
+                }
+            });
+        })
+    };
+
+    let on_error_click = {
+        let check_ref = check_ref.clone();
+        let draft_ref = draft_ref.clone();
+        let cursor = cursor.clone();
+        let cursor_seq = cursor_seq.clone();
+        Callback::from(move |_: String| {
+            let check_now = check_ref.borrow().clone();
+            let (CheckState::Invalid(dto), Some(current)) = (&check_now, draft_ref.borrow().clone()) else { return };
+            if let Some((line, column)) = focus_position(dto, &current.name) {
+                let seq = cursor_seq.borrow().wrapping_add(1);
+                *cursor_seq.borrow_mut() = seq;
+                cursor.set(Some(CursorTarget { line, column, seq }));
+            }
+        })
+    };
+
+    let invalid_error = match &*check {
+        CheckState::Invalid(dto) => Some(dto.clone()),
+        _ => None,
+    };
+    let (marked, can_focus, error_text) = match (&invalid_error, draft.as_ref()) {
+        (Some(dto), Some(current)) => {
+            let mut parts: Vec<String> = Vec::new();
+            if dto.file.as_deref() != Some(current.name.as_str()) {
+                if let Some(file) = &dto.file {
+                    parts.push(translate.t("MESSAGES.MAPPINGS_ERROR_IN_FILE").replace("{file}", file.as_str()));
+                }
+            }
+            match error_position(dto) {
+                Some(ErrorPosition::Script { line, column }) => {
+                    parts.push(translate.t("MESSAGES.MAPPINGS_ERROR_IN_SCRIPT"));
+                    parts.push(
+                        translate
+                            .t("MESSAGES.MAPPINGS_ERROR_LINE_COLUMN")
+                            .replace("{line}", &line.to_string())
+                            .replace("{column}", &column.to_string()),
+                    );
+                }
+                Some(ErrorPosition::File { line, column }) => {
+                    parts.push(
+                        translate
+                            .t("MESSAGES.MAPPINGS_ERROR_LINE_COLUMN")
+                            .replace("{line}", &line.to_string())
+                            .replace("{column}", &column.to_string()),
+                    );
+                }
+                None => {}
+            }
+            let text =
+                if parts.is_empty() { dto.error.clone() } else { format!("{}\n{}", parts.join(", "), dto.error) };
+            (marked_line(dto, &current.name), focus_position(dto, &current.name).is_some(), Some(text))
+        }
+        _ => (None, false, None),
+    };
+    let error_box = match &error_text {
+        Some(text) => html! {
+            <div class="tp__mappings__error" role="alert">
+                <span class="tp__mappings__error-text">{ text.clone() }</span>
+                if can_focus {
+                    <TextButton name="mapping_error_goto" class="tertiary"
+                        title={translate.t("LABEL.MAPPINGS_GO_TO_LINE")} onclick={on_error_click.clone()}/>
+                }
+            </div>
+        },
+        None => html! {},
+    };
+
+    let conflict_hash = conflict.as_ref().and_then(|dto| dto.hash.clone());
+    let conflict_open = conflict.is_some() && *dismissed_conflict != Some(conflict_hash);
+    let save_ready = save_enabled(can_write, current_dirty, &check, *saving);
+    let selected_name = draft.as_ref().map(|draft| draft.name.clone()).unwrap_or_default();
+
+    let body = match (files.as_ref(), draft.as_ref()) {
+        (Some(found), Some(current)) if !found.is_empty() => {
+            let current = (*current).clone();
+            let cursor_target = *cursor;
+            html! {
+                <SplitPane
+                    class="tp__mappings__body"
+                    initial_size="18rem"
+                    min_size="12rem"
+                    min_other_size="20rem"
+                    storage_key="tp-mappings-list-width"
+                    stack_on_mobile={true}
+                    first={html! {
+                        <ul class="tp__mappings__files">
+                            { for found.iter().map(|file| {
+                                let selected = file.name == selected_name;
+                                let name = file.name.clone();
+                                let onclick = {
+                                    let on_select_file = on_select_file.clone();
+                                    Callback::from(move |_: MouseEvent| on_select_file.emit(name.clone()))
+                                };
+                                let row_class = if selected {
+                                    "tp__mappings__file tp__mappings__file--selected"
+                                } else {
+                                    "tp__mappings__file"
+                                };
+                                html! {
+                                    <li key={file.name.clone()}>
+                                        <button type="button" class={row_class} aria-current={selected.then_some("true")} onclick={onclick}>
+                                            <span class="tp__mappings__file-head">
+                                                <span class="tp__mappings__file-name">{ file.name.clone() }</span>
+                                                if selected && current_dirty {
+                                                    <span class="tp__mappings__dirty-dot" title={translate.t("LABEL.MAPPINGS_UNSAVED")}></span>
+                                                }
+                                            </span>
+                                            if !file.mapping_ids.is_empty() {
+                                                <span class="tp__mappings__file-ids">{ file.mapping_ids.join(", ") }</span>
+                                            }
+                                        </button>
+                                    </li>
+                                }
+                            }) }
+                        </ul>
+                    }}
+                    second={html! {
+                        <div class="tp__mappings__editor-pane">
+                            <TextEditor value={current.text.clone()} readonly={!can_write || current.unreadable}
+                                error_line={marked} cursor_target={cursor_target} on_change={on_text_change.clone()}/>
+                        </div>
+                    }}
+                />
+            }
+        }
+        (Some(found), _) if found.is_empty() => html! {
+            <NoContent icon="Mapping" text={translate.t("MESSAGES.MAPPINGS_NO_FILES")}
+                hint={translate.t("MESSAGES.MAPPINGS_NO_FILES_HINT")}/>
+        },
+        _ => html! { <LoadingIndicator loading={true}/> },
+    };
+
+    html! {
+        <div class="tp__mappings">
+            <Breadcrumbs items={&*breadcrumbs}/>
+            <div class="tp__mappings__toolbar">
+                <span class="tp__mappings__selected-file">{ selected_name.clone() }</span>
+                if current_dirty {
+                    <span class="tp__mappings__status">{ translate.t("LABEL.MAPPINGS_UNSAVED") }</span>
+                }
+                if matches!(*check, CheckState::Checking) {
+                    <span class="tp__mappings__status">{ translate.t("MESSAGES.MAPPINGS_CHECKING") }</span>
+                }
+                <span class="tp__mappings__spacer"></span>
+                if can_write {
+                    <TextButton name="save_mapping_file" icon="Save" class="primary"
+                        title={translate.t("LABEL.SAVE")} disabled={!save_ready} onclick={on_save.clone()}/>
+                }
+            </div>
+            if !can_write {
+                <p class="tp__mappings__hint">{ translate.t("MESSAGES.MAPPINGS_READ_ONLY") }</p>
+            }
+            if draft.as_ref().is_some_and(|draft| draft.unreadable) {
+                <p class="tp__mappings__banner tp__mappings__banner--error" role="alert">
+                    { translate.t("MESSAGES.MAPPINGS_UNREADABLE") }
+                </p>
+            }
+            if *external_hint && current_dirty {
+                <p class="tp__mappings__banner" role="alert">
+                    { translate.t("MESSAGES.MAPPINGS_EXTERNAL_CHANGE") }
+                    <TextButton name="reload_mapping_files" icon="Refresh" class="tertiary"
+                        title={translate.t("LABEL.MAPPINGS_RELOAD_DISCARD")} onclick={reload_files.clone()}/>
+                </p>
+            }
+            if conflict.is_some() && !conflict_open {
+                <p class="tp__mappings__banner tp__mappings__banner--error" role="alert">
+                    { translate.t("MESSAGES.MAPPINGS_CHANGED_ELSEWHERE_BANNER") }
+                    <TextButton name="reload_mapping_files" icon="Refresh" class="tertiary"
+                        title={translate.t("LABEL.MAPPINGS_RELOAD_DISCARD")} onclick={reload_files.clone()}/>
+                </p>
+            }
+            { error_box }
+            { body }
+            if (*pending_switch).is_some() {
+                { in_body(html! {
+                    <ConfirmDialog
+                        title={translate.t("MESSAGES.MAPPINGS_CONFIRM_SWITCH").replace("{file}", &selected_name)}
+                        ok_caption="LABEL.MAPPINGS_DISCARD" cancel_caption="LABEL.CANCEL"
+                        on_confirm={on_switch_confirm.clone()}/>
+                }) }
+            }
+            if conflict_open {
+                { in_body(html! {
+                    <ConfirmDialog title={translate.t("MESSAGES.MAPPINGS_CHANGED_ELSEWHERE")}
+                        ok_caption="LABEL.MAPPINGS_RELOAD_DISCARD" cancel_caption="LABEL.MAPPINGS_KEEP_EDITING"
+                        close_on_backdrop_click={false} on_confirm={on_conflict_confirm.clone()}/>
+                }) }
+            }
+        </div>
+    }
+}

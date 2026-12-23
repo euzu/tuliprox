@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
+  **Settings > Mappings** shows the error of a mapping file at once.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
   its last download. With `A-IM: item-delta` and the tag in `If-None-Match` the server answers `226 IM Used` with only
   the added, changed and removed items and the new order, `304` when nothing changed, or the full list when a delta makes
@@ -11,8 +13,15 @@
   its planned input is full, and an MPEG-TS recording switches to the next member when its source ends, stalls or is
   too slow, instead of ending early. Limits for recordings and maintenance apply to every member. See
   [Failover Groups](docs/src/configuration/failover-groups.md#recordings).
+- Fixed: saving the sources in the Web UI while `source.yml` still had inline templates replaced `template.yml` with
+  only those templates. The templates of the file now stay, and `${env:VAR}` references are no longer written out as
+  their values.
 - Fixed: a recording whose input was removed from the configuration went out over the global proxy route. It now fails
   with a clear message instead.
+- Fixed: a recording of a channel that was fetched through an alias now uses the proxy and the settings of the input
+  that owns the alias.
+- Fixed: a live recording whose planned input was removed no longer starts on another failover group member. It fails
+  at once, naming the removed input, instead of waiting for a slot.
 - Fixed: a changed `mapping_path` or `template_path` in `config.yml` was only read after a restart.
 - Fixed: a running HLS session of a failover group kept the old failover settings after a configuration reload.
 - Fixed: a radio channel could be released while its encoder was still stopping, so a new listener started a second
@@ -27,15 +36,22 @@
   templates from template.yml and the mapping files, not only the inline ones of source.yml.
 - **A mapping reload that reloads the sources announces both changes.**
 - **An unsaved channel order is not lost by choosing another source.** The Playlist Explorer asks first.
+- Fixed: after discarding an unsaved channel order in the Playlist Explorer, the source request could carry the
+  revision from before another session changed the sources and was rejected. It now uses the current revision.
 - **EPG source cache_duration help mentions the two-minute reuse.** With `0`, a download of the same source finished
   within the last two minutes is still reused.
+- **Web UI reorder drags find the scroll container once per drag.** The lookup no longer runs on every pointer move.
 - **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.
   A changed template also takes effect in the target filters that use it.
 - **Mapper syntax errors carry a position.** The shared mapper parser now has a detailed variant that reports the
   line and column in the typed script text when one exists.
-
+- **Mappings page in the Web UI.** **Settings > Mappings** lists the files behind `mapping_path` in merge order
+  with their mapping ids and edits one file as raw YAML. While typing, the complete set is checked on the server
+  about 800 ms after the last key; errors name line and column (in the script for mapper script errors) and a
+  click on a file error moves the cursor there. Saving needs the config write permission and
+  never overwrites a file that changed elsewhere. See [Mappings](docs/src/configuration/mappings.md).
 - **Playlist lists answer `304 Not Modified` when nothing changed.** The M3U download (`get.php`), the Xtream
   stream and category lists, and the broadcast guide (`xmltv.php`) now carry a weak `ETag` and
   `Cache-Control: private, no-cache`. A client that sends the tag back in `If-None-Match` gets a `304` without a

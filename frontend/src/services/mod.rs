@@ -6,6 +6,7 @@ mod failover_service;
 mod flags_service;
 mod job_service;
 mod maintenance_service;
+mod mapping_files_service;
 mod metadata_queue_service;
 mod music_service;
 mod playlist_service;
@@ -26,9 +27,9 @@ mod websocket_service;
 
 pub use self::{
     auth_service::*, config_service::*, dialog_service::*, event_service::*, failover_service::*, flags_service::*,
-    job_service::*, maintenance_service::*, metadata_queue_service::*, music_service::*, playlist_service::*,
-    plugin_service::*, plugin_ui_service::*, rbac_service::*, recording_service::*, requests::*, status_service::*,
-    stream_history_service::*, streams_service::*, target_bouquet_service::*, toastr_service::*,
+    job_service::*, maintenance_service::*, mapping_files_service::*, metadata_queue_service::*, music_service::*,
+    playlist_service::*, plugin_service::*, plugin_ui_service::*, rbac_service::*, recording_service::*, requests::*,
+    status_service::*, stream_history_service::*, streams_service::*, target_bouquet_service::*, toastr_service::*,
     tv_channels_service::*, user_api_service::*, user_service::*, websocket_service::*,
 };
 
