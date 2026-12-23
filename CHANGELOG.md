@@ -25,6 +25,8 @@
 - Fixed: saving the sources in the Web UI while `source.yml` still had inline templates replaced `template.yml` with
   only those templates. The templates of the file now stay, and `${env:VAR}` references are no longer written out as
   their values.
+- Fixed: a recording that was cancelled in the moment it failed was listed as failed or tried again. It is now listed
+  as cancelled.
 - Fixed: a recording whose input was removed from the configuration went out over the global proxy route. It now fails
   with a clear message instead.
 - Fixed: a recording of a channel that was fetched through an alias now uses the proxy and the settings of the input

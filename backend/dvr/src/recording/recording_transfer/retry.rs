@@ -1,4 +1,7 @@
-use super::{mark_recording_metadata_notification, take_active, DownloadExecutionResult, RecordingNotificationPlan};
+use super::{
+    is_cancel_pending, mark_recording_metadata_notification, take_active, DownloadExecutionResult,
+    RecordingNotificationPlan,
+};
 use crate::{
     http_transfer::{is_retryable_error, retryable_transport_error_message},
     recording::{
@@ -78,6 +81,7 @@ pub(super) enum RetryCommit {
     Failed { notification: RecordingNotificationPlan, metadata: Option<Arc<RecordingMetadata>> },
 }
 
+/// Commit a retry or the final failure, unless a cancel is pending: then nothing changes and the result is `None`.
 pub(super) async fn prepare_active_retry(
     download_queue: &RecordingQueue,
     uuid: &str,
@@ -89,6 +93,9 @@ pub(super) async fn prepare_active_retry(
         let Some(active) = candidate.active.iter_mut().find(|active| active.uuid == uuid) else {
             return Ok(None);
         };
+        if is_cancel_pending(active) {
+            return Ok(None);
+        }
         // A live broadcast cannot be retried: whatever played during the
         // backoff is gone, so a second attempt records a different part of the
         // programme and calls it the same recording. `RetryWaiting` is not a
