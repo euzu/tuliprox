@@ -533,7 +533,7 @@ async fn failed_m3u_client_group_stream_records_one_member_failure() {
 }
 
 #[tokio::test]
-async fn recording_request_with_preacquired_handle_resolves_to_single_and_opens_no_second_handle() {
+async fn recording_starts_on_its_reserved_member_and_opens_no_second_handle() {
     let env = GroupPlaybackEnv::builder(&["solis", "korath"]).max_connections("solis", 1).build().await;
 
     // Acquire download connection on solis. With max_connections=1, solis is now fully saturated.
@@ -573,6 +573,40 @@ async fn recording_request_with_preacquired_handle_resolves_to_single_and_opens_
     assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 1);
     assert_eq!(env.origin_hits("solis"), 1);
     assert_eq!(env.origin_hits("korath"), 0);
+}
+
+#[tokio::test]
+async fn recording_moves_to_the_next_member_when_its_reserved_one_fails() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).origin_status("solis", 503).build().await;
+    let reserved = env
+        .app_state
+        .active_provider
+        .acquire_connection_for_download(&"solis".intern(), 0)
+        .expect("pre-acquired download connection");
+    let token =
+        create_access_token(&env.app_state.app_config.access_token_secret, 60, crate::auth::scope::INTERNAL_PLAYER);
+
+    let response = playlist_recording_stream(
+        crate::api::api_utils::tests::support::create_test_fingerprint("127.0.0.1:55332".parse().unwrap()),
+        axum::http::Method::GET,
+        AxumPath((token, "live".to_string(), env.group_vid)),
+        Query(RecordingStreamQuery {
+            target_name: env.target.name.clone(),
+            input_name: "solis".to_string(),
+            provider_allocation_id: Some(reserved.allocation_id),
+            join_shared: None,
+            priority: Some(0),
+        }),
+        State(Arc::clone(&env.app_state)),
+        HeaderMap::new(),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(env.origin_hits("solis"), 1, "the reserved member is tried first");
+    assert_eq!(env.origin_hits("korath"), 1, "the recording goes on with the next member");
+    assert_eq!(env.app_state.active_provider.get_provider_connections_count(), 1, "the failed member's slot is free");
 }
 
 #[tokio::test]

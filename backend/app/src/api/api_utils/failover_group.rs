@@ -104,7 +104,7 @@ pub(crate) struct GroupSelectionRequest<'a> {
     pub exclude: &'a [usize],
     pub demoted_inputs: &'a [Arc<str>],
     pub prefer: Option<usize>,
-    /// Recording proxy users play inputs in maintenance, as for single-source playback.
+    /// HLS recordings play inputs in maintenance, as for single-source playback.
     pub bypass_maintenance: bool,
     /// Runtime switches must not evict other playbacks; only a start may preempt.
     pub allow_preempt: bool,
@@ -155,6 +155,45 @@ pub(crate) enum GroupSelectionFailure {
     NoCandidate,
     /// Every remaining candidate's input is in maintenance.
     Maintenance,
+}
+
+/// The member a recording reserved its slot for, `prefer` first when it uses the same input.
+pub(crate) fn reserved_group_member(
+    group: &FailoverGroupRecord,
+    input_name: &str,
+    prefer: Option<usize>,
+    handle: ManagedProviderHandle,
+) -> Option<AcquiredMember> {
+    let uses_input = |index: &usize| group.members.get(*index).is_some_and(|m| m.input_name.as_ref() == input_name);
+    let index = prefer.filter(uses_input).or_else(|| group.member_on(input_name))?;
+    Some(AcquiredMember { index, handle, tier: CapacityTier::Free, half_open: None })
+}
+
+/// `failed` plus, for a recording, the members it must leave alone because their input has reached
+/// its background limit or only has the slots reserved for viewers left.
+pub(crate) fn excluded_members<'a>(
+    app_state: &AppState,
+    group: &FailoverGroupRecord,
+    user: &ProxyUserCredentials,
+    priority: i8,
+    failed: &'a [usize],
+) -> Cow<'a, [usize]> {
+    if !user.is_recording_proxy_user() {
+        return Cow::Borrowed(failed);
+    }
+    let config = app_state.app_config.config.load();
+    let Some(recording) = config.recording() else { return Cow::Borrowed(failed) };
+    let mut excluded = failed.to_vec();
+    excluded.extend((0..group.members.len()).filter(|index| {
+        let capacities = app_state.active_provider.provider_capacities_for_input(&group.members[*index].input_name);
+        !failed.contains(index)
+            && tuliprox_dvr::recording::recording_transfer::background_download_should_wait(
+                priority,
+                &capacities,
+                recording,
+            )
+    }));
+    Cow::Owned(excluded)
 }
 
 pub(crate) async fn acquire_group_member(
@@ -949,6 +988,11 @@ pub(crate) async fn open_group_member(
     let Some(input) = app_state.app_config.get_input_by_name(&member.input_name) else {
         drop(handle);
         return Err(fail(FailureClass::Stream, half_open));
+    };
+    let input = if req.user.is_recording_proxy_user() {
+        super::auth::with_recording_headers(&app_state.app_config, input)
+    } else {
+        input
     };
     let channel = member_stream_channel(req.base_channel, req.group, &member);
     let open_channel = member_open_channel(&channel, &member);

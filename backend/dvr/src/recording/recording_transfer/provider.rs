@@ -1,5 +1,6 @@
 use super::{mark_recording_metadata_notification, RecordingNotificationPlan};
 use crate::recording::{
+    recording_capacity::RecordingCapacityPort,
     recording_notification::LifecycleEvent,
     recording_queue::{
         mutate_optional, QueueMutationError, RecordingControl, RecordingQueue, RecordingTaskState, RecordingWaitOutcome,
@@ -26,7 +27,9 @@ pub(super) enum ProviderAcquireResult {
     Maintenance,
 }
 
-pub(super) fn background_download_should_wait(
+/// Whether a background transfer must leave the free slots of an input alone: its background limit
+/// is reached, or only the slots reserved for viewers are left.
+pub fn background_download_should_wait(
     priority: i8,
     capacities: &[(Arc<str>, usize, usize)],
     download_cfg: &RecordingConfig,
@@ -50,6 +53,49 @@ pub(super) fn capacities_have_free_slot(capacities: &[(Arc<str>, usize, usize)])
     capacities.iter().any(|(_, current, max)| *max == 0 || current < max)
 }
 
+/// Outcome of one round over the inputs that can serve a recording.
+pub(super) enum SlotAttempt {
+    Reserved(Arc<str>, tuliprox_core::model::ProviderHandle),
+    /// Nothing free now; these inputs are worth waiting for.
+    Busy(Vec<Arc<str>>),
+    Maintenance,
+}
+
+/// One round over `inputs`, the planned input first. An input with a free slot goes before one that
+/// would have to evict somebody. `first_start` refuses the planned input while it is in maintenance;
+/// another member's input is never started during maintenance.
+pub(super) async fn reserve_recording_slot(
+    capacity: &dyn RecordingCapacityPort,
+    inputs: &[Arc<str>],
+    priority: i8,
+    first_start: bool,
+    recording_cfg: &RecordingConfig,
+) -> SlotAttempt {
+    let mut candidates = Vec::with_capacity(inputs.len());
+    for (position, input) in inputs.iter().enumerate() {
+        candidates.push((position, input, capacity.capacities_for_input(input).await));
+    }
+    candidates.sort_by_key(|(_, _, capacities)| !capacities_have_free_slot(capacities));
+    let mut waiting = Vec::new();
+    for (position, input, capacities) in candidates {
+        // Checked right before every slot request, so nothing has to be released.
+        if (first_start || position > 0) && capacity.is_input_in_maintenance(input) {
+            continue;
+        }
+        if !background_download_should_wait(priority, &capacities, recording_cfg) {
+            if let Some(handle) = capacity.acquire(input, priority).await {
+                return SlotAttempt::Reserved(Arc::clone(input), handle);
+            }
+        }
+        waiting.push(Arc::clone(input));
+    }
+    if waiting.is_empty() {
+        SlotAttempt::Maintenance
+    } else {
+        SlotAttempt::Busy(waiting)
+    }
+}
+
 /// Wait for a provider slot, giving up when a live window closes.
 ///
 /// Waiting past `scheduled_end` cannot produce the recording that was asked
@@ -57,14 +103,13 @@ pub(super) fn capacities_have_free_slot(capacities: &[(Arc<str>, usize, usize)])
 /// waits as long as it takes.
 pub(super) async fn wait_for_provider_slot(
     download_queue: &RecordingQueue,
-    input_name: &Arc<str>,
+    input_names: &[Arc<str>],
     priority: i8,
     control_signal: &RwLock<RecordingControl>,
     control_notify: &Notify,
     deadline: Option<Instant>,
 ) -> Option<RecordingWaitOutcome> {
-    let waiting =
-        download_queue.slot_waiters.wait(Some(Arc::clone(input_name)), priority, control_signal, control_notify);
+    let waiting = download_queue.slot_waiters.wait(input_names.to_vec(), priority, control_signal, control_notify);
     match deadline {
         Some(deadline) => time::timeout_at(deadline, waiting).await.ok(),
         None => Some(waiting.await),

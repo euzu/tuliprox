@@ -61,7 +61,6 @@ struct PreparedSourcesReload {
 /// What dependent reload (if any) was prepared alongside a config change.
 enum PreparedFollowUp {
     Unchanged,
-    Mapping(Option<PreparedMappingsReload>, Option<Vec<PatternTemplate>>),
     Sources(Box<PreparedSourcesReload>),
 }
 
@@ -69,7 +68,7 @@ impl PreparedFollowUp {
     fn prepared_sources(&self) -> Option<&SourcesConfig> {
         match self {
             Self::Sources(prepared) => Some(&prepared.sources),
-            Self::Unchanged | Self::Mapping(..) => None,
+            Self::Unchanged => None,
         }
     }
 }
@@ -450,18 +449,16 @@ impl ConfigFile {
             .mapping_file_path
             .clone()
             .unwrap_or_else(|| utils::resolve_mapping_file_path(paths.config_path.as_str(), None));
-        let next_mapping_path = paths.mapping_file_path.clone().unwrap_or_else(|| {
-            utils::resolve_mapping_file_path(paths.config_path.as_str(), config_dto.mapping_path.as_deref())
-        });
+        let next_mapping_path =
+            utils::resolve_mapping_file_path(paths.config_path.as_str(), config_dto.mapping_path.as_deref());
         let mapping_changed = current_mapping_path != next_mapping_path;
 
         let current_template_path = paths
             .template_file_path
             .clone()
             .unwrap_or_else(|| utils::resolve_template_file_path(paths.config_path.as_str(), None));
-        let next_template_path = paths.template_file_path.clone().unwrap_or_else(|| {
-            utils::resolve_template_file_path(paths.config_path.as_str(), config_dto.template_path.as_deref())
-        });
+        let next_template_path =
+            utils::resolve_template_file_path(paths.config_path.as_str(), config_dto.template_path.as_deref());
         let template_changed = current_template_path != next_template_path;
 
         let mut config: Config = Config::from(config_dto);
@@ -473,19 +470,10 @@ impl ConfigFile {
         effective_paths.template_file_path = Some(next_template_path.clone());
 
         // Load and validate dependent data without changing live state.
-        let follow_up: PreparedFollowUp = if template_changed {
-            // Template path changed -> sources depend on new templates, reload everything.
+        let follow_up: PreparedFollowUp = if template_changed || mapping_changed {
+            // Target filters use the templates of both files, so either path reloads the sources.
             let prepared = Self::prepare_sources_reload_with_config(&config, &effective_paths).await?;
             PreparedFollowUp::Sources(Box::new(prepared))
-        } else if mapping_changed {
-            // Only mapping path changed; templates are the same -> load templates once.
-            let prepared_templates =
-                Self::load_prepared_global_templates_with_config(&effective_paths, &config).await?;
-            let prepared = Self::prepare_mapping_reload(
-                effective_paths.mapping_file_path.as_deref(),
-                prepared_templates.as_deref(),
-            )?;
-            PreparedFollowUp::Mapping(prepared, prepared_templates)
         } else {
             PreparedFollowUp::Unchanged
         };
@@ -524,10 +512,6 @@ impl ConfigFile {
 
         let follow_up_result: Result<(), TuliproxError> = match follow_up {
             PreparedFollowUp::Unchanged => Ok(()),
-            PreparedFollowUp::Mapping(prepared, templates) => {
-                Self::apply_mapping_reload(app_state, prepared);
-                Self::apply_user_filter_templates(app_state, templates)
-            }
             PreparedFollowUp::Sources(prepared) => Self::apply_sources_reload(app_state, *prepared, false).await,
         };
 
@@ -974,6 +958,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_template_path_reaches_the_sources_on_every_config_reload(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        let config_yml = dir.path().join("config.yml");
+        let sources_yml = dir.path().join("source.yml");
+        for (name, group) in [("template_a.yml", "Sport"), ("template_b.yml", "News")] {
+            std::fs::write(
+                dir.path().join(name),
+                format!("templates:\n  - name: WANTED\n    value: 'Group ~ \"{group}\"'\n"),
+            )?;
+        }
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: input_a\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - input_a\n    targets:\n      - name: Main\n        filter: '!WANTED!'\n        output:\n          - type: m3u\n",
+        )?;
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        app_state.app_config.paths.store(Arc::new(paths));
+
+        for (template, group) in [("template_a.yml", "Sport"), ("template_b.yml", "News"), ("template_a.yml", "Sport")]
+        {
+            std::fs::write(
+                &config_yml,
+                format!("{MINIMAL_CONFIG}storage_dir: {}\ntemplate_path: {template}\n", storage.display()),
+            )?;
+            ConfigFile::Config.reload(&config_yml, &app_state).await?;
+            let filter = app_state.app_config.sources.load().sources[0].targets[0]
+                .filter
+                .processing
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            assert!(filter.contains(group), "{template} must be applied, the filter is {filter}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_changed_mapping_path_reaches_the_targets_on_a_config_reload() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        let config_yml = dir.path().join("config.yml");
+        let sources_yml = dir.path().join("source.yml");
+        for name in ["one", "two"] {
+            std::fs::write(
+                dir.path().join(format!("mapping_{name}.yml")),
+                format!("mappings:\n  mapping:\n    - id: {name}\n      mapper:\n        - filter: 'Group ~ \".*\"'\n          script: '@Group = \"News\"'\n"),
+            )?;
+        }
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: input_a\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - input_a\n    targets:\n      - name: Main\n        filter: 'Group ~ \".*\"'\n        mapping:\n          - two\n        output:\n          - type: m3u\n",
+        )?;
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        app_state.app_config.paths.store(Arc::new(paths));
+
+        for (name, applied) in [("one", false), ("two", true), ("one", false)] {
+            std::fs::write(
+                &config_yml,
+                format!("{MINIMAL_CONFIG}storage_dir: {}\nmapping_path: mapping_{name}.yml\n", storage.display()),
+            )?;
+            ConfigFile::Config.reload(&config_yml, &app_state).await?;
+            let has_mapping = app_state.app_config.sources.load().sources[0].targets[0].mapping.load().is_some();
+            assert_eq!(has_mapping, applied, "mapping_{name}.yml must be the one in use");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn config_reload_rollback_validates_previous_config_against_previous_sources(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -1007,12 +1064,6 @@ mod tests {
         app_state.app_config.paths.store(Arc::new(paths));
         ConfigFile::Config.reload(&config_yml, &app_state).await?;
         ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
-        // The applied config stores the resolved template path; a config.yml template change must be
-        // detected from the new config value, so clear the cached path for this reload.
-        let mut paths = (*app_state.app_config.paths.load_full()).clone();
-        paths.template_file_path = None;
-        app_state.app_config.paths.store(Arc::new(paths));
-
         std::fs::write(
             &sources_yml,
             "inputs:\n  - name: new_input\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - new_input\n    targets:\n      - name: Other\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n          - type: strm\n            directory: /tmp/tuliprox-strm\n            username: ghost\n",

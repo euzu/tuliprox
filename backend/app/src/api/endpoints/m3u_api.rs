@@ -897,7 +897,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         .map(|b| (b.group_vid, b.member_index));
 
     let is_catchup = archive_discriminator.is_some() || pli.item_type == PlaylistItemType::Catchup;
-    let is_live = !is_catchup && provider_allocation_id.is_none();
+    let is_live = !is_catchup;
     let bound_prefer_idx =
         bound_prefer.and_then(|(gvid, idx)| resolved_target.group().filter(|g| g.group_vid.get() == gvid).map(|_| idx));
     let mut source = source

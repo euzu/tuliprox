@@ -60,6 +60,24 @@ fn a_transfer_keeps_the_proxy_definition_of_its_route_snapshot() {
     );
 }
 
+#[test]
+fn a_recording_whose_input_is_gone_gets_no_route() {
+    use super::super::worker::recording_proxy_route;
+    use std::collections::HashMap;
+    use tuliprox_core::model::{ProxyAssignments, ProxyClientSet, ProxySelection, ProxySnapshot};
+
+    let app_config = bare_app_config();
+    let clients =
+        HashMap::from([(ProxySelection::Default, Arc::new(ProxyClientSet::direct().expect("default client set")))]);
+    let snapshot = ProxySnapshot::new(ProxyAssignments::default(), clients);
+
+    let err = recording_proxy_route(&app_config, &snapshot, "removed_input", None)
+        .expect_err("the global route must not stand in for the proxy of a removed input");
+    assert!(err.to_string().contains("removed_input"), "{err}");
+    let route = recording_proxy_route(&app_config, &snapshot, "", None).expect("a recording without an input");
+    assert_eq!(route.selection, ProxySelection::Default);
+}
+
 #[tokio::test]
 async fn vod_and_series_resume_at_the_saved_byte_offset() {
     for kind in [RecordingKind::Vod, RecordingKind::Series] {
@@ -350,7 +368,7 @@ async fn a_transfer_waits_for_a_slot_however_long_it_takes() {
         waiters.signal_waiter(waiter.id)
     });
 
-    let outcome = wait_for_provider_slot(&queue, &Arc::from("provider"), 0, &control, &notify, None).await;
+    let outcome = wait_for_provider_slot(&queue, &[Arc::from("provider")], 0, &control, &notify, None).await;
 
     assert!(freed.await.expect("signaller"), "the waiter was still there to signal");
     assert!(matches!(outcome, Some(RecordingWaitOutcome::Signalled)), "it took the slot when one appeared");

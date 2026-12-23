@@ -164,8 +164,9 @@ async fn request_worker_restart_sets_restart_control_and_notifies_waiters() {
     let control_signal = Arc::clone(&worker.control_signal);
     let control_notify = Arc::clone(&worker.control_notify);
 
-    let waiter =
-        tokio::spawn(async move { waiter_queue.wait(None, 0, control_signal.as_ref(), control_notify.as_ref()).await });
+    let waiter = tokio::spawn(async move {
+        waiter_queue.wait(Vec::new(), 0, control_signal.as_ref(), control_notify.as_ref()).await
+    });
 
     tokio::task::yield_now().await;
     queue.request_worker_restart();

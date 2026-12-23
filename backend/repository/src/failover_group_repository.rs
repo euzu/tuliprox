@@ -91,6 +91,12 @@ impl GroupMemberLookupError {
 }
 
 impl FailoverGroupRecord {
+    /// The best ranked stored member that plays from `input_name`.
+    #[must_use]
+    pub fn member_on(&self, input_name: &str) -> Option<usize> {
+        self.members.iter().position(|member| member.input_name.as_ref() == input_name)
+    }
+
     /// Virtual id of the stored member that `member` refers to.
     #[must_use]
     pub fn member_vid(&self, member: &ChannelMemberRefDto) -> Option<VirtualId> {
