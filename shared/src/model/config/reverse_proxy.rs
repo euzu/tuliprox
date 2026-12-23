@@ -63,6 +63,8 @@ pub struct ReverseProxyConfigDto {
     pub hls_cache: Option<HlsCacheConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_origin_telemetry: Option<HlsOriginTelemetryConfigDto>,
+    #[serde(default, skip_serializing_if = "is_empty_optional_vec")]
+    pub trusted_proxies: Option<Vec<String>>,
 }
 
 impl ReverseProxyConfigDto {
@@ -81,6 +83,7 @@ impl ReverseProxyConfigDto {
                 || self.qos_aggregation.as_ref().is_some_and(QosAggregationConfigDto::is_empty))
             && (self.hls_cache.is_none() || self.hls_cache.as_ref().is_some_and(HlsCacheConfigDto::is_empty))
             && self.hls_origin_telemetry.as_ref().is_none_or(HlsOriginTelemetryConfigDto::is_empty)
+            && self.trusted_proxies.as_ref().is_none_or(|list| list.iter().all(|entry| entry.trim().is_empty()))
     }
 
     pub fn clean(&mut self) {
@@ -119,6 +122,12 @@ impl ReverseProxyConfigDto {
         }
         if self.hls_origin_telemetry.as_ref().is_some_and(HlsOriginTelemetryConfigDto::is_empty) {
             self.hls_origin_telemetry = None;
+        }
+        if let Some(proxies) = self.trusted_proxies.as_mut() {
+            proxies.retain(|entry| !entry.trim().is_empty());
+            if proxies.is_empty() {
+                self.trusted_proxies = None;
+            }
         }
     }
 
@@ -169,7 +178,41 @@ impl ReverseProxyConfigDto {
             hls_origin_telemetry.prepare()?;
         }
 
+        if let Some(proxies) = self.trusted_proxies.as_mut() {
+            let mut seen = std::collections::HashSet::new();
+            let mut deduped = Vec::new();
+            for raw in proxies.drain(..) {
+                let entry = raw.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let canonical = canonical_trusted_proxy(entry).ok_or_else(|| {
+                    TuliproxError::ConfigReverseProxy(format!(
+                        "Invalid reverse_proxy.trusted_proxies entry '{entry}', expected CIDR or IP address"
+                    ))
+                })?;
+                if seen.insert(canonical.clone()) {
+                    deduped.push(canonical);
+                }
+            }
+            *proxies = deduped;
+        }
+        if self.trusted_proxies.as_ref().is_some_and(Vec::is_empty) {
+            self.trusted_proxies = None;
+        }
+
         Ok(())
+    }
+}
+
+/// Canonical CIDR form of one trusted-proxy entry: a CIDR stays a CIDR, a plain address becomes a host route.
+fn canonical_trusted_proxy(entry: &str) -> Option<String> {
+    if entry.contains('/') {
+        crate::model::canonical_cidr(entry)
+    } else {
+        let ip = entry.parse::<std::net::IpAddr>().ok()?.to_canonical();
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        Some(format!("{ip}/{prefix}"))
     }
 }
 
@@ -398,5 +441,89 @@ qos_aggregation:
         assert_eq!(hls_cache.segment_repair.max_level, HlsSegmentRepairMode::Medium);
         assert_eq!(hls_cache.segment_repair.apply_to_first_segments, 1);
         assert_eq!(hls_cache.segment_repair.max_parallel_repairs, 1);
+    }
+
+    #[test]
+    fn trusted_proxies_parse_plain_addresses_and_cidrs() {
+        let yaml = r"
+rewrite_secret: 00112233445566778899aabbccddeeff
+trusted_proxies:
+  - 10.0.0.2
+  - 172.18.0.0/16
+  - 2001:db8::1
+  - fd00::/8
+";
+        let mut cfg: ReverseProxyConfigDto = serde_saphyr::from_str(yaml).expect("trusted_proxies should deserialize");
+        cfg.prepare("storage").expect("prepare should accept the entries");
+        assert_eq!(
+            cfg.trusted_proxies,
+            Some(vec![
+                "10.0.0.2/32".to_string(),
+                "172.18.0.0/16".to_string(),
+                "2001:db8::1/128".to_string(),
+                "fd00::/8".to_string(),
+            ])
+        );
+        assert!(!cfg.is_empty());
+    }
+
+    #[test]
+    fn trusted_proxies_prepare_drops_empty_entries_and_duplicates() {
+        let mut cfg = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            trusted_proxies: Some(vec![
+                " 10.0.0.2 ".to_string(),
+                String::new(),
+                "10.0.0.2/32".to_string(),
+                "172.18.0.9/16".to_string(),
+            ]),
+            ..Default::default()
+        };
+
+        cfg.prepare("storage").expect("prepare should succeed");
+        assert_eq!(cfg.trusted_proxies, Some(vec!["10.0.0.2/32".to_string(), "172.18.0.0/16".to_string()]));
+    }
+
+    #[test]
+    fn trusted_proxies_prepare_rejects_a_wrong_entry_and_names_it() {
+        let mut cfg = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            trusted_proxies: Some(vec!["10.0.0.2".to_string(), "not-an-address".to_string()]),
+            ..Default::default()
+        };
+
+        let err = cfg.prepare("storage").expect_err("prepare must reject the wrong entry");
+        assert!(err.to_string().contains("not-an-address"), "error must name the entry: {err}");
+        assert!(err.to_string().contains("trusted_proxies"), "error must name the setting: {err}");
+    }
+
+    #[test]
+    fn trusted_proxies_only_empty_entries_count_as_empty_and_clean_to_none() {
+        let mut cfg = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            trusted_proxies: Some(vec![String::new(), "  ".to_string()]),
+            ..Default::default()
+        };
+        assert!(cfg.is_empty());
+
+        cfg.prepare("storage").expect("prepare should succeed");
+        assert_eq!(cfg.trusted_proxies, None);
+        assert!(cfg.is_empty());
+    }
+
+    #[test]
+    fn trusted_proxies_round_trip_through_save_and_clean() {
+        let mut cfg = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            trusted_proxies: Some(vec!["10.0.0.2/32".to_string(), "fd00::/8".to_string()]),
+            ..Default::default()
+        };
+        cfg.clean();
+        assert_eq!(cfg.trusted_proxies, Some(vec!["10.0.0.2/32".to_string(), "fd00::/8".to_string()]));
+
+        let yaml = serde_saphyr::to_string(&cfg).expect("serialization should succeed");
+        assert!(yaml.contains("trusted_proxies:"), "expected trusted_proxies block, got: {yaml}");
+        let restored: ReverseProxyConfigDto = serde_saphyr::from_str(&yaml).expect("round trip should parse");
+        assert_eq!(restored.trusted_proxies, cfg.trusted_proxies);
     }
 }

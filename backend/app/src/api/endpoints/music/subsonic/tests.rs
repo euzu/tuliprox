@@ -3003,9 +3003,18 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester&id={alpha}", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
-    let auth_user =
-        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
-            .expect("alice authenticates");
+    let auth_user = super::auth::authenticate(
+        &state,
+        &params,
+        &crate::auth::Fingerprint::new(
+            "127.0.0.1|test".to_string(),
+            "127.0.0.1".to_string(),
+            "127.0.0.1:0".parse().unwrap(),
+        ),
+        &config,
+        super::auth::AuthKind::Authenticated,
+    )
+    .expect("alice authenticates");
     let epoch_at_auth = state.subsonic_users.epoch("music:alice-id");
     recreate_alice(&state);
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
@@ -3059,9 +3068,18 @@ async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
-    let auth_user =
-        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
-            .expect("alice authenticates");
+    let auth_user = super::auth::authenticate(
+        &state,
+        &params,
+        &crate::auth::Fingerprint::new(
+            "127.0.0.1|test".to_string(),
+            "127.0.0.1".to_string(),
+            "127.0.0.1:0".parse().unwrap(),
+        ),
+        &config,
+        super::auth::AuthKind::Authenticated,
+    )
+    .expect("alice authenticates");
     recreate_alice(&state);
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
     let make_request = |extra: &str| {
@@ -3249,9 +3267,18 @@ async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
-    let auth_user =
-        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
-            .expect("alice authenticates");
+    let auth_user = super::auth::authenticate(
+        &state,
+        &params,
+        &crate::auth::Fingerprint::new(
+            "127.0.0.1|test".to_string(),
+            "127.0.0.1".to_string(),
+            "127.0.0.1:0".parse().unwrap(),
+        ),
+        &config,
+        super::auth::AuthKind::Authenticated,
+    )
+    .expect("alice authenticates");
     recreate_alice(&state);
     // The recreated alice stores private state through fresh sign-ins.
     for uri in [
@@ -3325,9 +3352,18 @@ async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
-    let auth_user =
-        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
-            .expect("alice authenticates");
+    let auth_user = super::auth::authenticate(
+        &state,
+        &params,
+        &crate::auth::Fingerprint::new(
+            "127.0.0.1|test".to_string(),
+            "127.0.0.1".to_string(),
+            "127.0.0.1:0".parse().unwrap(),
+        ),
+        &config,
+        super::auth::AuthKind::Authenticated,
+    )
+    .expect("alice authenticates");
     // A test hold parks the other-owner read at the gate.
     state.subsonic_users.seed_accounts_for_test(&[
         ("aaa", Some("aaa-id")),
@@ -3480,9 +3516,18 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
     let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
     let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
-    let auth_user =
-        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
-            .expect("alice authenticates");
+    let auth_user = super::auth::authenticate(
+        &state,
+        &params,
+        &crate::auth::Fingerprint::new(
+            "127.0.0.1|test".to_string(),
+            "127.0.0.1".to_string(),
+            "127.0.0.1:0".parse().unwrap(),
+        ),
+        &config,
+        super::auth::AuthKind::Authenticated,
+    )
+    .expect("alice authenticates");
     let index = state.music_index.load();
     let view = crate::api::model::MusicView::build(
         Arc::clone(&index),

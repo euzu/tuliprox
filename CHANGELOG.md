@@ -24,6 +24,13 @@
 - **Proxy mode by client network.** With `proxy_by_network` a user gets another proxy mode depending on where the
   player is: the first rule whose networks contain the client address wins. Players at home can get redirects, while
   players outside get their streams through the server.
+- **Trusted proxies.** The new `reverse_proxy.trusted_proxies` setting lists the networks or addresses of
+  reverse proxies in front of Tuliprox. Only their `X-Forwarded-For` and `X-Real-IP` headers count as the
+  client address for `network_access`, GeoIP country checks, `proxy_by_network` and the sign-in throttle,
+  so a direct client can no longer fake its address with those headers. Without the setting, local
+  addresses count as proxies as before. Users with `network_access` behind a proxy with a public address
+  (for example Cloudflare) must add that proxy's networks to the list, or their clients are denied by the
+  network rules.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

@@ -1,12 +1,16 @@
 use super::auth_rejection::AuthRejection;
+use arc_swap::ArcSwap;
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{request::Parts, HeaderMap},
 };
+use log::warn;
 use std::{
+    collections::HashMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 type Rejection = AuthRejection;
@@ -33,41 +37,167 @@ fn is_local_address(ip: IpAddr) -> bool {
     }
 }
 
+/// The proxies whose forwarding headers count. An empty list is unset: local addresses count as proxies.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxyList {
+    networks: Vec<ipnet::IpNet>,
+}
+
+impl TrustedProxyList {
+    pub fn from_networks(networks: Vec<ipnet::IpNet>) -> Self { Self { networks } }
+
+    pub fn is_empty(&self) -> bool { self.networks.is_empty() }
+
+    /// Whether the address is a proxy whose headers count. A set list replaces the local default.
+    pub fn is_proxy(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        if self.networks.is_empty() {
+            is_local_address(ip)
+        } else {
+            self.networks.iter().any(|net| net.contains(&ip))
+        }
+    }
+}
+
+static ACTIVE_TRUSTED_PROXIES: LazyLock<ArcSwap<TrustedProxyList>> =
+    LazyLock::new(|| ArcSwap::from_pointee(TrustedProxyList::default()));
+
+/// Publishes the trusted-proxy list of the live config. Called when a config is published.
+pub fn publish_trusted_proxies(proxies: TrustedProxyList) { ACTIVE_TRUSTED_PROXIES.store(Arc::new(proxies)); }
+
+fn active_trusted_proxies() -> arc_swap::Guard<Arc<TrustedProxyList>> { ACTIVE_TRUSTED_PROXIES.load() }
+
+fn parse_header_ip(value: &str) -> Option<IpAddr> {
+    client_ip_from_header_value(value)?.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
 /// The client in an `X-Forwarded-For` chain. Every proxy appends the address it saw, so the chain is
-/// read from the end: the first address that is not local is the client. The entries before it come
-/// from the client and prove nothing.
-fn client_ip_from_chain(chain: &str) -> Option<IpAddr> {
+/// read from the end: the first address that is not a proxy is the client. The entries before it come
+/// from the client and prove nothing. When every entry is a proxy, the first entry is the client.
+fn client_ip_from_chain(chain: &str, proxies: &TrustedProxyList) -> Option<IpAddr> {
     let mut client = None;
     for entry in chain.rsplit(',') {
-        let ip = client_ip_from_header_value(entry)?.parse::<IpAddr>().ok()?;
+        let ip = parse_header_ip(entry)?;
         client = Some(ip);
-        if !is_local_address(ip) {
+        if !proxies.is_proxy(ip) {
             break;
         }
     }
     client
 }
 
-/// The client address a rule may trust. Forwarding headers only count when the peer is local, and
-/// two headers that name different public addresses leave the client unknown.
-fn trusted_client_ip(peer: IpAddr, real_ip: Option<&str>, chain: Option<&str>) -> Option<IpAddr> {
-    if !is_local_address(peer) {
-        return Some(peer);
+/// The client address a rule may trust. Forwarding headers only count when the peer is a proxy, and
+/// two headers that name different non-proxy addresses leave the client unknown.
+fn trusted_client_ip(
+    peer: IpAddr,
+    real_ip: Option<&str>,
+    chain: Option<&str>,
+    proxies: &TrustedProxyList,
+) -> Option<IpAddr> {
+    if !proxies.is_proxy(peer) {
+        return Some(peer.to_canonical());
     }
-    let parse = |value: &str| client_ip_from_header_value(value)?.parse::<IpAddr>().ok();
     match (real_ip, chain) {
-        (None, None) => Some(peer),
-        (Some(real_ip), None) => parse(real_ip),
-        (None, Some(chain)) => client_ip_from_chain(chain),
+        (None, None) => Some(peer.to_canonical()),
+        (Some(real_ip), None) => parse_header_ip(real_ip),
+        (None, Some(chain)) => client_ip_from_chain(chain, proxies),
         (Some(real_ip), Some(chain)) => {
-            let (real_ip, chained) = (parse(real_ip)?, client_ip_from_chain(chain)?);
-            match (is_local_address(real_ip), is_local_address(chained)) {
+            let (real_ip, chained) = (parse_header_ip(real_ip)?, client_ip_from_chain(chain, proxies)?);
+            match (proxies.is_proxy(real_ip), proxies.is_proxy(chained)) {
                 (false, true) => Some(real_ip),
                 (_, true) | (true, false) => Some(chained),
                 (false, false) => (real_ip == chained).then_some(chained),
             }
         }
     }
+}
+
+const MAX_SPOOF_WARNING_PEERS: usize = 256;
+const SPOOF_WARNING_INTERVAL: Duration = Duration::from_hours(1);
+
+/// Remembers the peers a spoof warning already went to, so a repeated warning stays quiet for an hour.
+#[derive(Debug, Default)]
+struct SpoofWarningLimiter {
+    warned: Mutex<HashMap<IpAddr, Instant>>,
+}
+
+impl SpoofWarningLimiter {
+    fn should_warn(&self, peer: IpAddr, now: Instant) -> bool {
+        let Ok(mut warned) = self.warned.lock() else {
+            return false;
+        };
+        if let Some(last) = warned.get(&peer) {
+            if now.checked_duration_since(*last).is_some_and(|ago| ago < SPOOF_WARNING_INTERVAL) {
+                return false;
+            }
+        }
+        if !warned.contains_key(&peer) && warned.len() >= MAX_SPOOF_WARNING_PEERS {
+            warned.retain(|_, last| now.checked_duration_since(*last).is_some_and(|ago| ago < SPOOF_WARNING_INTERVAL));
+            if warned.len() >= MAX_SPOOF_WARNING_PEERS {
+                if let Some(oldest) = warned.iter().min_by_key(|(_, last)| *last).map(|(ip, _)| *ip) {
+                    warned.remove(&oldest);
+                }
+            }
+        }
+        warned.insert(peer, now);
+        true
+    }
+}
+
+static SPOOF_WARNINGS: LazyLock<SpoofWarningLimiter> = LazyLock::new(SpoofWarningLimiter::default);
+
+/// Warns once per hour and peer when a peer that is no proxy sends forwarding headers with another address.
+fn maybe_warn_untrusted_forwarding(peer: IpAddr, proxies: &TrustedProxyList, real_ip: Option<&str>, chain: &str) {
+    if real_ip.is_none() && chain.is_empty() {
+        return;
+    }
+    if proxies.is_proxy(peer) {
+        return;
+    }
+    let peer = peer.to_canonical();
+    let names_other = real_ip.and_then(parse_header_ip).is_some_and(|ip| ip != peer)
+        || chain.split(',').filter_map(parse_header_ip).any(|ip| ip != peer);
+    if !names_other {
+        return;
+    }
+    if SPOOF_WARNINGS.should_warn(peer, Instant::now()) {
+        warn!(
+            "Ignoring forwarding headers from untrusted peer {peer}; if a reverse proxy stands in front, \
+             add its address to reverse_proxy.trusted_proxies"
+        );
+    }
+}
+
+fn real_ip_from_headers(headers: &HeaderMap) -> Option<String> {
+    let mut real_ip = None;
+    for value in &headers.get_all("x-real-ip") {
+        if let Ok(val) = value.to_str() {
+            real_ip = validate_header(val);
+        }
+    }
+    real_ip
+}
+
+/// Several header lines are one chain.
+fn forwarded_chain(headers: &HeaderMap) -> String {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|value| value.to_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The trusted client address of one request, from its headers and peer. Falls back to the peer
+/// address when the headers prove no client. For header paths that have no `Fingerprint`.
+pub fn trusted_addr_from_headers(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+    let real_ip = real_ip_from_headers(headers);
+    let chain = forwarded_chain(headers);
+    let proxies = active_trusted_proxies();
+    let trusted =
+        trusted_client_ip(peer, real_ip.as_deref(), Some(chain.as_str()).filter(|chain| !chain.is_empty()), &proxies);
+    maybe_warn_untrusted_forwarding(peer, &proxies, real_ip.as_deref(), &chain);
+    trusted.unwrap_or_else(|| peer.to_canonical())
 }
 
 fn validate_header(value: &str) -> Option<String> {
@@ -177,9 +307,14 @@ impl Fingerprint {
         addr: SocketAddr,
         tp_session_id: Option<Arc<str>>,
     ) -> Self {
-        let trusted_ip = trusted_client_ip(addr.ip(), Some(&client_ip), None);
+        let proxies = active_trusted_proxies();
+        let trusted_ip = trusted_client_ip(addr.ip(), Some(&client_ip), None, &proxies);
         Self { key, client_ip, trusted_ip, addr, tp_session_id }
     }
+
+    /// The trusted client address, or the peer address when no trusted address is proven.
+    /// For throttle and audit keys, where the peer is the safe fallback.
+    pub fn trusted_addr(&self) -> IpAddr { self.trusted_ip.unwrap_or_else(|| self.addr.ip().to_canonical()) }
 
     pub fn with_tp_session_id(mut self, tp_session_id: Option<Arc<str>>) -> Self {
         self.tp_session_id = tp_session_id;
@@ -244,15 +379,15 @@ impl Fingerprint {
         let ua = user_agent.unwrap_or_else(String::new);
         let key = format!("{client_ip}|{ua}");
 
-        // Several header lines are one chain.
-        let chain = headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .map(|value| value.to_str().unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join(",");
-        let trusted_ip =
-            trusted_client_ip(addr.ip(), real_ip.as_deref(), Some(chain.as_str()).filter(|chain| !chain.is_empty()));
+        let chain = forwarded_chain(headers);
+        let proxies = active_trusted_proxies();
+        let trusted_ip = trusted_client_ip(
+            addr.ip(),
+            real_ip.as_deref(),
+            Some(chain.as_str()).filter(|chain| !chain.is_empty()),
+            &proxies,
+        );
+        maybe_warn_untrusted_forwarding(addr.ip(), &proxies, real_ip.as_deref(), &chain);
 
         Self { key, client_ip, trusted_ip, addr, tp_session_id }
     }
@@ -301,36 +436,184 @@ mod tests {
         headers
     }
 
+    fn proxy_list(entries: &[&str]) -> super::TrustedProxyList {
+        super::TrustedProxyList::from_networks(
+            entries.iter().map(|entry| entry.parse::<ipnet::IpNet>().unwrap()).collect(),
+        )
+    }
+
     #[test]
     fn a_client_cannot_name_its_own_trusted_address() {
-        let trusted = |peer: &str, headers: &[(&'static str, &'static str)]| {
-            let mut map = HeaderMap::new();
-            for (name, value) in headers {
-                map.append(*name, HeaderValue::from_static(value));
-            }
-            let addr = SocketAddr::new(peer.parse().unwrap(), 5000);
-            Fingerprint::from_headers_and_addr(&map, addr).trusted_ip.map(|ip| ip.to_string())
+        let trusted = |peer: &str, proxies: &super::TrustedProxyList, headers: &[(&'static str, &'static str)]| {
+            let real_ip = headers.iter().find(|(name, _)| *name == "x-real-ip").map(|(_, value)| *value);
+            let chain = headers
+                .iter()
+                .filter(|(name, _)| *name == "x-forwarded-for")
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>()
+                .join(",");
+            super::trusted_client_ip(
+                peer.parse().unwrap(),
+                real_ip,
+                Some(chain.as_str()).filter(|chain| !chain.is_empty()),
+                proxies,
+            )
+            .map(|ip| ip.to_string())
         };
         let some = |ip: &str| Some(ip.to_string());
+        let unset = super::TrustedProxyList::default();
         let (real, chain) = ("x-real-ip", "x-forwarded-for");
 
         // A direct peer from outside proves only itself.
-        assert_eq!(trusted("203.0.113.7", &[(real, "192.168.1.5"), (chain, "192.168.1.5")]), some("203.0.113.7"));
-        assert_eq!(trusted("192.168.1.5", &[]), some("192.168.1.5"));
-        // Behind a proxy the entry of the proxy counts, not the ones the client sent.
-        assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5, 203.0.113.7")]), some("203.0.113.7"));
         assert_eq!(
-            trusted("172.18.0.2", &[(chain, "192.168.1.5"), (chain, "203.0.113.7, 10.0.0.2")]),
+            trusted("203.0.113.7", &unset, &[(real, "192.168.1.5"), (chain, "192.168.1.5")]),
             some("203.0.113.7")
         );
-        assert_eq!(trusted("172.18.0.2", &[(chain, "192.168.1.5, 172.18.0.3")]), some("192.168.1.5"));
-        assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5")]), some("192.168.1.5"));
+        assert_eq!(trusted("192.168.1.5", &unset, &[]), some("192.168.1.5"));
+        // Behind a proxy the entry of the proxy counts, not the ones the client sent.
+        assert_eq!(trusted("172.18.0.2", &unset, &[(chain, "192.168.1.5, 203.0.113.7")]), some("203.0.113.7"));
+        assert_eq!(
+            trusted("172.18.0.2", &unset, &[(chain, "192.168.1.5"), (chain, "203.0.113.7, 10.0.0.2")]),
+            some("203.0.113.7")
+        );
+        assert_eq!(trusted("172.18.0.2", &unset, &[(chain, "192.168.1.5, 172.18.0.3")]), some("192.168.1.5"));
+        assert_eq!(trusted("172.18.0.2", &unset, &[(real, "192.168.1.5")]), some("192.168.1.5"));
         // A proxy that sets one header can pass the other one on from the client.
-        assert_eq!(trusted("172.18.0.2", &[(real, "192.168.1.5"), (chain, "203.0.113.7")]), some("203.0.113.7"));
-        assert_eq!(trusted("172.18.0.2", &[(real, "203.0.113.7"), (chain, "192.168.1.5")]), some("203.0.113.7"));
-        assert_eq!(trusted("172.18.0.2", &[(real, "198.51.100.1"), (chain, "203.0.113.7")]), None);
-        assert_eq!(trusted("172.18.0.2", &[(real, "203.0.113.7"), (chain, "203.0.113.7")]), some("203.0.113.7"));
-        assert_eq!(trusted("172.18.0.2", &[(chain, "unknown")]), None);
+        assert_eq!(
+            trusted("172.18.0.2", &unset, &[(real, "192.168.1.5"), (chain, "203.0.113.7")]),
+            some("203.0.113.7")
+        );
+        assert_eq!(
+            trusted("172.18.0.2", &unset, &[(real, "203.0.113.7"), (chain, "192.168.1.5")]),
+            some("203.0.113.7")
+        );
+        assert_eq!(trusted("172.18.0.2", &unset, &[(real, "198.51.100.1"), (chain, "203.0.113.7")]), None);
+        assert_eq!(
+            trusted("172.18.0.2", &unset, &[(real, "203.0.113.7"), (chain, "203.0.113.7")]),
+            some("203.0.113.7")
+        );
+        assert_eq!(trusted("172.18.0.2", &unset, &[(chain, "unknown")]), None);
+    }
+
+    #[test]
+    fn a_set_list_replaces_the_local_default() {
+        let trusted = |peer: &str, proxies: &super::TrustedProxyList, chain: &str| {
+            super::trusted_client_ip(peer.parse().unwrap(), None, Some(chain), proxies).map(|ip| ip.to_string())
+        };
+        let some = |ip: &str| Some(ip.to_string());
+        let local_only = proxy_list(&["10.9.0.0/24"]);
+
+        // A local peer outside the list is no proxy any more.
+        assert_eq!(trusted("172.18.0.2", &local_only, "203.0.113.7"), some("172.18.0.2"));
+        // A listed peer inside a private range is a proxy.
+        assert_eq!(trusted("10.9.0.7", &local_only, "203.0.113.7"), some("203.0.113.7"));
+        // A listed public peer is a proxy, and the chain skips its own entries.
+        let cloud = proxy_list(&["203.0.113.0/24"]);
+        assert_eq!(trusted("203.0.113.7", &cloud, "198.51.100.9, 203.0.113.7"), some("198.51.100.9"));
+        assert_eq!(trusted("203.0.113.7", &cloud, "198.51.100.9"), some("198.51.100.9"));
+        // When every entry is a proxy, the first entry of the chain is the client.
+        let both = proxy_list(&["10.0.0.0/8", "203.0.113.0/24"]);
+        assert_eq!(trusted("203.0.113.7", &both, "10.0.0.1, 203.0.113.7"), some("10.0.0.1"));
+        // IPv6 peers and entries match IPv6 networks.
+        let v6 = proxy_list(&["2001:db8::/32"]);
+        assert_eq!(trusted("2001:db8::5", &v6, "198.51.100.9, 2001:db8::5"), some("198.51.100.9"));
+        assert_eq!(trusted("2001:db8::5", &v6, "2001:db8:1::9"), some("2001:db8:1::9"));
+        // IPv4-mapped IPv6 addresses count as IPv4 on both sides.
+        let mapped = proxy_list(&["10.0.0.0/8"]);
+        assert_eq!(trusted("::ffff:10.0.0.2", &mapped, "::ffff:198.51.100.9, ::ffff:10.0.0.9"), some("198.51.100.9"));
+        // Two headers that name different non-proxy addresses contradict each other.
+        let contradicted =
+            super::trusted_client_ip("203.0.113.7".parse().unwrap(), Some("198.51.100.1"), Some("192.0.2.9"), &cloud);
+        assert_eq!(contradicted, None);
+    }
+
+    #[test]
+    fn spoof_warning_limiter_warns_once_per_peer_per_hour() {
+        let limiter = super::SpoofWarningLimiter::default();
+        let now = std::time::Instant::now();
+        let peer: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let other: std::net::IpAddr = "203.0.113.8".parse().unwrap();
+
+        assert!(limiter.should_warn(peer, now));
+        assert!(!limiter.should_warn(peer, now + std::time::Duration::from_mins(59)));
+        assert!(limiter.should_warn(other, now));
+        assert!(limiter.should_warn(peer, now + std::time::Duration::from_hours(1)));
+    }
+
+    #[test]
+    fn spoof_warning_limiter_stays_bounded() {
+        let limiter = super::SpoofWarningLimiter::default();
+        let now = std::time::Instant::now();
+        for second in [10_u8, 11] {
+            for third in 0..150_u8 {
+                let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(second, third, 1, 1));
+                assert!(limiter.should_warn(ip, now), "peer {ip} must warn");
+            }
+        }
+        let remembered = limiter.warned.lock().unwrap().len();
+        assert_eq!(remembered, super::MAX_SPOOF_WARNING_PEERS);
+    }
+
+    // Serializes the tests that publish the process-wide list or read it through the extractor.
+    static PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn trusted_addr_ignores_spoofed_headers_from_a_direct_peer() {
+        let _guard = PUBLISH_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::publish_trusted_proxies(super::TrustedProxyList::default());
+        let peer: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+        let with_chain = |chain: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", HeaderValue::from_str(chain).unwrap());
+            Fingerprint::from_headers_and_addr(&headers, peer)
+        };
+        let first = with_chain("198.51.100.1");
+        let second = with_chain("198.51.100.2");
+
+        assert_ne!(first.client_ip, second.client_ip);
+        assert_eq!(first.trusted_addr().to_string(), "203.0.113.7");
+        assert_eq!(first.trusted_addr(), second.trusted_addr());
+    }
+
+    #[test]
+    fn published_trusted_proxies_apply_and_a_reload_republishes_them() {
+        let _guard = PUBLISH_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let peer: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+        let forwarded = |addr: SocketAddr| {
+            let mut headers = HeaderMap::new();
+            headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+            headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            Fingerprint::from_headers_and_addr(&headers, addr).trusted_ip.map(|ip| ip.to_string())
+        };
+
+        // Without a list a public peer proves only itself, its headers prove nothing.
+        super::publish_trusted_proxies(super::TrustedProxyList::default());
+        assert_eq!(forwarded(peer), Some("203.0.113.7".to_string()));
+
+        super::publish_trusted_proxies(proxy_list(&["203.0.113.0/24"]));
+        assert_eq!(forwarded(peer), Some("198.51.100.9".to_string()));
+
+        // A config publication replaces the active list.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dto = shared::model::ReverseProxyConfigDto {
+            trusted_proxies: Some(vec!["198.51.100.0/24".to_string()]),
+            ..Default::default()
+        };
+        let config = crate::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            reverse_proxy: Some(crate::model::ReverseProxyConfig::from(&dto)),
+            ..Default::default()
+        };
+        config.update_runtime();
+        assert_eq!(forwarded(peer), Some("203.0.113.7".to_string()));
+        let listed_peer: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.4, 198.51.100.7"));
+        let reloaded = Fingerprint::from_headers_and_addr(&headers, listed_peer);
+        assert_eq!(reloaded.trusted_ip.map(|ip| ip.to_string()), Some("192.0.2.4".to_string()));
+
+        super::publish_trusted_proxies(super::TrustedProxyList::default());
     }
 
     #[test]

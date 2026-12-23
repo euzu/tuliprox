@@ -888,6 +888,7 @@
     "REVERSE_PROXY_CONFIG": {
       "ADMISSION_STRATEGIES": "Définit ce que Tuliprox peut encore tenter après l'épuisement de l'admission normale de l'utilisateur.\n\nUtilisez ceci pour contrôler une courte période de grâce de transition lors d'un changement ou pour expulser un flux utilisateur existant, soit depuis la même IP uniquement soit sur l'ensemble du compte utilisateur, au lieu de rejeter immédiatement la nouvelle requête.\n\nLes stratégies sont évaluées de haut en bas.\n\nLes stratégies de grâce ne fonctionnent que lorsque `grace_period_millis` est supérieur à 0. Une seule stratégie de grâce peut être active à la fois.",
       "FAILOVER_REDIRECT_PATTERNS": "Motifs d'expressions régulières déterminant quelles réponses d'erreur HTTP déclenchent une rotation automatique par basculement.",
+      "TRUSTED_PROXIES": "Réseaux ou adresses des proxys inverses devant Tuliprox. Seuls les en-têtes de transfert de ces pairs comptent et nomment l'adresse du client. Une adresse simple fait confiance à cet hôte unique. Sans ce réglage, les adresses locales comptent comme proxys.",
       "RESOURCE_REWRITE_DISABLED": "Si activé, la réécriture d'URL pour les logos et l'EPG est désactivée (désactive également la mise en cache).",
       "REWRITE_SECRET": "Secret persistant pour des URL de ressources stables entre les redémarrages.\nExemple :\n```\nreverse_proxy:\n  rewrite_secret: A1B2C3D4E5F60718293A4B5C6D7E8F90\n```",
       "STREAM_HISTORY": "Stocke la télémétrie du cycle de vie des flux dans des fichiers binaires quotidiens. C'est la source de données brutes pour le débogage, l'analyse QoS et le futur réglage du basculement.",
@@ -1555,6 +1556,8 @@
     "CUSTOM": "Personnalisé",
     "CUSTOM_ATTRIBUTES": "Attributs personnalisés",
     "CUSTOM_HEADERS": "En-têtes personnalisés",
+    "TRUSTED_PROXIES": "Proxys de confiance",
+    "ADD_TRUSTED_PROXY": "Ajouter un proxy",
     "CUSTOM_STREAM_RESPONSE_PATH": "Répertoire de réponse de flux personnalisée",
     "CUSTOM_STREAM_RESPONSE_TIMEOUT_SECS": "Délai d'expiration de réponse de flux personnalisée (s)",
     "CUSTOM_STREAM_RESPONSE_ENABLED": "Réponse de flux personnalisée activée",

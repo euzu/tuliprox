@@ -172,7 +172,7 @@ whose `plan` cannot be resolved or whose `filter` is invalid is refused regardle
 | `exp_date_from_inputs`  | Bool     |    No    | `false`    | Shows the expiry of the provider accounts in the player's account info (see [Expiry from inputs](#expiry-from-inputs-exp_date_from_inputs) below).                                                                                                                                                                                                                                                                                    |
 | `ui_enabled`            | Bool     |    No    | `true`     | Allows this specific user to log into the Web UI to manage their own favorites/bouquets.                                                                                                                                                                                                                                                                                                                                              |
 | `priority`              | Int (i8) |    No    | `0`        | Stream preemption priority. Priority range: `-128` to `127`, where `-128` has the highest priority. Negative numbers are explicitly allowed for top-tier access. (see [user priority](#user-priorities-priority) below)                                                                                                                                                                                                               |
-| `network_access`        | Block    |    No    | `None`     | Per-user network/country access restrictions. Uses OR logic — matching ANY `allowed_networks` (CIDR) OR ANY `allowed_countries` grants access. Requires GeoIP for country checks. Client IP from `X-Real-IP` / `X-Forwarded-For`. See [Network Access Restrictions](#network-access-restrictions) below.                                                                                                                              |
+| `network_access`        | Block    |    No    | `None`     | Per-user network/country access restrictions. Uses OR logic — matching ANY `allowed_networks` (CIDR) OR ANY `allowed_countries` grants access. Requires GeoIP for country checks. The trusted client address counts: the connection address or a trusted proxy's address. See [Network Access Restrictions](#network-access-restrictions) and [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies) below.            |
 | `plan`                  | String   |    No    | `None`     | Name of a [user plan](#3-user-plans-plans). Unset user values (`output_clusters`, `max_connections`, `soft_connections`) inherit from the plan; explicit user values always win. The plan's content `filter` is always applied.                                                                                                                                                                                                       |
 | `filter`                | String   |    No    | `None`     | Filter DSL expression restricting which content this user sees. AND-combined with the plan filter when both are set, so a user filter can only narrow a plan, never widen it.                                                                                                                                                                                                                                                         |
 | `player_features`       | Block    | No       | `None`     | Player API features and DVR permissions for this user (see [Player Features](#player-features-player_features)). Overrides plan settings field-by-field.                                                                                                                                                                                                                                                                              |
@@ -218,8 +218,10 @@ network the rules do not allow.
   - `allow`: explicit risk acceptance; country-based restrictions allow when GeoIP is unavailable
 - CIDR-only misses, unknown countries, and country mismatches still deny
 
-**Reverse proxy dependency:** Client IP is derived from `X-Real-IP` or `X-Forwarded-For` headers. If your reverse proxy
-doesn't set these, network restrictions will not work correctly.
+**Reverse proxy dependency:** The trusted client address counts (see [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies)).
+Forwarding headers only count from a trusted proxy. Without a trusted proxy in front, the connection
+address counts and the rules see the real peer. If your reverse proxy doesn't set these headers, or is not
+listed in `reverse_proxy.trusted_proxies`, network restrictions will not see the client behind it.
 
 **Example:**
 
@@ -269,12 +271,16 @@ server. A playlist that was loaded at home keeps its redirect URLs until the pla
 
 **Which client address counts.** A player must not be able to claim an address at home:
 
-- Without a reverse proxy the address of the connection counts. `X-Forwarded-For` and `X-Real-IP` from a public
-  address are ignored.
-- Behind a reverse proxy with a local address the headers count. `X-Forwarded-For` is read from the end, and the first
-  address that is not local is the client. If `X-Real-IP` and `X-Forwarded-For` name different public addresses, no
-  rule matches.
-- The reverse proxy must set `X-Real-IP` itself or append the address to `X-Forwarded-For`. A proxy that passes the
+- The trusted client address counts (see [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies)):
+  the address of the connection, or the address a trusted proxy reports with `X-Forwarded-For` / `X-Real-IP`.
+- Without a reverse proxy the connection address counts. Forwarding headers from a peer that is no trusted
+  proxy are ignored.
+- Without a `reverse_proxy.trusted_proxies` list, a local peer counts as proxy and its headers count.
+  `X-Forwarded-For` is read from the end, and the first address that is not local is the client. If
+  `X-Real-IP` and `X-Forwarded-For` name different non-local addresses, no rule matches.
+- With a list, only listed peers count as proxies; local addresses count only when listed. A proxy with a
+  public address (for example Cloudflare) must be listed, or its clients are checked by the proxy address.
+- The reverse proxy must set `X-Real-IP` itself or append the address it saw to `X-Forwarded-For`. A proxy that passes the
   headers of the player on unchanged lets the player choose its address.
 - Some container setups (for example Docker Desktop or rootless containers) hide the address of the player behind a
   local one. Use no network rules there unless a reverse proxy in front sets the headers.
@@ -854,8 +860,13 @@ like a local library file. See the DVR operator guide for the visibility and id 
 ### Reverse Proxy in front of Tuliprox
 
 If another proxy sits in front of Tuliprox (like Nginx or Traefik), you must ensure it forwards the
-correct headers. Without these, Tuliprox's IP-based rate limiting, Geo-IP validation,
+correct headers and that Tuliprox trusts it. Without these, Tuliprox's IP-based rate limiting, Geo-IP validation,
 and connection kicking will see the proxy's internal IP instead of the actual client.
+
+Forwarding headers only count from a trusted proxy. Without a `reverse_proxy.trusted_proxies` list, a
+local proxy address counts as trusted. A proxy with a public address must be listed in
+`reverse_proxy.trusted_proxies`, or its headers are ignored for the access checks and its clients are
+checked by the proxy address. See [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies).
 
 #### Required Headers
 

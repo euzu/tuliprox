@@ -39,6 +39,7 @@ If you want to understand why a stream starts, waits, gets reused, gets preempte
 reverse_proxy:
   resource_rewrite_disabled: false
   rewrite_secret: A1B2C3D4E5F60718293A4B5C6D7E8F90
+  trusted_proxies:
   stream:
   cache:
   hls_cache:
@@ -58,6 +59,7 @@ reverse_proxy:
 | :--- | :--- | :--- | :--- |
 | `resource_rewrite_disabled` | Bool | `false` | Normally, Tuliprox rewrites image URLs in playlists to point to itself (e.g., `http://tuliprox:8901/resource/...`). If set to `true`, only provably public image URLs are kept; private destinations still use Tuliprox resource links so external clients can load them. Public images bypass local caching in this mode. |
 | `rewrite_secret` | String | `""` | A 32-character Hex string (16 bytes). Tuliprox encrypts/signs the original image URLs during the rewrite process. To prevent image URLs from becoming invalid after a server restart, you MUST enter a static secret here. |
+| `trusted_proxies` | List | unset | Networks or addresses of the reverse proxies in front of Tuliprox. Only forwarding headers from a trusted proxy count as the client address for access checks. See [Trusted Proxies](#trusted-proxies-trusted_proxies) below. |
 | `stream_history` | Block | `null` | Optional stream telemetry block that persists raw connect/disconnect/startup-failure events to daily history files. |
 | `qos_aggregation` | Block | `null` | Optional background worker that aggregates stream history into compact per-stream QoS snapshots. |
 | `hls_origin_telemetry` | Block | `null` | Optional measurement of Shared HLS origin transfer quality, exposed at `GET /api/v1/hls/origin-telemetry`. See [Shared HLS Origin Telemetry](../operator/hls-origin-telemetry.md). |
@@ -83,6 +85,73 @@ openssl rand -hex 16
 # or
 node -e "console.log(require('crypto').randomBytes(16).toString('hex').toUpperCase())"
 ```
+
+---
+
+## Trusted Proxies (`trusted_proxies`)
+
+Some checks trust the client address a request reports: per-user `network_access` rules (including the
+GeoIP country check), `proxy_by_network`, the sign-in throttle, and the audit log. A client must not be
+able to name its own address with `X-Forwarded-For` or `X-Real-IP`, so those headers only count from a
+peer that is a trusted proxy:
+
+* Without this setting, a peer is a trusted proxy when its address is local: loopback, private, or
+  link-local.
+* With this setting, a peer is a trusted proxy only when one of the listed networks contains it. A plain
+  address trusts that single host (`/32` for IPv4, `/128` for IPv6). A set list replaces the local default:
+  local addresses then count only when listed.
+* From every other peer the headers are ignored and the connection address is the client. Tuliprox logs a
+  warning, at most once per peer per hour, when such a peer sends forwarding headers with another address.
+
+Behind a trusted proxy, `X-Forwarded-For` is read from the end: entries of trusted proxies are skipped and
+the first other address is the client. When every entry is a trusted proxy, the first entry of the chain
+is the client. If `X-Real-IP` and `X-Forwarded-For` name different addresses that are no trusted proxies,
+no client address is proven and a network check denies like a malformed address. IPv4-mapped IPv6
+addresses count as their IPv4 address. The proxy must set `X-Real-IP` itself or append the address it saw
+to `X-Forwarded-For`; a proxy that passes the headers of the client on unchanged lets the client choose
+its address.
+
+### Example: local nginx
+
+Nginx runs on the same host or in the same container network, so its address is local and would count
+even without the list. Listing it keeps the behavior when the network changes:
+
+```yaml
+reverse_proxy:
+  trusted_proxies:
+    - "127.0.0.1"
+    - "172.18.0.0/16"
+```
+
+### Example: Cloudflare in front
+
+Cloudflare connects from public edge addresses, so the local default does not trust it. List the current
+Cloudflare IP ranges (IPv4 and IPv6):
+
+```yaml
+reverse_proxy:
+  trusted_proxies:
+    - "173.245.48.0/20"
+    - "103.21.244.0/22"
+    - "2400:cb00::/32"
+    - "2606:4700::/32"
+```
+
+### Example: Cloudflare plus local nginx
+
+Both proxies are listed. Nginx appends the Cloudflare edge address it saw, Cloudflare appends the client
+address, so the chain read from the end skips the Cloudflare entry and lands on the client:
+
+```yaml
+reverse_proxy:
+  trusted_proxies:
+    - "127.0.0.1"
+    - "173.245.48.0/20"
+    - "2400:cb00::/32"
+```
+
+Users with `network_access` or `proxy_by_network` behind a proxy with a public address must list that
+proxy, or their clients are checked by the proxy address instead of their own.
 
 ---
 

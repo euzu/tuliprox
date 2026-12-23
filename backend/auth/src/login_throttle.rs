@@ -16,10 +16,12 @@
 //!   can lock its owner out. So the username block is time-bounded and short,
 //!   and a correct password clears it immediately.
 //!
-//! The address dimension is only as trustworthy as the address, which this
-//! server currently takes from `X-Forwarded-For` without a trusted-proxy
-//! allowlist. Until that is fixed, treat the username dimension as the one
-//! doing the work.
+//! Callers key the address dimension by the trusted client address: the
+//! peer address, or the address a trusted proxy reports. A direct peer
+//! cannot move into another bucket with forwarding headers. Without a
+//! configured `reverse_proxy.trusted_proxies` list, only local peers count
+//! as proxies. The username dimension still does the work against a
+//! distributed attack.
 
 use dashmap::DashMap;
 use std::time::{Duration, Instant};
@@ -206,5 +208,21 @@ mod tests {
             throttle.record_failure_at("Alice", "10.0.0.1", now);
         }
         assert!(throttle.retry_after_at("alice", "10.0.0.99", now).is_some());
+    }
+
+    #[test]
+    fn changing_forwarding_headers_stay_one_throttle_address() {
+        let throttle = LoginThrottle::new();
+        let now = Instant::now();
+        let peer: std::net::SocketAddr = "198.51.100.99:5000".parse().unwrap();
+        // One direct peer, a fresh faked header per attempt and a fresh username
+        // per attempt, so only the address dimension can block.
+        for (index, forwarded) in ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"].into_iter().enumerate() {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-forwarded-for", axum::http::HeaderValue::from_str(forwarded).unwrap());
+            let fingerprint = crate::Fingerprint::from_headers_and_addr(&headers, peer);
+            throttle.record_failure_at(&format!("user{index}"), &fingerprint.trusted_addr().to_string(), now);
+        }
+        assert_eq!(throttle.retry_after_at("nobody", "198.51.100.99", now), Some(BASE_BACKOFF));
     }
 }

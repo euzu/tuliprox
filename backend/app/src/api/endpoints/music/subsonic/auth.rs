@@ -10,6 +10,7 @@
 use super::{params::SubsonicParams, response::SubsonicError};
 use crate::{
     api::model::AppState,
+    auth::Fingerprint,
     repository::{
         evaluate_network_access, log_network_access_allowed_geoip_unavailable, log_network_access_denied,
         NetworkAccessDecision,
@@ -48,15 +49,17 @@ pub struct SubsonicUser {
     pub epoch: u64,
 }
 
-/// Authenticates one request. `client_ip` comes from the same fingerprint
-/// handling as the rest of the API.
+/// Authenticates one request. The throttle keys on the trusted client
+/// address of the fingerprint, with the peer address as fallback.
 pub fn authenticate(
     state: &AppState,
     params: &SubsonicParams,
-    client_ip: &str,
+    fingerprint: &Fingerprint,
     config: &SubsonicConfig,
     kind: AuthKind,
 ) -> Result<SubsonicUser, SubsonicError> {
+    let throttle_ip = fingerprint.trusted_addr().to_string();
+    let client_ip = throttle_ip.as_str();
     let api_key = params.get("apiKey").filter(|key| !key.is_empty());
     let has_conflict = ["u", "p", "t", "s"].iter().any(|name| params.has(name));
     if let Some(key) = api_key {
@@ -64,7 +67,7 @@ pub fn authenticate(
             warn!("Subsonic apiKey sent with other credentials from {client_ip}");
             return Err(SubsonicError::multiple_auth_mechanisms());
         }
-        return authenticate_api_key(state, client_ip, key);
+        return authenticate_api_key(state, fingerprint, client_ip, key);
     }
     if kind == AuthKind::ApiKeyOnly {
         if has_conflict {
@@ -72,14 +75,19 @@ pub fn authenticate(
         }
         return Err(SubsonicError::missing_parameter("apiKey"));
     }
-    authenticate_user(state, params, client_ip, config)
+    authenticate_user(state, params, fingerprint, client_ip, config)
 }
 
 /// Scoped throttle keys keep /rest failures out of the web login
 /// buckets (and the other way round) on shared addresses.
 fn scoped_addr(client_ip: &str) -> String { format!("subsonic:{client_ip}") }
 
-fn authenticate_api_key(state: &AppState, client_ip: &str, key: &str) -> Result<SubsonicUser, SubsonicError> {
+fn authenticate_api_key(
+    state: &AppState,
+    fingerprint: &Fingerprint,
+    client_ip: &str,
+    key: &str,
+) -> Result<SubsonicUser, SubsonicError> {
     // The throttle key hashes the key, so the raw secret never sits in the
     // throttle map or a log line.
     let throttle_user = format!("subsonic:apiKey:{}", hex::encode(blake3::hash(key.as_bytes()).as_bytes()));
@@ -114,12 +122,13 @@ fn authenticate_api_key(state: &AppState, client_ip: &str, key: &str) -> Result<
         return Err(SubsonicError::invalid_api_key());
     };
     state.auth.login_throttle.record_success(&throttle_user, &throttle_addr);
-    authorize(state, user, client_ip)
+    authorize(state, user, fingerprint)
 }
 
 fn authenticate_user(
     state: &AppState,
     params: &SubsonicParams,
+    fingerprint: &Fingerprint,
     client_ip: &str,
     config: &SubsonicConfig,
 ) -> Result<SubsonicUser, SubsonicError> {
@@ -172,7 +181,7 @@ fn authenticate_user(
         return Err(SubsonicError::wrong_credentials());
     }
     state.auth.login_throttle.record_success(&throttle_user, &throttle_addr);
-    authorize(state, user, client_ip)
+    authorize(state, user, fingerprint)
 }
 
 /// A matched credential still needs an allowed account: the shared
@@ -182,20 +191,22 @@ fn authenticate_user(
 fn authorize(
     state: &AppState,
     user: Arc<ProxyUserCredentials>,
-    client_ip: &str,
+    fingerprint: &Fingerprint,
 ) -> Result<SubsonicUser, SubsonicError> {
     if user.permission_denied(&state.app_config) || !user.player_features.music {
         warn!("Subsonic access denied for '{}'", sanitize_sensitive_info(&user.username));
         return Err(SubsonicError::not_authorized());
     }
+    let checked = fingerprint.trusted_ip.map_or_else(String::new, |ip| ip.to_string());
+    let shown = if checked.is_empty() { "unknown" } else { checked.as_str() };
     let policy = state.app_config.get_geoip_unavailable_policy();
-    match evaluate_network_access(&user, client_ip, &state.geoip, policy) {
+    match evaluate_network_access(&user, &checked, &state.geoip, policy) {
         NetworkAccessDecision::Allowed => {}
         NetworkAccessDecision::AllowedGeoIpUnavailable => {
-            log_network_access_allowed_geoip_unavailable(&user.username, client_ip);
+            log_network_access_allowed_geoip_unavailable(&user.username, shown);
         }
         NetworkAccessDecision::Denied(reason) => {
-            log_network_access_denied(&user.username, client_ip, reason.as_str());
+            log_network_access_denied(&user.username, shown, reason.as_str());
             return Err(SubsonicError::not_authorized());
         }
     }

@@ -331,7 +331,7 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
     let index = state.music_index.load();
     let user = match def.auth {
         AuthKind::Public => None,
-        kind => match authenticate(&state, &params, &fingerprint.client_ip, &config, kind) {
+        kind => match authenticate(&state, &params, &fingerprint, &config, kind) {
             Ok(user) => Some(user),
             Err(err) => return response::respond(&params, Err(err)),
         },
