@@ -293,6 +293,10 @@ impl ConfigFile {
         }
         let prepared_mapping =
             Self::prepare_mapping_reload(paths.mapping_file_path.as_deref(), prepared_templates.as_deref())?;
+        // Attached before the sources go live, so no playlist run sees a target without its mappings.
+        if let Some(prepared_mapping) = &prepared_mapping {
+            sources.attach_mappings(&prepared_mapping.mappings);
+        }
         Ok(PreparedSourcesReload {
             sources,
             mapping: prepared_mapping,
@@ -1027,6 +1031,33 @@ mod tests {
             let has_mapping = app_state.app_config.sources.load().sources[0].targets[0].mapping.load().is_some();
             assert_eq!(has_mapping, applied, "mapping_{name}.yml must be the one in use");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reloaded_sources_carry_their_mappings_before_they_go_live() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sources_yml = dir.path().join("source.yml");
+        let mapping_yml = dir.path().join("mapping.yml");
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: input_a\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - input_a\n    targets:\n      - name: Main\n        filter: 'Group ~ \".*\"'\n        mapping:\n          - rename\n        output:\n          - type: m3u\n",
+        )?;
+        std::fs::write(
+            &mapping_yml,
+            "mappings:\n  mapping:\n    - id: rename\n      match_as_ascii: true\n      mapper:\n        - filter: 'Group ~ \".*\"'\n          script: '@Group = \"News\"'\n",
+        )?;
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        paths.mapping_file_path = Some(mapping_yml.to_string_lossy().into_owned());
+        let config = app_state.app_config.config.load_full();
+
+        let prepared = ConfigFile::prepare_sources_reload_with_config(&config, &paths).await?;
+
+        assert!(prepared.mapping.is_some(), "the mapping file is read");
+        let target = &prepared.sources.sources[0].targets[0];
+        assert!(target.mapping.load().is_some(), "a playlist run must never see the target without its mapping");
         Ok(())
     }
 

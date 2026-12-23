@@ -1,5 +1,6 @@
-use crate::model::{macros, ConfigInput, ConfigTarget, ProcessTargets};
+use crate::model::{macros, CompiledMappings, CompiledTargetMappings, ConfigInput, ConfigTarget, ProcessTargets};
 use indexmap::IndexMap;
+use log::warn;
 use parking_lot::RwLock;
 use shared::{
     error::TuliproxError,
@@ -553,6 +554,33 @@ impl SourcesConfig {
             }
         }
         None
+    }
+
+    /// Gives every target the compiled mappings it names, in the order of its mapping list.
+    pub fn attach_mappings(&self, mappings_cfg: &CompiledMappings) {
+        for source in &self.sources {
+            for target in &source.targets {
+                if let Some(mapping_ids) = &target.mapping_ids {
+                    let mut target_mappings = Vec::with_capacity(128);
+                    for mapping_id in mapping_ids {
+                        let mapping = mappings_cfg.get_mapping(mapping_id);
+                        if let Some(mappings) = mapping {
+                            target_mappings.push(mappings);
+                        } else {
+                            warn!(
+                                "Target '{}' references unknown mapping '{}'; the mapping will not be applied",
+                                target.name, mapping_id
+                            );
+                        }
+                    }
+                    target.mapping.store(if target_mappings.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(CompiledTargetMappings::new(target_mappings)))
+                    });
+                }
+            }
+        }
     }
 
     /// The target called `name`; `SourcesConfigDto::prepare` rejects duplicate target names across sources.
