@@ -1,0 +1,342 @@
+use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent};
+use yew::{component, html, use_effect_with, use_mut_ref, use_node_ref, Callback, Html, Properties, TargetCast};
+
+/// Asks the editor to place the cursor at a line and column; `seq` tells repeated asks apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorTarget {
+    pub line: usize,
+    pub column: usize,
+    pub seq: u32,
+}
+
+/// The number of lines in `text`; an empty text has one line.
+pub fn line_count(text: &str) -> usize { text.split('\n').count() }
+
+/// The gutter numbers as one text: lines before the marked line, the marked line itself,
+/// and the lines after it. Without a marked line in range everything is in the first part.
+pub fn gutter_parts(lines: usize, error_line: Option<usize>) -> (String, Option<String>, String) {
+    let marked = error_line.filter(|line| *line >= 1 && *line <= lines);
+    let Some(marked) = marked else {
+        let all = (1..=lines).map(|number| number.to_string()).collect::<Vec<_>>().join("\n");
+        return (all, None, String::new());
+    };
+    let before_numbers: Vec<String> = (1..marked).map(|number| number.to_string()).collect();
+    let mut before = before_numbers.join("\n");
+    if marked > 1 {
+        before.push('\n');
+    }
+    let mut after = String::new();
+    if marked < lines {
+        let rest = ((marked + 1)..=lines).map(|number| number.to_string()).collect::<Vec<_>>().join("\n");
+        after = format!("\n{rest}");
+    }
+    (before, Some(marked.to_string()), after)
+}
+
+/// The byte offset of a 1-based line and column in `text`, clamped to the text.
+pub fn byte_offset_for_line_column(text: &str, line: usize, column: usize) -> usize {
+    let target = line.max(1);
+    let wanted = column.max(1) - 1;
+    let mut line_start = 0usize;
+    for (index, part) in text.split_inclusive('\n').enumerate() {
+        if index + 1 == target {
+            let mut content_end = part.len();
+            for (seen, (pos, ch)) in part.char_indices().enumerate() {
+                if ch == '\n' {
+                    content_end = pos;
+                    break;
+                }
+                if seen == wanted {
+                    return line_start + pos;
+                }
+            }
+            return line_start + content_end.min(part.len());
+        }
+        line_start += part.len();
+    }
+    text.len()
+}
+
+/// The selection offset (UTF-16 code units, as the browser counts) of a 1-based line and column.
+pub fn selection_offset(text: &str, line: usize, column: usize) -> usize {
+    text[..byte_offset_for_line_column(text, line, column)].encode_utf16().count()
+}
+
+/// The byte offset for a browser selection offset (UTF-16 code units), clamped to the text.
+pub fn byte_offset_for_utf16(text: &str, offset: usize) -> usize {
+    let mut units = 0usize;
+    for (pos, ch) in text.char_indices() {
+        if units >= offset {
+            return pos;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+/// The text with the selection replaced by two spaces, plus the selection offset after them.
+fn insert_indent(text: &str, start: usize, end: usize) -> (String, usize) {
+    let (begin, finish) = (byte_offset_for_utf16(text, start), byte_offset_for_utf16(text, end.max(start)));
+    let mut next = String::with_capacity(text.len() + 2);
+    next.push_str(&text[..begin]);
+    next.push_str("  ");
+    next.push_str(&text[finish..]);
+    (next, start + 2)
+}
+
+#[derive(Properties, Clone, PartialEq, Debug)]
+pub struct TextEditorProps {
+    #[prop_or_default]
+    pub value: String,
+    #[prop_or_default]
+    pub readonly: bool,
+    /// The 1-based error line to mark in the gutter, if any.
+    #[prop_or_default]
+    pub error_line: Option<usize>,
+    /// A cursor move requested by the page, applied once per `seq`.
+    #[prop_or_default]
+    pub cursor_target: Option<CursorTarget>,
+    pub on_change: Callback<String>,
+}
+
+/// The line height of the textarea in pixels, for scrolling a cursor target into view.
+#[allow(clippy::cast_possible_truncation)]
+fn line_height_px(textarea: &HtmlTextAreaElement) -> i32 {
+    let window = match web_sys::window() {
+        Some(window) => window,
+        None => return 0,
+    };
+    let style = match window.get_computed_style(textarea) {
+        Ok(Some(style)) => style,
+        _ => return 0,
+    };
+    let parsed = style
+        .get_property_value("line-height")
+        .ok()
+        .and_then(|value| value.trim_end_matches("px").parse::<f64>().ok())
+        .unwrap_or(0.0);
+    parsed as i32
+}
+
+fn focus_line(textarea: &HtmlTextAreaElement, text: &str, target: CursorTarget) {
+    let offset = selection_offset(text, target.line, target.column);
+    let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+    let _ = textarea.set_selection_range(offset, offset);
+    let height = line_height_px(textarea);
+    if height > 0 {
+        let line = i32::try_from(target.line.saturating_sub(1)).unwrap_or(i32::MAX);
+        let top = line.saturating_mul(height);
+        textarea.set_scroll_top((top - height).max(0));
+    }
+}
+
+/// A plain textarea with a gutter of line numbers. Tab inserts two spaces; Escape followed by
+/// Tab leaves the field, so the keyboard is not trapped in the editor. The gutter scrolls with
+/// the text and marks the error line, when the page passes one.
+#[component]
+pub fn TextEditor(props: &TextEditorProps) -> Html {
+    let textarea_ref = use_node_ref();
+    let gutter_ref = use_node_ref();
+    let escape_armed = use_mut_ref(|| false);
+    let applied_cursor = use_mut_ref(|| 0_u32);
+
+    // Keep the DOM value in step when the page replaces the text (file switch, reload).
+    {
+        let textarea_ref = textarea_ref.clone();
+        let value = props.value.clone();
+        use_effect_with(value, move |val| {
+            if let Some(textarea) = textarea_ref.cast::<HtmlTextAreaElement>() {
+                if textarea.value() != *val {
+                    textarea.set_value(val);
+                }
+            }
+            || ()
+        });
+    }
+
+    // Move the cursor when the page asks for a new target.
+    {
+        let textarea_ref = textarea_ref.clone();
+        let applied = applied_cursor.clone();
+        let value = props.value.clone();
+        use_effect_with(props.cursor_target, move |target| {
+            if let Some(target) = target {
+                if *applied.borrow() != target.seq {
+                    *applied.borrow_mut() = target.seq;
+                    if let Some(textarea) = textarea_ref.cast::<HtmlTextAreaElement>() {
+                        textarea.focus().ok();
+                        focus_line(&textarea, &value, *target);
+                    }
+                }
+            }
+            || ()
+        });
+    }
+
+    let handle_input = {
+        let on_change = props.on_change.clone();
+        let readonly = props.readonly;
+        let escape_armed = escape_armed.clone();
+        Callback::from(move |event: InputEvent| {
+            *escape_armed.borrow_mut() = false;
+            if readonly {
+                return;
+            }
+            if let Some(textarea) = event.target_dyn_into::<HtmlTextAreaElement>() {
+                on_change.emit(textarea.value());
+            }
+        })
+    };
+
+    let handle_keydown = {
+        let on_change = props.on_change.clone();
+        let readonly = props.readonly;
+        let escape_armed = escape_armed.clone();
+        Callback::from(move |event: KeyboardEvent| {
+            if event.key() == "Escape" {
+                *escape_armed.borrow_mut() = true;
+                return;
+            }
+            if event.key() != "Tab" || event.shift_key() {
+                *escape_armed.borrow_mut() = false;
+                return;
+            }
+            if readonly || *escape_armed.borrow() {
+                // Readonly text and an Escape-Tab sequence keep the default focus move.
+                *escape_armed.borrow_mut() = false;
+                return;
+            }
+            *escape_armed.borrow_mut() = false;
+            let Some(textarea) = event.target_dyn_into::<HtmlTextAreaElement>() else { return };
+            let (Ok(Some(start)), Ok(Some(end))) = (textarea.selection_start(), textarea.selection_end()) else {
+                return;
+            };
+            let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else { return };
+            event.prevent_default();
+            let (next, caret) = insert_indent(&textarea.value(), start, end);
+            textarea.set_value(&next);
+            let caret = u32::try_from(caret).unwrap_or(u32::MAX);
+            let _ = textarea.set_selection_range(caret, caret);
+            on_change.emit(next);
+        })
+    };
+
+    let handle_scroll = {
+        let textarea_ref = textarea_ref.clone();
+        let gutter_ref = gutter_ref.clone();
+        Callback::from(move |_: web_sys::Event| {
+            if let (Some(textarea), Some(gutter)) =
+                (textarea_ref.cast::<HtmlTextAreaElement>(), gutter_ref.cast::<web_sys::HtmlElement>())
+            {
+                gutter.set_scroll_top(textarea.scroll_top());
+            }
+        })
+    };
+
+    let handle_blur = {
+        let escape_armed = escape_armed.clone();
+        Callback::from(move |_: web_sys::FocusEvent| *escape_armed.borrow_mut() = false)
+    };
+
+    let lines = line_count(&props.value);
+    let (gutter_before, gutter_marked, gutter_after) = gutter_parts(lines, props.error_line);
+    let gutter = match gutter_marked {
+        Some(marked) => html! {
+            <pre class="tp__mappings-editor__numbers">{ gutter_before }<span class="tp__mappings-editor__number--error">{ marked }</span>{ gutter_after }</pre>
+        },
+        None => html! { <pre class="tp__mappings-editor__numbers">{ gutter_before }</pre> },
+    };
+    html! {
+        <div class="tp__mappings-editor">
+            <div class="tp__mappings-editor__gutter" ref={gutter_ref} aria-hidden="true">
+                { gutter }
+            </div>
+            <textarea
+                class="tp__mappings-editor__textarea"
+                ref={textarea_ref}
+                value={props.value.clone()}
+                readonly={props.readonly}
+                wrap="off"
+                spellcheck={false.to_string()}
+                autocapitalize="off"
+                oninput={handle_input}
+                onkeydown={handle_keydown}
+                onscroll={handle_scroll}
+                onblur={handle_blur}
+            />
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        byte_offset_for_line_column, byte_offset_for_utf16, gutter_parts, insert_indent, line_count, selection_offset,
+    };
+
+    #[test]
+    fn line_count_counts_newlines_plus_one() {
+        assert_eq!(line_count(""), 1);
+        assert_eq!(line_count("a"), 1);
+        assert_eq!(line_count("a\nb"), 2);
+        assert_eq!(line_count("a\n"), 2);
+        assert_eq!(line_count("a\nb\nc"), 3);
+    }
+
+    #[test]
+    fn line_column_offsets_land_on_the_named_character() {
+        let text = "ab\ncde\nf";
+        assert_eq!(byte_offset_for_line_column(text, 1, 1), 0);
+        assert_eq!(byte_offset_for_line_column(text, 1, 3), 2);
+        assert_eq!(byte_offset_for_line_column(text, 2, 1), 3);
+        assert_eq!(byte_offset_for_line_column(text, 2, 3), 5);
+        assert_eq!(byte_offset_for_line_column(text, 3, 2), 8);
+    }
+
+    #[test]
+    fn line_column_offsets_clamp_to_the_text() {
+        let text = "ab\ncd";
+        assert_eq!(byte_offset_for_line_column(text, 1, 99), 2);
+        assert_eq!(byte_offset_for_line_column(text, 9, 1), 5);
+        assert_eq!(byte_offset_for_line_column(text, 0, 0), 0);
+        assert_eq!(byte_offset_for_line_column("", 4, 7), 0);
+    }
+
+    #[test]
+    fn selection_offset_counts_utf16_units() {
+        // The emoji is two UTF-16 code units, so line 2 starts at offset 3.
+        let text = "\u{1F600}\nx";
+        assert_eq!(selection_offset(text, 1, 2), 2);
+        assert_eq!(selection_offset(text, 2, 1), 3);
+        assert_eq!(selection_offset(text, 2, 2), 4);
+    }
+
+    #[test]
+    fn utf16_offset_maps_back_to_byte_offsets() {
+        let text = "a\u{1F600}b";
+        assert_eq!(byte_offset_for_utf16(text, 0), 0);
+        assert_eq!(byte_offset_for_utf16(text, 1), 1);
+        assert_eq!(byte_offset_for_utf16(text, 3), 5);
+        assert_eq!(byte_offset_for_utf16(text, 4), 6);
+        assert_eq!(byte_offset_for_utf16(text, 99), 6);
+    }
+
+    #[test]
+    fn gutter_parts_split_the_numbers_around_the_marked_line() {
+        assert_eq!(gutter_parts(3, None), ("1\n2\n3".to_string(), None, String::new()));
+        assert_eq!(gutter_parts(3, Some(2)), ("1\n".to_string(), Some("2".to_string()), "\n3".to_string()));
+        assert_eq!(gutter_parts(3, Some(1)), (String::new(), Some("1".to_string()), "\n2\n3".to_string()));
+        assert_eq!(gutter_parts(3, Some(3)), ("1\n2\n".to_string(), Some("3".to_string()), String::new()));
+        assert_eq!(gutter_parts(1, Some(1)), (String::new(), Some("1".to_string()), String::new()));
+        assert_eq!(gutter_parts(3, Some(9)), ("1\n2\n3".to_string(), None, String::new()));
+        assert_eq!(gutter_parts(3, Some(0)), ("1\n2\n3".to_string(), None, String::new()));
+    }
+
+    #[test]
+    fn indent_replaces_the_selection_and_keeps_the_caret_after_it() {
+        assert_eq!(insert_indent("ab\ncd", 1, 1), ("a  b\ncd".to_string(), 3));
+        assert_eq!(insert_indent("abcd", 1, 3), ("a  d".to_string(), 3));
+        assert_eq!(insert_indent("", 0, 0), ("  ".to_string(), 2));
+        assert_eq!(insert_indent("ab", 2, 2), ("ab  ".to_string(), 4));
+    }
+}

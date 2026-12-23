@@ -1,0 +1,324 @@
+//! Pure decisions of the mappings page: which check answer is current, where an error points,
+//! and when saving is allowed. Keeping them here lets the tests pin the behavior without a browser.
+
+use shared::model::{MappingFileDto, MappingFileErrorDto};
+
+/// Where the line and column of an error answer point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorPosition {
+    /// Into the text of the named mapping file.
+    File { line: usize, column: usize },
+    /// Into the text of a mapper script inside the file, not into the file text.
+    Script { line: usize, column: usize },
+}
+
+/// The mapper parser formats syntax errors with a pest location arrow (` --> 1:8` plus the
+/// script line). YAML errors never carry that marker, so it tells script positions from file
+/// positions; the server sends both shapes in the same DTO fields.
+pub fn is_script_error_message(message: &str) -> bool { message.contains("-->") }
+
+/// The position of an error answer, when it carries line and column.
+pub fn error_position(error: &MappingFileErrorDto) -> Option<ErrorPosition> {
+    let (line, column) = (error.line?, error.column?);
+    if is_script_error_message(&error.error) {
+        Some(ErrorPosition::Script { line, column })
+    } else {
+        Some(ErrorPosition::File { line, column })
+    }
+}
+
+/// The file line to mark in the editor: only a file position in the file being edited.
+/// Script positions point into a script, so they never mark a file line.
+pub fn marked_line(error: &MappingFileErrorDto, current_file: &str) -> Option<usize> {
+    if error.file.as_deref() != Some(current_file) {
+        return None;
+    }
+    match error_position(error) {
+        Some(ErrorPosition::File { line, .. }) => Some(line),
+        _ => None,
+    }
+}
+
+/// Whether an error answer can move the editor cursor: only a file position in the edited file.
+pub fn focus_position(error: &MappingFileErrorDto, current_file: &str) -> Option<(usize, usize)> {
+    if error.file.as_deref() != Some(current_file) {
+        return None;
+    }
+    match error_position(error) {
+        Some(ErrorPosition::File { line, column }) => Some((line, column)),
+        _ => None,
+    }
+}
+
+/// State of the background check of the current text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckState {
+    /// No check ran for the current text yet.
+    Idle,
+    /// A check is debounced or in flight.
+    Checking,
+    /// The current text passed the check.
+    Valid,
+    /// The current text failed the check.
+    Invalid(MappingFileErrorDto),
+    /// The file changed on disk while checking.
+    Conflict(MappingFileErrorDto),
+}
+
+impl CheckState {
+    /// Whether saving must wait. Only a running check and a failed or conflicting check
+    /// block; an unchecked text (Idle) can be saved because the server validates on save.
+    pub const fn blocks_save(&self) -> bool {
+        matches!(self, CheckState::Checking | CheckState::Invalid(_) | CheckState::Conflict(_))
+    }
+}
+
+/// The next check sequence number; wraps around like a plain counter.
+pub const fn next_seq(seq: u64) -> u64 { seq.wrapping_add(1) }
+
+/// Whether a check answer still belongs to the text on screen. An answer counts only for the
+/// newest request, the file it was sent for and the exact text it checked; anything later
+/// typed makes it stale, as does switching the file.
+pub fn is_current_answer(
+    seq: u64,
+    latest_seq: u64,
+    answer_name: &str,
+    current_name: &str,
+    answer_text: &str,
+    current_text: &str,
+) -> bool {
+    seq == latest_seq && answer_name == current_name && answer_text == current_text
+}
+
+/// Whether the draft differs from the text on disk.
+pub fn is_dirty(draft_text: &str, saved_text: &str) -> bool { draft_text != saved_text }
+
+/// What an edit needs: a text edited back to the saved text is valid without a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditAction {
+    /// The text matches the saved text again; cancel the check and mark it valid.
+    ValidWithoutCheck,
+    /// The text differs from the saved text; schedule a debounced check for it.
+    ScheduleCheck,
+}
+
+/// Decides the reaction to one edit of the text.
+pub fn edit_action(text: &str, saved_text: &str) -> EditAction {
+    if is_dirty(text, saved_text) {
+        EditAction::ScheduleCheck
+    } else {
+        EditAction::ValidWithoutCheck
+    }
+}
+
+/// The saved state after a successful save, keeping text typed since the save started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveApply {
+    /// The text that was written to disk.
+    pub saved_text: String,
+    /// The hash of the written text, returned by the server.
+    pub saved_hash: String,
+    /// Whether the text on screen moved past the written text and needs a new check.
+    pub edited_since: bool,
+}
+
+/// Decides the draft state after a save: the sent text and the new hash become the saved
+/// state, while the text currently on screen stays as the draft text.
+pub fn apply_save(current_text: &str, sent_text: &str, new_hash: String) -> SaveApply {
+    SaveApply { saved_text: sent_text.to_string(), saved_hash: new_hash, edited_since: current_text != sent_text }
+}
+
+/// Whether a save answer still belongs to the text on screen: same file and same text.
+pub fn save_still_current(current_name: &str, current_text: &str, name: &str, text: &str) -> bool {
+    current_name == name && current_text == text
+}
+
+/// Updates the list entry of a saved file with its new text and hash. Returns false when
+/// the file is not in the list.
+pub fn update_saved_file(files: &mut [MappingFileDto], name: &str, text: &str, hash: &str) -> bool {
+    let Some(file) = files.iter_mut().find(|file| file.name == name) else { return false };
+    file.text = text.to_string();
+    file.hash = hash.to_string();
+    true
+}
+
+/// Whether the Save button is offered enabled.
+pub fn save_enabled(can_write: bool, dirty: bool, check: &CheckState, saving: bool) -> bool {
+    can_write && dirty && !saving && !check.blocks_save()
+}
+
+/// The file to show after a (re)load: the current one when it still exists, else the first.
+pub fn select_after_load<'a>(names: &[&'a str], current: Option<&'a str>) -> Option<&'a str> {
+    current.filter(|name| names.contains(name)).or_else(|| names.first().copied())
+}
+
+/// The text as a browser text field holds it, which knows only `\n`.
+pub fn text_for_editor(disk_text: &str) -> String { disk_text.replace("\r\n", "\n") }
+
+/// The text as it is written to the file, with the line ends the file had.
+pub fn text_for_disk(editor_text: &str, crlf: bool) -> String {
+    if crlf {
+        editor_text.replace('\n', "\r\n")
+    } else {
+        editor_text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
+        save_enabled, save_still_current, select_after_load, text_for_disk, text_for_editor, update_saved_file,
+        CheckState, EditAction, ErrorPosition, SaveApply,
+    };
+    use shared::model::{MappingFileDto, MappingFileErrorDto};
+
+    fn dto(error: &str, file: Option<&str>, line: Option<usize>, column: Option<usize>) -> MappingFileErrorDto {
+        MappingFileErrorDto { error: error.to_string(), file: file.map(str::to_string), line, column, hash: None }
+    }
+
+    #[test]
+    fn yaml_error_position_points_into_the_file() {
+        let error = dto("mapping: did not find expected key at line 3 column 5", Some("a.yml"), Some(3), Some(5));
+        assert_eq!(error_position(&error), Some(ErrorPosition::File { line: 3, column: 5 }));
+        assert_eq!(marked_line(&error, "a.yml"), Some(3));
+        assert_eq!(focus_position(&error, "a.yml"), Some((3, 5)));
+    }
+
+    #[test]
+    fn script_error_position_points_into_the_script_and_marks_no_file_line() {
+        let error = dto(" --> 1:8\n  |\n1 | @Name =\n  |        ^---", Some("a.yml"), Some(1), Some(8));
+        assert_eq!(error_position(&error), Some(ErrorPosition::Script { line: 1, column: 8 }));
+        assert_eq!(marked_line(&error, "a.yml"), None);
+        assert_eq!(focus_position(&error, "a.yml"), None);
+    }
+
+    #[test]
+    fn error_without_line_or_column_has_no_position() {
+        let error = dto("mapping 'x' is used by target(s) tv and was removed", Some("a.yml"), None, None);
+        assert_eq!(error_position(&error), None);
+        assert_eq!(marked_line(&error, "a.yml"), None);
+        let no_column = dto("broken", Some("a.yml"), Some(2), None);
+        assert_eq!(error_position(&no_column), None);
+    }
+
+    #[test]
+    fn error_in_another_file_marks_no_line_in_the_edited_file() {
+        let error = dto("bad yaml", Some("b.yml"), Some(4), Some(2));
+        assert_eq!(error_position(&error), Some(ErrorPosition::File { line: 4, column: 2 }));
+        assert_eq!(marked_line(&error, "a.yml"), None);
+        assert_eq!(focus_position(&error, "a.yml"), None);
+        assert_eq!(marked_line(&error, "b.yml"), Some(4));
+    }
+
+    #[test]
+    fn answer_is_current_only_for_the_newest_request_of_the_shown_text() {
+        assert!(is_current_answer(7, 7, "a.yml", "a.yml", "text", "text"));
+        assert!(!is_current_answer(6, 7, "a.yml", "a.yml", "text", "text"));
+        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "older", "newer"));
+        assert!(!is_current_answer(7, 7, "a.yml", "b.yml", "text", "text"));
+        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "text", "text "));
+    }
+
+    #[test]
+    fn only_a_running_failed_or_conflicting_check_blocks_save() {
+        let invalid = CheckState::Invalid(dto("bad", None, None, None));
+        let conflict = CheckState::Conflict(dto("changed", None, None, None));
+        for check in [CheckState::Checking, invalid, conflict] {
+            assert!(check.blocks_save());
+            assert!(!save_enabled(true, true, &check, false));
+        }
+        // Idle covers a failed check request; the server validates on save anyway.
+        assert!(!CheckState::Idle.blocks_save());
+        assert!(!CheckState::Valid.blocks_save());
+        assert!(save_enabled(true, true, &CheckState::Valid, false));
+        assert!(save_enabled(true, true, &CheckState::Idle, false));
+        assert!(!save_enabled(false, true, &CheckState::Valid, false));
+        assert!(!save_enabled(true, false, &CheckState::Valid, false));
+        assert!(!save_enabled(true, true, &CheckState::Valid, true));
+    }
+
+    #[test]
+    fn an_edit_back_to_the_saved_text_needs_no_check() {
+        assert_eq!(edit_action("same", "same"), EditAction::ValidWithoutCheck);
+        assert_eq!(edit_action("changed", "same"), EditAction::ScheduleCheck);
+        assert_eq!(edit_action("", ""), EditAction::ValidWithoutCheck);
+        assert_eq!(edit_action("same\n", "same"), EditAction::ScheduleCheck);
+    }
+
+    #[test]
+    fn a_save_keeps_text_typed_while_the_request_ran() {
+        assert_eq!(
+            apply_save("sent", "sent", "h1".to_string()),
+            SaveApply { saved_text: "sent".to_string(), saved_hash: "h1".to_string(), edited_since: false }
+        );
+        assert_eq!(
+            apply_save("sent plus more", "sent", "h1".to_string()),
+            SaveApply { saved_text: "sent".to_string(), saved_hash: "h1".to_string(), edited_since: true }
+        );
+    }
+
+    #[test]
+    fn a_save_answer_counts_only_for_the_sent_file_and_text() {
+        assert!(save_still_current("a.yml", "text", "a.yml", "text"));
+        assert!(!save_still_current("a.yml", "newer", "a.yml", "text"));
+        assert!(!save_still_current("b.yml", "text", "a.yml", "text"));
+    }
+
+    #[test]
+    fn saving_updates_only_the_saved_file_in_the_list() {
+        let mut files = vec![
+            MappingFileDto {
+                name: "a.yml".to_string(),
+                text: "old a".to_string(),
+                hash: "ha".to_string(),
+                mapping_ids: vec![],
+            },
+            MappingFileDto {
+                name: "b.yml".to_string(),
+                text: "old b".to_string(),
+                hash: "hb".to_string(),
+                mapping_ids: vec![],
+            },
+        ];
+        assert!(update_saved_file(&mut files, "b.yml", "new b", "hb2"));
+        assert_eq!(files[0].text, "old a");
+        assert_eq!(files[0].hash, "ha");
+        assert_eq!(files[1].text, "new b");
+        assert_eq!(files[1].hash, "hb2");
+        assert!(!update_saved_file(&mut files, "gone.yml", "x", "hx"));
+    }
+
+    #[test]
+    fn the_next_sequence_number_wraps_around() {
+        assert_eq!(next_seq(41), 42);
+        assert_eq!(next_seq(u64::MAX), 0);
+    }
+
+    #[test]
+    fn dirty_is_exact_text_difference() {
+        assert!(!is_dirty("a\nb", "a\nb"));
+        assert!(is_dirty("a\nb\n", "a\nb"));
+        assert!(is_dirty("", "x"));
+        assert!(!is_dirty("", ""));
+    }
+
+    #[test]
+    fn after_load_the_current_file_wins_when_it_still_exists() {
+        let names = ["a.yml", "b.yml"];
+        assert_eq!(select_after_load(&names, Some("b.yml")), Some("b.yml"));
+        assert_eq!(select_after_load(&names, Some("gone.yml")), Some("a.yml"));
+        assert_eq!(select_after_load(&names, None), Some("a.yml"));
+        assert_eq!(select_after_load(&[], Some("a.yml")), None);
+        assert_eq!(select_after_load(&[], None), None);
+    }
+
+    #[test]
+    fn line_ends_of_the_file_survive_the_editor() {
+        for (disk, crlf) in [("a:\r\n  b\r\n", true), ("a:\n  b\n", false), ("a", false)] {
+            let editor = text_for_editor(disk);
+            assert!(!editor.contains('\r'));
+            assert_eq!(text_for_disk(&editor, crlf), disk);
+        }
+    }
+}

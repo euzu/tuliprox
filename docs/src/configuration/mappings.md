@@ -1,0 +1,54 @@
+# Mappings in the Web UI
+
+**Settings > Mappings** edits the mapping files behind `mapping_path` as raw YAML text: one `mapping.yml`, or
+every `*.yml` file of a mappings directory in alphanumeric (merge) order. The file list shows each file with the
+mapping ids it defines; a dot marks the file with unsaved changes. On narrow screens the list sits above the
+text. Creating, renaming, deleting, or splitting files is not part of this page - manage the file set on disk.
+
+```yaml
+# config.yml
+mapping_path: ./config/mappings.d
+```
+
+When no mapping file is found, the page shows this hint instead of an editor.
+
+## Access
+
+The page needs the **config read** permission (`config.read`). Editing, the background check, and saving need
+**config write** (`config.write`). Without it the text is read-only, no check runs, and there is no Save button.
+
+## Editing and checking
+
+The editor is a plain text field with line numbers. Tab inserts two spaces; Escape followed by Tab leaves the
+field. About 800 ms after the last keystroke, the text goes to the check endpoint
+(`POST /api/v1/config/mapping-files/check`), which validates the **complete mapping set** with the edited text
+in place of its file - the same checks a save runs, without writing anything. Answers to older texts are
+ignored. Save stays disabled while a check is running, after a failed check, and while the file changed
+elsewhere. If the check request itself fails (network or server error), Save is available again right away;
+the server validates the text on save anyway. A text edited back to the saved text needs no check.
+
+A failed check shows the server message with its line breaks kept, plus line and column when the server sends
+them. For a YAML error, the gutter marks the file line and the **Go to line** button next to the message moves
+the cursor there. For a mapper script error, line and column point into the
+**script**, not into the file - the message says "in the script" and no file line is marked. An error in
+another file of the set names that file.
+
+Switching to another file, reloading, and reloading the browser page ask first while changes are unsaved.
+Leaving the page through the sidebar keeps the draft.
+
+## Saving
+
+Save writes the file hash-checked (`PUT /api/v1/config/mapping-files/{name}`). If the file changed on disk
+since it was read (409), a dialog asks whether to load the version from disk - the own text is lost - or to
+keep editing; saving stays rejected until the reload. The page never overwrites silently. A successful save
+confirms with a toast, keeps the new hash for the next save, and reloads the mappings like a hand edit of the
+file.
+
+Windows line ends of a file are kept.
+
+When the mapping files change elsewhere (another tab, a save through the API, a hand edit), the page reloads
+the list if nothing is unsaved. With unsaved text it only shows a hint; the reload button there discards the
+draft.
+
+See [mapping.yml (Mapper DSL & Logic)](./mapping-dsl.md) for the file format and the
+[REST API cookbook](../rest-api-cookbook.md#configuration) for the mapping-file endpoints.

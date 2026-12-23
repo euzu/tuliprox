@@ -34,6 +34,7 @@ mod language_picker;
 mod loading_indicator;
 mod loading_screen;
 mod login;
+pub mod mappings;
 mod menu_item;
 mod metadata_queue;
 mod music;
