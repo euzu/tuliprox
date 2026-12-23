@@ -37,14 +37,18 @@ body[data-theme="banana-yellow"] {
 
   --theme-text: #4a3f1f;
   --theme-text-menu: #66562f;
-  --theme-text-card: #867549;
-  --theme-text-muted: #97865b;
-  --theme-text-soft: #a99a69;
+  --theme-text-card: #7f6f44;
+  --theme-text-muted: #7d6e47;
+  --theme-text-soft: #7b6e45;
   --theme-text-disabled: #b0a97b;
 
   --theme-text-header: #7c5f36;
-  --theme-text-label: #9b7b4f;
+  --theme-text-label: #866b43;
 
+  --theme-primary: #d5ab20;
+  --theme-primary-text: #2e2718;
+  --theme-primary-menu-hover: #6d5230;
+  --theme-primary-tool-hover: #6d5230;
   --theme-primary-hover-strong: #6d5230;
   --theme-primary-tab-border: #a78456;
   --theme-primary-spinner: #d5ab20;
@@ -83,23 +87,23 @@ body[data-theme="banana-yellow"] {
   --theme-menu-icon-main-config: #ba82b2;
   --theme-menu-icon-status: #759851;
 
-  --theme-code-identifier: #5a7ca5;
+  --theme-code-identifier: #5a7ba2;
   --theme-code-var-access: #3f6b3e;
-  --theme-code-field: #b88746;
-  --theme-code-property: #d5ab20;
-  --theme-code-literal: #759851;
-  --theme-code-num: #ba82b2;
-  --theme-code-builtin: #d09126;
+  --theme-code-field: #97713a;
+  --theme-code-property: #907520;
+  --theme-code-literal: #6a8144;
+  --theme-code-num: #966d83;
+  --theme-code-builtin: #9a7023;
   --theme-code-reserved: #a3483d;
-  --theme-code-regex: #8f82b0;
-  --theme-code-enum: #e08b47;
-  --theme-code-range: #58aaa2;
+  --theme-code-regex: #807390;
+  --theme-code-enum: #a46d37;
+  --theme-code-range: #538170;
   --theme-code-op: #a3483d;
   --theme-code-compare-text: #4a3f1f;
   --theme-code-bracket-1: #5a7ca5;
   --theme-code-bracket-2: #ba82b2;
   --theme-code-bracket-3: #b88746;
-  --theme-code-any-match: #d16a55;
+  --theme-code-any-match: #b6614a;
 
   --theme-epg-program-surface: #fff9f0;
   --theme-epg-program-active-surface: #f0e7db;

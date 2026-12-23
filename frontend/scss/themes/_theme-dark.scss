@@ -45,6 +45,10 @@ body[data-theme="dark"] {
   --theme-text-header: #93c5fd;
   --theme-text-label: #8ec5ff;
 
+  --theme-primary: rgba(96, 165, 250, 0.4);
+  --theme-primary-text: #ffffff;
+  --theme-primary-menu-hover: rgba(37, 99, 235, 0.3);
+  --theme-primary-tool-hover: #2563eb88;
   --theme-primary-hover-strong: rgba(59, 130, 246, 0.9);
   --theme-primary-tab-border: #4f8ffb;
   --theme-primary-spinner: #3b82f6;
@@ -86,7 +90,7 @@ body[data-theme="dark"] {
   --theme-code-identifier: #569cd6;
   --theme-code-var-access: #9cdcfe;
   --theme-code-field: #bb8953;
-  --theme-code-property: #9a652f;
+  --theme-code-property: #9f6d3b;
   --theme-code-literal: #65a181;
   --theme-code-num: #6796ba;
   --theme-code-builtin: #fac46c;

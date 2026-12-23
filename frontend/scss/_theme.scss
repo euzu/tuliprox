@@ -128,10 +128,6 @@ body {
   --theme-contrast-inverse: #ffffff;
 
   // Tones made from the base colours of the theme. A theme sets one of these only when the mix does not fit.
-  --theme-primary: light-dark(
-    color-mix(in srgb, var(--theme-primary-spinner) 30%, transparent),
-    color-mix(in srgb, var(--theme-primary-spinner) 36%, transparent)
-  );
   --theme-primary-soft: light-dark(
     color-mix(in srgb, var(--theme-primary-spinner) 12%, transparent),
     color-mix(in srgb, var(--theme-primary-spinner) 18%, transparent)
@@ -148,14 +144,6 @@ body {
   --theme-primary-border: light-dark(
     color-mix(in srgb, var(--theme-primary-spinner) 70%, transparent),
     color-mix(in srgb, var(--theme-primary-spinner) 80%, transparent)
-  );
-  --theme-primary-menu-hover: light-dark(
-    color-mix(in srgb, var(--theme-primary-spinner) 24%, transparent),
-    color-mix(in srgb, var(--theme-primary-spinner) 30%, transparent)
-  );
-  --theme-primary-tool-hover: light-dark(
-    color-mix(in srgb, var(--theme-primary-spinner) 40%, transparent),
-    color-mix(in srgb, var(--theme-primary-spinner) 50%, transparent)
   );
   --theme-primary-tab-hover: light-dark(
     color-mix(in srgb, var(--theme-primary-spinner) 22%, transparent),
@@ -491,13 +479,13 @@ body {
   --text-button-hover-color: var(--theme-text);
   --text-button-hover-background-color: var(--theme-primary-hover);
   --text-button-primary-background-color: var(--theme-primary);
-  --text-button-primary-color: var(--theme-contrast-inverse);
+  --text-button-primary-color: var(--theme-primary-text);
   --text-button-primary-hover-background-color: var(--theme-primary-hover-strong);
   --text-button-primary-hover-color: var(--theme-contrast-inverse);
   --text-button-secondary-background-color: var(--theme-secondary-soft);
-  --text-button-secondary-color: color-mix(in srgb, var(--theme-danger) 72%, var(--theme-contrast-inverse));
+  --text-button-secondary-color: color-mix(in srgb, var(--theme-danger-strong) 62%, var(--theme-text));
   --text-button-secondary-hover-background-color: var(--theme-secondary-hover);
-  --text-button-secondary-hover-color: color-mix(in srgb, var(--theme-danger-strong) 74%, var(--theme-contrast-inverse));
+  --text-button-secondary-hover-color: color-mix(in srgb, var(--theme-danger-strong) 40%, var(--theme-text));
   --text-button-tertiary-background-color: var(--theme-accent-soft);
   --text-button-tertiary-color: var(--theme-accent-text);
   --text-button-tertiary-hover-background-color: var(--theme-accent-soft-hover);
@@ -576,10 +564,10 @@ body {
   --success-background-color: var(--theme-success-soft);
   --error-color: var(--theme-danger);
   --error-background-color: color-mix(in srgb, var(--theme-danger-strong) 18%, transparent);
-  --output-xtream-color: var(--theme-info);
-  --output-m3u-color: var(--theme-success-strong);
+  --output-xtream-color: var(--theme-chip-container-text);
+  --output-m3u-color: var(--theme-chip-video-text);
   --output-hdhomerun-color: var(--theme-quaternary);
-  --output-strm-color: var(--theme-emphasis);
+  --output-strm-color: var(--theme-chip-resolution-text);
   --tag-video-border-color: var(--theme-info);
   --tag-series-background-color: var(--theme-status-series-surface);
   --tag-series-border-color: var(--theme-quaternary);
@@ -594,11 +582,11 @@ body {
   --playlist-stats-epg-color: var(--theme-success);
   --playlist-stats-catchup-color: var(--theme-text-muted);
   --playlist-stats-track-color: var(--theme-border-table);
-  --playlist-stats-link-color: var(--theme-info);
-  --playlist-stats-warn-color: var(--theme-warning);
-  --playlist-stats-ok-color: var(--theme-success);
+  --playlist-stats-link-color: var(--theme-chip-container-text);
+  --playlist-stats-warn-color: var(--theme-status-tag-expired-text);
+  --playlist-stats-ok-color: var(--theme-status-tag-active-text);
   --playlist-stats-ok-surface: var(--theme-success-soft);
-  --playlist-stats-error-color: var(--theme-danger);
+  --playlist-stats-error-color: var(--theme-status-tag-banned-text);
   --playlist-stats-error-surface: color-mix(in srgb, var(--theme-danger-strong) 18%, transparent);
 
   --metadata-queue-pending-color: var(--cluster-vod-color);
