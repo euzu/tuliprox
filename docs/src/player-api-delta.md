@@ -87,8 +87,8 @@ Cache-Control: private, no-cache
 
 ### Something changed
 
-The request is the same. `Delta-Base` repeats the tag the changes start from. It only matters for a client that sends
-several tags.
+The request is the same. `Delta-Base` repeats the tag the changes start from. A client applies the changes only
+when this is still the tag it has stored, see the rules below.
 
 ```http
 HTTP/1.1 226 IM Used
@@ -137,8 +137,8 @@ A client needs no special handling for this. `200` always means: replace everyth
 
 ## Rules for clients
 
-1. **The tag is opaque.** Store it and send it back unchanged, including `W/` and the quotes. Do not build, shorten or
-   compare tags, and do not read a time from them. The clock of the device never matters.
+1. **The tag is opaque.** Store it and send it back unchanged, including `W/` and the quotes. Do not build or shorten
+   tags, and do not read a time from them. The only comparison is "equal or not". The clock of the device never matters.
 2. **One tag per list.** A tag belongs to one server, user, password, action and `category_id`. Do not use it for
    another list.
 3. **Store items and tag together,** in one database transaction. After a crash the stored tag must still fit the
@@ -150,7 +150,10 @@ A client needs no special handling for this. `200` always means: replace everyth
 6. **Applying a delta twice must not hurt.** The server may send an item again that did not change.
 7. **`200` replaces the whole list,** also when you asked for a delta. Never merge it into the old items.
 8. **Ignore unknown fields** in the answer and in the items.
-9. **Do not trust `Content-Type` alone.** `200` and `226` are both JSON. A `200` is an array, a `226` is an object.
+9. **Check `Delta-Base` before you apply a delta.** When two requests for the same list run at once, the slower answer
+   may start from a tag that is no longer stored. Compare inside the transaction, drop the answer when the tags differ,
+   and ask again.
+10. **Do not trust `Content-Type` alone.** `200` and `226` are both JSON. A `200` is an array, a `226` is an object.
 
 ## The whole cycle in pseudo code
 
@@ -169,6 +172,8 @@ function sync(list):
     if answer.status == 226 and answer.header("IM") contains "item-delta":
         delta = json(answer.body)
         db.transaction:
+            if db.tag(list) != answer.header("Delta-Base"):
+                return                                 # another sync was faster, ask again later
             for item in delta.changed:
                 db.put(list, id_of(item), item)        # a known item keeps its place
             for id in delta.removed:
