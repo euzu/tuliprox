@@ -170,13 +170,13 @@ fn concat_args(args: &[EvalResult]) -> Vec<Cow<'_, str>> {
 
 fn title_case_args(text: &EvalResult, acronyms: &[&str]) -> EvalResult {
     match text {
-        Value(_) | Number(_) | Named(_) => Value(
+        Value(_) | Number(_) | Named(_) => limit_text(Value(
             concat_args(std::slice::from_ref(text))
                 .iter()
                 .map(|s| s.title_case_with_acronyms(acronyms))
                 .collect::<Vec<_>>()
                 .join(" "),
-        ),
+        )),
         Undefined | AnyValue | Failure(_) => Undefined,
     }
 }
@@ -246,12 +246,11 @@ fn pad_values(args: &[EvalResult]) -> EvalResult {
     if width <= text.len() {
         return Value(text);
     }
-    if width > MAX_TEXT_LEN {
-        return text_too_long();
-    }
-
     let fill_str = fill.chars().next().unwrap_or(' ').to_string();
     let count = width - text.len();
+    if count.saturating_mul(fill_str.len()).saturating_add(text.len()) > MAX_TEXT_LEN {
+        return text_too_long();
+    }
     match args.get(3).and_then(pad_text_value).as_deref() {
         Some("^") => {
             let left = count / 2;
@@ -296,6 +295,9 @@ fn format_values(args: &[EvalResult]) -> EvalResult {
             match arguments.next().and_then(format_arg) {
                 Some(argument) => formatted.push_str(&argument),
                 None => formatted.push_str("{}"),
+            }
+            if formatted.len() > MAX_TEXT_LEN {
+                return text_too_long();
             }
         } else {
             formatted.push(ch);

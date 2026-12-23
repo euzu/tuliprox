@@ -1192,6 +1192,13 @@ fn script_functions_never_build_huge_texts() {
     assert_eq!(name_after(&shouted).as_ref(), "kept");
     let replaced = format!("a = \"xxxxxxxx\"\n{}@Name = a", "a = replace(a, \"x\", a)\n".repeat(6));
     assert_eq!(name_after(&replaced).as_ref(), "kept");
+
+    let formatted =
+        format!("a = pad(\"x\", 1048576, \"x\")\n@Name = format(\"{}\"{})", "{}".repeat(3), ", a".repeat(3));
+    assert_eq!(name_after(&formatted).as_ref(), "kept");
+    // The fill character and the changed case may need more bytes than the text they replace.
+    assert_eq!(name_after("@Name = pad(\"\", 600000, \"\u{e9}\")").as_ref(), "kept");
+    assert_eq!(name_after("a = pad(\"\", 500000, \"\u{130}\")\n@Name = title_case(a)").as_ref(), "kept");
 }
 
 /// The `.pest` file is the documentation copy of the `#[grammar_inline = ...]` block in `parser.rs`.
