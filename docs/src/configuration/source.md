@@ -756,6 +756,9 @@ to add the link, remove the connection to drop it. Renaming a source updates the
 them. The EPG list of an input offers the named sources too, and **Use for several inputs** turns a source with an own URL
 into a named one.
 
+A scheduled refresh of the named guides is covered under [Schedules](./config.md#4-schedules-schedules)
+(`type: EpgUpdate`).
+
 #### Shared EPG downloads
 
 Within one playlist update, Tuliprox downloads each EPG source only once when several inputs use the same URL, source

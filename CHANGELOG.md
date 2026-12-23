@@ -13,6 +13,10 @@
   name; priority and logo override stay with each input. The Source Editor shows it as an EPG block that is connected to
   the inputs. Existing sources with an own URL keep working. See
   [Named EPG sources](docs/src/configuration/source.md#named-epg-sources-epg_sources).
+- **Scheduled EPG updates.** A schedule with `type: EpgUpdate` downloads the named EPG guides (or all of them) on its
+  cron and assigns them from the stored playlists, without asking a provider for a playlist. See
+  [Schedules](docs/src/configuration/config.md#4-schedules-schedules). In the schedule form a single target or guide
+  can now be picked directly while "All" is selected.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
   its last download. With `A-IM: item-delta` and the tag in `If-None-Match` the server answers `226 IM Used` with only
   the added, changed and removed items and the new order, `304` when nothing changed, or the full list when a delta makes

@@ -890,7 +890,8 @@
       "TARGETS": "List of target playlists to update during a scheduled PlaylistUpdate task.",
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Installiertes Plugin, dem der geplante Task gehört.",
-      "PLUGIN_TASK": "Im Manifest des ausgewählten Plugins definierter Task für den Zeitplan."
+      "PLUGIN_TASK": "Im Manifest des ausgewählten Plugins definierter Task für den Zeitplan.",
+      "EPG_SOURCES": "Benannte EPG-Quellen (`epg_sources` in source.yml), die planmäßig heruntergeladen werden. Ohne Auswahl werden alle EPG-Quellen heruntergeladen, auch Quellen mit eigener URL in einer Eingabe. Mit Auswahl werden nur die benannten Quellen heruntergeladen."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -1383,6 +1384,7 @@
     "HLS_STARTUP_MODE_PROGRESSIVE": "Progressive",
     "HLS_STARTUP_MODE_OPTIMISTIC": "Optimistic",
     "ALL_TARGETS": "All targets",
+    "ALL_EPG_SOURCES": "Alle EPG-Quellen",
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "Accept Insecure SSL Certificates",
     "ACTIVE": "Active",
     "ACTIVE_PROVIDER_CONNECTIONS": "Active provider connections",
@@ -1582,6 +1584,8 @@
     "EPG_REQUEST_TIMESHIFT": "Epg Request Timeshift",
     "EPG_SMART_MATCH": "EPG Smart Match",
     "EPG_SOURCES": "EPG Sources",
+    "EPG_SOURCES_EMPTY_HINT": "Keine benannten EPG-Quellen konfiguriert. Quellen mit eigener URL werden alle aktualisiert.",
+    "EPG_UPDATE": "EPG-Aktualisierung",
     "EPG_SOURCE_URL": "EPG Source URL",
     "EPG_SOURCE": "EPG-Quelle",
     "EPG_SOURCE_OWN_URL": "Eigene URL",

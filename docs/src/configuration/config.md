@@ -762,13 +762,19 @@ schedules:
   # Every day at 04:00:00 (IMDb ratings index refresh)
   - schedule: "0 0 4 * * * *"
     type: ImdbRatingsUpdate
+
+  # Every day at 05:00:00 (EPG update for the named guide)
+  - schedule: "0 0 5 * * * *"
+    type: EpgUpdate
+    epg_sources: [ "guide" ]
 ```
 
-| Parameter  | Type   | Default          | Description                                                                                                                        |
-| :--------- | :----- | :--------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule` | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                     |
-| `type`     | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                          |
-| `targets`  | List   | -                | *(Optional, only for PlaylistUpdate)* List of target names to restrict the update to. If omitted, all enabled targets are updated. |
+| Parameter     | Type   | Default          | Description                                                                                                                                                                   |
+| :------------ | :----- | :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule`    | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                                                                |
+| `type`        | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                                                                     |
+| `targets`     | List   | -                | *(Optional, only for PlaylistUpdate and EpgUpdate)* List of target names to restrict the task to. If omitted, all enabled targets are used.                                   |
+| `epg_sources` | List   | -                | *(Optional, only for EpgUpdate)* Names from [`epg_sources`](source.md#named-epg-sources-epg_sources) in `source.yml` to download. If omitted, all EPG sources are downloaded. |
 
 ### Task Types
 
@@ -776,6 +782,13 @@ schedules:
   It downloads provider data, applies filters/maps, and updates the local databases.
   Each fire queues a job in the [playlist update queue](./jobs.md); a fire while the
   schedule's previous job is still waiting is merged into it.
+* **`EpgUpdate`**: Downloads EPG guides and assigns them to the targets whose inputs use them.
+  It reads the stored playlists from disk and never asks a provider for a playlist.
+  `epg_sources` restricts the download to the named guides; without it every EPG source is
+  downloaded, including sources with an own URL. The `targets` list narrows the run to those
+  targets, like with `PlaylistUpdate`. A scheduled download runs even when `cache_duration`
+  would still reuse the stored guide, and a failed download keeps the last guide. The aliases
+  `epg_update` and `epg` are accepted.
 * **`LibraryScan`**: Initiates a scan of the local media library.
   *Note: This requires the `library` configuration to be enabled.*
 * **`GeoIpUpdate`**: Downloads the latest MaxMind/Geo-IP database and rebuilds
