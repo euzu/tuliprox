@@ -72,8 +72,64 @@
           "label": "olympics-womens-ice-hockey — Women's Ice Hockey - Olympics (hockey)"
         },
         {
+          "value": "echl",
+          "label": "echl — East Coast Hockey League (hockey)"
+        },
+        {
+          "value": "ushl",
+          "label": "ushl — United States Hockey League (hockey)"
+        },
+        {
+          "value": "ojhl",
+          "label": "ojhl — Ontario Junior Hockey League (hockey)"
+        },
+        {
+          "value": "bchl",
+          "label": "bchl — British Columbia Hockey League (hockey)"
+        },
+        {
+          "value": "sjhl",
+          "label": "sjhl — Saskatchewan Junior Hockey League (hockey)"
+        },
+        {
+          "value": "ajhl",
+          "label": "ajhl — Alberta Junior Hockey League (hockey)"
+        },
+        {
+          "value": "mjhl",
+          "label": "mjhl — Manitoba Junior Hockey League (hockey)"
+        },
+        {
+          "value": "mhl",
+          "label": "mhl — Maritime Junior Hockey League (hockey)"
+        },
+        {
+          "value": "gohl",
+          "label": "gohl — Greater Ontario Hockey League (hockey)"
+        },
+        {
           "value": "mlb",
           "label": "mlb — Major League Baseball (baseball)"
+        },
+        {
+          "value": "milb-aaa",
+          "label": "milb-aaa — Triple-A (baseball)"
+        },
+        {
+          "value": "milb-aa",
+          "label": "milb-aa — Double-A (baseball)"
+        },
+        {
+          "value": "milb-high-a",
+          "label": "milb-high-a — High-A (baseball)"
+        },
+        {
+          "value": "milb-a",
+          "label": "milb-a — Single-A (baseball)"
+        },
+        {
+          "value": "rookie",
+          "label": "rookie — Rookie (baseball)"
         },
         {
           "value": "college-baseball",
@@ -444,6 +500,10 @@
           "label": "nrl — National Rugby League (rugby)"
         },
         {
+          "value": "afl",
+          "label": "afl — Australian Football League (australian-football)"
+        },
+        {
           "value": "super-league",
           "label": "super-league - Super League (rugby)"
         },
@@ -462,6 +522,18 @@
         {
           "value": "indycar",
           "label": "indycar — IndyCar Series (racing)"
+        },
+        {
+          "value": "nascar-cup",
+          "label": "nascar-cup — NASCAR Cup Series (racing)"
+        },
+        {
+          "value": "nascar-xfinity",
+          "label": "nascar-xfinity — NASCAR O'Reilly Auto Parts Series (racing)"
+        },
+        {
+          "value": "nascar-truck",
+          "label": "nascar-truck — NASCAR Craftsman Truck Series (racing)"
         },
         {
           "value": "atp",
@@ -1063,6 +1135,34 @@
       "description": "settings.thesportsdb_api_key.description",
       "format": "password",
       "writeOnly": true
+    },
+    "mlbstats_base_url": {
+      "type": "string",
+      "title": "settings.mlbstats_base_url.title",
+      "description": "settings.mlbstats_base_url.description",
+      "default": "https://statsapi.mlb.com/api/v1",
+      "format": "uri"
+    },
+    "hockeytech_base_url": {
+      "type": "string",
+      "title": "settings.hockeytech_base_url.title",
+      "description": "settings.hockeytech_base_url.description",
+      "default": "https://lscluster.hockeytech.com/feed",
+      "format": "uri"
+    },
+    "nascar_base_url": {
+      "type": "string",
+      "title": "settings.nascar_base_url.title",
+      "description": "settings.nascar_base_url.description",
+      "default": "https://cf.nascar.com/cacher",
+      "format": "uri"
+    },
+    "squiggle_base_url": {
+      "type": "string",
+      "title": "settings.squiggle_base_url.title",
+      "description": "settings.squiggle_base_url.description",
+      "default": "https://api.squiggle.com.au",
+      "format": "uri"
     },
     "sources": {
       "type": "array",

@@ -10,6 +10,11 @@ changes can be reviewed with `git diff <commit>..<new>` in a Teamarr checkout an
 | Commit | `5bf63b47edcffe0d0b9fa7cafffbacbac23ce59d` |
 | Commit date | 2026-11-24 |
 
+Provider modules ported from this revision: `teamarr/providers/mlbstats`,
+`teamarr/providers/hockeytech`, `teamarr/providers/nascar` and
+`teamarr/providers/squiggle`. The remaining modules are listed in the port map
+in `README.md`.
+
 ## Updating
 
 1. In a Teamarr checkout: `git fetch && git diff 5bf63b47edcffe0d0b9fa7cafffbacbac23ce59d..<new> -- teamarr/ tests/`.

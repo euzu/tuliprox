@@ -1,0 +1,9 @@
+{
+  "SiteKit": {
+    "Seasons": [
+      { "season_id": "78", "season_name": "2026-27 Regular Season", "playoff": "0" },
+      { "season_id": "79", "season_name": "2027 Kelly Cup Playoffs", "playoff": "1" },
+      { "season_id": "80", "season_name": "2026 Preseason", "playoff": "0" }
+    ]
+  }
+}

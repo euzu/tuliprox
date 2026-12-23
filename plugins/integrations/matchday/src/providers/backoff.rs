@@ -68,6 +68,22 @@ impl Gate {
     /// key, so a single 403 starts the wait).
     pub const THESPORTSDB: Self = Self { key: "thesportsdb:backoff", label: "thesportsdb", forbidden_streak_limit: 1 };
 
+    /// The wait shared by every MLB Stats API endpoint (one shared API host,
+    /// so a single 403 starts the wait).
+    pub const MLBSTATS: Self = Self { key: "mlbstats:backoff", label: "mlbstats", forbidden_streak_limit: 1 };
+
+    /// The wait shared by every HockeyTech endpoint (one shared feed host, so
+    /// a single 403 starts the wait).
+    pub const HOCKEYTECH: Self = Self { key: "hockeytech:backoff", label: "hockeytech", forbidden_streak_limit: 1 };
+
+    /// The wait shared by every NASCAR endpoint (one shared host, so a single
+    /// 403 starts the wait).
+    pub const NASCAR: Self = Self { key: "nascar:backoff", label: "nascar", forbidden_streak_limit: 1 };
+
+    /// The wait shared by every Squiggle endpoint (one shared API host, so a
+    /// single 403 starts the wait).
+    pub const SQUIGGLE: Self = Self { key: "squiggle:backoff", label: "squiggle", forbidden_streak_limit: 1 };
+
     /// A gate stored under `key` and named `label` in log messages.
     #[must_use]
     pub const fn new(key: &'static str, label: &'static str) -> Self {

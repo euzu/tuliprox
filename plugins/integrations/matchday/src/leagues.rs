@@ -84,10 +84,10 @@ mod tests {
     #[test]
     fn the_seed_holds_the_espn_leagues() {
         let all = all();
-        assert_eq!(all.len(), 114);
+        assert_eq!(all.len(), 132);
         assert!(all.iter().all(|league| !league.provider_league_id.is_empty()));
         assert_eq!(all.iter().filter(|league| league.sport == "soccer").count(), 51);
-        assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 7);
+        assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 10);
         assert_eq!(all.iter().filter(|league| league.is_espn()).count(), 109);
         assert_eq!(get("ger.3").map(|league| league.provider.as_str()), Some("openligadb"));
         assert_eq!(get("ger.w.1").map(|league| league.provider.as_str()), Some("openligadb"));
@@ -102,6 +102,30 @@ mod tests {
         assert_eq!(rfl.provider_league_id, "4589");
         assert_eq!(rfl.provider_league_name.as_deref(), Some("English RFL Championship"));
         assert_eq!(rfl.league_alias.as_deref(), Some("RFL Championship"));
+        // The keyless providers ported from the Python seed.
+        let echl = get("echl").expect("echl is in the seed");
+        assert_eq!(echl.provider, "hockeytech");
+        assert_eq!(echl.provider_league_id, "echl");
+        assert_eq!(echl.sport, "hockey");
+        assert_eq!(get("gohl").expect("gohl is in the seed").provider_league_id, "gojhl");
+        let afl = get("afl").expect("afl is in the seed");
+        assert_eq!(afl.provider, "squiggle");
+        assert_eq!(afl.sport, "australian-football");
+        assert_eq!(afl.gracenote_category.as_deref(), Some("AFL"));
+        let aaa = get("milb-aaa").expect("milb-aaa is in the seed");
+        assert_eq!(aaa.provider, "mlbstats");
+        assert_eq!(aaa.provider_league_id, "11");
+        assert_eq!(aaa.display_name, "Triple-A");
+        assert_eq!(get("rookie").expect("rookie is in the seed").provider_league_id, "16");
+        let cup = get("nascar-cup").expect("nascar-cup is in the seed");
+        assert_eq!(cup.provider, "nascar");
+        assert_eq!(cup.provider_league_id, "1");
+        assert_eq!(cup.display_name, "NASCAR Cup Series");
+        assert_eq!(cup.event_type, EventType::Event);
+        assert_eq!(get("nascar-truck").expect("nascar-truck is in the seed").provider_league_id, "3");
+        // Leagues only the excluded providers serve stay out of the table.
+        assert_eq!(get("ohl"), None);
+        assert_eq!(get("cbl"), None);
     }
 
     #[test]
@@ -132,6 +156,10 @@ mod tests {
         assert_eq!(route("f1-jolpica"), None);
         assert_eq!(route("super-league"), None);
         assert_eq!(route("rfl-championship"), None);
+        assert_eq!(route("echl"), None);
+        assert_eq!(route("afl"), None);
+        assert_eq!(route("milb-aaa"), None);
+        assert_eq!(route("nascar-cup"), None);
 
         let rows: Vec<League> = serde_json::from_str(
             r#"[

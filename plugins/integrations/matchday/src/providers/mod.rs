@@ -5,8 +5,12 @@
 
 pub mod backoff;
 pub mod espn;
+pub mod hockeytech;
 pub mod jolpica;
+pub mod mlbstats;
+pub mod nascar;
 pub mod openligadb;
+pub mod squiggle;
 pub mod thesportsdb;
 
 use crate::{
@@ -32,6 +36,16 @@ pub(crate) enum HttpError {
     Status(u16),
     Backoff { until: i64 },
     Decode(String),
+}
+
+/// Passes on an answer that carries the list at `pointer`. An answer without
+/// it is an error, so it never replaces cached data like an empty list would.
+pub(crate) fn with_list(payload: Value, pointer: &str) -> Result<Value, HttpError> {
+    if payload.pointer(pointer).is_some_and(Value::is_array) {
+        Ok(payload)
+    } else {
+        Err(HttpError::Decode(format!("the list `{pointer}` is missing")))
+    }
 }
 
 /// `GET url`, parsed as JSON, with bounded retry on transient failures and
@@ -193,6 +207,14 @@ pub enum ProviderKind {
     Jolpica,
     /// TheSportsDB JSON API.
     TheSportsDb,
+    /// MLB Stats API.
+    MlbStats,
+    /// HockeyTech feed API.
+    HockeyTech,
+    /// NASCAR schedule feed.
+    Nascar,
+    /// Squiggle AFL API.
+    Squiggle,
 }
 
 impl ProviderKind {
@@ -222,6 +244,18 @@ impl ProviderKind {
             }
             if provider.eq_ignore_ascii_case(thesportsdb::PROVIDER) {
                 return Some(Self::TheSportsDb);
+            }
+            if provider.eq_ignore_ascii_case(mlbstats::PROVIDER) {
+                return Some(Self::MlbStats);
+            }
+            if provider.eq_ignore_ascii_case(hockeytech::PROVIDER) {
+                return Some(Self::HockeyTech);
+            }
+            if provider.eq_ignore_ascii_case(nascar::PROVIDER) {
+                return Some(Self::Nascar);
+            }
+            if provider.eq_ignore_ascii_case(squiggle::PROVIDER) {
+                return Some(Self::Squiggle);
             }
             warn!("league `{code}` names unknown provider `{provider}`, skipping it");
             return None;
@@ -254,7 +288,11 @@ mod tests {
                 {"league_code": "f1-jolpica", "provider": "Jolpica", "provider_league_id": "f1"},
                 {"league_code": "super-league", "provider": "thesportsdb", "provider_league_id": "4415"},
                 {"league_code": "rfl-championship", "provider": "TheSportsDB", "provider_league_id": "4589"},
-                {"league_code": "bad.1", "provider": "hockeytech", "provider_league_id": "1"}
+                {"league_code": "milb-aaa", "provider": "mlbstats", "provider_league_id": "11"},
+                {"league_code": "echl", "provider": "HockeyTech", "provider_league_id": "echl"},
+                {"league_code": "nascar-cup", "provider": "nascar", "provider_league_id": "1"},
+                {"league_code": "afl", "provider": "Squiggle", "provider_league_id": "afl"},
+                {"league_code": "bad.1", "provider": "nosuchprovider", "provider_league_id": "1"}
             ]"#,
         )
         .expect("rows parse");
@@ -264,11 +302,21 @@ mod tests {
         assert_eq!(ProviderKind::of_in(&rows, "f1-jolpica"), Some(ProviderKind::Jolpica));
         assert_eq!(ProviderKind::of_in(&rows, "super-league"), Some(ProviderKind::TheSportsDb));
         assert_eq!(ProviderKind::of_in(&rows, "RFL-CHAMPIONSHIP"), Some(ProviderKind::TheSportsDb));
+        assert_eq!(ProviderKind::of_in(&rows, "milb-aaa"), Some(ProviderKind::MlbStats));
+        assert_eq!(ProviderKind::of_in(&rows, "ECHL"), Some(ProviderKind::HockeyTech));
+        assert_eq!(ProviderKind::of_in(&rows, "nascar-cup"), Some(ProviderKind::Nascar));
+        assert_eq!(ProviderKind::of_in(&rows, "afl"), Some(ProviderKind::Squiggle));
         assert_eq!(ProviderKind::of_in(&rows, "bad.1"), None);
         assert!(
-            mock::logs().iter().any(|entry| entry.message.contains("unknown provider `hockeytech`")),
+            mock::logs().iter().any(|entry| entry.message.contains("unknown provider `nosuchprovider`")),
             "an unrecognized provider string is logged"
         );
+        // The built-in rows of the new providers resolve to their modules.
+        assert_eq!(ProviderKind::of("echl"), Some(ProviderKind::HockeyTech));
+        assert_eq!(ProviderKind::of("milb-aaa"), Some(ProviderKind::MlbStats));
+        assert_eq!(ProviderKind::of("nascar-truck"), Some(ProviderKind::Nascar));
+        assert_eq!(ProviderKind::of("afl"), Some(ProviderKind::Squiggle));
+        assert_eq!(ProviderKind::of("mlb"), Some(ProviderKind::Espn), "ESPN keeps the leagues it serves");
     }
 
     #[test]

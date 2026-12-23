@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Matchday gains four keyless providers.** The matchday plugin now also reads Minor League Baseball from MLB Stats,
+  the ECHL, the USHL and Canadian junior hockey from HockeyTech, NASCAR race weekends with practice, qualifying and
+  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. The league codes are listed in the
+  README of the plugin.
+
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** shows the error of a mapping file at once.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
