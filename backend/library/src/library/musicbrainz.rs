@@ -103,10 +103,18 @@ pub struct AlbumLookup {
     pub cover_missing: bool,
 }
 
-/// All albums of the index by record key, with a lookup for those that miss
-/// something. Albums without a name or artist are left out.
+/// All albums of an index by record key, with a lookup for those that miss
+/// something.
+pub struct AlbumLookups {
+    by_key: BTreeMap<String, Option<AlbumLookup>>,
+    /// Without it an album may be missing here although it is in the library,
+    /// so its record and cover have to stay.
+    complete: bool,
+}
+
+/// Albums without a name or artist are left out.
 #[must_use]
-pub fn album_lookups(index: &MusicIndex) -> BTreeMap<String, Option<AlbumLookup>> {
+pub fn album_lookups(index: &MusicIndex) -> AlbumLookups {
     let mut lookups = BTreeMap::new();
     for album in index.albums() {
         let artist = index.artists()[album.album_artist_id].name.as_ref();
@@ -127,7 +135,7 @@ pub fn album_lookups(index: &MusicIndex) -> BTreeMap<String, Option<AlbumLookup>
             *slot = lookup;
         }
     }
-    lookups
+    AlbumLookups { by_key: lookups, complete: !index.is_partial() }
 }
 
 /// The first four digits of an ISO date, when they name a year.
@@ -218,7 +226,7 @@ impl MusicBrainzClient {
 
     fn check_cover_url(&self, url: &str) -> Result<(), DeezerError> {
         // Tests serve the covers from the base URL itself.
-        if url.starts_with(&self.cover_url) {
+        if url.strip_prefix(&self.cover_url).is_some_and(|path| path.starts_with('/')) {
             return Ok(());
         }
         let accepted = url::Url::parse(url).is_ok_and(|parsed| {
@@ -281,7 +289,7 @@ pub async fn run_musicbrainz_lookups(
     client: &MusicBrainzClient,
     dir: &Path,
     config: &MusicBrainzConfig,
-    albums: BTreeMap<String, Option<AlbumLookup>>,
+    albums: AlbumLookups,
     now_secs: i64,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> MusicBrainzRunSummary {
@@ -303,7 +311,7 @@ async fn look_up_albums(
     client: &MusicBrainzClient,
     dir: &Path,
     config: &MusicBrainzConfig,
-    albums: BTreeMap<String, Option<AlbumLookup>>,
+    albums: AlbumLookups,
     now_secs: i64,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
     summary: &mut MusicBrainzRunSummary,
@@ -313,7 +321,8 @@ async fn look_up_albums(
     let max_age = i64::from(config.cache_days.max(1)) * DAY_SECS;
     let tree_path = path.clone();
     let StaleRecords { lookups, gone } =
-        blocking(move || take_stale::<AlbumFacts, _>(&tree_path, albums, now_secs, max_age)).await?;
+        blocking(move || take_stale::<AlbumFacts, _>(&tree_path, albums.by_key, now_secs, max_age, albums.complete))
+            .await?;
     for key in gone {
         for extension in ["jpg", "png"] {
             // Most albums have no cover of ours, so a missing file is normal.
@@ -491,7 +500,13 @@ mod tests {
             Some(1994)
         );
 
-        let removed = index(&entries[1..], &MusicBrainzFacts::default());
+        let mut removed = index(&entries[1..], &MusicBrainzFacts::default());
+        removed.set_partial(true);
+        run(&server, dir.path(), &removed, later).await;
+        assert!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album").is_some(), "it may only be unreadable");
+        assert!(dir.path().join(file.as_ref()).exists());
+
+        removed.set_partial(false);
         run(&server, dir.path(), &removed, later).await;
         assert_eq!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album"), None);
         assert!(!dir.path().join(file.as_ref()).exists(), "the cover goes with its album");
