@@ -155,6 +155,17 @@ pub fn settings_fingerprint(settings: &Settings) -> String {
     crate::state::digest(&text)
 }
 
+/// A fingerprint of the configured feed badge terms alone, with the detection
+/// version. A change clears the successful match verdicts, which were scored
+/// against badges the old terms read differently.
+#[must_use]
+pub fn feed_terms_fingerprint(settings: &Settings) -> String {
+    let feed = settings.lifecycle();
+    let home_terms = serde_json::to_string(&feed.feed_separation.home_terms).unwrap_or_default();
+    let away_terms = serde_json::to_string(&feed.feed_separation.away_terms).unwrap_or_default();
+    crate::state::digest(&format!("feed{FEED_DETECTION_VERSION}|{home_terms}|{away_terms}"))
+}
+
 /// The team identity index of the events in hand: every cached team with the
 /// league it plays in, which lets the matcher veto impossible fixtures before
 /// string scoring. No separate team list is cached, so the event pool is the

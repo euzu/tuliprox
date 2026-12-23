@@ -155,6 +155,45 @@ fn apply_rewrite(
     )
 }
 
+/// Drops the provider catchup source (and any raw `catchup-source` attribute) from a live item.
+/// A signed input never publishes it; with a user name over 255 bytes the catchup token
+/// fails, so the attribute stays out instead of falling back to the provider source.
+fn clear_catchup_source(item: &mut M3uPlaylistItem) {
+    if let Some(StreamProperties::Live(live)) = &mut item.additional_properties {
+        if let Some(catchup) = &mut live.catchup {
+            catchup.source = None;
+            catchup.extra_attributes.retain(|attribute| !attribute.name.eq_ignore_ascii_case("catchup-source"));
+        }
+    }
+}
+
+/// The Flussonic live file for a rewritten stream URL: the native player mode of the
+/// catchup, or the plain time-shift marker when the item has no explicit catchup.
+fn flussonic_live_file_for(m3u_pli: &M3uPlaylistItem, catchup_switched_off: bool) -> Option<&'static str> {
+    m3u_pli
+        .additional_properties
+        .as_ref()
+        .and_then(|properties| match properties {
+            StreamProperties::Live(live) => live
+                .catchup
+                .as_ref()
+                .and_then(shared::model::CatchupProperties::native_flussonic_player_mode)
+                .map(flussonic_proxy_live_file),
+            _ => None,
+        })
+        .or_else(|| {
+            let has_no_explicit_catchup = m3u_pli.additional_properties.as_ref().is_none_or(|props| match props {
+                StreamProperties::Live(live) => {
+                    live.catchup.as_ref().is_none_or(shared::model::CatchupProperties::is_empty)
+                }
+                _ => true,
+            });
+            (!m3u_pli.time_shift.trim().is_empty() && has_no_explicit_catchup)
+                .then_some(flussonic_proxy_live_file("flussonic"))
+        })
+        .filter(|_| !catchup_switched_off)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_rewrite_with_signed(
     mut m3u_pli: M3uPlaylistItem,
@@ -176,6 +215,10 @@ fn apply_rewrite_with_signed(
     let signed_input = signed_inputs.contains(&m3u_pli.input_name);
     let should_rewrite_urls =
         signed_input || if is_redirect { flags.contains(M3uPlaylistIteratorFlags::MaskRedirectUrl) } else { true };
+
+    if signed_input && ctx.username.len() > 255 {
+        clear_catchup_source(&mut m3u_pli);
+    }
 
     let effective_source_url = resolve_effective_source_url(&m3u_pli, input_by_name);
     let catchup_switched_off =
@@ -205,28 +248,7 @@ fn apply_rewrite_with_signed(
     };
 
     if should_rewrite_urls {
-        let flussonic_live_file = m3u_pli
-            .additional_properties
-            .as_ref()
-            .and_then(|properties| match properties {
-                StreamProperties::Live(live) => live
-                    .catchup
-                    .as_ref()
-                    .and_then(shared::model::CatchupProperties::native_flussonic_player_mode)
-                    .map(flussonic_proxy_live_file),
-                _ => None,
-            })
-            .or_else(|| {
-                let has_no_explicit_catchup = m3u_pli.additional_properties.as_ref().is_none_or(|props| match props {
-                    StreamProperties::Live(live) => {
-                        live.catchup.as_ref().is_none_or(shared::model::CatchupProperties::is_empty)
-                    }
-                    _ => true,
-                });
-                (!m3u_pli.time_shift.trim().is_empty() && has_no_explicit_catchup)
-                    .then_some(flussonic_proxy_live_file("flussonic"))
-            })
-            .filter(|_| !catchup_switched_off);
+        let flussonic_live_file = flussonic_live_file_for(&m3u_pli, catchup_switched_off);
         let stream_url = flussonic_live_file.map_or_else(
             || {
                 build_rewritten_url(
@@ -1153,6 +1175,53 @@ mod tests {
             ProxyType::Reverse(None),
         );
         assert_eq!(rewritten.t_stream_url.as_ref(), "https://example.com/m3u-stream/user/pass/813294.m3u8");
+    }
+
+    #[test]
+    fn signed_input_with_overlong_username_leaves_the_provider_catchup_source_out() {
+        let mut item = m3u_item("http://provider/ch/index.m3u8");
+        item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            catchup: Some(CatchupProperties {
+                mode: Some("append".intern()),
+                source: Some("?utcstart=${timestamp}&offset=-${offset}".intern()),
+                ..CatchupProperties::default()
+            }),
+            ..LiveStreamProperties::default()
+        })));
+        let signed_inputs: HashSet<Arc<str>> = HashSet::from([Arc::from("example1")]);
+
+        let short_ctx = UrlRewriteContext { base_url: "https://example.com", username: "user", password: "pass" };
+        let rewritten = apply_rewrite_with_signed(
+            item.clone(),
+            &short_ctx,
+            1,
+            &[7u8; 16],
+            &HashMap::new(),
+            None,
+            M3uPlaylistIteratorFlagsSet::new(),
+            &signed_inputs,
+            ProxyType::Reverse(None),
+        );
+        assert!(rewritten.t_catchup_source.is_some(), "a short user name keeps the rewritten catchup source");
+
+        let long_username = "u".repeat(256);
+        let long_ctx =
+            UrlRewriteContext { base_url: "https://example.com", username: &long_username, password: "pass" };
+        let rewritten = apply_rewrite_with_signed(
+            item,
+            &long_ctx,
+            1,
+            &[7u8; 16],
+            &HashMap::new(),
+            None,
+            M3uPlaylistIteratorFlagsSet::new(),
+            &signed_inputs,
+            ProxyType::Reverse(None),
+        );
+        assert_eq!(rewritten.t_catchup_source, None, "the catchup token fails for an overlong user name");
+        let line = rewritten.to_m3u(None, true);
+        assert!(!line.contains("catchup-source"), "the provider source must stay out: {line}");
+        assert!(!line.contains("utcstart"), "the provider source must stay out: {line}");
     }
 
     #[test]

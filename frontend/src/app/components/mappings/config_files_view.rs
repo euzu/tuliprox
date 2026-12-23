@@ -4,11 +4,11 @@
 
 use super::{
     logic::{
-        apply_save, draft_survives_load, edit_action, error_position, focus_position, is_current_answer,
-        is_current_test_run, is_dirty, mapping_ids_in_text, marked_line, next_seq, parse_test_limit,
+        apply_save, draft_replaced_on_load, draft_survives_load, edit_action, error_position, focus_position,
+        is_current_answer, is_current_test_run, is_dirty, mapping_ids_in_text, marked_line, next_seq, parse_test_limit,
         retain_saved_check, save_enabled, save_still_current, select_after_load, selected_or_first,
-        should_check_on_show, test_result_outdated, text_for_disk, text_for_editor, update_saved_file, CheckState,
-        EditAction, ErrorPosition, TestRunFinished,
+        should_check_on_show, should_refresh_after_save, test_result_outdated, text_for_disk, text_for_editor,
+        update_saved_file, CheckState, EditAction, ErrorPosition, TestRunFinished,
     },
     text_editor::{CursorTarget, TextEditor},
 };
@@ -375,6 +375,10 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         let services = services.clone();
         let schedule_check = schedule_check.clone();
         let save_guard = save_guard.clone();
+        let latest_test_seq = latest_test_seq.clone();
+        let test_result = test_result.clone();
+        let test_error = test_error.clone();
+        let test_running = test_running.clone();
         use_effect_with(*load_tick, move |_| {
             let outdated = Rc::new(Cell::new(false));
             let is_outdated = Rc::clone(&outdated);
@@ -407,6 +411,16 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                         cancel_pending_check(&timer, &latest_seq);
                         let current = draft_ref.borrow().as_ref().map(|draft| draft.name.clone());
                         let next_draft = draft_after_load(&found, current.as_deref()).map(Rc::new);
+                        // A replaced draft (renamed or removed file) drops the test panel with its late answer.
+                        if draft_replaced_on_load(
+                            current.as_deref(),
+                            next_draft.as_ref().map(|draft| draft.name.as_str()),
+                        ) {
+                            raise_seq(&latest_test_seq);
+                            test_result.set(None);
+                            test_error.set(None);
+                            test_running.set(false);
+                        }
                         store_draft(&draft_ref, &draft, next_draft.clone());
                         store_files(&files_ref, &files, Some(Rc::new(found)));
                         store_check(&check_ref, &check, CheckState::Idle);
@@ -788,7 +802,10 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                     if update_saved_file(&mut updated, &name, &disk_text, &saved.hash) {
                         store_files(&files_ref, &files, Some(Rc::new(updated)));
                     }
-                    // A list requested before the save still has the old text. Only a newer one may apply.
+                }
+                // Every settled save refreshes the list. A list requested before the save still
+                // has the old text; only a newer one may apply.
+                if should_refresh_after_save(&outcome) {
                     bump_load_tick(&load_tick_ref, &load_tick);
                 }
                 let Some(now) = draft_ref.borrow().clone() else { return };

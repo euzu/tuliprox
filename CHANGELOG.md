@@ -14,6 +14,16 @@
   diagnostics, and marks itself outdated once the text changes. Only one run at a time is allowed; the
   server inspects at most 20000 channels or about 5 seconds and never returns stream addresses or resolved
   environment values.
+- Fixed: a mapping test run now finds a mapping whose id is written as `${env:VAR}`, and a stream address a
+  script copies into another field no longer appears in the test result.
+- Fixed: an explicitly empty genre list in a music override stays empty instead of taking the stored genre,
+  and a cover file deleted from disk is fetched again instead of staying announced.
+- Fixed: a signed playlist no longer carries the provider catch-up source when the user name is too long for
+  the catch-up token; the signed-redirect recipes now send viewers to the origin host.
+- Fixed (matchday): games with numeric ids such as `mlbstats-100` no longer share one event, accented feed
+  badge terms match, Bell Media keeps the stored games on an unusable answer and ends at the time budget
+  like the other providers, waits from optional requests appear in the report, and two unnamed NASCAR
+  practices get distinct codes.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged

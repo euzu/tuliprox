@@ -72,6 +72,12 @@ impl Provider {
     #[must_use]
     pub fn new(base_url: &str) -> Self { Self { client: Client::new(base_url) } }
 
+    /// The instant the active Squiggle wait ends, when one is running. A
+    /// failed optional teams request still parses the games, so the caller
+    /// reads the wait here for its report instead of an error.
+    #[must_use]
+    pub fn backoff_until(&self) -> Option<i64> { providers::backoff::Gate::SQUIGGLE.active(clock::now_unix()) }
+
     /// Every game of `league` in `year`. Team details come from the teams
     /// endpoint; when it cannot be read, games parse from their own names. A
     /// wait it asks for holds back the next request, not the games at hand.
@@ -160,6 +166,12 @@ mod tests {
         mock::http_respond(http::Method::Get, &format!("{BASE}?q=teams"), 429, "");
 
         assert_eq!(provider.season("afl", 2026).expect("the games are kept").len(), 3);
+        assert_eq!(
+            provider.backoff_until(),
+            providers::backoff::Gate::SQUIGGLE.active(clock::now_unix()),
+            "the active wait stays readable for the task report"
+        );
+        assert!(provider.backoff_until().is_some());
         let again = provider.season("afl", 2026).expect_err("the wait holds back the next request");
         assert!(again.backoff_until().is_some());
     }

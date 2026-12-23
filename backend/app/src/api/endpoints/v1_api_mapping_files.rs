@@ -288,19 +288,23 @@ const TEST_RUN_FIELDS: [ItemField; 12] = [
 
 /// Previews the edited mapping text on the stored playlist of one input.
 /// Only one run holds the guard; a second request answers 429 at once. The
-/// guard binding lives until the answer is built, so every early return
-/// releases it.
+/// guard moves into each blocking closure, so it stays held while that work
+/// runs even when the request itself is already gone.
 pub(crate) async fn mapping_test_run(
     State(app_state): State<Arc<AppState>>,
     Json(dto): Json<MappingTestRequestDto>,
 ) -> Response {
-    let Ok(_run_guard) = app_state.app_config.file_locks.try_write_lock_str(MAPPING_TEST_RUN_LOCK_KEY).await else {
+    let Ok(run_guard) = app_state.app_config.file_locks.try_write_lock_str(MAPPING_TEST_RUN_LOCK_KEY).await else {
         return plain_error(StatusCode::TOO_MANY_REQUESTS, "a mapping test run is already running".to_string());
     };
-    run_mapping_test(&app_state, &dto).await
+    run_mapping_test(&app_state, &dto, run_guard).await
 }
 
-async fn run_mapping_test(app_state: &Arc<AppState>, dto: &MappingTestRequestDto) -> Response {
+async fn run_mapping_test(
+    app_state: &Arc<AppState>,
+    dto: &MappingTestRequestDto,
+    run_guard: tuliprox_core::utils::FileWriteGuard,
+) -> Response {
     if let Err(response) = check_text_size(ConfigFileKind::Mapping, &dto.text) {
         return *response;
     }
@@ -315,11 +319,15 @@ async fn run_mapping_test(app_state: &Arc<AppState>, dto: &MappingTestRequestDto
         Ok(texts) => texts,
         Err(response) => return *response,
     };
-    let (compiled, redaction_texts) = match compile_edited_mapping(app_state, &dto.name, &ctx, texts).await {
-        Ok(pair) => pair,
-        Err(response) => return *response,
-    };
-    let Some(mapping) = compiled.get_mapping(&dto.mapping_id) else {
+    let ((compiled, redaction_texts), run_guard) =
+        match compile_edited_mapping(app_state, &dto.name, &ctx, texts, run_guard).await {
+            Ok(pair) => pair,
+            Err(response) => return *response,
+        };
+    // The panel sends the id as written in the text; the compiled mappings hold it resolved.
+    let resolved_mapping_id = tuliprox_core::utils::resolve_env_var(&dto.mapping_id);
+    let Some(mapping) = compiled.get_mapping(&resolved_mapping_id).or_else(|| compiled.get_mapping(&dto.mapping_id))
+    else {
         return file_error(StatusCode::BAD_REQUEST, format!("unknown mapping '{}'", dto.mapping_id), &dto.name);
     };
     let input = {
@@ -350,6 +358,7 @@ async fn run_mapping_test(app_state: &Arc<AppState>, dto: &MappingTestRequestDto
         );
     }
     match tokio::task::spawn_blocking(move || {
+        let _run_guard = run_guard;
         run_mapping_test_preview(source, &mapping, search.as_deref(), limit, &redaction_texts)
     })
     .await
@@ -370,7 +379,8 @@ async fn compile_edited_mapping(
     replaced_name: &str,
     ctx: &ConfigFilesContext,
     texts: ReadTexts,
-) -> Result<(CompiledMappings, Vec<String>), Box<Response>> {
+    run_guard: tuliprox_core::utils::FileWriteGuard,
+) -> Result<((CompiledMappings, Vec<String>), tuliprox_core::utils::FileWriteGuard), Box<Response>> {
     let previous_text = String::from_utf8(texts.target_bytes).ok();
     let files = texts.files;
     let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
@@ -379,6 +389,7 @@ async fn compile_edited_mapping(
     let template_path = ctx.template_path.clone();
     let replaced_name = replaced_name.to_string();
     let validation = tokio::task::spawn_blocking(move || {
+        let run_guard = run_guard;
         let mut redaction_texts = related_texts(&sources_path, &template_path);
         if let Some(previous) = &previous_text {
             redaction_texts.push(previous.clone());
@@ -394,7 +405,7 @@ async fn compile_edited_mapping(
             hdhr,
         });
         match result {
-            Ok(compiled) => Ok((compiled, redaction_texts)),
+            Ok(compiled) => Ok(((compiled, redaction_texts), run_guard)),
             Err(mut err) => {
                 err.message = redact_env_values(&err.message, &redaction_texts);
                 Err(err)
@@ -484,11 +495,40 @@ fn test_field_key(field: ItemField) -> &'static str {
     }
 }
 
+/// Removes the stream addresses of this channel from a result text and then
+/// hides resolved env values. A script can copy an address into any field, so
+/// every returned text goes through this, not only the url field itself.
+fn clean_test_text(text: &str, stream_urls: &[String], redaction_texts: &[String]) -> String {
+    let mut cleaned = text.to_string();
+    for url in stream_urls {
+        if !url.is_empty() {
+            cleaned = cleaned.replace(url.as_str(), "");
+        }
+    }
+    redact_env_values(&cleaned, redaction_texts)
+}
+
 fn test_channel_dto(
     before: &PlaylistItem,
     outcome: &ChannelMappingOutcome,
     redaction_texts: &[String],
 ) -> MappingTestChannelDto {
+    let mut stream_urls: Vec<String> = Vec::new();
+    let mut collect_urls = |item: &PlaylistItem| {
+        for url in [&item.header.url, &item.header.input_url] {
+            if !url.is_empty() && !stream_urls.iter().any(|known| known == url.as_ref()) {
+                stream_urls.push(url.to_string());
+            }
+        }
+    };
+    collect_urls(before);
+    if let Some(after) = &outcome.channel {
+        collect_urls(after);
+    }
+    for item in &outcome.virtual_items {
+        collect_urls(item);
+    }
+    stream_urls.sort_by_key(|url| std::cmp::Reverse(url.len()));
     let mut changed_fields: Vec<MappingTestChangedFieldDto> = Vec::new();
     if let Some(after) = &outcome.channel {
         for field in TEST_RUN_FIELDS {
@@ -503,8 +543,8 @@ fn test_channel_dto(
                 };
                 changed_fields.push(MappingTestChangedFieldDto {
                     field: key.to_string(),
-                    old_value: redact_env_values(&old_text, redaction_texts),
-                    new_value: redact_env_values(&new_text, redaction_texts),
+                    old_value: clean_test_text(&old_text, &stream_urls, redaction_texts),
+                    new_value: clean_test_text(&new_text, &stream_urls, redaction_texts),
                 });
             }
         }
@@ -525,26 +565,30 @@ fn test_channel_dto(
             };
             changed_fields.push(MappingTestChangedFieldDto {
                 field: key,
-                old_value: redact_env_values(&old_text, redaction_texts),
-                new_value: redact_env_values(&new_text, redaction_texts),
+                old_value: clean_test_text(&old_text, &stream_urls, redaction_texts),
+                new_value: clean_test_text(&new_text, &stream_urls, redaction_texts),
             });
         }
         changed_fields.sort_by(|a, b| a.field.cmp(&b.field));
     }
     MappingTestChannelDto {
-        name: redact_env_values(&before.header.name, redaction_texts),
-        group: redact_env_values(&before.header.group, redaction_texts),
+        name: clean_test_text(&before.header.name, &stream_urls, redaction_texts),
+        group: clean_test_text(&before.header.group, &stream_urls, redaction_texts),
         changed_fields,
         added_channels: outcome
             .virtual_items
             .iter()
             .map(|item| MappingTestAddedChannelDto {
-                name: redact_env_values(&item.header.name, redaction_texts),
-                group: redact_env_values(&item.header.group, redaction_texts),
+                name: clean_test_text(&item.header.name, &stream_urls, redaction_texts),
+                group: clean_test_text(&item.header.group, &stream_urls, redaction_texts),
             })
             .collect(),
         matched_rules: outcome.matched_rules,
-        diagnostics: outcome.diagnostics.iter().map(|text| redact_env_values(text, redaction_texts)).collect(),
+        diagnostics: outcome
+            .diagnostics
+            .iter()
+            .map(|text| clean_test_text(text, &stream_urls, redaction_texts))
+            .collect(),
     }
 }
 
@@ -1559,5 +1603,115 @@ mod tests {
 
         let (status, body) = call_test(&setup, test_body(TEST_MAPPING_PREVIEW, "sports", "demo")).await;
         assert_eq!(status, StatusCode::OK, "the guard is free after an error: {body}");
+    }
+
+    #[tokio::test]
+    async fn test_run_resolves_an_env_reference_as_mapping_id() {
+        std::env::set_var("TULIPROX_TEST_RUN_MAPPING_ID", "sports");
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        let text = TEST_MAPPING_PREVIEW.replace("id: sports", "id: \"${env:TULIPROX_TEST_RUN_MAPPING_ID}\"");
+
+        let (status, body) = call_test(&setup, test_body(&text, "${env:TULIPROX_TEST_RUN_MAPPING_ID}", "demo")).await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        assert_eq!(result.channels.len(), 3);
+        std::env::remove_var("TULIPROX_TEST_RUN_MAPPING_ID");
+    }
+
+    #[tokio::test]
+    async fn test_run_never_returns_a_stream_address_copied_into_another_field() {
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        let preview = "mappings:\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \"Alpha\"'\n          script: |\n            @Group = @Url\n        - filter: 'Name ~ \"Delta\"'\n          script: |\n            @Name = @Url\n";
+
+        let (status, body) = call_test(&setup, test_body(preview, "sports", "demo")).await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(!body.contains("provider.example"), "stream url leaked: {body}");
+        assert!(!body.contains("secret-token"), "stream url leaked: {body}");
+        let result: MappingTestResultDto = serde_json::from_str(&body).expect("test result body");
+        let alpha = channel_named(&result, "Alpha");
+        let group_change = alpha.changed_fields.iter().find(|field| field.field == "group").expect("group change");
+        assert_eq!(group_change.new_value, "");
+        assert_eq!(group_change.old_value, "News");
+        let delta = channel_named(&result, "Delta");
+        let name_change = delta.changed_fields.iter().find(|field| field.field == "name").expect("name change");
+        assert_eq!(name_change.new_value, "");
+        assert_eq!(name_change.old_value, "Delta");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_guard_stays_held_while_its_blocking_work_outlives_the_request() {
+        use std::{sync::mpsc, time::Duration as StdDuration};
+        let setup = setup_with_stored_playlist(SPORTS).await;
+        // The fifo lives outside the config directory, so no reload watcher reads it;
+        // only the blocking validation opens it.
+        let fifo_dir = tempfile::tempdir().expect("fifo tempdir");
+        let template_path = fifo_dir.path().join("source.yml");
+        let status = std::process::Command::new("mkfifo").arg(&template_path).status().expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let mut paths = (**setup.app_state.app_config.paths.load()).clone();
+        paths.sources_file_path = template_path.to_string_lossy().into_owned();
+        setup.app_state.app_config.paths.store(Arc::new(paths));
+
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let fifo_path = template_path.clone();
+        let writer = std::thread::spawn(move || {
+            // The validation reads the sources file more than once; serve every open
+            // with the real content until the test stops the loop. The first read
+            // stays blocked until released.
+            use std::io::Write as _;
+            let mut opened_tx = Some(opened_tx);
+            loop {
+                let mut file =
+                    std::fs::OpenOptions::new().write(true).open(&fifo_path).expect("open the fifo for writing");
+                if let Some(tx) = opened_tx.take() {
+                    let _ = tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let _ = file.write_all(TEST_SOURCES.as_bytes());
+                drop(file);
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+            }
+        });
+
+        let router = setup.router.clone();
+        let body = test_body(TEST_MAPPING_PREVIEW, "sports", "demo");
+        let request =
+            tokio::spawn(async move { call(router, Method::POST, "/config/mapping-files/test", Some(body)).await });
+
+        // The blocking validation reads the sources file; it stays blocked on the fifo.
+        tokio::time::timeout(StdDuration::from_secs(15), opened_rx)
+            .await
+            .expect("the validation reached the sources fifo")
+            .expect("the writer signals the fifo open");
+
+        request.abort();
+        let _ = request.await;
+
+        let held = setup.app_state.app_config.file_locks.try_write_lock_str(MAPPING_TEST_RUN_LOCK_KEY).await;
+        assert!(held.is_err(), "the guard must stay held while the blocking validation still runs");
+
+        let _ = release_tx.send(());
+
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(15);
+        loop {
+            if let Ok(guard) = setup.app_state.app_config.file_locks.try_write_lock_str(MAPPING_TEST_RUN_LOCK_KEY).await
+            {
+                drop(guard);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the guard never became free");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The writer thread stays parked on the fifo; the test process ends it.
+        drop(writer);
+        drop(stop_tx);
     }
 }

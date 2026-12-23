@@ -403,6 +403,15 @@ pub(crate) struct WalOperationError {
     cause: io::Error,
 }
 
+/// Whether `error` reports a commit that landed while its WAL cleanup is
+/// still pending. The data is committed; only the cleanup failed.
+pub fn committed_cleanup_pending(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<WalOperationError>())
+        .is_some_and(|operation| operation.outcome() == WalOutcome::CommittedCleanupPending)
+}
+
 impl WalOperationError {
     pub(crate) fn outcome(&self) -> WalOutcome { self.outcome }
 
@@ -1694,6 +1703,25 @@ mod tests {
             assert!(!wal_path(&path).try_exists()?);
             assert!(!wal_temporary_path(&path).try_exists()?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_cleanup_pending_recognizes_only_the_committed_outcome() -> io::Result<()> {
+        for (boundary, expected) in [
+            (CommitBoundary::WalActivated, false),
+            (CommitBoundary::CommitAppended, false),
+            (CommitBoundary::CommitSynced, true),
+            (CommitBoundary::WalCleared, true),
+        ] {
+            let (_directory, path, original, _) = create_database(&format!("pending-{boundary:?}.db"))?;
+            let prepared = [(0, prepared_header_page(&original)?)];
+            let error = commit_prepared_pages_with_hook(&path, &prepared, fail_at(boundary))
+                .err()
+                .ok_or_else(|| io::Error::other(format!("{boundary:?} did not interrupt commit")))?;
+            assert_eq!(committed_cleanup_pending(&error), expected, "boundary {boundary:?}");
+        }
+        assert!(!committed_cleanup_pending(&io::Error::other("plain failure")));
         Ok(())
     }
 
