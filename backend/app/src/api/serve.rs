@@ -425,8 +425,10 @@ mod tests {
             .expect("server task");
     }
 
+    type GatedRequestState = (Arc<AppState>, Arc<Notify>, Arc<Notify>, Arc<Notify>);
+
     async fn count_connections_after_gate(
-        State((app_state, entered, gate, waiting)): State<(Arc<AppState>, Arc<Notify>, Arc<Notify>, Arc<Notify>)>,
+        State((app_state, entered, gate, waiting)): State<GatedRequestState>,
     ) -> String {
         entered.notify_one();
         gate.notified().await;
