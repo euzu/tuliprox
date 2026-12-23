@@ -594,8 +594,12 @@
   }
 
   &__published-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr));
+    column-gap: var(--gap-large);
     list-style: none;
-    margin: 0;
+    margin-block: var(--gap-small) 0;
+    margin-inline: 0;
     padding: 0;
   }
 
