@@ -1226,9 +1226,9 @@ pub(crate) fn recover_pending(database: &Path) -> io::Result<()> {
 /// failure carries the `WalRecoveryError` marker, so a caller can
 /// keep the main database untouched instead of treating the
 /// failure as main-file corruption.
-pub fn recover_pending_wal(database: &Path) -> io::Result<()> {
-    recover_pending(database).map_err(|err| io::Error::new(err.kind(), WalRecoveryError { cause: err }))
-}
+pub fn recover_pending_wal(database: &Path) -> io::Result<()> { recover_pending(database).map_err(recovery_error) }
+
+pub(crate) fn recovery_error(cause: io::Error) -> io::Error { io::Error::new(cause.kind(), WalRecoveryError { cause }) }
 
 pub(crate) fn recover_pending_under_existing_lock(database_path: &Path) -> io::Result<()> {
     recover_pending_with_hook_under_existing_lock(database_path, |_| Ok(()))
@@ -1990,6 +1990,26 @@ mod tests {
             assert!(!wal_path(&path).try_exists()?);
             recover_pending(&path)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_cleanup_of_an_earlier_batch_is_no_commit_of_the_next() -> io::Result<()> {
+        let (_directory, path, original, _) = create_database("earlier-cleanup.db")?;
+        let mut updater = crate::v3::tree::BPlusTreeUpdate::<u32, String>::try_new(&path)?;
+        let prepared = [(0, prepared_header_page(&original)?)];
+        assert!(commit_prepared_pages_with_hook(&path, &prepared, fail_at(CommitBoundary::CommitSynced)).is_err());
+        // A directory in the place of the sorted index keeps the cleanup failing.
+        let index = crate::common::get_file_path_for_db_index(&path);
+        fs::create_dir(&index)?;
+
+        let error = updater.upsert_batch(&[(&2, &String::from("next"))]).expect_err("the cleanup is blocked");
+        assert!(!committed_cleanup_pending(&error), "{error}");
+
+        fs::remove_dir(&index)?;
+        updater.upsert_batch(&[(&2, &String::from("next"))])?;
+        let mut query = crate::v3::tree::BPlusTreeQuery::<u32, String>::try_new(&path)?;
+        assert_eq!(query.query(&2).map_err(io::Error::other)?, Some(String::from("next")));
         Ok(())
     }
 
