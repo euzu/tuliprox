@@ -12,6 +12,10 @@ mapping_path: ./config/mappings.d
 
 When no mapping file is found, the page shows this hint instead of an editor.
 
+A mapping file with an error (broken YAML, a mapper syntax error, or text that is not UTF-8) does not lock the Web UI:
+it loads without mappings, the log names the file, and this page stays reachable for the repair. A file is checked as
+soon as it is shown, so its error appears without typing (this needs the config write permission).
+
 ## Access
 
 The page needs the **config read** permission (`config.read`). Editing, the background check, and saving need
