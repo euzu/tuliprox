@@ -1610,6 +1610,39 @@ fn overrides_win_over_tags_and_custom_cover_wins_over_embedded_art() {
 }
 
 #[test]
+fn an_explicitly_empty_genre_override_stays_empty() {
+    use crate::library::{DeezerArtwork, MusicBrainzFacts, MusicLookups, TrackMetadataOverride};
+    use std::collections::BTreeMap;
+
+    let entries = vec![track("/lib/Band/Album/01 - One.mp3", "One", "Band", "Album")];
+    let facts = MusicBrainzFacts::with_album(
+        "Band",
+        "Album",
+        crate::library::AlbumFacts { genre: Some("Pop".to_string()), ..Default::default() },
+    );
+    let deezer = DeezerArtwork::default();
+    let lookups = MusicLookups { deezer: &deezer, facts: &facts };
+
+    let without_override =
+        MusicIndex::build_with_lookups(&entries, &[scan_dir("/lib")], ARTICLES, lookups, &BTreeMap::new());
+    let filled: Vec<String> = without_override.tracks()[0]
+        .genre_ids
+        .iter()
+        .map(|id| without_override.genres()[*id].name.to_string())
+        .collect();
+    assert_eq!(filled, vec!["Pop".to_string()], "stored facts fill a track without an override");
+
+    let overrides: BTreeMap<String, TrackMetadataOverride> = BTreeMap::from([(
+        "/lib/Band/Album/01 - One.mp3".to_string(),
+        TrackMetadataOverride { genres: Some(Vec::new()), ..TrackMetadataOverride::default() },
+    )]);
+    let index = MusicIndex::build_with_lookups(&entries, &[scan_dir("/lib")], ARTICLES, lookups, &overrides);
+    assert_eq!(index.tracks()[0].genre_ids, Vec::<usize>::new(), "explicitly empty stays empty");
+    assert_eq!(index.albums()[0].genre_ids, Vec::<usize>::new(), "explicitly empty stays empty");
+    assert_eq!(index.genres().len(), 0);
+}
+
+#[test]
 fn album_cover_prefers_thumbnail_over_deezer_and_custom_over_thumbnail() {
     let deezer_track = entry(
         "/lib/Artist/Album/01.mp3",

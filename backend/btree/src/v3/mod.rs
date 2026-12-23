@@ -14,7 +14,8 @@ pub use tree::{
     BPlusTreeRangeIterator, BPlusTreeSerialWriter, BPlusTreeUpdate, FlushPolicy,
 };
 pub use wal::{
-    is_wal_recovery_error, recover_pending_wal, sync_parent_directory, with_exclusive_sidecar_lock, WalRecoveryError,
+    committed_cleanup_pending, is_wal_recovery_error, recover_pending_wal, sync_parent_directory,
+    with_exclusive_sidecar_lock, WalRecoveryError,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -61,9 +61,14 @@ pub fn effective_event_id(event_id: &str, segment: Option<&str>) -> String {
 }
 
 /// The event id part of a segment-aware channel id, or the whole id.
+/// A numeric suffix belongs to the provider id (`mlbstats-100`), not to a
+/// segment; segments are words (`401-sprint`), so only a word suffix is cut.
 #[must_use]
 pub fn base_event_id(effective_event_id: &str) -> &str {
-    effective_event_id.rsplit_once('-').map_or(effective_event_id, |(base, _)| base)
+    match effective_event_id.rsplit_once('-') {
+        Some((base, suffix)) if !suffix.is_empty() && !suffix.bytes().all(|byte| byte.is_ascii_digit()) => base,
+        _ => effective_event_id,
+    }
 }
 
 /// Sanitises an exception keyword into a tvg-id-safe slug: lowercase, runs of
@@ -247,6 +252,10 @@ mod tests {
         assert_eq!(base_event_id("401-sprint"), "401");
         assert_eq!(base_event_id("401"), "401");
         assert_eq!(base_event_id("abc-def-sprint"), "abc-def");
+        assert_eq!(base_event_id("mlbstats-100"), "mlbstats-100", "a numeric suffix is part of the provider id");
+        assert_eq!(base_event_id("mlbstats-200"), "mlbstats-200");
+        assert_ne!(base_event_id("mlbstats-100"), base_event_id("mlbstats-200"), "two games stay two events");
+        assert_eq!(base_event_id("espn-401547679-prelims"), "espn-401547679");
     }
 
     #[test]
