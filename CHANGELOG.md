@@ -5,11 +5,11 @@
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
-  of icons only, and keep the buttons in view while the fields scroll. Scrollbars follow the theme everywhere.
+  of icons only, and keep the buttons in view while the fields scroll.
   Blocks of the source editor are neutral cards with a narrow colour marker, wide enough for longer names, and the
   tiles at the side take less room. Every page starts with the same head: the title on one side, its actions on the
-  other. Batch inputs and outputs are named as such on their blocks, and the cards of the dashboard and the stats page
-  share one even grid.
+  other. A block of several accounts carries a batch badge, outputs are named as such, and the cards of the dashboard
+  and the stats page share one even grid. Scrollbars are slim and quiet, and table heads line up with their columns.
 - **Simpler themes.** Every theme sets the same named colours, and the rest of the interface uses them directly instead of
   through several layers of other names. All palettes stay. Fixed on the way: the GitHub icon was invisible in bright
   themes, and a few places used colours that no theme defined.

@@ -159,16 +159,22 @@ $port-size: 10px;
     }
   }
 
-  // An input with aliases looks like a pile of cards.
-  &-batch::after {
-    content: "";
+  // Hangs on the lower edge of an input that stands for several accounts.
+  &-badge {
     position: absolute;
-    inset: auto var(--padding-small) -5px;
-    height: 4px;
+    inset-block-start: 100%;
+    inset-inline-start: var(--padding-default);
+    padding: 1px var(--padding-small) 2px;
     border: 1px solid var(--border-color);
     border-top: 0;
-    border-radius: 0 0 var(--border-radius) var(--border-radius);
-    background-color: var(--background-color);
+    border-radius: 0 0 var(--border-radius-small) var(--border-radius-small);
+    // Cards are translucent in the dark themes, the edge behind the badge must not show through.
+    background: linear-gradient(var(--card-background-color) 0 100%) var(--background-color);
+    color: var(--text-color);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
   }
 
   &-selected &-content,

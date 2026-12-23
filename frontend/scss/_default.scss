@@ -21,12 +21,36 @@
   font-size: var(--font-size-base);
 }
 
-html {
-  scrollbar-color: var(--scrollbar-handle-color) transparent;
+// A slim handle without track or arrows. The standard properties would switch the styled bar off in browsers
+// that know both, so they are only for browsers without it.
+@media not (pointer: coarse) {
+  ::-webkit-scrollbar {
+    width: var(--scrollbar-width);
+    height: var(--scrollbar-width);
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-button {
+    display: none;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border-radius: var(--scrollbar-width);
+    background-color: var(--scrollbar-handle-color);
+
+    &:hover {
+      background-color: var(--scrollbar-handle-hover-color);
+    }
+  }
 }
 
-@media (pointer: fine) {
+@supports not selector(::-webkit-scrollbar) {
   * {
+    scrollbar-color: var(--scrollbar-handle-color) transparent;
     scrollbar-width: thin;
   }
 }

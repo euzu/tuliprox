@@ -17,6 +17,24 @@
   display: contents;
 }
 
+// Rows of filters and short settings: one field per line on a phone, as wide as the screen.
+@media (max-width: size.$mobile-breakpoint) {
+  .tp__metadata-queue__filters,
+  .tp__mappings__test-controls,
+  .tp__plugins__update-settings fieldset {
+    > .tp__form-field,
+    > .tp__input,
+    > .tp__regex-select-field {
+      flex: 1 1 100%;
+      max-width: none;
+    }
+
+    > .tp__form-field .tp__select {
+      width: 100%;
+    }
+  }
+}
+
 .tp__form-field {
   display: flex;
   gap: var(--gap-default);

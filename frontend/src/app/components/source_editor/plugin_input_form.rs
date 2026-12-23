@@ -177,7 +177,10 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
         <Card class="tp__config-view__card">
         <fieldset class="tp__plugin-ext__fields" disabled={!props.allow_write}>
             { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
-            { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
+            <div class="tp__config-view__cols-2">
+                { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
+                { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, PluginInputFormAction::SequentialGroup) }
+            </div>
             if picks_plugin {
                 <PluginPicker name="plugin" label={translate.t(LABEL_PLUGIN)} field_id="INPUT_FORM.PLUGIN_ID"
                     hint_key={Some(HINT_PLUGIN.to_string())}
@@ -189,11 +192,10 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
                     on_select={on_plugin_select} />
             }
             <div class="tp__config-view__cols-2">
-                { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, PluginInputFormAction::SequentialGroup) }
                 { edit_field_number_u16!(state, translate.t(LABEL_MAX_CONNECTIONS), max_connections, PluginInputFormAction::MaxConnections) }
+                { edit_field_number_i16!(state, translate.t(LABEL_PRIORITY), priority, PluginInputFormAction::Priority) }
             </div>
             <div class="tp__config-view__cols-2">
-                { edit_field_number_i16!(state, translate.t(LABEL_PRIORITY), priority, PluginInputFormAction::Priority) }
                 { edit_field_text_option!(state, translate.t(LABEL_CACHE_DURATION), cache_duration, PluginInputFormAction::CacheDuration) }
             </div>
             { edit_field_text!(state, translate.t(LABEL_URL), url, PluginInputFormAction::Url, false, Some(HINT_URL.to_string())) }

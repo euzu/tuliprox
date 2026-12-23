@@ -1,5 +1,5 @@
 use crate::{
-    app::components::{AppIcon, CollapsePanel, InputTable, PlaylistContext, TargetTable},
+    app::components::{AppIcon, CollapsePanel, InputTable, PageHeader, PlaylistContext, TargetTable},
     i18n::use_translation,
 };
 use yew::prelude::*;
@@ -35,9 +35,7 @@ pub fn PlaylistList() -> Html {
 
     html! {
       <div class="tp__playlist-list tp__list-list">
-        <div class="tp__playlist-list__header tp__list-list__header">
-          <h1>{ translate.t("LABEL.PLAYLISTS")}</h1>
-        </div>
+        <PageHeader title={translate.t("LABEL.PLAYLISTS")} />
         <div class="tp__playlist-list__body tp__list-list__body">
            { playlist_body }
         </div>

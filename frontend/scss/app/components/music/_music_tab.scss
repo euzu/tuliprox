@@ -120,7 +120,6 @@
     overflow-x: auto;
     padding-bottom: var(--gap-small);
     scroll-snap-type: x proximity;
-    scrollbar-width: thin;
   }
 
   &__tile {
@@ -288,7 +287,6 @@
     gap: var(--gap-large);
     overflow-x: auto;
     padding-bottom: var(--gap-small);
-    scrollbar-width: thin;
 
     > .tp__music-tab__album-card,
     > .tp__music-tab__station-card {
@@ -776,7 +774,6 @@
       overflow-x: auto;
       position: static;
       padding-bottom: var(--gap-small);
-      scrollbar-width: thin;
 
       .tp__menu-item {
         flex: none;

@@ -192,7 +192,7 @@ body {
   --failover-group-health-open: var(--theme-danger);
 
   // Tinted with the theme's primary color instead of the flat grey palette value, so it matches every theme.
-  --theme-brand-scrollbar-handle: color-mix(in srgb, var(--theme-primary) 55%, var(--theme-surface-muted));
+  --theme-brand-scrollbar-handle: color-mix(in srgb, var(--theme-text-muted) 35%, transparent);
 
   /* Between the hues of an input and an output, so a guide never looks like a stream source. */
   --theme-brand-brick-epg-source: color-mix(
@@ -228,7 +228,9 @@ body {
   --table-card-background-color: var(--theme-surface-muted);
   --table-alternate-background-color: var(--theme-surface-table-alternate);
   --table-border-color: var(--theme-border-table);
+  --scrollbar-width: 6px;
   --scrollbar-handle-color: var(--theme-brand-scrollbar-handle);
+  --scrollbar-handle-hover-color: color-mix(in srgb, var(--theme-text-muted) 70%, transparent);
 
   --border-color: var(--theme-border);
   --input-border-color: var(--theme-border);

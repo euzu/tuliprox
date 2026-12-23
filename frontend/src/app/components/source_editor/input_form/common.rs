@@ -37,7 +37,7 @@ use shared::{
 };
 use std::{collections::HashMap, rc::Rc};
 use strum::IntoEnumIterator;
-use yew::{component, html, use_memo, Callback, Html, Properties, UseReducerHandle, UseStateHandle};
+use yew::{classes, component, html, use_memo, Callback, Html, Properties, UseReducerHandle, UseStateHandle};
 
 #[derive(Properties, Clone)]
 pub(super) struct CommonInputFormProps {
@@ -88,13 +88,11 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
         return html! {
             <Card class="tp__config-view__card">
                 { config_field_bool!(state.form, translate.t(LABEL_ENABLED), enabled) }
-                { config_field!(state.form, translate.t(LABEL_NAME), name) }
+                <div class={classes!(props.sequential_group.then_some("tp__config-view__cols-2"))}>
+                    { config_field!(state.form, translate.t(LABEL_NAME), name) }
+                    { html_if!(props.sequential_group, { config_field_optional!(state.form, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group) }) }
+                </div>
                 { props.lead.clone() }
-                { html_if!(props.sequential_group, {
-                    <div class="tp__config-view__cols-2">
-                    { config_field_optional!(state.form, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group) }
-                    </div>
-                })}
                 if props.show_url {
                     { config_field!(state.form, translate.t(LABEL_URL), url, Some(url_hint.clone())) }
                     { html_if!(credentials, {
@@ -139,13 +137,11 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
     html! {
         <Card class="tp__config-view__card">
             { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, ConfigInputFormAction::Enabled) }
-            { edit_field_text!(state, translate.t(LABEL_NAME), name, ConfigInputFormAction::Name) }
+            <div class={classes!(props.sequential_group.then_some("tp__config-view__cols-2"))}>
+                { edit_field_text!(state, translate.t(LABEL_NAME), name, ConfigInputFormAction::Name) }
+                { html_if!(props.sequential_group, { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, ConfigInputFormAction::SequentialGroup) }) }
+            </div>
             { props.lead.clone() }
-            { html_if!(props.sequential_group, {
-                <div class="tp__config-view__cols-2">
-                 { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, ConfigInputFormAction::SequentialGroup) }
-                </div>
-            })}
             if props.show_url {
                 { edit_field_text!(state, translate.t(LABEL_URL), url, ConfigInputFormAction::Url, false, Some(url_hint)) }
                 { html_if!(credentials, {

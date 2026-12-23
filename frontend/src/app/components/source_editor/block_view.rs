@@ -193,18 +193,21 @@ pub fn BlockView(props: &BlockProps) -> Html {
     if named {
         notes.push(type_label);
     }
-    match &block.instance {
-        BlockInstance::Input(dto) if is_batch_input(dto) => {
-            let batch = translate.t("LABEL.BATCH");
-            notes.push(match dto.aliases.as_ref().map_or(0, Vec::len) {
-                0 => batch,
-                count => format!("{batch} +{count}"),
-            });
-        }
-        BlockInstance::Output(_) => notes.push(translate.t("LABEL.OUTPUT")),
-        _ => {}
+    if matches!(block.instance, BlockInstance::Output(_)) {
+        notes.push(translate.t("LABEL.OUTPUT"));
     }
     let sub_label = notes.join(" \u{b7} ");
+
+    let batch_badge = match &block.instance {
+        BlockInstance::Input(dto) if is_batch_input(dto) => {
+            let batch = translate.t("LABEL.BATCH");
+            Some(match dto.aliases.as_ref().map_or(0, Vec::len) {
+                0 => batch,
+                count => format!("{batch} +{count}"),
+            })
+        }
+        _ => None,
+    };
 
     let plugin_issue = props.plugin_issue.clone();
     let warning = if plugin_issue.is_some() { None } else { props.warning.clone() };
@@ -238,6 +241,9 @@ pub fn BlockView(props: &BlockProps) -> Html {
                         <div class="tp__source-editor__block-sub-label">{ sub_label }</div>
                     }
                 </div>
+                if let Some(badge) = batch_badge {
+                    <div class="tp__source-editor__block-badge">{ badge }</div>
+                }
 
                {html_if!(has_input_port, {
                 // Left port

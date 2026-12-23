@@ -74,8 +74,6 @@
     text-align: start;
     white-space: normal;
     overflow-wrap: anywhere;
-    scrollbar-width: thin;
-    scrollbar-color: var(--theme-text-muted) rgb(from var(--popup-background-color) r g b / 1);
     visibility: hidden;
     opacity: 0;
 
@@ -180,7 +178,6 @@
     border-top: 1px solid var(--popup-border-color);
     padding-top: 10px;
     padding-inline-end: 5px;
-    scrollbar-width: thin;
 
     &:focus-visible {
       outline: 2px solid var(--theme-primary);
