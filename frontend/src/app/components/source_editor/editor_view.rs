@@ -9,8 +9,8 @@ use crate::{
             sync_epg_connections, target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block,
             BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PluginTileKind,
             PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar, SubsonicApiHint,
-            TargetMediaKind, TextButton, BLOCK_HEADER_HEIGHT, BLOCK_HEIGHT, BLOCK_PORT_HEIGHT, BLOCK_WIDTH,
-            TOAST_IPTV_AUTO_UNLINKED, TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
+            TargetMediaKind, TextButton, BLOCK_HEIGHT, BLOCK_WIDTH, TOAST_IPTV_AUTO_UNLINKED,
+            TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
         },
         ConfigContext, PlaylistContext,
     },
@@ -42,7 +42,7 @@ use yew::{platform::spawn_local, prelude::*};
 const PENDING_LINE: &str = "pending-line";
 const SELECTION_RECT: &str = "selection-rect";
 
-const BLOCK_MIDDLE_Y: f32 = (BLOCK_HEIGHT + BLOCK_HEADER_HEIGHT + BLOCK_PORT_HEIGHT) / 2.0;
+const BLOCK_MIDDLE_Y: f32 = BLOCK_HEIGHT / 2.0;
 const PORT_SNAP_THRESHOLD: f32 = 100.0;
 const CLONE_OFFSET: f32 = 30.0;
 const MIN_ZOOM_FACTOR: f32 = 0.5;
@@ -1678,9 +1678,8 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                     let editor_state = editor_state_ref.borrow();
                     (editor_state.canvas_offset, editor_state.zoom_factor)
                 };
-                let block_height = BLOCK_HEIGHT + BLOCK_HEADER_HEIGHT + BLOCK_PORT_HEIGHT;
                 world_from_screen(
-                    ((rect.width() as f32 - BLOCK_WIDTH) / 2.0, (rect.height() as f32 - block_height) / 2.0),
+                    ((rect.width() as f32 - BLOCK_WIDTH) / 2.0, (rect.height() as f32 - BLOCK_HEIGHT) / 2.0),
                     canvas_offset,
                     zoom_factor,
                 )

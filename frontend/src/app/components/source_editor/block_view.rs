@@ -1,6 +1,6 @@
 use super::layout::PLUGIN_TILE_WIDTH;
 use crate::{
-    app::components::{Block, BlockId, BlockInstance, BlockType, PluginSlot, PortStatus},
+    app::components::{AppIcon, Block, BlockId, BlockInstance, BlockType, PluginSlot, PortStatus},
     html_if,
     i18n::use_translation,
 };
@@ -184,6 +184,12 @@ pub fn BlockView(props: &BlockProps) -> Html {
         }
     };
 
+    let alias_note = match &block.instance {
+        BlockInstance::Input(dto) => dto.aliases.as_ref().filter(|aliases| !aliases.is_empty()),
+        _ => None,
+    }
+    .map(|aliases| format!(" +{}", aliases.len()));
+
     let plugin_issue = props.plugin_issue.clone();
     let warning = if plugin_issue.is_some() { None } else { props.warning.clone() };
     let tooltip = match (&plugin_issue, &warning) {
@@ -195,21 +201,12 @@ pub fn BlockView(props: &BlockProps) -> Html {
     html! {
         <div id={format!("block-{block_id}")} class={format!("tp__source-editor__block no-select tp__source-editor__block-{}{}{}{}", block_type, if props.edited {" tp__source-editor__block-editing"} else {""}, if props.selected {" tp__source-editor__block-selected"} else {""}, if plugin_issue.is_some() {" tp__source-editor__block--plugin-issue"} else {""})}
               ref={block_ref} title={tooltip}>
-            <div class={"tp__source-editor__block-header"}>
-                // Block handle (drag)
-                <div class="tp__source-editor__block-handle" onmousedown={handle_mouse_down.clone()} ontouchstart={handle_touch_start.clone()} />
-                // Delete button for block
-                {
-                    html_if!(delete_mode, {
-                        <div class={"tp__source-editor__block-header-actions"}>
-                        <div class="tp__source-editor__block-delete" onclick={
-                            Callback::from(move |_| delete_block.emit(block_id))
-                        }></div>
-                        </div>
-                    })
-                }
-            </div>
-            <div class={if is_batch { "tp__source-editor__block-content  tp__source-editor__block-batch" } else { "tp__source-editor__block-content" }} onmousedown={handle_mouse_down} ontouchstart={handle_touch_start} ontouchend={handle_touch_end} ondblclick={handle_edit}>
+            if delete_mode {
+                <div class="tp__source-editor__block-delete" onclick={Callback::from(move |_| delete_block.emit(block_id))}>
+                    <AppIcon name="Delete" />
+                </div>
+            }
+            <div class={if is_batch { "tp__source-editor__block-content tp__source-editor__block-batch" } else { "tp__source-editor__block-content" }} onmousedown={handle_mouse_down} ontouchstart={handle_touch_start} ontouchend={handle_touch_end} ondblclick={handle_edit}>
                 // A `div`, not a `span`: a span target is a port and does not start a block drag.
                 if let Some(issue) = plugin_issue {
                     <div class="tp__source-editor__block-issue" role="img" aria-label={issue.clone()} title={issue}>{"!"}</div>
@@ -221,10 +218,8 @@ pub fn BlockView(props: &BlockProps) -> Html {
                     <div class="tp__source-editor__block-label">
                         { title }
                     </div>
-                    {
-                        html_if!(show_type, {
-                          <span class="tp__source-editor__block-sub-label">{type_label.clone()}</span>
-                        })
+                    if show_type {
+                        <div class="tp__source-editor__block-sub-label">{ type_label }{ alias_note }</div>
                     }
                 </div>
 
@@ -256,11 +251,6 @@ pub fn BlockView(props: &BlockProps) -> Html {
                     }} />
                 })}
             </div>
-           {html_if!(is_batch, {
-                <div class="tp__source-editor__block-batch-banner">
-                 <div class="tp__source-editor__block-batch-banner-label">{"batch"}</div>
-                </div>
-           })}
         </div>
     }
 }

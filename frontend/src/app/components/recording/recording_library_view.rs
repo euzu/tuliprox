@@ -7,7 +7,9 @@
 
 use crate::{
     app::{
-        components::{IconButton, LoadingIndicator, NoContent, Table, TableDefinition, TaskStatusBadge, TextButton},
+        components::{
+            IconButton, LoadingIndicator, NoContent, RadioButtonGroup, Table, TableDefinition, TaskStatusBadge,
+        },
         ConfigContext,
     },
     hooks::use_service_context,
@@ -600,18 +602,22 @@ pub fn recording_library_view(props: &RecordingLibraryViewProps) -> Html {
         on_sort,
     });
 
-    let render_filter_button = |tab: RecordingTab, icon: &str, label: String| {
+    let filter_labels = [
+        (RecordingTab::Current, translate.t("LABEL.RECORDING_CURRENT")),
+        (RecordingTab::Completed, translate.t("LABEL.RECORDING_COMPLETED")),
+    ];
+    let filter_options = Rc::new(filter_labels.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>());
+    let selected_filter = Rc::new(
+        filter_labels.iter().filter(|(tab, _)| *tab == *active_tab).map(|(_, label)| label.clone()).collect::<Vec<_>>(),
+    );
+    let on_filter = {
         let active_tab = active_tab.clone();
-        let class = if *active_tab == tab { "active" } else { "primary" };
-        html! {
-            <TextButton
-                class={class}
-                name={label.clone()}
-                icon={icon.to_string()}
-                title={label}
-                onclick={Callback::from(move |_| active_tab.set(tab))}
-            />
-        }
+        Callback::from(move |selection: Rc<Vec<String>>| {
+            let tab = filter_labels.iter().find(|(_, label)| selection.contains(label)).map(|(tab, _)| *tab);
+            if let Some(tab) = tab {
+                active_tab.set(tab);
+            }
+        })
     };
 
     let unavailable_hint = unavailable_code.as_deref().map_or_else(String::new, |code| match code {
@@ -643,10 +649,7 @@ pub fn recording_library_view(props: &RecordingLibraryViewProps) -> Html {
                 <div class="tp__recording-list tp__list-list">
                     <div class="tp__recording-list__header tp__list-list__header">
                         <h1>{translate.t("LABEL.RECORDING_LIBRARY")}</h1>
-                        <div class="tp__recording-list__header-toolbar tp__radio-button-group ">
-                            {render_filter_button(RecordingTab::Current, "Record", translate.t("LABEL.RECORDING_CURRENT"))}
-                            {render_filter_button(RecordingTab::Completed, "TaskDone", translate.t("LABEL.RECORDING_COMPLETED"))}
-                        </div>
+                        <RadioButtonGroup options={filter_options} selected={selected_filter} on_select={on_filter} />
                     </div>
                     <div class="tp__recording-list__status">
                         <span class="tp__recording-list__quota">

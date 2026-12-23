@@ -8,8 +8,8 @@ use crate::{
         components::{
             build_options, config::HasFormData, dto_field_id, failover_groups::FailoverGroupsPreselect, select::Select,
             selection_first, selection_parse_first, AppIcon, BlockId, BlockInstance, Card, ClusterFlagsInput,
-            ClusterFlagsInputMode, DropDownOption, DropDownSelection, EditMode, FilterInput, IconButton, Panel,
-            SourceEditorContext, TextButton, ToggleSwitch,
+            ClusterFlagsInputMode, DropDownOption, DropDownSelection, EditMode, EditorFormShell, FilterInput,
+            FormSection, IconButton, Panel, SourceEditorContext, TextButton, ToggleSwitch,
         },
         context::{ConfigContext, FailoverGroupsNavigation},
     },
@@ -1244,7 +1244,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
 
     let render_edit_mode = || {
         html! {
-            <div class="tp__source-editor-form__body">
+            <>
             if let Some(curation) = target_form_state.form.curation.as_ref() {
                 <Card class="tp__config-view__card">
                     <p>{translate.t("LABEL.CURATION_YAML_NOTICE")}</p>
@@ -1259,7 +1259,6 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                     ) }
                 </Card>
             }
-            <div class="tp__source-editor-form__body__pages">
                 <Panel value={TargetFormPage::Main.intern()} active={view_visible.intern()}>
                 {render_target()}
                 </Panel>
@@ -1291,29 +1290,30 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                     {render_managed()}
                     </Panel>
                 })}
-            </div>
-            </div>
+            </>
         }
     };
 
-    let render_sidebar = || {
-        html! {
-            <div class="tp__source-editor-form__sidebar">
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Main, if *view_visible == TargetFormPage::Main { " active" } else {""})}  icon="Settings" hint={translate.t(LABEL_MAIN)} name={TargetFormPage::Main.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Options, if *view_visible == TargetFormPage::Options { " active" } else {""})}  icon="Options" hint={translate.t(LABEL_OPTIONS)} name={TargetFormPage::Options.to_string()} onclick={&handle_menu_click}></IconButton>
-            {html_if!(!music_only_hides_page(TargetFormPage::FailoverGroups, props.music_only, false), {
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::FailoverGroups, if *view_visible == TargetFormPage::FailoverGroups { " active" } else {""})}  icon="Failover" hint={translate.t(LABEL_FAILOVER_GROUPS)} name={TargetFormPage::FailoverGroups.to_string()} onclick={&handle_menu_click}></IconButton>
-            })}
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Mapping, if *view_visible == TargetFormPage::Mapping { " active" } else {""})}  icon="Mapping" hint={translate.t(LABEL_MAPPING)} name={TargetFormPage::Mapping.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Rename, if *view_visible == TargetFormPage::Rename { " active" } else {""})}  icon="Edit" hint={translate.t(LABEL_RENAME)} name={TargetFormPage::Rename.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Watch, if *view_visible == TargetFormPage::Watch { " active" } else {""})}  icon="Visibility" hint={translate.t(LABEL_WATCH)} name={TargetFormPage::Watch.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Sort, if *view_visible == TargetFormPage::Sort { " active" } else {""})}  icon="Sort" hint={translate.t(LABEL_SORT)} name={TargetFormPage::Sort.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Favourites, if *view_visible == TargetFormPage::Favourites { " active" } else {""})}  icon="Star" hint={translate.t(LABEL_FAVOURITES)} name={TargetFormPage::Favourites.to_string()} onclick={&handle_menu_click}></IconButton>
-            {html_if!(show_managed, {
-                <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::ManagedChannels, if *view_visible == TargetFormPage::ManagedChannels { " active" } else {""})} icon="Plugin" hint={translate.t(LABEL_MANAGED_CHANNELS)} name={TargetFormPage::ManagedChannels.to_string()} onclick={&handle_menu_click}></IconButton>
-            })}
-          </div>
+    let sections = {
+        let section = |page: TargetFormPage, label: &str, icon: &str| FormSection::new(page, translate.t(label), icon);
+        let mut sections = vec![
+            section(TargetFormPage::Main, LABEL_MAIN, "Settings"),
+            section(TargetFormPage::Options, LABEL_OPTIONS, "Options"),
+        ];
+        if !music_only_hides_page(TargetFormPage::FailoverGroups, props.music_only, false) {
+            sections.push(section(TargetFormPage::FailoverGroups, LABEL_FAILOVER_GROUPS, "Failover"));
         }
+        sections.extend([
+            section(TargetFormPage::Mapping, LABEL_MAPPING, "Mapping"),
+            section(TargetFormPage::Rename, LABEL_RENAME, "Edit"),
+            section(TargetFormPage::Watch, LABEL_WATCH, "Visibility"),
+            section(TargetFormPage::Sort, LABEL_SORT, "Sort"),
+            section(TargetFormPage::Favourites, LABEL_FAVOURITES, "Star"),
+        ]);
+        if show_managed {
+            sections.push(section(TargetFormPage::ManagedChannels, LABEL_MANAGED_CHANNELS, "Plugin"));
+        }
+        sections
     };
 
     let handle_apply_target = {
@@ -1341,24 +1341,10 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-         <div class="tp__source-editor-form_toolbar tp__form-page__toolbar">
-         <TextButton class="secondary" name="cancel_input"
-                icon="Cancel"
-                title={ translate.t("LABEL.CANCEL")}
-                onclick={handle_cancel}></TextButton>
-         if props.allow_write {
-             <TextButton class="primary" name="apply_input"
-                    icon="Accept"
-                    title={ translate.t("LABEL.OK")}
-                    onclick={handle_apply_target}></TextButton>
-         }
-      </div>
-        <div class="tp__source-editor-form__content">
-            { render_sidebar() }
+        <EditorFormShell name="input" {sections} active={view_visible.to_string()} on_select={handle_menu_click}
+            allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply_target}>
             { render_edit_mode() }
-        </div>
-    </div>
+        </EditorFormShell>
     }
 }
 

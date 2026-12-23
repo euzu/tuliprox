@@ -1,4 +1,4 @@
-use crate::app::components::TextButton;
+use crate::app::components::AppIcon;
 use std::rc::Rc;
 use yew::prelude::*;
 
@@ -21,8 +21,12 @@ pub struct RadioButtonGroupProps {
     pub disabled: bool,
 }
 
-fn radio_button_group_classes(wrap: bool) -> Classes {
-    classes!("tp__radio-button-group", wrap.then_some("tp__radio-button-group--wrap"),)
+/// One choice reads as a track with a raised part. Several choices, or many options that wrap, read as pills.
+fn radio_button_group_classes(wrap: bool, multi_select: bool) -> Classes {
+    classes!(
+        "tp__radio-button-group",
+        if wrap || multi_select { "tp__radio-button-group--pills" } else { "tp__radio-button-group--track" }
+    )
 }
 
 #[component]
@@ -89,19 +93,40 @@ pub fn RadioButtonGroup(props: &RadioButtonGroupProps) -> Html {
         option.clone()
     };
 
-    let class = radio_button_group_classes(props.wrap);
+    let class = radio_button_group_classes(props.wrap, props.multi_select);
 
     html! {
-        <div {class}>
+        <div {class} role="group">
             { for props.options.iter().map(|option| {
                 let is_selected = (*selections).contains(option);
                 let is_disabled = props.disabled
                     || props.disabled_options.as_ref().is_some_and(|disabled| disabled.contains(option));
-                let class = if is_selected { "tp__radio-button-group__selected" } else { "" };
-                let onclick = on_click.clone();
-                let label = display_label(option);
+                let onclick = {
+                    let on_click = on_click.clone();
+                    let option = option.clone();
+                    Callback::from(move |event: MouseEvent| {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        on_click.emit(option.clone());
+                    })
+                };
                 html! {
-                    <TextButton {onclick} class={class} disabled={is_disabled} name={ option.clone() } title={ label } />
+                    <button
+                        key={option.clone()}
+                        type="button"
+                        class={classes!(
+                            "tp__radio-button-group__option",
+                            is_selected.then_some("tp__radio-button-group__selected")
+                        )}
+                        disabled={is_disabled}
+                        aria-pressed={is_selected.to_string()}
+                        {onclick}
+                    >
+                        if props.multi_select && is_selected {
+                            <AppIcon name="CheckMark" />
+                        }
+                        <span>{ display_label(option) }</span>
+                    </button>
                 }
             }) }
         </div>
@@ -113,14 +138,16 @@ mod tests {
     use super::radio_button_group_classes;
 
     #[test]
-    fn radio_button_group_classes_default_layout() {
-        let classes = radio_button_group_classes(false);
-        assert_eq!(classes.to_string(), "tp__radio-button-group");
-    }
-
-    #[test]
-    fn radio_button_group_classes_wrap_layout() {
-        let classes = radio_button_group_classes(true);
-        assert_eq!(classes.to_string(), "tp__radio-button-group tp__radio-button-group--wrap");
+    fn one_choice_is_a_track_and_everything_else_are_pills() {
+        assert_eq!(
+            radio_button_group_classes(false, false).to_string(),
+            "tp__radio-button-group tp__radio-button-group--track"
+        );
+        for (wrap, multi_select) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                radio_button_group_classes(wrap, multi_select).to_string(),
+                "tp__radio-button-group tp__radio-button-group--pills"
+            );
+        }
     }
 }

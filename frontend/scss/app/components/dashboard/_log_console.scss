@@ -25,6 +25,8 @@
   &__filters {
     display: flex;
     flex-flow: row wrap;
+    min-width: 0;
+    max-width: 100%;
     align-items: center;
     gap: var(--gap-mini);
 

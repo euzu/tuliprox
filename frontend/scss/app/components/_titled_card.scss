@@ -6,7 +6,7 @@
   &__title {
     position: absolute;
     top: -0.7em;
-    left: 15px;
+    inset-inline-start: 15px;
     padding: 0 4px;
     z-index: 2;
     font-size: var(--font-size-sm);

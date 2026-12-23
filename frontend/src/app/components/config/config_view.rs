@@ -606,6 +606,7 @@ pub fn ConfigView() -> Html {
                 })}
                  <TabSet tabs={tabs.clone()} active_tab={Some((*active_tab).clone())}
                      on_tab_change={Some(handle_tab_change)}
+                     side={true}
                      class="tp__config-view__tabset"/>
 
                 { html_if!(services_ctx.auth.has_any_permissions(Permission::ConfigWrite | Permission::SourceWrite) && (*edit_mode || setup_mode), {

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
+  width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
+  list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
+  of icons only, and keep the buttons in view while the fields scroll. Scrollbars follow the theme everywhere.
+  Blocks of the source editor are neutral cards with a narrow colour marker, wide enough for longer names, and the
+  tiles at the side take less room.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

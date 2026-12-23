@@ -22,7 +22,7 @@ const GROUP_X_GAP: f32 = 100.0;
 const BLOCK_HEIGHT: f32 = 50.0;
 const BLOCK_WIDTH: f32 = 200.0;
 const COLUMN_STRIDE: f32 = BLOCK_WIDTH + X_GAP;
-const INPUT_BATCH_EXTRA_HEIGHT: f32 = 16.0;
+const INPUT_BATCH_EXTRA_HEIGHT: f32 = 6.0;
 
 /// Groups stand next to each other until the page is this much wider than high.
 const PAGE_RATIO: f32 = 1.6;

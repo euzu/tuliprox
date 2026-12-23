@@ -462,16 +462,8 @@ mod scss_tests {
         let theme = include_str!("../../../scss/_theme.scss");
         let bricks = include_str!("../../../scss/app/components/source_editor/_source_editor_block.scss");
         assert!(theme.contains("--theme-brand-brick-plugin: var(--theme-palette-graph-plugin)"));
-        // The palette declares the same three derivatives every built-in brick has; the rules use
-        // the border and the fill (the shadow is reserved, like the built-ins').
-        for suffix in ["border", "background", "shadow"] {
-            let name = format!("--brick-plugin-{suffix}-color");
-            assert!(theme.contains(&format!("{name}:")), "{name} is not derived from the plugin colour");
-        }
-        for suffix in ["border", "background"] {
-            let name = format!("--brick-plugin-{suffix}-color");
-            assert!(bricks.contains(&name), "no brick or block rule uses {name}");
-        }
+        assert!(theme.contains("--brick-plugin-color: var(--theme-brand-brick-plugin)"));
+        assert!(bricks.contains("var(--brick-plugin-color)"));
         for block_type in ["InputPlugin", "OutputPlugin"] {
             assert!(bricks.contains(&format!("&-{block_type}")), "{block_type} has no brick rule");
         }
@@ -509,14 +501,11 @@ mod scss_tests {
         }
         assert!(!block_types.is_empty(), "no block type strings are parsed from editor_model.rs");
         let bricks = include_str!("../../../scss/app/components/source_editor/_source_editor_block.scss");
-        let (brick_section, block_section) = bricks
-            .split_once("@mixin brick-handle-gradient")
-            .unwrap_or_else(|| panic!("the brick section marker is not in the block styles"));
         for block_type in &block_types {
             let selector = format!("&-{block_type}");
-            assert!(brick_section.contains(&selector), "{block_type} has no brick rule");
-            assert!(block_section.contains(&selector), "{block_type} has no block rule");
+            assert!(bricks.contains(&selector), "{block_type} has no colour");
         }
+        assert_eq!(bricks.matches("@include block-type-colors;").count(), 2, "tiles and blocks share the colours");
         let theme = include_str!("../../../scss/_theme.scss");
         for (brand, brick) in [
             (
@@ -533,14 +522,8 @@ mod scss_tests {
             ),
         ] {
             assert!(theme.contains(brand), "{brand} is not declared");
-            for suffix in ["border", "background", "shadow"] {
-                let name = format!("{brick}-{suffix}-color");
-                assert!(theme.contains(&format!("{name}:")), "{name} is not derived in the theme");
-            }
-            for suffix in ["border", "background"] {
-                let name = format!("{brick}-{suffix}-color");
-                assert!(bricks.contains(&name), "no brick or block rule uses {name}");
-            }
+            assert!(theme.contains(&format!("{brick}-color: var(")), "{brick} is not derived in the theme");
+            assert!(bricks.contains(&format!("var({brick}-color)")), "no rule uses {brick}");
         }
     }
 }

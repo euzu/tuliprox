@@ -32,8 +32,6 @@ body {
   --max-dialog-card-height: 300px;
   --media-size-mobile: 600px;
   --app-header-height: 56px;
-  --scrollbar-width: 6px;
-  --scrollbar-border-radius: 4px;
   --action-card-width: 380px;
 
   --gap-micro: 0.3rem;
@@ -68,12 +66,21 @@ body {
   --epg-channels-width: 300px;
   --border-radius: 8px;
   --border-radius-small: 6px;
+  --segment-height: 2.25rem;
+  --segment-padding: 0.9rem;
+  --segment-track-gap: 0.2rem;
+  --tab-height: 2.75rem;
+  --tab-padding: 0.9rem;
+  --side-tabs-width: 14rem;
   --tag-padding: 0.3rem 0.5rem;
   --tag-border-radius: 0.5rem;
   --icon-button-border-radius: 4px;
 
   --source-editor-sidebar-collapsed-width: 2rem;
-  --source-editor-sidebar-expanded-width: 7.5rem;
+  --source-editor-sidebar-expanded-width: 10rem;
+  --source-editor-block-marker-width: 4px;
+  --source-editor-form-width: 56rem;
+  --source-editor-form-sections-width: 13rem;
 
   --dashboard-card-icon-width: 3rem;
 }
@@ -81,23 +88,28 @@ body {
 @media (max-width: size.$mobile-breakpoint) {
   :root,
   body {
-    --gap-mini: 0.1rem;
-    --gap-small: 0.1rem;
-    --gap-default: 0.17rem;
-    --gap-large: 0.33rem;
-    --gap-larger: 0.5rem;
+    --gap-micro: 0.25rem;
+    --gap-mini: 0.25rem;
+    --gap-small: 0.25rem;
+    --gap-default: 0.4rem;
+    --gap-large: 0.75rem;
+    --gap-larger: 1rem;
 
-    --padding-micro: 0.07rem;
-    --padding-mini: 0.17rem;
-    --padding-small: 0.25rem;
-    --padding-default: 0.33rem;
-    --padding-large: 0.5rem;
-    --padding-larger: 0.67rem;
+    --padding-micro: 0.15rem;
+    --padding-mini: 0.35rem;
+    --padding-small: 0.5rem;
+    --padding-default: 0.75rem;
+    --padding-large: 0.75rem;
+    --padding-larger: 1rem;
 
-    --margin-micro: 0.07rem;
-    --margin-mini: 0.17rem;
-    --margin-small: 0.25rem;
-    --margin-default: 0.33rem;
+    --margin-micro: 0.15rem;
+    --margin-mini: 0.35rem;
+    --margin-small: 0.5rem;
+    --margin-default: 0.75rem;
+
+    --segment-height: 2.5rem;
+    --segment-padding: 0.75rem;
+    --tab-padding: 0.75rem;
 
     --font-size-xs: 0.75rem;
     --font-size-sm: 0.8rem;
@@ -327,7 +339,6 @@ body {
 
   --theme-brand-popup-shadow: var(--theme-palette-shadow-popup);
   --theme-brand-card-shadow: var(--theme-palette-shadow-card);
-  --theme-brand-scrollbar-track-shadow: var(--theme-palette-shadow-scrollbar-track);
   // Tinted with the theme's primary color instead of the flat grey palette value, so it matches every theme.
   --theme-brand-scrollbar-handle: color-mix(in srgb, var(--theme-brand-primary) 55%, var(--theme-brand-surface-muted));
   --theme-brand-tab-header-shadow: var(--theme-palette-shadow-tab-header);
@@ -428,8 +439,6 @@ body {
   --theme-brand-brick-port: var(--theme-palette-graph-port);
   --theme-brand-brick-port-border: var(--theme-palette-graph-port-border);
   --theme-brand-brick-port-hover: var(--theme-palette-graph-port-hover);
-  --theme-brand-graph-grid-1: var(--theme-palette-graph-grid-1);
-  --theme-brand-graph-grid-2: var(--theme-palette-graph-grid-2);
 
   --theme-brand-login-logo: var(--theme-palette-login-logo);
   --theme-brand-series-title: var(--theme-palette-series-title);
@@ -481,9 +490,7 @@ body {
   --table-alternate-background-color: var(--theme-brand-surface-toolbar);
   --table-border-color: var(--theme-brand-border-table);
   --playlist-rating-background-color: var(--theme-brand-surface-toolbar-alt);
-  --scrollbar-track-color: var(--theme-brand-surface-toolbar-alt);
   --scrollbar-handle-color: var(--theme-brand-scrollbar-handle);
-  --scrollbar-track-shadow: var(--theme-brand-scrollbar-track-shadow);
 
   --border-color: var(--theme-brand-border);
   --hover-border-color: var(--theme-brand-border-hover);
@@ -523,6 +530,22 @@ body {
   --toolbar-bg-color: var(--theme-brand-surface-toolbar-alt);
   --toolbar-button-hover-background-color: var(--theme-brand-primary-tool-hover);
   --tabset-background-color: var(--theme-brand-surface-tabset);
+  // A sunken track, the selected part lies raised on it.
+  --segment-track-background-color: light-dark(
+    color-mix(in srgb, var(--text-color) 10%, var(--background-color)),
+    color-mix(in srgb, var(--theme-palette-contrast-base) 40%, var(--background-color))
+  );
+  --segment-track-border-color: var(--border-color);
+  --segment-track-shadow: inset 0 1px 3px light-dark(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.5));
+  --segment-color: var(--modest-text-color);
+  --segment-hover-color: var(--text-color);
+  --segment-selected-background-color: light-dark(
+    color-mix(in srgb, var(--theme-palette-contrast-inverse) 80%, var(--background-color)),
+    color-mix(in srgb, var(--text-color) 20%, var(--background-color))
+  );
+  --segment-selected-color: var(--text-color);
+  --segment-selected-shadow: 0 1px 3px light-dark(rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0.6));
+
   --tab-background-color: var(--theme-brand-surface-tab);
   --tab-hover-background-color: var(--theme-brand-primary-tab-hover);
   --tab-active-background-color: var(--theme-brand-primary-tab-active);
@@ -736,66 +759,27 @@ body {
   --glass-input-border-color: var(--theme-brand-border-input);
   --glass-input-background-color: var(--theme-brand-surface-glass-input);
 
-  --graph-paper-line-color-1: var(--theme-brand-graph-grid-1);
-  --graph-paper-line-color-2: var(--theme-brand-graph-grid-2);
+  --graph-paper-dot-color: color-mix(in srgb, var(--text-color) 22%, transparent);
 
-  --brick-input-xtream-border-color: color-mix(in srgb, var(--theme-brand-brick-input-xtream) 80%, transparent);
-  --brick-input-xtream-background-color: color-mix(in srgb, var(--theme-brand-brick-input-xtream) 53%, transparent);
-  --brick-input-xtream-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-xtream) 50%, transparent);
-  --brick-input-m3u-border-color: color-mix(in srgb, var(--theme-brand-brick-input-m3u) 80%, transparent);
-  --brick-input-m3u-background-color: color-mix(in srgb, var(--theme-brand-brick-input-m3u) 53%, transparent);
-  --brick-input-m3u-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-m3u) 50%, transparent);
-  --brick-input-library-border-color: color-mix(in srgb, var(--theme-brand-brick-input-library) 80%, transparent);
-  --brick-input-library-background-color: color-mix(in srgb, var(--theme-brand-brick-input-library) 53%, transparent);
-  --brick-input-library-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-library) 50%, transparent);
-  --brick-input-music-library-border-color: color-mix(in srgb, var(--theme-brand-brick-input-music-library) 80%, transparent);
-  --brick-input-music-library-background-color: color-mix(in srgb, var(--theme-brand-brick-input-music-library) 53%, transparent);
-  --brick-input-music-library-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-music-library) 50%, transparent);
-  --brick-input-music-radio-border-color: color-mix(in srgb, var(--theme-brand-brick-input-music-radio) 80%, transparent);
-  --brick-input-music-radio-background-color: color-mix(in srgb, var(--theme-brand-brick-input-music-radio) 53%, transparent);
-  --brick-input-music-radio-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-music-radio) 50%, transparent);
-  --brick-input-staged-border-color: color-mix(in srgb, var(--theme-brand-brick-input-staged) 80%, transparent);
-  --brick-input-staged-background-color: color-mix(in srgb, var(--theme-brand-brick-input-staged) 53%, transparent);
-  --brick-input-staged-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-staged) 50%, transparent);
-  --brick-input-stalker-border-color: color-mix(in srgb, var(--theme-brand-brick-input-stalker) 80%, transparent);
-  --brick-input-stalker-background-color: color-mix(in srgb, var(--theme-brand-brick-input-stalker) 53%, transparent);
-  --brick-input-stalker-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-stalker) 50%, transparent);
-  --brick-input-jellyfin-border-color: color-mix(in srgb, var(--theme-brand-brick-input-jellyfin) 80%, transparent);
-  --brick-input-jellyfin-background-color: color-mix(in srgb, var(--theme-brand-brick-input-jellyfin) 53%, transparent);
-  --brick-input-jellyfin-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-jellyfin) 50%, transparent);
-  --brick-input-emby-border-color: color-mix(in srgb, var(--theme-brand-brick-input-emby) 80%, transparent);
-  --brick-input-emby-background-color: color-mix(in srgb, var(--theme-brand-brick-input-emby) 53%, transparent);
-  --brick-input-emby-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-emby) 50%, transparent);
-  --brick-input-plex-border-color: color-mix(in srgb, var(--theme-brand-brick-input-plex) 80%, transparent);
-  --brick-input-plex-background-color: color-mix(in srgb, var(--theme-brand-brick-input-plex) 53%, transparent);
-  --brick-input-plex-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-plex) 50%, transparent);
-  --brick-epg-source-border-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 80%, transparent);
-  --brick-epg-source-background-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 53%, transparent);
-  --brick-epg-source-shadow-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 50%, transparent);
-  --brick-target-border-color: color-mix(in srgb, var(--theme-brand-brick-target) 80%, transparent);
-  --brick-target-background-color: color-mix(in srgb, var(--theme-brand-brick-target) 53%, transparent);
-  --brick-target-shadow-color: color-mix(in srgb, var(--theme-brand-brick-target) 50%, transparent);
-  --brick-output-border-color: color-mix(in srgb, var(--theme-brand-brick-output) 80%, transparent);
-  --brick-output-background-color: color-mix(in srgb, var(--theme-brand-brick-output) 53%, transparent);
-  --brick-output-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output) 50%, transparent);
-  --brick-output-xtream-border-color: color-mix(in srgb, var(--theme-brand-brick-output-xtream) 80%, transparent);
-  --brick-output-xtream-background-color: color-mix(in srgb, var(--theme-brand-brick-output-xtream) 53%, transparent);
-  --brick-output-xtream-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-xtream) 50%, transparent);
-  --brick-output-m3u-border-color: color-mix(in srgb, var(--theme-brand-brick-output-m3u) 80%, transparent);
-  --brick-output-m3u-background-color: color-mix(in srgb, var(--theme-brand-brick-output-m3u) 53%, transparent);
-  --brick-output-m3u-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-m3u) 50%, transparent);
-  --brick-output-hdhomerun-border-color: color-mix(in srgb, var(--theme-brand-brick-output-hdhomerun) 80%, transparent);
-  --brick-output-hdhomerun-background-color: color-mix(in srgb, var(--theme-brand-brick-output-hdhomerun) 53%, transparent);
-  --brick-output-hdhomerun-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-hdhomerun) 50%, transparent);
-  --brick-output-strm-border-color: color-mix(in srgb, var(--theme-brand-brick-output-strm) 80%, transparent);
-  --brick-output-strm-background-color: color-mix(in srgb, var(--theme-brand-brick-output-strm) 53%, transparent);
-  --brick-output-strm-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-strm) 50%, transparent);
-  --brick-output-subsonic-border-color: color-mix(in srgb, var(--theme-brand-brick-output-subsonic) 80%, transparent);
-  --brick-output-subsonic-background-color: color-mix(in srgb, var(--theme-brand-brick-output-subsonic) 53%, transparent);
-  --brick-output-subsonic-shadow-color: color-mix(in srgb, var(--theme-brand-brick-output-subsonic) 50%, transparent);
-  --brick-plugin-border-color: color-mix(in srgb, var(--theme-brand-brick-plugin) 80%, transparent);
-  --brick-plugin-background-color: color-mix(in srgb, var(--theme-brand-brick-plugin) 53%, transparent);
-  --brick-plugin-shadow-color: color-mix(in srgb, var(--theme-brand-brick-plugin) 50%, transparent);
+  --brick-input-xtream-color: var(--theme-brand-brick-input-xtream);
+  --brick-input-m3u-color: var(--theme-brand-brick-input-m3u);
+  --brick-input-library-color: var(--theme-brand-brick-input-library);
+  --brick-input-music-library-color: var(--theme-brand-brick-input-music-library);
+  --brick-input-music-radio-color: var(--theme-brand-brick-input-music-radio);
+  --brick-input-staged-color: var(--theme-brand-brick-input-staged);
+  --brick-input-stalker-color: var(--theme-brand-brick-input-stalker);
+  --brick-input-jellyfin-color: var(--theme-brand-brick-input-jellyfin);
+  --brick-input-emby-color: var(--theme-brand-brick-input-emby);
+  --brick-input-plex-color: var(--theme-brand-brick-input-plex);
+  --brick-epg-source-color: var(--theme-brand-brick-epg-source);
+  --brick-target-color: var(--theme-brand-brick-target);
+  --brick-output-color: var(--theme-brand-brick-output);
+  --brick-output-xtream-color: var(--theme-brand-brick-output-xtream);
+  --brick-output-m3u-color: var(--theme-brand-brick-output-m3u);
+  --brick-output-hdhomerun-color: var(--theme-brand-brick-output-hdhomerun);
+  --brick-output-strm-color: var(--theme-brand-brick-output-strm);
+  --brick-output-subsonic-color: var(--theme-brand-brick-output-subsonic);
+  --brick-plugin-color: var(--theme-brand-brick-plugin);
   --brick-port-background-color: var(--theme-brand-brick-port);
   --brick-port-border-color: var(--theme-brand-brick-port-border);
   --brick-port-valid-background-color: var(--theme-brand-positive);

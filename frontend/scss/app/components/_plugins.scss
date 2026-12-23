@@ -761,6 +761,11 @@
     margin: 0;
     padding: 0;
     border: 0;
+
+    .tp__form-field {
+      flex: 1 1 size.$config-field-min-width;
+      max-width: size.$config-grid-cell-width;
+    }
   }
 
   &__toolbar {

@@ -21,26 +21,13 @@
   font-size: var(--font-size-base);
 }
 
-::-webkit-scrollbar-corner {
-  background-color: transparent;
+html {
+  scrollbar-color: var(--scrollbar-handle-color) transparent;
 }
 
 @media (pointer: fine) {
-  ::-webkit-scrollbar-track {
-    -webkit-box-shadow: var(--scrollbar-track-shadow);
-    border-radius: var(--scrollbar-border-radius);
-    background-color: var(--scrollbar-track-color);
-  }
-
-  ::-webkit-scrollbar {
-    width: var(--scrollbar-width);
-    height: var(--scrollbar-width);
-    background-color: transparent;
-  }
-
-  ::-webkit-scrollbar-thumb {
-    border-radius: var(--scrollbar-width);
-    background-color: var(--scrollbar-handle-color);
+  * {
+    scrollbar-width: thin;
   }
 }
 
