@@ -47,6 +47,7 @@ pub fn HdHomerunConfigView() -> Html {
     // Every device form keeps its own state. A new revision rebuilds them all when the list is replaced
     // or a device in the middle goes away, so no form continues with the values of another device.
     let revision = use_state(|| 0_u32);
+    let shown_mode = use_mut_ref(|| None::<bool>);
 
     {
         use_emit_config_form(&form_state, config_view_ctx.on_form_change.clone(), ConfigForm::HdHomerun);
@@ -55,15 +56,18 @@ pub fn HdHomerunConfigView() -> Html {
     {
         let form_state = form_state.clone();
         let revision = revision.clone();
+        let shown_mode = shown_mode.clone();
         let hdhr_config = config_ctx.config.as_ref().and_then(|c| c.config.hdhomerun.clone());
 
-        use_effect_with((hdhr_config, *config_view_ctx.edit_mode), move |(hdhr_cfg, _mode)| {
-            if let Some(hdhr) = hdhr_cfg {
-                form_state.dispatch(HdHomeRunConfigFormAction::SetAll((*hdhr).clone()));
-            } else {
-                form_state.dispatch(HdHomeRunConfigFormAction::SetAll(HdHomeRunConfigDto::default()));
+        use_effect_with((hdhr_config, *config_view_ctx.edit_mode), move |(hdhr_cfg, mode)| {
+            let config = hdhr_cfg.clone().unwrap_or_default();
+            let is_mode_changed = shown_mode.replace(Some(*mode)) != Some(*mode);
+            // The setup wizard hands every edit back as the new config. The forms already show it, and
+            // rebuilding them would take the focus away while typing.
+            if is_mode_changed || config.devices != form_state.form.devices {
+                revision.set(revision.wrapping_add(1));
             }
-            revision.set(revision.wrapping_add(1));
+            form_state.dispatch(HdHomeRunConfigFormAction::SetAll(config));
             || ()
         });
     }
