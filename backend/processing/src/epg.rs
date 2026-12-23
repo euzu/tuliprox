@@ -55,6 +55,7 @@ pub async fn get_input_raw_xmltv_file_path(
 ) -> std::io::Result<PathBuf> {
     let source = EpgSource {
         name: None,
+        account_input: None,
         source_type: EpgSourceType::Xmltv,
         url: url.to_string(),
         priority: 0,
@@ -102,6 +103,40 @@ fn epg_source_route(
     snapshot.route_for_account_url(input, input.account_name_of_url(url), url)
 }
 
+/// The input that `epg_source` is fetched with: its account, headers and proxy. For an `auto` source of another
+/// input that is the other input, whose credentials are part of the address.
+fn epg_fetch_input<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
+    epg_source: &EpgSource,
+    ctx: &PlaylistProcessingContext<E, M, P>,
+    input: &ConfigInput,
+) -> Result<Option<Arc<ConfigInput>>, TuliproxError> {
+    let Some(account) = epg_source.account_input.as_ref().filter(|account| **account != input.name) else {
+        return Ok(None);
+    };
+    let sources = ctx.config.sources.load();
+    let found = sources.get_input_by_name(account).cloned();
+    found
+        .map(Some)
+        .ok_or_else(|| TuliproxError::ConfigEpg(format!("Input '{account}' of an EPG source does not exist")))
+}
+
+/// Whether the account that delivers `epg_source` must not be contacted: its input is in maintenance, or it is
+/// another input that is switched off or has no valid account left.
+fn is_epg_account_paused<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
+    epg_source: &EpgSource,
+    ctx: &PlaylistProcessingContext<E, M, P>,
+    input: &ConfigInput,
+) -> bool {
+    let Some(account) = epg_source.account_input.as_deref() else { return false };
+    if ctx.is_input_in_maintenance(account) {
+        return true;
+    }
+    let Ok(Some(account)) = epg_fetch_input(epg_source, ctx, input) else { return false };
+    let is_usable =
+        account.account_slots().any(|slot| slot.enabled && !tuliprox_core::model::is_input_expired(slot.exp_date));
+    !is_usable
+}
+
 async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     epg_source: &EpgSource,
     ctx: &PlaylistProcessingContext<E, M, P>,
@@ -133,6 +168,10 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
             }
         }
     }
+
+    // The file and its age belong to `input`, the request to the account behind the address.
+    let account_input = epg_fetch_input(epg_source, ctx, input)?;
+    let input = account_input.as_deref().unwrap_or(input);
 
     // The route of the account that serves this EPG URL, and the client it belongs to. It is part of
     // the download key: two inputs can fetch the same url through different proxies. An automatic
@@ -504,8 +543,9 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
                 let label = epg_source_label(&epg_source.url);
                 let now = shared::utils::current_time_secs();
-                let is_kept =
-                    ctx.epg_refresh.as_deref().is_some_and(|refresh| !refresh.selects(epg_source.name.as_deref()));
+                let is_paused = is_epg_account_paused(epg_source, ctx, input);
+                let is_kept = is_paused
+                    || ctx.epg_refresh.as_deref().is_some_and(|refresh| !refresh.selects(epg_source.name.as_deref()));
                 if is_kept {
                     if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
                         stored_file_paths.push(path.clone());
@@ -515,6 +555,10 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
                         }
                         continue;
                     }
+                }
+                // A paused account is not contacted, also not for the guide of another input.
+                if is_paused {
+                    continue;
                 }
                 match download_epg_file(epg_source, ctx, input, headers, storage_dir).await {
                     Ok(file_path) => {
@@ -655,6 +699,7 @@ mod tests {
     fn source(source_type: EpgSourceType, url: &str, channel_id: Option<&str>) -> EpgSource {
         EpgSource {
             name: None,
+            account_input: None,
             source_type,
             url: url.to_string(),
             priority: 0,
@@ -1691,6 +1736,111 @@ mod tests {
         let (guide, errors) = get_xmltv(&refresh, &input, None, &storage_dir).await;
         assert_eq!(errors.len(), 2);
         assert!(guide.is_none_or(|guide| guide.get_epg_sources().is_empty()));
+    }
+
+    struct PausedInput(&'static str);
+
+    impl tuliprox_core::model::MaintenanceGate for PausedInput {
+        fn is_in_maintenance(&self, input_name: &str) -> bool { input_name == self.0 }
+    }
+
+    /// `account` and an input with other headers that links the `auto` guide of `account`.
+    fn inputs_with_a_linked_auto_guide(server: &RecordingEpgServer) -> (ConfigInput, ConfigInput) {
+        let url = format!("{}/xmltv.php?username=u&password=p", server.base_url);
+        let mut account = xmltv_input("account", &url);
+        account.headers.insert("X-Token".to_string(), "account".to_string());
+        let mut linking = xmltv_input("linking", &url);
+        linking.headers.insert("X-Token".to_string(), "linking".to_string());
+        for input in [&mut account, &mut linking] {
+            input.enabled = true;
+            input.epg.as_mut().unwrap().sources[0].account_input = Some("account".intern());
+        }
+        (account, linking)
+    }
+
+    #[tokio::test]
+    async fn a_linked_auto_guide_is_fetched_with_the_headers_of_its_account() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let server = RecordingEpgServer::start(xmltv_body("sport-1")).await;
+        let (account, linking) = inputs_with_a_linked_auto_guide(&server);
+        let ctx = test_epg_context(dir.path());
+
+        let (_, errors) = get_xmltv(&ctx, &linking, None, &storage_dir).await;
+        assert_eq!(errors.len(), 1, "the account does not exist yet: {errors:?}");
+        assert_eq!(server.request_count(), 0);
+
+        ctx.config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::new(account.clone())],
+            ..Default::default()
+        }));
+        for input in [&linking, &account] {
+            let (guide, errors) = get_xmltv(&ctx, input, None, &storage_dir).await;
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(guide.expect("guide").get_epg_sources().len(), 1);
+            assert_eq!(stored_guides(input, &storage_dir).await, [xmltv_body("sport-1")]);
+        }
+        // Other headers would make it another download.
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_account_is_not_contacted_for_a_linked_guide() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let server = RecordingEpgServer::start(xmltv_body("sport-1")).await;
+        let (account, linking) = inputs_with_a_linked_auto_guide(&server);
+        let usable = account;
+        let unusable = [
+            ConfigInput { enabled: false, ..usable.clone() },
+            ConfigInput { account_disabled: true, ..usable.clone() },
+            ConfigInput { exp_date: Some(1), ..usable.clone() },
+        ];
+        let ctx = test_epg_context(dir.path());
+        let publish = |account: &ConfigInput| {
+            ctx.config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+                inputs: vec![Arc::new(account.clone())],
+                ..Default::default()
+            }));
+        };
+        for account in &unusable {
+            publish(account);
+            let (_, errors) = get_xmltv(&ctx, &linking, None, &storage_dir).await;
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(server.request_count(), 0);
+
+        publish(&usable);
+        let _ = get_xmltv(&ctx, &linking, None, &storage_dir).await;
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_in_maintenance_is_not_contacted_for_a_linked_guide() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let server = RecordingEpgServer::start(xmltv_body("sport-1")).await;
+        let (account, linking) = inputs_with_a_linked_auto_guide(&server);
+        let context = |is_paused: bool| {
+            let mut ctx = test_epg_context(dir.path());
+            ctx.config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+                inputs: vec![Arc::new(account.clone())],
+                ..Default::default()
+            }));
+            ctx.maintenance = is_paused.then(|| Arc::new(PausedInput("account")) as _);
+            ctx
+        };
+
+        let (guide, errors) = get_xmltv(&context(true), &linking, None, &storage_dir).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(guide.is_none_or(|guide| guide.get_epg_sources().is_empty()));
+        assert_eq!(server.request_count(), 0);
+
+        let _ = get_xmltv(&context(false), &linking, None, &storage_dir).await;
+        assert_eq!(server.request_count(), 1);
+        let (guide, _) = get_xmltv(&context(true), &linking, None, &storage_dir).await;
+        assert_eq!(guide.expect("the stored guide").get_epg_sources().len(), 1);
+        assert_eq!(server.request_count(), 1);
     }
 
     #[test]

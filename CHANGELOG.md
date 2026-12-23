@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **EPG sources are separate from inputs.** Every guide is defined once in `epg_sources` with a name, and an input only
+  links the ones it uses, with priority and logo override. `url: auto` works there too: `input` names the account that
+  delivers the guide, and other inputs can use the same guide. Guides that are defined inside inputs move to
+  `epg_sources` at the first start. Priorities, comments and `${env:...}` references stay, and the old `source.yml` is
+  kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
+  Versions before this one do not know `input`, so restore the backup before going back.
+  In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead

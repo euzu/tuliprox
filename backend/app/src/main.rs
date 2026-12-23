@@ -384,6 +384,12 @@ async fn main() {
         seed::plugins::ensure_section(&config_paths.config_file_path).await;
     }
 
+    crate::config_loader::epg_source_move::move_epg_sources_at_start(
+        &config_paths.config_file_path,
+        &config_paths.sources_file_path,
+    )
+    .await;
+
     let app_config = crate::config_loader::read_initial_app_config(&mut config_paths, true, true, args.server)
         .await
         .unwrap_or_else(|err| exit!("{err}"));

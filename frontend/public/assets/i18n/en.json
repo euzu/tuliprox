@@ -496,15 +496,14 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
-      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input, 0 downloads on every update, except that a download of the same source finished within the last two minutes is reused.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
-      "SOURCE": "A named EPG source from the canvas, or an own URL for this input only. Priority and logo override stay with the input.",
-      "URL": "The URL of the XMLTV EPG file."
+      "SOURCE": "The EPG source this input uses. Sources are blocks on the canvas. Priority and logo override belong to this link."
     },
     "NAMED_EPG_SOURCE": {
       "NAME": "Unique name of this EPG source. Inputs refer to it, and the EPG status shows it.",
       "TYPE": "XMLTV for a guide with channels and programmes, ICS for a calendar that becomes one channel.",
+      "INPUT": "The input whose account delivers the guide (`auto`). The address follows its URL, user name and password. Choose own URL for any other guide.",
       "URL": "URL or local path of the guide. Every input connected to this source shares one download, unless inputs use different proxy routes or headers, which can cause separate downloads.",
       "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it.",
       "CHANNEL_ID": "ID of the channel that is created from the calendar. Playlist channels refer to it by their EPG ID.",
@@ -561,7 +560,7 @@
       "RADIO_STATION_FORMAT": "Encoded audio format of the stream.",
       "RADIO_STATION_BITRATE": "Encoder bitrate in kbit/s, between 64 and 320.",
       "RADIO_STATION_IDLE": "What the station pipeline does while nobody listens.",
-      "EPG_SOURCES": "Associated EPG (Electronic Program Guide) sources for this input.\n You can use `auto` to create the epg url based on your input settings,\nor you can write the full epg url.",
+      "EPG_SOURCES": "EPG sources this input uses, with priority and logo override. The guides themselves are defined as EPG source blocks on the canvas.",
       "FETCH_METHOD": "HTTP method used to retrieve the input (e.g., GET, POST).",
       "HEADERS": "Custom HTTP headers sent when retrieving the input playlist.",
       "INPUT_TYPE": "Defines the streaming protocol or source format (e.g. xtream, m3u).",
@@ -1630,7 +1629,7 @@
     "EPG_SOURCE_URL": "EPG Source URL",
     "EPG_SOURCE": "EPG source",
     "EPG_SOURCE_OWN_URL": "Own URL",
-    "EPG_SOURCE_SHARE": "Use for several inputs",
+    "EPG_SOURCE_INPUT": "Address from input",
     "EPG_CHANNEL_TITLE": "Channel title",
     "EPG_MATCH_NAMES": "More names",
     "EPG_TIMESHIFT": "Epg Timeshift",
@@ -4029,7 +4028,9 @@
     "EPG_SOURCE_NAME_REQUIRED": "Enter a name for the EPG source.",
     "EPG_SOURCE_NAME_TAKEN": "This name is already used by another EPG source.",
     "EPG_SOURCE_URL_REQUIRED": "Enter the URL of the EPG source.",
-    "EPG_SOURCE_AUTO_REFUSED": "`auto` belongs to one input. Set it in the EPG list of that input.",
+    "EPG_SOURCE_INPUT_REQUIRED": "Choose the input whose account delivers the guide.",
+    "EPG_SOURCE_INPUT_IN_USE": "These EPG sources get their address from this input. Change or delete them first:",
+    "EPG_SOURCE_NONE_DEFINED": "There is no EPG source yet. Add an EPG source block to the canvas first.",
     "EPG_SOURCE_CHANNEL_ID_REQUIRED": "A calendar source needs a channel ID."
   },
   "SETUP": {

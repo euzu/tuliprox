@@ -1,7 +1,7 @@
 use crate::{
     app::components::{
-        build_options, input::Input, select::Select, selection_first, BlockId, BlockInstance, Card, DropDownSelection,
-        EditMode, EditorFormShell, SourceEditorContext,
+        build_options, input::Input, select::Select, selection_first, BlockId, BlockInstance, Card, DropDownOption,
+        DropDownSelection, EditMode, EditorFormShell, SourceEditorContext,
     },
     config_field, config_field_child, config_field_optional, edit_field_list, edit_field_text, edit_field_text_option,
     generate_form_reducer,
@@ -15,6 +15,8 @@ use yew::{component, html, use_context, use_effect_with, use_reducer, Callback, 
 const LABEL_NAME: &str = "LABEL.NAME";
 const LABEL_TYPE: &str = "LABEL.TYPE";
 const LABEL_URL: &str = "LABEL.EPG_SOURCE_URL";
+const LABEL_ACCOUNT: &str = "LABEL.EPG_SOURCE_INPUT";
+const LABEL_OWN_URL: &str = "LABEL.EPG_SOURCE_OWN_URL";
 const LABEL_CACHE_DURATION: &str = "LABEL.CACHE_DURATION";
 const LABEL_CHANNEL_ID: &str = "LABEL.EPG_CHANNEL_ID";
 const LABEL_CHANNEL_TITLE: &str = "LABEL.EPG_CHANNEL_TITLE";
@@ -24,6 +26,8 @@ const LABEL_TIMEZONE: &str = "LABEL.TIMEZONE";
 const TYPE_XMLTV: &str = "XMLTV";
 const TYPE_ICS: &str = "ICS";
 
+const AUTO_URL: &str = "auto";
+
 generate_form_reducer!(
     state: NamedEpgSourceFormState { form: NamedEpgSourceDto },
     action_name: NamedEpgSourceFormAction,
@@ -31,6 +35,7 @@ generate_form_reducer!(
         Name => name: String,
         SourceType => source_type: EpgSourceTypeDto,
         Url => url: String,
+        Account => input: Option<String>,
         CacheDuration => cache_duration: Option<String>,
         ChannelId => channel_id: Option<String>,
         ChannelTitle => channel_title: Option<String>,
@@ -60,8 +65,12 @@ fn checked_source(form: &NamedEpgSourceDto, taken: &[String]) -> Result<NamedEpg
     if source.url.is_empty() {
         return Err("MESSAGES.EPG_SOURCE_URL_REQUIRED");
     }
-    if source.url.eq_ignore_ascii_case("auto") {
-        return Err("MESSAGES.EPG_SOURCE_AUTO_REFUSED");
+    let is_auto = source.source_type == EpgSourceTypeDto::Xmltv && source.url.eq_ignore_ascii_case(AUTO_URL);
+    if is_auto && source.input.is_none() {
+        return Err("MESSAGES.EPG_SOURCE_INPUT_REQUIRED");
+    }
+    if !is_auto {
+        source.input = None;
     }
     match source.source_type {
         // An XMLTV source with calendar settings is refused by the server.
@@ -124,6 +133,7 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
 
     let form = &form_state.form;
     let is_ics = form.source_type == EpgSourceTypeDto::Ics;
+    let account = form.input.clone().filter(|_| !is_ics);
     let timezone =
         form.ics.as_ref().map_or_else(|| IcsEpgSourceConfigDto::default().timezone, |ics| ics.timezone.clone());
 
@@ -137,6 +147,28 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                 };
                 form_state.dispatch(NamedEpgSourceFormAction::SourceType(source_type));
             })
+        };
+        let on_account = {
+            let form_state = form_state.clone();
+            Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                let account = selection_first(&selection).filter(|name| !name.is_empty()).map(ToString::to_string);
+                // The address of an own URL starts empty, `auto` means nothing without an input.
+                if account.is_some() != form_state.form.input.is_some() {
+                    let url = if account.is_some() { AUTO_URL } else { "" };
+                    form_state.dispatch(NamedEpgSourceFormAction::Url(url.to_string()));
+                }
+                form_state.dispatch(NamedEpgSourceFormAction::Account(account));
+            })
+        };
+        let accounts = {
+            let own = DropDownOption::new("", html! { translate.t(LABEL_OWN_URL) }, account.is_none());
+            let names = &source_editor_ctx.epg_accounts;
+            // An input that does not exist stays visible.
+            let unknown = account.iter().filter(|name| !names.contains(name));
+            let inputs = names.iter().chain(unknown);
+            let inputs =
+                inputs.map(|name| DropDownOption::new(name, html! { name.clone() }, account.as_ref() == Some(name)));
+            Rc::new(std::iter::once(own).chain(inputs).collect::<Vec<_>>())
         };
         let on_timezone = {
             let form_state = form_state.clone();
@@ -156,7 +188,14 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                 { config_field_child!(translate.t(LABEL_TYPE), "NAMED_EPG_SOURCE.TYPE", {
                     html! { <Select name="epg_source_type" multi_select={false} on_select={on_type} options={types} /> }
                 })}
-                { edit_field_text!(form_state, translate.t(LABEL_URL), url, NamedEpgSourceFormAction::Url) }
+                if !is_ics {
+                    { config_field_child!(translate.t(LABEL_ACCOUNT), "NAMED_EPG_SOURCE.INPUT", {
+                        html! { <Select name="epg_source_input" multi_select={false} on_select={on_account} options={accounts} /> }
+                    })}
+                }
+                if account.is_none() {
+                    { edit_field_text!(form_state, translate.t(LABEL_URL), url, NamedEpgSourceFormAction::Url) }
+                }
                 { edit_field_text_option!(form_state, translate.t(LABEL_CACHE_DURATION), cache_duration, NamedEpgSourceFormAction::CacheDuration) }
                 if is_ics {
                     { edit_field_text_option!(form_state, translate.t(LABEL_CHANNEL_ID), channel_id, NamedEpgSourceFormAction::ChannelId) }
@@ -182,7 +221,13 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                 { config_field_child!(translate.t(LABEL_TYPE), "NAMED_EPG_SOURCE.TYPE", {
                     html! { <span class="tp__form-field__value">{type_name(form.source_type)}</span> }
                 })}
-                { config_field!(form, translate.t(LABEL_URL), url) }
+                if let Some(account) = &account {
+                    { config_field_child!(translate.t(LABEL_ACCOUNT), "NAMED_EPG_SOURCE.INPUT", {
+                        html! { <span class="tp__form-field__value">{account.clone()}</span> }
+                    })}
+                } else {
+                    { config_field!(form, translate.t(LABEL_URL), url) }
+                }
                 { config_field_optional!(form, translate.t(LABEL_CACHE_DURATION), cache_duration) }
                 if is_ics {
                     { config_field_optional!(form, translate.t(LABEL_CHANNEL_ID), channel_id) }
@@ -231,6 +276,16 @@ mod tests {
     }
 
     #[test]
+    fn the_input_belongs_to_auto_only() {
+        let form = NamedEpgSourceDto { url: "auto".into(), input: Some("main".into()), ..source() };
+        let account = |form: &NamedEpgSourceDto| checked_source(form, &[]).unwrap().input;
+        assert_eq!(account(&form).as_deref(), Some("main"));
+        assert_eq!(account(&NamedEpgSourceDto { url: "/data/x.xml".into(), ..form.clone() }), None);
+        let calendar = NamedEpgSourceDto { source_type: EpgSourceTypeDto::Ics, channel_id: Some("f1".into()), ..form };
+        assert_eq!(account(&calendar), None);
+    }
+
+    #[test]
     fn a_form_with_a_missing_or_used_value_is_refused() {
         let refused = |form: NamedEpgSourceDto| checked_source(&form, &["guide".into()]).unwrap_err();
         assert_eq!(refused(source()), "MESSAGES.EPG_SOURCE_NAME_TAKEN");
@@ -242,7 +297,7 @@ mod tests {
         );
         assert_eq!(
             refused(NamedEpgSourceDto { url: "AUTO".into(), ..free.clone() }),
-            "MESSAGES.EPG_SOURCE_AUTO_REFUSED"
+            "MESSAGES.EPG_SOURCE_INPUT_REQUIRED"
         );
         assert_eq!(
             refused(NamedEpgSourceDto { source_type: EpgSourceTypeDto::Ics, ..free }),

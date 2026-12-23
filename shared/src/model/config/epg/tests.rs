@@ -19,7 +19,7 @@ fn ics_source(url: &str, channel_id: Option<&str>) -> EpgSourceDto {
 fn xmltv_source_without_type_remains_valid() {
     let mut cfg =
         EpgConfigDto { sources: Some(vec![xmltv_source("http://example.com/xmltv.php")]), ..Default::default() };
-    cfg.prepare(&[], || Err("no auto".to_owned()), true).expect("prepare failed");
+    cfg.prepare(&[], |_| Err("no auto".to_owned()), true).expect("prepare failed");
     assert_eq!(cfg.t_sources.len(), 1);
     assert_eq!(cfg.t_sources[0].source_type, EpgSourceTypeDto::Xmltv);
     assert_eq!(cfg.t_sources[0].url, "http://example.com/xmltv.php");
@@ -31,7 +31,7 @@ fn provider_scheme_kept_unresolved() {
     source.priority = 1;
     source.logo_override = true;
     let mut cfg = EpgConfigDto { sources: Some(vec![source]), ..Default::default() };
-    cfg.prepare(&[], || Err("no auto".to_owned()), true).expect("prepare failed");
+    cfg.prepare(&[], |_| Err("no auto".to_owned()), true).expect("prepare failed");
     assert_eq!(cfg.t_sources.len(), 1);
     assert_eq!(cfg.t_sources[0].url, "provider://myprovider/xmltv.php?username=u&password=p");
     assert_eq!(cfg.t_sources[0].priority, 1);
@@ -41,7 +41,7 @@ fn provider_scheme_kept_unresolved() {
 #[test]
 fn xmltv_auto_url_used() {
     let mut cfg = EpgConfigDto { sources: Some(vec![xmltv_source(AUTO_URL)]), ..Default::default() };
-    cfg.prepare(&[], || Ok("http://auto.example.com/xmltv.php?username=u&password=p".to_owned()), true)
+    cfg.prepare(&[], |_| Ok("http://auto.example.com/xmltv.php?username=u&password=p".to_owned()), true)
         .expect("prepare failed");
     assert_eq!(cfg.t_sources.len(), 1);
     assert!(cfg.t_sources[0].url.starts_with("http://auto.example.com/"));
@@ -51,14 +51,14 @@ fn xmltv_auto_url_used() {
 fn include_computed_false_skips_resolution() {
     let mut cfg =
         EpgConfigDto { sources: Some(vec![xmltv_source("provider://myprovider/xmltv.php")]), ..Default::default() };
-    cfg.prepare(&[], || Err("no auto".to_owned()), false).expect("prepare with include_computed=false should succeed");
+    cfg.prepare(&[], |_| Err("no auto".to_owned()), false).expect("prepare with include_computed=false should succeed");
     assert_eq!(cfg.t_sources.len(), 0);
 }
 
 #[test]
 fn ics_auto_url_is_rejected() {
     let mut cfg = EpgConfigDto { sources: Some(vec![ics_source(AUTO_URL, Some("f1.calendar"))]), ..Default::default() };
-    let err = cfg.prepare(&[], || Ok("http://auto.example.com/xmltv.php".to_owned()), true).unwrap_err();
+    let err = cfg.prepare(&[], |_| Ok("http://auto.example.com/xmltv.php".to_owned()), true).unwrap_err();
     assert!(err.to_string().contains("only supported for XMLTV"));
 }
 
@@ -66,7 +66,7 @@ fn ics_auto_url_is_rejected() {
 fn ics_requires_channel_id() {
     let mut cfg =
         EpgConfigDto { sources: Some(vec![ics_source("https://example.com/f1.ics", None)]), ..Default::default() };
-    let err = cfg.prepare(&[], || Err("no auto".to_owned()), true).unwrap_err();
+    let err = cfg.prepare(&[], |_| Err("no auto".to_owned()), true).unwrap_err();
     assert!(err.to_string().contains("channel_id is required"));
 }
 
@@ -74,7 +74,7 @@ fn ics_requires_channel_id() {
 fn ics_webcal_url_is_normalized_to_https() {
     for url in ["webcal://example.com/f1.ics", "WEBcal://example.com/f1.ics"] {
         let mut cfg = EpgConfigDto { sources: Some(vec![ics_source(url, Some("f1.calendar"))]), ..Default::default() };
-        cfg.prepare(&[], || Err("no auto".to_owned()), true).expect("prepare failed");
+        cfg.prepare(&[], |_| Err("no auto".to_owned()), true).expect("prepare failed");
         assert_eq!(cfg.t_sources[0].url, "https://example.com/f1.ics");
     }
 }
@@ -112,7 +112,7 @@ fn ics_unsupported_scheme_is_rejected() {
         sources: Some(vec![ics_source("ftp://example.com/f1.ics", Some("f1.calendar"))]),
         ..Default::default()
     };
-    let err = cfg.prepare(&[], || Err("no auto".to_owned()), true).unwrap_err();
+    let err = cfg.prepare(&[], |_| Err("no auto".to_owned()), true).unwrap_err();
     assert!(err.to_string().contains("Unsupported ICS url scheme"));
 }
 
@@ -122,7 +122,7 @@ fn ics_match_names_are_trimmed_and_empty_values_removed() {
     source.channel_title = Some(" Formula 1 ".to_owned());
     source.match_names = vec![" F1 ".to_owned(), String::new(), "  ".to_owned(), "Formel 1".to_owned()];
     let mut cfg = EpgConfigDto { sources: Some(vec![source]), ..Default::default() };
-    cfg.prepare(&[], || Err("no auto".to_owned()), true).expect("prepare failed");
+    cfg.prepare(&[], |_| Err("no auto".to_owned()), true).expect("prepare failed");
     assert_eq!(cfg.t_sources[0].channel_id.as_deref(), Some("f1.calendar"));
     assert_eq!(cfg.t_sources[0].channel_title.as_deref(), Some("Formula 1"));
     assert_eq!(cfg.t_sources[0].match_names, vec!["F1", "Formel 1"]);
@@ -290,7 +290,7 @@ fn a_link_gives_the_same_source_as_the_settings_in_the_input() {
 
     let prepare = |source: EpgSourceDto| {
         let mut cfg = EpgConfigDto { sources: Some(vec![source]), ..Default::default() };
-        cfg.prepare(std::slice::from_ref(&named), || Err("no auto".to_owned()), true).expect("prepare failed");
+        cfg.prepare(std::slice::from_ref(&named), |_| Err("no auto".to_owned()), true).expect("prepare failed");
         cfg
     };
     let (inline, linked) = (prepare(inline), prepare(linked));
@@ -306,7 +306,7 @@ fn a_link_gives_the_same_source_as_the_settings_in_the_input() {
 fn a_link_to_an_untrimmed_name_stores_the_trimmed_name() {
     let named = [named_source(" guide ", "https://example.com/guide.xml")];
     let mut cfg = EpgConfigDto { sources: Some(vec![link("guide")]), ..Default::default() };
-    cfg.prepare(&named, || Err("no auto".to_owned()), true).expect("prepare failed");
+    cfg.prepare(&named, |_| Err("no auto".to_owned()), true).expect("prepare failed");
     assert_eq!(cfg.t_sources[0].t_name.as_deref(), Some("guide"));
 }
 

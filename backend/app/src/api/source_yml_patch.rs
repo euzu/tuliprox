@@ -2173,9 +2173,10 @@ pub(crate) fn merge_runtime_document(
         .flat_map(|input| std::iter::once(input.id).chain(input.aliases.iter().flatten().map(|alias| alias.id)))
         .max()
         .unwrap_or(0);
+    let mut changed_accounts = Vec::new();
     for (input, updated) in next.inputs.iter_mut().zip(doc.inputs) {
         let input = Arc::make_mut(input);
-        let root_changed =
+        let mut is_account_changed =
             input.url != updated.url || input.username != updated.username || input.password != updated.password;
         input.url = updated.url;
         input.username = updated.username;
@@ -2218,14 +2219,22 @@ pub(crate) fn merge_runtime_document(
                 }
                 converted.push(runtime);
             }
+            // The guide address of a batch input comes from its first enabled alias. Without one it stays.
+            is_account_changed |= converted.iter().any(|alias| alias.enabled)
+                && !previous.iter().map(guide_account).eq(converted.iter().map(guide_account));
             input.aliases = Some(converted);
         }
-        if root_changed {
-            input.refresh_auto_epg_sources()?;
+        if is_account_changed {
+            changed_accounts.push(Arc::clone(&input.name));
         }
     }
+    tuliprox_core::model::refresh_auto_epg_sources(&mut next.inputs, &changed_accounts)?;
     next.group_lookup = shared::model::provider_saturation::build_group_lookup(&next.inputs);
     Ok(next)
+}
+
+fn guide_account(alias: &crate::model::ConfigInputAlias) -> (bool, &str, Option<&str>, Option<&str>) {
+    (alias.enabled, &alias.url, alias.username.as_deref(), alias.password.as_deref())
 }
 
 pub(crate) fn apply_runtime_source_patches(
@@ -2797,6 +2806,64 @@ mod tests {
     // -----------------------------------------------------------------------
     // End-to-end: the central transaction against a real on-disk source.yml.
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn another_alias_of_a_batch_input_changes_the_guide_address_of_the_inputs_that_link_it() {
+        use shared::model::{ConfigInputAliasDto, ConfigInputDto, EpgConfigDto, EpgSourceDto, NamedEpgSourceDto};
+        let alias = |id: u16, user: &str| ConfigInputAliasDto {
+            id,
+            name: user.into(),
+            url: "http://p.invalid".into(),
+            username: Some(user.into()),
+            password: Some("secret".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        let link = EpgSourceDto { source: Some("guide".into()), ..Default::default() };
+        let mut sources = SourcesConfigDto {
+            epg_sources: Some(vec![NamedEpgSourceDto {
+                name: "guide".into(),
+                url: "auto".into(),
+                input: Some("batch".into()),
+                ..Default::default()
+            }]),
+            inputs: vec![
+                ConfigInputDto {
+                    id: 1,
+                    name: "batch".into(),
+                    aliases: Some(vec![alias(2, "one"), alias(3, "two")]),
+                    ..Default::default()
+                },
+                ConfigInputDto {
+                    id: 4,
+                    name: "linking".into(),
+                    epg: Some(EpgConfigDto { sources: Some(vec![link]), ..Default::default() }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        sources.resolve_auto_epg_sources().expect("addresses");
+        sources.inputs[1].prepare_epg(true, sources.epg_sources.as_deref().expect("entries")).expect("links");
+        let current = crate::model::SourcesConfig {
+            inputs: sources.inputs.iter().map(|input| Arc::new(crate::model::ConfigInput::from(input))).collect(),
+            ..Default::default()
+        };
+        let address =
+            |sources: &crate::model::SourcesConfig| sources.inputs[1].epg.as_ref().expect("epg").sources[0].url.clone();
+        let guide_of = |user: &str| format!("http://p.invalid/xmltv.php?username={user}&password=secret");
+        assert_eq!(address(&current), guide_of("one"));
+
+        let mut document = runtime_patch_document(&current);
+        document.inputs[0].aliases.as_mut().expect("aliases")[0].enabled = false;
+        let next = merge_runtime_document(&current, document).expect("merged");
+        assert_eq!(address(&next), guide_of("two"));
+
+        let mut document = runtime_patch_document(&next);
+        document.inputs[0].aliases.as_mut().expect("aliases")[1].enabled = false;
+        let last = merge_runtime_document(&next, document).expect("no enabled account is no error");
+        assert_eq!(address(&last), guide_of("two"));
+    }
 
     mod e2e {
         use super::*;

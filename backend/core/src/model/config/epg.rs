@@ -35,6 +35,8 @@ impl From<EpgSourceType> for EpgSourceTypeDto {
 pub struct EpgSource {
     /// Name in `epg_sources`, `None` for a source defined in the input.
     pub name: Option<Arc<str>>,
+    /// The input whose account built the address, when the source is linked and `auto`.
+    pub account_input: Option<Arc<str>>,
     pub source_type: EpgSourceType,
     pub url: String,
     pub priority: i16,
@@ -52,6 +54,7 @@ impl From<&EpgSourceDto> for EpgSource {
     fn from(dto: &EpgSourceDto) -> Self {
         Self {
             name: dto.t_name.as_deref().map(Internable::intern),
+            account_input: dto.t_input.as_deref().map(Internable::intern),
             source_type: EpgSourceType::from(dto.source_type),
             url: dto.url.clone(),
             priority: dto.priority,
@@ -168,6 +171,59 @@ mod tests {
     use super::*;
     use shared::model::{EpgSourceTypeDto, IcsEpgSourceConfigDto};
 
+    fn refreshed_input(input: crate::model::ConfigInput) -> crate::model::ConfigInput {
+        let changed = [Arc::clone(&input.name)];
+        let mut inputs = [Arc::new(input)];
+        crate::model::refresh_auto_epg_sources(&mut inputs, &changed).unwrap();
+        inputs[0].as_ref().clone()
+    }
+
+    #[test]
+    fn a_changed_account_refreshes_the_inputs_that_link_its_guide() {
+        let input = |name: &str, sources: Vec<EpgSourceDto>| shared::model::ConfigInputDto {
+            name: name.intern(),
+            url: format!("http://{name}.invalid"),
+            username: Some("old".into()),
+            password: Some("secret".into()),
+            epg: Some(EpgConfigDto { sources: Some(sources), ..Default::default() }),
+            ..Default::default()
+        };
+        let link = |name: &str| EpgSourceDto { source: Some(name.into()), priority: 5, ..Default::default() };
+        let named = |account: &str| shared::model::NamedEpgSourceDto {
+            name: format!("{account}_guide"),
+            url: "auto".into(),
+            input: Some(account.into()),
+            ..Default::default()
+        };
+        let own = EpgSourceDto { url: "auto".into(), ..Default::default() };
+        let mut sources = shared::model::SourcesConfigDto {
+            epg_sources: Some(vec![named("a"), named("b")]),
+            inputs: vec![input("a", vec![]), input("b", vec![own]), input("c", vec![link("b_guide"), link("a_guide")])],
+            ..Default::default()
+        };
+        sources.resolve_auto_epg_sources().unwrap();
+        for input in &mut sources.inputs {
+            input.prepare_epg(true, sources.epg_sources.as_deref().unwrap()).unwrap();
+        }
+        let mut inputs: Vec<_> =
+            sources.inputs.iter().map(|input| Arc::new(crate::model::ConfigInput::from(input))).collect();
+        let urls = |inputs: &[Arc<crate::model::ConfigInput>], index: usize| -> Vec<String> {
+            inputs[index].epg.as_ref().unwrap().sources.iter().map(|source| source.url.clone()).collect()
+        };
+        let guide = |name: &str, user: &str| format!("http://{name}.invalid/xmltv.php?username={user}&password=secret");
+        assert_eq!(urls(&inputs, 2), [guide("b", "old"), guide("a", "old")]);
+
+        for input in &mut inputs {
+            Arc::make_mut(input).username = Some("new".into());
+        }
+        let untouched = Arc::clone(&inputs[1]);
+        crate::model::refresh_auto_epg_sources(&mut inputs, &["a".intern()]).unwrap();
+
+        assert_eq!(urls(&inputs, 2), [guide("b", "new"), guide("a", "new")]);
+        assert_eq!(inputs[2].epg.as_ref().unwrap().sources[1].priority, 5);
+        assert!(Arc::ptr_eq(&untouched, &inputs[1]), "an input without a guide of this account stays as it is");
+    }
+
     #[test]
     fn refreshing_auto_keeps_a_linked_source() {
         let named = [shared::model::NamedEpgSourceDto {
@@ -197,7 +253,7 @@ mod tests {
         input.prepare_epg(true, &named).unwrap();
         let mut runtime = crate::model::ConfigInput::from(&input);
         runtime.username = Some("new".into());
-        runtime.refresh_auto_epg_sources().unwrap();
+        let runtime = refreshed_input(runtime);
 
         let sources = &runtime.epg.as_ref().unwrap().sources;
         assert_eq!(sources.len(), 2);
@@ -246,7 +302,7 @@ mod tests {
         assert_eq!(runtime.configured_sources.as_ref().unwrap().len(), 3);
         let mut runtime = crate::model::ConfigInput::from(&input);
         runtime.username = Some("new-user".into());
-        runtime.refresh_auto_epg_sources().unwrap();
+        let runtime = refreshed_input(runtime);
         let refreshed = runtime.epg.as_ref().unwrap();
         assert_eq!(refreshed.configured_sources, dto.sources);
         assert_eq!(refreshed.sources.len(), 3);
@@ -261,12 +317,12 @@ mod tests {
             url: "http://provider.example/xmltv.php?username=old-user&password=old-pass".into(),
             ..Default::default()
         });
-        let mut input = crate::model::ConfigInput {
+        let input = crate::model::ConfigInput {
             username: Some("new-user".into()),
             epg: Some(EpgConfig { sources: vec![source.clone()], configured_sources: None, smart_match: None }),
             ..Default::default()
         };
-        input.refresh_auto_epg_sources().unwrap();
+        let input = refreshed_input(input);
         assert_eq!(input.epg.as_ref().unwrap().sources[0].url, source.url);
     }
 

@@ -496,15 +496,14 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
-      "CACHE_DURATION": "Wie lange der heruntergeladene Guide wiederverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, 0 lädt bei jedem Update neu. Ein Download derselben Quelle aus den letzten zwei Minuten wird trotzdem wiederverwendet.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
-      "SOURCE": "Eine benannte EPG-Quelle von der Arbeitsfläche oder eine eigene URL nur für diesen Input. Priorität und Logo-Ersetzung bleiben beim Input.",
-      "URL": "The URL of the XMLTV EPG file."
+      "SOURCE": "Die EPG-Quelle, die dieser Input nutzt. Quellen sind Blöcke auf der Arbeitsfläche. Priorität und Logo-Ersetzung gehören zu dieser Verknüpfung."
     },
     "NAMED_EPG_SOURCE": {
       "NAME": "Eindeutiger Name dieser EPG-Quelle. Inputs verweisen darauf, und der EPG-Status zeigt ihn an.",
       "TYPE": "XMLTV für ein Programm mit Sendern und Sendungen, ICS für einen Kalender, aus dem ein Sender wird.",
+      "INPUT": "Der Input, dessen Zugang das Programm liefert (`auto`). Die Adresse folgt seiner URL, seinem Benutzernamen und Passwort. Für jedes andere Programm eigene URL wählen.",
       "URL": "URL oder lokaler Pfad des Programms. Alle verbundenen Inputs teilen sich einen Download, es sei denn, die Inputs verwenden unterschiedliche Proxy-Routen oder Header, was getrennte Downloads verursachen kann.",
       "CACHE_DURATION": "Wie lange das geladene Programm weiterverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, der es liest.",
       "CHANNEL_ID": "ID des Senders, der aus dem Kalender entsteht. Sender der Playlist verweisen über ihre EPG-ID darauf.",
@@ -561,7 +560,7 @@
       "RADIO_STATION_FORMAT": "Kodiertes Audioformat des Streams.",
       "RADIO_STATION_BITRATE": "Encoder-Bitrate in kbit/s, zwischen 64 und 320.",
       "RADIO_STATION_IDLE": "Was die Sender-Pipeline tut, wenn niemand hört.",
-      "EPG_SOURCES": "Associated EPG (Electronic Program Guide) sources for this input.\n You can use `auto` to create the epg url based on your input settings,\nor you can write the full epg url.",
+      "EPG_SOURCES": "EPG-Quellen, die dieser Input nutzt, mit Priorität und Logo-Ersetzung. Die Quellen selbst sind eigene Blöcke auf der Arbeitsfläche.",
       "FETCH_METHOD": "HTTP method used to retrieve the input (e.g., GET, POST).",
       "HEADERS": "Custom HTTP headers sent when retrieving the input playlist.",
       "INPUT_TYPE": "Defines the streaming protocol or source format (e.g. xtream, m3u).",
@@ -1625,7 +1624,7 @@
     "EPG_SOURCE_URL": "EPG Source URL",
     "EPG_SOURCE": "EPG-Quelle",
     "EPG_SOURCE_OWN_URL": "Eigene URL",
-    "EPG_SOURCE_SHARE": "Für mehrere Inputs nutzen",
+    "EPG_SOURCE_INPUT": "Adresse von Input",
     "EPG_CHANNEL_TITLE": "Sendertitel",
     "EPG_MATCH_NAMES": "Weitere Namen",
     "EPG_TIMESHIFT": "Epg Timeshift",
@@ -4029,7 +4028,9 @@
     "EPG_SOURCE_NAME_REQUIRED": "Gib einen Namen für die EPG-Quelle ein.",
     "EPG_SOURCE_NAME_TAKEN": "Dieser Name gehört schon zu einer anderen EPG-Quelle.",
     "EPG_SOURCE_URL_REQUIRED": "Gib die URL der EPG-Quelle ein.",
-    "EPG_SOURCE_AUTO_REFUSED": "`auto` gehört zu einem einzelnen Input. Trage es in dessen EPG-Liste ein.",
+    "EPG_SOURCE_INPUT_REQUIRED": "Wähle den Input, dessen Zugang das Programm liefert.",
+    "EPG_SOURCE_INPUT_IN_USE": "Diese EPG-Quellen bekommen ihre Adresse von diesem Input. Ändere oder lösche sie zuerst:",
+    "EPG_SOURCE_NONE_DEFINED": "Es gibt noch keine EPG-Quelle. Füge zuerst einen EPG-Block auf der Arbeitsfläche hinzu.",
     "EPG_SOURCE_CHANNEL_ID_REQUIRED": "Eine Kalenderquelle braucht eine Sender-ID."
   },
   "SETUP": {

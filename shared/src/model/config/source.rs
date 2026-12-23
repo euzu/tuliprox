@@ -163,6 +163,17 @@ impl SourcesConfigDto {
         let mut names = HashSet::new();
         for source in self.epg_sources.iter_mut().flatten() {
             source.prepare()?;
+            if let Some(account) = source.input.as_deref() {
+                let reason = match self.inputs.iter().find(|input| input.name.trim() == account) {
+                    None => "is not defined",
+                    Some(input) if input.input_type.is_library() => "has no EPG address",
+                    Some(_) => "",
+                };
+                if !reason.is_empty() {
+                    let name = &source.name;
+                    return Err(TuliproxError::ConfigEpg(format!("EPG source '{name}': input '{account}' {reason}")));
+                }
+            }
             let url = source.url.trim();
             check_provider_scheme_url!(url, provider_names);
             if !names.insert(source.name.as_str()) {
@@ -176,6 +187,22 @@ impl SourcesConfigDto {
                     .resolve_link(named)
                     .map_err(|err| TuliproxError::ConfigInput(format!("Input '{}': {err}", input.name)))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Builds the address of every `auto` source from the account of its input. The aliases must be loaded.
+    pub fn resolve_auto_epg_sources(&mut self) -> Result<(), TuliproxError> {
+        for source in self.epg_sources.iter_mut().flatten().filter(|source| source.is_auto()) {
+            let account = source.input.as_deref().map(str::trim).unwrap_or_default();
+            let url = self
+                .inputs
+                .iter()
+                .find(|input| input.name.trim() == account)
+                .ok_or_else(|| format!("input '{account}' is not defined"))
+                .and_then(ConfigInputDto::generate_auto_epg_url)
+                .map_err(|err| TuliproxError::ConfigEpg(format!("EPG source '{}': {err}", source.name)))?;
+            source.t_url = Some(url);
         }
         Ok(())
     }
@@ -950,7 +977,17 @@ sources: []
                 "{source: guide}",
                 "unique: guide",
             ),
-            ("  - {name: guide, url: Auto}".to_string(), "{url: auto}", "url: auto is only possible"),
+            ("  - {name: guide, url: Auto}".to_string(), "{url: auto}", "url: auto needs the name of an input"),
+            (
+                "  - {name: guide, url: auto, input: other}".to_string(),
+                "{source: guide}",
+                "input 'other' is not defined",
+            ),
+            (
+                "  - {name: guide, url: 'http://b.invalid/x.xml', input: tv}".to_string(),
+                "{source: guide}",
+                "only possible with url: auto",
+            ),
             ("  - {name: ' ', url: 'http://b.invalid/x.xml'}".to_string(), "{url: auto}", "has no name"),
             ("  - {name: guide, url: ''}".to_string(), "{source: guide}", "url is empty"),
             ("  - {name: guide, url: 'provider://none/x.xml'}".to_string(), "{source: guide}", "none is not defined"),
