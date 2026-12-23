@@ -103,13 +103,24 @@ peer that is a trusted proxy:
 * From every other peer the headers are ignored and the connection address is the client. Tuliprox logs a
   warning, at most once per peer per hour, when such a peer sends forwarding headers with another address.
 
-Behind a trusted proxy, `X-Forwarded-For` is read from the end: entries of trusted proxies are skipped and
-the first other address is the client. When every entry is a trusted proxy, the first entry of the chain
-is the client. If `X-Real-IP` and `X-Forwarded-For` name different addresses that are no trusted proxies,
-no client address is proven and a network check denies like a malformed address. IPv4-mapped IPv6
-addresses count as their IPv4 address. The proxy must set `X-Real-IP` itself or append the address it saw
-to `X-Forwarded-For`; a proxy that passes the headers of the client on unchanged lets the client choose
-its address.
+How the client is found behind a trusted proxy:
+
+* With a list, `X-Forwarded-For` is read from the end: entries of listed proxies are skipped and the first
+  other address is the client. When every entry is listed, the first entry is the client.
+* Without a list, only the last entry of `X-Forwarded-For` counts. If it is local and other addresses stand
+  before it, it can be a second proxy or an invented chain, so the client is unknown.
+* If `X-Real-IP` and `X-Forwarded-For` name different clients, the client is unknown. An `X-Real-IP` with the
+  address of a listed proxy is ignored.
+* IPv4-mapped IPv6 addresses count as their IPv4 address.
+
+For an unknown client `network_access` denies the request, no `proxy_by_network` rule matches, and the
+sign-in throttle uses the address of the proxy. Tuliprox logs a warning, at most once per proxy per hour.
+
+The proxy must set `X-Real-IP` itself or append the address it saw to `X-Forwarded-For`. A proxy that passes
+the headers of the client on unchanged lets the client choose its address, and a proxy that sends no headers
+is seen as the client itself.
+
+The general request limit (`rate_limit`) does not use this setting.
 
 ### Example: local nginx
 
@@ -121,6 +132,18 @@ reverse_proxy:
   trusted_proxies:
     - "127.0.0.1"
     - "172.18.0.0/16"
+```
+
+### Example: two proxies in a row
+
+A Cloudflare tunnel (`cloudflared`) sends to nginx, and nginx sends to Tuliprox. Both have local addresses.
+Without the list the client is unknown, and users with `network_access` are denied. List both:
+
+```yaml
+reverse_proxy:
+  trusted_proxies:
+    - "172.18.0.2" # nginx
+    - "172.18.0.3" # cloudflared
 ```
 
 ### Example: Cloudflare in front

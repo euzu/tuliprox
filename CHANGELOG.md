@@ -30,7 +30,7 @@
   so a direct client can no longer fake its address with those headers. Without the setting, local
   addresses count as proxies as before. Users with `network_access` behind a proxy with a public address
   (for example Cloudflare) must add that proxy's networks to the list, or their clients are denied by the
-  network rules.
+  network rules. The same goes for two proxies in a row (for example a Cloudflare tunnel and nginx): list both.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

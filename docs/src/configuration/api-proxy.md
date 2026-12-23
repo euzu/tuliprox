@@ -271,23 +271,27 @@ server. A playlist that was loaded at home keeps its redirect URLs until the pla
 
 **Which client address counts.** A player must not be able to claim an address at home:
 
-- The trusted client address counts (see [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies)):
-  the address of the connection, or the address a trusted proxy reports with `X-Forwarded-For` / `X-Real-IP`.
-- Without a reverse proxy the connection address counts. Forwarding headers from a peer that is no trusted
-  proxy are ignored.
-- Without a `reverse_proxy.trusted_proxies` list, a local peer counts as proxy and its headers count.
-  `X-Forwarded-For` is read from the end, and the first address that is not local is the client. If
-  `X-Real-IP` and `X-Forwarded-For` name different non-local addresses, no rule matches.
-- With a list, only listed peers count as proxies; local addresses count only when listed. A proxy with a
-  public address (for example Cloudflare) must be listed, or its clients are checked by the proxy address.
-- The reverse proxy must set `X-Real-IP` itself or append the address it saw to `X-Forwarded-For`. A proxy that passes the
+- The connection address counts unless the peer is a trusted proxy, see
+  [Trusted Proxies](./reverse-proxy.md#trusted-proxies-trusted_proxies). `X-Forwarded-For` and `X-Real-IP` from any
+  other peer are ignored.
+- Without a `reverse_proxy.trusted_proxies` list every local peer is a trusted proxy. The last entry of
+  `X-Forwarded-For` is the client, because the proxy appended it. If that entry is local and others stand before it,
+  the client is unknown and no rule matches.
+- With a list only the listed peers are trusted proxies. Their entries in `X-Forwarded-For` are skipped from the end,
+  and the first other address is the client.
+- If `X-Real-IP` and `X-Forwarded-For` name different clients, the client is unknown and no rule matches.
+- Two reverse proxies in a row (for example a Cloudflare tunnel and nginx) both belong on the list. Both must send the
+  headers: a proxy that sends none is seen as the client, and its own address can match a rule.
+- The reverse proxy must set `X-Real-IP` itself or append the address to `X-Forwarded-For`. A proxy that passes the
   headers of the player on unchanged lets the player choose its address.
 - Some container setups (for example Docker Desktop or rootless containers) hide the address of the player behind a
   local one. Use no network rules there unless a reverse proxy in front sets the headers.
 
 **Going back to an older version.** With `use_user_db: true` the user database gets this field with the next save, also
-for users without rules. A version without `proxy_by_network` cannot read such a database. Keep a copy of the storage
-directory from before the update if you may want to go back.
+for users without rules. A version without `proxy_by_network` cannot read such a database, and it refuses an
+`api-proxy.yml` with `proxy_by_network` rules. If you may want to go back,
+stop the server before the update and copy the configuration directory, which holds `api_user.db`, and the storage
+directory.
 
 ---
 
