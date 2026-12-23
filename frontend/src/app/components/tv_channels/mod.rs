@@ -1,9 +1,9 @@
 use crate::{
     app::{
         components::{
-            input::Input, menu_item::MenuItem, popup_menu::PopupMenu, source_editor::TvChannelDialog, Card,
-            ContentDialog, DropDownOption, DropDownSelection, IconButton, NoContent, Select, Table, TableColumn,
-            TableColumnLabel, TableDefinition,
+            input::Input, menu_item::MenuItem, popup_menu::PopupMenu, source_editor::TvChannelDialog, Breadcrumbs,
+            Card, ContentDialog, DropDownOption, DropDownSelection, IconButton, NoContent, Select, Table, TableColumn,
+            TableColumnLabel, TableDefinition, TextButton,
         },
         context::ConfigContext,
     },
@@ -1353,13 +1353,14 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
 
     html! {
         <div class="tp__tv-channels tp__list-view">
-            <div class="tp__list-view__header">
-                <h1>{ translate.t("LABEL.TV_CHANNELS") }</h1>
-                <div class="tp__tv-channels__header-actions">
-                    <IconButton
+            <div class="tp__list-view__title-row">
+                <Breadcrumbs items={Rc::new(vec![translate.t("LABEL.TV_CHANNELS")])} />
+                <div class="tp__toolbar">
+                    <TextButton
+                        class="primary"
                         name="refresh_tv_channels"
                         icon="Refresh"
-                        hint={translate.t("LABEL.REFRESH")}
+                        title={translate.t("LABEL.REFRESH")}
                         onclick={Callback::from({ let guide_revision = guide_revision.clone(); let guide_revision_counter = guide_revision_counter.clone(); let guide_since = guide_since.clone(); let guide_since_stack = guide_since_stack.clone(); let guide_anchor = guide_anchor.clone(); move |_| {
                             refresh_statuses.emit(true);
                             guide_since.set(None);
@@ -1373,7 +1374,12 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
             <div class="tp__tv-channels__content">
                 <Card class="tp__tv-channels__table-card">
                     { if channels.is_empty() && !*loading {
-                        html! { <NoContent /> }
+                        html! {
+                            <NoContent
+                                text={translate.t("MESSAGES.EMPTY_STATE.TV_CHANNELS_TITLE")}
+                                hint={translate.t("MESSAGES.EMPTY_STATE.TV_CHANNELS_HINT")}
+                            />
+                        }
                     } else {
                         html! {
                             <div class="tp__tv-channels__table-wrap">
@@ -1487,8 +1493,8 @@ fn render_guide_panel(
             <div class="tp__tv-guide__timeline">
                 { match guide_page {
                     None if guide_loading => html! { <div class="tp__tv-guide__empty">{ "..." }</div> },
-                    None => html! { <NoContent /> },
-                    Some(page) if page.items.is_empty() => html! { <NoContent /> },
+                    None => html! { <NoContent text={translate.t("MESSAGES.EMPTY_STATE.TV_GUIDE_TITLE")} /> },
+                    Some(page) if page.items.is_empty() => html! { <NoContent text={translate.t("LABEL.NO_CONTENT")} /> },
                     Some(page) => page.items.iter().map(|item| {
                         // The LIVE marker follows the clock, not the
                         // fetch time: the status poll rerenders this

@@ -28,7 +28,7 @@ The page needs the **config read** permission (`config.read`). Editing, the back
 
 ## Editing and checking
 
-The editor is a plain text field with line numbers. Tab inserts two spaces; Escape followed by Tab leaves the
+The editor is a text field with line numbers and coloured syntax. Tab inserts two spaces; Escape followed by Tab leaves the
 field. About 800 ms after the last keystroke, the text goes to the check endpoint
 (`POST /api/v1/config/mapping-files/check`), which validates the **complete mapping set** with the edited text
 in place of its file - the same checks a save runs, without writing anything. Answers to older texts are

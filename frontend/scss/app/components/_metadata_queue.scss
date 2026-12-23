@@ -18,15 +18,6 @@
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
 
-  &__header {
-    h1 {
-      margin: 0;
-      font-size: var(--font-size-lg);
-      font-weight: 600;
-      color: var(--text-color);
-    }
-  }
-
   &__kpis {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
@@ -44,30 +35,14 @@
   &__filters {
     display: flex;
     flex-flow: row wrap;
-    align-items: flex-start;
+    align-items: flex-end;
     gap: var(--gap-default);
     width: 100%;
     box-sizing: border-box;
   }
 
-  &__filter-select {
-    display: flex;
-    flex-flow: column;
-    gap: var(--gap-micro);
-    min-width: 12rem;
-  }
-
-  &__filter-label {
-    font-size: var(--font-size-sm);
-    color: var(--modest-text-color);
-  }
-
-  &__filter-tmdb {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--gap-small);
-    padding-top: var(--padding-default);
-    font-size: var(--font-size-sm);
-    color: var(--text-color);
+  // As high as the inputs beside it.
+  &__filters .tp__form-field__bool {
+    min-height: 2.5rem;
   }
 }

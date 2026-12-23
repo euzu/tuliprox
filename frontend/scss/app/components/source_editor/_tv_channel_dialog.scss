@@ -11,8 +11,20 @@
   box-sizing: border-box;
 }
 
+// The table needs the whole width of the form, so the label and the button stand above it.
+.tp__tv-channels-form {
+  width: 100%;
+  min-width: 0;
+
+  .tp__form-list {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
 .tp__tv-channels-form__header {
   display: flex;
+  width: 100%;
   align-items: center;
   justify-content: space-between;
   gap: var(--gap-default);

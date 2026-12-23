@@ -1311,6 +1311,28 @@
       "LISTENBRAINZ_TOKEN": "Le jeton ListenBrainz de l'utilisateur depuis listenbrainz.org. Enregistrer le stocke, Effacer le supprime.",
       "LASTFM_STATUS": "Si cet utilisateur a connecté un compte Last.fm.",
       "LASTFM_USERNAME": "Le nom du compte Last.fm issu de la connexion."
+    },
+    "TV_CHANNEL": {
+      "CHANNELS": "Chaque chaîne diffuse les entrées correspondantes de la vidéothèque en un flux continu en direct.",
+      "NAME": "Nom de la chaîne. Obligatoire et unique dans cette entrée.",
+      "NUMBER": "Numéro de chaîne de 1 à 99999, unique dans cette entrée. Laissez vide pour une chaîne sans numéro.",
+      "LOGO": "Adresse du logo de la chaîne.",
+      "TIME_ZONE": "Fuseau horaire des débuts fixes, par exemple Europe/Berlin.",
+      "IDLE": "Ce que fait l'encodeur quand personne ne regarde. À la demande l'arrête, toujours actif le laisse tourner une fois lancé par le premier spectateur.",
+      "RESOLUTION": "Taille d'image du flux.",
+      "VIDEO_BITRATE": "Débit vidéo en kbit/s. Une valeur plus élevée donne une meilleure image et demande plus de bande passante.",
+      "AUDIO_BITRATE": "Débit audio en kbit/s.",
+      "HWACCEL": "Matériel graphique qui encode la vidéo. S'il ne démarre pas, la chaîne utilise le processeur.",
+      "SCHEDULE_FILTER": "Sélectionne les entrées de la vidéothèque pour ce bloc. Laissez vide pour les utiliser toutes.",
+      "SCHEDULE_ORDER": "Ordre de lecture des entrées sélectionnées.",
+      "SCHEDULE_MODE": "Ce que ce bloc diffuse avant le suivant : une entrée, un nombre d'entrées, un nombre de minutes, ou remplir, qui dure jusqu'au prochain début fixe.",
+      "SCHEDULE_START": "Dynamique commence juste après le bloc précédent. Fixe commence à l'heure indiquée. Une entrée en cours se termine toujours, seul remplir s'arrête à l'heure.",
+      "FILLER_FILTER": "Sélectionne les entrées qui comblent le vide avant un début fixe. Laissez vide pour ne rien ajouter.",
+      "FILLER_SLATE": "Image affichée quand il n'y a rien à diffuser."
+    },
+    "METADATA_QUEUE": {
+      "TMDB_ONLY": "Affiche uniquement les entrées en attente d'une recherche TMDB.",
+      "TYPE": "Type d'entrées à afficher."
     }
   },
   "HINT": {
@@ -3456,7 +3478,9 @@
     "DEDUPLICATE_MATCH_BY_TMDB_THEN_CAPTION": "ID TMDB, puis caption",
     "DEDUPLICATE_KEEP": "Conserver",
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Meilleure qualité",
-    "DEDUPLICATE_KEEP_FIRST": "Premier"
+    "DEDUPLICATE_KEEP_FIRST": "Premier",
+    "TV_CHANNEL_SCHEDULE_MODE": "Mode de lecture",
+    "TV_CHANNEL_SCHEDULE_START": "Heure de début"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
@@ -3510,7 +3534,10 @@
       "API_PROXY_PLANS_TITLE": "Aucun forfait",
       "API_PROXY_PLANS_HINT": "Ajoutez un forfait pour définir des niveaux de capacité réutilisables (clusters, limites de connexion, filtres de contenu) pour vos utilisateurs.",
       "NAMED_PROXIES_TITLE": "Aucun proxy nommé",
-      "NAMED_PROXIES_HINT": "Ajoutez un proxy nommé ou une route directe pour attribuer les connexions sortantes par fournisseur, entrée ou alias."
+      "NAMED_PROXIES_HINT": "Ajoutez un proxy nommé ou une route directe pour attribuer les connexions sortantes par fournisseur, entrée ou alias.",
+      "TV_CHANNELS_TITLE": "Aucune chaîne TV",
+      "TV_CHANNELS_HINT": "Ajoutez une entrée de chaîne TV dans l'éditeur de sources.",
+      "TV_GUIDE_TITLE": "Sélectionnez une chaîne pour voir son guide."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "L'URL du lecteur Web copiée est valide pendant 30 secondes."

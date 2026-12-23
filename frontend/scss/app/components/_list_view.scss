@@ -1,3 +1,5 @@
+@use '../../size';
+
 .tp__list-view {
   display: flex;
   flex-flow: column;
@@ -8,6 +10,22 @@
   padding: var(--padding-default) 0;
   gap: var(--gap-default);
   overflow: hidden;
+
+  // The breadcrumbs with the search or the buttons of the page beside them.
+  &__title-row {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-default);
+    flex-shrink: 0;
+
+    > .tp__search {
+      @media (max-width: size.$mobile-breakpoint) {
+        flex: 1 1 100%;
+      }
+    }
+  }
 
   &__body {
     display: flex;

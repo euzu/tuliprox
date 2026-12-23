@@ -7,8 +7,8 @@ use crate::{
             number_input::NumberInput,
             pointer_reorder::{move_item, use_pointer_reorder},
             popup_menu::PopupMenu,
-            AppIcon, ContentDialog, DropDownOption, DropDownSelection, FilterInput, IconButton, Select, Table,
-            TableColumn, TableColumnLabel, TableDefinition, TextButton,
+            AppIcon, ContentDialog, DropDownOption, DropDownSelection, FieldLabel, FilterInput, IconButton, Select,
+            Table, TableColumn, TableColumnLabel, TableDefinition, TextButton,
         },
         context::ConfigContext,
     },
@@ -548,9 +548,9 @@ pub(super) fn TvChannelInputForm(props: &TvChannelInputFormProps) -> Html {
     let table_block = html! {
         <>
             { render_directories_field(state.clone(), props.allow_write, &translate, &config_ctx) }
-            <div class="tp__form-field tp__form-field__control">
+            <div class="tp__form-field tp__form-field__text tp__tv-channels-form">
                 <div class="tp__tv-channels-form__header">
-                    <span class="tp__form-field__label">{ translate.t(LABEL_TV_CHANNELS) }</span>
+                    <FieldLabel label={translate.t(LABEL_TV_CHANNELS)} field_id="TV_CHANNEL.CHANNELS" />
                     { if props.allow_write {
                         html! {
                             <TextButton
@@ -1184,33 +1184,45 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                     </div>
                     <div class="tp__tv-schedule-row__grid">
                         <div class="tp__tv-schedule-row__filter">
-                            { filter_field }
+                            { config_field_child!(translate.t("LABEL.FILTER"), "TV_CHANNEL.SCHEDULE_FILTER", { filter_field }) }
                         </div>
                         <div class="tp__tv-schedule-row__controls">
-                            <Select
-                                name={format!("order_{row_id}")}
-                                options={order_options}
-                                readonly={saving}
-                                on_select={on_order_select}
-                            />
-                            <div class="tp__tv-schedule-row__compound">
-                                <Select
-                                    name={format!("mode_{row_id}")}
-                                    options={mode_options}
-                                    readonly={saving}
-                                    on_select={on_mode_select}
-                                />
-                                { mode_number_field }
-                            </div>
-                            <div class="tp__tv-schedule-row__compound">
-                                <Select
-                                    name={format!("start_{row_id}")}
-                                    options={start_options}
-                                    readonly={saving}
-                                    on_select={on_start_select}
-                                />
-                                { fixed_time_field }
-                            </div>
+                            { config_field_child!(translate.t("LABEL.ORDER"), "TV_CHANNEL.SCHEDULE_ORDER", {
+                                html! {
+                                    <Select
+                                        name={format!("order_{row_id}")}
+                                        options={order_options}
+                                        readonly={saving}
+                                        on_select={on_order_select}
+                                    />
+                                }
+                            }) }
+                            { config_field_child!(translate.t("LABEL.TV_CHANNEL_SCHEDULE_MODE"), "TV_CHANNEL.SCHEDULE_MODE", {
+                                html! {
+                                    <div class="tp__tv-schedule-row__compound">
+                                        <Select
+                                            name={format!("mode_{row_id}")}
+                                            options={mode_options}
+                                            readonly={saving}
+                                            on_select={on_mode_select}
+                                        />
+                                        { mode_number_field }
+                                    </div>
+                                }
+                            }) }
+                            { config_field_child!(translate.t("LABEL.TV_CHANNEL_SCHEDULE_START"), "TV_CHANNEL.SCHEDULE_START", {
+                                html! {
+                                    <div class="tp__tv-schedule-row__compound">
+                                        <Select
+                                            name={format!("start_{row_id}")}
+                                            options={start_options}
+                                            readonly={saving}
+                                            on_select={on_start_select}
+                                        />
+                                        { fixed_time_field }
+                                    </div>
+                                }
+                            }) }
                         </div>
                     </div>
                 </div>
@@ -1443,7 +1455,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             name="add_schedule_item"
                             icon="Add"
                             title={translate.t("LABEL.TV_CHANNEL_ADD_SCHEDULE_ITEM")}
-                            class="secondary"
+                            class="primary"
                             disabled={saving}
                             onclick={add_schedule_item}
                         />

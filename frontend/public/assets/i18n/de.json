@@ -1311,6 +1311,28 @@
       "LISTENBRAINZ_TOKEN": "Das ListenBrainz-Token des Benutzers von listenbrainz.org. Speichern speichert es, Löschen entfernt es.",
       "LASTFM_STATUS": "Ob dieser Benutzer ein Last.fm-Konto verbunden hat.",
       "LASTFM_USERNAME": "Der Name des Last.fm-Kontos aus der Verbindung."
+    },
+    "TV_CHANNEL": {
+      "CHANNELS": "Jeder Kanal spielt passende Einträge der Videobibliothek als durchgehenden Livestream.",
+      "NAME": "Name des Kanals. Pflichtfeld und innerhalb dieses Inputs eindeutig.",
+      "NUMBER": "Kanalnummer von 1 bis 99999, innerhalb dieses Inputs eindeutig. Leer lassen für einen Kanal ohne Nummer.",
+      "LOGO": "Adresse des Kanallogos.",
+      "TIME_ZONE": "Zeitzone für feste Startzeiten, zum Beispiel Europe/Berlin.",
+      "IDLE": "Was der Encoder tut, wenn niemand zuschaut. Bei Bedarf beendet ihn, durchgehend aktiv lässt ihn laufen, sobald der erste Zuschauer ihn gestartet hat.",
+      "RESOLUTION": "Bildgröße des Streams.",
+      "VIDEO_BITRATE": "Videobitrate in kbit/s. Ein höherer Wert gibt ein besseres Bild und braucht mehr Bandbreite.",
+      "AUDIO_BITRATE": "Audiobitrate in kbit/s.",
+      "HWACCEL": "Grafikhardware, die das Video kodiert. Startet sie nicht, übernimmt die CPU.",
+      "SCHEDULE_FILTER": "Wählt die Einträge der Videobibliothek für diesen Block. Leer lassen, um alle zu verwenden.",
+      "SCHEDULE_ORDER": "Reihenfolge, in der die gewählten Einträge laufen.",
+      "SCHEDULE_MODE": "Wie viel dieser Block spielt, bevor der nächste beginnt: ein Eintrag, eine Anzahl Einträge, eine Anzahl Minuten oder Füllen, das bis zum nächsten festen Start läuft.",
+      "SCHEDULE_START": "Dynamisch startet direkt nach dem vorigen Block. Fest startet zur angegebenen Uhrzeit. Ein laufender Eintrag spielt immer zu Ende, nur Füllen endet pünktlich.",
+      "FILLER_FILTER": "Wählt Einträge, die die Lücke vor einem festen Start füllen. Leer lassen für keinen Lückenfüller.",
+      "FILLER_SLATE": "Bild, das erscheint, wenn es nichts zu spielen gibt."
+    },
+    "METADATA_QUEUE": {
+      "TMDB_ONLY": "Zeigt nur Einträge, die auf eine TMDB-Abfrage warten.",
+      "TYPE": "Art der angezeigten Einträge."
     }
   },
   "HINT": {
@@ -3456,7 +3478,9 @@
     "DEDUPLICATE_MATCH_BY_TMDB_THEN_CAPTION": "TMDB-ID, dann Caption",
     "DEDUPLICATE_KEEP": "Behalten",
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Beste Qualität",
-    "DEDUPLICATE_KEEP_FIRST": "Erste"
+    "DEDUPLICATE_KEEP_FIRST": "Erste",
+    "TV_CHANNEL_SCHEDULE_MODE": "Abspielmodus",
+    "TV_CHANNEL_SCHEDULE_START": "Startzeit"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3510,7 +3534,10 @@
       "API_PROXY_PLANS_TITLE": "No plans",
       "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
       "NAMED_PROXIES_TITLE": "Keine benannten Proxys",
-      "NAMED_PROXIES_HINT": "Fuegen Sie einen benannten Proxy oder eine direkte Route hinzu, um ausgehende Verbindungen pro Anbieter, Eingabe oder Alias zuzuweisen."
+      "NAMED_PROXIES_HINT": "Fuegen Sie einen benannten Proxy oder eine direkte Route hinzu, um ausgehende Verbindungen pro Anbieter, Eingabe oder Alias zuzuweisen.",
+      "TV_CHANNELS_TITLE": "Keine TV-Kanäle",
+      "TV_CHANNELS_HINT": "Füge im Quellen-Editor einen TV-Kanal-Input hinzu.",
+      "TV_GUIDE_TITLE": "Wähle einen Kanal, um seine Vorschau zu sehen."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."

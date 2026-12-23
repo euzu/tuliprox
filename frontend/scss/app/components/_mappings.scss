@@ -202,20 +202,63 @@
     color: var(--error-color);
   }
 
-  &__textarea {
+  // The coloured text lies behind the textarea; both need the same font, padding and line height.
+  &__code {
+    position: relative;
+    display: flex;
     flex: 1;
     min-width: 0;
+    overflow: hidden;
+  }
+
+  &__colors,
+  &__textarea {
+    box-sizing: border-box;
+    margin: 0;
     padding: var(--padding-small);
+    font-family: size.$mono-font;
+    font-size: var(--font-size-sm);
+    line-height: 1.5;
+    letter-spacing: normal;
+    white-space: pre;
+    tab-size: 2;
+  }
+
+  &__colors {
+    position: absolute;
+    inset: 0 auto auto 0;
+    min-width: 100%;
+    pointer-events: none;
+    // Bold or italic text would run away from the cursor of the textarea.
+    font-weight: normal;
+  }
+
+  &__textarea {
+    position: relative;
+    flex: 1;
+    min-width: 0;
     overflow: auto;
     border: 0;
     outline: none;
     resize: none;
     background: transparent;
-    color: inherit;
-    font-family: size.$mono-font;
-    font-size: var(--font-size-sm);
-    line-height: 1.5;
-    white-space: pre;
-    tab-size: 2;
+    color: transparent;
+    caret-color: var(--code-editor-color);
+
+    &::selection {
+      background-color: color-mix(in srgb, var(--active-color) 35%, transparent);
+      color: transparent;
+    }
   }
 }
+
+.tp__code-comment { color: var(--modest-text-color); }
+.tp__code-key { color: var(--code-identifier-color); }
+.tp__code-text { color: var(--code-literal-color); }
+.tp__code-template { color: var(--code-range-color); }
+.tp__code-field { color: var(--code-field-color); }
+.tp__code-function { color: var(--code-built-in-function-color); }
+.tp__code-reserved { color: var(--code-reserved-color); }
+.tp__code-value { color: var(--code-null-literal-color); }
+.tp__code-number { color: var(--code-num-literal-color); }
+.tp__code-operator { color: var(--code-op-color); }
