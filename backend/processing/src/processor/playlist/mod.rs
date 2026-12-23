@@ -188,6 +188,7 @@ pub struct ProcessingRun<
     provider_manager: Option<Arc<ActiveProviderManager>>,
     metadata_manager: Option<Arc<M>>,
     pre_processed_inputs: Option<HashSet<Arc<str>>>,
+    epg_refresh: Option<EpgRefresh>,
     acquired_permit: Option<tuliprox_core::model::UpdateGuardPermit>,
     input_refresh: Option<InputRefreshOverride>,
     library_update_mode: LibraryUpdateMode,
@@ -267,6 +268,7 @@ impl<E: EventSink + Clone + 'static> ProcessingRun<E, NoBootstrap, NoopMetadataS
             provider_manager: None,
             metadata_manager: None,
             pre_processed_inputs: None,
+            epg_refresh: None,
             acquired_permit: None,
             input_refresh: None,
             library_update_mode: LibraryUpdateMode::ExistingCatalog,
@@ -304,6 +306,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             provider_manager: self.provider_manager,
             metadata_manager: self.metadata_manager,
             pre_processed_inputs: self.pre_processed_inputs,
+            epg_refresh: self.epg_refresh,
             acquired_permit: self.acquired_permit,
             input_refresh: self.input_refresh,
             library_update_mode: self.library_update_mode,
@@ -371,6 +374,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             provider_manager: self.provider_manager,
             metadata_manager: Some(manager),
             pre_processed_inputs: self.pre_processed_inputs,
+            epg_refresh: self.epg_refresh,
             acquired_permit: self.acquired_permit,
             input_refresh: self.input_refresh,
             library_update_mode: self.library_update_mode,
@@ -403,6 +407,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             provider_manager: self.provider_manager,
             metadata_manager: self.metadata_manager,
             pre_processed_inputs: self.pre_processed_inputs,
+            epg_refresh: self.epg_refresh,
             acquired_permit: self.acquired_permit,
             input_refresh: self.input_refresh,
             library_update_mode: self.library_update_mode,
@@ -421,6 +426,14 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
     #[must_use]
     pub fn with_pre_processed_inputs(mut self, inputs: impl Into<Option<HashSet<Arc<str>>>>) -> Self {
         self.pre_processed_inputs = inputs.into();
+        self
+    }
+
+    /// Makes the run download these EPG sources. The caller names the inputs to read from disk
+    /// with [`Self::with_pre_processed_inputs`].
+    #[must_use]
+    pub fn with_epg_refresh(mut self, epg_refresh: impl Into<Option<EpgRefresh>>) -> Self {
+        self.epg_refresh = epg_refresh.into();
         self
     }
 
@@ -531,6 +544,7 @@ pub async fn exec_processing<
         provider_manager,
         metadata_manager,
         pre_processed_inputs,
+        epg_refresh,
         acquired_permit,
         input_refresh,
         library_update_mode,
@@ -660,6 +674,7 @@ pub async fn exec_processing<
         provider_manager,
         metadata_manager,
         pre_processed_inputs: pre_processed_inputs.map(Arc::new),
+        epg_refresh: epg_refresh.map(Arc::new),
         stalker_refresh_mode: if app_config.config.load().process_parallel {
             StalkerRefreshMode::Parallel
         } else if update_guard.is_some() {

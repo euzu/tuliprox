@@ -236,7 +236,7 @@ pub(super) fn submit_plugin_playlist_update(
         // Same job as a manual update, but every input loads its stored playlist (EPG still runs normally).
         let mut job = super::PlaylistUpdateJob::new(Arc::new(targets.clone())).resolved_against(sources);
         job.expected_scope = scope;
-        job.pre_processed_inputs = Some(stored_input_names(sources, &targets));
+        job.pre_processed_inputs = Some(super::playlist_update_control::stored_input_names(sources, &targets));
         return queue
             .submit(source, job)
             .map(|accepted| shared::model::PlaylistUpdateRunId::from(accepted.id).to_string())
@@ -245,27 +245,6 @@ pub(super) fn submit_plugin_playlist_update(
     enqueue_manual_playlist_update(queue, source, Arc::new(targets), sources, None, scope, false)
         .map(|run_id| run_id.to_string())
         .map_err(|ManualUpdateEnqueueError::Rejected(rejection)| PluginPlaylistUpdateError::Queue(rejection))
-}
-
-/// Every input (and input alias) the selected targets read, by name.
-#[cfg(feature = "plugins")]
-fn stored_input_names(sources: &SourcesConfig, targets: &ProcessTargets) -> std::collections::HashSet<Arc<str>> {
-    let mut names = std::collections::HashSet::new();
-    for source in &sources.sources {
-        if !source.targets.iter().any(|target| targets.has_target(target.id)) {
-            continue;
-        }
-        for input in sources.inputs.iter().filter(|input| source.inputs.contains(&input.name)) {
-            if !targets.has_input(input.id) {
-                continue;
-            }
-            names.insert(Arc::clone(&input.name));
-            for alias in input.aliases.iter().flatten() {
-                names.insert(Arc::clone(&alias.name));
-            }
-        }
-    }
-    names
 }
 
 /// Named targets go through the manual-update resolver; an empty list resolves
@@ -1108,6 +1087,7 @@ mod tests {
         tuliprox_core::model::ScheduleConfig {
             schedule: expression.to_string(),
             task_type: shared::model::ScheduleTaskType::PluginTask,
+            epg_sources: None,
             targets: None,
             plugin: Some("sports".to_string()),
             task: Some("refresh".to_string()),

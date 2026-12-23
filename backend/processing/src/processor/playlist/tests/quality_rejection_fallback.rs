@@ -239,6 +239,7 @@ fn processing_context_with_events<E: EventSink>(storage_dir: &Path, events: E) -
         provider_manager: None,
         metadata_manager: None,
         pre_processed_inputs: None,
+        epg_refresh: None,
         input_refresh: None,
         library_update_mode: LibraryUpdateMode::ExistingCatalog,
         stalker_refresh_mode: StalkerRefreshMode::Complete,

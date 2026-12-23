@@ -598,6 +598,26 @@ impl AppConfig {
         Ok(())
     }
 
+    /// A schedule may name a source that no input uses any more. Only that schedule has nothing to do then, so this
+    /// is a warning and not a reason to refuse the configuration.
+    fn warn_unused_scheduled_epg_sources(&self) {
+        let config = self.config.load();
+        let sources = self.sources.load();
+        let is_used = |name: &str| {
+            sources
+                .inputs
+                .iter()
+                .filter_map(|input| input.epg.as_ref())
+                .flat_map(|epg| &epg.sources)
+                .any(|source| source.name.as_deref() == Some(name))
+        };
+        for name in config.schedules.iter().flatten().filter_map(|schedule| schedule.epg_sources.as_ref()).flatten() {
+            if !is_used(name) {
+                warn!("No input uses the EPG source '{name}' that a schedule names");
+            }
+        }
+    }
+
     fn check_scheduled_targets(&self, target_names: &HashSet<Cow<str>>) -> Result<(), TuliproxError> {
         let config = self.config.load();
         if let Some(schedules) = &config.schedules {
@@ -680,6 +700,7 @@ impl AppConfig {
         }
         let target_names = sources.get_unique_target_names();
         self.check_scheduled_targets(&target_names)?;
+        self.warn_unused_scheduled_epg_sources();
         Self::check_unique_input_names(&sources.inputs)?;
         Self::check_target_storage_collisions(sources)?;
         let config = self.config.load();

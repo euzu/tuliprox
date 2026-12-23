@@ -80,6 +80,7 @@ fn test_processing_context(
         provider_manager: None,
         metadata_manager: None,
         pre_processed_inputs: None,
+        epg_refresh: None,
         stalker_refresh_mode: StalkerRefreshMode::Complete,
         partial_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         had_quality_rejections: Arc::new(std::sync::atomic::AtomicBool::new(false)),

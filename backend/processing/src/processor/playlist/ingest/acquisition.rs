@@ -1370,6 +1370,7 @@ mod tests {
                 provider_manager: base.provider_manager,
                 metadata_manager: base.metadata_manager,
                 pre_processed_inputs: base.pre_processed_inputs,
+                epg_refresh: base.epg_refresh,
                 stalker_refresh_mode: base.stalker_refresh_mode,
                 partial_refresh: base.partial_refresh,
                 had_quality_rejections: base.had_quality_rejections,

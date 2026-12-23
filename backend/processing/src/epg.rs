@@ -114,7 +114,12 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
         .await
         .map_err(|e| TuliproxError::Io(format!("Could not access epg file download directory: {e}")))?;
 
-    let cache_duration_seconds = epg_source.cache_duration_seconds.unwrap_or(input.cache_duration_seconds);
+    // A guide refresh was asked for, so a valid cache does not answer it.
+    let cache_duration_seconds = if ctx.epg_refresh.is_some() {
+        0
+    } else {
+        epg_source.cache_duration_seconds.unwrap_or(input.cache_duration_seconds)
+    };
     if cache_duration_seconds > 0 {
         let _cache_lock = ctx.config.file_locks.read_lock(&persist_file_path).await;
         if let Ok(metadata) = tokio::fs::metadata(&persist_file_path).await {
@@ -497,6 +502,18 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
                 let label = epg_source_label(&epg_source.url);
                 let now = shared::utils::current_time_secs();
+                let is_kept =
+                    ctx.epg_refresh.as_deref().is_some_and(|refresh| !refresh.selects(epg_source.name.as_deref()));
+                if is_kept {
+                    if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
+                        stored_file_paths.push(path.clone());
+                        match persisted_source_from_config(epg_source, source_idx, path) {
+                            Ok(persisted) => file_paths.push(persisted),
+                            Err(err) => errors.push(err),
+                        }
+                        continue;
+                    }
+                }
                 match download_epg_file(epg_source, ctx, input, headers, storage_dir).await {
                     Ok(file_path) => {
                         fetch_outcomes.push(EpgFetchOutcome::Success { source_idx, label, timestamp: now });
@@ -517,6 +534,13 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
                             error: short_err,
                         });
                         errors.push(err);
+                        // A refresh of the guide must not take away the guide the target already has.
+                        if ctx.epg_refresh.is_some() {
+                            if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
+                                stored_file_paths.push(path.clone());
+                                file_paths.extend(persisted_source_from_config(epg_source, source_idx, path).ok());
+                            }
+                        }
                     }
                 }
             }
@@ -557,6 +581,12 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
     }
 }
 
+/// The file of the last successful download of `epg_source`, when there is one.
+async fn stored_epg_file(epg_source: &EpgSource, input: &ConfigInput, storage_dir: &str) -> Option<PathBuf> {
+    let path = get_input_raw_epg_file_path(epg_source, input, storage_dir).await.ok()?;
+    tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()).then_some(path)
+}
+
 /// The EPG files fetched last, without contacting any source and without cleanup:
 /// deleting "unlisted" files here would throw away exactly what maintenance keeps.
 async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -569,10 +599,7 @@ async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: Metada
     let mut errors = vec![];
     let mut file_paths = vec![];
     for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
-        let Ok(path) = get_input_raw_epg_file_path(epg_source, input, storage_dir).await else {
-            continue;
-        };
-        if tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()) {
+        if let Some(path) = stored_epg_file(epg_source, input, storage_dir).await {
             match persisted_source_from_config(epg_source, source_idx, path) {
                 Ok(persisted) => file_paths.push(persisted),
                 Err(err) => errors.push(err),
