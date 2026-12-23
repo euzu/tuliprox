@@ -99,7 +99,9 @@ quality = uppercase(@Caption ~ "!QUALITY!")
 By default, the template file is `template.yml` in the config directory of Tuliprox. This can be changed by setting `template_path` in `config.yml`.
 
 For complex IPTV setups, it is highly recommended to set the `template_path` to a directory rather than a single file.
-If `template_path` points to a directory, Tuliprox reads all `*.yml` files in **alphanumeric** order and merges them into one massive global macro catalog.
+If `template_path` points to a directory, Tuliprox reads all `.yml` and `.yaml` files below it recursively -
+hidden entries, `~` backup files, and `.swp` editor temp files are ignored - in order of file name, with ties
+broken by the full path, and merges them into one massive global macro catalog.
 
 ```yaml
 template_path: ./config/template.d

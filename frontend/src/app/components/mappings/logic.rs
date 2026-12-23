@@ -71,6 +71,13 @@ impl ConfigFilesKind {
         }
     }
 
+    pub const fn load_failed_key(self) -> &'static str {
+        match self {
+            Self::Mapping => "MESSAGES.MAPPINGS_LOAD_FAILED",
+            Self::Template => "MESSAGES.TEMPLATES_LOAD_FAILED",
+        }
+    }
+
     /// The `SplitPane` width slot of this page; the mappings slot keeps its name.
     pub const fn storage_key(self) -> &'static str {
         match self {
@@ -156,8 +163,10 @@ impl CheckState {
 pub const fn next_seq(seq: u64) -> u64 { seq.wrapping_add(1) }
 
 /// Whether a check answer still belongs to the text on screen. An answer counts only for the
-/// newest request, the file it was sent for and the exact text it checked; anything later
-/// typed makes it stale, as does switching the file.
+/// newest request, the file and saved hash it was sent for and the exact text it checked;
+/// anything later typed makes it stale, as does switching the file or a save that changed
+/// the hash.
+#[allow(clippy::too_many_arguments)]
 pub fn is_current_answer(
     seq: u64,
     latest_seq: u64,
@@ -165,28 +174,54 @@ pub fn is_current_answer(
     current_name: &str,
     answer_text: &str,
     current_text: &str,
+    answer_saved_hash: &str,
+    current_saved_hash: &str,
 ) -> bool {
-    seq == latest_seq && answer_name == current_name && answer_text == current_text
+    seq == latest_seq
+        && answer_name == current_name
+        && answer_text == current_text
+        && answer_saved_hash == current_saved_hash
 }
 
 /// Whether the draft differs from the text on disk.
 pub fn is_dirty(draft_text: &str, saved_text: &str) -> bool { draft_text != saved_text }
 
-/// What an edit needs: a text edited back to the saved text is valid without a check.
+/// What an edit needs: a text edited back to the saved text restores the check result the
+/// saved text itself received, because the file on disk can be broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditAction {
-    /// The text matches the saved text again; cancel the check and mark it valid.
-    ValidWithoutCheck,
-    /// The text differs from the saved text; schedule a debounced check for it.
+    /// The text matches the saved text again and that text was checked; cancel the pending
+    /// check and restore its result.
+    RestoreSavedCheck,
+    /// The text differs from the saved text, or the saved text was never checked; schedule
+    /// a debounced check for it.
     ScheduleCheck,
 }
 
 /// Decides the reaction to one edit of the text.
-pub fn edit_action(text: &str, saved_text: &str) -> EditAction {
+pub fn edit_action(text: &str, saved_text: &str, saved_check: &CheckState) -> EditAction {
     if is_dirty(text, saved_text) {
         EditAction::ScheduleCheck
+    } else if matches!(saved_check, CheckState::Valid | CheckState::Invalid(_) | CheckState::Conflict(_)) {
+        EditAction::RestoreSavedCheck
     } else {
-        EditAction::ValidWithoutCheck
+        // Idle or Checking: the saved text has no result yet, so it needs a check.
+        EditAction::ScheduleCheck
+    }
+}
+
+/// The check result to keep for the saved text after an answer: the answer counts for the
+/// saved text only when it checked exactly that text.
+pub fn retain_saved_check(
+    saved_check: &CheckState,
+    checked_text: &str,
+    saved_text: &str,
+    answer: &CheckState,
+) -> CheckState {
+    if checked_text == saved_text {
+        answer.clone()
+    } else {
+        saved_check.clone()
     }
 }
 
@@ -253,8 +288,9 @@ pub fn text_for_disk(editor_text: &str, crlf: bool) -> String {
 mod tests {
     use super::{
         apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk, text_for_editor,
-        update_saved_file, CheckState, ConfigFileDto, ConfigFileErrorDto, EditAction, ErrorPosition, SaveApply,
+        retain_saved_check, save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk,
+        text_for_editor, update_saved_file, CheckState, ConfigFileDto, ConfigFileErrorDto, EditAction, ErrorPosition,
+        SaveApply,
     };
     fn dto(error: &str, file: Option<&str>, line: Option<usize>, column: Option<usize>) -> ConfigFileErrorDto {
         ConfigFileErrorDto {
@@ -305,11 +341,14 @@ mod tests {
 
     #[test]
     fn answer_is_current_only_for_the_newest_request_of_the_shown_text() {
-        assert!(is_current_answer(7, 7, "a.yml", "a.yml", "text", "text"));
-        assert!(!is_current_answer(6, 7, "a.yml", "a.yml", "text", "text"));
-        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "older", "newer"));
-        assert!(!is_current_answer(7, 7, "a.yml", "b.yml", "text", "text"));
-        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "text", "text "));
+        assert!(is_current_answer(7, 7, "a.yml", "a.yml", "text", "text", "h0", "h0"));
+        assert!(!is_current_answer(6, 7, "a.yml", "a.yml", "text", "text", "h0", "h0"));
+        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "older", "newer", "h0", "h0"));
+        assert!(!is_current_answer(7, 7, "a.yml", "b.yml", "text", "text", "h0", "h0"));
+        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "text", "text ", "h0", "h0"));
+        // A save changed the hash while the check ran: its answer (here a 409 conflict
+        // against the old hash) must not open a dialog over the successful save.
+        assert!(!is_current_answer(7, 7, "a.yml", "a.yml", "text", "text", "h0", "h1"));
     }
 
     #[test]
@@ -331,11 +370,33 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_back_to_the_saved_text_needs_no_check() {
-        assert_eq!(edit_action("same", "same"), EditAction::ValidWithoutCheck);
-        assert_eq!(edit_action("changed", "same"), EditAction::ScheduleCheck);
-        assert_eq!(edit_action("", ""), EditAction::ValidWithoutCheck);
-        assert_eq!(edit_action("same\n", "same"), EditAction::ScheduleCheck);
+    fn an_edit_back_to_a_checked_saved_text_restores_its_result() {
+        assert_eq!(edit_action("same", "same", &CheckState::Valid), EditAction::RestoreSavedCheck);
+        assert_eq!(edit_action("", "", &CheckState::Valid), EditAction::RestoreSavedCheck);
+        assert_eq!(edit_action("changed", "same", &CheckState::Valid), EditAction::ScheduleCheck);
+        assert_eq!(edit_action("same\n", "same", &CheckState::Valid), EditAction::ScheduleCheck);
+    }
+
+    #[test]
+    fn an_edit_back_to_a_broken_saved_text_restores_the_error_not_valid() {
+        let broken = CheckState::Invalid(dto("bad yaml", Some("a.yml"), Some(1), Some(1)));
+        assert_eq!(edit_action("mappings: [", "mappings: [", &broken), EditAction::RestoreSavedCheck);
+        assert_eq!(
+            retain_saved_check(&CheckState::Idle, "mappings: [", "mappings: [", &broken),
+            broken,
+            "the check of the saved text itself is retained"
+        );
+        assert_eq!(
+            retain_saved_check(&broken, "other text", "mappings: [", &CheckState::Valid),
+            broken,
+            "an answer for an edited text does not replace the saved text result"
+        );
+    }
+
+    #[test]
+    fn an_edit_back_to_an_unchecked_saved_text_schedules_a_check() {
+        assert_eq!(edit_action("same", "same", &CheckState::Idle), EditAction::ScheduleCheck);
+        assert_eq!(edit_action("same", "same", &CheckState::Checking), EditAction::ScheduleCheck);
     }
 
     #[test]
@@ -479,6 +540,8 @@ mod tests {
         assert_eq!(ConfigFilesKind::Mapping.no_files_hint_key(), "MESSAGES.MAPPINGS_NO_FILES_HINT");
         assert_eq!(ConfigFilesKind::Template.no_files_hint_key(), "MESSAGES.TEMPLATES_NO_FILES_HINT");
         assert_eq!(ConfigFilesKind::Template.read_only_key(), "MESSAGES.TEMPLATES_READ_ONLY");
+        assert_eq!(ConfigFilesKind::Mapping.load_failed_key(), "MESSAGES.MAPPINGS_LOAD_FAILED");
+        assert_eq!(ConfigFilesKind::Template.load_failed_key(), "MESSAGES.TEMPLATES_LOAD_FAILED");
         assert_eq!(ConfigFilesKind::Mapping.storage_key(), "tp-mappings-list-width");
         assert_eq!(ConfigFilesKind::Template.storage_key(), "tp-templates-list-width");
         assert_ne!(ConfigFilesKind::Mapping.storage_key(), ConfigFilesKind::Template.storage_key());

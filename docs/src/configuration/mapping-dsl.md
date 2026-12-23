@@ -929,7 +929,9 @@ By default, the mapping file is `mapping.yml` in the config directory of Tulipro
 `mapping_path` in `config.yml`.
 
 For complex IPTV setups, it is highly recommended to set the `mapping_path` to a directory rather than a single file.
-If `mapping_path` points to a directory, Tuliprox loads all `*.yml` files in **alphanumeric** order and merges them.
+If `mapping_path` points to a directory, Tuliprox loads all `.yml` and `.yaml` files below it recursively
+(hidden entries, `~` backup files, and `.swp` temp files are ignored), sorted by file name with ties broken by
+the full path, and merges them.
 
 ```yaml
 mapping_path: ./config/mappings.d
@@ -937,9 +939,10 @@ mapping_path: ./config/mappings.d
 
 ### File Loading & Processing Order
 
-When providing a directory path for `mapping_path` or `template_path`, Tuliprox automatically loads all `.yml` files
-within that folder.
-However, it is critical to understand the **Lexicographical (String-based) Sort** used by the system.
+When providing a directory path for `mapping_path` or `template_path`, Tuliprox automatically loads all `.yml`
+and `.yaml` files below that folder, recursively.
+However, it is critical to understand the **Lexicographical (String-based) Sort by file name** used by the
+system; the full path only breaks ties between same-named files in different subdirectories.
 
 Without leading zeros, a file starting with `10` will be prioritized over a file starting with `2`,
 because `1` comes before `2` in the ASCII character set.
