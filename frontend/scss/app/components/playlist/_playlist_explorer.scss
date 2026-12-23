@@ -1905,6 +1905,13 @@
   margin-block: var(--padding-mini);
 }
 
+.tp__explorer-bulk-panel {
+  > .tp__channel-choice,
+  > .tp__bulk-tools {
+    padding-inline: var(--padding-default);
+  }
+}
+
 .tp__chosen-channels {
   display: flex;
   flex-direction: column;

@@ -560,15 +560,6 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
     let items = props.items.clone();
     let count = items.len();
 
-    let Some(first_item) = items.first() else {
-        return html! {};
-    };
-
-    let kind = OverrideItemKind::from(first_item.item_type);
-    let item_cluster = first_item.xtream_cluster;
-    let is_target_view = props.target_id.is_some();
-    let can_write_sources = services.auth.has_permission(Permission::SourceWrite);
-
     // Grouping summary for the confirmation dialog, built once per selection.
     let input_counts: Rc<BTreeMap<String, usize>> = use_memo(items.clone(), |items| {
         let mut map = BTreeMap::new();
@@ -577,6 +568,16 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
         }
         map
     });
+
+    // Every hook has to run before this return: the selection is empty for a moment when the source changes.
+    let Some(first_item) = items.first() else {
+        return html! {};
+    };
+
+    let kind = OverrideItemKind::from(first_item.item_type);
+    let item_cluster = first_item.xtream_cluster;
+    let is_target_view = props.target_id.is_some();
+    let can_write_sources = services.auth.has_permission(Permission::SourceWrite);
 
     let on_save_click = {
         let confirm_open = confirm_open.clone();

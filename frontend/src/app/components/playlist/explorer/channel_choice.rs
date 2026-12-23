@@ -133,7 +133,7 @@ pub fn ChannelChoice(props: &ChannelChoiceProps) -> Html {
     };
     let button = |name: &'static str, icon: &'static str, title: &str, choice: Choice| {
         html! {
-            <TextButton name={name} icon={icon} class="tertiary" title={translate.t(title)} disabled={*is_saving}
+            <TextButton name={name} icon={icon} title={translate.t(title)} disabled={*is_saving}
                 onclick={on_choice(choice)} />
         }
     };

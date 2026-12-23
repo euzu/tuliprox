@@ -47,16 +47,18 @@ impl InputOverrideSet {
     }
 
     pub async fn load_from_dir(override_dir: &Path, inputs: &[Arc<ConfigInput>]) -> Self {
+        // Chosen channels need the names of the accounts too, also when nobody has edited an item yet.
+        let aliases = Arc::new(InputAliasMap::from_inputs(inputs));
+        let without_files = |aliases| Self { aliases, ..Self::default() };
         match tokio::fs::try_exists(override_dir).await {
             Ok(true) => {}
-            Ok(false) => return Self::empty(None),
+            Ok(false) => return without_files(aliases),
             Err(err) => {
                 log::warn!("Failed to check existence of override directory '{}': {err}", override_dir.display());
-                return Self::empty(None);
+                return without_files(aliases);
             }
         }
 
-        let aliases = Arc::new(InputAliasMap::from_inputs(inputs));
         let mut parent_names: HashSet<Arc<str>> = HashSet::new();
         for input in inputs {
             let parent = aliases.parent_of(input.name.as_ref()).unwrap_or(input.name.as_ref());

@@ -728,6 +728,15 @@ async fn managed_after_hidden_item_runs_later_rename_stage() {
 }
 
 #[tokio::test]
+async fn accounts_are_known_without_an_override_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let input = Arc::new(ConfigInput { name: "main".into(), ..Default::default() });
+    let set = InputOverrideSet::load_from_dir(&dir.path().join("overrides"), &[input]).await;
+    assert!(!set.exists);
+    assert_eq!(set.aliases.parent_of("main"), Some("main"), "single channels of a target are looked up with it");
+}
+
+#[tokio::test]
 async fn no_override_dir_no_allocation() {
     let temp = tempdir().expect("tempdir");
     let non_existent = temp.path().join("overrides_missing");
@@ -819,7 +828,7 @@ async fn a_chosen_channel_is_published_without_its_group_and_new_channels_stay_o
     let input = ConfigInput { name: "input-bq".intern(), ..ConfigInput::default() };
     let aliases = Arc::new(InputAliasMap::from_inputs(&[Arc::new(input.clone())]));
     let mut bouquet = TargetBouquetDto::default();
-    bouquet.channels.entry("input-bq".to_string()).or_default().live.insert("2".to_string());
+    bouquet.channels.entry("input-bq".to_string()).or_default().live.insert("2".to_string(), String::new());
     let filter = TargetBouquetFilter::from_dto(bouquet, aliases).expect("bouquet filter");
 
     let source = MemoryPlaylistSource::new(vec![PlaylistGroup {
