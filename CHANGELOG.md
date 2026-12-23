@@ -12,6 +12,11 @@
   clients.
 - Fixed: when the stored MusicBrainz facts cannot be read, the music index keeps the previous index (with a warning)
   instead of rebuilding albums without year, genre and cover.
+- Fixed: a match cache saved under old settings no longer brings back automatic matches after a settings, feed-term or
+  alias change cleared them. User corrections stay.
+- Fixed: a Matchday provider failure that answers after the run budget counts as a failure, so a run without a success
+  no longer reports all is fine. A Bell Media budget stop in the team refresh counts as a budget stop.
+
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
