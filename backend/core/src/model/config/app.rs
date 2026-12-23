@@ -1,10 +1,9 @@
 use crate::{
     model::{
-        ApiProxyConfig, ApiProxyServerInfo, CompiledMappings, CompiledTargetMappings, Config, ConfigInput,
-        ConfigInputFlags, ConfigInputOptions, ConfigTarget, CustomStreamResponse, FailoverOverrides,
-        GracePeriodOptions, HdHomeRunConfig, HdHomeRunFlags, MediaToolCapabilities, PluginsConfig,
-        ProxyUserCredentials, ReverseProxyDisabledHeaderConfig, SourcesConfig, TargetOutput, TargetOverridesEntry,
-        VodCatalogueSources,
+        ApiProxyConfig, ApiProxyServerInfo, CompiledMappings, Config, ConfigInput, ConfigInputFlags,
+        ConfigInputOptions, ConfigTarget, CustomStreamResponse, FailoverOverrides, GracePeriodOptions, HdHomeRunConfig,
+        HdHomeRunFlags, MediaToolCapabilities, PluginsConfig, ProxyUserCredentials, ReverseProxyDisabledHeaderConfig,
+        SourcesConfig, TargetOutput, TargetOverridesEntry, VodCatalogueSources,
     },
     utils,
 };
@@ -274,29 +273,7 @@ impl AppConfig {
             }
         }
 
-        for source in &sources.sources {
-            for target in &source.targets {
-                if let Some(mapping_ids) = &target.mapping_ids {
-                    let mut target_mappings = Vec::with_capacity(128);
-                    for mapping_id in mapping_ids {
-                        let mapping = mappings_cfg.get_mapping(mapping_id);
-                        if let Some(mappings) = mapping {
-                            target_mappings.push(mappings);
-                        } else {
-                            warn!(
-                                "Target '{}' references unknown mapping '{}'; the mapping will not be applied",
-                                target.name, mapping_id
-                            );
-                        }
-                    }
-                    target.mapping.store(if target_mappings.is_empty() {
-                        None
-                    } else {
-                        Some(Arc::new(CompiledTargetMappings::new(target_mappings)))
-                    });
-                }
-            }
-        }
+        sources.attach_mappings(mappings_cfg);
     }
 
     fn check_candidate_username(
