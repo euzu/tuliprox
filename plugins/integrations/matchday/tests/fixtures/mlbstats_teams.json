@@ -1,0 +1,21 @@
+{
+  "teams": [
+    {
+      "id": 512,
+      "name": "Toledo Mud Hens",
+      "teamName": "Mud Hens",
+      "locationName": "Toledo",
+      "abbreviation": "TOL"
+    },
+    {
+      "id": 564,
+      "name": "Jacksonville Jumbo Shrimp",
+      "teamName": "Jumbo Shrimp",
+      "locationName": "Jacksonville",
+      "abbreviation": "JAX"
+    },
+    {
+      "name": "No Ids Club"
+    }
+  ]
+}

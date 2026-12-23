@@ -16,6 +16,11 @@
   read-only and kept), a Favourites page (cluster, group, filter, `match_as_ascii`), and deduplicate controls
   on the Options page (on/off, `match_by`, `keep`, `match_as_ascii`; a saved plugin keep stays available).
   Filters and sequence entries are checked live, and untouched values save exactly as they were loaded.
+- **Matchday gains four keyless providers.** The matchday plugin now also reads Minor League Baseball from MLB Stats,
+  the ECHL, the USHL and Canadian junior hockey from HockeyTech, NASCAR race weekends with practice, qualifying and
+  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. The league codes are listed in the
+  README of the plugin.
+
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
 - Fixed: a cancel right after a failed recording download is no longer ignored until the next retry, and checking a

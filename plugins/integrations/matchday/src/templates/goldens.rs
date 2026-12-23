@@ -401,11 +401,7 @@ fn event_starter_case(
     let expected = event_block(&golden_blocks);
     let render = settings();
     let rendered = resolve_fields(template, context.game_context.as_ref(), &context, true, &render);
-    if name != "Racing Event (Starter)" {
-        // The league title needs the league table's NASCAR row; its other
-        // surfaces are checked below.
-        assert_eq!(rendered.title, expected.title, "{name}: event title");
-    }
+    assert_eq!(rendered.title, expected.title, "{name}: event title");
     assert_eq!(rendered.subtitle, expected.subtitle, "{name}: event subtitle");
     assert_eq!(rendered.description, expected.description, "{name}: event description");
     assert_eq!(rendered.categories, expected.categories, "{name}: event categories");

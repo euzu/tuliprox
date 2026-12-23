@@ -107,6 +107,30 @@ mod plugin {
             deserialize_with = "crate::settings::lenient_secret_string"
         )]
         pub thesportsdb_api_key: String,
+        /// The MLB Stats API base URL.
+        #[serde(
+            default = "crate::settings::default_mlbstats_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub mlbstats_base_url: String,
+        /// The HockeyTech feed base URL.
+        #[serde(
+            default = "crate::settings::default_hockeytech_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub hockeytech_base_url: String,
+        /// The NASCAR schedule feed base URL.
+        #[serde(
+            default = "crate::settings::default_nascar_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub nascar_base_url: String,
+        /// The Squiggle API base URL.
+        #[serde(
+            default = "crate::settings::default_squiggle_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub squiggle_base_url: String,
         /// Inputs to scan for event streams, with group and name filters.
         #[serde(default)]
         pub sources: serde_json::Value,
