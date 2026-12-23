@@ -138,9 +138,37 @@ fn rebase_drag_original_updates_when_dragged_present_and_clears_when_missing() {
 fn scrollable_overflow_y_recognizes_auto_and_scroll() {
     assert!(is_scrollable_overflow_y("auto"));
     assert!(is_scrollable_overflow_y("scroll"));
+    assert!(is_scrollable_overflow_y(" auto"));
+    assert!(is_scrollable_overflow_y("scroll "));
+    assert!(is_scrollable_overflow_y("  auto  "));
+    assert!(!is_scrollable_overflow_y(""));
+    assert!(!is_scrollable_overflow_y("AUTO"));
+    assert!(!is_scrollable_overflow_y("auto scroll"));
     assert!(!is_scrollable_overflow_y("visible"));
     assert!(!is_scrollable_overflow_y("hidden"));
     assert!(!is_scrollable_overflow_y("clip"));
+}
+
+#[test]
+fn scroll_cache_needs_resolve_only_when_unresolved_or_disconnected() {
+    assert!(scroll_cache_needs_resolve(false, false, false));
+    assert!(scroll_cache_needs_resolve(false, false, true));
+    assert!(scroll_cache_needs_resolve(false, true, true));
+    assert!(!scroll_cache_needs_resolve(true, false, false));
+    assert!(!scroll_cache_needs_resolve(true, false, true));
+    assert!(!scroll_cache_needs_resolve(true, true, true));
+    assert!(scroll_cache_needs_resolve(true, true, false));
+}
+
+#[test]
+fn has_explicit_scroll_ref_detects_configured_ref() {
+    let options = std::rc::Rc::new(std::cell::RefCell::new(PointerReorderOptions::default()));
+    assert!(!has_explicit_scroll_ref(&options));
+    let options = std::rc::Rc::new(std::cell::RefCell::new(PointerReorderOptions {
+        scroll_ref: Some(NodeRef::default()),
+        ..Default::default()
+    }));
+    assert!(has_explicit_scroll_ref(&options));
 }
 
 #[test]

@@ -24,6 +24,7 @@
 - **An unsaved channel order is not lost by choosing another source.** The Playlist Explorer asks first.
 - **EPG source cache_duration help mentions the two-minute reuse.** With `0`, a download of the same source finished
   within the last two minutes is still reused.
+- **Web UI reorder drags find the scroll container once per drag.** The lookup no longer runs on every pointer move.
 - **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.
@@ -33,9 +34,8 @@
 - **Mappings page in the Web UI.** **Settings > Mappings** lists the files behind `mapping_path` in merge order
   with their mapping ids and edits one file as raw YAML. While typing, the complete set is checked on the server
   about 800 ms after the last key; errors name line and column (in the script for mapper script errors) and a
-  click on a file error moves the cursor there. Saving needs the config write permission, is hash-guarded, and
-  asks before overwriting a file that changed elsewhere. See [Mappings](docs/src/configuration/mappings.md).
-
+  click on a file error moves the cursor there. Saving needs the config write permission and
+  never overwrites a file that changed elsewhere. See [Mappings](docs/src/configuration/mappings.md).
 - **Playlist lists answer `304 Not Modified` when nothing changed.** The M3U download (`get.php`), the Xtream
   stream and category lists, and the broadcast guide (`xmltv.php`) now carry a weak `ETag` and
   `Cache-Control: private, no-cache`. A client that sends the tag back in `If-None-Match` gets a `304` without a
