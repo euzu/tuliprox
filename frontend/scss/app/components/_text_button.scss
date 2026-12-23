@@ -123,7 +123,8 @@
 }
 
 // Reads as text, for names inside cards, tables and lists that open something.
-.tp__text-button.link:not(.active) {
+// It stays as weak as the base rule, so the place that uses it can style it.
+:where(.tp__text-button).link {
   min-height: 0;
   padding-block: var(--padding-micro);
   background-color: transparent;
@@ -135,10 +136,6 @@
     color: var(--playlist-stats-link-color);
     text-decoration: underline;
     text-underline-offset: 0.2em;
-    outline: none;
-  }
-  &:focus-visible {
-    border-color: var(--input-focus-border-color);
   }
 }
 

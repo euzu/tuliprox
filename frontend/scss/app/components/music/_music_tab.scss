@@ -359,7 +359,7 @@
     gap: var(--gap-small);
   }
 
-  &__genre-chip.tp__text-button {
+  &__genre-chip {
     min-height: 0;
     padding: var(--tag-padding);
     border: 1px solid var(--card-border-color);
