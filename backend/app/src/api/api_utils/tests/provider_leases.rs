@@ -542,6 +542,7 @@ async fn dash_stream_request_remains_redirect_and_preserves_provider_affinity() 
             stream_ext: Some(shared::defaults::DASH_EXT),
             req_context: crate::api::endpoints::xtream_api::ApiStreamContext::Live,
             action_path: "",
+            client_ip: "192.0.2.10",
             provider_allocation_id: None,
         };
 
@@ -647,6 +648,7 @@ async fn recording_redirect_keeps_the_reserved_account() {
         stream_ext: Some(shared::defaults::DASH_EXT),
         req_context: crate::api::endpoints::xtream_api::ApiStreamContext::Movie,
         action_path: "",
+        client_ip: "192.0.2.10",
         provider_allocation_id: Some(allocation_id),
     };
 

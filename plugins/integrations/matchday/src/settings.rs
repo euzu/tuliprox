@@ -50,6 +50,8 @@ pub const DEFAULT_HOCKEYTECH_BASE_URL: &str = "https://lscluster.hockeytech.com/
 pub const DEFAULT_NASCAR_BASE_URL: &str = "https://cf.nascar.com/cacher";
 /// Where the Squiggle API lives.
 pub const DEFAULT_SQUIGGLE_BASE_URL: &str = "https://api.squiggle.com.au";
+/// Where the Bell Media TSN widget API lives.
+pub const DEFAULT_BELLMEDIA_BASE_URL: &str = "https://next-gen.sports.bellmedia.ca/v2";
 pub const DEFAULT_DAYS_AHEAD: u32 = 3;
 /// The narrowest and widest lookahead: a run fetches at most `days_ahead + 2` days
 /// per league.
@@ -91,6 +93,8 @@ pub fn default_hockeytech_base_url() -> String { DEFAULT_HOCKEYTECH_BASE_URL.to_
 pub fn default_nascar_base_url() -> String { DEFAULT_NASCAR_BASE_URL.to_string() }
 
 pub fn default_squiggle_base_url() -> String { DEFAULT_SQUIGGLE_BASE_URL.to_string() }
+
+pub fn default_bellmedia_base_url() -> String { DEFAULT_BELLMEDIA_BASE_URL.to_string() }
 
 pub fn default_team_schedule_days_ahead() -> u32 { DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD }
 
@@ -620,6 +624,18 @@ fn parse_feed_separation(value: &Value) -> FeedSeparationSettings {
         sports: section.strings("sports").iter().map(|sport| sport.trim().to_ascii_lowercase()).collect(),
         label_style,
         unlabeled,
+        home_terms: section
+            .strings("home_terms")
+            .iter()
+            .map(|term| term.trim().to_string())
+            .filter(|term| !term.is_empty())
+            .collect(),
+        away_terms: section
+            .strings("away_terms")
+            .iter()
+            .map(|term| term.trim().to_string())
+            .filter(|term| !term.is_empty())
+            .collect(),
     }
 }
 
@@ -1246,6 +1262,7 @@ pub fn defaults_json() -> Value {
         "hockeytech_base_url": DEFAULT_HOCKEYTECH_BASE_URL,
         "nascar_base_url": DEFAULT_NASCAR_BASE_URL,
         "squiggle_base_url": DEFAULT_SQUIGGLE_BASE_URL,
+        "bellmedia_base_url": DEFAULT_BELLMEDIA_BASE_URL,
         "teams": [],
         "team_schedule_days_ahead": DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD,
         "channel_id_format": channel_id::DEFAULT_FORMAT,
@@ -1268,7 +1285,9 @@ pub fn defaults_json() -> Value {
                 "enabled": false,
                 "sports": [],
                 "label_style": "team_name",
-                "unlabeled": "separate"
+                "unlabeled": "separate",
+                "home_terms": [],
+                "away_terms": []
             },
             "ordering": {
                 "rules": [],
@@ -1476,6 +1495,10 @@ impl Settings {
     #[must_use]
     pub fn squiggle_base_url(&self) -> &str { Self::trimmed_url(&self.squiggle_base_url, DEFAULT_SQUIGGLE_BASE_URL) }
 
+    /// The Bell Media API base URL without a trailing slash.
+    #[must_use]
+    pub fn bellmedia_base_url(&self) -> &str { Self::trimmed_url(&self.bellmedia_base_url, DEFAULT_BELLMEDIA_BASE_URL) }
+
     /// The TheSportsDB API key, trimmed and falling back to
     /// [`DEFAULT_THESPORTSDB_API_KEY`] when blank.
     #[must_use]
@@ -1663,6 +1686,7 @@ mod tests {
         assert_eq!(settings.hockeytech_base_url(), DEFAULT_HOCKEYTECH_BASE_URL);
         assert_eq!(settings.nascar_base_url(), DEFAULT_NASCAR_BASE_URL);
         assert_eq!(settings.squiggle_base_url(), DEFAULT_SQUIGGLE_BASE_URL);
+        assert_eq!(settings.bellmedia_base_url(), DEFAULT_BELLMEDIA_BASE_URL);
         assert!(settings.sources().is_empty());
         assert_eq!(settings.channel_group().mode, DEFAULT_CHANNEL_GROUP);
         assert_eq!(settings.fallback_streams(), FallbackStreams::BestOnly);
@@ -1883,7 +1907,7 @@ mod tests {
                         {"terms": ["ignored"]},
                         "junk"
                     ],
-                    "feed_separation": {"enabled": true, "sports": ["Hockey"], "label_style": "home_away", "unlabeled": "ignore"},
+                    "feed_separation": {"enabled": true, "sports": ["Hockey"], "label_style": "home_away", "unlabeled": "ignore", "home_terms": [" HomeOf ", ""], "away_terms": "AwayOf"},
                     "ordering": {"pin_top_stream_while_live": false, "rules": [{"type": "regex", "value": "4K", "priority": 1, "mode": "priority"}]},
                     "untagged_keyword_label": "Other"
                 }
@@ -1908,6 +1932,8 @@ mod tests {
         assert_eq!(lifecycle.feed_separation.sports, ["hockey"]);
         assert_eq!(lifecycle.feed_separation.label_style, FeedLabelStyle::HomeAway);
         assert_eq!(lifecycle.feed_separation.unlabeled, UnlabeledStreams::Ignore);
+        assert_eq!(lifecycle.feed_separation.home_terms, ["HomeOf"], "terms are trimmed and empty ones dropped");
+        assert_eq!(lifecycle.feed_separation.away_terms, ["AwayOf"], "a single string reads as one term");
         assert!(!lifecycle.ordering.pin_top_stream_while_live);
         assert_eq!(lifecycle.ordering.rules.len(), 1);
         assert_eq!(lifecycle.untagged_keyword_label.as_deref(), Some("Other"));
@@ -2067,7 +2093,7 @@ mod tests {
     fn a_mistyped_top_level_value_reads_its_default_instead_of_failing() {
         mock::reset();
         let settings = parse(
-            r#"{"leagues":5,"days_ahead":"many","timezone":5,"espn_base_url":[1],"openligadb_base_url":[1],"jolpica_base_url":[1],"thesportsdb_base_url":[1],"thesportsdb_api_key":987654321,"mlbstats_base_url":[1],"hockeytech_base_url":[1],"nascar_base_url":[1],"squiggle_base_url":[1]}"#,
+            r#"{"leagues":5,"days_ahead":"many","timezone":5,"espn_base_url":[1],"openligadb_base_url":[1],"jolpica_base_url":[1],"thesportsdb_base_url":[1],"thesportsdb_api_key":987654321,"mlbstats_base_url":[1],"hockeytech_base_url":[1],"nascar_base_url":[1],"squiggle_base_url":[1],"bellmedia_base_url":[1]}"#,
         );
         assert!(settings.league_codes().is_empty());
         assert_eq!(settings.days_ahead(), DEFAULT_DAYS_AHEAD);
@@ -2081,6 +2107,7 @@ mod tests {
         assert_eq!(settings.hockeytech_base_url(), DEFAULT_HOCKEYTECH_BASE_URL);
         assert_eq!(settings.nascar_base_url(), DEFAULT_NASCAR_BASE_URL);
         assert_eq!(settings.squiggle_base_url(), DEFAULT_SQUIGGLE_BASE_URL);
+        assert_eq!(settings.bellmedia_base_url(), DEFAULT_BELLMEDIA_BASE_URL);
         assert!(
             mock::logs().iter().all(|entry| !entry.message.contains("987654321")),
             "a mistyped secret setting never logs its raw value"

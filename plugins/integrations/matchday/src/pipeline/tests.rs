@@ -1339,3 +1339,139 @@ fn event_name_fallback_gets_feed_label_suffix() {
     let renderer = super::Renderer::new(&cfg, &lifecycle, chrono_tz::Tz::UTC, NOW);
     assert_eq!(renderer.channel_name(&home), "Detroit Lions at Kansas City Chiefs (Chiefs)");
 }
+
+fn seed_feed_event() {
+    let mut game = event("evt-1", NOW + 1800);
+    game.home.short_name = "Chiefs".to_string();
+    game.away.short_name = "Lions".to_string();
+    cache::store("nfl", DAY, &[game], cache::TTL_TODAY_SECS).expect("the day is cached");
+}
+
+fn feed_badge_streams() -> Vec<Channel> {
+    vec![
+        channel(0, "10", &format!("{AWAY} at {HOME} (Away)"), "Sports", ItemType::Live),
+        channel(1, "11", &format!("{AWAY} at {HOME} (Home)"), "Sports", ItemType::Live),
+    ]
+}
+
+#[test]
+fn home_and_away_badges_split_one_game_into_two_labelled_channels() {
+    use crate::lifecycle::identity::FeedSide;
+
+    for (style, home_name, away_name) in [
+        ("team_name", "NFL | DET/KC (Kansas City Chiefs)", "NFL | DET/KC (Detroit Lions)"),
+        ("short_name", "NFL | DET/KC (Chiefs)", "NFL | DET/KC (Lions)"),
+        ("home_away", "NFL | DET/KC (Home)", "NFL | DET/KC (Away)"),
+    ] {
+        mock::reset();
+        mock::set_now(NOW);
+        seed_feed_event();
+        let cfg = feed_settings(style, "");
+        on_playlist_loaded(&cfg, "Provider A", &feed_badge_streams()).expect("the hook succeeds");
+
+        let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+        let side_of = |key: &str| {
+            report.streams.iter().find(|stream| stream.stream_key == key).and_then(|stream| stream.feed_side)
+        };
+        assert_eq!(side_of("10"), Some(FeedSide::Away), "style={style}");
+        assert_eq!(side_of("11"), Some(FeedSide::Home), "style={style}");
+
+        let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+        assert_eq!(result.channels.len(), 2, "style={style}: both feeds get a channel");
+        let mut names: std::collections::BTreeMap<String, String> =
+            result.channels.iter().map(|channel| (channel.id.clone(), channel.value.name.clone())).collect();
+        assert_eq!(
+            names.remove(&format!("{EVENT_TVG_PREFIX}evt-1-feed-12")).as_deref(),
+            Some(home_name),
+            "style={style}"
+        );
+        assert_eq!(
+            names.remove(&format!("{EVENT_TVG_PREFIX}evt-1-feed-8")).as_deref(),
+            Some(away_name),
+            "style={style}"
+        );
+        assert!(names.is_empty(), "style={style}: unexpected channels {names:?}");
+    }
+}
+
+#[test]
+fn home_and_away_badges_keep_one_channel_when_separation_is_off() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_feed_event();
+    let cfg = settings(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{"enabled":false,"label_style":"home_away"}
+            }
+        }"#,
+    );
+    on_playlist_loaded(&cfg, "Provider A", &feed_badge_streams()).expect("the hook succeeds");
+
+    let result = reconcile(&cfg, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "disabled separation keeps the single channel");
+    assert_eq!(result.channels[0].id, format!("{EVENT_TVG_PREFIX}evt-1"));
+    assert_eq!(result.channels[0].value.name, "NFL | DET/KC");
+}
+
+#[test]
+fn a_terms_change_reclassifies_streams_on_the_next_pass() {
+    use crate::lifecycle::identity::FeedSide;
+
+    mock::reset();
+    mock::set_now(NOW);
+    seed_feed_event();
+    let streams = vec![
+        channel(0, "10", &format!("{AWAY} at {HOME} (AwayOf)"), "Sports", ItemType::Live),
+        channel(1, "11", &format!("{AWAY} at {HOME} (HomeOf)"), "Sports", ItemType::Live),
+    ];
+    let without_terms = feed_settings("home_away", "");
+    on_playlist_loaded(&without_terms, "Provider A", &streams).expect("the first hook succeeds");
+    let first = matches::load("Provider A").expect("the first report reads").expect("the first report exists");
+    assert_eq!(first.streams.len(), 2);
+    assert!(first.streams.iter().all(|stream| stream.feed_side.is_none()), "unknown badges carry no side yet");
+
+    let with_terms = settings(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{
+                    "enabled":true,
+                    "label_style":"home_away",
+                    "home_terms":["HomeOf"],
+                    "away_terms":["AwayOf"]
+                }
+            }
+        }"#,
+    );
+    assert_ne!(
+        super::settings_fingerprint(&without_terms),
+        super::settings_fingerprint(&with_terms),
+        "a terms change must invalidate the remembered verdicts"
+    );
+
+    on_playlist_loaded(&with_terms, "Provider A", &streams).expect("the second hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let side_of =
+        |key: &str| report.streams.iter().find(|stream| stream.stream_key == key).and_then(|stream| stream.feed_side);
+    assert_eq!(side_of("10"), Some(FeedSide::Away), "reclassified with the new terms");
+    assert_eq!(side_of("11"), Some(FeedSide::Home), "reclassified with the new terms");
+
+    let result = reconcile(&with_terms, &request("Main TV")).expect("the second reconcile succeeds");
+    assert_eq!(result.channels.len(), 2, "the configured terms split the game");
+}

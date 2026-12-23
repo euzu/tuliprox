@@ -1,9 +1,9 @@
 use crate::{
     api::model::app_state::AppState,
     library::{
-        candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
-        resolve_metadata_storage_path, DeezerClient, DeezerService, MetadataStorage, MusicIndex, MusicOverrideStore,
-        MusicScanDir,
+        album_lookups, candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
+        resolve_metadata_storage_path, run_musicbrainz_lookups, DeezerClient, DeezerService, MetadataStorage,
+        MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups, MusicOverrideStore, MusicScanDir,
     },
 };
 use log::{debug, error, info};
@@ -354,14 +354,17 @@ impl AppState {
             deezer.folders.clear();
         }
         let index_dir = storage_path.join(MUSIC_INDEX_DIR);
+        let facts_dir = config
+            .metadata_update
+            .as_ref()
+            .is_some_and(|update| update.musicbrainz.enabled)
+            .then(|| storage.musicbrainz_dir());
         let built = tokio::task::spawn_blocking(move || {
-            let mut index = MusicIndex::build_with_deezer_and_overrides(
-                &entries,
-                &scan_dirs,
-                &ignored_articles,
-                &deezer,
-                &overrides,
-            );
+            let facts = facts_dir.as_deref().map(MusicBrainzFacts::load).unwrap_or_default();
+            let lookups = MusicLookups { deezer: &deezer, facts: &facts };
+            let mut index =
+                MusicIndex::build_with_lookups(&entries, &scan_dirs, &ignored_articles, lookups, &overrides);
+            index.set_partial(!catalog_complete);
             if let Err(err) = index.page_out_track_tags(&index_dir) {
                 error!("Music track tags stay in memory, their file could not be written: {err}");
             }
@@ -393,7 +396,7 @@ impl AppState {
         }
     }
 
-    /// Starts the Deezer artwork job in the background. One job
+    /// Starts the online music lookups in the background. One job
     /// runs at a time; overlapping triggers coalesce into one
     /// follow-up run after the active job finishes.
     pub(crate) fn spawn_deezer_artwork_job(self: &Arc<Self>) {
@@ -409,9 +412,16 @@ impl AppState {
         tokio::spawn(async move {
             loop {
                 let job_state = Arc::clone(&app_state);
-                if let Err(err) = tokio::spawn(async move { job_state.run_deezer_artwork_job().await }).await {
+                if let Err(err) = tokio::spawn(async move {
+                    // A rebuild starts the next job with the new names.
+                    if !job_state.run_deezer_artwork_job().await {
+                        job_state.run_musicbrainz_job().await;
+                    }
+                })
+                .await
+                {
                     if err.is_panic() {
-                        error!("Deezer artwork job panicked: {err}");
+                        error!("Music lookup job panicked: {err}");
                     }
                 }
                 match guard.finish() {
@@ -427,25 +437,25 @@ impl AppState {
     /// enabled, and rebuilds the music index so the new names
     /// and covers show. Disabling Deezer in the config stops
     /// the run between lookups; the run does no network work at
-    /// all while disabled.
-    async fn run_deezer_artwork_job(self: &Arc<Self>) {
+    /// all while disabled. Returns whether it started a rebuild.
+    async fn run_deezer_artwork_job(self: &Arc<Self>) -> bool {
         let config = self.app_config.config.load_full();
         let Some(deezer_config) = config.metadata_update.as_ref().map(|update| update.deezer.clone()) else {
-            return;
+            return false;
         };
         if !deezer_config.enabled {
-            return;
+            return false;
         }
         let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
         let storage = MetadataStorage::new(storage_path.clone());
         if storage.initialize().await.is_err() {
-            return;
+            return false;
         }
         let entries = match storage.load_all_best_effort().await {
             Ok(entries) => entries,
             Err(err) => {
                 error!("Deezer artwork lookup cannot list the catalog storage: {err}");
-                return;
+                return false;
             }
         };
         // Candidates and cache keys use the override-applied
@@ -456,7 +466,7 @@ impl AppState {
             Ok(overrides) => overrides,
             Err(err) => {
                 error!("Deezer artwork lookup cannot load the override store: {err}");
-                return;
+                return false;
             }
         };
         let scan_dirs: Vec<MusicScanDir> =
@@ -476,12 +486,13 @@ impl AppState {
             });
         let deezer_dir = storage.deezer_dir();
         let has_deezer_dir = tokio::fs::try_exists(&deezer_dir).await.unwrap_or(false);
-        if !has_deezer_dir
+        if !deezer_config.similar_artists
+            && !has_deezer_dir
             && folder_clusters_from_entries(&entries, &scan_dirs).is_empty()
             && candidates_from_scan_dirs(&entries, &scan_dirs).is_empty()
             && !override_candidates_exist(&entries, &scan_dirs, &overrides)
         {
-            return;
+            return false;
         }
         let http = self.http_clients.default.load_full().as_ref().clone();
         let image_http = self.http_clients.no_redirect.load_full().as_ref().clone();
@@ -499,6 +510,61 @@ impl AppState {
         let outcome =
             service.run_with_resolution(&deezer_config, &entries, &scan_dirs, &overrides, now_secs, &cancelled).await;
         if deezer_outcome_needs_rebuild(&outcome) {
+            // The new index starts the next job, which then knows
+            // the final artist names.
+            self.spawn_music_index_rebuild();
+            return true;
+        }
+        if !deezer_config.similar_artists || outcome.artwork.stopped || outcome.artwork.skipped_running {
+            return false;
+        }
+        // A first run over a large library takes long, so it makes
+        // way for a waiting job, which continues where this stopped.
+        let index = self.music_index.load();
+        let artists: Vec<String> = index.artists().iter().map(|artist| artist.name.to_string()).collect();
+        let drop_gone = !index.is_partial();
+        drop(index);
+        let music_index = Arc::clone(&self.music_index);
+        let app_config = self.app_config.clone();
+        let interrupted = move || {
+            cancelled()
+                || music_index.deezer_job_requested()
+                || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.deezer.similar_artists)
+        };
+        service.run_relations(&deezer_config, artists, now_secs, drop_gone, &interrupted).await;
+        false
+    }
+
+    /// Looks up the albums that still miss a year, a genre or a
+    /// cover after the tags and Deezer, and rebuilds the index when
+    /// something was found. Like the relations it makes way for a
+    /// waiting job and continues where it stopped.
+    async fn run_musicbrainz_job(self: &Arc<Self>) {
+        let config = self.app_config.config.load_full();
+        let Some(settings) = config.metadata_update.as_ref().map(|update| update.musicbrainz.clone()) else {
+            return;
+        };
+        if !settings.enabled {
+            return;
+        }
+        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        let dir = MetadataStorage::new(storage_path).musicbrainz_dir();
+        let albums = album_lookups(&self.music_index.load());
+        let client = MusicBrainzClient::new(
+            self.http_clients.default.load_full().as_ref().clone(),
+            self.http_clients.no_redirect.load_full().as_ref().clone(),
+        );
+        let now_secs = chrono::Utc::now().timestamp();
+        let music_index = Arc::clone(&self.music_index);
+        let shutdown_token = self.cancel_tokens.load_full().subsonic.clone();
+        let app_config = self.app_config.clone();
+        let interrupted = move || {
+            shutdown_token.is_cancelled()
+                || music_index.deezer_job_requested()
+                || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.musicbrainz.enabled)
+        };
+        let summary = run_musicbrainz_lookups(&client, &dir, &settings, albums, now_secs, &interrupted).await;
+        if summary.found > 0 {
             self.spawn_music_index_rebuild();
         }
     }

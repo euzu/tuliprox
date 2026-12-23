@@ -1164,6 +1164,13 @@
       "default": "https://api.squiggle.com.au",
       "format": "uri"
     },
+    "bellmedia_base_url": {
+      "type": "string",
+      "title": "settings.bellmedia_base_url.title",
+      "description": "settings.bellmedia_base_url.description",
+      "default": "https://next-gen.sports.bellmedia.ca/v2",
+      "format": "uri"
+    },
     "sources": {
       "type": "array",
       "title": "settings.sources.title",
@@ -1742,7 +1749,9 @@
           "enabled": false,
           "sports": [],
           "label_style": "team_name",
-          "unlabeled": "separate"
+          "unlabeled": "separate",
+          "home_terms": [],
+          "away_terms": []
         },
         "ordering": {
           "rules": [],
@@ -1912,7 +1921,9 @@
             "enabled": false,
             "sports": [],
             "label_style": "team_name",
-            "unlabeled": "separate"
+            "unlabeled": "separate",
+            "home_terms": [],
+            "away_terms": []
           },
           "properties": {
             "enabled": {
@@ -1940,6 +1951,24 @@
                 "ignore"
               ],
               "default": "separate"
+            },
+            "home_terms": {
+              "type": "array",
+              "title": "settings.lifecycle.feed_separation.home_terms.title",
+              "description": "settings.lifecycle.feed_separation.home_terms.description",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "away_terms": {
+              "type": "array",
+              "title": "settings.lifecycle.feed_separation.away_terms.title",
+              "description": "settings.lifecycle.feed_separation.away_terms.description",
+              "items": {
+                "type": "string"
+              },
+              "default": []
             }
           }
         },

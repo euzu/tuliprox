@@ -186,12 +186,15 @@ mod tests {
     #[test]
     fn input_credentials_are_masked_inside_sources() {
         let redacted = redact(&json!({
-            "sources": { "inputs": [{ "name": "in", "url": "http://h/", "username": "alice", "password": "pw" }] }
+            "sources": { "inputs": [{ "name": "in", "url": "http://h/", "username": "alice", "password": "pw",
+                "options": { "redirect_signing": { "scheme": "jwt", "secret": "signing-secret" } } }] }
         }));
         let input = &redacted["sources"]["inputs"][0];
         assert_eq!(input["name"], "in");
         assert_eq!(input["username"], REDACTED_SECRET);
         assert_eq!(input["password"], REDACTED_SECRET);
+        assert_eq!(input["options"]["redirect_signing"]["secret"], REDACTED_SECRET);
+        assert_eq!(input["options"]["redirect_signing"]["scheme"], "jwt");
     }
 
     #[test]

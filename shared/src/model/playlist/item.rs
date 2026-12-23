@@ -458,6 +458,7 @@ impl PlaylistEntry for PlaylistItem {
                     &self.header.url,
                     sampled_extension,
                     options.default_container_extension(&self.header.input_name),
+                    &self.header.input_name,
                 )
             })
         } else {

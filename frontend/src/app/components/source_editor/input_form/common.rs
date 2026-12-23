@@ -6,10 +6,14 @@ use super::{
     LABEL_DISABLE_HLS_STREAMING, LABEL_ENABLED, LABEL_EXP_DATE, LABEL_FETCH_METHOD, LABEL_FLUSSONIC_HLS_AUDIO_TRACKS,
     LABEL_HEADERS, LABEL_LIVE, LABEL_LIVE_STREAMS, LABEL_MAX_CONNECTIONS, LABEL_METADATA, LABEL_NAME, LABEL_PASSWORD,
     LABEL_PERSIST, LABEL_PLAYBACK_PROVIDER, LABEL_PRIORITY, LABEL_PROBE, LABEL_PROBE_DELAY_SEC, LABEL_PROBE_FILTER,
-    LABEL_PROBE_LIVE, LABEL_PROBE_LIVE_INTERVAL_HOURS, LABEL_PROBE_SERIES, LABEL_PROBE_VOD, LABEL_RESOLVE,
-    LABEL_RESOLVE_BACKGROUND, LABEL_RESOLVE_DELAY_SEC, LABEL_RESOLVE_FILTER, LABEL_RESOLVE_SERIES, LABEL_RESOLVE_TMDB,
-    LABEL_RESOLVE_VOD, LABEL_SEQUENTIAL_GROUP, LABEL_SERIES, LABEL_SKIP, LABEL_UPDATE_QUALITY, LABEL_URL,
-    LABEL_USERNAME, LABEL_USER_AGENT_STREAM_INDEX, LABEL_VOD, LABEL_XTREAM_LIVE_STREAM_USE_PREFIX,
+    LABEL_PROBE_LIVE, LABEL_PROBE_LIVE_INTERVAL_HOURS, LABEL_PROBE_SERIES, LABEL_PROBE_VOD, LABEL_REDIRECT_SIGNING,
+    LABEL_REDIRECT_SIGNING_AUD, LABEL_REDIRECT_SIGNING_BIND_CLIENT_IP, LABEL_REDIRECT_SIGNING_EXPIRES_PARAM,
+    LABEL_REDIRECT_SIGNING_ISS, LABEL_REDIRECT_SIGNING_SCHEME, LABEL_REDIRECT_SIGNING_SECRET,
+    LABEL_REDIRECT_SIGNING_SIGNATURE_PARAM, LABEL_REDIRECT_SIGNING_SUBJECT, LABEL_REDIRECT_SIGNING_TEMPLATE,
+    LABEL_REDIRECT_SIGNING_TOKEN_PARAM, LABEL_REDIRECT_SIGNING_TTL_SECS, LABEL_RESOLVE, LABEL_RESOLVE_BACKGROUND,
+    LABEL_RESOLVE_DELAY_SEC, LABEL_RESOLVE_FILTER, LABEL_RESOLVE_SERIES, LABEL_RESOLVE_TMDB, LABEL_RESOLVE_VOD,
+    LABEL_SEQUENTIAL_GROUP, LABEL_SERIES, LABEL_SKIP, LABEL_UPDATE_QUALITY, LABEL_URL, LABEL_USERNAME,
+    LABEL_USER_AGENT_STREAM_INDEX, LABEL_VOD, LABEL_XTREAM_LIVE_STREAM_USE_PREFIX,
     LABEL_XTREAM_LIVE_STREAM_WITHOUT_EXTENSION,
 };
 use crate::{
@@ -27,7 +31,7 @@ use crate::{
 use shared::{
     model::{
         ConfigInputUpdateQualityDto, ContainerExtensionSamplingDto, FlussonicHlsCatchup, InputFetchMethod,
-        XtreamCluster,
+        RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, XtreamCluster,
     },
     utils::BATCH_SCHEME_PREFIX,
 };
@@ -212,6 +216,8 @@ impl OptionsKind {
     pub(super) const fn supports_update_quality(self) -> bool { !matches!(self, Self::Basic) }
 
     pub(super) const fn supports_container_extension_sampling(self) -> bool { matches!(self, Self::Stalker) }
+
+    pub(super) const fn supports_redirect_signing(self) -> bool { !matches!(self, Self::Basic) }
 }
 
 fn update_quality_value(update_quality: ConfigInputUpdateQualityDto, cluster: XtreamCluster) -> u8 {
@@ -363,6 +369,230 @@ fn sampling_number_field(
     }
 }
 
+/// One text field of the signing block. Editable writes the whole block back through one action,
+/// because the fields live in a nested option block rather than beside the other input options.
+#[allow(clippy::too_many_arguments)]
+fn signing_text_field(
+    state: &UseReducerHandle<ConfigInputOptionsDtoFormState>,
+    translate: &YewI18n,
+    allow_write: bool,
+    label: &str,
+    name: &'static str,
+    value: String,
+    hidden: bool,
+    set: impl Fn(&mut RedirectSigningDto, String) + 'static,
+) -> Html {
+    if allow_write {
+        let state = state.clone();
+        html! {
+            <div class="tp__form-field tp__form-field__text">
+                <crate::app::components::input::Input
+                    label={translate.t(label)}
+                    hidden={hidden}
+                    name={name}
+                    field_id={Some(crate::app::components::dto_field_id(&state.form, name))}
+                    value={value}
+                    on_change={Callback::from(move |value: String| {
+                        if let Some(mut signing) = state.form.redirect_signing.clone() {
+                            set(&mut signing, value);
+                            state.dispatch(ConfigInputOptionsFormAction::RedirectSigning(Some(signing)));
+                        }
+                    })}
+                />
+            </div>
+        }
+    } else if hidden {
+        html! {
+            <div class="tp__form-field tp__form-field__text">
+                <crate::app::components::FieldLabel label={translate.t(label)} field_id={name.to_string()} />
+                <span class="tp__form-field__value">
+                    <crate::app::components::HideContent content={value}></crate::app::components::HideContent>
+                </span>
+            </div>
+        }
+    } else {
+        html! {
+            <div class="tp__form-field tp__form-field__text">
+                <crate::app::components::FieldLabel label={translate.t(label)} field_id={name.to_string()} />
+                <span class="tp__form-field__value">{value}</span>
+            </div>
+        }
+    }
+}
+
+fn signing_scheme_options(selected: RedirectSigningScheme) -> Rc<Vec<DropDownOption>> {
+    Rc::new(
+        RedirectSigningScheme::iter()
+            .map(|value| {
+                let id = value.to_string();
+                DropDownOption::new(&id, html! { &id }, value == selected)
+            })
+            .collect(),
+    )
+}
+
+fn signing_subject_options(selected: RedirectSigningSubject) -> Rc<Vec<DropDownOption>> {
+    Rc::new(
+        [(RedirectSigningSubject::Opaque, "opaque"), (RedirectSigningSubject::Username, "username")]
+            .into_iter()
+            .map(|(value, id)| DropDownOption::new(id, html! { id }, value == selected))
+            .collect(),
+    )
+}
+
+/// The signed-redirect block. Enabling it creates the block with defaults; the secret stays an
+/// `${env:VAR}` reference or a file path and a literal value travels masked through the API.
+fn redirect_signing_options(
+    state: &UseReducerHandle<ConfigInputOptionsDtoFormState>,
+    translate: &YewI18n,
+    allow_write: bool,
+) -> Html {
+    let signing = state.form.redirect_signing.clone();
+    let enabled = if allow_write {
+        let state_toggle = state.clone();
+        html! {
+            <crate::app::components::ToggleSwitch
+                value={signing.is_some()}
+                readonly={false}
+                on_change={Callback::from(move |enabled: bool| {
+                    let next = enabled.then_some(RedirectSigningDto::default());
+                    state_toggle.dispatch(ConfigInputOptionsFormAction::RedirectSigning(next));
+                })} />
+        }
+    } else {
+        html! { <crate::app::components::ToggleSwitch value={signing.is_some()} readonly={true} /> }
+    };
+    let toggle = config_field_child!(
+        translate.t(LABEL_REDIRECT_SIGNING),
+        "redirect_signing",
+        "/EXPLANATION/CONFIG_INPUT_OPTIONS/REDIRECT_SIGNING",
+        {
+            html! { <>{enabled}</> }
+        }
+    );
+    let Some(signing) = signing else {
+        return toggle;
+    };
+
+    let scheme = if allow_write {
+        let options = signing_scheme_options(signing.scheme);
+        let state_scheme = state.clone();
+        config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_SCHEME), "redirect_signing_scheme", {
+            html! { <Select name="redirect_signing_scheme" multi_select={false} required={true} {options}
+            on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                if let Some(value) = selection_parse_first::<RedirectSigningScheme>(&selection) {
+                    if let Some(mut signing) = state_scheme.form.redirect_signing.clone() {
+                        signing.scheme = value;
+                        state_scheme.dispatch(ConfigInputOptionsFormAction::RedirectSigning(Some(signing)));
+                    }
+                }
+            })} /> }
+        })
+    } else {
+        config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_SCHEME), "redirect_signing_scheme", {
+            html! { <span class="tp__form-field__value">{signing.scheme.to_string()}</span> }
+        })
+    };
+
+    let ttl = if allow_write {
+        let state_ttl = state.clone();
+        html! {
+            <div class="tp__form-field tp__form-field__number">
+                <crate::app::components::number_input::NumberInput
+                    label={translate.t(LABEL_REDIRECT_SIGNING_TTL_SECS)}
+                    name="redirect_signing_ttl_secs"
+                    field_id={Some(crate::app::components::dto_field_id(&state.form, "redirect_signing_ttl_secs"))}
+                    value={i64::try_from(signing.ttl_secs).unwrap_or(i64::MAX)}
+                    on_change={Callback::from(move |value: Option<i64>| {
+                        let ttl = value.and_then(|value| u64::try_from(value).ok());
+                        if let (Some(ttl), Some(mut signing)) = (ttl, state_ttl.form.redirect_signing.clone()) {
+                            signing.ttl_secs = ttl;
+                            state_ttl.dispatch(ConfigInputOptionsFormAction::RedirectSigning(Some(signing)));
+                        }
+                    })}
+                />
+            </div>
+        }
+    } else {
+        html! {
+            <div class="tp__form-field tp__form-field__number">
+                <crate::app::components::FieldLabel label={translate.t(LABEL_REDIRECT_SIGNING_TTL_SECS)} field_id={"redirect_signing_ttl_secs".to_string()} />
+                <span class="tp__form-field__value">{signing.ttl_secs.to_string()}</span>
+            </div>
+        }
+    };
+
+    let subject = if allow_write {
+        let options = signing_subject_options(signing.subject);
+        let state_subject = state.clone();
+        config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_SUBJECT), "redirect_signing_subject", {
+            html! { <Select name="redirect_signing_subject" multi_select={false} required={true} {options}
+            on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                let value = selection_parse_first::<String>(&selection);
+                let subject = match value.as_deref() {
+                    Some("username") => Some(RedirectSigningSubject::Username),
+                    Some("opaque") => Some(RedirectSigningSubject::Opaque),
+                    _ => None,
+                };
+                if let (Some(subject), Some(mut signing)) = (subject, state_subject.form.redirect_signing.clone()) {
+                    signing.subject = subject;
+                    state_subject.dispatch(ConfigInputOptionsFormAction::RedirectSigning(Some(signing)));
+                }
+            })} /> }
+        })
+    } else {
+        let subject_label = match signing.subject {
+            RedirectSigningSubject::Opaque => "opaque",
+            RedirectSigningSubject::Username => "username",
+        };
+        config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_SUBJECT), "redirect_signing_subject", {
+            html! { <span class="tp__form-field__value">{subject_label}</span> }
+        })
+    };
+
+    let bind_toggle = if allow_write {
+        let state_bind = state.clone();
+        html! {
+            <crate::app::components::ToggleSwitch
+                value={signing.bind_client_ip}
+                readonly={false}
+                on_change={Callback::from(move |enabled| {
+                    if let Some(mut signing) = state_bind.form.redirect_signing.clone() {
+                        signing.bind_client_ip = enabled;
+                        state_bind.dispatch(ConfigInputOptionsFormAction::RedirectSigning(Some(signing)));
+                    }
+                })} />
+        }
+    } else {
+        html! { <crate::app::components::ToggleSwitch value={signing.bind_client_ip} readonly={true} /> }
+    };
+
+    html! { <>
+        {toggle}
+        {scheme}
+        { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_SECRET, "redirect_signing_secret", signing.secret.clone(), true, |signing, value| signing.secret = value) }
+        <div class="tp__config-view__cols-2">
+            {ttl}
+            {subject}
+        </div>
+        <div class="tp__config-view__cols-2">
+            { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_TOKEN_PARAM, "redirect_signing_token_param", signing.token_param.clone().unwrap_or_default(), false, |signing, value| { signing.token_param = (!value.trim().is_empty()).then_some(value); }) }
+            { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_EXPIRES_PARAM, "redirect_signing_expires_param", signing.expires_param.clone().unwrap_or_default(), false, |signing, value| { signing.expires_param = (!value.trim().is_empty()).then_some(value); }) }
+        </div>
+        <div class="tp__config-view__cols-2">
+            { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_SIGNATURE_PARAM, "redirect_signing_signature_param", signing.signature_param.clone().unwrap_or_default(), false, |signing, value| { signing.signature_param = (!value.trim().is_empty()).then_some(value); }) }
+            { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_TEMPLATE, "redirect_signing_template", signing.template.clone().unwrap_or_default(), false, |signing, value| { signing.template = (!value.trim().is_empty()).then_some(value); }) }
+        </div>
+        <div class="tp__config-view__cols-2">
+            { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_AUD, "redirect_signing_aud", signing.aud.clone().unwrap_or_default(), false, |signing, value| { signing.aud = (!value.trim().is_empty()).then_some(value); }) }
+            { signing_text_field(state, translate, allow_write, LABEL_REDIRECT_SIGNING_ISS, "redirect_signing_iss", signing.iss.clone().unwrap_or_default(), false, |signing, value| { signing.iss = (!value.trim().is_empty()).then_some(value); }) }
+        </div>
+        { config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_BIND_CLIENT_IP), "redirect_signing_bind_client_ip", {
+            html! { <>{bind_toggle}</> }
+        }) }
+    </> }
+}
+
 fn flussonic_hls_catchup_options(selected: FlussonicHlsCatchup) -> Rc<Vec<DropDownOption>> {
     Rc::new(
         FlussonicHlsCatchup::iter()
@@ -493,6 +723,11 @@ pub(super) fn InputOptionsForm(props: &InputOptionsFormProps) -> Html {
                     { container_extension_sampling_options(&state, &translate, props.allow_write) }
                 }
             </TitledCard>
+            if props.kind.supports_redirect_signing() {
+                <TitledCard title={translate.t(LABEL_REDIRECT_SIGNING)}>
+                    { redirect_signing_options(&state, &translate, props.allow_write) }
+                </TitledCard>
+            }
             <TitledCard title={translate.t("LABEL.SHARE_LIVE_STREAMS")}>
                 if props.allow_write {
                     { edit_field_number_option_u64!(state, translate.t("LABEL.SHARED_BURST_SECS"), shared_burst_secs, ConfigInputOptionsFormAction::SharedBurstSecs) }

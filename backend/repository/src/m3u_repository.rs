@@ -30,7 +30,8 @@ use shared::{
     utils::{m3u_flussonic_live_file_index_key, m3u_stream_url_identity, PROVIDER_SCHEME_PREFIX},
 };
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     io::{self, Error},
     path::{Path, PathBuf},
     sync::Arc,
@@ -469,6 +470,21 @@ async fn persist_m3u_playlist_as_text(
 
     let target_options = target.options.as_ref();
     let provider_input_by_name = m3u_provider_inputs(app_config, target);
+    // The static file has no viewer to sign for, so items of a signed input stay out of it:
+    // the file must never carry the raw provider URL of a signed input.
+    let signed_inputs = app_config.signed_input_names();
+    let text_items: Cow<'_, [M3uPlaylistItem]> = if signed_inputs.is_empty() {
+        Cow::Borrowed(m3u_playlist)
+    } else {
+        let visible: Vec<M3uPlaylistItem> =
+            m3u_playlist.iter().filter(|item| !signed_inputs.contains(&item.input_name)).cloned().collect();
+        let skipped = m3u_playlist.len() - visible.len();
+        if skipped > 0 {
+            warn!("Signed redirect input(s): {skipped} item(s) left out of the static M3U file");
+        }
+        Cow::Owned(visible)
+    };
+    let m3u_playlist = text_items.as_ref();
 
     if provider_input_by_name.is_empty() {
         write_m3u_text_file_atomic(&m3u_filename, m3u_playlist, |m3u| Ok(m3u.to_m3u(target_options, false))).await?;
@@ -481,6 +497,7 @@ async fn persist_m3u_playlist_as_text(
             m3u_playlist,
             target_options,
             &provider_input_by_name,
+            &signed_inputs,
             ProviderExportOwnership::AdoptLegacy,
             token,
         )
@@ -572,15 +589,25 @@ pub(crate) async fn m3u_write_playlist_tracked(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_m3u_text_exports(
     (text, provider_filename): (TargetFileReplacement, Option<PathBuf>),
     database: &Path,
     items: &[M3uPlaylistItem],
     target_options: Option<&ConfigTargetOptions>,
     provider_inputs: &HashMap<Arc<str>, Arc<ConfigInput>>,
+    signed_inputs: &HashSet<Arc<str>>,
     ownership: ProviderExportOwnership,
     token: uuid::fmt::Simple,
 ) -> Result<Vec<TargetFileReplacement>, TuliproxError> {
+    // Signed items stay out of the static exports, as in `persist_m3u_playlist_as_text`.
+    let text_items_owned: Vec<M3uPlaylistItem>;
+    let items: &[M3uPlaylistItem] = if signed_inputs.is_empty() {
+        items
+    } else {
+        text_items_owned = items.iter().filter(|item| !signed_inputs.contains(&item.input_name)).cloned().collect();
+        &text_items_owned
+    };
     let mut files = Vec::new();
     if let Some(path) = provider_filename {
         let previous = {
@@ -670,6 +697,7 @@ pub(crate) async fn stage_m3u_playlist(
     };
     let target_options = target.options.clone();
     let use_memory_cache = target.use_memory_cache;
+    let signed_inputs = app.signed_input_names();
     let items = m3u_items(playlist);
     // Let an in-flight text or database write finish before its file owners can drop.
     tokio::spawn(async move {
@@ -681,6 +709,7 @@ pub(crate) async fn stage_m3u_playlist(
                     &items,
                     target_options.as_ref(),
                     &provider_inputs,
+                    &signed_inputs,
                     ProviderExportOwnership::Verify,
                     token,
                 )

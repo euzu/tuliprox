@@ -10,13 +10,13 @@ use shared::{
         default_metadata_progress_log_interval, default_metadata_queue_log_interval,
         default_metadata_resolve_exhaustion_reset_gap, default_metadata_resolve_min_retry_base,
         default_metadata_retry_delay, default_metadata_tmdb_cooldown, default_metadata_worker_idle_timeout,
-        default_tmdb_cache_duration_days, default_tmdb_language, default_tmdb_match_threshold,
-        default_tmdb_rate_limit_ms,
+        default_musicbrainz_cache_days, default_tmdb_cache_duration_days, default_tmdb_language,
+        default_tmdb_match_threshold, default_tmdb_rate_limit_ms,
     },
     error::TuliproxError,
     model::{
         ByteSize, Bytes, DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, MetadataLogConfigDto,
-        MetadataUpdateConfigDto, ProbeConfigDto, ResolveConfigDto, Secs, TmdbConfigDto,
+        MetadataUpdateConfigDto, MusicBrainzConfigDto, ProbeConfigDto, ResolveConfigDto, Secs, TmdbConfigDto,
     },
     utils::parse_duration_seconds,
 };
@@ -30,6 +30,7 @@ pub struct MetadataUpdateConfig {
     pub ffprobe: FfprobeConfig,
     pub tmdb: TmdbConfig,
     pub deezer: DeezerConfig,
+    pub musicbrainz: MusicBrainzConfig,
     pub imdb: ImdbConfig,
     pub retry_delay: String,
     pub retry_delay_secs: u64,
@@ -119,10 +120,21 @@ impl Default for TmdbConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicBrainzConfig {
+    pub enabled: bool,
+    pub cache_days: u32,
+}
+
+impl Default for MusicBrainzConfig {
+    fn default() -> Self { Self { enabled: false, cache_days: default_musicbrainz_cache_days() } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeezerConfig {
     pub enabled: bool,
     pub rate_limit_per_sec: u32,
     pub cache_days: u32,
+    pub similar_artists: bool,
 }
 
 impl Default for DeezerConfig {
@@ -131,6 +143,7 @@ impl Default for DeezerConfig {
             enabled: false,
             rate_limit_per_sec: default_deezer_rate_limit_per_sec(),
             cache_days: default_deezer_cache_days(),
+            similar_artists: false,
         }
     }
 }
@@ -220,6 +233,7 @@ impl From<&MetadataUpdateConfigDto> for MetadataUpdateConfig {
             ffprobe: FfprobeConfig::from(&normalized.ffprobe),
             tmdb: TmdbConfig::from(&normalized.tmdb),
             deezer: DeezerConfig::from(&normalized.deezer),
+            musicbrainz: MusicBrainzConfig::from(&normalized.musicbrainz),
             imdb: ImdbConfig::from(&normalized.imdb),
             retry_delay_secs: parse_duration_or_default(
                 &normalized.retry_delay,
@@ -250,6 +264,7 @@ impl From<&MetadataUpdateConfig> for MetadataUpdateConfigDto {
             ffprobe: FfprobeConfigDto::from(&instance.ffprobe),
             tmdb: TmdbConfigDto::from(&instance.tmdb),
             deezer: DeezerConfigDto::from(&instance.deezer),
+            musicbrainz: MusicBrainzConfigDto::from(&instance.musicbrainz),
             imdb: ImdbConfigDto::from(&instance.imdb),
             retry_delay: instance.retry_delay.clone(),
             worker_idle_timeout: instance.worker_idle_timeout.clone(),
@@ -445,12 +460,23 @@ impl From<&TmdbConfig> for TmdbConfigDto {
     }
 }
 
+impl From<&MusicBrainzConfigDto> for MusicBrainzConfig {
+    fn from(dto: &MusicBrainzConfigDto) -> Self { Self { enabled: dto.enabled, cache_days: dto.cache_days } }
+}
+
+impl From<&MusicBrainzConfig> for MusicBrainzConfigDto {
+    fn from(instance: &MusicBrainzConfig) -> Self {
+        Self { enabled: instance.enabled, cache_days: instance.cache_days }
+    }
+}
+
 impl From<&DeezerConfigDto> for DeezerConfig {
     fn from(dto: &DeezerConfigDto) -> Self {
         Self {
             enabled: dto.enabled,
             rate_limit_per_sec: dto.rate_limit_per_sec.clamp(1, 10),
             cache_days: dto.cache_days,
+            similar_artists: dto.similar_artists,
         }
     }
 }
@@ -461,6 +487,7 @@ impl From<&DeezerConfig> for DeezerConfigDto {
             enabled: instance.enabled,
             rate_limit_per_sec: instance.rate_limit_per_sec.clamp(1, 10),
             cache_days: instance.cache_days,
+            similar_artists: instance.similar_artists,
         }
     }
 }

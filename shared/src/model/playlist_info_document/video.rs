@@ -146,6 +146,7 @@ impl StreamProperties {
         item_type: PlaylistItemType,
         virtual_id: VirtualId,
         category_id: u32,
+        input_name: &Arc<str>,
     ) -> XtreamVideoInfoDoc {
         let stream_icon = options
             .get_resource_url(XtreamCluster::Video, item_type, virtual_id, &self.get_stream_icon(), "logo")
@@ -255,7 +256,9 @@ impl StreamProperties {
                 category_ids: vec![category_id],
                 container_extension: Arc::clone(&video.container_extension),
                 custom_sid: video.custom_sid.as_ref().map(Arc::clone),
-                direct_source: if options.flags.contains(XtreamMappingFlags::SkipVideoDirectSource) {
+                direct_source: if options.flags.contains(XtreamMappingFlags::SkipVideoDirectSource)
+                    || options.is_signed_input(input_name)
+                {
                     Arc::clone(&empty_str)
                 } else {
                     Arc::clone(&video.direct_source)

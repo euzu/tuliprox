@@ -932,6 +932,7 @@ async fn player_resource_proxy_resolves_provider_scheme_and_alias_origins() {
         "http://alias-cdn.invalid:8080/logo.png",
         &HeaderMap::new(),
         Some(&input),
+        None,
     )
     .await;
     assert_eq!(resp_alias.status(), axum::http::StatusCode::OK);

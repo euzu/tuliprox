@@ -9,8 +9,8 @@
 use super::{
     model::{
         add_track_tags, album_child, album_id3, artist_entry, artist_id3, dir_child, track_child_view,
-        track_child_view_untagged, AlbumInfo, Annotations, ArtistInfo, ArtistInfo2, ArtistsId3, Child, Directory,
-        Genre, Index, IndexId3, Indexes, MusicFolder, ScanStatus, User,
+        track_child_view_untagged, Annotations, ArtistsId3, Child, Directory, Genre, Index, IndexId3, Indexes,
+        MusicFolder, ScanStatus, User,
     },
     response::{SubsonicError, SubsonicResult},
     user::{album_annotations, artist_annotations, id_annotations, track_annotations},
@@ -23,11 +23,13 @@ use tuliprox_library::library::music_index::{
     AlbumListQuery, AlbumListType, MusicAlbum, MusicArtist, MusicTrack, SearchQuery,
 };
 
-const PAGE_CAP: usize = 500;
+pub(super) const PAGE_CAP: usize = 500;
 
-fn payload<T: Serialize>(value: T) -> SubsonicResult<Value> { serde_json::to_value(value).map_err(SubsonicError::from) }
+pub(super) fn payload<T: Serialize>(value: T) -> SubsonicResult<Value> {
+    serde_json::to_value(value).map_err(SubsonicError::from)
+}
 
-fn not_found() -> SubsonicError { SubsonicError::not_found() }
+pub(super) fn not_found() -> SubsonicError { SubsonicError::not_found() }
 
 pub(super) fn required_param<'a>(req: &'a SubsonicRequest, name: &str) -> SubsonicResult<&'a str> {
     req.params.get(name).ok_or_else(|| SubsonicError::missing_parameter(name))
@@ -83,7 +85,7 @@ fn seed() -> u64 { fastrand::u64(..) }
 /// file that cannot load answers with a fixed generic message, so
 /// a browsing call never treats an unreadable file as an empty
 /// state and never leaks the server file path.
-async fn own_read<T>(req: &SubsonicRequest, project: impl FnOnce(&UserStateData) -> T) -> SubsonicResult<T> {
+pub(super) async fn own_read<T>(req: &SubsonicRequest, project: impl FnOnce(&UserStateData) -> T) -> SubsonicResult<T> {
     if let Some(user) = &req.user {
         match req.state.subsonic_users.read_if_epoch(&user.key, user.epoch, project).await {
             Ok(Some(value)) => Ok(value),
@@ -636,9 +638,19 @@ pub async fn get_album_list2(req: SubsonicRequest) -> SubsonicResult<Value> {
 }
 
 #[derive(Serialize)]
-struct SongsPayload {
+pub(super) struct SongsPayload {
     #[serde(rename = "song", skip_serializing_if = "Vec::is_empty")]
     songs: Vec<Child>,
+}
+
+/// The songs at the index positions `indices` with the annotations of the user.
+pub(super) async fn songs_payload(req: &SubsonicRequest, indices: &[usize]) -> SubsonicResult<SongsPayload> {
+    let tracks: Vec<&MusicTrack> = indices.iter().filter_map(|id| req.index.tracks().get(*id)).collect();
+    let ann =
+        own_read(req, |data| tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>()).await?;
+    let songs =
+        tracks.iter().zip(ann.iter()).map(|(track, ann)| track_child_view(&req.view, track, Some(ann))).collect();
+    Ok(SongsPayload { songs })
 }
 
 #[derive(Serialize)]
@@ -658,12 +670,7 @@ pub async fn get_random_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
         folder_id,
         seed(),
     );
-    let tracks: Vec<&MusicTrack> = indices.iter().filter_map(|id| req.index.tracks().get(*id)).collect();
-    let ann =
-        own_read(&req, |data| tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>()).await?;
-    let songs =
-        tracks.iter().zip(ann.iter()).map(|(track, ann)| track_child_view(&req.view, track, Some(ann))).collect();
-    payload(RandomSongsPayload { random_songs: SongsPayload { songs } })
+    payload(RandomSongsPayload { random_songs: songs_payload(&req, &indices).await? })
 }
 
 #[derive(Serialize)]
@@ -676,12 +683,7 @@ pub async fn get_songs_by_genre(req: SubsonicRequest) -> SubsonicResult<Value> {
     let genre = required_param(&req, "genre")?;
     let folder_id = folder_filter(&req)?;
     let indices = req.view.songs_by_genre(genre, opt_count(&req, "count", 10), opt_count(&req, "offset", 0), folder_id);
-    let tracks: Vec<&MusicTrack> = indices.iter().filter_map(|id| req.index.tracks().get(*id)).collect();
-    let ann =
-        own_read(&req, |data| tracks.iter().map(|track| track_annotations(data, track)).collect::<Vec<_>>()).await?;
-    let songs =
-        tracks.iter().zip(ann.iter()).map(|(track, ann)| track_child_view(&req.view, track, Some(ann))).collect();
-    payload(SongsByGenrePayload { songs_by_genre: SongsPayload { songs } })
+    payload(SongsByGenrePayload { songs_by_genre: songs_payload(&req, &indices).await? })
 }
 
 struct SearchHits {
@@ -788,96 +790,6 @@ pub async fn search3(req: SubsonicRequest) -> SubsonicResult<Value> {
             song: tracks.into_iter().map(|(t, ann)| track_child_view(&req.view, t, Some(&ann))).collect(),
         },
     })
-}
-
-#[derive(Serialize)]
-struct ArtistInfoPayload {
-    #[serde(rename = "artistInfo")]
-    info: ArtistInfo,
-}
-
-pub async fn get_artist_info(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let id = required_param(&req, "id")?;
-    if !req.entity_visible(id) {
-        return Err(not_found());
-    }
-    payload(ArtistInfoPayload { info: ArtistInfo::default() })
-}
-
-#[derive(Serialize)]
-struct ArtistInfo2Payload {
-    #[serde(rename = "artistInfo2")]
-    info: ArtistInfo2,
-}
-
-pub async fn get_artist_info2(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let id = required_param(&req, "id")?;
-    if !req.entity_visible(id) {
-        return Err(not_found());
-    }
-    payload(ArtistInfo2Payload { info: ArtistInfo2::default() })
-}
-
-#[derive(Serialize)]
-struct AlbumInfoPayload {
-    #[serde(rename = "albumInfo")]
-    info: AlbumInfo,
-}
-
-pub async fn get_album_info(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let id = required_param(&req, "id")?;
-    if !req.view.album_visible(id) && !req.view.track_visible(id) {
-        return Err(not_found());
-    }
-    payload(AlbumInfoPayload { info: AlbumInfo::default() })
-}
-
-pub async fn get_album_info2(req: SubsonicRequest) -> SubsonicResult<Value> { get_album_info(req).await }
-
-#[derive(Serialize)]
-struct SimilarSongsPayload {
-    #[serde(rename = "similarSongs")]
-    songs: SongsPayload,
-}
-
-pub async fn get_similar_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let id = required_param(&req, "id")?;
-    if !req.entity_visible(id) {
-        return Err(not_found());
-    }
-    payload(SimilarSongsPayload { songs: SongsPayload { songs: Vec::new() } })
-}
-
-#[derive(Serialize)]
-struct SimilarSongs2Payload {
-    #[serde(rename = "similarSongs2")]
-    songs: SongsPayload,
-}
-
-pub async fn get_similar_songs2(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let id = required_param(&req, "id")?;
-    if !req.entity_visible(id) {
-        return Err(not_found());
-    }
-    payload(SimilarSongs2Payload { songs: SongsPayload { songs: Vec::new() } })
-}
-
-#[derive(Serialize)]
-struct TopSongsPayload {
-    #[serde(rename = "topSongs")]
-    songs: SongsPayload,
-}
-
-pub async fn get_top_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
-    if req.params.get("id").is_none() && req.params.get("artist").is_none() {
-        return Err(SubsonicError::missing_parameter("artist"));
-    }
-    if let Some(id) = req.params.get("id") {
-        if !req.entity_visible(id) {
-            return Err(not_found());
-        }
-    }
-    payload(TopSongsPayload { songs: SongsPayload { songs: Vec::new() } })
 }
 
 #[derive(Serialize)]

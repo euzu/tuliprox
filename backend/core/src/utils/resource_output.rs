@@ -277,6 +277,7 @@ mod tests {
             sampled_container_extensions: Arc::default(),
             default_container_extensions: Arc::default(),
             replace_rating: false,
+            signed_inputs: Arc::default(),
         };
 
         prepare_xtream_resource_hosts(&item, &options).await;

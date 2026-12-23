@@ -21,7 +21,7 @@ use crate::{
 };
 use shared::model::{
     DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, MetadataLogConfigDto, MetadataUpdateConfigDto,
-    ProbeConfigDto, ResolveConfigDto, TmdbConfigDto,
+    MusicBrainzConfigDto, ProbeConfigDto, ResolveConfigDto, TmdbConfigDto,
 };
 use std::rc::Rc;
 use yew::prelude::*;
@@ -55,6 +55,8 @@ const LABEL_FFPROBE_LIVE_ANALYZE_DURATION: &str = "LABEL.METADATA_FFPROBE_LIVE_A
 const LABEL_FFPROBE_LIVE_PROBE_SIZE: &str = "LABEL.METADATA_FFPROBE_LIVE_PROBE_SIZE";
 const LABEL_TMDB: &str = "LABEL.TMDB";
 const LABEL_DEEZER: &str = "LABEL.DEEZER";
+const LABEL_MUSICBRAINZ: &str = "LABEL.MUSICBRAINZ";
+const LABEL_SIMILAR_ARTISTS: &str = "LABEL.SIMILAR_ARTISTS";
 const LABEL_RATE_LIMIT_PER_SEC: &str = "LABEL.RATE_LIMIT_PER_SEC";
 const LABEL_LOG: &str = "LABEL.LOG";
 const LABEL_RESOLVE: &str = "LABEL.RESOLVE";
@@ -190,6 +192,16 @@ generate_form_reducer!(
         Enabled => enabled: bool,
         RateLimitPerSec => rate_limit_per_sec: u32,
         CacheDays => cache_days: u32,
+        SimilarArtists => similar_artists: bool,
+    }
+);
+
+generate_form_reducer!(
+    state: MusicBrainzConfigFormState { form: MusicBrainzConfigDto },
+    action_name: MusicBrainzConfigFormAction,
+    fields {
+        Enabled => enabled: bool,
+        CacheDays => cache_days: u32,
     }
 );
 
@@ -226,6 +238,8 @@ pub fn MetadataUpdateConfigView() -> Html {
         use_reducer(|| TmdbConfigFormState { form: TmdbConfigDto::default(), modified: false });
     let deezer_state: UseReducerHandle<DeezerConfigFormState> =
         use_reducer(|| DeezerConfigFormState { form: DeezerConfigDto::default(), modified: false });
+    let musicbrainz_state: UseReducerHandle<MusicBrainzConfigFormState> =
+        use_reducer(|| MusicBrainzConfigFormState { form: MusicBrainzConfigDto::default(), modified: false });
     let imdb_state: UseReducerHandle<ImdbConfigFormState> =
         use_default_form_reducer!(ImdbConfigFormState { form: ImdbConfigDto::default() });
 
@@ -238,6 +252,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             (ffprobe_state.form.clone(), ffprobe_state.modified),
             (tmdb_state.form.clone(), tmdb_state.modified),
             (deezer_state.form.clone(), deezer_state.modified),
+            (musicbrainz_state.form.clone(), musicbrainz_state.modified),
             (imdb_state.form.clone(), imdb_state.modified),
         );
         use_emit_mapped(
@@ -251,6 +266,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 (ffprobe, ffprobe_modified),
                 (tmdb, tmdb_modified),
                 (deezer, deezer_modified),
+                (musicbrainz, musicbrainz_modified),
                 (imdb, imdb_modified),
             )| {
                 let mut merged = form;
@@ -260,6 +276,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 merged.ffprobe = ffprobe;
                 merged.tmdb = tmdb;
                 merged.deezer = deezer;
+                merged.musicbrainz = musicbrainz;
                 merged.imdb = imdb;
                 ConfigForm::MetadataUpdate(
                     form_modified
@@ -269,6 +286,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                         || ffprobe_modified
                         || tmdb_modified
                         || deezer_modified
+                        || musicbrainz_modified
                         || imdb_modified,
                     merged,
                 )
@@ -284,6 +302,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let ffprobe_state = ffprobe_state.clone();
         let tmdb_state = tmdb_state.clone();
         let deezer_state = deezer_state.clone();
+        let musicbrainz_state = musicbrainz_state.clone();
         let imdb_state = imdb_state.clone();
 
         let metadata_update_cfg =
@@ -296,6 +315,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             ffprobe_state.dispatch(FfprobeConfigFormAction::SetAll(cfg.ffprobe.clone()));
             tmdb_state.dispatch(TmdbConfigFormAction::SetAll(cfg.tmdb.clone()));
             deezer_state.dispatch(DeezerConfigFormAction::SetAll(cfg.deezer.clone()));
+            musicbrainz_state.dispatch(MusicBrainzConfigFormAction::SetAll(cfg.musicbrainz.clone()));
             imdb_state.dispatch(ImdbConfigFormAction::SetAll(cfg.imdb.clone()));
             || ()
         });
@@ -323,6 +343,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let ffprobe = &ffprobe_state.form;
         let tmdb = &tmdb_state.form;
         let deezer = &deezer_state.form;
+        let musicbrainz = &musicbrainz_state.form;
         let imdb = &imdb_state.form;
 
         html! {
@@ -365,8 +386,15 @@ pub fn MetadataUpdateConfigView() -> Html {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_DEEZER)}</h1>
                     { config_field_bool!(deezer, translate.t(LABEL_ENABLED), enabled) }
+                    { config_field_bool!(deezer, translate.t(LABEL_SIMILAR_ARTISTS), similar_artists) }
                     { config_field!(deezer, translate.t(LABEL_RATE_LIMIT_PER_SEC), rate_limit_per_sec, "DEEZER_CONFIG.RATE_LIMIT_PER_SEC") }
                     { config_field!(deezer, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, "DEEZER_CONFIG.CACHE_DAYS") }
+                </Card>
+
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_MUSICBRAINZ)}</h1>
+                    { config_field_bool!(musicbrainz, translate.t(LABEL_ENABLED), enabled) }
+                    { config_field!(musicbrainz, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days) }
                 </Card>
 
                 <Card class="tp__config-view__card">
@@ -536,6 +564,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_DEEZER)}</h1>
                     { edit_field_bool!(deezer_state, translate.t(LABEL_ENABLED), enabled, DeezerConfigFormAction::Enabled) }
+                    { edit_field_bool!(deezer_state, translate.t(LABEL_SIMILAR_ARTISTS), similar_artists, DeezerConfigFormAction::SimilarArtists) }
                     <div class="tp__form-field tp__form-field__number">
                         <NumberInput
                             label={Some(translate.t(LABEL_RATE_LIMIT_PER_SEC))}
@@ -559,6 +588,12 @@ pub fn MetadataUpdateConfigView() -> Html {
                             on_change={deezer_cache_change.clone()}
                         />
                     </div>
+                </Card>
+
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_MUSICBRAINZ)}</h1>
+                    { edit_field_bool!(musicbrainz_state, translate.t(LABEL_ENABLED), enabled, MusicBrainzConfigFormAction::Enabled) }
+                    { edit_field_number_u32!(musicbrainz_state, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, MusicBrainzConfigFormAction::CacheDays) }
                 </Card>
 
                 <Card class="tp__config-view__card">

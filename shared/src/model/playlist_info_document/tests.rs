@@ -20,6 +20,7 @@ fn sample_options() -> XtreamMappingOptions {
         sampled_container_extensions: Arc::default(),
         default_container_extensions: Arc::default(),
         replace_rating: false,
+        signed_inputs: Arc::default(),
     }
 }
 
@@ -56,6 +57,7 @@ fn episode_extension(
         "",
         None,
         configured_extension,
+        &"provider".intern(),
     ) else {
         panic!("expected series info document");
     };
@@ -145,6 +147,7 @@ fn series_episode_info_document_includes_episode_plot() {
         "",
         None,
         None,
+        &"provider".intern(),
     ) else {
         panic!("expected series info document");
     };

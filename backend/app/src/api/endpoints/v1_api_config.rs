@@ -353,6 +353,14 @@ fn filter_app_config_by_permissions(
     if let Some(subsonic) = app_config.config.subsonic.as_mut() {
         subsonic.scrobbling.lastfm.redact_secrets();
     }
+    // And the same rule for a redirect signing secret: literals are masked,
+    // an `${env:VAR}` reference stays visible. `save_config_sources` puts a
+    // returned mask back from the stored value.
+    for input in &mut app_config.sources.inputs {
+        if let Some(signing) = input.options.as_mut().and_then(|options| options.redirect_signing.as_mut()) {
+            signing.redact_secret_with_tag(signing_secret_tag);
+        }
+    }
     // The source editor selects scan directories by name, so a
     // `SourceRead` holder gets the names (and content types) even
     // when the config itself stays masked. Paths never ride along.
@@ -753,6 +761,68 @@ fn value_contains_redacted_secret(val: &serde_json::Value) -> bool {
     }
 }
 
+/// Puts the signing secret back as written into the resolved copy that goes out, so an
+/// `${env:VAR}` reference stays a reference; filtering masks a literal afterwards.
+fn restore_written_signing_secrets(
+    read: &mut shared::model::SourcesConfigDto,
+    written: &shared::model::SourcesConfigDto,
+) {
+    for input in &mut read.inputs {
+        let secret = written
+            .inputs
+            .iter()
+            .find(|candidate| candidate.name == input.name)
+            .and_then(|candidate| candidate.options.as_ref())
+            .and_then(|options| options.redirect_signing.as_ref())
+            .map(|signing| signing.secret.clone());
+        if let (Some(secret), Some(signing)) =
+            (secret, input.options.as_mut().and_then(|options| options.redirect_signing.as_mut()))
+        {
+            signing.secret = secret;
+        }
+    }
+}
+
+/// Tells masked signing secrets apart without revealing them: the key is random and stays in this process.
+fn signing_secret_tag(secret: &str) -> String {
+    static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+    blake3::keyed_hash(&KEY, secret.as_bytes()).to_hex()[..16].to_string()
+}
+
+/// Puts the stored signing secret back when the client returned the mask unchanged. The tag of the
+/// mask finds the secret, so an input that was renamed or moved keeps its own. A mask without a tag
+/// falls back to the input name.
+fn restore_signing_secrets(
+    incoming: &mut shared::model::SourcesConfigDto,
+    stored: &shared::model::SourcesConfigDto,
+) -> Result<(), String> {
+    for input in &mut incoming.inputs {
+        let Some(signing) = input.options.as_mut().and_then(|options| options.redirect_signing.as_mut()) else {
+            continue;
+        };
+        if !signing.secret_is_redacted() {
+            continue;
+        }
+        let stored_secret = stored
+            .inputs
+            .iter()
+            .filter_map(|candidate| {
+                let secret = &candidate.options.as_ref()?.redirect_signing.as_ref()?.secret;
+                Some((&candidate.name, secret))
+            })
+            .find(|(name, secret)| match signing.redaction_tag() {
+                Some(tag) => signing_secret_tag(secret) == tag,
+                None => **name == input.name,
+            })
+            .map(|(_, secret)| secret.clone());
+        match stored_secret {
+            Some(secret) => signing.restore_secret(&secret),
+            None => return Err(redacted_secret_error(&input.name)),
+        }
+    }
+    Ok(())
+}
+
 /// Puts the stored value back for every input-form secret the client sent masked.
 /// `secret_paths` names the secret paths of a plugin's input form when known.
 fn merge_sources_plugin_config(
@@ -1047,6 +1117,10 @@ async fn save_config_sources(
         crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
             .await
             .unwrap_or_default();
+    if let Err(err) = restore_signing_secrets(&mut sources, &stored_sources) {
+        error!("Failed to merge sources secrets: {err}");
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err}))).into_response();
+    }
     if let Err(err) = merge_sources_plugin_config(&mut sources, &stored_sources, |id| {
         #[cfg(feature = "plugins")]
         {
@@ -1439,6 +1513,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
                 crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
                     .await
             {
+                restore_written_signing_secrets(&mut app_config.sources, &written_sources);
                 mask_sources_plugin_config(&mut app_config.sources, &written_sources, |id| {
                     #[cfg(feature = "plugins")]
                     {
@@ -1962,7 +2037,7 @@ mod tests {
 
     use super::{
         build_xtream_login_input_source, filter_api_proxy_by_permissions, filter_app_config_by_permissions,
-        require_matching_revision, xtream_login_route,
+        require_matching_revision, restore_signing_secrets, xtream_login_route,
     };
     use crate::model::ConfigProvider;
     use axum::{
@@ -3189,6 +3264,100 @@ mod tests {
         let lastfm = &referenced.config.subsonic.as_ref().expect("subsonic block").scrobbling.lastfm;
         assert_eq!(lastfm.api_key.as_deref(), Some("${env:NC1_LFM_KEY}"));
         assert_eq!(lastfm.api_secret.as_deref(), Some("${env:NC1_LFM_SECRET}"));
+    }
+
+    #[test]
+    fn config_filter_redacts_signing_secret_and_restore_brings_it_back() {
+        use shared::{
+            model::{ConfigInputDto, ConfigInputOptionsDto, RedirectSigningDto, REDACTED_SECRET},
+            utils::Internable,
+        };
+
+        fn app_with(secret: &str) -> AppConfigDto {
+            let mut app = AppConfigDto::default();
+            app.sources.inputs.push(ConfigInputDto {
+                name: "signed".intern(),
+                options: Some(ConfigInputOptionsDto {
+                    redirect_signing: Some(RedirectSigningDto { secret: secret.to_string(), ..Default::default() }),
+                    ..ConfigInputOptionsDto::default()
+                }),
+                ..ConfigInputDto::default()
+            });
+            app
+        }
+
+        let secret_of = |app: &AppConfigDto| {
+            app.sources.inputs[0]
+                .options
+                .as_ref()
+                .expect("options")
+                .redirect_signing
+                .as_ref()
+                .expect("signing")
+                .secret
+                .clone()
+        };
+
+        let mut literal = app_with("literal-secret-value");
+        filter_app_config_by_permissions(&mut literal, None, false, false);
+        assert!(secret_of(&literal).starts_with(REDACTED_SECRET), "{}", secret_of(&literal));
+        assert!(!secret_of(&literal).contains("literal-secret-value"));
+
+        let stored = app_with("literal-secret-value");
+        let mut plain_mask = app_with(REDACTED_SECRET);
+        restore_signing_secrets(&mut plain_mask.sources, &stored.sources).expect("a plain mask goes by the name");
+        assert_eq!(secret_of(&plain_mask), "literal-secret-value");
+
+        let mut incoming = literal.sources.clone();
+        restore_signing_secrets(&mut incoming, &stored.sources).expect("restore");
+        assert_eq!(
+            incoming.inputs[0].options.as_ref().expect("options").redirect_signing.as_ref().expect("signing").secret,
+            "literal-secret-value"
+        );
+
+        let mut referenced = app_with("${env:TULIPROX_SIGNING_SECRET}");
+        filter_app_config_by_permissions(&mut referenced, None, false, false);
+        assert_eq!(secret_of(&referenced), "${env:TULIPROX_SIGNING_SECRET}");
+
+        let mut orphan = literal.sources.clone();
+        let empty = shared::model::SourcesConfigDto::default();
+        assert!(restore_signing_secrets(&mut orphan, &empty).is_err(), "a mask without a stored value must fail");
+    }
+
+    #[test]
+    fn renamed_and_swapped_inputs_keep_their_own_signing_secret() {
+        use shared::{
+            model::{ConfigInputDto, ConfigInputOptionsDto, RedirectSigningDto},
+            utils::Internable,
+        };
+
+        let input = |name: &str, secret: &str| ConfigInputDto {
+            name: name.intern(),
+            options: Some(ConfigInputOptionsDto {
+                redirect_signing: Some(RedirectSigningDto { secret: secret.to_string(), ..Default::default() }),
+                ..ConfigInputOptionsDto::default()
+            }),
+            ..ConfigInputDto::default()
+        };
+        let mut stored = AppConfigDto::default();
+        stored.sources.inputs = vec![input("a", "secret-a"), input("b", "secret-b"), input("c", "secret-c")];
+        let mut shown = stored.clone();
+        filter_app_config_by_permissions(&mut shown, None, false, false);
+
+        let mut incoming = shown.sources;
+        incoming.inputs[0].name = "b".intern();
+        incoming.inputs[1].name = "a".intern();
+        incoming.inputs[2].name = "new".intern();
+        restore_signing_secrets(&mut incoming, &stored.sources).expect("every mask has a stored secret");
+        let secrets: Vec<(&str, &str)> = incoming
+            .inputs
+            .iter()
+            .map(|input| {
+                let signing = input.options.as_ref().and_then(|options| options.redirect_signing.as_ref());
+                (input.name.as_ref(), signing.expect("signing").secret.as_str())
+            })
+            .collect();
+        assert_eq!(secrets, vec![("b", "secret-a"), ("a", "secret-b"), ("new", "secret-c")]);
     }
 
     #[tokio::test]

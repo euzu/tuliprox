@@ -1396,5 +1396,84 @@
   "league_alias": "NASCAR Trucks",
   "league_id": "nascar-truck",
   "event_type": "event"
+ },
+ {
+  "league_code": "cfl",
+  "provider": "bellmedia",
+  "provider_league_id": "cfl",
+  "display_name": "Canadian Football League",
+  "sport": "football",
+  "logo_url": "https://r2.thesportsdb.com/images/media/league/badge/ffypv51488739128.png",
+  "league_alias": "CFL",
+  "league_id": "cfl",
+  "event_type": "team_vs_team",
+  "gracenote_category": "CFL Football"
+ },
+ {
+  "league_code": "chl",
+  "provider": "bellmedia",
+  "provider_league_id": "chl",
+  "display_name": "Canadian Hockey League",
+  "sport": "hockey",
+  "logo_url": "https://raw.githubusercontent.com/sethwv/game-thumbs/dev/assets/CHL.png",
+  "league_alias": "CHL",
+  "league_id": "chl",
+  "event_type": "team_vs_team"
+ },
+ {
+  "league_code": "ohl",
+  "provider": "bellmedia",
+  "provider_league_id": "ohl",
+  "display_name": "Ontario Hockey League",
+  "sport": "hockey",
+  "logo_url": "https://raw.githubusercontent.com/sethwv/game-thumbs/main/assets/OHL_LIGHTMODE.png",
+  "logo_url_dark": "https://raw.githubusercontent.com/sethwv/game-thumbs/main/assets/OHL_DARKMODE.png",
+  "league_alias": "OHL",
+  "league_id": "ohl",
+  "event_type": "team_vs_team"
+ },
+ {
+  "league_code": "whl",
+  "provider": "bellmedia",
+  "provider_league_id": "whl",
+  "display_name": "Western Hockey League",
+  "sport": "hockey",
+  "logo_url": "https://media.chl.ca/wp-content/uploads/sites/6/2023/08/18153245/Western_Hockey_League.svg_-1.png",
+  "league_alias": "WHL",
+  "league_id": "whl",
+  "event_type": "team_vs_team"
+ },
+ {
+  "league_code": "qmjhl",
+  "provider": "bellmedia",
+  "provider_league_id": "lhjmq",
+  "display_name": "Quebec Major Junior Hockey League",
+  "sport": "hockey",
+  "logo_url": "https://media.chl.ca/wp-content/uploads/sites/2/2023/05/25155229/logo_q_lg.png",
+  "league_alias": "QMJHL",
+  "league_id": "qmjhl",
+  "event_type": "team_vs_team"
+ },
+ {
+  "league_code": "ahl",
+  "provider": "bellmedia",
+  "provider_league_id": "ahl",
+  "display_name": "American Hockey League",
+  "sport": "hockey",
+  "logo_url": "https://theahl.com/wp-content/uploads/sites/3/2025/10/AHL90_500.png",
+  "league_alias": "AHL",
+  "league_id": "ahl",
+  "event_type": "team_vs_team"
+ },
+ {
+  "league_code": "pwhl",
+  "provider": "bellmedia",
+  "provider_league_id": "pwhl",
+  "display_name": "Professional Women's Hockey League",
+  "sport": "hockey",
+  "logo_url": "https://raw.githubusercontent.com/sethwv/game-thumbs/main/assets/PWHL.png",
+  "league_alias": "PWHL",
+  "league_id": "pwhl",
+  "event_type": "team_vs_team"
  }
 ]

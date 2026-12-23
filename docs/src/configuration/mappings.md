@@ -44,6 +44,34 @@ the cursor there. For a mapper script error, line and column point into the
 **script**, not into the file - the message says "in the script" and no file line is marked. An error in
 another file of the set names that file.
 
+## Test run
+
+Below the editor, the **Test run** panel previews the edited text before it is saved. Pick the mapping id
+(ids are read from the edited text), the input, an optional search text, and the limit, then start the run.
+The panel sends the edited text to `POST /api/v1/config/mapping-files/test`. The server validates the
+complete mapping set with that text in place of its file, exactly like the check endpoint, and answers a
+syntax error with the same message, file, line, and column. Nothing is written, and the live mappings do
+not change.
+
+The channels come from the stored playlist of the chosen input on disk. The test run never asks a provider
+or another server for a playlist. An input without a stored playlist answers with an error instead of an
+empty result. The server streams the stored playlist and stops when the limit of matched channels is
+reached, after 20000 inspected channels, or after 5 seconds. Only one test run runs at a time; a second
+request answers with status 429. The result counts the inspected channels and says whether the run stopped
+early.
+
+Each matched channel shows its name and group before the mapping, the changed fields with the old and the
+new value side by side, the channels the mapping adds (for example favourites) with name and group, the
+number of matched rules, and any diagnostics. A channel that matched a rule without changing a field is
+listed with no changes. Stream addresses are never part of the answer: a changed url field only reports
+that it changed, and resolved `${env:...}` values stay hidden. The search text matches a case-insensitive
+part of the stored channel name or group, and the limit defaults to 20 and is clamped between 1 and 100.
+Counters of a mapping are not part of the preview, because they count over a whole target playlist.
+
+The result stays on screen while you keep typing and is marked outdated as soon as the text differs from
+the text the run used. Starting a newer run discards the answer of an older one when it arrives late.
+Switching to another file clears the panel.
+
 Switching to another file and reloading the browser page ask first while changes are unsaved. Leaving the page
 through the sidebar keeps the draft. The **Reload (discard my changes)** button in the changed-elsewhere banners
 is the exception: it asks nothing and discards the draft at once, so click it only when the reload is really

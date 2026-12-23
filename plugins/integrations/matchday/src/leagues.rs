@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn the_seed_holds_the_espn_leagues() {
         let all = all();
-        assert_eq!(all.len(), 132);
+        assert_eq!(all.len(), 139);
         assert!(all.iter().all(|league| !league.provider_league_id.is_empty()));
         assert_eq!(all.iter().filter(|league| league.sport == "soccer").count(), 51);
         assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 10);
@@ -123,8 +123,20 @@ mod tests {
         assert_eq!(cup.display_name, "NASCAR Cup Series");
         assert_eq!(cup.event_type, EventType::Event);
         assert_eq!(get("nascar-truck").expect("nascar-truck is in the seed").provider_league_id, "3");
+        let cfl = get("cfl").expect("cfl is in the seed");
+        assert_eq!(cfl.provider, "bellmedia");
+        assert_eq!(cfl.provider_league_id, "cfl");
+        assert_eq!(cfl.sport, "football");
+        assert_eq!(cfl.gracenote_category.as_deref(), Some("CFL Football"));
+        let ohl = get("ohl").expect("ohl is in the seed");
+        assert_eq!(ohl.provider, "bellmedia");
+        assert_eq!(ohl.provider_league_id, "ohl");
+        assert_eq!(get("qmjhl").expect("qmjhl is in the seed").provider_league_id, "lhjmq");
+        assert_eq!(get("chl").expect("chl is in the seed").provider, "bellmedia");
+        assert_eq!(get("whl").expect("whl is in the seed").provider, "bellmedia");
+        assert_eq!(get("ahl").expect("ahl is in the seed").provider, "bellmedia");
+        assert_eq!(get("pwhl").expect("pwhl is in the seed").sport, "hockey");
         // Leagues only the excluded providers serve stay out of the table.
-        assert_eq!(get("ohl"), None);
         assert_eq!(get("cbl"), None);
     }
 
@@ -160,6 +172,8 @@ mod tests {
         assert_eq!(route("afl"), None);
         assert_eq!(route("milb-aaa"), None);
         assert_eq!(route("nascar-cup"), None);
+        assert_eq!(route("cfl"), None);
+        assert_eq!(route("ohl"), None);
 
         let rows: Vec<League> = serde_json::from_str(
             r#"[

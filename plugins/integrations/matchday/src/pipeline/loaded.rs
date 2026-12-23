@@ -363,6 +363,8 @@ fn match_batch(
         search_leagues: leagues,
         user_tz: tz,
         sport_durations: lifecycle.timing.sport_durations.clone(),
+        feed_home_terms: lifecycle.feed_separation.home_terms.clone(),
+        feed_away_terms: lifecycle.feed_separation.away_terms.clone(),
         data_fingerprint: cache::data_fingerprint(&config_leagues(source, settings), &days),
         // A failure produced against a pool with missing days is not evidence
         // about the schedules: it must not be remembered.

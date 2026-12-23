@@ -11,9 +11,9 @@ changes can be reviewed with `git diff <commit>..<new>` in a Teamarr checkout an
 | Commit date | 2026-11-24 |
 
 Provider modules ported from this revision: `teamarr/providers/mlbstats`,
-`teamarr/providers/hockeytech`, `teamarr/providers/nascar` and
-`teamarr/providers/squiggle`. The remaining modules are listed in the port map
-in `README.md`.
+`teamarr/providers/hockeytech`, `teamarr/providers/nascar`,
+`teamarr/providers/squiggle` and `teamarr/providers/bellmedia`. The remaining
+modules are listed in the port map in `README.md`.
 
 ## Updating
 

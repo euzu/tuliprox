@@ -289,6 +289,7 @@ async fn live_listing_archive_days_respect_the_per_channel_catchup_limit() {
         sampled_container_extensions: Arc::default(),
         default_container_extensions: Arc::default(),
         replace_rating: false,
+        signed_inputs: Arc::default(),
     };
 
     let mut limited = xtream_playlist_item(2);

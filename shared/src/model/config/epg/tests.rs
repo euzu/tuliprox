@@ -303,6 +303,14 @@ fn a_link_gives_the_same_source_as_the_settings_in_the_input() {
 }
 
 #[test]
+fn a_link_to_an_untrimmed_name_stores_the_trimmed_name() {
+    let named = [named_source(" guide ", "https://example.com/guide.xml")];
+    let mut cfg = EpgConfigDto { sources: Some(vec![link("guide")]), ..Default::default() };
+    cfg.prepare(&named, || Err("no auto".to_owned()), true).expect("prepare failed");
+    assert_eq!(cfg.t_sources[0].t_name.as_deref(), Some("guide"));
+}
+
+#[test]
 fn a_link_refuses_own_settings_and_unknown_names() {
     let named = [named_source("guide", "https://example.com/guide.xml")];
     let refused = |source: EpgSourceDto| source.resolve_link(&named).unwrap_err().to_string();

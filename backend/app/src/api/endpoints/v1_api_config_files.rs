@@ -75,10 +75,10 @@ impl ConfigFileKind {
 /// copied out of the live snapshots before any lock is taken.
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigFilesContext {
-    template_path: String,
+    pub(crate) template_path: String,
     mapping_path: String,
     backup_dir: String,
-    sources_path: String,
+    pub(crate) sources_path: String,
     api_proxy_path: String,
 }
 
@@ -117,16 +117,18 @@ pub(crate) fn validation_error(message: String, file: Option<String>) -> Validat
     ValidationError { message, file, line: None, column: None, in_script: false }
 }
 
-fn error_response(status: StatusCode, body: ConfigFileErrorDto) -> Response { (status, Json(body)).into_response() }
+pub(crate) fn error_response(status: StatusCode, body: ConfigFileErrorDto) -> Response {
+    (status, Json(body)).into_response()
+}
 
-fn plain_error(status: StatusCode, error: String) -> Response {
+pub(crate) fn plain_error(status: StatusCode, error: String) -> Response {
     error_response(
         status,
         ConfigFileErrorDto { error, file: None, line: None, column: None, in_script: false, hash: None },
     )
 }
 
-fn file_error(status: StatusCode, error: String, file: &str) -> Response {
+pub(crate) fn file_error(status: StatusCode, error: String, file: &str) -> Response {
     error_response(
         status,
         ConfigFileErrorDto {
@@ -307,7 +309,7 @@ pub(crate) fn file_for_path_in_message(message: &str, candidates: &[(String, Pat
         .map(|(_, name)| name)
 }
 
-async fn resolve_entry(
+pub(crate) async fn resolve_entry(
     kind: ConfigFileKind,
     ctx: &ConfigFilesContext,
     name: &str,
@@ -352,7 +354,7 @@ pub(crate) struct ReadTexts {
 
 /// Reads every file with `new_text` in place of `replaced`. A second
 /// name that links to the replaced file gets the new text too.
-async fn read_texts(
+pub(crate) async fn read_texts(
     kind: ConfigFileKind,
     entries: &[ConfigFileEntry],
     replaced: &ConfigFileEntry,
@@ -389,7 +391,7 @@ async fn read_texts(
 }
 
 /// The ids of the mappings compiled into the live targets, without duplicates.
-fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
+pub(crate) fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
     let sources = app_state.app_config.sources.load();
     let mut ids = Vec::new();
     for source in &sources.sources {
@@ -402,6 +404,23 @@ fn live_mapping_ids(app_state: &AppState) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// The stored users a validation needs: template checks read them only when an
+/// `api-proxy.yml` exists, so a broken user database cannot block template work
+/// that never looks at the users.
+async fn stored_users_for_validation(
+    kind: ConfigFileKind,
+    app_state: &AppState,
+    ctx: &ConfigFilesContext,
+) -> Result<Vec<TargetUser>, Box<Response>> {
+    let needs_users =
+        kind == ConfigFileKind::Template && tokio::fs::try_exists(&ctx.api_proxy_path).await.unwrap_or(true);
+    if needs_users {
+        stored_users(app_state).await
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// The accounts of the user database. Their filters can use templates like those of `api-proxy.yml`.
@@ -489,7 +508,7 @@ async fn run_validation(
     }
 }
 
-fn check_text_size(kind: ConfigFileKind, text: &str) -> Result<(), Box<Response>> {
+pub(crate) fn check_text_size(kind: ConfigFileKind, text: &str) -> Result<(), Box<Response>> {
     if text.len() > MAX_CONFIG_FILE_TEXT_BYTES {
         Err(Box::new(plain_error(
             StatusCode::BAD_REQUEST,
@@ -692,12 +711,9 @@ async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, 
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
         ConfigFileKind::Template => Vec::new(),
     };
-    let stored_users = match kind {
-        ConfigFileKind::Mapping => Vec::new(),
-        ConfigFileKind::Template => match stored_users(app_state).await {
-            Ok(users) => users,
-            Err(response) => return *response,
-        },
+    let stored_users = match stored_users_for_validation(kind, app_state, &ctx).await {
+        Ok(users) => users,
+        Err(response) => return *response,
     };
     if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
         return *response;
@@ -761,12 +777,9 @@ async fn check_file(
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
         ConfigFileKind::Template => Vec::new(),
     };
-    let stored_users = match kind {
-        ConfigFileKind::Mapping => Vec::new(),
-        ConfigFileKind::Template => match stored_users(app_state).await {
-            Ok(users) => users,
-            Err(response) => return *response,
-        },
+    let stored_users = match stored_users_for_validation(kind, app_state, &ctx).await {
+        Ok(users) => users,
+        Err(response) => return *response,
     };
     if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
         return *response;
@@ -776,7 +789,7 @@ async fn check_file(
 
 pub(crate) fn register_config_files(kind: ConfigFileKind, router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     let prefix = kind.route_prefix();
-    router
+    let mut router = router
         .route(
             prefix,
             get(move |State(app_state): State<Arc<AppState>>| async move { list_files(kind, &app_state).await }),
@@ -786,7 +799,11 @@ pub(crate) fn register_config_files(kind: ConfigFileKind, router: Router<Arc<App
             post(move |State(app_state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
                 check_file(kind, &app_state, &dto.name, &dto.text, dto.hash.as_deref()).await
             }),
-        )
+        );
+    if kind == ConfigFileKind::Mapping {
+        router = router.route(format!("{prefix}/test").as_str(), post(super::v1_api_mapping_files::mapping_test_run));
+    }
+    router
         .route(
             format!("{prefix}/{{*name}}").as_str(),
             put(
@@ -808,13 +825,16 @@ pub(crate) fn register_config_files_with_permissions(
     let read = Router::new()
         .route(prefix, get(move |State(state): State<Arc<AppState>>| async move { list_files(kind, &state).await }))
         .layer(permission_layer!(app_state, Permission::ConfigRead));
-    let write = Router::new()
-        .route(
-            format!("{prefix}/check").as_str(),
-            post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
-                check_file(kind, &state, &dto.name, &dto.text, dto.hash.as_deref()).await
-            }),
-        )
+    let mut write = Router::new().route(
+        format!("{prefix}/check").as_str(),
+        post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
+            check_file(kind, &state, &dto.name, &dto.text, dto.hash.as_deref()).await
+        }),
+    );
+    if kind == ConfigFileKind::Mapping {
+        write = write.route(format!("{prefix}/test").as_str(), post(super::v1_api_mapping_files::mapping_test_run));
+    }
+    let write = write
         .route(
             format!("{prefix}/{{*name}}").as_str(),
             put(

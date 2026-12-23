@@ -23,6 +23,9 @@ use tokio::{
 };
 use tuliprox_core::{model::DeezerConfig, utils::atomic_json_store::write_file_atomic};
 
+mod relations;
+pub use relations::*;
+
 /// Cache file name inside the Deezer directory.
 pub const DEEZER_CACHE_FILE: &str = "cache.json";
 
@@ -34,7 +37,7 @@ pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 const REQUEST_TIMEOUT_SECS: u64 = 10;
 const IMAGE_TIMEOUT_SECS: u64 = 10;
-const DAY_SECS: i64 = 86_400;
+pub(super) const DAY_SECS: i64 = 86_400;
 const CACHE_SAVE_INTERVAL: usize = 20;
 
 /// Maximum cached album/track/artist entries kept in `cache.json`.
@@ -43,19 +46,19 @@ pub const MAX_DEEZER_CACHE_ENTRIES: usize = 20_000;
 /// Maximum cached folder resolutions kept in `cache.json`.
 pub const MAX_DEEZER_FOLDER_ENTRIES: usize = 10_000;
 
-fn is_unknown_artist(artist: &str) -> bool {
+pub(super) fn is_unknown_artist(artist: &str) -> bool {
     let trimmed = artist.trim();
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case(UNKNOWN_ARTIST)
 }
 
-fn is_unknown_album(album: &str) -> bool {
+pub(super) fn is_unknown_album(album: &str) -> bool {
     let trimmed = album.trim();
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case(UNKNOWN_ALBUM)
 }
 
-/// A search term without the double quotes that delimit it in the
-/// advanced Deezer query syntax.
-fn query_term(value: &str) -> String { value.replace('"', " ").trim().to_string() }
+/// A search term without the characters that end or escape a quoted
+/// term in the Deezer and `MusicBrainz` query syntax.
+pub(super) fn query_term(value: &str) -> String { value.replace(['"', '\\'], " ").trim().to_string() }
 
 /// Folds text for Deezer matching: diacritics fold to ASCII,
 /// case folds, punctuation is removed, and space runs collapse.
@@ -79,14 +82,20 @@ pub fn artists_match(left: &str, right: &str) -> bool {
 pub fn titles_match(left: &str, right: &str) -> bool {
     let left = normalize_match_text(left);
     let right = normalize_match_text(right);
+    normalized_titles_match(&left, &right)
+}
+
+/// [`titles_match`] for titles that [`normalize_match_text`] already folded.
+#[must_use]
+pub fn normalized_titles_match(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
     if left == right {
         return true;
     }
-    let (shorter, longer) = if left.len() <= right.len() { (&left, &right) } else { (&right, &left) };
-    longer.contains(shorter.as_str()) && shorter.len() * 10 >= longer.len() * 8
+    let (shorter, longer) = if left.len() <= right.len() { (left, right) } else { (right, left) };
+    longer.contains(shorter) && shorter.len() * 10 >= longer.len() * 8
 }
 
 #[must_use]
@@ -102,7 +111,7 @@ pub fn track_cache_key(artist: &str, title: &str) -> String {
 #[must_use]
 pub fn artist_cache_key(artist: &str) -> String { format!("artist:{}", normalize_match_text(artist)) }
 
-fn hash16(input: &str) -> String { blake3::hash(input.as_bytes()).to_hex().chars().take(16).collect() }
+pub(super) fn hash16(input: &str) -> String { blake3::hash(input.as_bytes()).to_hex().chars().take(16).collect() }
 
 /// One cached lookup result. `file` is `None` for a miss; hits
 /// stay until the artist, album or title changes (a new key).
@@ -478,6 +487,8 @@ pub struct AlbumSearchHit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtistSearchHit {
+    /// Zero when the answer names no id.
+    pub id: u64,
     pub name: String,
     pub picture_xl: String,
 }
@@ -621,42 +632,7 @@ impl DeezerClient {
             Some(query) => request.query(&[("q", query)]),
             None => request,
         };
-        // One total deadline covers the send and the bounded body
-        // read, so a stalled or endless response cannot hold the run.
-        let deadline = Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
-        let send = request.send();
-        let mut response = timeout_at(deadline, send)
-            .await
-            .map_err(|_| DeezerError::Timeout)?
-            .map_err(|err| DeezerError::Transport(err.to_string()))?;
-        let status = response.status().as_u16();
-        if status == 429 {
-            return Err(DeezerError::RateLimited);
-        }
-        if (500..600).contains(&status) {
-            return Err(DeezerError::Server(status));
-        }
-        if !response.status().is_success() {
-            return Err(DeezerError::Status(status));
-        }
-        let mut bytes: Vec<u8> = Vec::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(DeezerError::Timeout);
-            }
-            let chunk = timeout(remaining, response.chunk())
-                .await
-                .map_err(|_| DeezerError::Timeout)?
-                .map_err(|err| DeezerError::Transport(err.to_string()))?;
-            let Some(chunk) = chunk else { break };
-            if bytes.len() + chunk.len() > MAX_JSON_BYTES {
-                return Err(DeezerError::Transport(format!("JSON response exceeds {MAX_JSON_BYTES} bytes")));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let json: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|err| DeezerError::Transport(format!("invalid JSON: {err}")))?;
+        let json = read_json(request).await?;
         // Deezer reports its quota as HTTP 200 with error code 4.
         if json.pointer("/error/code").and_then(serde_json::Value::as_i64) == Some(4) {
             return Err(DeezerError::RateLimited);
@@ -726,95 +702,145 @@ impl DeezerClient {
     pub async fn download_image(&self, url: &str) -> Result<(Vec<u8>, &'static str), DeezerError> {
         self.validate_image_url(url)?;
         self.reserve_slot().await;
-        // One total deadline covers every hop and chunk, so a slow
-        // drip cannot extend the download without bound.
-        let deadline = Instant::now() + Duration::from_secs(IMAGE_TIMEOUT_SECS);
-        // The image client follows no redirect itself, so each hop
-        // is validated here before the next request is sent. A
-        // refused redirect target never receives a request.
-        let mut current_url = url.to_string();
-        let mut redirects_followed = 0usize;
-        let mut response = loop {
-            self.validate_image_url(&current_url)?;
-            let send = self.image_http.get(&current_url).send();
-            let response = timeout_at(deadline, send)
-                .await
-                .map_err(|_| DeezerError::Timeout)?
-                .map_err(|err| DeezerError::Transport(err.to_string()))?;
-            let status = response.status().as_u16();
-            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                break response;
-            }
-            if redirects_followed >= MAX_IMAGE_REDIRECTS {
-                return Err(DeezerError::Transport("too many image redirects".to_string()));
-            }
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .map(ToString::to_string);
-            let Some(location) = location else {
-                return Err(DeezerError::Status(status));
-            };
-            let next_url = url::Url::parse(&current_url)
-                .map_err(|_| DeezerError::InvalidImageUrl(location.clone()))?
-                .join(&location)
-                .map_err(|_| DeezerError::InvalidImageUrl(location.clone()))?
-                .to_string();
-            self.validate_image_url(&next_url)?;
-            redirects_followed += 1;
-            current_url = next_url;
-        };
-        self.validate_image_url(response.url().as_str())?;
-        let status = response.status().as_u16();
-        if status == 429 {
-            return Err(DeezerError::RateLimited);
-        }
-        if (500..600).contains(&status) {
-            return Err(DeezerError::Server(status));
-        }
-        if !response.status().is_success() {
-            return Err(DeezerError::Status(status));
-        }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        let extension = match mime.as_str() {
-            "image/jpeg" => "jpg",
-            "image/png" => "png",
-            other => return Err(DeezerError::BadContentType(other.to_string())),
-        };
-        if response.content_length().is_some_and(|len| len > MAX_IMAGE_BYTES as u64) {
-            return Err(DeezerError::TooLarge);
-        }
-        let mut bytes: Vec<u8> = Vec::new();
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(DeezerError::Timeout);
-            }
-            let chunk = timeout(remaining, response.chunk())
-                .await
-                .map_err(|_| DeezerError::Timeout)?
-                .map_err(|err| DeezerError::Transport(err.to_string()))?;
-            let Some(chunk) = chunk else { break };
-            if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
-                return Err(DeezerError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if !crate::library::image_bytes_valid(&bytes, extension) {
-            return Err(DeezerError::InvalidImage);
-        }
-        Ok((bytes, extension))
+        read_image(&self.image_http, url, &|url| self.validate_image_url(url)).await
     }
 }
 
-fn json_text(value: &serde_json::Value, key: &str) -> String {
+/// Sends the request and parses the JSON answer, bounded in time and size.
+pub(super) async fn read_json(request: reqwest::RequestBuilder) -> Result<serde_json::Value, DeezerError> {
+    // One total deadline covers the send and the bounded body
+    // read, so a stalled or endless response cannot hold the run.
+    let deadline = Instant::now() + Duration::from_secs(REQUEST_TIMEOUT_SECS);
+    let send = request.send();
+    let mut response = timeout_at(deadline, send)
+        .await
+        .map_err(|_| DeezerError::Timeout)?
+        .map_err(|err| DeezerError::Transport(err.to_string()))?;
+    let status = response.status().as_u16();
+    if status == 429 {
+        return Err(DeezerError::RateLimited);
+    }
+    if (500..600).contains(&status) {
+        return Err(DeezerError::Server(status));
+    }
+    if !response.status().is_success() {
+        return Err(DeezerError::Status(status));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DeezerError::Timeout);
+        }
+        let chunk = timeout(remaining, response.chunk())
+            .await
+            .map_err(|_| DeezerError::Timeout)?
+            .map_err(|err| DeezerError::Transport(err.to_string()))?;
+        let Some(chunk) = chunk else { break };
+        if bytes.len() + chunk.len() > MAX_JSON_BYTES {
+            return Err(DeezerError::Transport(format!("JSON response exceeds {MAX_JSON_BYTES} bytes")));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|err| DeezerError::Transport(format!("invalid JSON: {err}")))
+}
+
+/// Downloads one image and returns the bytes and the file extension.
+/// `image_http` must not follow redirects itself: `check_url` sees every hop
+/// before the next request is sent.
+pub(super) async fn read_image(
+    image_http: &reqwest::Client,
+    url: &str,
+    check_url: &(dyn Fn(&str) -> Result<(), DeezerError> + Send + Sync),
+) -> Result<(Vec<u8>, &'static str), DeezerError> {
+    // One total deadline covers every hop and chunk, so a slow
+    // drip cannot extend the download without bound.
+    let deadline = Instant::now() + Duration::from_secs(IMAGE_TIMEOUT_SECS);
+    // The image client follows no redirect itself, so each hop
+    // is validated here before the next request is sent. A
+    // refused redirect target never receives a request.
+    let mut current_url = url.to_string();
+    let mut redirects_followed = 0usize;
+    let mut response = loop {
+        check_url(&current_url)?;
+        let send = image_http.get(&current_url).send();
+        let response = timeout_at(deadline, send)
+            .await
+            .map_err(|_| DeezerError::Timeout)?
+            .map_err(|err| DeezerError::Transport(err.to_string()))?;
+        let status = response.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            break response;
+        }
+        if redirects_followed >= MAX_IMAGE_REDIRECTS {
+            return Err(DeezerError::Transport("too many image redirects".to_string()));
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string);
+        let Some(location) = location else {
+            return Err(DeezerError::Status(status));
+        };
+        let next_url = url::Url::parse(&current_url)
+            .map_err(|_| DeezerError::InvalidImageUrl(location.clone()))?
+            .join(&location)
+            .map_err(|_| DeezerError::InvalidImageUrl(location.clone()))?
+            .to_string();
+        check_url(&next_url)?;
+        redirects_followed += 1;
+        current_url = next_url;
+    };
+    check_url(response.url().as_str())?;
+    let status = response.status().as_u16();
+    if status == 429 {
+        return Err(DeezerError::RateLimited);
+    }
+    if (500..600).contains(&status) {
+        return Err(DeezerError::Server(status));
+    }
+    if !response.status().is_success() {
+        return Err(DeezerError::Status(status));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let extension = match mime.as_str() {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        other => return Err(DeezerError::BadContentType(other.to_string())),
+    };
+    if response.content_length().is_some_and(|len| len > MAX_IMAGE_BYTES as u64) {
+        return Err(DeezerError::TooLarge);
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DeezerError::Timeout);
+        }
+        let chunk = timeout(remaining, response.chunk())
+            .await
+            .map_err(|_| DeezerError::Timeout)?
+            .map_err(|err| DeezerError::Transport(err.to_string()))?;
+        let Some(chunk) = chunk else { break };
+        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+            return Err(DeezerError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !crate::library::image_bytes_valid(&bytes, extension) {
+        return Err(DeezerError::InvalidImage);
+    }
+    Ok((bytes, extension))
+}
+
+pub(super) fn json_text(value: &serde_json::Value, key: &str) -> String {
     value.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().trim().to_string()
 }
 
@@ -850,7 +876,11 @@ fn parse_album_hit(value: &serde_json::Value) -> Option<AlbumSearchHit> {
 }
 
 fn parse_artist_hit(value: &serde_json::Value) -> ArtistSearchHit {
-    ArtistSearchHit { name: json_text(value, "name"), picture_xl: json_text(value, "picture_xl") }
+    ArtistSearchHit {
+        id: value.get("id").and_then(serde_json::Value::as_u64).unwrap_or_default(),
+        name: json_text(value, "name"),
+        picture_xl: json_text(value, "picture_xl"),
+    }
 }
 
 /// First hit whose artist matches strictly and whose title
@@ -1840,13 +1870,13 @@ impl DeezerService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::library::{MusicMetadata, UNKNOWN_ARTIST};
     use std::sync::Arc as StdArc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const REAL_JPEG: &[u8] = include_bytes!("../../../../resources/maintenance.jpg");
+    pub(in crate::library) const REAL_JPEG: &[u8] = include_bytes!("../../../../resources/maintenance.jpg");
 
     fn track_hit(artist: &str, title: &str) -> TrackSearchHit {
         TrackSearchHit {
@@ -1950,23 +1980,23 @@ mod tests {
         assert_eq!(candidates[0].title, "Two");
     }
 
-    struct MockServer {
-        base: String,
+    pub(in crate::library) struct MockServer {
+        pub(in crate::library) base: String,
         requests: StdArc<Mutex<Vec<String>>>,
         handle: tokio::task::JoinHandle<()>,
     }
 
     impl MockServer {
-        fn count(&self, needle: &str) -> usize {
+        pub(in crate::library) fn count(&self, needle: &str) -> usize {
             self.requests
                 .try_lock()
                 .map_or(0, |requests| requests.iter().filter(|request| request.contains(needle)).count())
         }
 
-        fn stop(self) { self.handle.abort(); }
+        pub(in crate::library) fn stop(self) { self.handle.abort(); }
     }
 
-    async fn start_mock<F>(handler: F) -> MockServer
+    pub(in crate::library) async fn start_mock<F>(handler: F) -> MockServer
     where
         F: Fn(&str, &str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
     {
@@ -2008,7 +2038,7 @@ mod tests {
         MockServer { base: format!("http://127.0.0.1:{port}"), requests, handle }
     }
 
-    fn test_client(base: &str) -> DeezerClient {
+    pub(super) fn test_client(base: &str) -> DeezerClient {
         let http = reqwest::Client::builder().no_proxy().build().expect("test client");
         let image_http = reqwest::Client::builder()
             .no_proxy()
@@ -2018,7 +2048,9 @@ mod tests {
         DeezerClient::with_base_url(http, image_http, 10, base)
     }
 
-    fn enabled_config() -> DeezerConfig { DeezerConfig { enabled: true, rate_limit_per_sec: 10, cache_days: 30 } }
+    pub(super) fn enabled_config() -> DeezerConfig {
+        DeezerConfig { enabled: true, rate_limit_per_sec: 10, cache_days: 30, similar_artists: false }
+    }
 
     fn album_candidate() -> AlbumCandidate {
         AlbumCandidate {

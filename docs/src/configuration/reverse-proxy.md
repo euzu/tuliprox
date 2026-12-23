@@ -657,6 +657,19 @@ uses its existing retry budgets. Failed replacement attempts are separated by at
 reservations, timeouts and isolated HTTP errors do not invalidate an otherwise healthy account. Replacement never borrows
 an account from another source or guarantees uninterrupted playback.
 
+### Signed redirects
+
+A redirect-mode viewer normally leaves Tuliprox with a `302` to the provider URL. An input can
+opt in to signing those answers with `options.redirect_signing` in `source.yml`: Tuliprox signs
+the final URL, after failover selection and extension replacement, with HS256 JWT (`jwt`), the
+nginx `secure_link` MD5 scheme (`secure_link`) or HMAC-SHA256 over path and expiry
+(`hmac_sha256`), and fails closed with `503` on any signing error. Reverse playback is unchanged.
+Lists of a signed input never publish the raw provider URL, whatever `mask_redirect_url` says,
+and turning signing on changes the delivered lists. The signing secret comes from an
+`${env:VAR}` reference or a file path and is masked in the API like the other secrets. See
+[Signed redirects](source.md#signed-redirects-redirect_signing) and the recipe in the examples
+chapter.
+
 ### Session TTLs for HLS (`.m3u8`) & Catchup
 
 HLS streams do not consist of an endless TCP pipe. Instead, the player downloads small `.ts` segments every few seconds (e.g., `seg1.ts`, `seg2.ts`).

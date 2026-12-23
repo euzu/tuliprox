@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+- **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
+  (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
+  scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback
+  without the provider credentials. The secret comes from an env reference or a file and stays
+  masked in the API. Lists of a signed input never publish the raw provider URL, and a signing
+  failure answers `503` instead of an unsigned URL.
+- **Mapping test runs in the Web UI.** The mappings page gains a test run panel that previews the edited
+  mapping text on the stored playlist of a chosen input, without saving and without asking a provider.
+  The result lists the changed fields with old and new values, added channels, matched rules, and
+  diagnostics, and marks itself outdated once the text changes. Only one run at a time is allowed; the
+  server inspects at most 20000 channels or about 5 seconds and never returns stream addresses or resolved
+  environment values.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
+- **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged
+  inputs count when the lines are untangled, and many independent sources use the width of the page instead of one long
+  column. Large configurations are arranged faster.
 - **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and
   operators are coloured while typing, in the colours of the chosen theme.
 - **Tidier Web UI pages.** The Playlist EPG page shows its targets on a phone, marks the chosen one and gives the guide
@@ -18,9 +33,21 @@
   Filters and sequence entries are checked live, and untouched values save exactly as they were loaded.
 - **Matchday gains four keyless providers.** The matchday plugin now also reads Minor League Baseball from MLB Stats,
   the ECHL, the USHL and Canadian junior hockey from HockeyTech, NASCAR race weekends with practice, qualifying and
-  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. The league codes are listed in the
-  README of the plugin.
+  race from cf.nascar.com, and the AFL from Squiggle. None of them needs an API key. Bell Media's TSN widget API adds
+  the CFL and the CHL, OHL, WHL, QMJHL, AHL and PWHL, also without a key. The league codes are listed in the README of
+  the plugin.
 
+- Fixed: Matchday now recognizes home and away feed badges in stream names (such as `(Home)` or `Away Feed`), so
+  `feed_separation` splits those feeds into their own labelled channels. Extra badge terms can be configured with
+  `home_terms` and `away_terms`.
+- **Similar artists, top songs and artist radio.** Music players that speak Subsonic now get similar songs for an
+  artist, an album or a song from the library. With `metadata_update.deezer.similar_artists` the server also looks up
+  the similar artists and the top songs of every artist in the library at Deezer. No key is needed, only artist names
+  are sent, and the switch is off by default. See [Metadata Update](docs/src/configuration/metadata-update.md).
+- **Missing years, genres and covers of music albums.** With `metadata_update.musicbrainz.enabled` the server fills what
+  the tags leave open from MusicBrainz and the Cover Art Archive. Tags and existing covers are never replaced, the
+  files stay untouched, and ratings and play counts stay with their albums. No key is needed, only artist and album
+  names are sent, and the switch is off by default.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
 - Fixed: a cancel right after a failed recording download is no longer ignored until the next retry, and checking a

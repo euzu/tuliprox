@@ -259,28 +259,67 @@ async fn resource_redirect_hides_private_destination_and_upstream_location() {
         .expect("mock upstream client");
     app_state.http_clients.resource_no_redirect.store(Arc::new(client));
 
-    let private = resource_redirect_or_proxy(&app_state, "http://10.0.0.1/icon.png", &HeaderMap::new(), None).await;
+    let private =
+        resource_redirect_or_proxy(&app_state, "http://10.0.0.1/icon.png", &HeaderMap::new(), None, None).await;
     assert_eq!(private.status(), StatusCode::OK);
     assert!(private.headers().get("location").is_none());
     assert_eq!(private.into_body().collect().await.expect("private icon body").to_bytes(), Bytes::from_static(b"png"));
     let request = proxy_task.await.expect("mock request");
     assert!(request.starts_with("GET http://10.0.0.1/icon.png HTTP/1.1\r\n"));
 
-    let public = resource_redirect_or_proxy(&app_state, "http://8.8.8.8/icon.png", &HeaderMap::new(), None).await;
+    let public = resource_redirect_or_proxy(&app_state, "http://8.8.8.8/icon.png", &HeaderMap::new(), None, None).await;
     assert_eq!(public.status(), StatusCode::FOUND);
     assert_eq!(public.headers().get("location").and_then(|value| value.to_str().ok()), Some("http://8.8.8.8/icon.png"));
 
     let local_thumbnail =
-        resource_redirect_or_proxy(&app_state, "/api/v1/library/thumbnail/item", &HeaderMap::new(), None).await;
+        resource_redirect_or_proxy(&app_state, "/api/v1/library/thumbnail/item", &HeaderMap::new(), None, None).await;
     assert_eq!(local_thumbnail.status(), StatusCode::FOUND);
     assert_eq!(
         local_thumbnail.headers().get("location").and_then(|value| value.to_str().ok()),
         Some("/api/v1/library/thumbnail/item")
     );
 
-    let blocked = resource_redirect_or_proxy(&app_state, "http://127.0.0.1/icon.png", &HeaderMap::new(), None).await;
+    let blocked =
+        resource_redirect_or_proxy(&app_state, "http://127.0.0.1/icon.png", &HeaderMap::new(), None, None).await;
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
     assert!(blocked.headers().get("location").is_none());
+}
+
+#[tokio::test]
+async fn only_resources_of_the_input_itself_get_a_signed_redirect() {
+    let app_state = create_test_app_state();
+    let input = ConfigInput {
+        name: Arc::from("signed"),
+        url: "http://8.8.8.8:8080/playlist.m3u".to_string(),
+        options: Some(
+            (&shared::model::ConfigInputOptionsDto {
+                redirect_signing: Some(shared::model::RedirectSigningDto {
+                    secret: "signing-secret".to_string(),
+                    template: Some("https://cdn.example/{stream_id}/{token}".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+                .into(),
+        ),
+        ..ConfigInput::default()
+    };
+    let item = crate::api::api_utils::RedirectSigningItem {
+        input_name: "signed",
+        provider_id: Some(7),
+        virtual_id: 1,
+        username: "alice",
+        client_ip: "192.0.2.10",
+    };
+    let location = async |url: &str| {
+        let response = resource_redirect_or_proxy(&app_state, url, &HeaderMap::new(), Some(&input), Some(item)).await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        response.headers()["location"].to_str().expect("location").to_string()
+    };
+
+    assert!(location("http://8.8.8.8:8080/logo.png").await.starts_with("http://8.8.8.8:8080/logo.png?token="));
+    // Another host must never see a token that is valid at the origin of the input.
+    assert_eq!(location("http://1.1.1.1/logo.png").await, "http://1.1.1.1/logo.png");
 }
 
 #[test]

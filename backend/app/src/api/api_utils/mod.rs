@@ -210,6 +210,8 @@ where
     pub stream_ext: Option<&'a str>,
     pub req_context: ApiStreamContext,
     pub action_path: &'a str,
+    /// Trusted client IP of the request, for signed redirects that bind to it.
+    pub client_ip: &'a str,
     /// Reservation of a recording; its redirect must keep the reserved account.
     pub provider_allocation_id: Option<u64>,
 }
@@ -255,6 +257,7 @@ mod provider_acquire;
 mod provider_urls;
 mod radio_stream;
 mod recording_vod;
+pub(crate) mod redirect_signing;
 mod resource_limiter;
 mod resources;
 mod response;
@@ -327,7 +330,7 @@ pub use self::{
     provider_urls::get_stream_alternative_url,
     resources::{
         is_same_origin, resource_input_for_url, resource_proxy_response, resource_proxy_response_with_selection,
-        resource_redirect_or_proxy, resource_response,
+        resource_response,
     },
     response::{
         bin_response, empty_json_list_response, empty_json_response_as_array, empty_json_response_as_object,
@@ -374,7 +377,8 @@ pub(crate) use self::{
         recording_vod_applies, recording_vod_documents, recording_vod_info, serve_recording_vod,
         visible_recording_by_vod_id, AppendRecordingVod,
     },
-    resources::{force_hls_resource_response, resource_input_match},
+    redirect_signing::RedirectSigningItem,
+    resources::{force_hls_resource_response, resource_input_match, resource_redirect_or_proxy},
     response::admission_failure_response,
     serialization::coalesce_byte_stream,
     session_identity::{

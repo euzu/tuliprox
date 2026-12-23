@@ -18,6 +18,7 @@ impl MetadataUpdateConfigDto {
             && self.ffprobe.is_empty()
             && self.tmdb.is_empty()
             && self.deezer.is_empty()
+            && self.musicbrainz.is_empty()
             && self.imdb.is_empty()
             && self.retry_delay == default_metadata_retry_delay()
             && self.worker_idle_timeout == default_metadata_worker_idle_timeout()

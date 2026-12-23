@@ -301,7 +301,8 @@ Embedded art is extracted once per album folder during the scan and stored with 
 to that size. Scaled covers are cached on disk next to the library thumbnails; the cache is capped at 512 MiB and
 evicts the oldest files first. Responses carry an ETag and `Cache-Control: private, no-cache`, so unchanged
 covers answer 304 after revalidation. When the optional Deezer artwork lookup is enabled
-(`metadata_update.deezer`), albums and artists without any of this art get a downloaded Deezer image instead;
+(`metadata_update.deezer`), albums and artists without any of this art get a downloaded Deezer image instead, and
+with the MusicBrainz lookup (`metadata_update.musicbrainz`) albums get a cover from the Cover Art Archive;
 see [Metadata Update](./metadata-update.md). In the Web UI, albums, artists and tracks without any image show a
 generated cover instead. Subsonic clients keep getting no `coverArt` id for those.
 
@@ -341,10 +342,10 @@ Browsing, search and lists:
 | `getSongsByGenre`                     | Tracks of one genre.                           |
 | `search2`                             | Search artists, albums and songs.              |
 | `search3`                             | Search artists, albums and songs (index view). |
-| `getArtistInfo`, `getArtistInfo2`     | Empty artist info (see below).                 |
-| `getAlbumInfo`, `getAlbumInfo2`       | Empty album info (see below).                  |
-| `getSimilarSongs`, `getSimilarSongs2` | Empty song list (see below).                   |
-| `getTopSongs`                         | Empty song list (see below).                   |
+| `getArtistInfo`, `getArtistInfo2`     | Similar artists, MusicBrainz id (see below).   |
+| `getAlbumInfo`, `getAlbumInfo2`       | MusicBrainz id (see below).                    |
+| `getSimilarSongs`, `getSimilarSongs2` | Songs for an artist radio (see below).         |
+| `getTopSongs`                         | Most popular songs of an artist (see below).   |
 
 Playlists, user data and playback state:
 
@@ -392,10 +393,20 @@ Endpoints answered with HTTP 501 (after sign-in, plain text, no envelope): the p
 Endpoints answered with HTTP 410 (removed from the spec, will not be implemented): `search`, `getChatMessages`,
 `addChatMessage`, `getVideos`, `getVideoInfo`, `getCaptions`, `hls`.
 
-Endpoints that return empty data until metadata enrichment exists: `getArtistInfo` and `getArtistInfo2` answer an
-empty info object, `getAlbumInfo` and `getAlbumInfo2` answer an empty info object, `getSimilarSongs` and
-`getSimilarSongs2` answer an empty song list, and `getTopSongs` always answers an empty song list (it needs a
-`artist` or `id` parameter). Unknown artist, album or song ids answer error 70 as usual.
+Artist info, similar songs and top songs use the lookups of `metadata_update.deezer.similar_artists` (see
+[Metadata Update](./metadata-update.md)). They read stored data only and return only artists and songs that are in the
+library and visible for the user:
+
+* `getArtistInfo` and `getArtistInfo2` answer the similar artists (`count`, default 20) and the MusicBrainz id from the
+  file tags or the MusicBrainz lookup. `includeNotPresent` has no effect. There is no biography.
+* `getSimilarSongs` and `getSimilarSongs2` take an artist, album or song id and mix random songs of the artist and its
+  similar artists. When these are too few, songs of the same genre follow. Without the lookup only the artist and the
+  genre count, so an artist radio works in every library.
+* `getTopSongs` takes `artist` (the name) or `id` and answers the songs of the artist that are in the library, most
+  popular first. Without the lookup the list is empty.
+* `getAlbumInfo` and `getAlbumInfo2` answer the MusicBrainz id of the album.
+
+Unknown artist, album or song ids answer error 70 as usual.
 
 ## Streaming and transcoding
 

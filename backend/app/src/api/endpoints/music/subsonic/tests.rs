@@ -1304,14 +1304,15 @@ async fn user_scan_info_and_empty_endpoints() {
     let artist = fixture.artist_id("The Echoes");
     let album = fixture.album_id("Nuit");
     let song = fixture.track_id("Café Song");
-    for (endpoint, key, id) in [
-        ("getArtistInfo", "artistInfo", artist.as_str()),
-        ("getArtistInfo2", "artistInfo2", artist.as_str()),
-        ("getAlbumInfo", "albumInfo", album.as_str()),
-        ("getAlbumInfo2", "albumInfo", song.as_str()),
-    ] {
+    for (endpoint, key, id) in
+        [("getArtistInfo", "artistInfo", artist.as_str()), ("getArtistInfo2", "artistInfo2", artist.as_str())]
+    {
         let (_, body) = call(&state, Method::GET, &format!("/rest/{endpoint}?f=json&id={id}&{auth}"), None).await;
         assert_eq!(payload_of(&body)[key], json!({}), "{endpoint}");
+    }
+    for (endpoint, id) in [("getAlbumInfo", album.as_str()), ("getAlbumInfo2", song.as_str())] {
+        let (_, body) = call(&state, Method::GET, &format!("/rest/{endpoint}?f=json&id={id}&{auth}"), None).await;
+        assert_eq!(payload_of(&body)["albumInfo"], json!({"musicBrainzId": "mb-nuit"}), "{endpoint}");
     }
     let (_, body) = call(&state, Method::GET, &format!("/rest/getArtistInfo?f=json&id=ar-nope&{auth}"), None).await;
     assert_eq!(error_code(&body), 70);
@@ -1365,6 +1366,107 @@ async fn album_xml_maps_attributes_and_elements() {
              <albumArtists id=\"{beatrice}\" name=\"Béatrice\"></albumArtists></song></album></subsonic-response>"
         )
     );
+}
+
+async fn json_call(state: &Arc<crate::api::model::AppState>, request: &str) -> Value {
+    let auth = auth_query("bob", "bobpass");
+    let (_, body) = call(state, Method::GET, &format!("/rest/{request}&f=json&{auth}"), None).await;
+    payload_of(&body)
+}
+
+fn listed(songs: &Value, field: &str) -> Vec<String> {
+    songs.as_array().into_iter().flatten().map(|song| song[field].as_str().expect("text").to_string()).collect()
+}
+
+/// Turns the artist lookup on and stores what it found for The Echoes.
+fn store_echoes_relations(state: &Arc<crate::api::model::AppState>) {
+    let mut config = state.app_config.config.load().as_ref().clone();
+    config.metadata_update = Some(tuliprox_core::model::MetadataUpdateConfig {
+        deezer: tuliprox_core::model::DeezerConfig { enabled: true, similar_artists: true, ..Default::default() },
+        ..Default::default()
+    });
+    let storage =
+        tuliprox_library::library::resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+    let dir = tuliprox_library::library::MetadataStorage::new(storage).deezer_dir();
+    std::fs::create_dir_all(&dir).expect("deezer dir");
+    let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+    let mut tree = tuliprox_btree::BPlusTree::new();
+    tree.insert(
+        "the echoes".to_string(),
+        tuliprox_library::library::ArtistRelations {
+            updated_at: 1,
+            similar: names(&["Nobody Here", "Beatrice", "Artist B", "The Echoes"]),
+            top_titles: names(&["Zoo Song", "Not In Library", "Abbey Two"]),
+        },
+    );
+    tree.store(&dir.join(tuliprox_library::library::DEEZER_RELATIONS_FILE)).expect("relations store");
+    state.app_config.config.store(Arc::new(config));
+}
+
+#[tokio::test]
+async fn artist_info_lists_similar_artists_of_the_library() {
+    let (state, fixture) = state_with_fixture();
+    store_echoes_relations(&state);
+    let echoes = fixture.artist_id("The Echoes");
+    for (endpoint, key) in [("getArtistInfo", "artistInfo"), ("getArtistInfo2", "artistInfo2")] {
+        let info = json_call(&state, &format!("{endpoint}?id={echoes}")).await[key].clone();
+        assert_eq!(listed(&info["similarArtist"], "name"), ["Béatrice", "Artist B"], "{endpoint}");
+        let one = json_call(&state, &format!("{endpoint}?id={echoes}&count=1")).await[key].clone();
+        assert_eq!(listed(&one["similarArtist"], "name"), ["Béatrice"], "{endpoint}");
+    }
+    let beatrice = fixture.artist_id("Béatrice");
+    let info = json_call(&state, &format!("getArtistInfo2?id={beatrice}")).await["artistInfo2"].clone();
+    assert_eq!(info, json!({"musicBrainzId": "mb-beatrice"}));
+}
+
+#[tokio::test]
+async fn artist_info_leaves_hidden_artists_out() {
+    let (state, fixture) = state_with_fixture();
+    store_echoes_relations(&state);
+    write_target_tracks(&state, "main", &[fixture.track_id("Zoo Song"), fixture.track_id("Beta Song")]);
+    let echoes = fixture.artist_id("The Echoes");
+    let info = json_call(&state, &format!("getArtistInfo2?id={echoes}")).await["artistInfo2"].clone();
+    assert_eq!(listed(&info["similarArtist"], "name"), ["Artist B"]);
+}
+
+#[tokio::test]
+async fn top_songs_follow_the_stored_order_and_skip_missing_titles() {
+    let (state, fixture) = state_with_fixture();
+    let by_name = "getTopSongs?artist=the%20echoes";
+    assert_eq!(json_call(&state, by_name).await["topSongs"], json!({}), "nothing is known before a lookup");
+    store_echoes_relations(&state);
+    let by_id = format!("getTopSongs?id={}", fixture.artist_id("The Echoes"));
+    for request in [by_name, by_id.as_str()] {
+        let songs = json_call(&state, request).await["topSongs"]["song"].clone();
+        assert_eq!(listed(&songs, "title"), ["Zoo Song", "Abbey Two"], "{request}");
+    }
+    let songs = json_call(&state, &format!("{by_name}&count=1")).await["topSongs"]["song"].clone();
+    assert_eq!(listed(&songs, "title"), ["Zoo Song"]);
+}
+
+#[tokio::test]
+async fn similar_songs_mix_similar_artists_then_the_genre() {
+    let (state, fixture) = state_with_fixture();
+    let sorted = |songs: &Value| {
+        let mut titles = listed(songs, "title");
+        titles.sort();
+        titles
+    };
+    // Without a lookup: songs of the artist and of the genre, never the song itself.
+    let request = format!("getSimilarSongs2?id={}", fixture.track_id("Abbey One"));
+    let songs = json_call(&state, &request).await["similarSongs2"]["song"].clone();
+    assert_eq!(sorted(&songs), ["Abbey Two", "Alpha Song", "Beta Song", "Zoo Song"]);
+
+    store_echoes_relations(&state);
+    let songs = json_call(&state, &request).await["similarSongs2"]["song"].clone();
+    assert_eq!(sorted(&songs), ["Abbey Two", "Alpha Song", "Beta Song", "Café Song", "Zoo Song"]);
+
+    // A short list takes one song per artist first.
+    let request = format!("getSimilarSongs?id={}&count=3", fixture.artist_id("The Echoes"));
+    let songs = json_call(&state, &request).await["similarSongs"]["song"].clone();
+    let mut artists = listed(&songs, "artist");
+    artists.sort();
+    assert_eq!(artists, ["Artist B", "Béatrice", "The Echoes"]);
 }
 
 async fn call_parts(

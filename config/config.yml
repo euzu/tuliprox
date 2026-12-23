@@ -186,12 +186,17 @@ library:
     # Group name for series in M3U/Xtream playlist
     series_category: "Local Series"
 
-# Optional Deezer artwork lookup for music albums and artists without images.
+# Optional Deezer lookups: artwork for music albums and artists without images, similar artists and top songs.
 #metadata_update:
 #  deezer:
 #    enabled: false
 #    rate_limit_per_sec: 5
 #    cache_days: 30
+#    similar_artists: false
+# Optional MusicBrainz lookup: missing years, genres and covers of music albums.
+#  musicbrainz:
+#    enabled: false
+#    cache_days: 90
 
 # WebAssembly plugins (experimental). Each plugin is a folder <directory>/<id>/
 # holding manifest.yml and plugin.wasm. A relative directory resolves against

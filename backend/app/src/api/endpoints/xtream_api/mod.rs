@@ -20,6 +20,7 @@ use crate::{
             should_allow_exhausted_shared_reconnect, stream_response, stream_response_with_provider_handle,
             try_option_bad_request, try_result_bad_request, try_unwrap_body, tv_channel_id_for, tv_entry_head_response,
             tv_stream_response_guarded, visible_recording_by_vod_id, AppendRecordingVod, RedirectParams,
+            RedirectSigningItem,
         },
         endpoints::{
             hls_api::{
@@ -1056,6 +1057,7 @@ async fn xtream_player_api_stream_with_query(
             stream_ext,
             req_context: context,
             action_path: stream_req.action_path,
+            client_ip: &fingerprint.client_ip,
             provider_allocation_id: None,
         };
         if let Some(response) = redirect_response(app_state, &redirect_params).await {
@@ -1881,12 +1883,25 @@ async fn xtream_player_api_resource(
         None => axum::http::StatusCode::NOT_FOUND.into_response(),
         Some(url) => {
             if user.proxy.is_redirect(pli.item_type) || target.is_force_redirect(pli.item_type) {
-                let input = app_state.app_config.get_input_by_name(&pli.input_name);
+                let input = app_state.app_config.get_input_by_member_name(&pli.input_name);
                 let redirect_url = api_utils::resolve_redirect_location(input.as_deref(), &url);
                 match redirect_url {
                     Ok(redirect_url) => {
-                        resource_redirect_or_proxy(app_state, redirect_url.as_ref(), req_headers, input.as_deref())
-                            .await
+                        let item = RedirectSigningItem {
+                            input_name: &pli.input_name,
+                            provider_id: pli.get_provider_id(),
+                            virtual_id: pli.virtual_id.get(),
+                            username: &user.username,
+                            client_ip: &fingerprint.client_ip,
+                        };
+                        resource_redirect_or_proxy(
+                            app_state,
+                            redirect_url.as_ref(),
+                            req_headers,
+                            input.as_deref(),
+                            Some(item),
+                        )
+                        .await
                     }
                     Err(err) => {
                         error!("Failed to resolve redirect url: {}", sanitize_sensitive_info(&err.to_string()));
@@ -2064,6 +2079,7 @@ pub async fn xtream_get_stream_info_response(
     target: &Arc<ConfigTarget>,
     stream_id: &str,
     cluster: XtreamCluster,
+    client_ip: &str,
 ) -> impl IntoResponse + Send {
     if !user.allows_cluster(cluster) {
         return match cluster {
@@ -2162,7 +2178,19 @@ pub async fn xtream_get_stream_info_response(
                 // redirect is only possible for live streams
                 if user.proxy == ProxyType::Redirect && cluster == XtreamCluster::Live {
                     return match api_utils::resolve_redirect_location(Some(&input), &info_url) {
-                        Ok(redirect_url) => redirect(redirect_url.as_ref()).into_response(),
+                        Ok(redirect_url) => {
+                            let item = RedirectSigningItem {
+                                input_name: &pli.input_name,
+                                provider_id: pli.get_provider_id(),
+                                virtual_id: pli.virtual_id.get(),
+                                username: &user.username,
+                                client_ip,
+                            };
+                            match item.sign_without_template(&input, redirect_url.as_ref()) {
+                                Ok(signed_url) => redirect(signed_url.as_str()).into_response(),
+                                Err(status) => status.into_response(),
+                            }
+                        }
                         Err(err) => {
                             error!("Failed to resolve redirect url: {}", sanitize_sensitive_info(&err.to_string()));
                             axum::http::StatusCode::BAD_REQUEST.into_response()
@@ -2219,6 +2247,7 @@ async fn xtream_get_short_epg(
     target: &Arc<ConfigTarget>,
     stream_id: &str,
     limit: u32,
+    client_ip: &str,
 ) -> impl IntoResponse + Send {
     if !user.allows_cluster(XtreamCluster::Live) {
         return axum::Json(json!(ShortEpgResultDto::default())).into_response();
@@ -2255,7 +2284,19 @@ async fn xtream_get_short_epg(
                         }
                         if user.proxy.is_redirect(pli.item_type) || target.is_force_redirect(pli.item_type) {
                             return match api_utils::resolve_redirect_location(Some(&input), &info_url) {
-                                Ok(redirect_url) => redirect(redirect_url.as_ref()).into_response(),
+                                Ok(redirect_url) => {
+                                    let item = RedirectSigningItem {
+                                        input_name: &pli.input_name,
+                                        provider_id: pli.get_provider_id(),
+                                        virtual_id: pli.virtual_id.get(),
+                                        username: &user.username,
+                                        client_ip,
+                                    };
+                                    match item.sign_without_template(&input, redirect_url.as_ref()) {
+                                        Ok(signed_url) => redirect(signed_url.as_str()).into_response(),
+                                        Err(status) => status.into_response(),
+                                    }
+                                }
                                 Err(err) => {
                                     error!(
                                         "Failed to resolve redirect url: {}",
@@ -2818,7 +2859,8 @@ async fn xtream_player_api_inner(
                     &user,
                     &target,
                     api_req.series_id.trim(),
-                    XtreamCluster::Series
+                    XtreamCluster::Series,
+                    &fingerprint.client_ip
                 )
                 .await
             );
@@ -2829,14 +2871,28 @@ async fn xtream_player_api_inner(
             let skip_vod_info = vod_cluster_blocked || (skip_vod_input && !is_recording_vod);
             skip_json_response_if_flag_set!(
                 skip_vod_info,
-                xtream_get_stream_info_response(app_state, &user, &target, api_req.vod_id.trim(), XtreamCluster::Video)
-                    .await
+                xtream_get_stream_info_response(
+                    app_state,
+                    &user,
+                    &target,
+                    api_req.vod_id.trim(),
+                    XtreamCluster::Video,
+                    &fingerprint.client_ip,
+                )
+                .await
             );
         }
         crate::model::XC_ACTION_GET_EPG | crate::model::XC_ACTION_GET_SHORT_EPG => {
-            return xtream_get_short_epg(app_state, &user, &target, api_req.stream_id.trim(), api_req.get_limit())
-                .await
-                .into_response();
+            return xtream_get_short_epg(
+                app_state,
+                &user,
+                &target,
+                api_req.stream_id.trim(),
+                api_req.get_limit(),
+                &fingerprint.client_ip,
+            )
+            .await
+            .into_response();
         }
         crate::model::XC_ACTION_GET_CATCHUP_TABLE => {
             skip_json_response_if_flag_set!(

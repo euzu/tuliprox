@@ -281,3 +281,76 @@ epg:
   sources:
     - url: http://iptv-org-epg:3000/guide.xml
 ```
+
+## 5. Signed Redirects to Your Own Origin
+
+Set `options.redirect_signing` on an input (see
+[Signed redirects](configuration/source.md#signed-redirects-redirect_signing)) and redirect-mode
+viewers receive signed URLs instead of the bare provider URL. The origin checks the signature
+and the expiry, and forwards accepted requests to the provider. A viewer whose token is missing,
+broken or expired gets a refusal from the origin; a viewer of an input whose own signing fails
+gets a `503` from Tuliprox and never an unsigned URL.
+
+### nginx `secure_link` example
+
+Tuliprox side:
+
+```yaml
+inputs:
+  - name: my-provider
+    type: xtream
+    url: http://provider.example
+    username: user
+    password: pass
+    options:
+      redirect_signing:
+        scheme: secure_link
+        secret: "${env:TULIPROX_SIGNING_SECRET}"
+        ttl_secs: 120
+```
+
+nginx side, in front of the same provider paths:
+
+```nginx
+location /live/ {
+    secure_link $arg_md5,$arg_expires;
+    secure_link_md5 "$secure_link_expires$uri$secret";
+    if ($secure_link = "") { return 403; }
+    if ($secure_link = "0") { return 410; }
+    proxy_pass http://provider.example;
+}
+```
+
+The `$secret` in nginx is the same value the environment variable holds for Tuliprox. With
+`bind_client_ip: true` on the Tuliprox side, the checked string gains the remote address:
+`"$secure_link_expires$uri$remote_addr$secret"`. Use plain stream paths without characters that
+nginx would decode differently in `$uri`; Tuliprox signs the path as it appears in the URL.
+
+### JWT (HS256) example
+
+Tuliprox side:
+
+```yaml
+inputs:
+  - name: my-provider
+    type: xtream
+    url: http://provider.example
+    username: user
+    password: pass
+    options:
+      redirect_signing:
+        scheme: jwt
+        secret: "${env:TULIPROX_SIGNING_SECRET}"
+        ttl_secs: 120
+        aud: "tv"
+        iss: "tuliprox"
+```
+
+Tuliprox appends `?token=<jwt>` to the final provider URL. The token carries `sub` (by default a
+32 character hex HMAC-SHA256 of the user name, or the plain name with `subject: username`),
+`stream` (input name and provider stream id, for example `my-provider/81356`), `path` (the path of
+the signed URL), `exp`, `iat`, `jti`, and the optional `aud`, `iss` and `ip` claims. The origin
+verifies the HS256 signature with the same secret, checks `exp` against its own clock, compares
+`path` with the path of the request, and forwards accepted requests. Without the `path` check a
+token opens every stream of the origin until it expires. Any JWT library with HS256 support works; no Tuliprox-specific code
+is needed on the origin.

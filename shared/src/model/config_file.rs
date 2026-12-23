@@ -51,6 +51,65 @@ pub struct ConfigFileCheckResultDto {
     pub valid: bool,
 }
 
+/// Body of a mapping test run: the edited text of one mapping file, the
+/// mapping and the input to preview it on, an optional case-insensitive
+/// search text matched against channel name and group, and the number of
+/// matched channels to collect. The text replaces its file only for this
+/// request and is never written. `limit` defaults to 20 and the server
+/// clamps it to 1..=100.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingTestRequestDto {
+    pub name: String,
+    pub text: String,
+    pub mapping_id: String,
+    pub input_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One field whose value differs after the test mapping ran. For the `url`
+/// field the values stay empty, so only the change itself is reported and
+/// no stream address reaches the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingTestChangedFieldDto {
+    pub field: String,
+    pub old_value: String,
+    pub new_value: String,
+}
+
+/// One channel the test mapping adds, by the name and group it receives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingTestAddedChannelDto {
+    pub name: String,
+    pub group: String,
+}
+
+/// The preview of one stored channel the test mapping matched. `name` and
+/// `group` hold the values before the mapping ran. A channel whose rules
+/// matched without changing a field appears with empty `changed_fields`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingTestChannelDto {
+    pub name: String,
+    pub group: String,
+    pub changed_fields: Vec<MappingTestChangedFieldDto>,
+    pub added_channels: Vec<MappingTestAddedChannelDto>,
+    pub matched_rules: usize,
+    pub diagnostics: Vec<String>,
+}
+
+/// Answer to a mapping test run. `inspected` counts the stored channels
+/// the run looked at; `stopped_early` is set when the run ended at the
+/// result limit, the inspection cap, or the time budget instead of at the
+/// end of the stored playlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingTestResultDto {
+    pub inspected: usize,
+    pub stopped_early: bool,
+    pub channels: Vec<MappingTestChannelDto>,
+}
+
 /// Error answer of the mapping-file API.
 ///
 /// `line` and `column` are 1-based when known. For YAML errors they point

@@ -8,7 +8,7 @@ use crate::{
 };
 use chrono::Datelike;
 use filetime::{set_file_times, FileTime};
-use log::{error, trace};
+use log::{error, trace, warn};
 use serde::Serialize;
 use shared::{
     error::TuliproxError,
@@ -814,7 +814,10 @@ pub(crate) async fn write_strm_playlist_tracked(
     let target_path = ensure_target_storage_path(&config, target.name.as_str()).await?;
     let strm_index_path = strm_index_path(target_output, &target_path);
     let (app_config, target, target_output) = (app_config.clone(), target.clone(), target_output.clone());
-    let strm_files = prepare_strm_files(new_playlist, &target_output);
+    let mut strm_files = prepare_strm_files(new_playlist, &target_output);
+    if user_and_server_info.is_none() {
+        drop_signed_strm_files(&app_config, &target.name, &mut strm_files);
+    }
     let target_writer = app_config.file_locks.write_lock(&target_path.join(".strm-export")).await;
     let ownership = lock_regular_target_exports(&app_config).await;
     let index_writer = app_config.file_locks.write_lock(&strm_index_path).await;
@@ -835,6 +838,19 @@ pub(crate) async fn write_strm_playlist_tracked(
     })
     .await
     .map_err(|error| TuliproxError::Config(format!("Failed to join STRM export: {error}")))?
+}
+
+/// Without a user a file holds the provider URL, which an input with signed redirects never gives out.
+fn drop_signed_strm_files(app_config: &AppConfig, target_name: &str, strm_files: &mut Vec<StrmFile>) {
+    let signed_inputs = app_config.signed_input_names();
+    let total = strm_files.len();
+    strm_files.retain(|file| !signed_inputs.contains(&file.strm_info.input_name));
+    let dropped = total - strm_files.len();
+    if dropped > 0 {
+        warn!(
+            "Target '{target_name}': {dropped} STRM files left out, inputs with signed redirects need a username in the output"
+        );
+    }
 }
 
 async fn write_strm_files(
@@ -1071,6 +1087,14 @@ fn other_target_strm_files(
     Ok(files)
 }
 
+fn write_strm_index(path: &Path, files: &std::collections::BTreeSet<String>) -> std::io::Result<()> {
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for relative in files {
+        writeln!(writer, "{relative}")?;
+    }
+    writer.flush()
+}
+
 /// Stage owned STRM paths. The caller holds the export lock through publication.
 pub(crate) async fn stage_strm_playlist(
     app: &Arc<AppConfig>,
@@ -1086,7 +1110,10 @@ pub(crate) async fn stage_strm_playlist(
     let index = strm_index_path(output, target_path);
     let credentials =
         get_credentials_and_server_info(app, output.username.as_deref()).map_err(TuliproxError::Config)?;
-    let entries = prepare_strm_files(playlist, output);
+    let mut entries = prepare_strm_files(playlist, output);
+    if credentials.is_none() {
+        drop_signed_strm_files(app, &target.name, &mut entries);
+    }
     let (app, target, output) = (app.clone(), target.clone(), output.clone());
     let files = tokio::task::spawn_blocking({
         let index = index.clone();
@@ -1165,11 +1192,7 @@ pub(crate) async fn stage_strm_playlist(
             }
             let mut file = TargetFileReplacement::staged_file(&index, token);
             file.expect_previous_identity(index_identity);
-            let mut writer = std::io::BufWriter::new(std::fs::File::create(file.staging_path()).map_err(io_error)?);
-            for relative in processed {
-                writeln!(writer, "{relative}").map_err(io_error)?;
-            }
-            writer.flush().map_err(io_error)?;
+            write_strm_index(file.staging_path(), &processed).map_err(io_error)?;
             files.push(file);
             Ok(files)
         }

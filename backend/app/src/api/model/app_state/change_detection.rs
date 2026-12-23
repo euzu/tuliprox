@@ -126,8 +126,8 @@ impl AppState {
                 || old_config.subsonic != config.subsonic
                 || changed_storage_dir
                 || changed_music_storage
-                || old_config.metadata_update.as_ref().map(|update| &update.deezer)
-                    != config.metadata_update.as_ref().map(|update| &update.deezer),
+                || old_config.metadata_update.as_ref().map(|update| (&update.deezer, &update.musicbrainz))
+                    != config.metadata_update.as_ref().map(|update| (&update.deezer, &update.musicbrainz)),
             UpdateChangesFlags::MusicIndex,
         );
         changes
@@ -302,6 +302,24 @@ mod tests {
 
     fn has(flags: UpdateChangesFlagsSet, flag: UpdateChangesFlags) -> bool { flags.contains(flag) }
 
+    #[test]
+    fn schedules_changed_detects_an_added_guide_hidden_behind_a_duplicate() {
+        use super::schedules_changed;
+        use crate::model::ScheduleConfig;
+        use shared::model::ScheduleTaskType;
+        let schedule = |epg_sources: &[&str]| ScheduleConfig {
+            schedule: "0 0 5 * * * *".to_string(),
+            task_type: ScheduleTaskType::EpgUpdate,
+            targets: None,
+            epg_sources: Some(epg_sources.iter().map(ToString::to_string).collect()),
+            plugin: None,
+            task: None,
+        };
+        assert!(schedules_changed(&[schedule(&["sport", "sport"])], &[schedule(&["sport", "news"])]));
+        assert!(!schedules_changed(&[schedule(&["sport", "news"])], &[schedule(&["news", "sport"])]));
+        assert!(!schedules_changed(&[schedule(&["sport", "sport"])], &[schedule(&["sport", "sport"])]));
+    }
+
     #[tokio::test]
     async fn music_index_flag_tracks_library_subsonic_storage_and_metadata_changes() {
         let state = base_state();
@@ -350,7 +368,7 @@ mod tests {
         let deezer_toggled = state.detect_changes_for_config(&Config {
             storage_dir: "/tmp/tuliprox-change-test".to_string(),
             metadata_update: Some(MetadataUpdateConfig {
-                deezer: tuliprox_core::model::DeezerConfig { enabled: true, rate_limit_per_sec: 10, cache_days: 30 },
+                deezer: tuliprox_core::model::DeezerConfig { enabled: true, ..Default::default() },
                 ..MetadataUpdateConfig::default()
             }),
             ..Config::default()

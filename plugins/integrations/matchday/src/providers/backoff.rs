@@ -84,6 +84,10 @@ impl Gate {
     /// single 403 starts the wait).
     pub const SQUIGGLE: Self = Self { key: "squiggle:backoff", label: "squiggle", forbidden_streak_limit: 1 };
 
+    /// The wait shared by every Bell Media endpoint (one shared API host, so a
+    /// single 403 starts the wait).
+    pub const BELLMEDIA: Self = Self { key: "bellmedia:backoff", label: "bellmedia", forbidden_streak_limit: 1 };
+
     /// A gate stored under `key` and named `label` in log messages.
     #[must_use]
     pub const fn new(key: &'static str, label: &'static str) -> Self {

@@ -126,15 +126,32 @@ pub fn cached_events(settings: &Settings, leagues: &[String], tz: &Tz, now: i64)
     cached_pool(settings, leagues, tz, now).0
 }
 
+/// Feed badge detection version. Bump it when a badge pattern changes, so
+/// verdicts remembered under the old patterns are scored again.
+const FEED_DETECTION_VERSION: u32 = 1;
+
 /// A fingerprint of the settings that shape matching: the tracked leagues, the
-/// source filters, the day window and the timezone. A change clears the
-/// remembered failures at the next loaded run.
+/// source filters, the day window, the timezone and the feed terms. A change
+/// clears the remembered failures at the next loaded run.
 #[must_use]
 pub fn settings_fingerprint(settings: &Settings) -> String {
     let leagues = serde_json::to_string(&settings.leagues).unwrap_or_default();
     let sources = serde_json::to_string(&settings.sources).unwrap_or_default();
     let teams = serde_json::to_string(&settings.teams).unwrap_or_default();
-    let text = format!("{}|{}|{}|{}|{}", leagues, sources, teams, settings.days_ahead(), settings.timezone.trim());
+    let feed = settings.lifecycle();
+    let home_terms = serde_json::to_string(&feed.feed_separation.home_terms).unwrap_or_default();
+    let away_terms = serde_json::to_string(&feed.feed_separation.away_terms).unwrap_or_default();
+    let text = format!(
+        "{}|{}|{}|{}|{}|feed{}|{}|{}",
+        leagues,
+        sources,
+        teams,
+        settings.days_ahead(),
+        settings.timezone.trim(),
+        FEED_DETECTION_VERSION,
+        home_terms,
+        away_terms
+    );
     crate::state::digest(&text)
 }
 

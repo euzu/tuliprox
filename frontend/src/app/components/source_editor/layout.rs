@@ -1,15 +1,40 @@
+//! Arranges the blocks in columns, from the feeders on the left to the outputs
+//! on the right.
+//!
+//! This is the layered drawing of Sugiyama: every block gets a column, the
+//! order inside the columns is chosen for few crossing lines, and the heights
+//! are chosen for short lines. Groups without a connection to each other are
+//! laid out on their own and then placed below or next to each other.
+
 use crate::app::components::{Block, BlockId, BlockInstance, BlockType, Connection};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
 const CANVAS_OFFSET: f32 = 10.0;
 
 const Y_GAP: f32 = 25.0;
+/// Inputs stand further apart than targets and outputs.
+const INPUT_Y_GAP: f32 = 50.0;
 const X_GAP: f32 = 50.0;
+/// Free space around a group.
+const GROUP_Y_GAP: f32 = 40.0;
+const GROUP_X_GAP: f32 = 100.0;
 
 const BLOCK_HEIGHT: f32 = 50.0;
 const BLOCK_WIDTH: f32 = 200.0;
-const INPUT_VERTICAL_STEP_BASE: f32 = BLOCK_HEIGHT + Y_GAP * 2.0;
+const COLUMN_STRIDE: f32 = BLOCK_WIDTH + X_GAP;
 const INPUT_BATCH_EXTRA_HEIGHT: f32 = 16.0;
+
+/// Groups stand next to each other until the page is this much wider than high.
+const PAGE_RATIO: f32 = 1.6;
+
+const ORDER_ROUNDS: usize = 12;
+const HEIGHT_ROUNDS: usize = 150;
+/// How much more a line counts that can be straight, because it is the only one at both of its ends.
+const STRAIGHT_WEIGHT: f32 = 20.0;
+
+const OUTPUT_LAYER: usize = 0;
+const TARGET_LAYER: usize = 1;
+const INPUT_LAYER: usize = 2;
 
 /// Width of the canvas tile that hosts the plugin frames of the `source-editor-tile` slot.
 pub const PLUGIN_TILE_WIDTH: f32 = 360.0;
@@ -21,539 +46,496 @@ pub fn plugin_tile_origin(blocks: &[Block]) -> (f32, f32) {
     (CANVAS_OFFSET, bottom + BLOCK_HEIGHT + Y_GAP * 2.0)
 }
 
-/// Blocks left of the targets: inputs and the EPG sources that feed them.
-fn is_input_side(block: &Block) -> bool { block.block_type.is_input() || block.block_type == BlockType::EpgSource }
-
-struct TargetBlock {
-    id: BlockId,
-    outputs: Option<Vec<BlockId>>,
-    height: f32,
-    position: (f32, f32),
-}
-
-impl TargetBlock {
-    pub fn new(id: BlockId, outputs: Option<Vec<BlockId>>) -> Self {
-        let height = Self::height(outputs.as_ref());
-        TargetBlock { id, outputs, height, position: (0.0, 0.0) }
-    }
-
-    fn height(outputs: Option<&Vec<BlockId>>) -> f32 {
-        if let Some(outs) = outputs {
-            let len = outs.len() as f32;
-            ((len * BLOCK_HEIGHT) + ((len - 1.0) * Y_GAP)).max(BLOCK_HEIGHT)
-        } else {
-            BLOCK_HEIGHT
-        }
-    }
-
-    pub fn set_position(&mut self, x: f32, y: f32, blocks: &mut [Block]) {
-        self.position = (x, y);
-        let out_x = x + BLOCK_WIDTH + X_GAP;
-        let mut out_y = y;
-        if let Some(outputs) = self.outputs.as_ref() {
-            for out in outputs {
-                blocks[*out as usize - 1].position = (out_x, out_y);
-                out_y += BLOCK_HEIGHT + Y_GAP;
-            }
-        }
-        blocks[self.id as usize - 1].position = (x, y + (self.height - BLOCK_HEIGHT) / 2.0);
-    }
-}
-
-#[derive(Default)]
-struct LayoutComponent {
-    input_ids: Vec<BlockId>,
-    target_ids: Vec<BlockId>,
-}
-
-type EdgeMap = HashMap<BlockId, Vec<BlockId>>;
-
-struct InputTargetMaps {
-    input_to_targets: EdgeMap,
-    /// Staged input or EPG source -> provider input edges.
-    input_to_child_inputs: EdgeMap,
-    adjacency: EdgeMap,
-}
-
-fn build_target_blocks(blocks: &mut [Block], connections: &[Connection]) -> Vec<TargetBlock> {
-    let mut out_edges: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-
-    for c in connections {
-        out_edges.entry(c.from).or_default().push(c.to);
-    }
-
-    blocks
-        .iter()
-        .filter(|b| b.block_type.is_target())
-        .map(|b| TargetBlock::new(b.id, out_edges.get(&b.id).cloned()))
-        .collect()
-}
-
-fn push_unique(map: &mut EdgeMap, key: BlockId, value: BlockId) {
-    let values = map.entry(key).or_default();
-    if !values.contains(&value) {
-        values.push(value);
-    }
-}
-
-fn build_input_target_maps(blocks: &[Block], connections: &[Connection]) -> InputTargetMaps {
-    let mut input_to_targets: EdgeMap = HashMap::new();
-    let mut input_to_child_inputs: EdgeMap = HashMap::new();
-    let mut adjacency: EdgeMap = HashMap::new();
-
-    for con in connections {
-        // Skip connections referencing missing blocks instead of panicking
-        let Some(from) = usize::from(con.from).checked_sub(1).and_then(|i| blocks.get(i)) else { continue };
-        let Some(to) = usize::from(con.to).checked_sub(1).and_then(|i| blocks.get(i)) else { continue };
-
-        if from.block_type.is_input() && to.block_type.is_target() {
-            push_unique(&mut input_to_targets, con.from, con.to);
-            push_unique(&mut adjacency, con.from, con.to);
-            push_unique(&mut adjacency, con.to, con.from);
-        } else if from.block_type.is_target() && to.block_type.is_input() {
-            push_unique(&mut input_to_targets, con.to, con.from);
-            push_unique(&mut adjacency, con.from, con.to);
-            push_unique(&mut adjacency, con.to, con.from);
-        } else if is_input_side(from) && to.block_type.is_input() {
-            // A staged input or an EPG source feeds a provider input.
-            push_unique(&mut input_to_child_inputs, con.from, con.to);
-            push_unique(&mut adjacency, con.from, con.to);
-            push_unique(&mut adjacency, con.to, con.from);
-        }
-    }
-
-    InputTargetMaps { input_to_targets, input_to_child_inputs, adjacency }
-}
-
-/// Every input stands next to the targets, and what feeds it one column further left. Counted from the left, an input
-/// without a feeder would get a line that runs through the input in front of it.
-fn compute_input_columns(input_ids: &[BlockId], input_to_child_inputs: &EdgeMap) -> HashMap<BlockId, usize> {
-    let mut distances: HashMap<BlockId, usize> = input_ids.iter().map(|&id| (id, 0usize)).collect();
-    // One pass per block is enough for the longest chain, and it ends even if the connections form a circle.
-    for _ in 0..input_ids.len() {
-        let mut changed = false;
-        for (parent, children) in input_to_child_inputs {
-            let Some(&current) = distances.get(parent) else { continue };
-            let distance = children.iter().filter_map(|child| distances.get(child)).map(|child| child + 1).max();
-            if let Some(distance) = distance.filter(|distance| *distance > current) {
-                distances.insert(*parent, distance);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let widest = distances.values().copied().max().unwrap_or(0);
-    distances.into_iter().map(|(id, distance)| (id, widest - distance)).collect()
-}
-
-fn build_connected_components(
-    input_ids: &[BlockId],
-    target_ids: &[BlockId],
-    adjacency: &HashMap<BlockId, Vec<BlockId>>,
-) -> Vec<LayoutComponent> {
-    let input_set: HashSet<BlockId> = input_ids.iter().copied().collect();
-    let target_set: HashSet<BlockId> = target_ids.iter().copied().collect();
-    let mut visited: HashSet<BlockId> = HashSet::new();
-    let mut components = Vec::new();
-
-    for &start in input_ids.iter().chain(target_ids.iter()) {
-        if visited.contains(&start) {
-            continue;
-        }
-
-        let mut queue = VecDeque::from([start]);
-        let mut component = LayoutComponent::default();
-
-        while let Some(node) = queue.pop_front() {
-            if !visited.insert(node) {
-                continue;
-            }
-
-            if input_set.contains(&node) {
-                component.input_ids.push(node);
-            } else if target_set.contains(&node) {
-                component.target_ids.push(node);
-            }
-
-            if let Some(neighbors) = adjacency.get(&node) {
-                for &neighbor in neighbors {
-                    if !visited.contains(&neighbor) {
-                        queue.push_back(neighbor);
-                    }
-                }
-            }
-        }
-
-        components.push(component);
-    }
-
-    components
-}
-
-fn average_connected_targets(
-    input_id: BlockId,
-    input_to_targets: &HashMap<BlockId, Vec<BlockId>>,
-    target_centers: &HashMap<BlockId, f32>,
-) -> Option<f32> {
-    let connected = input_to_targets.get(&input_id)?;
-    let mut sum = 0.0;
-    let mut count = 0;
-
-    for target_id in connected {
-        if let Some(y) = target_centers.get(target_id) {
-            sum += y;
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        None
+/// The rightmost layer a block can stand in. Layers count from the outputs to the left.
+fn base_layer(block_type: BlockType) -> usize {
+    if block_type.is_output() {
+        OUTPUT_LAYER
+    } else if block_type.is_target() {
+        TARGET_LAYER
     } else {
-        // Inputs are positioned by top-left y, while targets are represented as center y.
-        Some((sum / count as f32) - BLOCK_HEIGHT / 2.0)
+        INPUT_LAYER
     }
 }
 
-fn input_extra_height(block: &Block) -> f32 {
+fn block_height(block: &Block) -> f32 {
     match &block.instance {
-        BlockInstance::Input(dto) => {
-            dto.aliases.as_ref().map_or(0.0, |aliases| if aliases.is_empty() { 0.0 } else { INPUT_BATCH_EXTRA_HEIGHT })
+        BlockInstance::Input(dto) if dto.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()) => {
+            BLOCK_HEIGHT + INPUT_BATCH_EXTRA_HEIGHT
         }
-        _ => 0.0,
+        _ => BLOCK_HEIGHT,
     }
 }
 
-fn component_sort_key(
-    component: &LayoutComponent,
-    input_rank: &HashMap<BlockId, usize>,
-    target_rank: &HashMap<BlockId, usize>,
-) -> (usize, usize, usize) {
-    let min_input_rank =
-        component.input_ids.iter().filter_map(|id| input_rank.get(id).copied()).min().unwrap_or(usize::MAX);
-    let min_target_rank =
-        component.target_ids.iter().filter_map(|id| target_rank.get(id).copied()).min().unwrap_or(usize::MAX);
-    (min_input_rank.min(min_target_rank), min_target_rank, min_input_rank)
+/// A block, or a bend of a line that passes a column. The bend keeps a free
+/// lane, so the line does not run through a block.
+struct Node {
+    layer: usize,
+    /// Space above and below the point the lines start at.
+    above: f32,
+    below: f32,
+    left: Vec<usize>,
+    right: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout_component(
-    component: &LayoutComponent,
-    input_rank: &HashMap<BlockId, usize>,
-    target_rank: &HashMap<BlockId, usize>,
-    input_to_targets: &HashMap<BlockId, Vec<BlockId>>,
-    input_to_child_inputs: &HashMap<BlockId, Vec<BlockId>>,
-    input_columns: &HashMap<BlockId, usize>,
-    target_heights: &HashMap<BlockId, f32>,
-    input_steps: &HashMap<BlockId, f32>,
-    input_visual_heights: &HashMap<BlockId, f32>,
-) -> (HashMap<BlockId, f32>, HashMap<BlockId, f32>, f32) {
-    let mut input_ids = component.input_ids.clone();
-    input_ids.sort_by_key(|id| input_rank.get(id).copied().unwrap_or(usize::MAX));
+impl Node {
+    fn neighbours(&self) -> impl Iterator<Item = usize> + '_ { self.left.iter().chain(&self.right).copied() }
+}
 
-    let mut target_ids = component.target_ids.clone();
-    target_ids.sort_by_key(|id| target_rank.get(id).copied().unwrap_or(usize::MAX));
-
-    let mut target_centers: HashMap<BlockId, f32> = HashMap::new();
-    let mut current_top = 0.0;
-    for target_id in &target_ids {
-        let height = target_heights.get(target_id).copied().unwrap_or(BLOCK_HEIGHT);
-        target_centers.insert(*target_id, current_top + height / 2.0);
-        current_top += height + Y_GAP;
+/// The layer of a node: one further left than everything it feeds. A node that
+/// is still being visited is part of a circle and counts with its base layer.
+fn assign_layer(node: usize, feeds: &[Vec<usize>], base: &[usize], layers: &mut [Option<usize>]) -> usize {
+    if let Some(layer) = layers[node] {
+        return layer;
     }
+    layers[node] = Some(base[node]);
+    let layer = feeds[node].iter().map(|&fed| assign_layer(fed, feeds, base, layers) + 1).fold(base[node], usize::max);
+    layers[node] = Some(layer);
+    layer
+}
 
-    // Desired y per input. Inputs wired to targets align to those targets; staged
-    // inputs without a direct target align to their provider inputs. Process deepest
-    // columns first so a parent can read its already-resolved children's y.
-    let mut by_column_desc = input_ids.clone();
-    by_column_desc.sort_by(|a, b| {
-        let column_a = input_columns.get(a).copied().unwrap_or(0);
-        let column_b = input_columns.get(b).copied().unwrap_or(0);
-        column_b.cmp(&column_a)
-    });
-    let mut input_desired: HashMap<BlockId, f32> = HashMap::new();
-    for input_id in &by_column_desc {
-        let desired = average_connected_targets(*input_id, input_to_targets, &target_centers)
-            .or_else(|| {
-                let children = input_to_child_inputs.get(input_id)?;
-                let mut sum = 0.0;
-                let mut count = 0;
-                for child in children {
-                    if let Some(&child_y) = input_desired.get(child) {
-                        sum += child_y;
-                        count += 1;
-                    }
-                }
-                if count == 0 {
-                    None
-                } else {
-                    Some(sum / count as f32)
-                }
-            })
-            .unwrap_or(0.0);
-        input_desired.insert(*input_id, desired);
-    }
-
-    // Stack inputs per column so siblings in the same column never overlap while
-    // still honoring their desired y.
-    let mut columns: BTreeMap<usize, Vec<BlockId>> = BTreeMap::new();
-    for input_id in &input_ids {
-        columns.entry(input_columns.get(input_id).copied().unwrap_or(0)).or_default().push(*input_id);
-    }
-    let mut input_y: HashMap<BlockId, f32> = HashMap::new();
-    for column_ids in columns.values_mut() {
-        column_ids.sort_by_key(|id| input_rank.get(id).copied().unwrap_or(usize::MAX));
-        let mut next_input_y = 0.0;
-        for input_id in column_ids.iter() {
-            let desired = input_desired.get(input_id).copied().unwrap_or(next_input_y);
-            let aligned = desired.max(next_input_y);
-            input_y.insert(*input_id, aligned);
-            let step = input_steps.get(input_id).copied().unwrap_or(INPUT_VERTICAL_STEP_BASE);
-            next_input_y = aligned + step;
+/// The nodes `0..blocks.len()` are the blocks, bends follow.
+fn build_nodes(blocks: &[Block], connections: &[Connection]) -> Vec<Node> {
+    let index: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(index, block)| (block.id, index)).collect();
+    let base: Vec<usize> = blocks.iter().map(|block| base_layer(block.block_type)).collect();
+    let mut feeds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for connection in connections {
+        // A connection of a missing block is left out.
+        let (Some(&from), Some(&to)) = (index.get(&connection.from), index.get(&connection.to)) else { continue };
+        let (from, to) = if base[from] < base[to] { (to, from) } else { (from, to) };
+        let chained = base[from] == INPUT_LAYER && base[to] == INPUT_LAYER;
+        if from != to && (chained || base[from] > base[to]) && !feeds[from].contains(&to) {
+            feeds[from].push(to);
         }
     }
-
-    let mut target_tops: HashMap<BlockId, f32> = HashMap::new();
-    for target_id in &target_ids {
-        let height = target_heights.get(target_id).copied().unwrap_or(BLOCK_HEIGHT);
-        let center = target_centers.get(target_id).copied().unwrap_or(height / 2.0);
-        target_tops.insert(*target_id, center - height / 2.0);
-    }
-
-    let min_input_top = input_y.values().copied().fold(f32::INFINITY, f32::min);
-    let min_target_top = target_tops.values().copied().fold(f32::INFINITY, f32::min);
-    let min_top = min_input_top.min(min_target_top);
-    let shift = if min_top.is_finite() { -min_top } else { 0.0 };
-
-    for y in input_y.values_mut() {
-        *y += shift;
-    }
-    for y in target_tops.values_mut() {
-        *y += shift;
-    }
-
-    let max_input_bottom = input_y
+    let mut layers = vec![None; blocks.len()];
+    let mut nodes: Vec<Node> = blocks
         .iter()
-        .map(|(id, &y)| y + input_visual_heights.get(id).copied().unwrap_or(BLOCK_HEIGHT))
-        .fold(0.0, f32::max);
-    let max_target_bottom = target_tops
-        .iter()
-        .map(|(id, &top)| top + target_heights.get(id).copied().unwrap_or(BLOCK_HEIGHT))
-        .fold(0.0, f32::max);
-
-    let component_height = max_input_bottom.max(max_target_bottom).max(BLOCK_HEIGHT);
-
-    (input_y, target_tops, component_height)
-}
-
-/// calcuates Barycenter for a Block, based on connected Blocks in given Order-Array
-fn barycenter(id: BlockId, map: &HashMap<BlockId, Vec<BlockId>>, order: &[BlockId]) -> f32 {
-    if let Some(connected) = map.get(&id) {
-        let mut sum = 0.0;
-        let mut count = 0;
-        for &c in connected {
-            if let Some(pos) = order.iter().position(|&x| x == c) {
-                sum += pos as f32;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            f32::INFINITY
-        } else {
-            sum / count as f32
-        }
-    } else {
-        f32::INFINITY
-    }
-}
-
-/// Counts crossings
-fn count_crossings(input_order: &[BlockId], target_order: &[BlockId], connections: &[Connection]) -> usize {
-    let input_index: HashMap<BlockId, usize> = input_order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-    let target_index: HashMap<BlockId, usize> = target_order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-
-    let mut count = 0;
-    for (i, c1) in connections.iter().enumerate() {
-        if !input_index.contains_key(&c1.from) || !target_index.contains_key(&c1.to) {
-            continue;
-        }
-        for c2 in &connections[i + 1..] {
-            if !input_index.contains_key(&c2.from) || !target_index.contains_key(&c2.to) {
+        .enumerate()
+        .map(|(index, block)| Node {
+            layer: assign_layer(index, &feeds, &base, &mut layers),
+            above: BLOCK_HEIGHT / 2.0,
+            below: block_height(block) - BLOCK_HEIGHT / 2.0,
+            left: Vec::new(),
+            right: Vec::new(),
+        })
+        .collect();
+    for (from, fed) in feeds.iter().enumerate() {
+        for &to in fed {
+            // Only a line that closes a circle does not point to the right.
+            if nodes[from].layer <= nodes[to].layer {
                 continue;
             }
-            let i1 = input_index[&c1.from];
-            let j1 = target_index[&c1.to];
-            let i2 = input_index[&c2.from];
-            let j2 = target_index[&c2.to];
-
-            if (i1 < i2 && j1 > j2) || (i1 > i2 && j1 < j2) {
-                count += 1;
+            let mut previous = from;
+            for layer in (nodes[to].layer + 1..nodes[from].layer).rev() {
+                let bend = nodes.len();
+                nodes.push(Node { layer, above: 0.0, below: 0.0, left: vec![previous], right: Vec::new() });
+                nodes[previous].right.push(bend);
+                previous = bend;
             }
+            nodes[previous].right.push(to);
+            nodes[to].left.push(previous);
+        }
+    }
+    nodes
+}
+
+/// The connected groups, in the order of their first block.
+fn connected_groups(nodes: &[Node]) -> Vec<Vec<usize>> {
+    let mut seen = vec![false; nodes.len()];
+    let mut groups = Vec::new();
+    for start in 0..nodes.len() {
+        if std::mem::replace(&mut seen[start], true) {
+            continue;
+        }
+        let mut group = vec![start];
+        let mut next = 0;
+        while next < group.len() {
+            for neighbour in nodes[group[next]].neighbours() {
+                if !std::mem::replace(&mut seen[neighbour], true) {
+                    group.push(neighbour);
+                }
+            }
+            next += 1;
+        }
+        group.sort_unstable();
+        groups.push(group);
+    }
+    groups
+}
+
+/// How many lines cross between a column and the column to its right.
+fn crossings(column: &[usize], nodes: &[Node], place: &[usize]) -> usize {
+    let mut ends: Vec<usize> = Vec::new();
+    for &node in column {
+        let start = ends.len();
+        ends.extend(nodes[node].right.iter().map(|&right| place[right]));
+        ends[start..].sort_unstable();
+    }
+    // Two lines cross when their ends are in the other order than their starts.
+    let mut tree = vec![0usize; ends.iter().max().map_or(0, |last| last + 2)];
+    let mut count = 0;
+    for (drawn, &end) in ends.iter().enumerate() {
+        let (mut above, mut at) = (0, end + 1);
+        while at > 0 {
+            above += tree[at];
+            at &= at - 1;
+        }
+        count += drawn - above;
+        at = end + 1;
+        while at < tree.len() {
+            tree[at] += 1;
+            at += at & at.wrapping_neg();
         }
     }
     count
 }
 
-/// Barycentric Sort
-pub fn barycentric_sort(
-    blocks: &[Block],
-    connections: &[Connection],
-    iterations: usize,
-) -> (Vec<BlockId>, Vec<BlockId>) {
-    // Initiale Reihenfolge
-    let mut input_order: Vec<BlockId> = blocks.iter().filter(|b| is_input_side(b)).map(|b| b.id).collect();
-    let mut target_order: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_target()).map(|b| b.id).collect();
+fn total_crossings(columns: &[Vec<usize>], nodes: &[Node], place: &[usize]) -> usize {
+    columns.iter().map(|column| crossings(column, nodes, place)).sum()
+}
 
-    let mut input_to_targets: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-    let mut target_to_inputs: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+fn store_places(column: &[usize], place: &mut [usize]) {
+    for (position, &node) in column.iter().enumerate() {
+        place[node] = position;
+    }
+}
 
-    for con in connections {
-        let from = usize::from(con.from).checked_sub(1).and_then(|i| blocks.get(i));
-        let to = usize::from(con.to).checked_sub(1).and_then(|i| blocks.get(i));
-        if let (Some(from), Some(to)) = (from, to) {
-            if from.block_type.is_input() && to.block_type.is_target() {
-                input_to_targets.entry(con.from).or_default().push(con.to);
-                target_to_inputs.entry(con.to).or_default().push(con.from);
-            }
+/// Crossings between the lines of two neighbours in a column, with `upper` above `lower`.
+fn pair_crossings(upper: &[usize], lower: &[usize], place: &[usize]) -> usize {
+    upper.iter().map(|&a| lower.iter().filter(|&&b| place[b] < place[a]).count()).sum()
+}
+
+/// Swaps neighbours in a column while that removes crossings.
+fn swap_neighbours(column: &mut [usize], nodes: &[Node], place: &mut [usize]) {
+    for upper in 0..column.len().saturating_sub(1) {
+        let (a, b) = (&nodes[column[upper]], &nodes[column[upper + 1]]);
+        let now = pair_crossings(&a.left, &b.left, place) + pair_crossings(&a.right, &b.right, place);
+        let swapped = pair_crossings(&b.left, &a.left, place) + pair_crossings(&b.right, &a.right, place);
+        if swapped < now {
+            column.swap(upper, upper + 1);
+            place[column[upper]] = upper;
+            place[column[upper + 1]] = upper + 1;
         }
     }
+}
 
-    // Iterative Barycenter-Sortierung
-    for _ in 0..iterations {
-        // sort inputs by middle value of targets
-        input_order.sort_by(|&a, &b| {
-            barycenter(a, &input_to_targets, &target_order).total_cmp(&barycenter(b, &input_to_targets, &target_order))
-        });
-
-        // sort targets by middle value of inputs
-        target_order.sort_by(|&a, &b| {
-            barycenter(a, &target_to_inputs, &input_order).total_cmp(&barycenter(b, &target_to_inputs, &input_order))
-        });
+/// Orders the columns for few crossings. `columns[layer]` starts in the order
+/// of the configuration, and that order stays unless another one is better.
+fn order_columns(columns: &mut Vec<Vec<usize>>, nodes: &[Node], place: &mut [usize]) {
+    for column in columns.iter() {
+        store_places(column, place);
     }
-
-    // simple local cross optimisation for inputs
-    let mut improved = true;
-    for _ in 0..10 {
-        if !improved {
+    let mut best = columns.clone();
+    let mut fewest = total_crossings(columns, nodes, place);
+    for round in 0..ORDER_ROUNDS {
+        if fewest == 0 {
             break;
         }
-        improved = false;
-        for i in 0..input_order.len().saturating_sub(1) {
-            let mut swapped = input_order.clone();
-            swapped.swap(i, i + 1);
-            if count_crossings(&swapped, &target_order, connections)
-                < count_crossings(&input_order, &target_order, connections)
-            {
-                input_order.swap(i, i + 1);
-                improved = true;
-            }
+        let to_the_left = round % 2 == 0;
+        for step in 0..columns.len() {
+            let layer = if to_the_left { step } else { columns.len() - 1 - step };
+            let column = &mut columns[layer];
+            let mut keyed: Vec<(f32, usize)> = column
+                .iter()
+                .map(|&node| {
+                    let fixed = if to_the_left { &nodes[node].right } else { &nodes[node].left };
+                    let sum: usize = fixed.iter().map(|&other| place[other]).sum();
+                    let key = if fixed.is_empty() { place[node] as f32 } else { sum as f32 / fixed.len() as f32 };
+                    (key, node)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            column.clear();
+            column.extend(keyed.into_iter().map(|(_, node)| node));
+            store_places(column, place);
+        }
+        for column in columns.iter_mut() {
+            swap_neighbours(column, nodes, place);
+        }
+        let count = total_crossings(columns, nodes, place);
+        if count < fewest {
+            fewest = count;
+            best.clone_from(columns);
         }
     }
+    *columns = best;
+}
 
-    // simple local cross optimisation for targets
-    improved = true;
-    for _ in 0..10 {
-        if !improved {
+fn line_weight(from: &Node, to: &Node) -> f32 {
+    if from.right.len() == 1 && to.left.len() == 1 {
+        STRAIGHT_WEIGHT
+    } else {
+        1.0
+    }
+}
+
+/// Moves the nodes of one column as close to the middle of their neighbours as
+/// the order and the gaps allow. Nodes that would overlap form a stack around
+/// their common middle.
+fn settle_column(column: &[usize], layer: usize, nodes: &[Node], y: &mut [f32]) {
+    struct Stack {
+        sum: f32,
+        weight: f32,
+        nodes: usize,
+    }
+    let gap = if layer >= INPUT_LAYER { INPUT_Y_GAP } else { Y_GAP };
+    let mut offsets = Vec::with_capacity(column.len());
+    let mut stacks: Vec<Stack> = Vec::new();
+    let mut offset = 0.0;
+    for (position, &node) in column.iter().enumerate() {
+        if position > 0 {
+            offset += nodes[column[position - 1]].below + gap + nodes[node].above;
+        }
+        offsets.push(offset);
+        let left = nodes[node].left.iter().map(|&other| (y[other], line_weight(&nodes[other], &nodes[node])));
+        let right = nodes[node].right.iter().map(|&other| (y[other], line_weight(&nodes[node], &nodes[other])));
+        let (sum, weight) =
+            left.chain(right).fold((0.0, 0.0), |(sum, total), (at, weight)| (sum + at * weight, total + weight));
+        let (wanted, weight) = if weight > 0.0 { (sum / weight, weight) } else { (y[node], 1.0) };
+        let mut stack = Stack { sum: (wanted - offset) * weight, weight, nodes: 1 };
+        while let Some(above) = stacks.pop_if(|above| above.sum / above.weight >= stack.sum / stack.weight) {
+            stack = Stack {
+                sum: above.sum + stack.sum,
+                weight: above.weight + stack.weight,
+                nodes: above.nodes + stack.nodes,
+            };
+        }
+        stacks.push(stack);
+    }
+    let tops = stacks.iter().flat_map(|stack| std::iter::repeat_n(stack.sum / stack.weight, stack.nodes));
+    for ((&node, offset), top) in column.iter().zip(offsets).zip(tops) {
+        y[node] = top + offset;
+    }
+}
+
+/// One laid out group. Its highest block starts at 0.
+struct Group {
+    blocks: Vec<usize>,
+    layers: std::ops::RangeInclusive<usize>,
+    height: f32,
+}
+
+fn arrange_group(members: Vec<usize>, blocks: usize, nodes: &[Node], place: &mut [usize], y: &mut [f32]) -> Group {
+    let last = members.iter().map(|&node| nodes[node].layer).max().unwrap_or(0);
+    let first = members.iter().map(|&node| nodes[node].layer).min().unwrap_or(0);
+    let mut columns: Vec<Vec<usize>> = vec![Vec::new(); last + 1];
+    for &node in &members {
+        columns[nodes[node].layer].push(node);
+    }
+    order_columns(&mut columns, nodes, place);
+    for round in 0..HEIGHT_ROUNDS {
+        for step in 0..columns.len() {
+            let layer = if round % 2 == 0 { step } else { columns.len() - 1 - step };
+            settle_column(&columns[layer], layer, nodes, y);
+        }
+    }
+    let blocks: Vec<usize> = members.into_iter().filter(|&node| node < blocks).collect();
+    let top = blocks.iter().map(|&node| y[node] - nodes[node].above).fold(f32::INFINITY, f32::min);
+    let bottom = blocks.iter().map(|&node| y[node] + nodes[node].below).fold(f32::NEG_INFINITY, f32::max);
+    for &node in &blocks {
+        y[node] -= top;
+    }
+    Group { blocks, layers: first..=last, height: bottom - top }
+}
+
+/// Groups that stand below each other, with their targets in one line.
+#[derive(Default)]
+struct Strip {
+    groups: Vec<usize>,
+    first: usize,
+    last: usize,
+    height: f32,
+}
+
+impl Strip {
+    fn width(&self) -> f32 { (self.last - self.first + 1) as f32 * COLUMN_STRIDE - X_GAP }
+}
+
+fn fill_strips(groups: &[Group], limit: f32) -> Vec<Strip> {
+    let mut strips: Vec<Strip> = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let (first, last) = (*group.layers.start(), *group.layers.end());
+        match strips.last_mut() {
+            Some(strip) if strip.height + GROUP_Y_GAP + group.height <= limit => {
+                strip.groups.push(index);
+                strip.first = strip.first.min(first);
+                strip.last = strip.last.max(last);
+                strip.height += GROUP_Y_GAP + group.height;
+            }
+            _ => strips.push(Strip { groups: vec![index], first, last, height: group.height }),
+        }
+    }
+    strips
+}
+
+/// As many strips as fit on a page that is not much wider than high.
+fn pack_groups(groups: &[Group]) -> Vec<Strip> {
+    let tallest = groups.iter().map(|group| group.height).fold(0.0, f32::max);
+    let total: f32 = groups.iter().map(|group| group.height + GROUP_Y_GAP).sum();
+    let mut best = fill_strips(groups, f32::INFINITY);
+    for count in 2..=groups.len() {
+        let strips = fill_strips(groups, (total / count as f32).max(tallest));
+        let width: f32 = strips.iter().map(|strip| strip.width() + GROUP_X_GAP).sum::<f32>() - GROUP_X_GAP;
+        let height = strips.iter().map(|strip| strip.height).fold(0.0, f32::max);
+        if width > height * PAGE_RATIO {
             break;
         }
-        improved = false;
-        for i in 0..target_order.len().saturating_sub(1) {
-            let mut swapped = target_order.clone();
-            swapped.swap(i, i + 1);
-            if count_crossings(&input_order, &swapped, connections)
-                < count_crossings(&input_order, &target_order, connections)
-            {
-                target_order.swap(i, i + 1);
-                improved = true;
-            }
-        }
+        best = strips;
     }
-
-    (input_order, target_order)
+    best
 }
 
 pub fn layout(blocks: &mut [Block], connections: &[Connection]) {
-    let (input_order, target_order) = barycentric_sort(blocks, connections, 5);
-    let input_rank: HashMap<BlockId, usize> = input_order.iter().enumerate().map(|(idx, &id)| (id, idx)).collect();
-    let target_rank: HashMap<BlockId, usize> = target_order.iter().enumerate().map(|(idx, &id)| (id, idx)).collect();
-
-    let mut target_blocks: HashMap<BlockId, TargetBlock> =
-        build_target_blocks(blocks, connections).into_iter().map(|target| (target.id, target)).collect();
-    let target_heights: HashMap<BlockId, f32> = target_blocks.iter().map(|(id, target)| (*id, target.height)).collect();
-
-    let input_ids: Vec<BlockId> = blocks.iter().filter(|b| is_input_side(b)).map(|b| b.id).collect();
-    let target_ids: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_target()).map(|b| b.id).collect();
-    let input_extra_heights: HashMap<BlockId, f32> = input_ids
-        .iter()
-        .map(|&id| {
-            let block = &blocks[id as usize - 1];
-            (id, input_extra_height(block))
-        })
+    let nodes = build_nodes(blocks, connections);
+    let mut place = vec![0; nodes.len()];
+    let mut y = vec![0.0; nodes.len()];
+    let groups: Vec<Group> = connected_groups(&nodes)
+        .into_iter()
+        .map(|members| arrange_group(members, blocks.len(), &nodes, &mut place, &mut y))
         .collect();
-    let input_steps: HashMap<BlockId, f32> = input_ids
-        .iter()
-        .map(|&id| (id, INPUT_VERTICAL_STEP_BASE + input_extra_heights.get(&id).copied().unwrap_or(0.0)))
-        .collect();
-    let input_visual_heights: HashMap<BlockId, f32> =
-        input_ids.iter().map(|&id| (id, BLOCK_HEIGHT + input_extra_heights.get(&id).copied().unwrap_or(0.0))).collect();
-
-    let maps = build_input_target_maps(blocks, connections);
-    let input_columns = compute_input_columns(&input_ids, &maps.input_to_child_inputs);
-    let max_input_column = input_columns.values().copied().max().unwrap_or(0);
-    let column_stride = BLOCK_WIDTH + X_GAP;
-    let mut components = build_connected_components(&input_ids, &target_ids, &maps.adjacency);
-    components.sort_by_key(|component| component_sort_key(component, &input_rank, &target_rank));
-
-    let start_x = CANVAS_OFFSET + (max_input_column as f32 + 1.0) * column_stride;
-    let mut start_y = CANVAS_OFFSET;
-
-    for component in components {
-        let (component_input_y, component_target_tops, component_height) = layout_component(
-            &component,
-            &input_rank,
-            &target_rank,
-            &maps.input_to_targets,
-            &maps.input_to_child_inputs,
-            &input_columns,
-            &target_heights,
-            &input_steps,
-            &input_visual_heights,
-        );
-
-        let mut sorted_targets = component.target_ids.clone();
-        sorted_targets.sort_by_key(|id| target_rank.get(id).copied().unwrap_or(usize::MAX));
-        for target_id in sorted_targets {
-            if let (Some(target_block), Some(local_top)) =
-                (target_blocks.get_mut(&target_id), component_target_tops.get(&target_id))
-            {
-                target_block.set_position(start_x, start_y + local_top, blocks);
+    let mut left = CANVAS_OFFSET;
+    for strip in pack_groups(&groups) {
+        let mut top = CANVAS_OFFSET;
+        for group in strip.groups.iter().map(|&index| &groups[index]) {
+            for &block in &group.blocks {
+                let column = (strip.last - nodes[block].layer) as f32;
+                blocks[block].position = (left + column * COLUMN_STRIDE, (top + y[block] - nodes[block].above).round());
             }
+            top += group.height + GROUP_Y_GAP;
         }
-
-        let mut sorted_inputs = component.input_ids.clone();
-        sorted_inputs.sort_by_key(|id| input_rank.get(id).copied().unwrap_or(usize::MAX));
-        for input_id in sorted_inputs {
-            if let Some(local_y) = component_input_y.get(&input_id) {
-                let column = input_columns.get(&input_id).copied().unwrap_or(0);
-                let x = CANVAS_OFFSET + column as f32 * column_stride;
-                blocks[input_id as usize - 1].position = (x, start_y + local_y);
-            }
-        }
-
-        start_y += component_height + Y_GAP;
+        left += strip.width() + GROUP_X_GAP;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::{ConfigInputDto, ConfigTargetDto, InputType};
+    use std::rc::Rc;
+
+    const EPG: BlockType = BlockType::EpgSource;
+    const INPUT: BlockType = BlockType::InputM3u;
+    const TARGET: BlockType = BlockType::Target;
+    const OUTPUT: BlockType = BlockType::OutputM3u;
+
+    /// The layout only reads the type and the aliases, so every block gets a simple instance.
+    fn blocks(types: &[BlockType]) -> Vec<Block> {
+        let instance = |block_type: BlockType| {
+            if block_type.is_target() {
+                BlockInstance::Target(Rc::new(ConfigTargetDto::default()))
+            } else {
+                BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::M3u)))
+            }
+        };
+        types
+            .iter()
+            .zip(1..)
+            .map(|(&block_type, id)| Block { id, block_type, position: (0.0, 0.0), instance: instance(block_type) })
+            .collect()
+    }
+
+    fn arrange(types: &[BlockType], lines: &[(BlockId, BlockId)]) -> Vec<(f32, f32)> {
+        let mut blocks = blocks(types);
+        let connections: Vec<Connection> = lines.iter().map(|&(from, to)| Connection { from, to }).collect();
+        layout(&mut blocks, &connections);
+        blocks.iter().map(|block| block.position).collect()
+    }
+
+    fn column(at: (f32, f32)) -> i32 { ((at.0 - CANVAS_OFFSET) / COLUMN_STRIDE).round() as i32 }
 
     #[test]
     fn inputs_stand_next_to_the_targets_and_their_feeders_left_of_them() {
-        let feeders = EdgeMap::from([(3, vec![1]), (4, vec![1, 2])]);
-        let columns = compute_input_columns(&[1, 2, 3, 4, 5], &feeders);
-        assert_eq!(columns, HashMap::from([(1, 1), (2, 1), (3, 0), (4, 0), (5, 1)]));
-        assert_eq!(compute_input_columns(&[1, 2], &EdgeMap::new()), HashMap::from([(1, 0), (2, 0)]));
+        let at = arrange(&[EPG, INPUT, INPUT, TARGET, OUTPUT], &[(1, 2), (2, 4), (3, 4), (4, 5)]);
+        assert_eq!(at.iter().map(|&at| column(at)).collect::<Vec<_>>(), [0, 1, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_target_stands_in_the_middle_of_its_inputs_and_outputs() {
+        let at = arrange(&[INPUT, INPUT, INPUT, TARGET, OUTPUT, OUTPUT], &[(1, 4), (2, 4), (3, 4), (4, 5), (4, 6)]);
+        assert_eq!(at[..3].iter().map(|at| at.1).collect::<Vec<_>>(), [10.0, 110.0, 210.0]);
+        assert_eq!(at[3].1, 110.0);
+        // Heights are whole pixels, so half a pixel may be missing.
+        assert!((f32::midpoint(at[4].1, at[5].1) - 110.0).abs() <= 0.5);
+    }
+
+    #[test]
+    fn lines_without_need_do_not_cross_and_the_configured_order_stays() {
+        let straight = arrange(&[INPUT, INPUT, TARGET, TARGET, TARGET], &[(1, 3), (1, 4), (2, 4), (2, 5)]);
+        assert!(straight[0].1 < straight[1].1 && straight[2].1 < straight[3].1 && straight[3].1 < straight[4].1);
+
+        // The guides are named in the other order than the inputs that link them.
+        let guides = arrange(&[EPG, EPG, INPUT, INPUT, TARGET], &[(1, 4), (2, 3), (3, 5), (4, 5)]);
+        assert_eq!(guides[0].1 < guides[1].1, guides[3].1 < guides[2].1);
+    }
+
+    #[test]
+    fn a_line_past_a_column_keeps_clear_of_its_blocks() {
+        let at = arrange(&[BlockType::InputStaged, INPUT, TARGET], &[(1, 2), (2, 3), (1, 3)]);
+        // Halfway between the first block and the target the line is at the mean of their heights.
+        let line = f32::midpoint(at[0].1, at[2].1);
+        assert!((line - at[1].1).abs() >= BLOCK_HEIGHT / 2.0, "{at:?}");
+    }
+
+    #[test]
+    fn many_groups_share_the_page_and_a_few_stay_below_each_other() {
+        let chain = |groups: u16| {
+            let types = [INPUT, TARGET, OUTPUT].repeat(usize::from(groups));
+            let lines: Vec<_> = (0..groups).flat_map(|n| [(n * 3 + 1, n * 3 + 2), (n * 3 + 2, n * 3 + 3)]).collect();
+            arrange(&types, &lines)
+        };
+        assert!(chain(4).chunks(3).all(|group| group[0].0 == CANVAS_OFFSET));
+        let many = chain(40);
+        let width = many.iter().map(|at| at.0).fold(0.0, f32::max) + BLOCK_WIDTH;
+        let height = many.iter().map(|at| at.1).fold(0.0, f32::max) + BLOCK_HEIGHT;
+        assert!(
+            width > 2.0 * COLUMN_STRIDE * 3.0 && width <= height * PAGE_RATIO + CANVAS_OFFSET,
+            "{width} x {height}"
+        );
+        assert!(many.chunks(3).all(|group| group[0].1 == group[1].1 && group[1].1 == group[2].1));
+    }
+
+    #[test]
+    fn a_circle_and_a_missing_block_do_no_harm() {
+        let at = arrange(&[INPUT, INPUT, TARGET], &[(1, 2), (2, 1), (2, 3), (9, 3), (1, 1)]);
+        assert!(at.iter().all(|at| at.0.is_finite() && at.1.is_finite()));
+        assert_ne!(at[0], at[1]);
+        assert_eq!(arrange(&[], &[]), []);
+    }
+
+    #[test]
+    fn blocks_never_overlap() {
+        let mut seed = 7u32;
+        let mut next = |limit: u16| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            u16::try_from((seed >> 16) % u32::from(limit)).unwrap_or(0)
+        };
+        for _ in 0..60 {
+            let counts = [next(5), next(15) + 1, next(12) + 1, next(20)];
+            let types: Vec<BlockType> = [EPG, INPUT, TARGET, OUTPUT]
+                .iter()
+                .zip(counts)
+                .flat_map(|(&block_type, count)| std::iter::repeat_n(block_type, usize::from(count)))
+                .collect();
+            let [guides, inputs, targets, outputs] = counts;
+            let mut lines = Vec::new();
+            for input in 0..inputs {
+                lines.push((guides + input + 1, guides + inputs + next(targets) + 1));
+                lines.push((guides + input + 1, guides + inputs + next(targets) + 1));
+                if guides > 0 {
+                    lines.push((next(guides) + 1, guides + input + 1));
+                }
+            }
+            for output in 0..outputs {
+                lines.push((guides + inputs + next(targets) + 1, guides + inputs + targets + output + 1));
+            }
+            let at = arrange(&types, &lines);
+            for (index, a) in at.iter().enumerate() {
+                assert!(a.0 >= CANVAS_OFFSET && a.1 >= CANVAS_OFFSET);
+                for b in &at[index + 1..] {
+                    let apart = (a.0 - b.0).abs() >= BLOCK_WIDTH || (a.1 - b.1).abs() >= BLOCK_HEIGHT + Y_GAP - 1.0;
+                    assert!(apart, "{a:?} {b:?}");
+                }
+            }
+        }
     }
 }

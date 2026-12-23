@@ -16,7 +16,7 @@ use shared::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -130,9 +130,10 @@ fn resolve_effective_source_url<'a>(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_rewrite(
-    mut m3u_pli: M3uPlaylistItem,
+    m3u_pli: M3uPlaylistItem,
     ctx: &UrlRewriteContext<'_>,
     target_id: u16,
     encrypt_secret: &[u8; 16],
@@ -141,12 +142,40 @@ fn apply_rewrite(
     flags: M3uPlaylistIteratorFlagsSet,
     proxy_type: ProxyType,
 ) -> M3uPlaylistItem {
+    apply_rewrite_with_signed(
+        m3u_pli,
+        ctx,
+        target_id,
+        encrypt_secret,
+        input_by_name,
+        target_options,
+        flags,
+        &HashSet::new(),
+        proxy_type,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rewrite_with_signed(
+    mut m3u_pli: M3uPlaylistItem,
+    ctx: &UrlRewriteContext<'_>,
+    target_id: u16,
+    encrypt_secret: &[u8; 16],
+    input_by_name: &HashMap<Arc<str>, Arc<tuliprox_core::model::ConfigInput>>,
+    target_options: Option<&ConfigTargetOptions>,
+    flags: M3uPlaylistIteratorFlagsSet,
+    signed_inputs: &HashSet<Arc<str>>,
+    proxy_type: ProxyType,
+) -> M3uPlaylistItem {
     m3u_pli.logo = shared::model::persisted_resource_arc(&m3u_pli.logo);
     m3u_pli.logo_small = shared::model::persisted_resource_arc(&m3u_pli.logo_small);
     let is_redirect = proxy_type.is_redirect(m3u_pli.item_type)
         || target_options.and_then(|o| o.force_redirect.as_ref()).is_some_and(|f| f.has_cluster(m3u_pli.item_type));
+    // A signed input always comes back to Tuliprox, whatever the mask setting says: only the
+    // stream endpoint can issue the signed redirect.
+    let signed_input = signed_inputs.contains(&m3u_pli.input_name);
     let should_rewrite_urls =
-        if is_redirect { flags.contains(M3uPlaylistIteratorFlags::MaskRedirectUrl) } else { true };
+        signed_input || if is_redirect { flags.contains(M3uPlaylistIteratorFlags::MaskRedirectUrl) } else { true };
 
     let effective_source_url = resolve_effective_source_url(&m3u_pli, input_by_name);
     let catchup_switched_off =
@@ -304,6 +333,7 @@ struct M3uItemPipeline {
     target_options: Option<ConfigTargetOptions>,
     encrypt_secret: [u8; 16],
     input_by_name: HashMap<Arc<str>, Arc<tuliprox_core::model::ConfigInput>>,
+    signed_inputs: Arc<HashSet<Arc<str>>>,
     flags: M3uPlaylistIteratorFlagsSet,
 }
 
@@ -327,6 +357,7 @@ impl M3uItemPipeline {
         let encrypt_secret = cfg.get_reverse_proxy_rewrite_secret().unwrap_or(cfg.encrypt_secret);
         let input_by_name: HashMap<Arc<str>, Arc<tuliprox_core::model::ConfigInput>> =
             cfg.sources.load().inputs.iter().map(|input| (Arc::clone(&input.name), Arc::clone(input))).collect();
+        let signed_inputs = cfg.signed_input_names();
 
         Ok(Self {
             filter,
@@ -340,6 +371,7 @@ impl M3uItemPipeline {
             target_options: target.options.clone(),
             encrypt_secret,
             input_by_name,
+            signed_inputs,
             flags,
         })
     }
@@ -374,7 +406,7 @@ impl M3uItemPipeline {
     fn rewrite(&self, item: M3uPlaylistItem) -> M3uPlaylistItem {
         let rewrite_ctx =
             UrlRewriteContext { base_url: &self.base_url, username: &self.username, password: &self.password };
-        apply_rewrite(
+        apply_rewrite_with_signed(
             item,
             &rewrite_ctx,
             self.target_id,
@@ -382,6 +414,7 @@ impl M3uItemPipeline {
             &self.input_by_name,
             self.target_options.as_ref(),
             self.flags,
+            &self.signed_inputs,
             self.proxy_type,
         )
     }
@@ -722,9 +755,9 @@ impl Stream for M3uPlaylistM3uTextIterator {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_rewrite, build_proxy_xmltv_url_tvg, m3u_text_stream, rewrite_player_resources_for_output,
-        M3uPlaylistIterator, M3uPlaylistIteratorFlags, M3uPlaylistIteratorFlagsSet, M3uPlaylistM3uTextIterator,
-        ResourceRewrite, UrlRewriteContext,
+        apply_rewrite, apply_rewrite_with_signed, build_proxy_xmltv_url_tvg, m3u_text_stream,
+        rewrite_player_resources_for_output, M3uPlaylistIterator, M3uPlaylistIteratorFlags,
+        M3uPlaylistIteratorFlagsSet, M3uPlaylistM3uTextIterator, ResourceRewrite, UrlRewriteContext,
     };
     use crate::{
         bplustree::BPlusTree,
@@ -743,7 +776,7 @@ mod tests {
         utils::Internable,
     };
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         sync::{atomic::AtomicUsize, Arc},
         time::Duration,
     };
@@ -833,6 +866,27 @@ mod tests {
         );
 
         assert_eq!(rewritten.t_stream_url.as_ref(), "http://example.com/live/user/pass/813294.ts");
+    }
+
+    #[test]
+    fn signed_input_is_rewritten_even_without_mask() {
+        // A signed input never publishes the raw provider URL, whatever mask_redirect_url says.
+        let input_by_name = HashMap::new();
+        let ctx = UrlRewriteContext { base_url: "https://example.com", username: "user", password: "pass" };
+        let signed_inputs = HashSet::from(["example1".intern()]);
+        let rewritten = apply_rewrite_with_signed(
+            m3u_item("http://example.com/live/user/pass/813294.ts"),
+            &ctx,
+            1,
+            &[7u8; 16],
+            &input_by_name,
+            None,
+            M3uPlaylistIteratorFlagsSet::new(),
+            &signed_inputs,
+            ProxyType::Redirect,
+        );
+
+        assert_eq!(rewritten.t_stream_url.as_ref(), "https://example.com/m3u-stream/user/pass/813294.ts");
     }
 
     #[test]

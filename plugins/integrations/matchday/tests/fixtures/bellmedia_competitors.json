@@ -1,0 +1,25 @@
+[
+  {
+    "competitorId": 93775,
+    "name": "BC Lions",
+    "club": "Lions",
+    "shortName": "BC",
+    "seoIdentifier": "bc-lions",
+    "primaryColor": "F15623"
+  },
+  {
+    "competitorId": 112939,
+    "name": "Calgary Stampeders",
+    "club": "Stampeders",
+    "shortName": "CGY",
+    "seoIdentifier": "calgary-stampeders",
+    "primaryColor": "E51937"
+  },
+  {
+    "competitorId": 110380,
+    "name": "Winnipeg Blue Bombers",
+    "club": "Blue Bombers",
+    "shortName": "WPG",
+    "primaryColor": "001C51"
+  }
+]

@@ -1,6 +1,6 @@
 use super::{
     blocks_new_playback, get_redirect_alternative_url, get_stream_alternative_url, is_media_server_playback_url,
-    redirect, resolve_request_url_for_logging, RedirectParams,
+    redirect, resolve_request_url_for_logging, RedirectParams, RedirectSigningItem,
 };
 #[cfg(test)]
 use super::{resolve_streaming_strategy_with_provider_handle, StreamingAcquireOptions};
@@ -33,6 +33,22 @@ pub(crate) fn resolve_redirect_location<'a>(
     stream_url: &'a str,
 ) -> Result<Cow<'a, str>, TuliproxError> {
     input.map_or(Ok(Cow::Borrowed(stream_url)), |input| input.resolve_url(stream_url))
+}
+
+/// Signs the final redirect URL of one playback request. Signing runs last, after failover
+/// selection and extension replacement, so the signature covers the URL the client receives.
+fn sign_final_redirect<P>(params: &RedirectParams<'_, P>, url: &str) -> Result<String, StatusCode>
+where
+    P: PlaylistEntry,
+{
+    RedirectSigningItem {
+        input_name: &params.input.name,
+        provider_id: params.provider_id,
+        virtual_id: params.item.get_virtual_id().get(),
+        username: &params.user.username,
+        client_ip: params.client_ip,
+    }
+    .sign(params.input, url)
 }
 
 /// Determines the appropriate streaming strategy for the given input and stream URL.
@@ -179,6 +195,7 @@ pub(crate) fn should_redirect_playback(
     classify_playback_redirect(app_state, input, target, user, item_type, provider_url, stream_ext).should_redirect()
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn redirect_response<'a, P>(
     app_state: &Arc<AppState>,
     params: &'a RedirectParams<'a, P>,
@@ -230,7 +247,11 @@ where
                 }
             };
             debug_if_enabled!("Redirecting stream request to {}", sanitize_sensitive_info(redirect_url.as_ref()));
-            return Some(redirect(redirect_url.as_ref()).into_response());
+            let redirect_url = match sign_final_redirect(params, redirect_url.as_ref()) {
+                Ok(url) => url,
+                Err(status) => return Some(status.into_response()),
+            };
+            return Some(redirect(redirect_url.as_str()).into_response());
         }
     } else if params.target_type == TargetType::Xtream {
         let Some(provider_id) = params.provider_id else {
@@ -272,22 +293,30 @@ where
             // hls or dash redirect
             if is_dash_request {
                 let redirect_url = if is_hls_request {
-                    &replace_url_extension(&stream_url, HLS_EXT)
+                    replace_url_extension(&stream_url, HLS_EXT)
                 } else {
-                    &replace_url_extension(&stream_url, DASH_EXT)
+                    replace_url_extension(&stream_url, DASH_EXT)
                 };
                 debug_if_enabled!(
                     "Redirecting stream request to {}",
-                    sanitize_sensitive_info(resolve_request_url_for_logging(params.input, redirect_url).as_ref())
+                    sanitize_sensitive_info(resolve_request_url_for_logging(params.input, &redirect_url).as_ref())
                 );
-                return Some(redirect(redirect_url).into_response());
+                let redirect_url = match sign_final_redirect(params, &redirect_url) {
+                    Ok(url) => url,
+                    Err(status) => return Some(status.into_response()),
+                };
+                return Some(redirect(redirect_url.as_str()).into_response());
             }
 
             debug_if_enabled!(
                 "Redirecting stream request to {}",
                 sanitize_sensitive_info(resolve_request_url_for_logging(params.input, stream_url.as_ref()).as_ref())
             );
-            return Some(redirect(stream_url.as_ref()).into_response());
+            let stream_url = match sign_final_redirect(params, stream_url.as_ref()) {
+                Ok(url) => url,
+                Err(status) => return Some(status.into_response()),
+            };
+            return Some(redirect(stream_url.as_str()).into_response());
         }
     }
 

@@ -129,6 +129,7 @@ impl XtreamPlaylistItem {
                     &self.url,
                     options.sampled_container_extension(&self.input_name, self.provider_id),
                     options.default_container_extension(&self.input_name),
+                    &self.input_name,
                 );
             }
         }
@@ -354,7 +355,9 @@ impl XtreamPlaylistItem {
             category_ids: vec![self.category_id],
             container_extension: self.container_extension_or_url_fallback(&video.container_extension, options),
             custom_sid: video.custom_sid.clone(),
-            direct_source: if options.flags.contains(XtreamMappingFlags::SkipVideoDirectSource) {
+            direct_source: if options.flags.contains(XtreamMappingFlags::SkipVideoDirectSource)
+                || options.is_signed_input(&self.input_name)
+            {
                 empty_str
             } else {
                 video.direct_source.clone()
@@ -379,7 +382,9 @@ impl XtreamPlaylistItem {
             category_ids: vec![self.category_id],
             custom_sid: live.custom_sid.clone(),
             tv_archive: live.tv_archive.unwrap_or_default(),
-            direct_source: if options.flags.contains(XtreamMappingFlags::SkipLiveDirectSource) {
+            direct_source: if options.flags.contains(XtreamMappingFlags::SkipLiveDirectSource)
+                || options.is_signed_input(&self.input_name)
+            {
                 empty_str
             } else {
                 live.direct_source.clone()
@@ -510,6 +515,7 @@ mod tests {
             sampled_container_extensions: Arc::default(),
             default_container_extensions: Arc::default(),
             replace_rating: false,
+            signed_inputs: Arc::default(),
         }
     }
 
@@ -583,6 +589,34 @@ mod tests {
             panic!("expected a video info document");
         };
         doc.movie_data.container_extension
+    }
+
+    #[test]
+    fn signed_input_publishes_no_direct_source() {
+        // The viewer always comes back to Tuliprox for a signed input, so neither document may
+        // carry the raw provider URL.
+        let mut properties = video_properties("mp4", true);
+        if let StreamProperties::Video(video) = &mut properties {
+            video.direct_source = "http://provider.example/movie/u/p/813563.mp4".intern();
+        }
+        let item = video_item("http://provider.example/movie/u/p/813563.mp4", Some(properties));
+
+        let XtreamDocument::Video(doc) = item.to_document(&sample_options()) else {
+            panic!("expected a video document");
+        };
+        assert_eq!(doc.direct_source.as_ref(), "http://provider.example/movie/u/p/813563.mp4");
+
+        let mut signed_options = sample_options();
+        signed_options.signed_inputs = Arc::new(std::collections::HashSet::from(["provider".intern()]));
+        let XtreamDocument::Video(doc) = item.to_document(&signed_options) else {
+            panic!("expected a video document");
+        };
+        assert_eq!(doc.direct_source.as_ref(), "");
+
+        let XtreamInfoDocument::Video(info) = item.to_info_document(&signed_options) else {
+            panic!("expected a video info document");
+        };
+        assert_eq!(info.movie_data.direct_source.as_ref(), "");
     }
 
     #[test]
@@ -1086,7 +1120,8 @@ mod tests {
     #[test]
     fn replace_rating_publishes_the_effective_rating_in_info_documents_without_details() {
         let options_on = XtreamMappingOptions { replace_rating: true, ..sample_options() };
-        let options_off = XtreamMappingOptions { replace_rating: false, ..sample_options() };
+        let options_off =
+            XtreamMappingOptions { replace_rating: false, signed_inputs: Arc::default(), ..sample_options() };
 
         let mut video_props = video_properties("mp4", false);
         if let StreamProperties::Video(video) = &mut video_props {

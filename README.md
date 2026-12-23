@@ -34,7 +34,7 @@ the result in the formats your players already understand - from one service wit
 | Web UI | Setup wizard, editors for every setting, dashboard, playlist explorer, live logs |
 | Inputs | Xtream, M3U, Stalker, Plex, Emby, Jellyfin, Silo, local libraries, music, radio, plugins |
 | Outputs | M3U/M3U8, Xtream Codes API, HDHomeRun, STRM, Subsonic/OpenSubsonic |
-| Music | Local music catalog, Subsonic `/rest`, Web UI player, metadata editing, Deezer artwork (optional) |
+| Music | Local music catalog, Subsonic `/rest`, Web UI player, metadata editing, Deezer and MusicBrainz lookups (optional) |
 | Radio | Internet radio stations over HLS and MPEG-TS |
 | Processing | Filtering, mapping DSL, sorting, bulk edits, per-item overrides, EPG matching, curation |
 | Streaming | Reverse proxy and redirects, shared MPEG-TS/HLS, cache and prefetch, catchup, failover groups |
@@ -124,7 +124,9 @@ Scan a music folder once and serve the same catalog to music apps, the Web UI pl
   disc in the Explorer and upload custom covers per track or per selection; edits stay stored as
   overrides, files stay untouched, and rescans keep them.
 - **Optional Deezer artwork** - missing album and artist images (and ambiguous folder names) resolve
-  against the public Deezer API with strict matching; embedded and folder art always wins.
+  against the public Deezer API with strict matching; embedded and folder art always wins. Similar artists and top
+  songs are a second opt-in.
+- **Optional MusicBrainz lookup** - fills missing years, genres and covers of albums without touching tags or files.
 - **Scrobbling** - optional ListenBrainz and Last.fm forwarding for REST and Web UI playback, with
   per-user play counts and now-playing sharing across clients of the same catalog.
 

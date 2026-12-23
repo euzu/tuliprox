@@ -333,6 +333,8 @@ pub enum RemovalReason {
     EventFinal,
     /// The event was not matched this run, or is unknown.
     NoLongerMatched,
+    /// Its streams play in other channels of the same event now.
+    Replaced,
     /// No number was free for the channel.
     NoChannelNumber,
 }
@@ -347,6 +349,7 @@ impl RemovalReason {
             RemovalReason::BeforeWindow => "before_window",
             RemovalReason::EventFinal => "event_final",
             RemovalReason::NoLongerMatched => "no_longer_matched",
+            RemovalReason::Replaced => "replaced",
             RemovalReason::NoChannelNumber => "no_channel_number",
         }
     }
@@ -360,6 +363,7 @@ impl RemovalReason {
             RemovalReason::BeforeWindow => "Before create window",
             RemovalReason::EventFinal => "Event is final",
             RemovalReason::NoLongerMatched => "Event no longer matched",
+            RemovalReason::Replaced => "Replaced by other channels of the event",
             RemovalReason::NoChannelNumber => "No free channel number",
         }
     }
@@ -710,7 +714,9 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             event_id: effective_id,
             segment: stream.segment.clone(),
             keyword: keyword_label,
-            feed_side: stream.feed_side,
+            // The channel side labels the channel only when feeds split.
+            // Ordering still reads the side of each member stream.
+            feed_side: if separated { stream.feed_side } else { None },
             feed_team_id,
             template,
             create_at_unix: window.create_at_unix,
@@ -871,6 +877,16 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
     // A previous channel this run did not match stays wanted until its delete
     // time; the desired list must carry it or the host would drop it early.
     let planned_ids: BTreeSet<String> = planned.iter().map(|channel| channel.id.clone()).collect();
+    // Which event each stream plays for in this run. A previous channel whose
+    // stream moved to another channel of the same event was replaced, for
+    // example by its home and away feeds, and must not stay next to them.
+    let planned_streams: BTreeSet<(String, String)> = planned
+        .iter()
+        .flat_map(|channel| {
+            let event = identity::base_event_id(&channel.event_id).to_string();
+            channel.members.iter().map(move |member| (event.clone(), member.stream_key.clone()))
+        })
+        .collect();
     let previous_ids: BTreeSet<&str> = previous.iter().map(|channel| channel.id.as_str()).collect();
     let mut removals: Vec<RemovedChannel> = Vec::new();
     for channel in &previous {
@@ -878,6 +894,14 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             continue;
         }
         let base = identity::base_event_id(&channel.event_id).to_string();
+        if channel.members.iter().any(|member| planned_streams.contains(&(base.clone(), member.stream_key.clone()))) {
+            removals.push(RemovedChannel {
+                id: channel.id.clone(),
+                number: channel.number,
+                reason: RemovalReason::Replaced,
+            });
+            continue;
+        }
         let by_base = events.get(&base);
         let Some(event) = by_base.or_else(|| events.get(&channel.event_id)) else {
             removals.push(RemovedChannel {

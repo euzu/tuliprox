@@ -308,7 +308,7 @@ async fn xtream_short_epg_returns_imported_ics_programme_for_matching_channel_id
 
     let mut user = ProxyUserCredentials::default();
     user.output_clusters = ClusterFlags::all();
-    let response = xtream_get_short_epg(&app_state, &user, &target, "100", 4).await.into_response();
+    let response = xtream_get_short_epg(&app_state, &user, &target, "100", 4, "").await.into_response();
     let body = response_body_text(response).await.expect("read short EPG response");
     let json: serde_json::Value = serde_json::from_str(&body).expect("parse short EPG JSON");
     let decode_listing_text = |field: &str| {
@@ -482,7 +482,7 @@ async fn xtream_short_epg_emits_has_archive_for_m3u_with_bridge_template() {
     let mut user = ProxyUserCredentials::default();
     user.output_clusters = ClusterFlags::all();
 
-    let response = xtream_get_short_epg(&app_state, &user, &target, "100", 4).await.into_response();
+    let response = xtream_get_short_epg(&app_state, &user, &target, "100", 4, "").await.into_response();
     let body = response_body_text(response).await.expect("body");
     let json: serde_json::Value = serde_json::from_str(&body).expect("json");
 
@@ -503,7 +503,7 @@ async fn xtream_short_epg_omits_has_archive_for_m3u_with_unsupported_catchup() {
     let mut user = ProxyUserCredentials::default();
     user.output_clusters = ClusterFlags::all();
 
-    let body = response_body_text(xtream_get_short_epg(&app_state, &user, &target, "100", 4).await.into_response())
+    let body = response_body_text(xtream_get_short_epg(&app_state, &user, &target, "100", 4, "").await.into_response())
         .await
         .expect("body");
     let json: serde_json::Value = serde_json::from_str(&body).expect("json");
@@ -521,7 +521,7 @@ async fn xtream_short_epg_emits_has_archive_for_native_xtream_input() {
     let mut user = ProxyUserCredentials::default();
     user.output_clusters = ClusterFlags::all();
 
-    let body = response_body_text(xtream_get_short_epg(&app_state, &user, &target, "100", 4).await.into_response())
+    let body = response_body_text(xtream_get_short_epg(&app_state, &user, &target, "100", 4, "").await.into_response())
         .await
         .expect("body");
     let json: serde_json::Value = serde_json::from_str(&body).expect("json");

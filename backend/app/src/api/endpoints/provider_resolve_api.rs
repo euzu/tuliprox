@@ -81,8 +81,11 @@ fn resolve_provider_playlist_item_location(
     item: ProviderResolveItem<'_>,
 ) -> Result<String, TuliproxError> {
     // An input in maintenance is never redirected to its provider; the tuliprox stream URL
-    // answers with the maintenance clip.
-    let redirect = !input_in_maintenance && (user.proxy.is_redirect(item.item_type) || force_redirect);
+    // answers with the maintenance clip. A signed input always comes back to Tuliprox, whose
+    // stream endpoint issues the signed redirect.
+    let redirect = !input_in_maintenance
+        && input.redirect_signing().is_none()
+        && (user.proxy.is_redirect(item.item_type) || force_redirect);
     if redirect {
         return resolve_direct_provider_location(input, item.url);
     }
@@ -249,9 +252,10 @@ pub fn provider_resolve_api_register() -> axum::Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::{resolve_provider_playlist_item_location, ProviderResolveItem, ProviderResolveOutputKind};
-    use crate::model::{ApiProxyServerInfo, ConfigInput, ConfigProvider, ProxyUserCredentials};
+    use crate::model::{ApiProxyServerInfo, ConfigInput, ConfigInputOptions, ConfigProvider, ProxyUserCredentials};
     use shared::model::{
-        ConfigProviderDto, InputType, PlaylistItemType, ProviderUrlSelectionPolicy, ProxyType, XtreamCluster,
+        ConfigInputOptionsDto, ConfigProviderDto, InputType, PlaylistItemType, ProviderUrlSelectionPolicy, ProxyType,
+        RedirectSigningDto, XtreamCluster,
     };
     use std::{collections::HashMap, sync::Arc};
 
@@ -416,5 +420,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(location, "http://proxy.example.com/m3u-stream/movie/alice/secret/81356.mkv");
+    }
+
+    #[test]
+    fn provider_resolve_signed_input_comes_back_to_tuliprox() {
+        // A signed input never hands out the raw provider URL here; the Tuliprox stream URL
+        // issues the signed redirect instead.
+        let item = ProviderResolveItem {
+            virtual_id: 81_356,
+            item_type: PlaylistItemType::Live,
+            cluster: XtreamCluster::Live,
+            url: "provider://myprovider/live/root/pass/81356.ts",
+        };
+        let mut signed_input = input();
+        signed_input.options = Some(ConfigInputOptions::from(&ConfigInputOptionsDto {
+            redirect_signing: Some(RedirectSigningDto { secret: "s3cr3t-value".to_string(), ..Default::default() }),
+            ..ConfigInputOptionsDto::default()
+        }));
+
+        let location = resolve_provider_playlist_item_location(
+            &user(ProxyType::Redirect),
+            false,
+            false,
+            ProviderResolveOutputKind::Xtream,
+            &server_info(),
+            &signed_input,
+            item,
+        )
+        .unwrap();
+
+        assert!(location.starts_with("http://proxy.example.com/"), "{location}");
+        assert!(!location.contains("provider.example.com"), "{location}");
     }
 }
