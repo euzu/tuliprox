@@ -106,6 +106,7 @@ impl Client {
             }
             StatusCode::IM_USED => {
                 assert_eq!(header_text(&answer, "im").as_deref(), Some("item-delta"));
+                assert_eq!(header_text(&answer, "delta-base"), self.tag);
                 assert_eq!(header_text(&answer, "cache-control").as_deref(), Some("private, no-store"));
                 self.tag = tag;
                 let delta = json_of(answer).await;
@@ -289,6 +290,31 @@ async fn a_lost_index_makes_clients_load_the_list_again() {
     assert_eq!(client.sync(&env).await, StatusCode::NOT_MODIFIED);
     publish(&env, &list);
     assert_eq!(client.sync(&env).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_unreadable_index_makes_clients_load_the_list_again() {
+    let env = env();
+    publish(&env, &CHANNELS);
+    let mut client = Client::default();
+    client.sync(&env).await;
+    std::fs::write(crate::repository::get_file_path_for_db_index(&env.live_db), b"broken").expect("break the index");
+    assert_eq!(client.sync(&env).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_delta_names_the_tag_it_starts_from() {
+    let env = env();
+    publish(&env, &CHANNELS);
+    let tag = header_text(&request(&env, "alice", None, Some("item-delta")).await, "etag").expect("tag");
+    let mut list = CHANNELS.to_vec();
+    list[0].2 = "Uno";
+    publish(&env, &list);
+    let several = format!("W/\"1-0\", {tag}");
+    let answer = request(&env, "alice", Some(&several), Some("item-delta")).await;
+    assert_eq!((answer.status(), header_text(&answer, "delta-base")), (StatusCode::IM_USED, Some(tag.clone())));
+    let refused = request(&env, "alice", Some(&tag), Some("item-delta;q=0")).await;
+    assert_eq!((refused.status(), header_text(&refused, "im")), (StatusCode::OK, None));
 }
 
 #[tokio::test]

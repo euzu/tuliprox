@@ -3207,6 +3207,10 @@ paths:
               description: Always `item-delta`.
               schema:
                 type: string
+            Delta-Base:
+              description: The tag of `If-None-Match` the changes start from.
+              schema:
+                type: string
           content:
             application/json:
               schema:

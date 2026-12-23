@@ -302,8 +302,9 @@ async fn the_304_answer_does_not_read_the_database() {
     // Broken content under the old stamps: only an answer built from the database would notice it.
     let metadata = std::fs::metadata(&env.live_db).expect("metadata");
     let length = usize::try_from(metadata.len()).expect("length");
-    std::fs::write(&env.live_db, vec![0xFF_u8; length]).expect("break db");
-    let file = std::fs::File::options().write(true).open(&env.live_db).expect("open db");
+    // Written over the old bytes: the first answer can still read the mapped file, and that must not shrink.
+    let mut file = std::fs::File::options().write(true).open(&env.live_db).expect("open db");
+    std::io::Write::write_all(&mut file, &vec![0xFF_u8; length]).expect("break db");
     file.set_modified(metadata.modified().expect("mtime")).expect("restore mtime");
     let second = call(&env, crate::model::XC_ACTION_GET_LIVE_STREAMS, "alice", "pass", None, Some(&etag), true).await;
     assert_eq!(second.status(), StatusCode::NOT_MODIFIED);

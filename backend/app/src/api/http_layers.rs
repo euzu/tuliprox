@@ -10,6 +10,7 @@ pub(crate) fn create_cors_layer<const N: usize>(methods: [axum::http::Method; N]
         .expose_headers([
             axum::http::header::ETAG,
             axum::http::HeaderName::from_static(super::endpoints::list_etag::HEADER_DELTA),
+            axum::http::HeaderName::from_static(super::endpoints::list_etag::HEADER_DELTA_BASE),
             axum::http::HeaderName::from_static(HEADER_TULIPROX_FALLBACK),
             axum::http::HeaderName::from_static(HEADER_TULIPROX_REJECTION),
             axum::http::HeaderName::from_static(HEADER_TULIPROX_STREAM_UID),

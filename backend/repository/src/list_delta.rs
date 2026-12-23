@@ -2,11 +2,11 @@
 
 use crate::{
     get_file_path_for_db_index,
-    list_state::{digest, Changes, Digest, Header, ListState, Published},
+    list_state::{digest, Changes, Digest, Header, ListState, Published, Revision},
     playlist_mem_cache::is_cluster_order_eligible,
     visit_xtream_cluster_entries, xtream_get_file_path, xtream_get_storage_path, xtream_item_json,
     xtream_playlist_iterator::XtreamItemFilter,
-    BPlusTreeQuery, XtreamPlaylistJsonIterator,
+    BPlusTreeQuery, SortedIndexIterator, XtreamPlaylistJsonIterator,
 };
 use futures::{Stream, StreamExt};
 use log::{error, warn};
@@ -44,7 +44,8 @@ pub enum ListDelta {
     /// The client has the current list.
     Unchanged { etag: String },
     /// Object with the changed items, the removed ids and, if it changed, the order.
-    Changes { etag: String, body: ListDeltaBody },
+    /// `base` is the tag of the client the changes start from.
+    Changes { etag: String, base: String, body: ListDeltaBody },
     /// The client has to load the list again.
     Full { etag: String, entries: XtreamPlaylistJsonIterator },
 }
@@ -62,10 +63,11 @@ struct Tag {
 }
 
 impl Tag {
-    fn new(header: &Header, scope: &blake3::Hash) -> Self {
-        let mut hasher = blake3::Hasher::new_keyed(&header.key);
+    fn new(key: &[u8; 32], revision: Revision, scope: &blake3::Hash) -> Self {
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(&revision.id);
         hasher.update(scope.as_bytes());
-        Self { time: header.updated_at, check: u128::from_be_bytes(digest(&hasher)) }
+        Self { time: revision.time, check: u128::from_be_bytes(digest(&hasher)) }
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -256,11 +258,16 @@ impl ListFiles {
         order_matters: bool,
         now_ms: u64,
     ) -> Result<Plan, TuliproxError> {
-        let database = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&self.database)
-            .map_err(|error| state_error(&self.database, &error))?
-            .snapshot_identity();
+        let query = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&self.database)
+            .map_err(|error| state_error(&self.database, &error))?;
+        let database = query.snapshot_identity();
+        // Without a usable index the list is delivered in the order of the ids.
+        let has_index = SortedIndexIterator::<u32, XtreamPlaylistItem, u32>::open(query, &self.index).is_ok();
+        let scope = &blake3::keyed_hash(scope.as_bytes(), &[u8::from(has_index)]);
         let known = Header::load(&self.state).ok().filter(|header| header.database == database);
-        if let Some(tag) = known.map(|header| Tag::new(&header, scope)).filter(|tag| tags.contains(tag)) {
+        if let Some(tag) =
+            known.map(|header| Tag::new(&header.key, header.revision, scope)).filter(|tag| tags.contains(tag))
+        {
             return Ok(Plan { tag, action: Action::Unchanged });
         }
 
@@ -286,18 +293,16 @@ impl ListFiles {
             }
         };
 
-        let current = Tag::new(&state.header, scope);
-        let known = tags.iter().find(|tag| tag.check == current.check);
-        let action = match known.and_then(|tag| state.changes_since(tag.time)) {
-            Some(changes) if known.is_some_and(|tag| tag.time == current.time) => {
-                debug_assert!(changes.changed.is_empty() && changes.removed.is_empty());
-                Action::Unchanged
-            }
-            Some(changes)
+        let tag_of = |revision| Tag::new(&state.header.key, revision, scope);
+        let current = tag_of(state.header.revision);
+        let known = tags.iter().find(|tag| state.revision_at(tag.time).map(tag_of) == Some(**tag));
+        let action = match known.and_then(|tag| Some((*tag, state.changes_since(tag.time)?))) {
+            Some((base, _)) if base == current => Action::Unchanged,
+            Some((base, changes))
                 if !(order_matters && changes.has_new_order)
                     && (changes.changed.len() + changes.removed.len()) * 3 <= state.len() =>
             {
-                Action::Changes(changes)
+                Action::Changes { base, changes }
             }
             _ => Action::Full,
         };
@@ -350,7 +355,7 @@ struct Plan {
 
 enum Action {
     Unchanged,
-    Changes(Changes),
+    Changes { base: Tag, changes: Changes },
     Full,
 }
 
@@ -449,8 +454,6 @@ async fn try_list_delta(
             if !files.database.exists() {
                 return Ok(None);
             }
-            // Without the index the list is delivered in the order of the ids.
-            let scope = blake3::keyed_hash(scope.as_bytes(), &[u8::from(files.index.exists())]);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
             let now = u64::try_from(now).unwrap_or(u64::MAX);
             files.plan(&scope, &tags, order_matters, now).map(|plan| Some((plan, database_lock)))
@@ -470,7 +473,7 @@ async fn try_list_delta(
                 XtreamPlaylistJsonIterator::from_disk(app_config, target, filter, options, database_lock).await?;
             ListDelta::Full { etag, entries }
         }
-        Action::Changes(changes) => {
+        Action::Changes { base, changes } => {
             let (sender, receiver) = mpsc::channel(256);
             task::spawn_blocking(move || {
                 let _database_lock = database_lock;
@@ -478,7 +481,7 @@ async fn try_list_delta(
                     let _ = sender.blocking_send(Err(error));
                 }
             });
-            ListDelta::Changes { etag, body: changes_body(receiver, options) }
+            ListDelta::Changes { etag, base: base.to_string(), body: changes_body(receiver, options) }
         }
     }))
 }

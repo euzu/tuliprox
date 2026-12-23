@@ -87,12 +87,14 @@ Cache-Control: private, no-cache
 
 ### Something changed
 
-The request is the same.
+The request is the same. `Delta-Base` repeats the tag the changes start from. It only matters for a client that sends
+several tags.
 
 ```http
 HTTP/1.1 226 IM Used
 Content-Type: application/json
 IM: item-delta
+Delta-Base: W/"1766443200123-9f3a61c2"
 ETag: W/"1766529600456-9f3a61c2"
 Cache-Control: private, no-store
 
@@ -209,7 +211,7 @@ function sync(list):
 
 ## Clients in a browser
 
-The server allows the request headers `If-None-Match` and `A-IM` and exposes `ETag` and `IM` to scripts of other
+The server allows the request headers `If-None-Match` and `A-IM` and exposes `ETag`, `IM` and `Delta-Base` to scripts of other
 origins, as far as cross origin requests are allowed at all. Use `fetch(url, { cache: "no-store" })`.
 
 ## Test your client

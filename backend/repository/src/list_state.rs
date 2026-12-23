@@ -12,14 +12,13 @@ use std::{
 
 const MAGIC: [u8; 4] = *b"TPLS";
 const VERSION: u32 = 1;
-const HEADER_LEN: usize = 180;
+const HEADER_LEN: usize = 196;
 const ROW_LEN: usize = 29;
 /// Removed items are remembered this long. A client that was away longer loads the full list.
 const REMOVAL_MEMORY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-/// A clock that was set back further than this starts a new state.
-const CLOCK_TOLERANCE_MS: u64 = 60 * 1000;
-/// Number of times that are remembered as given out.
-const MAX_TIMES: usize = 4096;
+const REVISION_LEN: usize = 24;
+/// Number of revisions that are remembered as given out.
+const MAX_REVISIONS: usize = 4096;
 
 pub(crate) type Digest = [u8; 16];
 /// Database id and generation. Every commit to the playlist database changes it.
@@ -39,19 +38,42 @@ struct Row {
     is_removed: bool,
 }
 
+/// One state that was given out to clients.
+///
+/// The time alone is not enough: after a backup came back, the same time can be reached again with another content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Revision {
+    /// Time of the change in milliseconds. It always rises, also when the clock is set back.
+    pub time: u64,
+    pub id: [u8; 16],
+}
+
+impl Revision {
+    fn new(time: u64) -> Self { Self { time, id: *uuid::Uuid::new_v4().as_bytes() } }
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&self.time.to_le_bytes());
+        bytes.extend_from_slice(&self.id);
+    }
+
+    fn read(bytes: &mut &[u8]) -> io::Result<Self> {
+        Ok(Self { time: u64::from_le_bytes(take(bytes)?), id: take(bytes)? })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
     /// Key of the tags. A new state gets a new one, which makes all tags given out before unknown.
     pub key: [u8; 32],
-    /// Time of the last change in milliseconds. It always rises, also when the clock is set back a little.
-    pub updated_at: u64,
+    /// The last change.
+    pub revision: Revision,
     /// Changes before this time are incomplete, because older removals were dropped.
     usable_from: u64,
     order_updated_at: u64,
     order: Digest,
     pub database: DatabaseIdentity,
     rows: u64,
-    times: u64,
+    revisions: u64,
     body_checksum: [u8; 32],
 }
 
@@ -59,8 +81,8 @@ pub(crate) struct Header {
 pub(crate) struct ListState {
     pub header: Header,
     rows: Vec<Row>,
-    /// Every time this state had, oldest first. After a backup came back, clients hold times it never had.
-    times: Vec<u64>,
+    /// Every revision this state had, oldest first. After a backup came back, clients hold some it never had.
+    revisions: Vec<Revision>,
 }
 
 /// What happened to a list since the time in a tag.
@@ -101,14 +123,14 @@ impl Header {
         bytes.extend_from_slice(&MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&self.key);
-        bytes.extend_from_slice(&self.updated_at.to_le_bytes());
+        self.revision.write(&mut bytes);
         bytes.extend_from_slice(&self.usable_from.to_le_bytes());
         bytes.extend_from_slice(&self.order_updated_at.to_le_bytes());
         bytes.extend_from_slice(&self.order);
         bytes.extend_from_slice(&self.database.0);
         bytes.extend_from_slice(&self.database.1.to_le_bytes());
         bytes.extend_from_slice(&self.rows.to_le_bytes());
-        bytes.extend_from_slice(&self.times.to_le_bytes());
+        bytes.extend_from_slice(&self.revisions.to_le_bytes());
         bytes.extend_from_slice(&self.body_checksum);
         let checksum = blake3::hash(&bytes);
         bytes.extend_from_slice(&checksum.as_bytes()[..28]);
@@ -122,13 +144,13 @@ impl Header {
         }
         let header = Self {
             key: take(&mut rest)?,
-            updated_at: u64::from_le_bytes(take(&mut rest)?),
+            revision: Revision::read(&mut rest)?,
             usable_from: u64::from_le_bytes(take(&mut rest)?),
             order_updated_at: u64::from_le_bytes(take(&mut rest)?),
             order: take(&mut rest)?,
             database: (take(&mut rest)?, u64::from_le_bytes(take(&mut rest)?)),
             rows: u64::from_le_bytes(take(&mut rest)?),
-            times: u64::from_le_bytes(take(&mut rest)?),
+            revisions: u64::from_le_bytes(take(&mut rest)?),
             body_checksum: take(&mut rest)?,
         };
         let covered = bytes.len() - rest.len();
@@ -152,14 +174,19 @@ impl ListState {
         let (header, body) = bytes.split_at_checked(HEADER_LEN).ok_or_else(|| invalid("list state ends early"))?;
         let header = Header::from_bytes(header)?;
         let rows_len = header.rows.saturating_mul(ROW_LEN as u64);
-        if body.len() as u64 != rows_len.saturating_add(header.times.saturating_mul(8))
+        if body.len() as u64 != rows_len.saturating_add(header.revisions.saturating_mul(REVISION_LEN as u64))
             || *blake3::hash(body).as_bytes() != header.body_checksum
         {
             return Err(invalid("list state rows are damaged"));
         }
         let rows_len = usize::try_from(rows_len).map_err(|_| invalid("list state is too big"))?;
-        let (rows, times) = body.split_at(rows_len);
-        let times = times.as_chunks::<8>().0.iter().map(|time| u64::from_le_bytes(*time)).collect();
+        let (rows, revisions) = body.split_at(rows_len);
+        let revisions = revisions
+            .as_chunks::<REVISION_LEN>()
+            .0
+            .iter()
+            .map(|revision| Revision::read(&mut revision.as_slice()))
+            .collect::<io::Result<_>>()?;
         let rows = rows
             .as_chunks::<ROW_LEN>()
             .0
@@ -174,23 +201,23 @@ impl ListState {
                 })
             })
             .collect::<io::Result<_>>()?;
-        Ok(Self { header, rows, times })
+        Ok(Self { header, rows, revisions })
     }
 
     /// Replaces the file as a whole. The key in it protects the password in the tags, so only the owner reads it.
     pub fn store(&mut self, path: &Path) -> io::Result<()> {
-        let mut body = Vec::with_capacity(self.rows.len() * ROW_LEN + self.times.len() * 8);
+        let mut body = Vec::with_capacity(self.rows.len() * ROW_LEN + self.revisions.len() * REVISION_LEN);
         for row in &self.rows {
             body.extend_from_slice(&row.id.to_le_bytes());
             body.extend_from_slice(&row.digest);
             body.extend_from_slice(&row.updated_at.to_le_bytes());
             body.push(u8::from(row.is_removed));
         }
-        for time in &self.times {
-            body.extend_from_slice(&time.to_le_bytes());
+        for revision in &self.revisions {
+            revision.write(&mut body);
         }
         self.header.rows = self.rows.len() as u64;
-        self.header.times = self.times.len() as u64;
+        self.header.revisions = self.revisions.len() as u64;
         self.header.body_checksum = *blake3::hash(&body).as_bytes();
         let directory = path.parent().ok_or_else(|| invalid("list state has no directory"))?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
@@ -205,30 +232,28 @@ impl ListState {
     pub fn advance(previous: Option<Self>, published: Published, now_ms: u64) -> Self {
         let Published { mut items, order, database } = published;
         items.sort_unstable_by_key(|(id, _)| *id);
-        // Without a clock that goes on, times are only counted up. After a backup came back they would repeat, and
-        // a client could hold the same time with another content.
-        let previous = previous.filter(|state| state.header.updated_at <= now_ms.saturating_add(CLOCK_TOLERANCE_MS));
         let Some(previous) = previous else {
+            let revision = Revision::new(now_ms);
             let rows = items
                 .into_iter()
                 .map(|(id, digest)| Row { id, digest, updated_at: now_ms, is_removed: false })
                 .collect();
             let header = Header {
                 key: new_key(),
-                updated_at: now_ms,
+                revision,
                 usable_from: now_ms,
                 order_updated_at: now_ms,
                 order,
                 database,
                 rows: 0,
-                times: 0,
+                revisions: 0,
                 body_checksum: [0; 32],
             };
-            return Self { header, rows, times: vec![now_ms] };
+            return Self { header, rows, revisions: vec![revision] };
         };
 
-        let Self { mut header, rows: old, mut times } = previous;
-        let time = now_ms.max(header.updated_at.saturating_add(1));
+        let Self { mut header, rows: old, mut revisions } = previous;
+        let time = now_ms.max(header.revision.time.saturating_add(1));
         let mut has_changed = false;
         let mut rows = Vec::with_capacity(items.len().max(old.len()));
         let mut old = old.into_iter().peekable();
@@ -258,12 +283,12 @@ impl ListState {
             has_changed = true;
         }
         if has_changed {
-            header.updated_at = time;
-            times.push(time);
-            times.drain(..times.len().saturating_sub(MAX_TIMES));
+            header.revision = Revision::new(time);
+            revisions.push(header.revision);
+            revisions.drain(..revisions.len().saturating_sub(MAX_REVISIONS));
         }
         header.database = database;
-        let mut state = Self { header, rows, times };
+        let mut state = Self { header, rows, revisions };
         state.forget_old_removals(now_ms);
         state
     }
@@ -283,9 +308,15 @@ impl ListState {
 
     pub fn len(&self) -> usize { self.rows.iter().filter(|row| !row.is_removed).count() }
 
+    /// The revision of this time, when the state had one.
+    pub fn revision_at(&self, time: u64) -> Option<Revision> {
+        let position = self.revisions.binary_search_by_key(&time, |revision| revision.time).ok()?;
+        self.revisions.get(position).copied()
+    }
+
     /// Everything after `time`, or `None` when the state does not reach back that far or never had this time.
     pub fn changes_since(&self, time: u64) -> Option<Changes> {
-        if time < self.header.usable_from || self.times.binary_search(&time).is_err() {
+        if time < self.header.usable_from || self.revision_at(time).is_none() {
             return None;
         }
         let ids = |is_removed: bool| {
@@ -341,7 +372,7 @@ mod tests {
         let mut same = published(&[(1, 1)]);
         same.database.1 = 99;
         let next = ListState::advance(Some(state.clone()), same, 5_000);
-        assert_eq!((next.header.updated_at, next.header.key), (1_000, state.header.key));
+        assert_eq!((next.header.revision.time, next.header.key), (1_000, state.header.key));
         assert_eq!(next.header.database.1, 99);
     }
 
@@ -358,18 +389,18 @@ mod tests {
     fn a_clock_set_back_does_not_hide_a_change() {
         let state = first(&[(1, 1)]);
         let state = ListState::advance(Some(state), published(&[(1, 2)]), 10);
-        assert_eq!(state.header.updated_at, 1_001);
+        assert_eq!(state.header.revision.time, 1_001);
         assert_eq!(state.changes_since(1_000).expect("known time").changed, vec![1]);
     }
 
     #[test]
-    fn a_clock_set_far_back_starts_over_with_a_new_key() {
-        let ahead = ListState::advance(None, published(&[(1, 1)]), 1_001 + CLOCK_TOLERANCE_MS);
-        let next = ListState::advance(Some(ahead.clone()), published(&[(1, 2)]), 1_000);
-        assert_ne!(next.header.key, ahead.header.key);
-        assert_eq!((next.header.updated_at, next.times.as_slice()), (1_000, [1_000].as_slice()));
-        let near = ListState::advance(Some(ahead.clone()), published(&[(1, 2)]), 1_001);
-        assert_eq!(near.header.key, ahead.header.key);
+    fn a_restored_backup_never_repeats_a_revision() {
+        let backup = first(&[(1, 1), (2, 1)]);
+        let lost = ListState::advance(Some(backup.clone()), published(&[(1, 2), (2, 1)]), 1_000);
+        let restored = ListState::advance(Some(backup.clone()), published(&[(1, 1), (2, 2)]), 1_000);
+        assert_eq!((lost.header.revision.time, restored.header.revision.time), (1_001, 1_001));
+        assert_ne!(lost.header.revision.id, restored.header.revision.id);
+        assert_eq!(restored.revision_at(1_000), Some(backup.header.revision));
     }
 
     #[test]
@@ -407,10 +438,10 @@ mod tests {
     #[test]
     fn only_the_newest_times_are_remembered() {
         let mut state = first(&[(1, 0)]);
-        for run in 1..=MAX_TIMES as u64 {
+        for run in 1..=MAX_REVISIONS as u64 {
             state = ListState::advance(Some(state), published(&[(1, u8::from(run % 2 == 1))]), 1_000 + run);
         }
-        assert_eq!(state.times.len(), MAX_TIMES);
+        assert_eq!(state.revisions.len(), MAX_REVISIONS);
         assert_eq!(state.changes_since(1_000), None);
         assert!(state.changes_since(1_001).is_some());
     }
@@ -430,7 +461,7 @@ mod tests {
         }
 
         let intact = std::fs::read(&path)?;
-        assert_eq!(intact.len(), HEADER_LEN + 3 * ROW_LEN + 2 * 8);
+        assert_eq!(intact.len(), HEADER_LEN + 3 * ROW_LEN + 2 * REVISION_LEN);
         for position in 0..intact.len() {
             let mut damaged = intact.clone();
             damaged[position] ^= 1;
@@ -456,7 +487,7 @@ mod tests {
             let mut list: BTreeMap<u32, u8> = (1..=20).map(|id| (id, 0)).collect();
             let entries = |list: &BTreeMap<u32, u8>| list.iter().map(|(id, value)| (*id, *value)).collect::<Vec<_>>();
             let mut state = first(&entries(&list));
-            let (mut client, mut time) = (list.clone(), state.header.updated_at);
+            let (mut client, mut time) = (list.clone(), state.header.revision.time);
             for run in 0..12 {
                 for _ in 0..random(6) {
                     let id = u32::try_from(random(30)).expect("small") + 1;
@@ -480,7 +511,7 @@ mod tests {
                 } else {
                     client.clone_from(&list);
                 }
-                time = state.header.updated_at;
+                time = state.header.revision.time;
                 assert_eq!(client, list);
             }
         }

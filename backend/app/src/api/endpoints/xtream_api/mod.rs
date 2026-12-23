@@ -3061,9 +3061,9 @@ async fn xtream_delta_response(
     let answer = tuliprox_repository::xtream_list_delta(cluster, &app_state.app_config, target, user, Some(tags));
     Some(match answer.await? {
         ListDelta::Unchanged { etag } => list_etag::not_modified_response(&etag, Some("application/json"), None),
-        ListDelta::Changes { etag, body } => {
+        ListDelta::Changes { etag, base, body } => {
             let body = coalesce_byte_stream(body.map(|part| part.map(Bytes::from).map_err(|error| error.to_string())));
-            list_etag::delta_response(&etag, axum::body::Body::from_stream(body))
+            list_etag::delta_response(&etag, &base, axum::body::Body::from_stream(body))
         }
         ListDelta::Full { etag, entries } => {
             let mut response = xtream_json_entries_response(xtream_create_content_stream(entries));
