@@ -105,7 +105,15 @@ pub struct ToastrState {
 impl ToastrState {
     pub fn new() -> Self { Self::default() }
 
-    pub fn add_toast(&mut self, toast: Toast) { self.toasts.push(toast); }
+    /// Shows `toast`. The same message takes the place of the one that is still visible, whose id is returned.
+    pub fn add_toast(&mut self, toast: Toast) -> Option<u32> {
+        let same = |shown: &&mut Toast| shown.message == toast.message && shown.toast_type == toast.toast_type;
+        if let Some(shown) = self.toasts.iter_mut().find(same) {
+            return Some(std::mem::replace(shown, toast).id);
+        }
+        self.toasts.push(toast);
+        None
+    }
 
     pub fn remove_toast(&mut self, id: u32) { self.toasts.retain(|t| t.id != id); }
 }
@@ -149,7 +157,10 @@ impl ToastrService {
             close_mode: options.close_mode,
         };
         let toast_id = toast.id;
-        state.add_toast(toast);
+        if let Some(replaced) = state.add_toast(toast) {
+            // The new one starts with its full time.
+            self.timers.borrow_mut().remove(&replaced);
+        }
 
         if let Some(subscriber) = self.subscriber.borrow().as_ref() {
             subscriber(state.toasts.clone());
@@ -272,6 +283,22 @@ impl ToastrService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_message_replaces_the_visible_one() {
+        let toast = |id: u32, message: &str, toast_type: ToastType| Toast {
+            id,
+            message: message.to_string(),
+            toast_type,
+            close_mode: ToastCloseMode::Auto(1),
+        };
+        let mut state = ToastrState::new();
+        assert_eq!(state.add_toast(toast(1, "changed", ToastType::Warning)), None);
+        assert_eq!(state.add_toast(toast(2, "saved", ToastType::Success)), None);
+        assert_eq!(state.add_toast(toast(3, "changed", ToastType::Warning)), Some(1));
+        assert_eq!(state.add_toast(toast(4, "changed", ToastType::Error)), None, "another kind is another message");
+        assert_eq!(state.toasts.iter().map(|toast| toast.id).collect::<Vec<_>>(), [3, 2, 4]);
+    }
 
     #[test]
     fn bucket_allows_the_burst_then_refills_over_time() {

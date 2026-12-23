@@ -2,7 +2,7 @@ use crate::{
     app::components::IconButton,
     hooks::use_service_context,
     i18n::use_translation,
-    services::{Toast, ToastCloseMode, ToastType},
+    services::{Toast, ToastType},
 };
 use yew::prelude::*;
 use yew_hooks::{use_clipboard, use_mount};
@@ -39,7 +39,6 @@ pub fn ToastrView() -> Html {
         html! {
             <div class="tp__toastr__container" role="presentation">
                 {
-                    // Render each toast and show an "X" icon button when close mode is Manual
                     for toasts.iter().cloned().map({
                         let service_ctx = service_ctx.clone();
                         let translate = translate.clone();
@@ -53,27 +52,18 @@ pub fn ToastrView() -> Html {
                                 ToastType::Error => "error",
                             };
 
-                            // Create close button only for Manual close mode
-                            let close_btn = if matches!(toast.close_mode, ToastCloseMode::Manual) {
-                                let on_close = {
-                                    let service_ctx = service_ctx.clone();
-                                    let id = toast.id;
-                                    // IconButton emits (name, MouseEvent); we only need to know it was clicked
-                                    Callback::from(move |(_name, _e)| {
-                                        service_ctx.toastr.dismiss(id);
-                                    })
-                                };
-
-                                html! {
-                                    <IconButton
-                                        name={"toastr-close"}
-                                        icon={"Close"}
-                                        aria_label={translate.t("LABEL.CLOSE")}
-                                        onclick={on_close}
-                                    />
-                                }
-                            } else {
-                                html! {}
+                            let on_close = {
+                                let service_ctx = service_ctx.clone();
+                                let id = toast.id;
+                                Callback::from(move |(_name, _e)| service_ctx.toastr.dismiss(id))
+                            };
+                            let close_btn = html! {
+                                <IconButton
+                                    name={"toastr-close"}
+                                    icon={"Close"}
+                                    aria_label={translate.t("LABEL.CLOSE")}
+                                    onclick={on_close}
+                                />
                             };
 
                             let copy_btn = if matches!(toast.toast_type, ToastType::Error) && *clipboard.is_supported {
