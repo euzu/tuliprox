@@ -160,11 +160,13 @@ pub fn clear_unpinned(input: &str) -> Result<usize, String> {
 /// Drops every non-pinned entry (matches and failures) of every input, leaving
 /// user corrections. A batch that loaded its cache before this call loses its
 /// unpinned entries when it saves.
-pub fn clear_all_unpinned() -> Result<usize, String> {
+pub fn clear_all_unpinned() -> Result<usize, String> { clear_unpinned_of(&inputs()) }
+
+fn clear_unpinned_of(inputs: &[String]) -> Result<usize, String> {
     advance_epoch()?;
     let mut cleared = 0usize;
-    for input in inputs() {
-        cleared += clear_unpinned(&input)?;
+    for input in inputs {
+        cleared += clear_unpinned(input)?;
     }
     Ok(cleared)
 }
@@ -193,8 +195,8 @@ pub fn invalidate_on_feed_terms_change(fingerprint: &str) -> Result<bool, String
         return Ok(false);
     }
     // An unreadable list of inputs must not pass for an empty one: their caches would keep the old terms.
-    chunk::load::<Vec<String>>(INPUTS_KEY)?;
-    clear_all_unpinned()?;
+    let inputs = chunk::load::<Vec<String>>(INPUTS_KEY)?.unwrap_or_default();
+    clear_unpinned_of(&inputs)?;
     chunk::store(FEED_TERMS_KEY, &fingerprint.to_string())?;
     Ok(true)
 }

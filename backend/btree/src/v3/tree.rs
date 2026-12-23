@@ -8,8 +8,9 @@ use super::{
     page::{encode_free_page, encode_overflow_page, overflow_payload, PageValidation, SlottedPage},
     wal::{
         commit_ordered_page_refs_under_existing_lock, invalidate_sorted_index, recover_pending,
-        recover_pending_under_existing_lock, recovery_required, sync_parent_directory, wal_path, wal_temporary_path,
-        with_exclusive_sidecar, ExclusiveSidecarGuard, SharedSidecarGuard, WalOperationError, WalOutcome,
+        recover_pending_under_existing_lock, recovery_error, recovery_required, sync_parent_directory, wal_path,
+        wal_temporary_path, with_exclusive_sidecar, ExclusiveSidecarGuard, SharedSidecarGuard, WalOperationError,
+        WalOutcome,
     },
     BPlusTreeMetadata,
 };
