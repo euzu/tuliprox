@@ -82,20 +82,22 @@ pub struct ApiUserContext {
     pub fingerprint: crate::Fingerprint,
 }
 
-/// Checks only network access (no permission check). Used by stream endpoints
-/// where permission check must happen later with full stream info for `admission_failure_response`.
+/// Checks only network access (no permission check) and returns the user
+/// for this request, with the proxy mode for the client address applied.
+/// Used by stream endpoints where permission check must happen later with
+/// full stream info for `admission_failure_response`.
 pub fn check_network_access_only(
     user: &Arc<tuliprox_core::model::ProxyUserCredentials>,
     fingerprint: &crate::Fingerprint,
     app_config: &Arc<AppConfig>,
     geoip: &Arc<ArcSwapOption<GeoIp>>,
-) -> Result<(), ApiUserAuthError> {
+) -> Result<Arc<tuliprox_core::model::ProxyUserCredentials>, ApiUserAuthError> {
     let geoip_unavailable_policy = app_config.get_geoip_unavailable_policy();
     match evaluate_network_access(user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
-        NetworkAccessDecision::Allowed => Ok(()),
+        NetworkAccessDecision::Allowed => Ok(user.with_effective_proxy(&fingerprint.client_ip)),
         NetworkAccessDecision::AllowedGeoIpUnavailable => {
             log_network_access_allowed_geoip_unavailable(&user.username, &fingerprint.client_ip);
-            Ok(())
+            Ok(user.with_effective_proxy(&fingerprint.client_ip))
         }
         NetworkAccessDecision::Denied(reason) => {
             log_network_access_denied(&user.username, &fingerprint.client_ip, reason.as_str());
@@ -111,16 +113,18 @@ pub fn try_check_network_access_only(
     fingerprint: &crate::Fingerprint,
     app_config: &Arc<AppConfig>,
     geoip: &Arc<ArcSwapOption<GeoIp>>,
-) -> Result<(), ApiUserAuthError> {
+) -> Result<Arc<tuliprox_core::model::ProxyUserCredentials>, ApiUserAuthError> {
     let geoip_unavailable_policy = app_config.get_geoip_unavailable_policy();
     match evaluate_network_access(user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
-        NetworkAccessDecision::Allowed | NetworkAccessDecision::AllowedGeoIpUnavailable => Ok(()),
+        NetworkAccessDecision::Allowed | NetworkAccessDecision::AllowedGeoIpUnavailable => {
+            Ok(user.with_effective_proxy(&fingerprint.client_ip))
+        }
         NetworkAccessDecision::Denied(reason) => Err(ApiUserAuthError::NetworkDenied(reason)),
     }
 }
 
 pub fn resolve_api_user_context(
-    user: Arc<tuliprox_core::model::ProxyUserCredentials>,
+    user: &Arc<tuliprox_core::model::ProxyUserCredentials>,
     target: Arc<tuliprox_core::model::ConfigTarget>,
     fingerprint: crate::Fingerprint,
     app_config: &Arc<AppConfig>,
@@ -134,10 +138,14 @@ pub fn resolve_api_user_context(
 
     // Network access check with policy
     let geoip_unavailable_policy = app_config.get_geoip_unavailable_policy();
-    match evaluate_network_access(&user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
-        NetworkAccessDecision::Allowed => Ok(ApiUserContext { user, target, fingerprint }),
+    match evaluate_network_access(user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
+        NetworkAccessDecision::Allowed => {
+            let user = user.with_effective_proxy(&fingerprint.client_ip);
+            Ok(ApiUserContext { user, target, fingerprint })
+        }
         NetworkAccessDecision::AllowedGeoIpUnavailable => {
             log_network_access_allowed_geoip_unavailable(&user.username, &fingerprint.client_ip);
+            let user = user.with_effective_proxy(&fingerprint.client_ip);
             Ok(ApiUserContext { user, target, fingerprint })
         }
         NetworkAccessDecision::Denied(reason) => {
@@ -154,7 +162,7 @@ pub fn check_permission_and_network_access_only(
     fingerprint: &crate::Fingerprint,
     app_config: &Arc<AppConfig>,
     geoip: &Arc<ArcSwapOption<GeoIp>>,
-) -> Result<(), ApiUserAuthError> {
+) -> Result<Arc<tuliprox_core::model::ProxyUserCredentials>, ApiUserAuthError> {
     // Permission check
     if let Some(reason) = user.permission_denied_reason(app_config) {
         debug!("User access denied for {}: {:?}", sanitize_sensitive_info(&user.username), reason);
@@ -164,10 +172,10 @@ pub fn check_permission_and_network_access_only(
     // Network access check
     let geoip_unavailable_policy = app_config.get_geoip_unavailable_policy();
     match evaluate_network_access(user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
-        NetworkAccessDecision::Allowed => Ok(()),
+        NetworkAccessDecision::Allowed => Ok(user.with_effective_proxy(&fingerprint.client_ip)),
         NetworkAccessDecision::AllowedGeoIpUnavailable => {
             log_network_access_allowed_geoip_unavailable(&user.username, &fingerprint.client_ip);
-            Ok(())
+            Ok(user.with_effective_proxy(&fingerprint.client_ip))
         }
         NetworkAccessDecision::Denied(reason) => {
             log_network_access_denied(&user.username, &fingerprint.client_ip, reason.as_str());

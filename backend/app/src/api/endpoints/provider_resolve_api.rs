@@ -189,9 +189,10 @@ async fn provider_resolve(
     if target.id != decoded.target_id {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
-    if let Err(err) = app_state.check_network_access(&user, &fingerprint) {
-        return err.into_player_response(app_state.app_config.get_auth_error_status());
-    }
+    let user = match app_state.check_network_access(&user, &fingerprint) {
+        Ok(user) => user,
+        Err(err) => return err.into_player_response(app_state.app_config.get_auth_error_status()),
+    };
     if user.permission_denied(&app_state.app_config) || !user.allows_cluster(decoded.cluster) {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }

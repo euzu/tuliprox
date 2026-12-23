@@ -134,6 +134,8 @@ pub(crate) struct ListFingerprint<'a> {
     pub category_id: Option<u32>,
     pub content_type: &'a str,
     pub output: &'a str,
+    /// The effective proxy mode of the request user; the list URLs depend on it.
+    pub proxy: &'a str,
     /// Generation of the sampled container extensions, `0` for a list that does not use them.
     pub sampled_extensions: u64,
 }
@@ -176,6 +178,7 @@ async fn fingerprint_at(
     hasher.update(&ctx.sampled_extensions.to_be_bytes());
     feed_str(&mut hasher, ctx.content_type);
     feed_str(&mut hasher, ctx.output);
+    feed_str(&mut hasher, ctx.proxy);
 
     let mut primary_seen = false;
     for path in files {
@@ -377,6 +380,7 @@ mod tests {
             category_id: None,
             content_type: "",
             output: "",
+            proxy: "redirect",
             sampled_extensions: 0,
         }
     }
@@ -420,6 +424,12 @@ mod tests {
         assert_ne!(first, lowest);
         let sampled = ListFingerprint { sampled_extensions: 1, ..test_fingerprint() };
         assert_ne!(first, fingerprint_at(0, &sampled, &files, &database, later).await.expect("tag"));
+        let proxied = ListFingerprint { proxy: "reverse", ..test_fingerprint() };
+        assert_ne!(
+            first,
+            fingerprint_at(0, &proxied, &files, &database, later).await.expect("tag"),
+            "the proxy mode is part of the tag"
+        );
 
         // Changed less than the recent window ago: no tag.
         let recent = fingerprint_at(0, &ctx, &files, &database, modified + Duration::from_secs(1)).await;

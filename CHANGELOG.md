@@ -15,6 +15,9 @@
   Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
   small texts are easier to read. Fixed on the way: the GitHub icon was invisible in bright
   themes, and a few places used colours that no theme defined.
+- **Proxy mode by client network.** With `proxy_by_network` a user gets another proxy mode depending on where the
+  player is: the first rule whose networks contain the client address wins. Players at home can get redirects, while
+  players outside get their streams through the server.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

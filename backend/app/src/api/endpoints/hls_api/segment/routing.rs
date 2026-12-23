@@ -352,9 +352,10 @@ pub(in crate::api::endpoints::hls_api) async fn hls_api_stream_resolved(
     is_head: bool,
 ) -> axum::response::Response {
     // Network access check only - permission check is done later with full stream info
-    if let Err(e) = app_state.check_network_access(&user, &fingerprint) {
-        return e.into_player_response(app_state.app_config.get_auth_error_status());
-    }
+    let user = match app_state.check_network_access(&user, &fingerprint) {
+        Ok(user) => user,
+        Err(e) => return e.into_player_response(app_state.app_config.get_auth_error_status()),
+    };
     let target_name = &target.name;
     let virtual_id = stream_id;
     let input = try_option_bad_request!(

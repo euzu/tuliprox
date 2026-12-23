@@ -376,9 +376,10 @@ async fn xtream_player_api_stream_with_query(
         Some((user, target)) => (user, target),
     };
     // Network access check only - permission check is done later with full stream info
-    if let Err(e) = app_state.check_network_access(&user, fingerprint) {
-        return e.into_player_response(auth_status);
-    }
+    let user = match app_state.check_network_access(&user, fingerprint) {
+        Ok(user) => user,
+        Err(e) => return e.into_player_response(auth_status),
+    };
 
     let _guard = app_state.app_config.file_locks.write_lock_str(&user.username).await;
     let mut stream_req = stream_req;
@@ -1851,9 +1852,10 @@ async fn xtream_player_api_resource(
     else {
         return auth_status.into_response();
     };
-    if let Err(e) = app_state.check_permission_and_network_access(&user, fingerprint) {
-        return e.into_player_response(auth_status);
-    }
+    let user = match app_state.check_permission_and_network_access(&user, fingerprint) {
+        Ok(user) => user,
+        Err(e) => return e.into_player_response(auth_status),
+    };
     let target_name = &target.name;
     if !target.has_output(TargetType::Xtream) {
         debug!("Target has no xtream output {target_name}");
@@ -2379,7 +2381,9 @@ async fn category_list_etag(
     if check_streams {
         files.extend(list_etag::database_files(&xtream_get_file_path(&storage, cluster)));
     }
+    let proxy = user.proxy.to_string();
     let ctx = list_etag::ListFingerprint {
+        proxy: &proxy,
         endpoint: "xtream-categories",
         action,
         target: &target.name,
@@ -2823,9 +2827,10 @@ async fn xtream_player_api_inner(
     let Some((user, target)) = get_user_target(&api_req, app_state) else {
         return auth_status.into_response();
     };
-    if let Err(e) = app_state.check_network_access(&user, fingerprint) {
-        return e.into_player_response(auth_status);
-    }
+    let user = match app_state.check_network_access(&user, fingerprint) {
+        Ok(user) => user,
+        Err(e) => return e.into_player_response(auth_status),
+    };
     if !target.has_output(TargetType::Xtream) {
         return account_info_response(&user, &target, app_state).await;
     }
@@ -2998,7 +3003,9 @@ async fn xtream_player_api_inner(
                             TargetType::Xtream,
                             cluster,
                         ));
+                        let proxy = user.proxy.to_string();
                         let ctx = list_etag::ListFingerprint {
+                            proxy: &proxy,
                             endpoint: "xtream-streams",
                             action,
                             target: &target.name,

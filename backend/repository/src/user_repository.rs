@@ -13,7 +13,9 @@ use std::{
 };
 use tokio::task;
 use tuliprox_core::{
-    model::{AppConfig, Config, NetworkAccess, PlaylistXtreamCategory, ProxyUserCredentials, TargetUser},
+    model::{
+        AppConfig, Config, NetworkAccess, PlaylistXtreamCategory, ProxyByNetwork, ProxyUserCredentials, TargetUser,
+    },
     utils,
     utils::write_json_atomic,
 };
@@ -62,6 +64,9 @@ pub(crate) struct StoredProxyUserCredentials {
     // Appended last as well; older rows decode as false.
     #[serde(default)]
     pub exp_date_from_inputs: bool,
+    // Appended last as well; older rows decode as None.
+    #[serde(default)]
+    pub proxy_by_network: Option<Vec<shared::model::ProxyByNetworkDto>>,
 }
 
 /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
@@ -102,7 +107,8 @@ impl StoredProxyUserCredentials {
             username: proxy.username.clone(),
             password: proxy.password.clone(),
             token: proxy.token.clone(),
-            proxy: proxy.proxy,
+            // Persist the configured proxy, never a per-request effective one.
+            proxy: proxy.raw_proxy.unwrap_or(proxy.proxy),
             server: proxy.server.clone(),
             epg_timeshift: proxy.epg_timeshift.clone(),
             epg_request_timeshift: proxy.epg_request_timeshift.clone(),
@@ -124,6 +130,11 @@ impl StoredProxyUserCredentials {
             subsonic_password: normalize_subsonic_password(proxy.subsonic_password.as_ref()),
             music_id: normalize_music_id(proxy.music_id.as_ref()),
             exp_date_from_inputs: proxy.exp_date_from_inputs,
+            proxy_by_network: if proxy.proxy_by_network.is_empty() {
+                None
+            } else {
+                Some(proxy.proxy_by_network.iter().map(Into::into).collect())
+            },
         }
     }
 
@@ -169,6 +180,11 @@ impl StoredProxyUserCredentials {
             subsonic_password: normalize_subsonic_password(stored.subsonic_password.as_ref()),
             music_id: normalize_music_id(stored.music_id.as_ref()),
             exp_date_from_inputs: stored.exp_date_from_inputs,
+            proxy_by_network: stored
+                .proxy_by_network
+                .as_ref()
+                .map(|rules| rules.iter().map(ProxyByNetwork::from).filter(|rule| !rule.networks.is_empty()).collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -817,6 +833,7 @@ mod tests {
             subsonic_password: None,
             music_id: None,
             exp_date_from_inputs: false,
+            proxy_by_network: vec![],
         }
     }
 
@@ -826,9 +843,14 @@ mod tests {
         credential.subsonic_password = Some("pass-123".to_string());
         credential.music_id = Some("id-123".to_string());
         credential.exp_date_from_inputs = true;
+        credential.proxy_by_network = vec![tuliprox_core::model::ProxyByNetwork {
+            networks: vec!["192.168.0.0/16".parse().expect("network"), "fd00::/8".parse().expect("network")],
+            proxy: ProxyType::Redirect,
+        }];
         let stored = StoredProxyUserCredentials::from(&credential, "target_a");
         assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(stored.music_id.as_deref(), Some("id-123"));
+        assert_eq!(stored.proxy_by_network.as_ref().map(Vec::len), Some(1));
 
         let encoded = rmp_serde::to_vec(&stored).expect("encode stored credentials");
         let decoded: StoredProxyUserCredentials = rmp_serde::from_slice(&encoded).expect("decode stored credentials");
@@ -840,6 +862,11 @@ mod tests {
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
         assert_eq!(restored.music_id.as_deref(), Some("id-123"));
         assert!(restored.exp_date_from_inputs);
+        assert_eq!(restored.proxy_by_network.len(), 1);
+        assert_eq!(restored.proxy_by_network[0].proxy, ProxyType::Redirect);
+        assert_eq!(restored.proxy_by_network[0].networks.len(), 2);
+        assert_eq!(restored.effective_proxy("192.168.1.20"), ProxyType::Redirect);
+        assert_eq!(restored.effective_proxy("203.0.113.9"), ProxyType::Reverse(None));
     }
 
     #[test]
@@ -913,6 +940,89 @@ mod tests {
         let restored = StoredProxyUserCredentials::to(&decoded);
         assert_eq!(restored.music_id, None);
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn stored_credentials_decode_row_written_before_proxy_by_network() {
+        // The 25-field row as written before proxy_by_network existed.
+        #[derive(serde::Serialize)]
+        struct LegacyStoredProxyUserCredentials {
+            target: String,
+            username: String,
+            password: String,
+            token: Option<String>,
+            proxy: ProxyType,
+            server: Option<String>,
+            epg_timeshift: Option<String>,
+            epg_request_timeshift: Option<String>,
+            created_at: Option<i64>,
+            exp_date: Option<i64>,
+            max_connections: Option<u32>,
+            status: Option<ProxyUserStatus>,
+            output_clusters: ClusterFlags,
+            ui_enabled: bool,
+            comment: Option<String>,
+            priority: Option<i8>,
+            soft_connections: Option<u16>,
+            soft_priority: Option<i8>,
+            #[serde(default)]
+            network_access: Option<shared::model::NetworkAccessDto>,
+            #[serde(default)]
+            plan: Option<String>,
+            #[serde(default)]
+            filter: Option<String>,
+            #[serde(default, with = "crate::user_repository::named_player_features")]
+            player_features: Option<shared::model::PlayerFeaturesDto>,
+            subsonic_password: Option<String>,
+            music_id: Option<String>,
+            exp_date_from_inputs: bool,
+        }
+
+        let legacy = LegacyStoredProxyUserCredentials {
+            target: "target_a".to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            token: Some("tok-1".to_string()),
+            proxy: ProxyType::Reverse(None),
+            server: Some("default".to_string()),
+            epg_timeshift: None,
+            epg_request_timeshift: None,
+            created_at: None,
+            exp_date: Some(1_672_705_545),
+            max_connections: Some(3),
+            status: Some(ProxyUserStatus::Active),
+            output_clusters: ClusterFlags::all(),
+            ui_enabled: true,
+            comment: Some("note".to_string()),
+            priority: Some(-2),
+            soft_connections: Some(2),
+            soft_priority: Some(-3),
+            network_access: None,
+            plan: Some("premium".to_string()),
+            filter: Some("filter-raw".to_string()),
+            player_features: None,
+            subsonic_password: Some("pass-123".to_string()),
+            music_id: Some("id-123".to_string()),
+            exp_date_from_inputs: true,
+        };
+
+        let encoded = rmp_serde::to_vec(&legacy).expect("encode legacy row");
+        let decoded: StoredProxyUserCredentials =
+            rmp_serde::from_slice(&encoded).expect("decode legacy row without proxy_by_network");
+        assert_eq!(decoded.proxy_by_network, None, "missing trailing field decodes as None");
+        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.password, "secret");
+        assert_eq!(decoded.proxy, ProxyType::Reverse(None));
+        assert_eq!(decoded.plan.as_deref(), Some("premium"));
+        assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(decoded.music_id.as_deref(), Some("id-123"));
+        assert!(decoded.exp_date_from_inputs);
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.username, "alice");
+        assert_eq!(restored.proxy_by_network, Vec::new());
+        assert!(restored.exp_date_from_inputs);
+        assert_eq!(restored.effective_proxy("192.168.1.20"), ProxyType::Reverse(None));
     }
 
     #[tokio::test]

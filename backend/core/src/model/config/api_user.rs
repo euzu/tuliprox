@@ -6,7 +6,7 @@ use shared::{
     foundation::{get_filter, Filter, FilterBuilder},
     model::{
         permission::{Permission, PermissionSet},
-        Claims, ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType,
+        Claims, ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyByNetworkDto, ProxyType,
         ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, SignInDenyReason, TargetUserDto, UserId, XtreamCluster,
         CURRENT_PERMISSION_SCHEMA_VERSION, MUSIC_STATE_KEY_PREFIX,
     },
@@ -105,6 +105,40 @@ impl From<&NetworkAccess> for NetworkAccessDto {
             Some(instance.allowed_networks.iter().map(std::string::ToString::to_string).collect())
         };
         Self { allowed_countries, allowed_networks }
+    }
+}
+
+/// One proxy-by-network rule with parsed networks. The first rule whose
+/// networks contain the client address wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyByNetwork {
+    pub networks: Vec<ipnet::IpNet>,
+    pub proxy: ProxyType,
+}
+
+impl From<&ProxyByNetworkDto> for ProxyByNetwork {
+    fn from(dto: &ProxyByNetworkDto) -> Self {
+        let networks = dto
+            .networks
+            .iter()
+            .filter_map(|n| match n.trim().parse::<ipnet::IpNet>() {
+                Ok(net) => Some(net),
+                Err(err) => {
+                    warn!("Skipping invalid proxy_by_network CIDR '{n}': {err}");
+                    None
+                }
+            })
+            .collect();
+        Self { networks, proxy: dto.proxy }
+    }
+}
+
+impl From<&ProxyByNetwork> for ProxyByNetworkDto {
+    fn from(instance: &ProxyByNetwork) -> Self {
+        Self {
+            networks: instance.networks.iter().map(std::string::ToString::to_string).collect(),
+            proxy: instance.proxy,
+        }
     }
 }
 
@@ -248,6 +282,8 @@ pub struct ProxyUserCredentials {
     pub music_id: Option<String>,
     /// Show the earliest expiry of the target's inputs as the account expiry.
     pub exp_date_from_inputs: bool,
+    /// Proxy mode by client network; empty means the configured `proxy` counts.
+    pub proxy_by_network: Vec<ProxyByNetwork>,
 }
 
 /// Trims a music password; a blank value counts as unset everywhere,
@@ -353,6 +389,11 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
             subsonic_password: normalize_subsonic_password(dto.subsonic_password.as_ref()),
             music_id: normalize_music_id(dto.music_id.as_ref()),
             exp_date_from_inputs: dto.exp_date_from_inputs,
+            proxy_by_network: dto
+                .proxy_by_network
+                .as_ref()
+                .map(|rules| rules.iter().map(ProxyByNetwork::from).filter(|rule| !rule.networks.is_empty()).collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -385,6 +426,11 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
             subsonic_password: normalize_subsonic_password(instance.subsonic_password.as_ref()),
             music_id: normalize_music_id(instance.music_id.as_ref()),
             exp_date_from_inputs: instance.exp_date_from_inputs,
+            proxy_by_network: if instance.proxy_by_network.is_empty() {
+                None
+            } else {
+                Some(instance.proxy_by_network.iter().map(ProxyByNetworkDto::from).collect())
+            },
         }
     }
 }
@@ -609,6 +655,47 @@ impl ProxyUserCredentials {
             }
         }
         None
+    }
+
+    /// The proxy mode for one client address: the proxy of the first rule
+    /// whose networks contain the address, else the configured `proxy`.
+    /// An IPv4-mapped IPv6 address counts as its IPv4 address. An address
+    /// that does not parse counts as no match.
+    pub fn effective_proxy(&self, client_ip: &str) -> ProxyType {
+        if self.proxy_by_network.is_empty() {
+            return self.proxy;
+        }
+        let Ok(parsed) = client_ip.trim().parse::<std::net::IpAddr>() else {
+            return self.proxy;
+        };
+        let ip = match parsed {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            other @ std::net::IpAddr::V4(_) => other,
+        };
+        for rule in &self.proxy_by_network {
+            if rule.networks.iter().any(|net| net.contains(&ip)) {
+                return rule.proxy;
+            }
+        }
+        self.proxy
+    }
+
+    /// This user for one request, with `proxy` replaced by the effective
+    /// mode for `client_ip`. Without rules or a different mode the shared
+    /// user is returned as is. The configured mode stays in `raw_proxy`,
+    /// so a request user converted back to a DTO keeps the configured mode.
+    pub fn with_effective_proxy(self: &Arc<Self>, client_ip: &str) -> Arc<Self> {
+        if self.proxy_by_network.is_empty() {
+            return Arc::clone(self);
+        }
+        let effective = self.effective_proxy(client_ip);
+        if effective == self.proxy {
+            return Arc::clone(self);
+        }
+        let mut request_user = (**self).clone();
+        request_user.raw_proxy = Some(self.proxy);
+        request_user.proxy = effective;
+        Arc::new(request_user)
     }
 
     pub fn allows_cluster(&self, cluster: XtreamCluster) -> bool { self.output_clusters.has_cluster(cluster.into()) }
@@ -1382,5 +1469,99 @@ mod tests {
         unsafe { std::ptr::drop_in_place(&raw mut *credentials) };
         assert_eq!(credentials.token, None);
         assert_eq!(credentials.subsonic_password, None, "drop must clear the music password");
+    }
+
+    fn user_with_proxy_rules() -> ProxyUserCredentials {
+        let dto = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            proxy: ProxyType::Reverse(None),
+            proxy_by_network: Some(vec![
+                ProxyByNetworkDto { networks: vec!["192.168.0.0/16".to_string()], proxy: ProxyType::Redirect },
+                ProxyByNetworkDto {
+                    networks: vec!["192.168.1.0/24".to_string(), "fd00::/8".to_string()],
+                    proxy: ProxyType::Reverse(Some(ClusterFlags::Vod)),
+                },
+            ]),
+            ..Default::default()
+        };
+        ProxyUserCredentials::from(&dto)
+    }
+
+    #[test]
+    fn effective_proxy_first_match_wins() {
+        let user = user_with_proxy_rules();
+        // Both rules match; the first one counts.
+        assert_eq!(user.effective_proxy("192.168.1.20"), ProxyType::Redirect);
+        // Only the second rule matches.
+        assert_eq!(user.effective_proxy("fd00::5"), ProxyType::Reverse(Some(ClusterFlags::Vod)));
+    }
+
+    #[test]
+    fn effective_proxy_without_match_counts_the_configured_proxy() {
+        let user = user_with_proxy_rules();
+        assert_eq!(user.effective_proxy("203.0.113.9"), ProxyType::Reverse(None));
+        assert_eq!(user.effective_proxy("2001:db8::1"), ProxyType::Reverse(None));
+    }
+
+    #[test]
+    fn effective_proxy_matches_ipv4_and_ipv6_networks() {
+        let user = user_with_proxy_rules();
+        assert_eq!(user.effective_proxy("192.168.9.9"), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("fd12:3456::1"), ProxyType::Reverse(Some(ClusterFlags::Vod)));
+    }
+
+    #[test]
+    fn effective_proxy_counts_mapped_ipv6_as_ipv4() {
+        let user = user_with_proxy_rules();
+        assert_eq!(user.effective_proxy("::ffff:192.168.1.20"), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("::ffff:c0a8:0114"), ProxyType::Redirect);
+    }
+
+    #[test]
+    fn effective_proxy_without_readable_address_counts_the_configured_proxy() {
+        let user = user_with_proxy_rules();
+        for client_ip in ["", "not-an-ip", "999.1.1.1", "192.168.1.1:5000"] {
+            assert_eq!(user.effective_proxy(client_ip), ProxyType::Reverse(None), "{client_ip:?}");
+        }
+    }
+
+    #[test]
+    fn effective_proxy_without_rules_is_always_the_configured_proxy() {
+        let dto =
+            ProxyUserCredentialsDto { username: "bob".to_string(), password: "x".to_string(), ..Default::default() };
+        let user = ProxyUserCredentials::from(&dto);
+        assert_eq!(user.effective_proxy("192.168.1.20"), ProxyType::default());
+        assert_eq!(user.effective_proxy("not-an-ip"), ProxyType::default());
+    }
+
+    #[test]
+    fn with_effective_proxy_replaces_only_the_request_proxy() {
+        let user = Arc::new(user_with_proxy_rules());
+        let inside = user.with_effective_proxy("192.168.1.20");
+        assert_eq!(inside.proxy, ProxyType::Redirect);
+        assert_eq!(inside.raw_proxy, Some(ProxyType::Reverse(None)));
+        // The stored user keeps the configured mode.
+        assert_eq!(user.proxy, ProxyType::Reverse(None));
+        let saved = ProxyUserCredentialsDto::from(inside.as_ref());
+        assert_eq!(saved.proxy, ProxyType::Reverse(None));
+        assert_eq!(saved.proxy_by_network.as_ref().map(Vec::len), Some(2));
+        // No match returns the shared user without a clone.
+        let outside = user.with_effective_proxy("203.0.113.9");
+        assert!(Arc::ptr_eq(&user, &outside));
+    }
+
+    #[test]
+    fn proxy_by_network_round_trips_through_the_dto() {
+        let user = user_with_proxy_rules();
+        let dto = ProxyUserCredentialsDto::from(&user);
+        assert_eq!(dto.proxy, ProxyType::Reverse(None));
+        let rules = dto.proxy_by_network.as_ref().expect("rules");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].networks, vec!["192.168.0.0/16".to_string()]);
+        assert_eq!(rules[0].proxy, ProxyType::Redirect);
+        assert_eq!(rules[1].networks, vec!["192.168.1.0/24".to_string(), "fd00::/8".to_string()]);
+        let back = ProxyUserCredentials::from(&dto);
+        assert_eq!(back.proxy_by_network, user.proxy_by_network);
     }
 }

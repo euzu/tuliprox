@@ -4498,3 +4498,105 @@ async fn xtream_seek_without_header_resolves_to_the_header_session() {
         "header-less seek creates no classic session"
     );
 }
+
+#[tokio::test]
+async fn xtream_stream_proxy_mode_depends_on_client_network() {
+    use std::sync::atomic::Ordering;
+
+    let (origin_url, hits, _targets) = spawn_m3u_timeshift_test_origin("200 OK", "media-body").await;
+    let dir = tempdir().expect("temp dir");
+    let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+    let app_state = create_test_app_state(config);
+
+    let api_proxy_dto = shared::model::ApiProxyConfigDto {
+        server: vec![shared::model::ApiProxyServerInfoDto {
+            name: "default".to_string(),
+            protocol: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: Some("8901".to_string()),
+            timezone: "UTC".to_string(),
+            message: "test".to_string(),
+            path: None,
+        }],
+        ..Default::default()
+    };
+    app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&api_proxy_dto)).expect("set api proxy");
+
+    let mut item = short_epg_live_item();
+    item.url = "provider://cdn/live.ts".intern();
+    let target = Arc::new(short_epg_target());
+    let profile = Arc::new(crate::model::ConfigProvider::from(&shared::model::ConfigProviderDto {
+        name: "cdn".into(),
+        urls: vec![origin_url.clone().into()],
+        provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::RestartFromFirst,
+        dns: None,
+    }));
+    let input = ConfigInput {
+        name: "local".intern(),
+        input_type: InputType::M3u,
+        url: "http://playlist.example.com/list.m3u".to_string(),
+        enabled: true,
+        max_connections: 5,
+        playback_provider: Some("cdn".into()),
+        provider_configs: Some(vec![profile]),
+        ..ConfigInput::default()
+    };
+    cache_xtream_test_item(&app_state, &target, item, Some(input)).await;
+    app_state.active_provider.update_config(&app_state.app_config);
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    user.password = "secret".to_string();
+    user.max_connections = 5;
+    user.output_clusters = ClusterFlags::all();
+    user.proxy = shared::model::ProxyType::Reverse(None);
+    user.proxy_by_network = vec![crate::model::ProxyByNetwork {
+        networks: vec!["192.168.0.0/16".parse().expect("network")],
+        proxy: shared::model::ProxyType::Redirect,
+    }];
+    let user = Arc::new(user);
+
+    let fingerprint = |ip: &str| {
+        Fingerprint::new(format!("{ip}|agent"), ip.to_string(), format!("{ip}:55114").parse().expect("addr"))
+    };
+
+    // Inside the home network the rule mode (redirect) counts: the answer redirects to the provider
+    // location and the origin is not fetched through the server.
+    let inside = xtream_player_api_stream(
+        &fingerprint("192.168.1.20"),
+        &HeaderMap::new(),
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Live, "alice", "secret", "100.ts", ""),
+        Some((Arc::clone(&user), Arc::clone(&target))),
+        false,
+    )
+    .await
+    .into_response();
+    assert!(inside.status().is_redirection(), "inside must redirect, got {}", inside.status());
+    let location = inside
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("redirect location")
+        .to_string();
+    assert_eq!(location, format!("{origin_url}/live.ts"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "a redirect must not fetch through the server");
+
+    // Outside the network the configured mode (reverse) counts: the stream runs through the server.
+    let outside = xtream_player_api_stream(
+        &fingerprint("203.0.113.9"),
+        &HeaderMap::new(),
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Live, "alice", "secret", "100.ts", ""),
+        Some((user, target)),
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(outside.status(), axum::http::StatusCode::OK);
+    let body = response_body_text(outside).await.expect("response body");
+    assert!(body.contains("media-body"), "{body}");
+    assert!(hits.load(Ordering::SeqCst) >= 1, "the reverse stream must fetch through the server");
+}
