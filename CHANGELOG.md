@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
+  the members also stay in their own playlist group, beside the group channel.
+- **Viewers of a shared stream are shown together.** The stream list names the channel once and lists everybody who
+  watches it below, each with the own menu.
+- **More details at a glance.** The member table of a failover group shows the frame rate, and the size in pixels as a
+  tooltip on the resolution. Channels with catch-up carry a clock in the Playlist Explorer.
+- Fixed: on a phone the search field of the Playlist Explorer was too narrow to type in.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead

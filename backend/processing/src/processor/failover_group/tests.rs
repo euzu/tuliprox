@@ -1922,3 +1922,96 @@ fn forced_group_copy_clears_chno_to_zero() {
     assert_eq!(playlist[1].channels[0].header.failover_group_uuid, Some(batch.groups[0].group_uuid));
     assert_eq!(playlist[1].channels[0].header.chno, 0);
 }
+
+#[test]
+fn keep_members_leaves_them_behind_the_group_channel_with_own_ids() {
+    let playlist = || {
+        let mut first = live("solis", "1", "ZDF");
+        first.header.chno = 11;
+        let mut second = live("korath", "7", "ZDF");
+        second.header.chno = 12;
+        vec![group("News", vec![first, live("solis", "2", "ARD")]), group("Backup", vec![second])]
+    };
+    let config = FailoverGroupsConfig { keep_members: true, ..cfg() };
+    let mut kept = playlist();
+    let pending = group_playlist(&config, None, "T", &mut kept).groups;
+    let mut hidden = playlist();
+    let without = group_playlist(&cfg(), None, "T", &mut hidden).groups;
+
+    let rows = |playlist: &[PlaylistGroup]| -> Vec<(String, Vec<(String, u32, bool)>)> {
+        playlist
+            .iter()
+            .map(|group| {
+                let channels = group
+                    .channels
+                    .iter()
+                    .map(|item| {
+                        let header = &item.header;
+                        (header.input_name.to_string(), header.chno, header.failover_group_uuid.is_some())
+                    })
+                    .collect();
+                (group.title.to_string(), channels)
+            })
+            .collect()
+    };
+    assert_eq!(
+        rows(&kept),
+        [
+            (
+                "News".to_string(),
+                vec![("solis".to_string(), 0, true), ("solis".to_string(), 0, false), ("solis".to_string(), 0, false)]
+            ),
+            ("Backup".to_string(), vec![("korath".to_string(), 12, false)]),
+        ]
+    );
+    assert_eq!(rows(&hidden).len(), 1, "the emptied group is dropped without the option");
+
+    let member_uuids = |groups: &[PendingFailoverGroup]| -> Vec<_> {
+        groups[0].members.iter().map(|member| member.header.uuid).collect()
+    };
+    assert_eq!(member_uuids(&pending), member_uuids(&without), "the members of the group stay the same");
+    let all: std::collections::HashSet<_> = kept
+        .iter()
+        .flat_map(|group| &group.channels)
+        .map(|item| item.header.uuid)
+        .chain(member_uuids(&pending))
+        .collect();
+    assert_eq!(all.len(), 6, "four rows and two members share no id");
+}
+
+#[test]
+fn a_forced_group_with_the_number_of_a_kept_member_takes_it_away_from_the_member() {
+    let mut first = live("solis", "1", "ZDF");
+    first.header.failover_group = Some("zdf".into());
+    let mut second = live("korath", "7", "ZDF");
+    second.header.failover_group = Some("zdf".into());
+    second.header.chno = 12;
+    let mut playlist = vec![group("News", vec![first, second])];
+
+    group_playlist(&FailoverGroupsConfig { keep_members: true, ..cfg() }, None, "T", &mut playlist);
+
+    let numbers: Vec<_> =
+        playlist[0].channels.iter().map(|c| (c.header.failover_group_uuid.is_some(), c.header.chno)).collect();
+    assert_eq!(numbers, [(true, 12), (false, 0), (false, 0)]);
+}
+
+#[test]
+fn kept_members_follow_a_group_channel_that_moves_and_keep_their_lock() {
+    let mut overrides = overrides_with_manual("zdf", &[("solis", "1"), ("korath", "7")]);
+    overrides.groups[0].playlist_group = Some("Best".into());
+    let (first, second) = (live("solis", "1", "ZDF"), live("korath", "7", "ZDF 2"));
+    let second_uuid = second.header.uuid;
+    let mut playlist = vec![group("News", vec![first, second])];
+    let config = FailoverGroupsConfig { keep_members: true, ..cfg() };
+
+    let pending = group_playlist(&config, Some(&overrides), "T", &mut playlist).groups;
+
+    let titles: Vec<(&str, usize)> = playlist.iter().map(|g| (g.title.as_ref(), g.channels.len())).collect();
+    assert_eq!(titles, [("News", 2), ("Best", 1)]);
+
+    let lock = std::sync::Arc::new(shared::model::ItemOverride::default());
+    let mut locked = std::collections::HashMap::from([(second_uuid, lock)]);
+    crate::processor::lock_group_representatives(&pending, &mut locked);
+    assert!(locked.contains_key(&playlist[0].channels[1].header.uuid));
+    assert!(!locked.contains_key(&playlist[0].channels[0].header.uuid));
+}

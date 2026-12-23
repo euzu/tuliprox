@@ -6,9 +6,10 @@ use crate::{
             sort::{epg_badge_label_key, is_edited, item_chno},
         },
         table::{PagedTable, TableDefinition},
-        Checkbox, IconButton,
+        AppIcon, Checkbox, IconButton,
     },
     i18n::use_translation,
+    model::t_fmt,
 };
 use shared::model::{OverrideItemKind, UiPlaylistItem};
 use std::rc::Rc;
@@ -187,6 +188,13 @@ pub fn ExplorerLiveView(props: &ExplorerLiveViewProps) -> Html {
                             }
                             _ => html! {},
                         };
+                        let catchup_label = pli.explorer_meta.as_ref().filter(|meta| meta.has_catchup).map(|meta| {
+                            let label = translate.t("LABEL.FAILOVER_GROUPS_HAS_ARCHIVE");
+                            meta.catchup_days.map_or(label.clone(), |days| {
+                                let days = t_fmt(&translate, "LABEL.CATCHUP_DAYS", &[("days", &days.to_string())]);
+                                format!("{label}, {days}")
+                            })
+                        });
                         let item_click = {
                             let on_select = on_select_item.clone();
                             let pli_clone = pli.clone();
@@ -194,7 +202,14 @@ pub fn ExplorerLiveView(props: &ExplorerLiveViewProps) -> Html {
                         };
                         html! {
                             <button type="button" class="row-cell-nm nm" onclick={item_click}>
-                                <b>{ pli.title.as_ref() }</b>
+                                <b>
+                                    { pli.title.as_ref() }
+                                    if let Some(label) = catchup_label {
+                                        <span class="catchup" title={label.clone()} aria-label={label} role="img">
+                                            <AppIcon name="Clock"/>
+                                        </span>
+                                    }
+                                </b>
                                 { epg_id_text }
                             </button>
                         }
