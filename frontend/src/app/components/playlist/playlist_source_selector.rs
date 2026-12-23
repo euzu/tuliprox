@@ -15,12 +15,28 @@ use crate::{
     services::DialogService,
 };
 use shared::{
-    model::{InputType, PlaylistRequest, PlaylistRequestM3u, PlaylistRequestXtream},
+    model::{ConfigTargetDto, InputType, PlaylistRequest, PlaylistRequestM3u, PlaylistRequestXtream},
     utils::Internable,
 };
 use std::rc::Rc;
 use web_sys::HtmlInputElement;
 use yew::{platform::spawn_local, prelude::*};
+
+/// The name of the target with `id`, when it is in `targets`.
+fn target_name_for_id<'a>(targets: impl IntoIterator<Item = &'a ConfigTargetDto>, id: u16) -> Option<String> {
+    targets.into_iter().find(|target| target.id == id).map(|target| target.name.clone())
+}
+
+/// The id the target called `captured_name` has now. Target ids follow the configuration
+/// order, so a reordered target keeps its name but gets another id; resolving by name
+/// after an intervening change keeps the download with the target the user picked.
+fn resolve_target_after_confirm<'a>(
+    captured_name: Option<&str>,
+    targets: impl IntoIterator<Item = &'a ConfigTargetDto>,
+) -> Option<u16> {
+    let name = captured_name?;
+    targets.into_iter().find(|target| target.name == name).map(|target| target.id)
+}
 
 #[derive(Properties, PartialEq, Clone)]
 pub struct PlaylistSourceSelectorProps {
@@ -136,17 +152,49 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
     // Another source closes the channel order; an unsaved order asks first.
     let handle_source_download = {
         let translate = translate.clone();
+        let services = services_ctx.clone();
+        let playlist_ctx_latest = playlist_ctx_latest.clone();
         Callback::from(move |request: PlaylistRequest| {
             let is_dirty = channel_order_dirty.as_ref().is_some_and(|dirty| *dirty.borrow());
+            // Keep the picked target by name: its numeric id follows the configuration
+            // order and can point at another target once the config is reloaded while
+            // the confirmation dialog is open.
+            let target_name = match &request {
+                PlaylistRequest::Target(id) => {
+                    let current = playlist_ctx_latest.borrow().clone();
+                    current.sources.as_ref().as_ref().and_then(|rows| {
+                        target_name_for_id(rows.iter().flat_map(|(_, targets)| targets).map(|target| &**target), *id)
+                    })
+                }
+                _ => None,
+            };
+            let is_target = matches!(request, PlaylistRequest::Target(_));
             let Some(dialog) = dialog.clone().filter(|_| is_dirty) else {
                 handle_source_download.emit(request);
                 return;
             };
             let title = translate.t("MESSAGES.PLAYLIST_EXPLORER.CHANNEL_ORDER_DISCARD_CONFIRM");
             let handle_source_download = handle_source_download.clone();
+            let playlist_ctx_latest = playlist_ctx_latest.clone();
+            let services = services.clone();
+            let translate = translate.clone();
             spawn_local(async move {
                 if dialog.confirm(&title).await == DialogResult::Ok {
-                    handle_source_download.emit(request);
+                    if is_target {
+                        let current = playlist_ctx_latest.borrow().clone();
+                        let resolved = current.sources.as_ref().as_ref().and_then(|rows| {
+                            resolve_target_after_confirm(
+                                target_name.as_deref(),
+                                rows.iter().flat_map(|(_, targets)| targets).map(|target| &**target),
+                            )
+                        });
+                        match resolved {
+                            Some(id) => handle_source_download.emit(PlaylistRequest::Target(id)),
+                            None => services.toastr.error(translate.t("MESSAGES.TARGET_NOT_EXISTS")),
+                        }
+                    } else {
+                        handle_source_download.emit(request);
+                    }
                 }
             });
         })
@@ -378,5 +426,32 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
             </CollapsePanel>
         </div>
       </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_target_after_confirm, target_name_for_id, ConfigTargetDto};
+
+    fn target(id: u16, name: &str) -> ConfigTargetDto {
+        ConfigTargetDto { id, name: name.to_string(), ..ConfigTargetDto::default() }
+    }
+
+    #[test]
+    fn confirmation_keeps_the_named_target_after_a_reorder() {
+        let before = [target(1, "A"), target(2, "B")];
+        let captured = target_name_for_id(before.iter(), 1);
+        assert_eq!(captured.as_deref(), Some("A"));
+        // Another admin reordered the targets: B is now target 1, A is target 2.
+        let after = [target(1, "B"), target(2, "A")];
+        assert_eq!(resolve_target_after_confirm(captured.as_deref(), after.iter()), Some(2));
+    }
+
+    #[test]
+    fn confirmation_cancels_when_the_named_target_is_gone() {
+        let after = [target(1, "B")];
+        assert_eq!(resolve_target_after_confirm(Some("A"), after.iter()), None);
+        assert_eq!(resolve_target_after_confirm(None, after.iter()), None);
+        assert_eq!(target_name_for_id(after.iter(), 9), None);
     }
 }

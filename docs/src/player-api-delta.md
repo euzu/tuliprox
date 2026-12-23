@@ -151,8 +151,10 @@ A client needs no special handling for this. `200` always means: replace everyth
 7. **`200` replaces the whole list,** also when you asked for a delta. Never merge it into the old items.
 8. **Ignore unknown fields** in the answer and in the items.
 9. **Check `Delta-Base` before you apply a delta.** When two requests for the same list run at once, the slower answer
-   may start from a tag that is no longer stored. Compare inside the transaction, drop the answer when the tags differ,
-   and ask again.
+   may start from a tag that is no longer stored. Drop the answer when the tags differ, and ask again. The check and
+   the writes must be one step that no other sync of the same list can enter: use a lock per list, or a transaction that
+   already holds the write lock when it reads the tag. A plain transaction is often not enough, because two of them can
+   read the same tag before the first one commits. Full lists use the same lock.
 10. **Do not trust `Content-Type` alone.** `200` and `226` are both JSON. A `200` is an array, a `226` is an object.
 
 ## The whole cycle in pseudo code
@@ -171,9 +173,9 @@ function sync(list):
 
     if answer.status == 226 and answer.header("IM") contains "item-delta":
         delta = json(answer.body)
-        db.transaction:
+        with lock(list), db.transaction:               # nobody else writes this list meanwhile
             if db.tag(list) != answer.header("Delta-Base"):
-                return                                 # another sync was faster, ask again later
+                return sync_again                      # another sync was faster: the caller calls sync(list) again
             for item in delta.changed:
                 db.put(list, id_of(item), item)        # a known item keeps its place
             for id in delta.removed:
@@ -188,7 +190,7 @@ function sync(list):
 
     if answer.status == 200:
         items = json(answer.body)
-        db.transaction:
+        with lock(list), db.transaction:
             db.delete_all(list)
             position = 0
             for item in items:

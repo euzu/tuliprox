@@ -5,8 +5,8 @@
 use super::{
     logic::{
         apply_save, edit_action, error_position, focus_position, is_current_answer, is_dirty, marked_line, next_seq,
-        save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk, text_for_editor,
-        update_saved_file, CheckState, EditAction, ErrorPosition,
+        retain_saved_check, save_enabled, save_still_current, select_after_load, should_check_on_show, text_for_disk,
+        text_for_editor, update_saved_file, CheckState, EditAction, ErrorPosition,
     },
     text_editor::{CursorTarget, TextEditor},
 };
@@ -36,6 +36,8 @@ struct FileDraft {
     name: String,
     saved_text: String,
     saved_hash: String,
+    /// The last check result of `saved_text` itself; the file on disk can be broken.
+    saved_check: CheckState,
     text: String,
     /// The file has Windows line ends. The browser editor drops them, so saving puts them back.
     crlf: bool,
@@ -49,6 +51,7 @@ impl FileDraft {
             name: file.name.clone(),
             saved_text: text_for_editor(&file.text),
             saved_hash: file.hash.clone(),
+            saved_check: CheckState::Idle,
             text: text_for_editor(&file.text),
             crlf: file.text.contains("\r\n"),
             unreadable: file.unreadable,
@@ -149,6 +152,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
     let conflict = use_state(|| None::<Rc<ConfigFileErrorDto>>);
     let dismissed_conflict = use_state(|| None::<Option<String>>);
     let external_hint = use_state(|| false);
+    let load_error = use_state(|| None::<String>);
     let pending_switch = use_state(|| None::<String>);
     let cursor = use_state(|| None::<CursorTarget>);
     let saving = use_state(|| false);
@@ -172,6 +176,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
     // The debounced check of the current text. The timer is replaced on every keystroke, and a
     // late answer applies only when it still belongs to the text on screen.
     let schedule_check = {
+        let draft = draft.clone();
         let draft_ref = draft_ref.clone();
         let check = check.clone();
         let check_ref = check_ref.clone();
@@ -181,7 +186,8 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         let timer = check_timer.clone();
         let services = services.clone();
         Callback::from(move |(checked, seq): (Rc<FileDraft>, u64)| {
-            let (draft_ref, check, check_ref, conflict, conflict_ref, latest_seq, services) = (
+            let (draft, draft_ref, check, check_ref, conflict, conflict_ref, latest_seq, services) = (
+                draft.clone(),
                 draft_ref.clone(),
                 check.clone(),
                 check_ref.clone(),
@@ -195,23 +201,39 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                     let FileDraft { name, text, saved_hash, crlf, .. } = &*checked;
                     let outcome = kind.check(name, &text_for_disk(text, *crlf), Some(saved_hash)).await;
                     let Some(now) = draft_ref.borrow().clone() else { return };
-                    if !is_current_answer(seq, *latest_seq.borrow(), name, &now.name, text, &now.text) {
+                    if !is_current_answer(
+                        seq,
+                        *latest_seq.borrow(),
+                        name,
+                        &now.name,
+                        text,
+                        &now.text,
+                        saved_hash,
+                        &now.saved_hash,
+                    ) {
                         return;
                     }
-                    match outcome {
-                        Ok(ConfigFileCheckOutcome::Valid) => store_check(&check_ref, &check, CheckState::Valid),
-                        Ok(ConfigFileCheckOutcome::Invalid(dto)) => {
-                            store_check(&check_ref, &check, CheckState::Invalid(dto));
-                        }
+                    let new_check = match outcome {
+                        Ok(ConfigFileCheckOutcome::Valid) => CheckState::Valid,
+                        Ok(ConfigFileCheckOutcome::Invalid(dto)) => CheckState::Invalid(dto),
                         Ok(ConfigFileCheckOutcome::Conflict(dto)) => {
-                            store_check(&check_ref, &check, CheckState::Conflict(dto.clone()));
-                            store_conflict(&conflict_ref, &conflict, Some(Rc::new(dto)));
+                            store_conflict(&conflict_ref, &conflict, Some(Rc::new(dto.clone())));
+                            CheckState::Conflict(dto)
                         }
                         Err(err) => {
-                            store_check(&check_ref, &check, CheckState::Idle);
                             services.toastr.error(err.to_string());
+                            CheckState::Idle
                         }
+                    };
+                    // An answer for the saved text itself becomes its retained result, so
+                    // editing back to it restores this answer instead of assuming valid.
+                    let retained = retain_saved_check(&now.saved_check, text, &now.saved_text, &new_check);
+                    if retained != now.saved_check {
+                        let mut next = (*now).clone();
+                        next.saved_check = retained;
+                        store_draft(&draft_ref, &draft, Some(Rc::new(next)));
                     }
+                    store_check(&check_ref, &check, new_check);
                 });
             }));
         })
@@ -225,6 +247,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         let conflict = conflict.clone();
         let dismissed = dismissed_conflict.clone();
         let hint = external_hint.clone();
+        let load_error = load_error.clone();
         let files_ref = files_ref.clone();
         let draft_ref = draft_ref.clone();
         let check_ref = check_ref.clone();
@@ -242,6 +265,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                         if is_outdated.get() {
                             return;
                         }
+                        load_error.set(None);
                         let unsaved = draft_ref.borrow().clone().filter(|draft| draft.dirty());
                         if let Some(kept) = unsaved {
                             // The own save is reported as a change too. Only another content is worth a hint.
@@ -271,7 +295,13 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                     }
                     Err(err) => {
                         if !is_outdated.get() {
-                            services.toastr.error(err.to_string());
+                            let message = err.to_string();
+                            load_error.set(Some(message.clone()));
+                            // Only a later reload failure needs the toast; the first load
+                            // shows the error with its Retry button in place of the editor.
+                            if files_ref.borrow().is_some() {
+                                services.toastr.error(message);
+                            }
                         }
                     }
                 }
@@ -316,10 +346,10 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
             next.text = text.clone();
             let next = Rc::new(next);
             store_draft(&draft_ref, &draft, Some(Rc::clone(&next)));
-            match edit_action(&text, &current.saved_text) {
-                EditAction::ValidWithoutCheck => {
+            match edit_action(&text, &current.saved_text, &current.saved_check) {
+                EditAction::RestoreSavedCheck => {
                     cancel_pending_check(&timer, &latest_seq);
-                    store_check(&check_ref, &check, CheckState::Valid);
+                    store_check(&check_ref, &check, current.saved_check.clone());
                 }
                 EditAction::ScheduleCheck => {
                     let seq = raise_seq(&latest_seq);
@@ -422,6 +452,16 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
             dismissed.set(None);
             hint.set(false);
             store_check(&check_ref, &check, CheckState::Idle);
+            bump_load_tick(&load_tick_ref, &load_tick);
+        })
+    };
+
+    let on_retry_load = {
+        let load_error = load_error.clone();
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
+        Callback::from(move |_: String| {
+            load_error.set(None);
             bump_load_tick(&load_tick_ref, &load_tick);
         })
     };
@@ -534,6 +574,8 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                         let mut next = (*now).clone();
                         next.saved_text = applied.saved_text.clone();
                         next.saved_hash = applied.saved_hash.clone();
+                        // The server validated the written text, so it is the saved result.
+                        next.saved_check = CheckState::Valid;
                         let next = Rc::new(next);
                         store_draft(&draft_ref, &draft, Some(Rc::clone(&next)));
                         store_conflict(&conflict_ref, &conflict, None);
@@ -690,6 +732,15 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         (Some(found), _) if found.is_empty() => html! {
             <NoContent icon={kind.empty_icon()} text={translate.t(kind.no_files_key())}
                 hint={translate.t(kind.no_files_hint_key())}/>
+        },
+        (_, _) if files.is_none() && load_error.is_some() => html! {
+            <div class="tp__mappings__banner tp__mappings__banner--error" role="alert">
+                <span class="tp__mappings__error-text">
+                    { translate.t(kind.load_failed_key()).replace("{error}", load_error.as_ref().map_or("", String::as_str)) }
+                </span>
+                <TextButton name={format!("retry_{}_files", kind.file_word())} icon="Refresh" class="primary"
+                    title={translate.t("LABEL.RETRY")} onclick={on_retry_load.clone()}/>
+            </div>
         },
         _ => html! { <LoadingIndicator loading={true}/> },
     };
