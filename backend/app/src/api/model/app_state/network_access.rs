@@ -48,7 +48,7 @@ impl AppState {
     /// Permission and network checks for a user and its target, yielding the request context.
     pub fn resolve_api_user_context(
         &self,
-        user: Arc<ProxyUserCredentials>,
+        user: &Arc<ProxyUserCredentials>,
         target: Arc<ConfigTarget>,
         fingerprint: Fingerprint,
     ) -> Result<ApiUserContext, ApiUserAuthError> {

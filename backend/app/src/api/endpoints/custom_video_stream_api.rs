@@ -65,7 +65,7 @@ fn resolve_cvs_user_context(
         return Err(Box::new(app_state.app_config.get_auth_error_status().into_response()));
     };
 
-    let ctx = match app_state.resolve_api_user_context(user, target, fingerprint.clone()) {
+    let ctx = match app_state.resolve_api_user_context(&user, target, fingerprint.clone()) {
         Ok(ctx) => ctx,
         Err(e) => return Err(Box::new(e.into_player_response(app_state.app_config.get_auth_error_status()))),
     };

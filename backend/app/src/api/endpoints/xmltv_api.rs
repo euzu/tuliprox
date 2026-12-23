@@ -929,7 +929,7 @@ async fn xmltv_api(
     let Some((user, target)) = get_user_target(&api_req, app_state) else {
         return auth_status.into_response();
     };
-    let user = match app_state.resolve_api_user_context(user, target.clone(), fingerprint.clone()) {
+    let user = match app_state.resolve_api_user_context(&user, target.clone(), fingerprint.clone()) {
         Ok(ctx) => ctx.user,
         Err(e) => return e.into_player_response(auth_status),
     };
@@ -1035,7 +1035,7 @@ async fn epg_api_resource(
     let Some((user, target)) = get_user_target_by_credentials(&username, &password, &api_req, &app_state) else {
         return auth_status.into_response();
     };
-    let user = match app_state.resolve_api_user_context(user, target.clone(), fingerprint.clone()) {
+    let user = match app_state.resolve_api_user_context(&user, target.clone(), fingerprint.clone()) {
         Ok(ctx) => ctx.user,
         Err(e) => return e.into_player_response(auth_status),
     };

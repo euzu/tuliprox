@@ -1700,7 +1700,7 @@ fn m3u_api_resource_auth(
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), ApiUserAuthError> {
     let (user, target) =
         get_user_target_by_credentials(username, password, api_req, app_state).ok_or(ApiUserAuthError::AuthFailed)?;
-    let ctx = app_state.resolve_api_user_context(user, target, fingerprint.clone())?;
+    let ctx = app_state.resolve_api_user_context(&user, target, fingerprint.clone())?;
     Ok((ctx.user, ctx.target))
 }
 

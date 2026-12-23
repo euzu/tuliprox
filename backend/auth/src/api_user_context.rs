@@ -124,7 +124,7 @@ pub fn try_check_network_access_only(
 }
 
 pub fn resolve_api_user_context(
-    user: Arc<tuliprox_core::model::ProxyUserCredentials>,
+    user: &Arc<tuliprox_core::model::ProxyUserCredentials>,
     target: Arc<tuliprox_core::model::ConfigTarget>,
     fingerprint: crate::Fingerprint,
     app_config: &Arc<AppConfig>,
@@ -138,7 +138,7 @@ pub fn resolve_api_user_context(
 
     // Network access check with policy
     let geoip_unavailable_policy = app_config.get_geoip_unavailable_policy();
-    match evaluate_network_access(&user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
+    match evaluate_network_access(user, &fingerprint.client_ip, geoip, geoip_unavailable_policy) {
         NetworkAccessDecision::Allowed => {
             let user = user.with_effective_proxy(&fingerprint.client_ip);
             Ok(ApiUserContext { user, target, fingerprint })
