@@ -743,6 +743,13 @@ impl UserBouquetFilter {
         (!names.is_empty()).then(|| Self { mode, names: names.into_iter().map(Arc::from).collect() })
     }
 
+    /// Whether the names are the allowed ones, and the names in alphabetical order.
+    pub(crate) fn rule(&self) -> (bool, Vec<&str>) {
+        let mut names: Vec<&str> = self.names.iter().map(AsRef::as_ref).collect();
+        names.sort_unstable();
+        (self.mode == TargetBouquetMode::Whitelist, names)
+    }
+
     fn deny_all() -> Self { Self { mode: TargetBouquetMode::Whitelist, names: HashSet::new() } }
 }
 

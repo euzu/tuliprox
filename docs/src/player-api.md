@@ -441,6 +441,16 @@ links are proxied). A changed DNS answer alone does not change the tag; the link
 playlist update or restart. The tag is weak because the same list may be compressed or rewired by a
 reverse proxy.
 
+#### Delta updates
+
+A client that keeps the lists in its own database can ask for the changes since its last download instead of the whole
+list. It sends `A-IM: item-delta` together with `If-None-Match` and gets `304`, `226 IM Used` with the changed and
+removed items, or the full list. This works for `get_live_streams`, `get_vod_streams` and `get_series` without
+`category_id`, also with `use_memory_cache: true`, and the tags survive a restart. The server creates a small file per
+list on the first such request, about 30 bytes per item.
+
+See [Delta Updates for Playlists](player-api-delta.md) for the format, the rules and sample code.
+
 ### Feature capabilities
 
 Start every client with `GET /api/v1/me/capabilities` and derive the UI from the answer. Do not hard-code a plan.

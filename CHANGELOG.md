@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
+  its last download. With `A-IM: item-delta` and the tag in `If-None-Match` the server answers `226 IM Used` with only
+  the added, changed and removed items and the new order, `304` when nothing changed, or the full list when a delta makes
+  no sense. It works for live, movie and series lists, survives a restart, and changes nothing for other players. The
+  format is open for every client. See [Delta Updates for Playlists](docs/src/player-api-delta.md).
+
 - **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.

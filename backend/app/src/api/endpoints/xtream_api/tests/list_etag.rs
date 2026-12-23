@@ -26,10 +26,10 @@ use std::{
 };
 use tempfile::{tempdir, TempDir};
 
-struct ListEtagEnv {
-    dir: TempDir,
-    app_state: Arc<AppState>,
-    live_db: PathBuf,
+pub(super) struct ListEtagEnv {
+    pub(super) dir: TempDir,
+    pub(super) app_state: Arc<AppState>,
+    pub(super) live_db: PathBuf,
 }
 
 fn test_api_proxy() -> ApiProxyConfig {
@@ -97,7 +97,7 @@ fn write_live_db(env: &ListEtagEnv, name: &str) {
     backdate(&env.live_db);
 }
 
-fn env() -> ListEtagEnv {
+pub(super) fn env() -> ListEtagEnv {
     let dir = tempdir().expect("temp dir");
     let storage_dir = dir.path().join("storage");
     let user_config_dir = dir.path().join("user_config");

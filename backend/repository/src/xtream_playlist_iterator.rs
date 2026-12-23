@@ -22,7 +22,7 @@ use tuliprox_core::{
         xtream_mapping_option_from_target_options, AppConfig, ConfigTarget, MovieGuideChannels, MovieLink,
         ProxyUserCredentials, VodCatalogueSources, VodCatchupChannels,
     },
-    utils::prepare_xtream_resource_hosts,
+    utils::{prepare_xtream_resource_hosts, FileReadGuard},
 };
 
 #[cfg(feature = "test-support")]
@@ -68,16 +68,16 @@ pub(crate) struct LiveGuideScope {
 ///
 /// The playlist iterator and the single-item lookup below have to answer with the same item for
 /// the same user, so the per-item checks live here and both use them.
-struct XtreamItemFilter {
+pub(crate) struct XtreamItemFilter {
     cluster: XtreamCluster,
     category_id: Option<u32>,
-    bouquet_filter: Option<UserBouquetFilter>,
-    vod_sources: Option<VodCatalogueSources>,
-    user_filter: Option<Arc<shared::foundation::Filter>>,
+    pub(crate) bouquet_filter: Option<UserBouquetFilter>,
+    pub(crate) vod_sources: Option<VodCatalogueSources>,
+    pub(crate) user_filter: Option<Arc<shared::foundation::Filter>>,
 }
 
 impl XtreamItemFilter {
-    async fn new(
+    pub(crate) async fn new(
         app: &AppConfig,
         target: &ConfigTarget,
         cluster: XtreamCluster,
@@ -104,7 +104,7 @@ impl XtreamItemFilter {
         })
     }
 
-    fn matches(&self, item: &XtreamPlaylistItem) -> bool {
+    pub(crate) fn matches(&self, item: &XtreamPlaylistItem) -> bool {
         crate::playlist_mem_cache::is_cluster_order_eligible(self.cluster, item.item_type)
             && self.vod_sources.as_ref().is_none_or(|sources| sources.owner_of(&item.input_name).is_some())
             && self.category_id.is_none_or(|id| id == item.category_id)
@@ -231,7 +231,6 @@ impl XtreamPlaylistIterator {
         item_filter: Arc<XtreamItemFilter>,
     ) -> Result<Self, TuliproxError> {
         let cluster = item_filter.cluster;
-        let config = app_config.config.load();
 
         if target.use_memory_cache {
             let memory_items = {
@@ -254,12 +253,26 @@ impl XtreamPlaylistIterator {
                 return Ok(Self { inner: XtreamPlaylistIteratorInner::Memory(items.into_iter()) });
             }
         }
+        Self::from_disk(app_config, target, item_filter, None).await
+    }
 
+    /// `lock` is a read lock of the list the caller already holds.
+    async fn from_disk(
+        app_config: &AppConfig,
+        target: &ConfigTarget,
+        item_filter: Arc<XtreamItemFilter>,
+        lock: Option<FileReadGuard>,
+    ) -> Result<Self, TuliproxError> {
+        let cluster = item_filter.cluster;
+        let config = app_config.config.load();
         if let Some(storage_path) = xtream_get_storage_path(&config, target.name.as_str()) {
             let xtream_path = xtream_get_file_path(&storage_path, cluster);
             // One read lock, shared by the stream (LockedReceiverStream) and the background reader.
             // A second read lock on the same path would deadlock behind a queued writer.
-            let file_lock = Arc::new(app_config.file_locks.read_lock(&xtream_path).await);
+            let file_lock = Arc::new(match lock {
+                Some(lock) => lock,
+                None => app_config.file_locks.read_lock(&xtream_path).await,
+            });
             if !xtream_path.exists() {
                 return Err(TuliproxError::Config(format!("No {cluster} entries found for target {}", target.name)));
             }
@@ -589,6 +602,26 @@ pub struct XtreamPlaylistJsonIterator {
 }
 
 impl XtreamPlaylistJsonIterator {
+    /// The published list for a filter and options the caller has prepared. It skips the memory cache, which can
+    /// be older than the files, and knows no replay flags.
+    pub(crate) async fn from_disk(
+        app_config: &AppConfig,
+        target: &ConfigTarget,
+        item_filter: Arc<XtreamItemFilter>,
+        options: Arc<XtreamMappingOptions>,
+        lock: FileReadGuard,
+    ) -> Result<Self, TuliproxError> {
+        let raw = XtreamPlaylistIterator::from_disk(app_config, target, item_filter, Some(lock)).await?;
+        let inner = raw.then(move |entry| {
+            let options = Arc::clone(&options);
+            async move {
+                let (item, has_next) = entry?;
+                Ok((xtream_item_json(&item, &options).await?, has_next))
+            }
+        });
+        Ok(Self { inner: Box::pin(inner) })
+    }
+
     pub async fn new(
         cluster: XtreamCluster,
         app_config: &Arc<AppConfig>,

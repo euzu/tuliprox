@@ -35,6 +35,9 @@ impl VodCatalogueSources {
     /// config is not seen here: its categories stay listed until the next refresh, `owner_of` blocks its films.
     pub fn hides_any(&self) -> bool { self.excluded_any || self.by_member.is_empty() }
 
+    /// Names of the inputs and aliases whose films are listed, in no particular order.
+    pub fn members(&self) -> impl Iterator<Item = &str> { self.by_member.keys().map(AsRef::as_ref) }
+
     pub fn owner_of(&self, member: &str) -> Option<&Arc<ConfigInput>> { self.by_member.get(member) }
 }
 

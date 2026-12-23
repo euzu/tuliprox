@@ -13,6 +13,10 @@ use tuliprox_repository::{bplustree::wal_path, get_file_path_for_db_index, get_u
 /// tick, so a list read from it gets no tag.
 const RECENT_FILE_WINDOW: Duration = Duration::from_secs(2);
 const CACHE_CONTROL_VALUE: &str = "private, no-cache";
+/// Delta encoding as in RFC 3229: the client names the deltas it accepts, the answer the one it holds.
+pub(crate) const HEADER_ACCEPT_DELTA: &str = "a-im";
+pub(crate) const HEADER_DELTA: &str = "im";
+const ITEM_DELTA: &str = "item-delta";
 
 /// Random key of every fingerprint, new with each start. It keeps the password in the tag from being guessed
 /// offline. A restart invalidates all tags,
@@ -97,6 +101,16 @@ impl<'a> ListRequest<'a> {
     /// Whether the client has the list with this tag already.
     pub(crate) fn is_unchanged(&self, etag: &str) -> bool {
         self.conditional.is_some_and(|headers| if_none_match_matches(headers, etag))
+    }
+
+    /// The tags of the client, when it accepts a delta of the list. They are empty on its first download.
+    pub(crate) fn delta_tags(&self) -> Option<String> {
+        let headers = self.conditional?;
+        let accepts_delta = joined_header(headers, &HeaderName::from_static(HEADER_ACCEPT_DELTA))
+            .split(',')
+            .filter_map(|method| method.split(';').next())
+            .any(|method| method.trim().eq_ignore_ascii_case(ITEM_DELTA));
+        accepts_delta.then(|| joined_header(headers, &header::IF_NONE_MATCH))
     }
 }
 
@@ -243,16 +257,15 @@ fn opaque_tag(item: &str) -> Option<String> {
     (!body.is_empty() && !body.contains('"')).then(|| body.to_string())
 }
 
+/// All values of a header in one line. A client may send it more than once.
+fn joined_header(headers: &HeaderMap, name: &HeaderName) -> String {
+    headers.get_all(name).iter().filter_map(|value| value.to_str().ok()).collect::<Vec<_>>().join(", ")
+}
+
 /// Whether `If-None-Match` in the request matches the current tag under the
 /// weak comparison. Lists, `*`, and a weak prefix on either side are allowed.
 fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
-    let combined = headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let combined = joined_header(headers, &header::IF_NONE_MATCH);
     if combined.is_empty() {
         return false;
     }
@@ -279,6 +292,18 @@ fn etag_header_value(etag: &str) -> HeaderValue {
 pub(crate) fn insert_list_headers(headers: &mut HeaderMap, etag: &str) {
     headers.insert(header::ETAG, etag_header_value(etag));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE_CONTROL_VALUE));
+}
+
+/// The `226` answer with the changes of a list. A cache must not mistake it for the list itself.
+pub(crate) fn delta_response(etag: &str, body: axum::body::Body) -> axum::response::Response {
+    let mut response = axum::response::Response::new(body);
+    *response.status_mut() = StatusCode::IM_USED;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(HeaderName::from_static(HEADER_DELTA), HeaderValue::from_static(ITEM_DELTA));
+    headers.insert(header::ETAG, etag_header_value(etag));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
 }
 
 /// The `304` answer of an unchanged list: no body, with the headers the
