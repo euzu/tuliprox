@@ -7,7 +7,7 @@ use shared::model::{
     ApiProxyConfigDto, AppConfigDto, ConfigTargetDto, PlaylistRequest, ProxyUserCredentialsDto, SearchRequest,
     StatusCheck, SystemInfo, TargetUserDto, UiPlaylistCategories,
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::{Callback, UseStateHandle};
 
 type SingleSource = (Vec<Rc<InputRow>>, Vec<Rc<ConfigTargetDto>>);
@@ -25,6 +25,8 @@ pub struct PlaylistExplorerContext {
     pub error: UseStateHandle<Option<String>>,
     pub target_name: UseStateHandle<Option<String>>,
     pub load_generation: UseStateHandle<u32>,
+    /// Whether a changed channel order is open that a change of the source would discard.
+    pub channel_order_dirty: Rc<RefCell<bool>>,
 }
 
 // Yew 0.22 changed UseStateHandle::PartialEq to compare by handle identity instead of value.

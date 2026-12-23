@@ -324,7 +324,14 @@ async fn parse_sources_file_with_revision(
     })
     .await
     .map_err(|join_err| TuliproxError::ConfigSource(format!("Failed to read sources-config file: {join_err}")))?;
-    parsed.map(|sources| (sources, revision)).map_err(|err| read_error(&err))
+    // The parser quotes the text around an error, which can hold a resolved password here.
+    parsed.map(|sources| (sources, revision)).map_err(|err| {
+        TuliproxError::ConfigSource(format!(
+            "Can't read the sources-config file {}: {}",
+            sources_file.display(),
+            yaml_error_without_content(&err)
+        ))
+    })
 }
 
 pub fn resolve_template_and_mapping_paths(
@@ -864,7 +871,9 @@ pub async fn read_initial_app_config(
     }
     sources_dto.templates = None;
     let mut sources: SourcesConfig = SourcesConfig::try_from(sources_dto)?;
-    sources.templates = sources.templates.or_else(|| prepared_templates.clone());
+    // The live sources carry the merged templates, so the filters of preview,
+    // radio and TV also know the ones from template.yml and the mapping files.
+    sources.templates.clone_from(&prepared_templates);
     let mut config: Config = Config::from(config_dto);
     config.prepare(config_path, paths.home_path.as_str())?;
     paths.storage_path.clone_from(&config.storage_dir);
@@ -1003,7 +1012,10 @@ fn read_api_proxy_file_inner(
                 }
                 Ok(Some(api_proxy_dto))
             }
-            Err(err) => Err(TuliproxError::Config(format!("can't read api-proxy-config file: {err}"))),
+            Err(err) => Err(TuliproxError::Config(format!(
+                "can't read api-proxy-config file {api_proxy_file}: {}",
+                yaml_error_without_content(&err)
+            ))),
         }
     })
 }
@@ -1228,6 +1240,15 @@ pub async fn save_api_proxy_preserving_env(
         }
         to_json(&wanted)?
     };
+    // A reference whose style fits no YAML form only fails the save when it
+    // stays in the written config. Changed or deleted fields never reach it.
+    if has_unmarkable_env_scalar(&config) {
+        return Err(TuliproxError::Config(
+            "a value with an environment variable in api-proxy.yml can't be written back unchanged, \
+             use a variable without both kinds of quotes"
+                .to_string(),
+        ));
+    }
     let mut scalars = Vec::new();
     take_env_scalars(&mut config, &mut scalars);
     let mut text = config_to_yaml(&config)?;
@@ -1242,7 +1263,20 @@ pub async fn save_api_proxy_preserving_env(
 /// Mark in front of a value of the file that holds an env reference. The
 /// YAML text that belongs in the file follows it.
 const ENV_SCALAR_MARK: char = '\u{FDD0}';
+/// Mark in front of a value whose env reference fits no YAML style. The raw
+/// reference follows it. Only an error when the value stays in the written
+/// config, so a changed or deleted field never fails the save for it.
+const ENV_SCALAR_UNMARKABLE: char = '\u{FDD1}';
 const ENV_SCALAR_TOKEN: &str = "tuliprox-env-scalar-";
+
+fn has_unmarkable_env_scalar(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.strip_prefix(ENV_SCALAR_UNMARKABLE).is_some_and(|scalar| scalar.contains("${env:")),
+        Value::Array(items) => items.iter().any(has_unmarkable_env_scalar),
+        Value::Object(fields) => fields.values().any(has_unmarkable_env_scalar),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
 
 /// The value that a YAML text with env references loads as. No error text
 /// leaves this function, because it can show a resolved secret.
@@ -1255,9 +1289,10 @@ fn load_env_scalar(yaml: &str) -> Option<Value> {
 /// Replaces every value with an env reference by its mark and its YAML text.
 /// References are replaced before the YAML is parsed, so the quotes decide how
 /// a value such as `secret #1` is read. Only a text that loads as the same value
-/// as in the file is taken, and quotes found in the file come first. It is an
-/// error when none does, because the save would change the value.
-fn mark_env_scalars(raw: &mut Value, resolved: &Value, file: &str) -> Result<(), TuliproxError> {
+/// as in the file is taken, and quotes found in the file come first. When no
+/// text does, the value keeps the raw reference behind the unmarkable mark;
+/// the save refuses it only when the value stays in the written config.
+fn mark_env_scalars(raw: &mut Value, resolved: &Value, file: &str) {
     match raw {
         Value::String(text) if text.contains("${env:") => {
             let double = Value::from(text.as_str()).to_string();
@@ -1267,32 +1302,27 @@ fn mark_env_scalars(raw: &mut Value, resolved: &Value, file: &str) -> Result<(),
             if !file.contains(styles[0].as_str()) {
                 styles.rotate_right(1);
             }
-            let Some(style) = styles.iter().find(|style| load_env_scalar(style).as_ref() == Some(resolved)) else {
-                return Err(TuliproxError::Config(
-                    "a value with an environment variable in api-proxy.yml can't be written back unchanged, \
-                     use a variable without both kinds of quotes"
-                        .to_string(),
-                ));
-            };
-            *text = format!("{ENV_SCALAR_MARK}{style}");
+            match styles.iter().find(|style| load_env_scalar(style).as_ref() == Some(resolved)) {
+                Some(style) => *text = format!("{ENV_SCALAR_MARK}{style}"),
+                None => *text = format!("{ENV_SCALAR_UNMARKABLE}{text}"),
+            }
         }
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 if let Some(resolved) = resolved.get(index) {
-                    mark_env_scalars(item, resolved, file)?;
+                    mark_env_scalars(item, resolved, file);
                 }
             }
         }
         Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
                 if let Some(resolved) = resolved.get(key) {
-                    mark_env_scalars(field, resolved, file)?;
+                    mark_env_scalars(field, resolved, file);
                 }
             }
         }
         _ => {}
     }
-    Ok(())
 }
 
 fn env_scalar_token(index: usize) -> String { format!("{ENV_SCALAR_TOKEN}{index}-end") }
@@ -1313,6 +1343,30 @@ fn take_env_scalars(value: &mut Value, scalars: &mut Vec<String>) {
     }
 }
 
+/// Position of a YAML error, with the field name for a missing field. The parser quotes the text around an
+/// error, the values it stumbled over and unknown field names; all of them can be a password of the file, or
+/// one that an env reference resolved to, and are left out.
+fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
+    let message = err.render_with_options(serde_saphyr::render_options! { snippets: serde_saphyr::SnippetMode::Off });
+    // The parser takes the name of a missing field from the schema, unless an unknown field stands before it.
+    let reason = if message.contains("unknown field `") {
+        "unknown field".to_string()
+    } else {
+        message
+            .split_once("missing field `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .filter(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .map_or_else(
+                || "invalid YAML or a value of the wrong type".to_string(),
+                |(name, _)| format!("missing field `{name}`"),
+            )
+    };
+    match err.location() {
+        Some(location) => format!("{reason} at line {}, column {}", location.line(), location.column()),
+        None => reason,
+    }
+}
+
 /// Reads the api-proxy file once and parses it as written and with env
 /// references resolved. The two results pair up by position. The file as
 /// written stays untyped, because a reference can stand for a number.
@@ -1327,16 +1381,19 @@ fn read_api_proxy_raw_and_resolved(api_proxy_file: &str) -> Result<Option<(Value
     utils::file_reader(std::io::Cursor::new(content.as_slice()))
         .read_to_string(&mut text)
         .map_err(|err| TuliproxError::Config(format!("can't read api-proxy-config file: {err}")))?;
-    let mut raw: Value = shared::utils::yaml_from_reader(text.as_bytes())
-        .map_err(|err| TuliproxError::Config(format!("can't read api-proxy-config file: {err}")))?;
-    let resolved_text = resolve_env_var(&text);
-    // The parser quotes the text around an error, which holds resolved secrets here.
-    let unreadable = |_| {
-        TuliproxError::Config("can't read api-proxy-config file with its environment variables resolved".to_string())
+    // The parser quotes the text around an error, which can hold a plain or resolved password here.
+    let syntax_error = |err: serde_saphyr::Error| {
+        TuliproxError::Config(format!(
+            "can't read api-proxy-config file {api_proxy_file}: {}",
+            yaml_error_without_content(&err)
+        ))
     };
-    let resolved: ApiProxyConfigDto = shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(unreadable)?;
-    let untyped: Value = shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(unreadable)?;
-    mark_env_scalars(&mut raw, &untyped, &text)?;
+    let mut raw: Value = shared::utils::yaml_from_reader(text.as_bytes()).map_err(syntax_error)?;
+    let resolved_text = resolve_env_var(&text);
+    let resolved: ApiProxyConfigDto =
+        shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(syntax_error)?;
+    let untyped: Value = shared::utils::yaml_from_reader(resolved_text.as_bytes()).map_err(syntax_error)?;
+    mark_env_scalars(&mut raw, &untyped, &text);
     Ok(Some((raw, resolved)))
 }
 
@@ -1361,6 +1418,17 @@ fn has_env_reference(value: &Value) -> bool {
     }
 }
 
+/// Whether a resolved list entry and its wanted form are the same entry.
+/// Normalization can rewrite the text: country codes change their case and
+/// networks take their canonical address while a duplicate drops out.
+fn same_list_entry(resolved: &str, wanted: &str) -> bool {
+    let resolved = resolved.trim();
+    let wanted = wanted.trim();
+    resolved.eq_ignore_ascii_case(wanted)
+        || shared::model::canonical_cidr(resolved)
+            .is_some_and(|canonical| Some(canonical.as_str()) == shared::model::canonical_cidr(wanted).as_deref())
+}
+
 /// Puts the env references of `raw` back into `target` for every field
 /// whose wanted value still equals the resolved one. List entries pair up
 /// by value, so an edit of one entry keeps the references of the others.
@@ -1374,9 +1442,11 @@ fn keep_env_references(target: &mut Value, raw: &Value, resolved: &Value, wanted
                 let Some(text) = target.as_str() else { continue };
                 let unchanged = raw.iter().find(|raw| {
                     raw.as_str()
-                        .and_then(|raw| raw.strip_prefix(ENV_SCALAR_MARK))
+                        .and_then(|raw| {
+                            raw.strip_prefix(ENV_SCALAR_MARK).or_else(|| raw.strip_prefix(ENV_SCALAR_UNMARKABLE))
+                        })
                         .and_then(load_env_scalar)
-                        .is_some_and(|raw| raw.as_str().is_some_and(|raw| raw.trim().eq_ignore_ascii_case(text)))
+                        .is_some_and(|raw| raw.as_str().is_some_and(|raw| same_list_entry(raw, text)))
                 });
                 if let Some(raw) = unchanged {
                     target.clone_from(raw);
@@ -3943,11 +4013,53 @@ plans:
         std::env::remove_var("TULIPROX_TEST_SAVE_NO_STYLE");
     }
 
+    #[tokio::test]
+    async fn replacing_a_block_scalar_env_password_saves() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_BLOCKED_NEW", "a\"b'c #1");
+        let yaml = ALICE_YAML.replace("alicepass", "|-\n          ${env:TULIPROX_TEST_SAVE_BLOCKED_NEW}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let live = loaded_api_proxy(&app_config).await;
+        let mut wanted = shared::model::ApiProxyConfigDto::from(&live);
+        wanted.user[0].credentials[0].password = "newpass".to_string();
+
+        super::save_api_proxy_preserving_env(&proxy_path.to_string_lossy(), &dir.path().to_string_lossy(), &wanted)
+            .await
+            .expect("replacing the password must save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(text.contains("newpass"), "{text}");
+        assert!(!text.contains("TULIPROX_TEST_SAVE_BLOCKED_NEW"), "{text}");
+        std::env::remove_var("TULIPROX_TEST_SAVE_BLOCKED_NEW");
+    }
+
+    #[tokio::test]
+    async fn deleting_an_account_with_a_block_scalar_env_password_saves() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_BLOCKED_DEL", "a\"b'c #1");
+        let yaml = ALICE_YAML.replace("alicepass", "|-\n          ${env:TULIPROX_TEST_SAVE_BLOCKED_DEL}");
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        disable_auto_write(&app_config);
+        let live = loaded_api_proxy(&app_config).await;
+        let mut wanted = shared::model::ApiProxyConfigDto::from(&live);
+        wanted.user[0].credentials.clear();
+
+        super::save_api_proxy_preserving_env(&proxy_path.to_string_lossy(), &dir.path().to_string_lossy(), &wanted)
+            .await
+            .expect("deleting the account must save");
+
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(!text.contains("TULIPROX_TEST_SAVE_BLOCKED_DEL"), "{text}");
+        assert!(!text.contains("alice"), "{text}");
+        std::env::remove_var("TULIPROX_TEST_SAVE_BLOCKED_DEL");
+    }
+
     #[test]
     fn a_list_that_lost_a_duplicate_keeps_its_env_reference() {
         std::env::set_var("TULIPROX_TEST_SAVE_COUNTRY", "de");
         let mut raw = serde_json::json!(["${env:TULIPROX_TEST_SAVE_COUNTRY}", "DE"]);
-        super::mark_env_scalars(&mut raw, &serde_json::json!(["de", "DE"]), "").expect("styles");
+        super::mark_env_scalars(&mut raw, &serde_json::json!(["de", "DE"]), "");
         let mut target = serde_json::json!(["DE", "AT"]);
         let wanted = target.clone();
 
@@ -3955,6 +4067,20 @@ plans:
 
         assert_eq!(target, serde_json::json!(["\u{FDD0}${env:TULIPROX_TEST_SAVE_COUNTRY}", "AT"]));
         std::env::remove_var("TULIPROX_TEST_SAVE_COUNTRY");
+    }
+
+    #[test]
+    fn a_network_that_lost_a_duplicate_keeps_its_env_reference() {
+        std::env::set_var("TULIPROX_TEST_SAVE_NETWORK", "192.168.1.5/24");
+        let mut raw = serde_json::json!(["${env:TULIPROX_TEST_SAVE_NETWORK}", "192.168.1.0/24"]);
+        super::mark_env_scalars(&mut raw, &serde_json::json!(["192.168.1.5/24", "192.168.1.0/24"]), "");
+        let mut target = serde_json::json!(["192.168.1.0/24", "10.0.0.0/8"]);
+        let wanted = target.clone();
+
+        super::keep_env_references(&mut target, &raw, &serde_json::json!(["192.168.1.0/24"]), &wanted, &[]);
+
+        assert_eq!(target, serde_json::json!(["\u{FDD0}${env:TULIPROX_TEST_SAVE_NETWORK}", "10.0.0.0/8"]));
+        std::env::remove_var("TULIPROX_TEST_SAVE_NETWORK");
     }
 
     #[tokio::test]
@@ -4004,6 +4130,133 @@ plans:
         assert!(!err.to_string().contains("leaked-secret"), "secret in the error: {err}");
         assert_eq!(tokio::fs::read_to_string(path.as_ref()).await.expect("api-proxy.yml"), yaml);
         std::env::remove_var("TULIPROX_TEST_SAVE_YAML_PW");
+    }
+
+    #[tokio::test]
+    async fn a_syntax_error_in_api_proxy_names_file_and_position_without_content() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = ALICE_YAML.replace("alicepass", "\"plainsecret9");
+        let path = dir.path().join("api-proxy.yml");
+        tokio::fs::write(&path, &yaml).await.expect("api-proxy.yml");
+        let path_text = path.to_string_lossy();
+
+        let err = super::read_api_proxy_raw_and_resolved(&path_text).expect_err("syntax error must fail");
+        let message = err.to_string();
+        assert!(!message.contains("plainsecret9"), "secret in the error: {message}");
+        assert!(message.contains(path_text.as_ref()), "file missing in the error: {message}");
+        assert!(message.contains("line"), "line missing in the error: {message}");
+    }
+
+    #[tokio::test]
+    async fn a_resolved_syntax_error_in_api_proxy_names_file_and_position_without_content() {
+        let dir = tempdir().expect("temp dir");
+        std::env::set_var("TULIPROX_TEST_SAVE_YAML_PW2", "resolvedsecret7");
+        let yaml = ALICE_YAML.replace("alicepass", "\"${env:TULIPROX_TEST_SAVE_YAML_PW2}");
+        let path = dir.path().join("api-proxy.yml");
+        tokio::fs::write(&path, &yaml).await.expect("api-proxy.yml");
+        let path_text = path.to_string_lossy();
+
+        let err = super::read_api_proxy_file(&path_text, true).expect_err("syntax error must fail");
+        let message = err.to_string();
+        assert!(!message.contains("resolvedsecret7"), "secret in the error: {message}");
+        assert!(message.contains(path_text.as_ref()), "file missing in the error: {message}");
+        assert!(message.contains("line"), "line missing in the error: {message}");
+        std::env::remove_var("TULIPROX_TEST_SAVE_YAML_PW2");
+    }
+
+    #[tokio::test]
+    async fn a_syntax_error_in_sources_names_file_and_position_without_content() {
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join("source.yml");
+        let yaml = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\n    password: \"plainsecret9\nsources: []\n";
+        tokio::fs::write(&path, yaml).await.expect("source.yml");
+        let path_text = path.to_string_lossy();
+
+        let err = super::parse_sources_file_from_path(&path, true).await.expect_err("syntax error must fail");
+        let message = err.to_string();
+        assert!(!message.contains("plainsecret9"), "secret in the error: {message}");
+        assert!(message.contains(path_text.as_ref()), "file missing in the error: {message}");
+        assert!(message.contains("line"), "line missing in the error: {message}");
+    }
+
+    #[test]
+    fn a_yaml_error_keeps_its_reason_but_no_value_of_the_file() {
+        let message = |yaml: &str| {
+            let err = shared::utils::yaml_from_str::<shared::model::SourcesConfigDto>(yaml).expect_err("broken yaml");
+            super::yaml_error_without_content(&err)
+        };
+
+        let unknown = message("inputs:\n  - name: demo\n    passwort: plainsecret9\nsources: []\n");
+        assert!(unknown.starts_with("unknown field at line 3"), "{unknown}");
+        assert!(!unknown.contains("passwort") && !unknown.contains("plainsecret9"), "{unknown}");
+        for value in ["plainsecret9", "'plain\"secret9'", "47119"] {
+            let wrong_type = message(&format!("inputs: {value}\nsources: []\n"));
+            assert!(wrong_type.contains("line 1"), "{wrong_type}");
+            assert!(!wrong_type.contains("secret9") && !wrong_type.contains("47119"), "{wrong_type}");
+        }
+        for yaml in [
+            "inputs:\n  - name: demo\n    type: plainsecret9\nsources: []\n",
+            "inputs: []\nplainsecret9: 1\nplainsecret9: 2\nsources: []\n",
+            "inputs: !plainsecret9 []\nsources: []\n",
+        ] {
+            if let Err(err) = shared::utils::yaml_from_str::<shared::model::SourcesConfigDto>(yaml) {
+                let text = super::yaml_error_without_content(&err);
+                assert!(!text.contains("plainsecret9"), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_loads_the_merged_templates_into_the_live_sources() {
+        let dir = tempdir().expect("temp dir");
+        let config_dir = dir.path().join("config");
+        tokio::fs::create_dir_all(&config_dir).await.expect("config dir");
+        tokio::fs::write(config_dir.join("config.yml"), "storage_dir: data\napi:\n  host: 0.0.0.0\n  port: 8901\n")
+            .await
+            .expect("config file");
+        tokio::fs::write(
+            config_dir.join("source.yml"),
+            "templates:\n  - name: inline_group\n    value: Sports\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: default\n        output:\n          - type: m3u\n",
+        )
+        .await
+        .expect("source file");
+        tokio::fs::write(config_dir.join("template.yml"), "templates:\n  - name: file_group\n    value: News\n")
+            .await
+            .expect("template file");
+        tokio::fs::write(
+            config_dir.join("mapping.yml"),
+            "mappings:\n  templates:\n    - name: mapping_group\n      value: Docs\n  mapping:\n    - id: sports\n",
+        )
+        .await
+        .expect("mapping file");
+
+        let mut paths = ConfigPaths {
+            home_path: config_dir.to_string_lossy().into_owned(),
+            config_path: config_dir.to_string_lossy().into_owned(),
+            storage_path: String::new(),
+            config_file_path: config_dir.join("config.yml").to_string_lossy().into_owned(),
+            sources_file_path: config_dir.join("source.yml").to_string_lossy().into_owned(),
+            mapping_file_path: Some(config_dir.join("mapping.yml").to_string_lossy().into_owned()),
+            mapping_files_used: None,
+            template_file_path: Some(config_dir.join("template.yml").to_string_lossy().into_owned()),
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: config_dir.join("api-proxy.yml").to_string_lossy().into_owned(),
+            custom_stream_response_path: None,
+        };
+        let app_config = super::read_initial_app_config(&mut paths, true, true, false).await.expect("app config");
+
+        let mut names: Vec<String> = app_config
+            .sources
+            .load()
+            .templates
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|template| template.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["file_group", "inline_group", "mapping_group"]);
     }
 
     #[tokio::test]

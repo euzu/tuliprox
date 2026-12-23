@@ -704,8 +704,6 @@ struct AppHlsOriginAccountRuntime {
     handoff_in_flight: Arc<AtomicBool>,
     /// Incident budget created lazily on the first member-handoff trigger.
     handoff_budget: Arc<tokio::sync::Mutex<Option<FailoverBudget>>>,
-    /// Group failover config cached for the lifetime of this runtime (see [`Self::group_failover_config`]).
-    cached_failover: std::sync::OnceLock<Option<FailoverGroupRuntimeConfig>>,
     /// Cooldown timestamp for manual member switches on this shared cache session.
     last_manual_switch: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
@@ -739,7 +737,6 @@ impl AppHlsOriginAccountRuntime {
             fingerprint,
             handoff_in_flight: Arc::new(AtomicBool::new(false)),
             handoff_budget: Arc::new(tokio::sync::Mutex::new(None)),
-            cached_failover: std::sync::OnceLock::new(),
             last_manual_switch: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -748,15 +745,11 @@ impl AppHlsOriginAccountRuntime {
 impl AppHlsOriginAccountRuntime {
     /// Runtime failover settings of the group the session belongs to; `None` for single-item sessions.
     fn group_failover_config(&self, session: &HlsSession) -> Option<FailoverGroupRuntimeConfig> {
-        // Computed once for this runtime. A live session keeps its runtime across member handoffs,
-        // so a config reload is not observed for the rest of the session; that is acceptable because
-        // these values are timing thresholds, not routing decisions.
-        *self.cached_failover.get_or_init(|| {
-            let (target_id, _) = session.key.group_identity()?;
-            let app_state = self.app_state.upgrade()?;
-            let target = app_state.app_config.get_target_by_id(target_id)?;
-            Some(group_playback_settings(&app_state, &target).failover)
-        })
+        // Read each time: a live session keeps its runtime across member handoffs and config reloads.
+        let (target_id, _) = session.key.group_identity()?;
+        let app_state = self.app_state.upgrade()?;
+        let target = app_state.app_config.get_target_by_id(target_id)?;
+        Some(group_playback_settings(&app_state, &target).failover)
     }
 }
 
@@ -1658,6 +1651,32 @@ pub(crate) async fn find_hls_group_playback(
 mod tests {
     use super::*;
     use tuliprox_hls::api::{HlsSession, HlsSessionKey};
+
+    #[tokio::test]
+    async fn a_running_session_follows_changed_failover_settings() {
+        let env = crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv::builder(&["solis", "korath"])
+            .build()
+            .await;
+        let runtime = AppHlsOriginAccountRuntime::new(
+            Arc::downgrade(&env.app_state),
+            1,
+            Arc::from("solis"),
+            String::new(),
+            String::new(),
+            crate::api::api_utils::tests::create_test_fingerprint(([127, 0, 0, 1], 55_340).into()),
+        );
+        let session = HlsSession::new(HlsSessionKey::for_group(env.target.id, env.group_vid), b"secret", 0);
+        let timeout = |runtime: &AppHlsOriginAccountRuntime| {
+            runtime.group_failover_config(&session).map(|failover| failover.no_data_timeout_secs)
+        };
+        assert_eq!(timeout(&runtime), Some(8));
+
+        let mut config = (*env.app_state.app_config.config.load_full()).clone();
+        config.failover_groups.failover.no_data_timeout_secs = 12;
+        env.app_state.app_config.config.store(Arc::new(config));
+
+        assert_eq!(timeout(&runtime), Some(12));
+    }
 
     #[test]
     fn rebind_publication_rejects_superseded_work_binding_and_gc() {

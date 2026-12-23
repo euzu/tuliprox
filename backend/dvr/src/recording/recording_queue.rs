@@ -49,7 +49,7 @@ const MAX_COLLISION_PROBES: usize = 1000;
 /// woken one-at-a-time in descending priority order (lowest i8 = highest priority).
 struct RecordingWaiter {
     id: u64,
-    input_name: Option<Arc<str>>,
+    input_names: Vec<Arc<str>>,
     priority: i8,
     notify: Arc<Notify>,
 }

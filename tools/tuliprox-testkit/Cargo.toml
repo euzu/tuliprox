@@ -8,6 +8,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+aes.workspace = true
 axum = { workspace = true, features = ["macros", "default", "ws"] }
 base64.workspace = true
 blake3.workspace = true

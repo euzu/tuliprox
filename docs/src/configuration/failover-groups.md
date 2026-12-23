@@ -155,6 +155,20 @@ Each switch emits the event `failover_group.member_switched` (with the reason); 
 Live HLS playback switches members at runtime too, with the same `failover` limits (see
 [HLS behavior](#hls-behavior)).
 
+### Recordings
+
+A live recording of a group channel uses the group as well:
+
+- **Start.** The recording first asks for a slot on the input it was planned with. When that input is full, it takes
+  a free slot on the input of another member instead of waiting. Only when all of them are full does it wait, for the
+  first input that gets a free slot. The limits for recordings (`reserve_slots_for_users`,
+  `max_background_per_provider`) apply to every input.
+- **While recording.** An MPEG-TS recording switches members by the rules above and writes on into the same file. It
+  never uses the provider grace slot and does not take slots that are reserved for viewers. When a viewer preempts it
+  after a switch, it goes back to the queue like any other recording.
+- **Maintenance.** A recording does not start on an input in maintenance and does not switch to one.
+- When no member can be opened, the recording is retried by its retry settings. The notice video is never recorded.
+
 ### Active Streams and manual switching
 
 The **Active Streams** view (Dashboard → Active Streams) shows the active member (member title, input name, and

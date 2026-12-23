@@ -13,7 +13,7 @@ use futures::StreamExt;
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write,
     net::SocketAddr,
     path::PathBuf,
@@ -1416,7 +1416,7 @@ async fn hls_fault_response(state: &OriginState, resource: &str, account: Option
     let faults = state.faults.lock().await;
     let status = if resource == "index.m3u8" {
         faults.manifest_status_for(account)
-    } else if has_ts_extension(resource) {
+    } else if has_segment_extension(resource) {
         faults.segment_status_for(account)
     } else {
         None
@@ -1424,8 +1424,10 @@ async fn hls_fault_response(state: &OriginState, resource: &str, account: Option
     Some(fault_status_response(status))
 }
 
-fn has_ts_extension(path: &str) -> bool {
-    std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+fn has_segment_extension(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("m4s"))
 }
 
 /// First media sequence of a realtime HLS window: wall-clock time since the origin started divided
@@ -1486,10 +1488,29 @@ async fn hls_index_manifest(
     let playlist = if let Some(profile) = &state.hls_profile {
         let duration = profile.segment_duration_secs.unwrap_or(4);
         let first = if realtime { sequence_val } else { sequence_val.saturating_sub(1) / 10 };
-        let mut playlist =
-            format!("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{duration}\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        let account_profile = profile.account_profile(account);
+        let version = if account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::Fmp4 { 7 } else { 3 };
+        let mut playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:{version}\n#EXT-X-TARGETDURATION:{duration}\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
+        );
+        if account_profile.encryption == tuliprox_testkit::hls_probe::HlsEncryption::Aes128 {
+            let label = tuliprox_testkit::hls_probe::account_label(account);
+            let iv = tuliprox_testkit::hls_probe::format_iv(&tuliprox_testkit::hls_probe::account_iv(&label));
+            let _ = writeln!(
+                playlist,
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin?run={}{account_query}\",IV={iv}",
+                state.run_id.0
+            );
+        }
+        let extension = if account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::Fmp4 {
+            let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init.mp4?run={}{account_query}\"", state.run_id.0);
+            "m4s"
+        } else {
+            "ts"
+        };
         for seq in first..first + u64::from(profile.window_segments) {
-            let _ = writeln!(playlist, "#EXTINF:{duration}.0,\n{seq}.ts?run={}{account_query}", state.run_id.0);
+            let _ =
+                writeln!(playlist, "#EXTINF:{duration}.0,\n{seq}.{extension}?run={}{account_query}", state.run_id.0);
         }
         playlist
     } else {
@@ -1499,6 +1520,44 @@ async fn hls_index_manifest(
         )
     };
     hls_guarded_response(Bytes::from(playlist), "application/vnd.apple.mpegurl", conn_id, req_id, &state.tracker).await
+}
+
+/// Key and init segment bodies for one account, named by the EXT-X-KEY and EXT-X-MAP tags of
+/// the profile playlist. Other resources fall through to segment handling.
+async fn hls_key_or_init_response(
+    state: &OriginState,
+    resource: &str,
+    account: Option<&str>,
+    conn_id: u64,
+    req_id: u64,
+) -> Option<Response> {
+    let label = tuliprox_testkit::hls_probe::account_label(account);
+    match resource {
+        "key.bin" => {
+            let key = tuliprox_testkit::hls_probe::account_key(&label);
+            Some(
+                hls_guarded_response(
+                    Bytes::copy_from_slice(&key),
+                    "application/octet-stream",
+                    conn_id,
+                    req_id,
+                    &state.tracker,
+                )
+                .await,
+            )
+        }
+        "init.mp4" => Some(
+            hls_guarded_response(
+                tuliprox_testkit::hls_probe::init_segment(&label),
+                "video/mp4",
+                conn_id,
+                req_id,
+                &state.tracker,
+            )
+            .await,
+        ),
+        _ => None,
+    }
 }
 
 async fn hls(
@@ -1539,7 +1598,13 @@ async fn hls(
     if resource == "index.m3u8" {
         return hls_index_manifest(&state, marker, &query, account, conn_id, req_id).await;
     }
-    let segment = resource.strip_suffix(".ts").and_then(|part| part.parse::<u64>().ok());
+    if let Some(response) = hls_key_or_init_response(&state, resource, account, conn_id, req_id).await {
+        return response;
+    }
+    let segment = resource
+        .strip_suffix(".ts")
+        .or_else(|| resource.strip_suffix(".m4s"))
+        .and_then(|part| part.parse::<u64>().ok());
     let Some(sequence) = segment else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1554,7 +1619,20 @@ async fn hls(
             *response.status_mut() = status;
             return response;
         }
-        return profiled_hls_response(&state, profile, marker, sequence, conn_id, req_id, segment_rate).await;
+        let account_profile = profile.account_profile(account);
+        let label = tuliprox_testkit::hls_probe::account_label(account);
+        return profiled_hls_response(
+            &state,
+            profile,
+            &account_profile,
+            &label,
+            marker,
+            sequence,
+            conn_id,
+            req_id,
+            segment_rate,
+        )
+        .await;
     }
     let frame =
         Frame::synthetic(&state.run_id, &OriginStreamId::new(format!("hls-presentation-{marker}")), marker, sequence);
@@ -1577,9 +1655,12 @@ async fn hls(
     hls_guarded_response(encoded.freeze(), "video/mp2t", conn_id, req_id, &state.tracker).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn profiled_hls_response(
     state: &OriginState,
     profile: &tuliprox_testkit::hls_probe::HlsOriginProfile,
+    account_profile: &tuliprox_testkit::hls_probe::AccountHlsProfile,
+    label: &str,
     marker: u32,
     sequence: u64,
     conn_id: u64,
@@ -1589,13 +1670,46 @@ async fn profiled_hls_response(
     let Ok(parts) = tuliprox_testkit::hls_probe::segment_parts(&state.run_id, marker, sequence) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let prefix_len = parts.0.len();
+    let mut combined = BytesMut::with_capacity(parts.0.len() + parts.1.len());
+    combined.extend_from_slice(&parts.0);
+    combined.extend_from_slice(&parts.1);
+    if account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::MpegTs {
+        combined.extend_from_slice(&tuliprox_testkit::hls_probe::account_token_bytes(label));
+    }
+    let clear_ts = account_profile.encryption == tuliprox_testkit::hls_probe::HlsEncryption::None
+        && account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::MpegTs;
+    let (payload, content_type): (Bytes, &'static str) = if clear_ts {
+        (combined.freeze(), "video/mp2t")
+    } else {
+        let plaintext: Bytes = match account_profile.container {
+            tuliprox_testkit::hls_probe::HlsContainer::MpegTs => combined.freeze(),
+            tuliprox_testkit::hls_probe::HlsContainer::Fmp4 => {
+                tuliprox_testkit::hls_probe::media_segment(label, sequence, &combined)
+            }
+        };
+        let payload = match account_profile.encryption {
+            tuliprox_testkit::hls_probe::HlsEncryption::None => plaintext,
+            tuliprox_testkit::hls_probe::HlsEncryption::Aes128 => {
+                let key = tuliprox_testkit::hls_probe::account_key(label);
+                let iv = tuliprox_testkit::hls_probe::account_iv(label);
+                match tuliprox_testkit::hls_probe::encrypt_aes128_cbc_pkcs7(&plaintext, &key, &iv) {
+                    Ok(encrypted) => Bytes::from(encrypted),
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            }
+        };
+        let content_type = if account_profile.container == tuliprox_testkit::hls_probe::HlsContainer::Fmp4 {
+            "video/iso.segment"
+        } else {
+            "video/mp2t"
+        };
+        (payload, content_type)
+    };
     if let Some(bytes_per_second) = segment_rate {
-        let mut payload = BytesMut::with_capacity(parts.0.len() + parts.1.len());
-        payload.extend_from_slice(&parts.0);
-        payload.extend_from_slice(&parts.1);
         return slow_hls_guarded_response(
-            payload.freeze(),
-            "video/mp2t",
+            payload,
+            content_type,
             conn_id,
             req_id,
             &state.tracker,
@@ -1604,7 +1718,7 @@ async fn profiled_hls_response(
         )
         .await;
     }
-    let length = (parts.0.len() + parts.1.len()) as u64;
+    let length = payload.len() as u64;
     let _evict_rx =
         state.tracker.on_body_started(conn_id, req_id, if profile.unknown_length { None } else { Some(length) }).await;
     let bytes_emitted = Arc::new(AtomicU64::new(0));
@@ -1617,7 +1731,11 @@ async fn profiled_hls_response(
         closed: Arc::new(AtomicBool::new(false)),
         evicted: Arc::new(AtomicBool::new(false)),
     });
-    let stream = tuliprox_testkit::hls_probe::segment_stream(parts, profile, sequence).map(move |item| {
+    // Clear MPEG-TS keeps the original frame boundary between the streamed chunks; transformed
+    // payloads split in half so the prefix delay and abort injection keep their shape.
+    let split = if clear_ts { prefix_len } else { payload.len() / 2 };
+    let stream_parts = (payload.slice(..split), payload.slice(split..));
+    let stream = tuliprox_testkit::hls_probe::segment_stream(stream_parts, profile, sequence).map(move |item| {
         let _keep_guard = &guard;
         if let Ok(chunk) = &item {
             bytes_emitted.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -1625,7 +1743,7 @@ async fn profiled_hls_response(
         item
     });
     let mut response = Response::new(Body::from_stream(stream));
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     if !profile.unknown_length {
         if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
             response.headers_mut().insert(header::CONTENT_LENGTH, value);
@@ -1974,6 +2092,7 @@ async fn run_hls_until_released(
     assert_headers: Option<BTreeMap<String, String>>,
     ready: oneshot::Sender<Option<String>>,
     mut release: oneshot::Receiver<()>,
+    accounts: watch::Sender<BTreeSet<String>>,
 ) -> Result<PlaybackOutcome, TestkitError> {
     let mut ready = Some(ready);
     // Later rounds reload the resolved media playlist like a player; re-entering the entry URL
@@ -2015,7 +2134,7 @@ async fn run_hls_until_released(
                     PlaybackOutcome::UnexpectedEof { frames: 0, bytes: 0 }
                 });
             }
-            result = read_playlist(&mut playlist_url, &expected_run_id, expected_marker, required_frames, &headers) => {
+            result = read_playlist(&mut playlist_url, &expected_run_id, expected_marker, required_frames, &headers, &accounts) => {
                 if let Err(err) = result {
                     return Ok(if ready.is_none() {
                         PlaybackOutcome::StreamInterrupted {
@@ -2045,11 +2164,22 @@ fn is_hls_manifest_url(url: &str) -> bool {
     })
 }
 
+const VALIDATED_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(20);
+
 struct HeldPlayback {
     playback_id: String,
     release: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<Result<PlaybackOutcome, TestkitError>>,
     resolved_url: Option<String>,
+    /// Origin accounts whose segments an HLS viewer validated; closed for every other viewer.
+    accounts: watch::Receiver<BTreeSet<String>>,
+}
+
+/// Waits until a held HLS viewer validated a segment of `account`; false when it ended or took too long.
+async fn wait_for_validated_account(accounts: &mut watch::Receiver<BTreeSet<String>>, account: &str) -> bool {
+    tokio::time::timeout(VALIDATED_ACCOUNT_TIMEOUT, accounts.wait_for(|seen| seen.contains(account)))
+        .await
+        .is_ok_and(|seen| seen.is_ok())
 }
 
 fn matches_expected_eviction(
@@ -2420,7 +2550,13 @@ async fn start_held_vod_playback(
                     Err(err) => Err(TestkitError::Protocol(format!("task error: {err}"))),
                 }
             } else {
-                Ok(Ok(HeldPlayback { playback_id, release: release_tx, task, resolved_url: None }))
+                Ok(Ok(HeldPlayback {
+                    playback_id,
+                    release: release_tx,
+                    task,
+                    resolved_url: None,
+                    accounts: watch::channel(BTreeSet::new()).1,
+                }))
             }
         }
         Ok(Err(_)) => match task.await {
@@ -2447,6 +2583,7 @@ async fn start_held_playback(
 ) -> Result<Result<HeldPlayback, PlaybackOutcome>, TestkitError> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
+    let (accounts_tx, accounts) = watch::channel(BTreeSet::new());
     let task = if is_hls_manifest_url(url) {
         tokio::spawn(run_hls_until_released(
             url.to_owned(),
@@ -2457,6 +2594,7 @@ async fn start_held_playback(
             assert_headers,
             ready_tx,
             release_rx,
+            accounts_tx,
         ))
     } else {
         tokio::spawn(run_agent_until_released(
@@ -2471,7 +2609,7 @@ async fn start_held_playback(
         ))
     };
     match tokio::time::timeout(Duration::from_secs(10), ready_rx).await {
-        Ok(Ok(resolved_url)) => Ok(Ok(HeldPlayback { playback_id, release: release_tx, task, resolved_url })),
+        Ok(Ok(resolved_url)) => Ok(Ok(HeldPlayback { playback_id, release: release_tx, task, resolved_url, accounts })),
         Ok(Err(_)) => match task.await {
             Ok(Ok(outcome)) => Ok(Err(outcome)),
             Ok(Err(error)) => Err(error),
@@ -3080,7 +3218,7 @@ fn origin_path_marker(path: &str) -> Option<u32> {
 }
 
 /// True for an HLS media segment request (`/hls/{marker}/{sequence}.ts`), not a manifest.
-fn is_hls_segment_path(path: &str) -> bool { path.starts_with("/hls/") && has_ts_extension(path) }
+fn is_hls_segment_path(path: &str) -> bool { path.starts_with("/hls/") && has_segment_extension(path) }
 
 /// Latest origin request account whose path matches the scoped marker.
 ///
@@ -4949,6 +5087,17 @@ async fn execute_scenario_steps_with_probe<'a>(
                             .release(&stop.playback_id)?;
                     }
                 }
+                if let Some(account) = stop.after_account.as_deref() {
+                    let validated = match held_playbacks.get_mut(&stop.playback_id) {
+                        Some(held) => wait_for_validated_account(&mut held.accounts, account).await,
+                        None => false,
+                    };
+                    if !validated {
+                        eprintln!("stop step {}: the viewer validated no segment of {account}", step.command_id);
+                        any_failed = true;
+                        events.push((stop.playback_id.as_str(), "account_not_validated_before_stop"));
+                    }
+                }
                 if let Some(ts) = tv_ts_playbacks.remove(&stop.playback_id) {
                     abort_playback_task(ts.task).await;
                     events.push((stop.playback_id.as_str(), "stopped"));
@@ -4963,7 +5112,10 @@ async fn execute_scenario_steps_with_probe<'a>(
                         Ok(Ok(PlaybackOutcome::ExplicitStop | PlaybackOutcome::Streaming { .. })) => {
                             events.push((stop.playback_id.as_str(), "stopped"));
                         }
-                        Ok(Ok(_) | Err(_)) | Err(_) => any_failed = true,
+                        ended => {
+                            eprintln!("stop step {}: the playback had already ended: {ended:?}", step.command_id);
+                            any_failed = true;
+                        }
                     }
                 } else if let Some(agent) = remote_playbacks.remove(&stop.playback_id) {
                     let outcome = dispatch_remote_stop(
@@ -6706,7 +6858,11 @@ mod tests {
             .await
             .map_err(|error| TestkitError::Protocol(error.to_string()))?;
         let slow_elapsed = started.elapsed();
-        assert_eq!(fast_body, slow_body);
+        // The bodies carry the same frames and end with the name of their own account.
+        let frames = |body: &[u8], account: &str| {
+            body.strip_suffix(tuliprox_testkit::hls_probe::account_token_bytes(account).as_slice()).map(<[u8]>::to_vec)
+        };
+        assert!(frames(&slow_body, "input-a").is_some_and(|slow| Some(slow) == frames(&fast_body, "input-b")));
         assert!(slow_elapsed >= Duration::from_millis(300), "profile delivery was too fast: {slow_elapsed:?}");
         Ok(())
     }
@@ -7174,6 +7330,7 @@ mod tests {
         assert_eq!(latest_account(&events, Some(17), true), Some(Some("input-b")));
         assert_eq!(latest_account(&events, Some(19), true), None);
         assert!(is_hls_segment_path("/hls/17/3.ts"));
+        assert!(is_hls_segment_path("/hls/17/3.m4s"));
         assert!(!is_hls_segment_path("/hls/17/index.m3u8"));
         assert!(!is_hls_segment_path("/live/17.ts"));
     }

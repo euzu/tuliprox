@@ -3,9 +3,9 @@ use super::{
     cleanup_failed_detected_catchup_hls, connection_priority_for_kind, create_stream_response_details,
     detected_catchup_hls_response,
     failover_group::{
-        acquire_group_member, group_playback_settings, group_representative, group_shared_key, open_failure_class,
-        open_group_member, wait_for_user_capacity, GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest,
-        OpenedGroupMember, PlaybackSource, ProbedPayload,
+        acquire_group_member, excluded_members, group_playback_settings, group_representative, group_shared_key,
+        open_failure_class, open_group_member, reserved_group_member, wait_for_user_capacity, GroupOpenRequest,
+        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, PlaybackSource, ProbedPayload,
     },
     failover_group_runtime::{GroupFailoverContext, GroupFailoverDriver, GroupFailoverStream},
     get_session_reservation_ttl_secs, get_stream_options, is_socket_bound_playback_session, is_stream_share_enabled,
@@ -566,7 +566,8 @@ pub(crate) async fn stream_response_with_provider_handle(
 
     // A recording whose headers change the upstream request must neither join nor publish a share.
     let recording_request_differs = user.is_recording_proxy_user()
-        && crate::api::api_utils::auth::recording_headers_differ(&app_state.app_config, &initial_input);
+        && (crate::api::api_utils::auth::recording_headers_differ(&app_state.app_config, &initial_input)
+            || crate::api::api_utils::auth::recording_headers_differ_for_source(&app_state.app_config, &source));
     let dedicated_active = dedicated && user.player_features.source_switch;
     let allow_shared_reuse = !dedicated_active
         && !recording_request_differs
@@ -782,6 +783,8 @@ pub(crate) async fn stream_response_with_provider_handle(
 
     let mut placeholder_identity = activation.placeholder_identity;
     let mut bound_member: Option<tuliprox_session::MemberBinding> = None;
+    // Where the worker of a recording reads why its slot was closed.
+    let mut recording_slot: Option<Arc<std::sync::atomic::AtomicU8>> = None;
 
     // A group started on an MPEG-TS member can fail over at runtime.
     let (mut stream_details, input, stream_url, mut stream_channel, group_runtime, group_burst_secs) = match &source {
@@ -877,6 +880,13 @@ pub(crate) async fn stream_response_with_provider_handle(
                 is_reopen: false,
                 deadline: start_deadline,
             };
+            let is_recording = user.is_recording_proxy_user();
+            recording_slot = preacquired_provider_handle
+                .as_ref()
+                .and_then(|managed| managed.handle())
+                .map(|handle| Arc::clone(&handle.close_reason));
+            let mut reserved = preacquired_provider_handle
+                .and_then(|handle| reserved_group_member(group, &stream_channel.input_name, *prefer, handle));
             let mut exclude: Vec<usize> = Vec::new();
             let mut demoted_inputs: Vec<Arc<str>> = Vec::new();
             let mut opened: Option<OpenedGroupMember> = None;
@@ -886,13 +896,14 @@ pub(crate) async fn stream_response_with_provider_handle(
                 if remaining.is_zero() {
                     break;
                 }
+                let excluded = excluded_members(app_state, group, user, priority, &exclude);
                 let req = GroupSelectionRequest {
                     mode: mode.clone(),
-                    allow_provider_grace: playback.allow_provider_grace,
-                    exclude: &exclude,
+                    allow_provider_grace: playback.allow_provider_grace && !is_recording,
+                    allow_preempt: !is_recording,
+                    exclude: &excluded,
                     demoted_inputs: &demoted_inputs,
                     prefer: if attempt == 0 { *prefer } else { None },
-                    bypass_maintenance: user.is_recording_proxy_user(),
                     ..GroupSelectionRequest::new(
                         target.name.as_str(),
                         group,
@@ -903,7 +914,11 @@ pub(crate) async fn stream_response_with_provider_handle(
                         connection_kind,
                     )
                 };
-                let acquired = match tokio::time::timeout(remaining, acquire_group_member(app_state, req)).await {
+                let selected = match reserved.take() {
+                    Some(member) => Ok(Ok(member)),
+                    None => tokio::time::timeout(remaining, acquire_group_member(app_state, req)).await,
+                };
+                let acquired = match selected {
                     Ok(Ok(acquired)) => acquired,
                     Ok(Err(GroupSelectionFailure::Maintenance)) => {
                         maintenance_only = exclude.is_empty();
@@ -913,6 +928,10 @@ pub(crate) async fn stream_response_with_provider_handle(
                 };
                 match open_group_member(&open_req, acquired).await {
                     Ok(member) => {
+                        let slot = member.details.provider_handle.as_ref().and_then(|managed| managed.handle());
+                        if let (Some(reason), Some(slot)) = (&recording_slot, slot) {
+                            app_state.active_provider.report_close_reason_to(slot, reason);
+                        }
                         opened = Some(member);
                         break;
                     }
@@ -921,6 +940,13 @@ pub(crate) async fn stream_response_with_provider_handle(
                             demoted_inputs.push(failure.input_name);
                         }
                         exclude.push(failure.index);
+                        // A viewer took the reserved slot: the worker queues the recording again.
+                        if recording_slot.as_ref().is_some_and(|reason| {
+                            reason.load(std::sync::atomic::Ordering::Acquire)
+                                == tuliprox_core::model::ProviderCloseReason::PriorityPreempted as u8
+                        }) {
+                            break;
+                        }
                     }
                 }
             }
@@ -934,7 +960,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     keep_session,
                 )
                 .await;
-                if maintenance_only {
+                if maintenance_only && !is_recording {
                     return StreamPlaybackOutcome::failure(
                         maintenance_rejection_response(
                             app_state,
@@ -964,15 +990,18 @@ pub(crate) async fn stream_response_with_provider_handle(
                     reason: ConnectFailureReason::ProviderConnectionsExhausted,
                     failure_stage: FailureStage::ProviderOpen,
                 });
-                return StreamPlaybackOutcome::failure(
+                // A recording must not capture the notice video.
+                let response = if is_recording {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                } else {
                     create_custom_video_stream_response(
                         &app_state.provider_stream_ctx(),
                         &fingerprint.addr,
                         CustomVideoStreamType::ProviderConnectionsExhausted,
                     )
-                    .into_response(),
-                    FailureClass::Capacity,
-                );
+                    .into_response()
+                };
+                return StreamPlaybackOutcome::failure(response, FailureClass::Capacity);
             };
 
             app_state.event_manager.send_event(EventMessage::FailoverGroupMemberSelected {
@@ -1263,6 +1292,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     share_stream,
                     base_channel: stream_channel.clone(),
                     shared_key: is_stream_shared.then(|| Arc::from(shared_lookup_key.as_ref())),
+                    recording_slot,
                 }),
                 index,
                 burst_secs,

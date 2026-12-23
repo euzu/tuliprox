@@ -5845,6 +5845,7 @@ dependencies = [
 name = "tuliprox-testkit"
 version = "3.4.11"
 dependencies = [
+ "aes",
  "axum",
  "base64 0.23.1",
  "blake3",

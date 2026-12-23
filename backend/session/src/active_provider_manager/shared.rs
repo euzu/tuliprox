@@ -8,7 +8,10 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     net::SocketAddr,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -32,6 +35,8 @@ pub(super) struct SharedAllocation {
     pub(super) created_at: Instant,
     pub(super) cancel_token: Option<CancellationToken>,
     pub(super) session_owner: Option<Arc<str>>,
+    /// Tells the playback that opened the stream why its slot was closed.
+    pub(super) close_reason: Arc<AtomicU8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +374,7 @@ impl ActiveProviderManager {
                 created_at: info.created_at,
                 cancel_token: Some(info.cancel_token),
                 session_owner: info.session_owner,
+                close_reason: info.close_reason,
             },
         );
         connections.shared.key_by_subscriber.insert(subscriber_id, Arc::clone(&shared_key));
@@ -464,6 +470,7 @@ impl ActiveProviderManager {
         shared.allocation = info.allocation;
         shared.cancel_token = Some(info.cancel_token);
         shared.created_at = info.created_at;
+        shared.close_reason = info.close_reason;
         let (priority, kind, created_at) = (shared.priority, shared.kind, shared.created_at);
         // The new allocation serves the shared stream's session owner, not the one it was
         // acquired for.

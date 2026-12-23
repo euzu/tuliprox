@@ -202,7 +202,11 @@ pub fn list_mapping_files(mapping_path: &str) -> Result<Vec<(String, PathBuf)>, 
         return Ok(files
             .into_iter()
             .map(|file| {
-                let name = file.strip_prefix(&path).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+                let name = file.strip_prefix(&path).unwrap_or(&file).to_string_lossy().into_owned();
+                // Only Windows treats a backslash in a file name as a separator. On other
+                // systems it is a valid name character and must stay as written.
+                #[cfg(windows)]
+                let name = name.replace('\\', "/");
                 (name, file)
             })
             .collect());
@@ -420,6 +424,20 @@ mod tests {
         let missing = dir.path().join("nope.yml");
         let files = list_mapping_files(missing.to_str().expect("utf-8 path")).expect("list missing path");
         assert!(files.is_empty(), "a missing path lists no files");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_mapping_files_keeps_a_backslash_in_a_unix_file_name() {
+        let dir = tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a\\b.yml"), "mappings:\n  mapping: []\n").expect("write backslash file");
+        std::fs::create_dir(dir.path().join("a")).expect("write sub dir");
+        std::fs::write(dir.path().join("a/b.yml"), "mappings:\n  mapping: []\n").expect("write sub file");
+
+        let files = list_mapping_files(dir.path().to_str().expect("utf-8 path")).expect("list directory");
+
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["a\\b.yml", "a/b.yml"]);
     }
 
     #[test]

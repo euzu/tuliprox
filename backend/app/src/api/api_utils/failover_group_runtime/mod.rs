@@ -8,8 +8,8 @@ mod tests;
 use super::{
     connection_priority_for_kind,
     failover_group::{
-        acquire_group_member, open_group_member, record_member_failure, GroupOpenRequest, GroupSelectionFailure,
-        GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
+        acquire_group_member, excluded_members, open_group_member, record_member_failure, GroupOpenRequest,
+        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
     },
     get_stream_options, StreamResponseMode,
 };
@@ -31,7 +31,7 @@ use shared::model::{
 };
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{atomic::AtomicU8, Arc},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -85,6 +85,9 @@ pub(crate) struct GroupFailoverContext {
     /// Key of the shared stream this group stream feeds; its provider allocation moves with the
     /// member.
     pub shared_key: Option<Arc<str>>,
+    /// Close reason of the slot a recording reserved; its worker reads it to tell a preemption from
+    /// the end of the stream, also after the recording moved to another member.
+    pub recording_slot: Option<Arc<AtomicU8>>,
 }
 
 /// The member a switch opened: its provider body and the slot it holds.
@@ -402,6 +405,9 @@ async fn adopt_member(
     let mut handle = opened.details.provider_handle;
     let cancel = member_cancel_token(handle.as_ref());
     let slot = handle.as_ref().and_then(ManagedProviderHandle::handle);
+    if let (Some(reason), Some(slot)) = (&ctx.recording_slot, slot) {
+        app_state.active_provider.report_close_reason_to(slot, reason);
+    }
     let allocation_id = slot.map(|handle| handle.allocation_id);
     let provider = slot
         .and_then(|handle| handle.allocation.get_provider_name())
@@ -478,7 +484,6 @@ fn make_selection_request<'a>(
         exclude,
         demoted_inputs,
         prefer,
-        bypass_maintenance: ctx.user.is_recording_proxy_user(),
         allow_preempt: false,
         ..GroupSelectionRequest::new(
             &ctx.target_name,
@@ -543,7 +548,8 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
             break;
         }
         let wanted = prefer.take();
-        let req = make_selection_request(&ctx, mode.clone(), priority, &exclude, &demoted_inputs, wanted);
+        let excluded = excluded_members(app_state, &ctx.group, &ctx.user, priority, &exclude);
+        let req = make_selection_request(&ctx, mode.clone(), priority, &excluded, &demoted_inputs, wanted);
         let acquired = match tokio::time::timeout_at(deadline, acquire_group_member(app_state, req)).await {
             Ok(Ok(acquired)) => acquired,
             Ok(Err(GroupSelectionFailure::Exhausted)) => {

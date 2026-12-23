@@ -35,6 +35,7 @@ use tuliprox_core::{
 pub(super) fn recording_execution_download(
     app_config: &AppConfig,
     task: &RecordingTask,
+    input_name: &str,
     provider_handle: Option<&tuliprox_core::model::ProviderHandle>,
     join_shared: bool,
     priority: Option<i8>,
@@ -44,7 +45,7 @@ pub(super) fn recording_execution_download(
     let url = build_stable_recording_url(
         app_config,
         &source.target_id,
-        &source.input_name,
+        input_name,
         virtual_id,
         source.cluster,
         provider_handle.map(|handle| handle.allocation_id),

@@ -101,7 +101,12 @@ fn map_typed_position(typed: &str, expanded: &str, position: FilterParsePosition
         }
         let shared_prefix =
             typed_line.chars().zip(expanded_line.chars()).take_while(|(left, right)| left == right).count();
-        return if position.column <= shared_prefix {
+        // Expanded text can start with the same characters as its placeholder, so the shared
+        // prefix can reach into the placeholder. Only the text before the first placeholder
+        // start is guaranteed to be the same in both texts by construction.
+        let before_placeholder = typed_line.find('!').map_or(shared_prefix, |at| typed_line[..at].chars().count());
+        let valid_prefix = shared_prefix.min(before_placeholder);
+        return if position.column <= valid_prefix {
             MapperParsePosition::Typed(position)
         } else {
             MapperParsePosition::Unknown
@@ -561,5 +566,26 @@ impl MapperScript {
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod map_typed_position_tests {
+    use super::{map_typed_position, FilterParsePosition, MapperParsePosition};
+
+    #[test]
+    fn a_position_inside_expanded_text_stays_unknown_when_it_matches_the_placeholder() {
+        let typed = "@Group = !GROUP!";
+        let expanded = "@Group = !GROUP!x";
+        let mapped = map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 12 });
+        assert_eq!(mapped, MapperParsePosition::Unknown);
+    }
+
+    #[test]
+    fn a_position_before_the_placeholder_stays_typed() {
+        let typed = "@Group = !GROUP!";
+        let expanded = "@Group = !GROUP!x";
+        let mapped = map_typed_position(typed, expanded, FilterParsePosition { line: 1, column: 9 });
+        assert_eq!(mapped, MapperParsePosition::Typed(FilterParsePosition { line: 1, column: 9 }));
     }
 }

@@ -94,6 +94,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let switcher = GroupSwitcher::new(driver_from_config(ctx));
         (env, switcher)
@@ -251,6 +252,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
@@ -308,6 +310,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
@@ -367,6 +370,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
@@ -426,6 +430,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
@@ -515,6 +520,7 @@ mod switcher {
             share_stream: true,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: Some("group:1:100".into()),
+            recording_slot: None,
         };
         let target_id = ctx.target.id;
         let group_vid = ctx.group.group_vid.get();
@@ -557,6 +563,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let driver_default = driver_from_config(make_ctx());
         assert!(driver_default.is_aligning());
@@ -595,6 +602,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut driver = driver_from_config(ctx);
         let started = clock_now();
@@ -749,6 +757,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(GroupFailoverDriver::new(Arc::new(ctx), 0, 2));
 
@@ -849,6 +858,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -907,6 +917,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
         let (tx, rx) = futures::channel::mpsc::unbounded();
@@ -968,6 +979,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
 
@@ -1084,6 +1096,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
 
@@ -1137,6 +1150,7 @@ mod switcher {
             share_stream: false,
             base_channel: shared::model::StreamChannel::default(),
             shared_key: None,
+            recording_slot: None,
         };
         let mut switcher = GroupSwitcher::new(driver_from_config(ctx));
 
