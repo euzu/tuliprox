@@ -889,7 +889,8 @@
       "TARGETS": "Lista de listas de reproducción de destino a actualizar durante una tarea programada PlaylistUpdate.",
       "TYPE": "El tipo de tarea a realizar en el momento programado (p. ej. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Complemento instalado al que pertenece la tarea programada.",
-      "PLUGIN_TASK": "Tarea declarada en el manifiesto del complemento seleccionado."
+      "PLUGIN_TASK": "Tarea declarada en el manifiesto del complemento seleccionado.",
+      "EPG_SOURCES": "Fuentes EPG con nombre (`epg_sources` en source.yml) para descargar según lo programado. Sin selección se descargan todas las fuentes EPG, incluidas las fuentes con su propia URL en una entrada. Con selección solo se descargan las fuentes con nombre."
     },
     "STAGED_INPUT": {
       "HEADERS": "Cabeceras HTTP personalizadas enviadas al obtener esta configuración por etapas.",
@@ -1374,6 +1375,7 @@
     "ADD_ORIGIN": "Añadir origen",
     "ALLOWED_ORIGINS": "Orígenes permitidos",
     "ALL_TARGETS": "Todos los destinos",
+    "ALL_EPG_SOURCES": "Todas las fuentes EPG",
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "Aceptar certificados SSL no seguros",
     "ACTIVE": "Activo",
     "ACTIVE_PROVIDER_CONNECTIONS": "Conexiones de proveedor activas",
@@ -1576,6 +1578,8 @@
     "EPG_REQUEST_TIMESHIFT": "Desplazamiento de tiempo de solicitud EPG",
     "EPG_SMART_MATCH": "Coincidencia inteligente de EPG",
     "EPG_SOURCES": "Fuentes EPG",
+    "EPG_SOURCES_EMPTY_HINT": "No hay fuentes EPG con nombre configuradas. Todas las fuentes con su propia URL se actualizan.",
+    "EPG_UPDATE": "Actualización de EPG",
     "EPG_SOURCE_URL": "URL de fuente EPG",
     "EPG_SOURCE": "Fuente EPG",
     "EPG_SOURCE_OWN_URL": "URL propia",

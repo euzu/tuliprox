@@ -889,7 +889,8 @@
       "TARGETS": "قائمة قوائم التشغيل المستهدفة للتحديث أثناء مهمة PlaylistUpdate المجدولة.",
       "TYPE": "نوع المهمة التي سيتم تنفيذها في الوقت المجدول (مثل PlaylistUpdate، LibraryScan).",
       "PLUGIN": "الإضافة المثبتة التي تملك المهمة المجدولة.",
-      "PLUGIN_TASK": "المهمة المعرفة في بيان الإضافة المحددة للتشغيل حسب الجدول."
+      "PLUGIN_TASK": "المهمة المعرفة في بيان الإضافة المحددة للتشغيل حسب الجدول.",
+      "EPG_SOURCES": "مصادر EPG مسماة (`epg_sources` في source.yml) تُنزَّل حسب الجدولة. بدون تحديد تُنزَّل كل مصادر EPG، بما فيها المصادر ذات الرابط الخاص بها في إدخال. ومع التحديد تُنزَّل المصادر المسماة فقط."
     },
     "STAGED_INPUT": {
       "HEADERS": "رؤوس HTTP مخصصة تُرسل عند استرداد هذه التهيئة المُرحّلة.",
@@ -1376,6 +1377,7 @@
     "ADD_ORIGIN": "إضافة مصدر",
     "ALLOWED_ORIGINS": "المصادر المسموح بها",
     "ALL_TARGETS": "جميع الأهداف",
+    "ALL_EPG_SOURCES": "كل مصادر EPG",
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "قبول شهادات SSL غير الآمنة",
     "ACTIVE": "نشط",
     "ACTIVE_PROVIDER_CONNECTIONS": "اتصالات المزود النشطة",
@@ -1575,6 +1577,8 @@
     "EPG_REQUEST_TIMESHIFT": "إزاحة وقت طلب EPG",
     "EPG_SMART_MATCH": "المطابقة الذكية لـ EPG",
     "EPG_SOURCES": "مصادر EPG",
+    "EPG_SOURCES_EMPTY_HINT": "لا توجد مصادر EPG مسماة مُعدّة. يتم تحديث جميع المصادر ذات الرابط الخاص بها.",
+    "EPG_UPDATE": "تحديث EPG",
     "EPG_SOURCE_URL": "عنوان URL لمصدر EPG",
     "EPG_SOURCE": "مصدر EPG",
     "EPG_SOURCE_OWN_URL": "رابط خاص",

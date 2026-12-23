@@ -897,7 +897,8 @@
       "TARGETS": "Liste des playlists cibles à mettre à jour lors d'une tâche PlaylistUpdate planifiée.",
       "TYPE": "Type de tâche à exécuter à l'heure planifiée (par ex. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Plugin installé qui possède la tâche planifiée.",
-      "PLUGIN_TASK": "Tâche déclarée dans le manifeste du plugin sélectionné à exécuter selon la planification."
+      "PLUGIN_TASK": "Tâche déclarée dans le manifeste du plugin sélectionné à exécuter selon la planification.",
+      "EPG_SOURCES": "Sources EPG nommées (`epg_sources` dans source.yml) à télécharger selon la planification. Sans sélection, toutes les sources EPG sont téléchargées, y compris les sources avec leur propre URL dans une entrée. Avec une sélection, seules les sources nommées sont téléchargées."
     },
     "STAGED_INPUT": {
       "HEADERS": "En-têtes HTTP personnalisés envoyés lors de la récupération de cette configuration intermédiaire.",
@@ -1385,6 +1386,7 @@
     "ADD_ORIGIN": "Ajouter une origine",
     "ALLOWED_ORIGINS": "Origines autorisées",
     "ALL_TARGETS": "Toutes les cibles",
+    "ALL_EPG_SOURCES": "Toutes les sources EPG",
     "ACCEPT_INSECURE_SSL_CERTIFICATES": "Accepter les certificats SSL non sécurisés",
     "ACTIVE": "Actif",
     "ACTIVE_PROVIDER_CONNECTIONS": "Connexions fournisseur actives",
@@ -1587,6 +1589,8 @@
     "EPG_REQUEST_TIMESHIFT": "Décalage horaire des requêtes EPG",
     "EPG_SMART_MATCH": "Correspondance intelligente EPG",
     "EPG_SOURCES": "Sources EPG",
+    "EPG_SOURCES_EMPTY_HINT": "Aucune source EPG nommée n'est configurée. Les sources avec leur propre URL sont toutes actualisées.",
+    "EPG_UPDATE": "Mise à jour EPG",
     "EPG_SOURCE_URL": "URL de la source EPG",
     "EPG_SOURCE": "Source EPG",
     "EPG_SOURCE_OWN_URL": "URL propre",
