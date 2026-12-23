@@ -150,17 +150,18 @@ async fn token(
         return no_web_auth_token().into_response();
     }
 
-    let client_ip: Arc<str> = Arc::from(fingerprint.client_ip.as_str());
+    let throttle_ip = fingerprint.trusted_addr().to_string();
+    let client_ip: Arc<str> = Arc::from(throttle_ip.as_str());
     let username = req.username.clone();
 
     // Before the argon2 verify, not after: the point is to stop a password
     // list, and an attacker who can still force the hash on every attempt has
     // not been slowed down.
-    if let Some(retry_after) = app_state.auth.login_throttle.retry_after(&username, &fingerprint.client_ip) {
+    if let Some(retry_after) = app_state.auth.login_throttle.retry_after(&username, &throttle_ip) {
         warn!(
             "Sign-in throttled for '{}' from {}; {}s remaining",
             sanitize_sensitive_info(&username),
-            fingerprint.client_ip,
+            throttle_ip,
             retry_after.as_secs()
         );
         emit_auth_audit(&app_state, AuthAuditEvent::sign_in_throttled(Arc::from(username.as_str()), client_ip));
@@ -179,7 +180,7 @@ async fn token(
         }
         match attempt {
             SignInAttempt::Issued(token) => {
-                app_state.auth.login_throttle.record_success(&username, &fingerprint.client_ip);
+                app_state.auth.login_throttle.record_success(&username, &throttle_ip);
                 emit_auth_audit(&app_state, AuthAuditEvent::sign_in_succeeded(Arc::from(username.as_str()), client_ip));
                 req.zeroize();
                 return axum::Json(TokenResponse { token, username }).into_response();
@@ -192,9 +193,9 @@ async fn token(
         }
     }
 
-    app_state.auth.login_throttle.record_failure(&username, &fingerprint.client_ip);
+    app_state.auth.login_throttle.record_failure(&username, &throttle_ip);
     emit_auth_audit(&app_state, AuthAuditEvent::sign_in_failed(Arc::from(username.as_str()), client_ip));
-    warn!("Sign-in rejected for '{}' from {}", sanitize_sensitive_info(&username), fingerprint.client_ip);
+    warn!("Sign-in rejected for '{}' from {}", sanitize_sensitive_info(&username), throttle_ip);
     req.zeroize();
     axum::http::StatusCode::UNAUTHORIZED.into_response()
 }

@@ -1136,6 +1136,7 @@ async fn shared_start_abort_does_not_leak_meter_registration() {
             qos_aggregation: None,
             hls_cache: None,
             hls_origin_telemetry: None,
+            trusted_proxies: vec![],
         }),
         ..Config::default()
     }));

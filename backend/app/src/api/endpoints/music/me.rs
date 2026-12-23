@@ -3890,14 +3890,16 @@ async fn resolve_media_user(
         return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
     }
     let fingerprint = Fingerprint::from_headers_and_addr(headers, addr);
+    let checked = fingerprint.trusted_ip.map_or_else(String::new, |ip| ip.to_string());
+    let shown = if checked.is_empty() { "unknown" } else { checked.as_str() };
     let policy = state.app_config.get_geoip_unavailable_policy();
-    match evaluate_network_access(&credentials, &fingerprint.client_ip, &state.geoip, policy) {
+    match evaluate_network_access(&credentials, &checked, &state.geoip, policy) {
         NetworkAccessDecision::Allowed => {}
         NetworkAccessDecision::AllowedGeoIpUnavailable => {
-            log_network_access_allowed_geoip_unavailable(&credentials.username, &fingerprint.client_ip);
+            log_network_access_allowed_geoip_unavailable(&credentials.username, shown);
         }
         NetworkAccessDecision::Denied(reason) => {
-            log_network_access_denied(&credentials.username, &fingerprint.client_ip, reason.as_str());
+            log_network_access_denied(&credentials.username, shown, reason.as_str());
             return Err(media_error(StatusCode::FORBIDDEN, "forbidden"));
         }
     }
