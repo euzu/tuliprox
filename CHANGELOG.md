@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Sort, favourites and deduplicate in the source editor.** The target form gains a Sort page (rules with
+  target, field, order, natural flag, filter and sequence, plus `match_as_ascii`; a plugin `strategy` is shown
+  read-only and kept), a Favourites page (cluster, group, filter, `match_as_ascii`), and deduplicate controls
+  on the Options page (on/off, `match_by`, `keep`, `match_as_ascii`; a saved plugin keep stays available).
+  Filters and sequence entries are checked live, and untouched values save exactly as they were loaded.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
 - **Named EPG sources.** A guide that several inputs use is defined once in `epg_sources` of `source.yml` and linked by

@@ -2166,6 +2166,10 @@ To define a new mapping IDs see details in chapter [Mapper DSL & Logic](./mappin
 
 The `sort` block defines ordering rules for groups and channels.
 
+> **Web UI:** The source editor edits `sort` on the target form's Sort page: `match_as_ascii`, the
+> ordered rules with their target, field, order, natural flag, filter and sequence, all with a live
+> check. A `strategy` plugin is shown read-only and kept on save.
+
 It has the following top-level attributes:
 
 * `match_as_ascii` *optional*, default `false`
@@ -2323,6 +2327,9 @@ targets:
 > Example: with a buffer size of `2048`, each shared channel consumes at least **24 MB**.
 
 #### Quality-Aware Deduplication Example
+
+> **Web UI:** The source editor edits `options.deduplicate` on the target form's Options page, with
+> an on/off switch, `match_by`, `keep` and `match_as_ascii`. A saved `plugin:<id>` keep stays offered.
 
 `deduplicate` runs after all inputs have been transformed and merged, so mappings affect the comparison. Channels
 whose match value is identical after stripping quality tokens (`4K`, `UHD`, `2160p`, `QHD`, `1440p`, `FHD`, `1080p`,
@@ -2979,6 +2986,9 @@ The media fit is validated when the config loads:
 
 `favourites` lets you duplicate final transformed channels into dedicated favorite groups **after**
 filtering, renaming, mapping, and other transformations are complete.
+
+> **Web UI:** The source editor edits `favourites` on the target form's Favourites page: cluster,
+> group, filter and `match_as_ascii` per entry, in list order.
 
 ```yaml
 favourites:

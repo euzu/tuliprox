@@ -1,7 +1,7 @@
 use super::{
     add_mapping_id, delete_at, failover_groups_form::TargetFailoverGroupsView, is_managed_channel_available,
-    list_to_option, mapping_display_label, move_down, move_up, ManagedChannelsEditor, TargetRenameEditor,
-    WatchEntriesEditor,
+    list_to_option, mapping_display_label, move_down, move_up, ManagedChannelsEditor, TargetFavouritesEditor,
+    TargetRenameEditor, TargetSortEditor, WatchEntriesEditor,
 };
 use crate::{
     app::{
@@ -23,16 +23,17 @@ use crate::{
 use shared::{
     error::TuliproxError,
     model::{
-        permission::Permission, ClusterFlags, ConfigRenameDto, ConfigTargetDto, ConfigTargetFilterDto,
-        ConfigTargetOptions, ConfigWatchDto, CurationCatalogSelection, CurationConfigDto, FailoverGroupsTargetConfig,
+        permission::Permission, ClusterFlags, ConfigFavouritesDto, ConfigRenameDto, ConfigSortDto, ConfigTargetDto,
+        ConfigTargetFilterDto, ConfigTargetOptions, ConfigWatchDto, CurationCatalogSelection, CurationConfigDto,
+        DeduplicateConfig, DeduplicateKeep, DeduplicateMatchBy, FailoverGroupsTargetConfig, PluginRef,
         PluginSummaryDto, ProcessingOrder, TargetBouquetMode, TargetBouquetStatusDto,
     },
     utils::Internable,
 };
 use std::{fmt::Display, rc::Rc, str::FromStr, sync::Arc};
 use yew::{
-    component, html, platform::spawn_local, use_context, use_effect_with, use_memo, use_reducer, use_state, Callback,
-    Html, MouseEvent, Properties, UseReducerHandle,
+    component, html, platform::spawn_local, use_context, use_effect_with, use_memo, use_mut_ref, use_reducer,
+    use_state, Callback, Html, MouseEvent, Properties, UseReducerHandle,
 };
 
 const LABEL_ENABLED: &str = "LABEL.ENABLED";
@@ -62,6 +63,12 @@ const LABEL_BOUQUETS: &str = "LABEL.BOUQUETS";
 const LABEL_FAILOVER: &str = "LABEL.FAILOVER";
 const LABEL_FAILOVER_GROUPS: &str = "LABEL.FAILOVER_GROUPS";
 const LABEL_MANAGED_CHANNELS: &str = "LABEL.MANAGED_CHANNELS";
+const LABEL_SORT: &str = "LABEL.SORT";
+const LABEL_FAVOURITES: &str = "LABEL.FAVOURITES";
+const LABEL_DEDUPLICATE: &str = "LABEL.DEDUPLICATE";
+const LABEL_DEDUPLICATE_MATCH_BY: &str = "LABEL.DEDUPLICATE_MATCH_BY";
+const LABEL_DEDUPLICATE_KEEP: &str = "LABEL.DEDUPLICATE_KEEP";
+const LABEL_MATCH_AS_ASCII: &str = "LABEL.MATCH_AS_ASCII";
 const LABEL_CURATION_CATALOG_SELECTION_FULL: &str = "LABEL.TRAKT_CATALOG_SELECTION_FULL";
 const LABEL_CURATION_CATALOG_SELECTION_CURATED: &str = "LABEL.TRAKT_CATALOG_SELECTION_CURATED";
 
@@ -96,6 +103,8 @@ enum TargetFormPage {
     Rename,
     Watch,
     ManagedChannels,
+    Sort,
+    Favourites,
 }
 
 impl TargetFormPage {
@@ -106,6 +115,8 @@ impl TargetFormPage {
     const RENAME: &str = "Rename";
     const WATCH: &str = "Watch";
     const MANAGED_CHANNELS: &str = "ManagedChannels";
+    const SORT: &str = "Sort";
+    const FAVOURITES: &str = "Favourites";
 }
 
 impl FromStr for TargetFormPage {
@@ -120,6 +131,8 @@ impl FromStr for TargetFormPage {
             Self::RENAME => Ok(TargetFormPage::Rename),
             Self::WATCH => Ok(TargetFormPage::Watch),
             Self::MANAGED_CHANNELS => Ok(TargetFormPage::ManagedChannels),
+            Self::SORT => Ok(TargetFormPage::Sort),
+            Self::FAVOURITES => Ok(TargetFormPage::Favourites),
             _ => Err(TuliproxError::Config(format!("Unknown target form page: {s}"))),
         }
     }
@@ -135,6 +148,8 @@ impl Display for TargetFormPage {
             TargetFormPage::Rename => write!(f, "{}", TargetFormPage::RENAME),
             TargetFormPage::Watch => write!(f, "{}", TargetFormPage::WATCH),
             TargetFormPage::ManagedChannels => write!(f, "{}", TargetFormPage::MANAGED_CHANNELS),
+            TargetFormPage::Sort => write!(f, "{}", TargetFormPage::SORT),
+            TargetFormPage::Favourites => write!(f, "{}", TargetFormPage::FAVOURITES),
         }
     }
 }
@@ -149,13 +164,61 @@ impl Internable for TargetFormPage {
             Self::Rename => TargetFormPage::RENAME,
             Self::Watch => TargetFormPage::WATCH,
             Self::ManagedChannels => TargetFormPage::MANAGED_CHANNELS,
+            Self::Sort => TargetFormPage::SORT,
+            Self::Favourites => TargetFormPage::FAVOURITES,
         }
         .intern()
     }
 }
 
-// pub sort: Option<ConfigSortDto>,
-// pub favourites: Option<Vec<ConfigFavouritesDto>>,
+/// The `keep` choices the options page offers: the two built-in values,
+/// plus the plugin when the saved config names one or the user just
+/// switched away from it in this form.
+pub fn deduplicate_keep_options(
+    current: &DeduplicateKeep,
+    remembered_plugin: Option<&PluginRef>,
+) -> Vec<DeduplicateKeep> {
+    let mut options = vec![DeduplicateKeep::BestQuality, DeduplicateKeep::First];
+    if let Some(plugin) = current.plugin().or(remembered_plugin) {
+        options.push(DeduplicateKeep::Plugin(plugin.clone()));
+    }
+    options
+}
+
+/// The `deduplicate` value after the on/off switch changes. Switching on
+/// restores the plugin choice made earlier in this form, if any.
+pub fn toggled_deduplicate(
+    current: &Option<DeduplicateConfig>,
+    enabled: bool,
+    remembered_plugin: Option<&PluginRef>,
+) -> Option<DeduplicateConfig> {
+    if !enabled {
+        return None;
+    }
+    Some(current.clone().unwrap_or_else(|| DeduplicateConfig {
+        keep: remembered_plugin.map_or(DeduplicateKeep::BestQuality, |plugin| DeduplicateKeep::Plugin(plugin.clone())),
+        ..DeduplicateConfig::default()
+    }))
+}
+
+fn deduplicate_match_by_from_value(value: &str) -> Option<DeduplicateMatchBy> {
+    match value {
+        "caption" => Some(DeduplicateMatchBy::Caption),
+        "name" => Some(DeduplicateMatchBy::Name),
+        "title" => Some(DeduplicateMatchBy::Title),
+        "tmdb" => Some(DeduplicateMatchBy::Tmdb),
+        "tmdb_then_caption" => Some(DeduplicateMatchBy::TmdbThenCaption),
+        _ => None,
+    }
+}
+
+fn deduplicate_keep_from_value(value: &str) -> Option<DeduplicateKeep> {
+    match value {
+        "best_quality" => Some(DeduplicateKeep::BestQuality),
+        "first" => Some(DeduplicateKeep::First),
+        other => PluginRef::from_str(other).ok().map(DeduplicateKeep::Plugin),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigTargetOptionsFormState {
@@ -184,6 +247,7 @@ pub enum ConfigTargetOptionsFormAction {
     LowercaseXmltvDisplayNames(bool),
     ForceRedirect(Option<ClusterFlags>),
     FailoverGroups(Option<FailoverGroupsTargetConfig>),
+    Deduplicate(Option<DeduplicateConfig>),
     SetAll(ConfigTargetOptions),
 }
 
@@ -235,6 +299,10 @@ impl yew::prelude::Reducible for ConfigTargetOptionsFormState {
                 form.failover_groups = value;
                 modified = true;
             }
+            ConfigTargetOptionsFormAction::Deduplicate(value) => {
+                modified = self.modified || form.deduplicate != value;
+                form.deduplicate = value;
+            }
             ConfigTargetOptionsFormAction::SetAll(value) => {
                 form = value;
                 modified = false;
@@ -258,6 +326,8 @@ generate_form_reducer!(
         Watch => watch: Option<Vec<ConfigWatchDto>>,
         UseMemoryCache => use_memory_cache: bool,
         ManagedChannels => managed_channels: Vec<shared::model::ManagedChannelBinding>,
+        Sort => sort: Option<ConfigSortDto>,
+        Favourites => favourites: Option<Vec<ConfigFavouritesDto>>,
     }
 );
 
@@ -322,6 +392,9 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
         use_reducer(|| ConfigTargetFormState { form: ConfigTargetDto::default(), modified: false });
     let target_options_state: UseReducerHandle<ConfigTargetOptionsFormState> =
         use_reducer(|| ConfigTargetOptionsFormState { form: ConfigTargetOptions::default(), modified: false });
+    // The plugin `keep` last shown, so switching it away and back in
+    // this form still offers it.
+    let remembered_plugin_keep = use_mut_ref(|| None::<PluginRef>);
 
     let view_visible = use_state(|| TargetFormPage::Main);
     let bouquet_status = use_state(|| BouquetStatus::Loading);
@@ -499,6 +572,196 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 </div>
             }
         };
+        let render_deduplicate = |readonly: bool| {
+            let deduplicate = target_options_state.form.deduplicate.clone();
+            if let Some(plugin) = deduplicate.as_ref().and_then(|config| config.keep.plugin()).cloned() {
+                *remembered_plugin_keep.borrow_mut() = Some(plugin);
+            }
+            let enabled = deduplicate.is_some();
+            if readonly {
+                let values = deduplicate.as_ref().map(|config| {
+                    let match_by = match config.match_by {
+                        DeduplicateMatchBy::Caption => "caption",
+                        DeduplicateMatchBy::Name => "name",
+                        DeduplicateMatchBy::Title => "title",
+                        DeduplicateMatchBy::Tmdb => "tmdb",
+                        DeduplicateMatchBy::TmdbThenCaption => "tmdb_then_caption",
+                    };
+                    html! {
+                        <>
+                            { config_field_child!(translate.t(LABEL_DEDUPLICATE_MATCH_BY), "CONFIG_TARGET_OPTIONS.DEDUPLICATE_MATCH_BY", "TARGET_FORM.DEDUPLICATE_MATCH_BY", {
+                                html! { <span class="tp__form-field__value">{ match_by }</span> }
+                            }) }
+                            { config_field_child!(translate.t(LABEL_DEDUPLICATE_KEEP), "CONFIG_TARGET_OPTIONS.DEDUPLICATE_KEEP", "TARGET_FORM.DEDUPLICATE_KEEP", {
+                                html! { <span class="tp__form-field__value">{ config.keep.to_string() }</span> }
+                            }) }
+                            { target_option_toggle(
+                                translate.t(LABEL_MATCH_AS_ASCII),
+                                "CONFIG_TARGET_OPTIONS.DEDUPLICATE_MATCH_AS_ASCII",
+                                config.match_as_ascii,
+                                true,
+                                Callback::noop(),
+                            ) }
+                        </>
+                    }
+                });
+                return html! {
+                    <div class="tp__target-options__group">
+                        <div class="tp__target-options__heading">
+                            <span class="tp__form-field__label">{ translate.t(LABEL_DEDUPLICATE) }</span>
+                        </div>
+                        <div class="tp__target-options__children">
+                            { target_option_toggle(
+                                translate.t(LABEL_DEDUPLICATE),
+                                "CONFIG_TARGET_OPTIONS.DEDUPLICATE",
+                                enabled,
+                                true,
+                                Callback::noop(),
+                            ) }
+                            { values }
+                        </div>
+                    </div>
+                };
+            }
+            let remembered_plugin = { remembered_plugin_keep.borrow().clone() };
+            let on_toggle = {
+                let state = target_options_state.clone();
+                let current = deduplicate.clone();
+                let remembered = remembered_plugin_keep.clone();
+                Callback::from(move |value: bool| {
+                    let next = {
+                        let remembered = remembered.borrow();
+                        toggled_deduplicate(&current, value, remembered.as_ref())
+                    };
+                    state.dispatch(ConfigTargetOptionsFormAction::Deduplicate(next));
+                })
+            };
+            let mut children = html! {
+                <div class="tp__form-field tp__form-field__bool">
+                    <ToggleSwitch value={enabled} readonly={false} on_change={on_toggle} />
+                    <crate::app::components::FieldLabel
+                        label={translate.t(LABEL_DEDUPLICATE)}
+                        field_id={"CONFIG_TARGET_OPTIONS.DEDUPLICATE".to_string()}
+                        hint_key={Some("TARGET_FORM.DEDUPLICATE".to_string())}
+                    />
+                </div>
+            };
+            if let Some(config) = &deduplicate {
+                let match_by_options = Rc::new(
+                    [
+                        (DeduplicateMatchBy::Caption, "caption", "LABEL.DEDUPLICATE_MATCH_BY_CAPTION"),
+                        (DeduplicateMatchBy::Name, "name", "LABEL.DEDUPLICATE_MATCH_BY_NAME"),
+                        (DeduplicateMatchBy::Title, "title", "LABEL.DEDUPLICATE_MATCH_BY_TITLE"),
+                        (DeduplicateMatchBy::Tmdb, "tmdb", "LABEL.DEDUPLICATE_MATCH_BY_TMDB"),
+                        (
+                            DeduplicateMatchBy::TmdbThenCaption,
+                            "tmdb_then_caption",
+                            "LABEL.DEDUPLICATE_MATCH_BY_TMDB_THEN_CAPTION",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(value, id, key)| {
+                        DropDownOption::new(id, html! { translate.t(key) }, config.match_by == value)
+                    })
+                    .collect::<Vec<_>>(),
+                );
+                let keep_options = Rc::new(
+                    deduplicate_keep_options(&config.keep, remembered_plugin.as_ref())
+                        .iter()
+                        .map(|keep| {
+                            let (id, label) = match keep {
+                                DeduplicateKeep::BestQuality => {
+                                    ("best_quality".to_string(), translate.t("LABEL.DEDUPLICATE_KEEP_BEST_QUALITY"))
+                                }
+                                DeduplicateKeep::First => {
+                                    ("first".to_string(), translate.t("LABEL.DEDUPLICATE_KEEP_FIRST"))
+                                }
+                                DeduplicateKeep::Plugin(plugin) => (plugin.to_string(), plugin.to_string()),
+                            };
+                            DropDownOption::new(&id, html! { label }, *keep == config.keep)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let on_match_by = {
+                    let state = target_options_state.clone();
+                    let config = config.clone();
+                    Callback::from(move |(_name, selection): (String, DropDownSelection)| {
+                        if let Some(value) = selection_first(&selection) {
+                            if let Some(match_by) = deduplicate_match_by_from_value(value) {
+                                let mut updated = config.clone();
+                                updated.match_by = match_by;
+                                state.dispatch(ConfigTargetOptionsFormAction::Deduplicate(Some(updated)));
+                            }
+                        }
+                    })
+                };
+                let on_keep = {
+                    let state = target_options_state.clone();
+                    let config = config.clone();
+                    Callback::from(move |(_name, selection): (String, DropDownSelection)| {
+                        if let Some(value) = selection_first(&selection) {
+                            if let Some(keep) = deduplicate_keep_from_value(value) {
+                                let mut updated = config.clone();
+                                updated.keep = keep;
+                                state.dispatch(ConfigTargetOptionsFormAction::Deduplicate(Some(updated)));
+                            }
+                        }
+                    })
+                };
+                let on_match_as_ascii = {
+                    let state = target_options_state.clone();
+                    let config = config.clone();
+                    Callback::from(move |value: bool| {
+                        let mut updated = config.clone();
+                        updated.match_as_ascii = value;
+                        state.dispatch(ConfigTargetOptionsFormAction::Deduplicate(Some(updated)));
+                    })
+                };
+                children = html! {
+                    <>
+                        { children }
+                        { config_field_child!(translate.t(LABEL_DEDUPLICATE_MATCH_BY), "CONFIG_TARGET_OPTIONS.DEDUPLICATE_MATCH_BY", "TARGET_FORM.DEDUPLICATE_MATCH_BY", {
+                            html! {
+                                <Select
+                                    name={"deduplicate_match_by"}
+                                    multi_select={false}
+                                    options={match_by_options}
+                                    on_select={on_match_by}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t(LABEL_DEDUPLICATE_KEEP), "CONFIG_TARGET_OPTIONS.DEDUPLICATE_KEEP", "TARGET_FORM.DEDUPLICATE_KEEP", {
+                            html! {
+                                <Select
+                                    name={"deduplicate_keep"}
+                                    multi_select={false}
+                                    options={keep_options}
+                                    on_select={on_keep}
+                                />
+                            }
+                        }) }
+                        <div class="tp__form-field tp__form-field__bool">
+                            <ToggleSwitch value={config.match_as_ascii} readonly={false} on_change={on_match_as_ascii} />
+                            <crate::app::components::FieldLabel
+                                label={translate.t(LABEL_MATCH_AS_ASCII)}
+                                field_id={"CONFIG_TARGET_OPTIONS.DEDUPLICATE_MATCH_AS_ASCII".to_string()}
+                                hint_key={Some("TARGET_FORM.DEDUPLICATE_MATCH_AS_ASCII".to_string())}
+                            />
+                        </div>
+                    </>
+                };
+            }
+            html! {
+                <div class="tp__target-options__group">
+                    <div class="tp__target-options__heading">
+                        <span class="tp__form-field__label">{ translate.t(LABEL_DEDUPLICATE) }</span>
+                    </div>
+                    <div class="tp__target-options__children">
+                        { children }
+                    </div>
+                </div>
+            }
+        };
         if props.allow_write {
             let share_live_hls_on_change = {
                 let target_options_state = target_options_state.clone();
@@ -519,6 +782,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                         edit_field_bool!(target_options_state, translate.t(LABEL_IGNORE_LOGO), ignore_logo,  ConfigTargetOptionsFormAction::IgnoreLogo)
                     }) }
                     { edit_field_bool!(target_options_state, translate.t(LABEL_REMOVE_DUPLICATES), remove_duplicates, ConfigTargetOptionsFormAction::RemoveDuplicates) }
+                    { render_deduplicate(false) }
                     { html_if!(!props.music_only, {
                     <div class="tp__target-options__group">
                         <div class="tp__target-options__heading">
@@ -573,6 +837,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                             config_field_bool!(target_options_state.form, translate.t(LABEL_IGNORE_LOGO), ignore_logo)
                         }) }
                         { config_field_bool!(target_options_state.form, translate.t(LABEL_REMOVE_DUPLICATES), remove_duplicates) }
+                        { render_deduplicate(true) }
                         { html_if!(!props.music_only, {
                         <div class="tp__target-options__group">
                             <div class="tp__target-options__heading">
@@ -941,6 +1206,42 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
         }
     };
 
+    let render_sort = || {
+        let state = target_form_state.clone();
+        html! {
+            <Card class="tp__config-view__card">
+                { config_field_child!(translate.t(LABEL_SORT), dto_field_id(&target_form_state.form, "sort"), "TARGET_FORM.SORT", {
+                    html! {
+                        <TargetSortEditor
+                            sort={target_form_state.form.sort.clone()}
+                            readonly={!props.allow_write}
+                            templates={rename_templates.clone()}
+                            on_change={Callback::from(move |sort| state.dispatch(ConfigTargetFormAction::Sort(sort)))}
+                        />
+                    }
+                }) }
+            </Card>
+        }
+    };
+
+    let render_favourites = || {
+        let state = target_form_state.clone();
+        html! {
+            <Card class="tp__config-view__card">
+                { config_field_child!(translate.t(LABEL_FAVOURITES), dto_field_id(&target_form_state.form, "favourites"), "TARGET_FORM.FAVOURITES", {
+                    html! {
+                        <TargetFavouritesEditor
+                            favourites={Rc::new(target_form_state.form.favourites.clone().unwrap_or_default())}
+                            readonly={!props.allow_write}
+                            templates={rename_templates.clone()}
+                            on_change={Callback::from(move |favourites| state.dispatch(ConfigTargetFormAction::Favourites(favourites)))}
+                        />
+                    }
+                }) }
+            </Card>
+        }
+    };
+
     let render_edit_mode = || {
         html! {
             <div class="tp__source-editor-form__body">
@@ -979,6 +1280,12 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 <Panel value={TargetFormPage::Watch.intern()} active={view_visible.intern()}>
                 {render_watch()}
                 </Panel>
+                <Panel value={TargetFormPage::Sort.intern()} active={view_visible.intern()}>
+                {render_sort()}
+                </Panel>
+                <Panel value={TargetFormPage::Favourites.intern()} active={view_visible.intern()}>
+                {render_favourites()}
+                </Panel>
                 {html_if!(show_managed, {
                     <Panel value={TargetFormPage::ManagedChannels.intern()} active={view_visible.intern()}>
                     {render_managed()}
@@ -1000,6 +1307,8 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Mapping, if *view_visible == TargetFormPage::Mapping { " active" } else {""})}  icon="Mapping" hint={translate.t(LABEL_MAPPING)} name={TargetFormPage::Mapping.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Rename, if *view_visible == TargetFormPage::Rename { " active" } else {""})}  icon="Edit" hint={translate.t(LABEL_RENAME)} name={TargetFormPage::Rename.to_string()} onclick={&handle_menu_click}></IconButton>
             <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Watch, if *view_visible == TargetFormPage::Watch { " active" } else {""})}  icon="Visibility" hint={translate.t(LABEL_WATCH)} name={TargetFormPage::Watch.to_string()} onclick={&handle_menu_click}></IconButton>
+            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Sort, if *view_visible == TargetFormPage::Sort { " active" } else {""})}  icon="Sort" hint={translate.t(LABEL_SORT)} name={TargetFormPage::Sort.to_string()} onclick={&handle_menu_click}></IconButton>
+            <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::Favourites, if *view_visible == TargetFormPage::Favourites { " active" } else {""})}  icon="Star" hint={translate.t(LABEL_FAVOURITES)} name={TargetFormPage::Favourites.to_string()} onclick={&handle_menu_click}></IconButton>
             {html_if!(show_managed, {
                 <IconButton class={format!("tp__app-sidebar-menu--{}{}", TargetFormPage::ManagedChannels, if *view_visible == TargetFormPage::ManagedChannels { " active" } else {""})} icon="Plugin" hint={translate.t(LABEL_MANAGED_CHANNELS)} name={TargetFormPage::ManagedChannels.to_string()} onclick={&handle_menu_click}></IconButton>
             })}
@@ -1059,7 +1368,7 @@ mod tests {
         bouquet_input_visible, managed_page_visible, music_only_hides_page, ConfigTargetOptionsFormAction,
         ConfigTargetOptionsFormState, TargetFormPage,
     };
-    use shared::model::{ConfigTargetOptions, CurationCatalogSelection, CurationConfigDto};
+    use shared::model::{ConfigTargetDto, ConfigTargetOptions, CurationCatalogSelection, CurationConfigDto};
     use std::{rc::Rc, str::FromStr};
     use yew::prelude::Reducible;
 
@@ -1207,5 +1516,109 @@ mod tests {
             Some(TargetFormPage::ManagedChannels)
         );
         assert_eq!(TargetFormPage::ManagedChannels.to_string(), TargetFormPage::MANAGED_CHANNELS);
+    }
+
+    #[test]
+    fn target_form_page_sort_and_favourites_round_trip() {
+        assert_eq!(TargetFormPage::from_str(TargetFormPage::SORT).ok(), Some(TargetFormPage::Sort));
+        assert_eq!(TargetFormPage::Sort.to_string(), TargetFormPage::SORT);
+        assert_eq!(TargetFormPage::from_str(TargetFormPage::FAVOURITES).ok(), Some(TargetFormPage::Favourites));
+        assert_eq!(TargetFormPage::Favourites.to_string(), TargetFormPage::FAVOURITES);
+    }
+
+    fn target_with_sort_favourites_and_plugin_keep() -> ConfigTargetDto {
+        serde_json::from_value(serde_json::json!({
+            "name": "target",
+            "sort": {
+                "match_as_ascii": true,
+                "strategy": "plugin:my-sorter",
+                "rules": [
+                    {"target": "group", "field": "title", "order": "asc", "filter": "Group ~ \".*\"", "sequence": []},
+                    {"target": "channel", "field": "caption", "order": "desc", "natural": true, "filter": "Group ~ \".*\""}
+                ]
+            },
+            "favourites": [
+                {"cluster": "series", "group": "My Favourites", "filter": "Name ~ \"Cinema\"", "match_as_ascii": true}
+            ],
+            "options": {"deduplicate": {"match_by": "name", "keep": "plugin:my-dedup", "match_as_ascii": true}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sort_favourites_and_plugin_keep_survive_open_and_save_untouched() {
+        use super::HasFormData;
+        let dto = target_with_sort_favourites_and_plugin_keep();
+        let state = Rc::new(super::ConfigTargetFormState { form: dto.clone(), modified: false });
+        assert!(!state.modified());
+        assert_eq!(state.data(), &dto);
+
+        let state = state.reduce(super::ConfigTargetFormAction::Sort(dto.sort.clone()));
+        assert!(!state.modified());
+        let state = state.reduce(super::ConfigTargetFormAction::Favourites(dto.favourites.clone()));
+        assert!(!state.modified());
+
+        let state = state.reduce(super::ConfigTargetFormAction::Name("renamed".to_string()));
+        assert!(state.modified());
+        assert_eq!(state.form.sort, dto.sort);
+        assert_eq!(state.form.favourites, dto.favourites);
+        let sort = state.form.sort.as_ref().unwrap();
+        assert_eq!(sort.rules[0].sequence, Some(Vec::new()));
+        assert_eq!(sort.rules[1].sequence, None);
+        assert_eq!(sort.strategy.as_ref().map(std::string::ToString::to_string), Some("plugin:my-sorter".to_string()));
+    }
+
+    #[test]
+    fn edited_sort_and_favourites_mark_the_form_modified() {
+        let dto = target_with_sort_favourites_and_plugin_keep();
+        let initial: Rc<super::ConfigTargetFormState> =
+            Rc::new(super::ConfigTargetFormState { form: dto.clone(), modified: false });
+        let cleared = initial.clone().reduce(super::ConfigTargetFormAction::Sort(None));
+        assert!(cleared.modified());
+        assert_eq!(cleared.form.sort, None);
+        let cleared = initial.reduce(super::ConfigTargetFormAction::Favourites(Some(Vec::new())));
+        assert!(cleared.modified());
+        assert_eq!(cleared.form.favourites, Some(Vec::new()));
+    }
+
+    #[test]
+    fn deduplicate_keep_options_offer_the_saved_plugin() {
+        use shared::model::{DeduplicateKeep, PluginRef};
+        let plugin: PluginRef = "plugin:my-dedup".parse().unwrap();
+        assert_eq!(
+            super::deduplicate_keep_options(&DeduplicateKeep::BestQuality, None),
+            [DeduplicateKeep::BestQuality, DeduplicateKeep::First]
+        );
+        assert_eq!(
+            super::deduplicate_keep_options(&DeduplicateKeep::Plugin(plugin.clone()), None),
+            [DeduplicateKeep::BestQuality, DeduplicateKeep::First, DeduplicateKeep::Plugin(plugin.clone())]
+        );
+        assert_eq!(
+            super::deduplicate_keep_options(&DeduplicateKeep::First, Some(&plugin)),
+            [DeduplicateKeep::BestQuality, DeduplicateKeep::First, DeduplicateKeep::Plugin(plugin)]
+        );
+    }
+
+    #[test]
+    fn toggled_deduplicate_restores_the_remembered_plugin() {
+        use shared::model::{DeduplicateConfig, DeduplicateKeep, PluginRef};
+        let plugin: PluginRef = "plugin:my-dedup".parse().unwrap();
+        assert_eq!(super::toggled_deduplicate(&None, false, Some(&plugin)), None);
+        assert_eq!(super::toggled_deduplicate(&None, true, None), Some(DeduplicateConfig::default()));
+        let restored = super::toggled_deduplicate(&None, true, Some(&plugin)).unwrap();
+        assert_eq!(restored.keep, DeduplicateKeep::Plugin(plugin));
+        let current = DeduplicateConfig { keep: DeduplicateKeep::First, ..DeduplicateConfig::default() };
+        assert_eq!(super::toggled_deduplicate(&Some(current.clone()), true, None), Some(current));
+    }
+
+    #[test]
+    fn deduplicate_action_marks_modified_only_on_real_change() {
+        use shared::model::DeduplicateConfig;
+        let state = default_options_state().reduce(ConfigTargetOptionsFormAction::Deduplicate(None));
+        assert!(!state.modified);
+        let state = default_options_state()
+            .reduce(ConfigTargetOptionsFormAction::Deduplicate(Some(DeduplicateConfig::default())));
+        assert!(state.modified);
+        assert_eq!(state.form.deduplicate, Some(DeduplicateConfig::default()));
     }
 }
