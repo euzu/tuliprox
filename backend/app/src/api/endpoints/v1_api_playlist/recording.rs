@@ -307,12 +307,27 @@ pub(crate) async fn playlist_recording_stream(
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
 
-    let pli = try_result_bad_request!(
+    let mut pli = try_result_bad_request!(
         m3u_get_item_for_stream_id(virtual_id, &app_state.app_config, &app_state.playlists, &resolved.target).await,
         true,
         format!("Failed to read m3u item for stream id {virtual_id}")
     );
-    if pli.input_name != input.name || pli.item_type.cluster() != ctxt.cluster() {
+    if pli.input_name != input.name {
+        // A recording of a group channel may have reserved the slot of another member.
+        let classified = tuliprox_repository::classify_virtual_id(
+            &app_state.app_config,
+            &app_state.playlists,
+            &resolved.target,
+            shared::model::VirtualId::new(virtual_id),
+        )
+        .await;
+        let member = classified.group().and_then(|group| Some((group, group.member_on(&input.name)?)));
+        let Some((group, index)) = member else {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        };
+        pli = tuliprox_repository::member_to_m3u_item(group, index);
+    }
+    if pli.item_type.cluster() != ctxt.cluster() {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
     let mut user = crate::api::api_utils::create_recording_proxy_user(&app_state);

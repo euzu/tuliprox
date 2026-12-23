@@ -1,8 +1,10 @@
 use crate::{
     frame::{FrameDecoder, FrameValidator},
+    hls_probe::{parse_key_tag, parse_map_tag, HlsDownloadContext, HlsKeyState},
     protocol::RunId,
     TestkitError,
 };
+use bytes::BytesMut;
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashSet};
 use url::Url;
@@ -33,6 +35,7 @@ pub fn parse_manifest_url(manifest_url: &str) -> Result<Url, TestkitError> {
 /// playlist a player keeps reloading: the target of redirects and of a master playlist's first
 /// variant. Continuing a playback from it never re-enters the entry URL, which would start a new
 /// playback session.
+#[allow(clippy::too_many_lines)]
 pub async fn read_playlist(
     manifest_url: &mut Url,
     expected_run_id: &RunId,
@@ -47,6 +50,11 @@ pub async fn read_playlist(
     // identities are remembered across snapshots so a reload never replays a
     // segment that was already decoded.
     let mut consumed: HashSet<String> = HashSet::new();
+    // Key and init state follow the player rule across reloads: a tag holds for every
+    // following segment until the next tag of its kind replaces it.
+    let mut key_state = HlsKeyState::Clear;
+    let mut map_uri: Option<String> = None;
+    let mut download = HlsDownloadContext::new(headers.clone())?;
     let deadline = tokio::time::Instant::now() + MANIFEST_RELOAD_DEADLINE;
     let mut unavailable_responses = 0;
     loop {
@@ -79,13 +87,29 @@ pub async fn read_playlist(
                 manifest_url.join(variant).map_err(|error| TestkitError::Configuration(error.to_string()))?;
             continue;
         }
-        let segments = manifest
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        for segment in segments {
+        // Walk the snapshot in order so tag state evolves through already consumed segments
+        // exactly as it does through new ones.
+        let mut media_sequence = 0_u64;
+        for raw_line in manifest.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+                media_sequence = rest.trim().parse().unwrap_or(0);
+                continue;
+            }
+            if line.starts_with("#EXT-X-KEY:") {
+                key_state = parse_key_tag(line)?;
+                continue;
+            }
+            if line.starts_with("#EXT-X-MAP:") {
+                map_uri = Some(parse_map_tag(line)?);
+                continue;
+            }
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let segment = line.to_owned();
+            let segment_sequence = media_sequence;
+            media_sequence = media_sequence.saturating_add(1);
             if !consumed.insert(segment.clone()) {
                 continue;
             }
@@ -96,7 +120,7 @@ pub async fn read_playlist(
             })
             .await
             .map_err(|_| TestkitError::Protocol("HLS segment request exceeded overall deadline".to_owned()))??;
-            let mut decoder = FrameDecoder::default();
+            let mut body_bytes = BytesMut::new();
             let mut body = response.bytes_stream();
             loop {
                 let chunk =
@@ -108,11 +132,27 @@ pub async fn read_playlist(
                         Ok(Err(_)) => return Err(TestkitError::Protocol("HLS segment idle timeout".to_owned())),
                         Err(_) => return Err(TestkitError::Protocol("HLS read exceeded overall deadline".to_owned())),
                     };
-                for frame in decoder.push(&chunk)? {
-                    validator.validate(&frame)?;
-                    frames += 1;
-                }
+                body_bytes.extend_from_slice(&chunk);
             }
+            let encrypted = matches!(key_state, HlsKeyState::Aes { .. });
+            let plaintext = download
+                .prepare_segment(manifest_url, &segment, segment_sequence, &key_state, map_uri.as_deref(), &body_bytes)
+                .await?;
+            let mut segment_frames = 0_u64;
+            for frame in FrameDecoder::default().push(&plaintext)? {
+                validator.validate(&frame)?;
+                segment_frames += 1;
+            }
+            if segment_frames == 0 {
+                return Err(TestkitError::Protocol(if encrypted {
+                    format!(
+                        "HLS segment {segment} decrypts to no valid frame; the playlist key does not match the segment encryption"
+                    )
+                } else {
+                    format!("HLS segment {segment} contains no valid frame")
+                }));
+            }
+            frames += segment_frames;
             if frames >= minimum_frames {
                 return Ok(frames);
             }
@@ -281,6 +321,202 @@ mod tests {
 
         assert!(received.is_err());
         assert_eq!(*manifest_requests.lock().await, MANIFEST_UNAVAILABLE_RETRIES + 1);
+        Ok(())
+    }
+
+    fn frame_bytes(run: &RunId, sequence: u64) -> Result<bytes::Bytes, TestkitError> {
+        let mut out = BytesMut::new();
+        Frame::synthetic(run, &OriginStreamId::new("hls-presentation-17"), 17, sequence).encode(&mut out)?;
+        Ok(out.freeze())
+    }
+
+    fn encrypted_frame(run: &RunId, sequence: u64, account: &str) -> Result<bytes::Bytes, TestkitError> {
+        use crate::hls_probe::{account_iv, account_key, encrypt_aes128_cbc_pkcs7};
+        let plaintext = frame_bytes(run, sequence)?;
+        Ok(bytes::Bytes::from(encrypt_aes128_cbc_pkcs7(&plaintext, &account_key(account), &account_iv(account))?))
+    }
+
+    fn key_tag(account: &str) -> String {
+        use crate::hls_probe::{account_iv, format_iv};
+        format!("#EXT-X-KEY:METHOD=AES-128,URI=\"key-{account}.bin\",IV={}", format_iv(&account_iv(account)))
+    }
+
+    async fn spawn_playlist_server(
+        playlist: String,
+        bodies: std::collections::HashMap<String, bytes::Bytes>,
+    ) -> Result<(String, tokio::task::JoinHandle<()>), TestkitError> {
+        let playlist = Arc::new(playlist);
+        let bodies = Arc::new(bodies);
+        let app = Router::new().fallback(get(move |uri: OriginalUri| {
+            let playlist = Arc::clone(&playlist);
+            let bodies = Arc::clone(&bodies);
+            async move {
+                let path = uri.path().trim_start_matches('/');
+                if path == "index.m3u8" {
+                    return playlist.as_str().to_owned().into_response();
+                }
+                match bodies.get(path) {
+                    Some(bytes) => Response::new(Body::from(bytes.clone())),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/index.m3u8", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((url, server))
+    }
+
+    fn key_bodies() -> std::collections::HashMap<String, bytes::Bytes> {
+        use crate::hls_probe::account_key;
+        std::collections::HashMap::from([
+            ("key-input-a.bin".to_owned(), bytes::Bytes::copy_from_slice(&account_key("input-a"))),
+            ("key-input-b.bin".to_owned(), bytes::Bytes::copy_from_slice(&account_key("input-b"))),
+        ])
+    }
+
+    #[tokio::test]
+    async fn decrypts_segments_with_the_playlist_key() -> Result<(), TestkitError> {
+        let run = RunId::new("hls-key");
+        let playlist = format!("#EXTM3U\n{}\n#EXTINF:1,\n0.ts\n", key_tag("input-a"));
+        let mut bodies = key_bodies();
+        bodies.insert("0.ts".to_owned(), encrypted_frame(&run, 0, "input-a")?);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 1, &BTreeMap::new()).await;
+        server.abort();
+        assert_eq!(received?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_playlist_key_fails_the_segment() -> Result<(), TestkitError> {
+        let run = RunId::new("hls-key");
+        let playlist = format!("#EXTM3U\n{}\n#EXTINF:1,\n0.ts\n", key_tag("input-a"));
+        let mut bodies = key_bodies();
+        bodies.insert("0.ts".to_owned(), encrypted_frame(&run, 0, "input-b")?);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 1, &BTreeMap::new()).await;
+        server.abort();
+        let message = format!("{}", received.expect_err("the wrong key must fail"));
+        assert!(message.contains("decryption") || message.contains("no valid frame"), "unexpected failure: {message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn encrypted_switch_to_clear_reads_through_method_none() -> Result<(), TestkitError> {
+        let run = RunId::new("hls-key");
+        let playlist = format!(
+            "#EXTM3U\n{}\n#EXTINF:1,\n0.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\n1.ts\n",
+            key_tag("input-a")
+        );
+        let mut bodies = key_bodies();
+        bodies.insert("0.ts".to_owned(), encrypted_frame(&run, 0, "input-a")?);
+        bodies.insert("1.ts".to_owned(), frame_bytes(&run, 1)?);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 2, &BTreeMap::new()).await;
+        server.abort();
+        assert_eq!(received?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_segment_without_method_none_fails() -> Result<(), TestkitError> {
+        let run = RunId::new("hls-key");
+        let playlist =
+            format!("#EXTM3U\n{}\n#EXTINF:1,\n0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:1,\n1.ts\n", key_tag("input-a"));
+        let mut bodies = key_bodies();
+        bodies.insert("0.ts".to_owned(), encrypted_frame(&run, 0, "input-a")?);
+        bodies.insert("1.ts".to_owned(), frame_bytes(&run, 1)?);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 2, &BTreeMap::new()).await;
+        server.abort();
+        let message = format!("{}", received.expect_err("a clear segment behind an AES key must fail"));
+        assert!(message.contains("decryption") || message.contains("no valid frame"), "unexpected failure: {message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn encrypted_segment_without_key_tag_fails() -> Result<(), TestkitError> {
+        let run = RunId::new("hls-key");
+        let playlist = "#EXTM3U\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n".to_owned();
+        let mut bodies = key_bodies();
+        bodies.insert("0.ts".to_owned(), frame_bytes(&run, 0)?);
+        bodies.insert("1.ts".to_owned(), encrypted_frame(&run, 1, "input-b")?);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 2, &BTreeMap::new()).await;
+        server.abort();
+        let message = format!("{}", received.expect_err("ciphertext without a key tag must fail"));
+        assert!(message.contains("no valid frame"), "unexpected failure: {message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn key_change_mid_playlist_switches_decryption() -> Result<(), TestkitError> {
+        let run = RunId::new("hls-key");
+        let playlist = format!(
+            "#EXTM3U\n{}\n#EXTINF:1,\n0.ts\n#EXT-X-DISCONTINUITY\n{}\n#EXTINF:1,\n1.ts\n",
+            key_tag("input-a"),
+            key_tag("input-b")
+        );
+        let mut bodies = key_bodies();
+        bodies.insert("0.ts".to_owned(), encrypted_frame(&run, 0, "input-a")?);
+        bodies.insert("1.ts".to_owned(), encrypted_frame(&run, 1, "input-b")?);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 2, &BTreeMap::new()).await;
+        server.abort();
+        assert_eq!(received?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fmp4_segment_reads_when_init_names_its_account() -> Result<(), TestkitError> {
+        use crate::hls_probe::{init_segment, media_segment};
+        let run = RunId::new("hls-key");
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n0.m4s\n".to_owned();
+        let bodies = std::collections::HashMap::from([
+            ("init.mp4".to_owned(), init_segment("input-a")),
+            ("0.m4s".to_owned(), media_segment("input-a", 0, &frame_bytes(&run, 0)?)),
+        ]);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 1, &BTreeMap::new()).await;
+        server.abort();
+        assert_eq!(received?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_init_segment_fails_the_segment() -> Result<(), TestkitError> {
+        use crate::hls_probe::{init_segment, media_segment};
+        let run = RunId::new("hls-key");
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n0.m4s\n".to_owned();
+        let bodies = std::collections::HashMap::from([
+            ("init.mp4".to_owned(), init_segment("input-b")),
+            ("0.m4s".to_owned(), media_segment("input-a", 0, &frame_bytes(&run, 0)?)),
+        ]);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 1, &BTreeMap::new()).await;
+        server.abort();
+        let message = format!("{}", received.expect_err("a foreign init segment must fail"));
+        assert!(message.contains("init segment mismatch"), "unexpected failure: {message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fmp4_segment_without_map_tag_fails() -> Result<(), TestkitError> {
+        use crate::hls_probe::media_segment;
+        let run = RunId::new("hls-key");
+        let playlist = "#EXTM3U\n#EXTINF:1,\n0.m4s\n".to_owned();
+        let bodies = std::collections::HashMap::from([(
+            "0.m4s".to_owned(),
+            media_segment("input-a", 0, &frame_bytes(&run, 0)?),
+        )]);
+        let (url, server) = spawn_playlist_server(playlist, bodies).await?;
+        let received = read_segments(&url, &run, 17, 1, &BTreeMap::new()).await;
+        server.abort();
+        let message = format!("{}", received.expect_err("an fMP4 segment without EXT-X-MAP must fail"));
+        assert!(message.contains("EXT-X-MAP"), "unexpected failure: {message}");
         Ok(())
     }
 }

@@ -5,10 +5,11 @@ use super::{
     continue_after_pause, download_file, finish_active_and_promote, mark_recording_metadata_notification,
     preemption_reason_for, prepare_active_retry, promote_ready_downloads, publish_recording_change,
     recording_deadline_instant, recording_execution_download, refresh_recording_progress, refused_before_start,
-    requeue_active_download_for_retry, set_active_download_state, should_exit_worker_after_preempt,
-    spawn_recording_notification_after_persist, take_active, wait_for_provider_slot, write_completion_sidecar,
-    ProviderAcquireResult, ProviderCapacities, QuotaGate, RecordingNotificationPlan, RetryCommit,
-    DOWNLOAD_PREEMPTED_REASON, LIVE_CAPACITY_WINDOW_CLOSED, MAINTENANCE_REASON, RECORDING_PROGRESS_UPDATE_INTERVAL,
+    requeue_active_download_for_retry, reserve_recording_slot, set_active_download_state,
+    should_exit_worker_after_preempt, spawn_recording_notification_after_persist, take_active, wait_for_provider_slot,
+    write_completion_sidecar, ProviderAcquireResult, ProviderCapacities, QuotaGate, RecordingNotificationPlan,
+    RetryCommit, SlotAttempt, DOWNLOAD_PREEMPTED_REASON, LIVE_CAPACITY_WINDOW_CLOSED, MAINTENANCE_REASON,
+    RECORDING_PROGRESS_UPDATE_INTERVAL,
 };
 use crate::recording::{
     recording_capacity::RecordingCapacityPort,
@@ -47,7 +48,8 @@ pub(super) enum DownloadExecutionResult {
 }
 
 /// Route of the account that serves a recording's input, taken from `snapshot`. A recording can
-/// outlive its input; it then takes the global route, while a configured input keeps its own.
+/// outlive its input; the global route must not stand in for the proxy of that input, so it gets
+/// an error. Only a recording without an input takes the global route.
 pub(super) fn recording_proxy_route(
     app_config: &AppConfig,
     snapshot: &tuliprox_core::model::ProxySnapshot,
@@ -59,7 +61,12 @@ pub(super) fn recording_proxy_route(
     let sources = app_config.sources.load();
     let input_key: Arc<str> = Arc::from(input_name);
     let Some(input) = sources.get_input_by_name(&input_key) else {
-        return snapshot.route(ProxySelection::Default);
+        if input_name.is_empty() {
+            return snapshot.route(ProxySelection::Default);
+        }
+        return Err(shared::error::TuliproxError::ConfigProxy(format!(
+            "Recording input {input_name} is not configured"
+        )));
     };
     snapshot.route_for_account(input, account_name.as_deref())
 }
@@ -284,6 +291,8 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                             false
                         };
 
+                        // The input whose slot was reserved; another group member's when the planned one is full.
+                        let mut slot_input: Option<Arc<str>> = None;
                         // Acquire a provider connection slot for this download.
                         // If the provider is at capacity, wait in the priority queue until signalled.
                         // Never proceeds without a slot when input_name is set — account bans otherwise.
@@ -291,31 +300,39 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                             (ProviderAcquireResult::Acquired(None), true)
                         } else {
                             let acquire_res = if let Some(input_name) = input_name {
+                                let inputs = if download_kind == RecordingKind::Live {
+                                    let virtual_id = source.virtual_id.parse::<u32>().unwrap_or(0);
+                                    capacity.inputs_for_recording(&source.target_id, &input_name, virtual_id).await
+                                } else {
+                                    vec![input_name]
+                                };
                                 loop {
                                     if let Some(stopped) = acquire_result_for_control(*control_signal.read().await) {
                                         break stopped;
                                     }
-                                    let handle = {
+                                    let attempt = {
                                         // Keep the policy check and allocation together so
                                         // concurrent recording starts respect background limits.
                                         let _capacity = dq.capacity_guard.lock().await;
-                                        let capacities = capacity.capacities_for_input(&input_name).await;
-                                        // Checked right before every slot request, after every await
-                                        // of this attempt, so nothing has to be released.
-                                        if first_start && capacity.is_input_in_maintenance(&input_name) {
-                                            break ProviderAcquireResult::Maintenance;
-                                        }
                                         let live_config = app_config.config.load();
                                         let capacity_cfg = live_config.recording().unwrap_or(&download_cfg);
-                                        if background_download_should_wait(priority, &capacities, capacity_cfg) {
-                                            None
-                                        } else {
-                                            capacity.acquire(&input_name, priority).await
-                                        }
+                                        reserve_recording_slot(
+                                            capacity.as_ref(),
+                                            &inputs,
+                                            priority,
+                                            first_start,
+                                            capacity_cfg,
+                                        )
+                                        .await
                                     };
-                                    if let Some(handle) = handle {
-                                        break ProviderAcquireResult::Acquired(Some(handle));
-                                    }
+                                    let waiting = match attempt {
+                                        SlotAttempt::Reserved(input, handle) => {
+                                            slot_input = Some(input);
+                                            break ProviderAcquireResult::Acquired(Some(handle));
+                                        }
+                                        SlotAttempt::Maintenance => break ProviderAcquireResult::Maintenance,
+                                        SlotAttempt::Busy(waiting) => waiting,
+                                    };
                                     if let Err(err) = broadcast_worker_mutation(
                                         &event_manager,
                                         set_active_download_state(
@@ -331,10 +348,10 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                         error!("Download worker commit failed: {err}");
                                         break 'worker;
                                     }
-                                    // Wait for highest-priority signal — no sleep, no polling.
+                                    // Wait for highest-priority signal -- no sleep, no polling.
                                     let waited = wait_for_provider_slot(
                                         &dq,
-                                        &input_name,
+                                        &waiting,
                                         priority,
                                         control_signal.as_ref(),
                                         control_notify.as_ref(),
@@ -473,6 +490,7 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     let execution_download = match recording_execution_download(
                                         &app_config,
                                         &download,
+                                        &download.recording.source.input_name,
                                         provider_handle.as_ref(),
                                         false,
                                         None,
@@ -524,6 +542,7 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     let execution_download = match recording_execution_download(
                                         &app_config,
                                         &download,
+                                        slot_input.as_deref().unwrap_or(&download.recording.source.input_name),
                                         provider_handle.as_ref(),
                                         joined_shared,
                                         Some(priority),
@@ -1010,29 +1029,32 @@ pub(super) fn start_recording_scheduler<E: EventSink + Clone + 'static>(
             let mut waiters = slot_waiters.snapshots();
             waiters.sort_by_key(|waiter| waiter.priority);
             for waiter in waiters {
-                let Some(input_name) = waiter.input_name.as_ref() else {
+                if waiter.input_names.is_empty() {
                     let _ = slot_waiters.signal_waiter(waiter.id);
                     continue;
-                };
-                let capacities = match capacities_by_input.entry(Arc::clone(input_name)) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(bridge_capacity.capacities_for_input(input_name).await)
-                    }
-                };
-                if !capacities_have_free_slot(capacities)
-                    || background_download_should_wait(waiter.priority, capacities, waiter_cfg)
-                {
-                    continue;
                 }
-                if slot_waiters.signal_waiter(waiter.id) {
-                    // Reserve a wake-up against this snapshot so one signal wakes
-                    // as many eligible recordings as there are free connections.
-                    if let Some((_, used, _)) =
-                        capacities.iter_mut().find(|(_, used, limit)| *limit == 0 || *used < *limit)
+                for input_name in &waiter.input_names {
+                    let capacities = match capacities_by_input.entry(Arc::clone(input_name)) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(bridge_capacity.capacities_for_input(input_name).await)
+                        }
+                    };
+                    if !capacities_have_free_slot(capacities)
+                        || background_download_should_wait(waiter.priority, capacities, waiter_cfg)
                     {
-                        *used = used.saturating_add(1);
+                        continue;
                     }
+                    if slot_waiters.signal_waiter(waiter.id) {
+                        // Reserve a wake-up against this snapshot so one signal wakes
+                        // as many eligible recordings as there are free connections.
+                        if let Some((_, used, _)) =
+                            capacities.iter_mut().find(|(_, used, limit)| *limit == 0 || *used < *limit)
+                        {
+                            *used = used.saturating_add(1);
+                        }
+                    }
+                    break;
                 }
             }
         }

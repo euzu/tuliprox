@@ -489,7 +489,7 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
-      "CACHE_DURATION": "Wie lange der heruntergeladene Guide wiederverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, 0 lädt bei jedem Update neu.",
+      "CACHE_DURATION": "Wie lange der heruntergeladene Guide wiederverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, 0 lädt bei jedem Update neu. Ein Download derselben Quelle aus den letzten zwei Minuten wird trotzdem wiederverwendet.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
       "URL": "The URL of the XMLTV EPG file."

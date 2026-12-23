@@ -178,6 +178,8 @@ trait StationRuntime: Send + Sync {
     fn is_starting(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         Box::pin(std::future::ready(false))
     }
+    /// Whether the pipeline is being started or stopped right now.
+    fn is_transitioning(&self) -> bool { false }
     fn subscriber_count(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + '_>>;
     fn seed_subscribers(&self, count: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
     /// Seeds the paused position on a fresh runtime. The default
@@ -290,6 +292,8 @@ where
             self.supervisor.status().await.state == tuliprox_channels::supervisor::SupervisorRuntimeState::Starting
         })
     }
+
+    fn is_transitioning(&self) -> bool { self.supervisor.is_transitioning() }
 
     fn subscriber_count(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + '_>> {
         Box::pin(self.supervisor.subscriber_count())
@@ -771,7 +775,11 @@ impl RadioStation {
             // Cheap pre-check outside the lock. The reads under
             // the lock decide: a listener can complete its start
             // and subscribe between the pre-check and the lock.
-            if runtime.subscriber_count().await != 0 || runtime.is_running().await || runtime.is_starting().await {
+            if runtime.subscriber_count().await != 0
+                || runtime.is_running().await
+                || runtime.is_starting().await
+                || runtime.is_transitioning()
+            {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -789,6 +797,7 @@ impl RadioStation {
                     || runtime.subscriber_count().await != 0
                     || runtime.is_running().await
                     || runtime.is_starting().await
+                    || runtime.is_transitioning()
                 {
                     false
                 } else {
@@ -811,7 +820,8 @@ impl RadioStation {
                                     && !shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_dirty()
                                     && runtime.subscriber_count().await == 0
                                     && !runtime.is_running().await
-                                    && !runtime.is_starting().await;
+                                    && !runtime.is_starting().await
+                                    && !runtime.is_transitioning();
                             }
                             None => ready = false,
                         }
@@ -2814,6 +2824,7 @@ pub(crate) struct FakePipeline {
     codec: CodecKind,
     bitrate_kbps: u16,
     marker: u8,
+    stop_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
@@ -2839,6 +2850,7 @@ impl FakePipeline {
             codec,
             bitrate_kbps,
             marker,
+            stop_delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -2885,6 +2897,10 @@ impl tuliprox_channels::supervisor::Pipeline for FakePipeline {
     }
 
     async fn stop(&self, handle: Self::Handle) {
+        let delay = self.stop_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         handle.writer.abort();
     }
@@ -6943,6 +6959,24 @@ mod tests {
             "idle stop releases shared tracks for the process lifetime"
         );
         assert_eq!(inner.shared_candidates.read().unwrap().len(), 0, "idle stop releases shared candidates");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_release_keeps_the_runtime_until_the_encoder_has_stopped() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().to_string_lossy().into_owned();
+        let (station, instances) = fake_on_demand_station_with_instances(192, RadioFormat::Mp3).await;
+        let listener = station.listen_on_tracks(vec![fake_track()], TranscodeLimiter::new(4), &storage).await.unwrap();
+        instances.pipeline(0).stop_delay_ms.store(5_000, Ordering::SeqCst);
+        drop(listener);
+        for _ in 0..120 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if station.inner.lock().await.runtime.is_none() {
+                break;
+            }
+        }
+        assert!(station.inner.lock().await.runtime.is_none(), "the idle release drops the runtime");
+        assert_eq!(instances.pipeline(0).stops(), 1, "the runtime goes only after its encoder stopped");
     }
 
     fn second_fake_track() -> RadioTrack {

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Recordings use failover groups.** A live recording of a group channel takes a free slot of another member when
+  its planned input is full, and an MPEG-TS recording switches to the next member when its source ends, stalls or is
+  too slow, instead of ending early. Limits for recordings and maintenance apply to every member. See
+  [Failover Groups](docs/src/configuration/failover-groups.md#recordings).
+- Fixed: a recording whose input was removed from the configuration went out over the global proxy route. It now fails
+  with a clear message instead.
+- Fixed: a changed `mapping_path` or `template_path` in `config.yml` was only read after a restart.
+- Fixed: a running HLS session of a failover group kept the old failover settings after a configuration reload.
+- Fixed: a radio channel could be released while its encoder was still stopping, so a new listener started a second
+  one.
+- **Saving api-proxy.yml keeps working for env passwords in block scalars.** Changing such a password or deleting
+  its account no longer fails the save; an unchanged reference that fits no YAML style still refuses the save.
+- **Parse errors in api-proxy.yml and source.yml no longer quote file content.** They name the file, line and
+  column only, so a password next to the error cannot reach the log or the API.
+- **Env references in allowed_networks survive a duplicate removal.** A reference whose network normalization drops
+  a duplicate stays in the file instead of being replaced by the resolved network.
+- **Live sources carry the merged templates after a reload.** Template filters in previews and targets now also see
+  templates from template.yml and the mapping files, not only the inline ones of source.yml.
+- **A mapping reload that reloads the sources announces both changes.**
+- **An unsaved channel order is not lost by choosing another source.** The Playlist Explorer asks first.
+- **EPG source cache_duration help mentions the two-minute reuse.** With `0`, a download of the same source finished
+  within the last two minutes is still reused.
 - **Mapping files can be read and saved over the API.** `GET /api/v1/config/mapping-files` lists the files behind
   `mapping_path` in merge order with raw text, content hash and mapping ids; `PUT` saves one file hash-checked
   (409 on conflict) after validating the complete set in memory, and `POST .../check` validates without writing.

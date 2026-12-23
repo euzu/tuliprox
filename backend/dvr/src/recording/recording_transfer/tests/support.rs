@@ -159,6 +159,12 @@ pub(in crate::recording::recording_transfer::tests) fn app_config_with_listener(
     config.api.host = "127.0.0.1".to_string();
     config.api.port = 8901;
     app_config.config.store(Arc::new(config));
+    // The input that the tasks of `scheduled_task` record from.
+    let input = tuliprox_core::model::ConfigInput { name: Arc::from("in1"), ..Default::default() };
+    app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+        inputs: vec![Arc::new(input)],
+        ..tuliprox_core::model::SourcesConfig::default()
+    }));
     app_config
 }
 

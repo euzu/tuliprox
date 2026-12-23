@@ -434,7 +434,7 @@ async fn download_slot_wait_queue_signals_matching_waiter_by_id() {
     let control_notify_for_a = Arc::clone(&control_notify);
     let waiter_a = tokio::spawn(async move {
         queue_for_a
-            .wait(Some(Arc::from("input-a")), 1, control_signal_for_a.as_ref(), control_notify_for_a.as_ref())
+            .wait(vec![Arc::from("input-a")], 1, control_signal_for_a.as_ref(), control_notify_for_a.as_ref())
             .await
     });
 
@@ -443,7 +443,7 @@ async fn download_slot_wait_queue_signals_matching_waiter_by_id() {
     let control_notify_for_b = Arc::clone(&control_notify);
     let waiter_b = tokio::spawn(async move {
         queue_for_b
-            .wait(Some(Arc::from("input-b")), 0, control_signal_for_b.as_ref(), control_notify_for_b.as_ref())
+            .wait(vec![Arc::from("input-b")], 0, control_signal_for_b.as_ref(), control_notify_for_b.as_ref())
             .await
     });
 
@@ -452,7 +452,7 @@ async fn download_slot_wait_queue_signals_matching_waiter_by_id() {
         if snapshots.len() == 2 {
             break snapshots
                 .into_iter()
-                .find(|waiter| waiter.input_name.as_deref() == Some("input-b"))
+                .find(|waiter| waiter.input_names.iter().any(|name| name.as_ref() == "input-b"))
                 .map(|waiter| waiter.id)
                 .expect("waiter id for input-b");
         }
@@ -526,7 +526,7 @@ async fn wait_observes_preexisting_control_before_selecting() {
     *worker.control_signal.write().await = RecordingControl::Pause;
 
     let outcome =
-        queue.slot_waiters.wait(None, 0, worker.control_signal.as_ref(), worker.control_notify.as_ref()).await;
+        queue.slot_waiters.wait(Vec::new(), 0, worker.control_signal.as_ref(), worker.control_notify.as_ref()).await;
 
     assert_eq!(outcome, RecordingWaitOutcome::Paused);
     assert!(queue.slot_waiters.snapshots().is_empty());

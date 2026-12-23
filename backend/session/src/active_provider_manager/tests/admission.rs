@@ -858,6 +858,47 @@ async fn test_higher_priority_user_preempts_shared_stream_with_multiple_subscrib
 }
 
 #[tokio::test]
+async fn a_preempted_shared_stream_reports_the_reason_to_its_origin() {
+    let app_cfg = create_test_app_config_single_provider_pool();
+    let manager = ActiveProviderManager::new(&app_cfg, &Arc::new(EventManager::new()));
+    let input_name = "provider_1".intern();
+    let stream_key = "http://example.com/shared/live/recorded";
+    let recorder: SocketAddr = "127.0.0.1:48611".parse().unwrap();
+    let viewer: SocketAddr = "127.0.0.1:48612".parse().unwrap();
+
+    let origin =
+        manager.acquire_connection(&input_name, &recorder, 5, ConnectionKind::Normal).expect("slot of the origin");
+    assert!(manager.make_shared_connection(&origin, stream_key, SharedSubscriberId::from_stream_uid(1)));
+    let watched = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    manager.report_close_reason_to(&origin, &watched);
+
+    manager.acquire_connection(&input_name, &viewer, 0, ConnectionKind::Normal).expect("the viewer takes the slot");
+    assert_eq!(
+        watched.load(std::sync::atomic::Ordering::Acquire),
+        tuliprox_core::model::ProviderCloseReason::PriorityPreempted as u8
+    );
+}
+
+#[tokio::test]
+async fn a_shared_stream_keeps_the_close_reason_of_its_first_slot() {
+    let app_cfg = create_test_app_config_single_provider_pool();
+    let manager = ActiveProviderManager::new(&app_cfg, &Arc::new(EventManager::new()));
+    let input_name = "provider_1".intern();
+    let recorder: SocketAddr = "127.0.0.1:48613".parse().unwrap();
+    let viewer: SocketAddr = "127.0.0.1:48614".parse().unwrap();
+
+    let origin =
+        manager.acquire_connection(&input_name, &recorder, 5, ConnectionKind::Normal).expect("slot of the origin");
+    assert!(manager.make_shared_connection(
+        &origin,
+        "http://example.com/live/2",
+        SharedSubscriberId::from_stream_uid(1)
+    ));
+    manager.acquire_connection(&input_name, &viewer, 0, ConnectionKind::Normal).expect("the viewer takes the slot");
+    assert_eq!(origin.get_close_reason(), tuliprox_core::model::ProviderCloseReason::PriorityPreempted);
+}
+
+#[tokio::test]
 async fn test_preemption_respects_registered_body_owner_completion() {
     let app_cfg = build_test_app_config(None, 1);
     let event_manager = Arc::new(EventManager::new());

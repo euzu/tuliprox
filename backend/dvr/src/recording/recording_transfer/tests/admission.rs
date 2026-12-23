@@ -2,18 +2,18 @@
 use super::ConcurrentLiveFixture;
 use super::{
     app_config_with_listener, bare_app_config, counting_ffmpeg, download_file, ensure_recording_worker_running,
-    finish_active_and_promote, requeue_active_download_for_capacity_wait, scheduled_task, serve_range_fixture,
-    slot_queue, spawn_count, test_http_clients, vod_entry, wait_for_provider_slot, DownloadExecutionResult, QuotaGate,
-    RecordingNotificationPlan, DOWNLOAD_PREEMPTED_REASON, LIVE_CAPACITY_WINDOW_CLOSED, MAINTENANCE_REASON,
-    QUOTA_EXCEEDED_DURING_TRANSFER,
+    finish_active_and_promote, requeue_active_download_for_capacity_wait, reserve_recording_slot, scheduled_task,
+    serve_range_fixture, slot_queue, spawn_count, test_http_clients, vod_entry, wait_for_provider_slot,
+    DownloadExecutionResult, QuotaGate, RecordingNotificationPlan, SlotAttempt, DOWNLOAD_PREEMPTED_REASON,
+    LIVE_CAPACITY_WINDOW_CLOSED, MAINTENANCE_REASON, QUOTA_EXCEEDED_DURING_TRANSFER,
 };
 use crate::recording::{
     recording_capacity::{stub::StubCapacity, RecordingCapacityPort},
     recording_queue::{PersistedRecordingTask, RecordingControl, RecordingQueue, RecordingWaitOutcome},
 };
 use shared::model::{
-    NoopSink, RecordingKind, RecordingMetadata, RecordingOwner, RecordingSource, RecordingTaskState,
-    RecordingVisibility, UserId,
+    NoopSink, RecordingConfigDto, RecordingKind, RecordingMetadata, RecordingOwner, RecordingSource,
+    RecordingTaskState, RecordingVisibility, UserId,
 };
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -213,6 +213,83 @@ async fn an_entry_waiting_to_attach_is_refused_for_its_own_quota() {
     assert_eq!(bob.recording.reserved_bytes, 0);
 }
 
+/// Slots in use and limit per input, plus the inputs in maintenance.
+struct InputSlots {
+    inputs: Vec<(&'static str, usize, usize)>,
+    maintenance: Vec<&'static str>,
+}
+
+impl RecordingCapacityPort for InputSlots {
+    fn capacities_for_input<'a>(
+        &'a self,
+        input: &'a Arc<str>,
+    ) -> futures::future::BoxFuture<'a, Vec<crate::recording::recording_capacity::ProviderCapacity>> {
+        let slots = self.inputs.iter().filter(|(name, ..)| *name == input.as_ref());
+        let slots = slots.map(|(_, used, limit)| (Arc::clone(input), *used, *limit)).collect();
+        Box::pin(std::future::ready(slots))
+    }
+
+    /// Like the provider manager: a strong priority also gets a slot of a full input.
+    fn acquire<'a>(
+        &'a self,
+        input: &'a Arc<str>,
+        priority: i8,
+    ) -> futures::future::BoxFuture<'a, Option<tuliprox_core::model::ProviderHandle>> {
+        let free = self.inputs.iter().any(|(name, used, limit)| *name == input.as_ref() && used < limit);
+        let handle = (free || priority < 0).then(|| {
+            tuliprox_core::model::ProviderHandle::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                1,
+                tuliprox_core::model::ProviderAllocation::Exhausted,
+                None,
+            )
+        });
+        Box::pin(std::future::ready(handle))
+    }
+
+    fn release(&self, _handle: Option<tuliprox_core::model::ProviderHandle>) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    fn capacity_changed(&self) -> Arc<Notify> { Arc::new(Notify::new()) }
+
+    fn is_input_in_maintenance(&self, input_name: &str) -> bool { self.maintenance.contains(&input_name) }
+}
+
+#[tokio::test]
+async fn a_group_recording_reserves_the_first_member_with_a_free_slot() {
+    let inputs: [Arc<str>; 2] = [Arc::from("planned"), Arc::from("other")];
+    let recording =
+        RecordingConfig { reserve_slots_for_users: 1, ..RecordingConfig::from(&RecordingConfigDto::default()) };
+    let attempt = |planned: usize, other: usize, maintenance: &[&'static str], priority: i8, first_start: bool| {
+        let slots = InputSlots {
+            inputs: vec![("planned", planned, 2), ("other", other, 2)],
+            maintenance: maintenance.to_vec(),
+        };
+        let (inputs, recording) = (inputs.clone(), recording.clone());
+        async move {
+            match reserve_recording_slot(&slots, &inputs, priority, first_start, &recording).await {
+                SlotAttempt::Reserved(input, _) => format!("reserved {input}"),
+                SlotAttempt::Busy(waiting) => format!("busy {}", waiting.join(",")),
+                SlotAttempt::Maintenance => "maintenance".to_string(),
+            }
+        }
+    };
+
+    assert_eq!(attempt(0, 0, &[], 1, true).await, "reserved planned");
+    assert_eq!(attempt(2, 0, &[], 1, true).await, "reserved other");
+    // One free slot is left everywhere, and it is reserved for viewers.
+    assert_eq!(attempt(1, 1, &[], 1, true).await, "busy planned,other");
+    // A strong priority could evict a viewer from the planned input, but the other one is free.
+    assert_eq!(attempt(2, 0, &[], -1, true).await, "reserved other");
+    assert_eq!(attempt(2, 2, &[], -1, true).await, "reserved planned");
+    assert_eq!(attempt(0, 0, &["planned"], 1, true).await, "reserved other");
+    assert_eq!(attempt(2, 0, &["other"], 1, true).await, "busy planned");
+    assert_eq!(attempt(0, 0, &["planned", "other"], 1, true).await, "maintenance");
+    // A recording that already ran goes on with its planned input during maintenance.
+    assert_eq!(attempt(0, 0, &["planned", "other"], 1, false).await, "reserved planned");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_live_capture_stops_waiting_for_capacity_when_its_window_closes() {
     // Waiting past the padded end cannot produce the recording that was
@@ -225,7 +302,8 @@ async fn a_live_capture_stops_waiting_for_capacity_when_its_window_closes() {
     let notify = Notify::new();
     let window_ends = tokio::time::Instant::now() + Duration::from_mins(30);
 
-    let outcome = wait_for_provider_slot(&queue, &Arc::from("provider"), 0, &control, &notify, Some(window_ends)).await;
+    let outcome =
+        wait_for_provider_slot(&queue, &[Arc::from("provider")], 0, &control, &notify, Some(window_ends)).await;
 
     assert!(outcome.is_none(), "the wait ends when the programme does");
     assert!(queue.slot_waiters.snapshots().is_empty(), "expired waits must deregister");
@@ -243,7 +321,7 @@ async fn a_capacity_wait_still_answers_a_cancellation_before_its_deadline() {
     let notify = Notify::new();
     let window_ends = tokio::time::Instant::now() + Duration::from_mins(30);
 
-    let provider: Arc<str> = Arc::from("provider");
+    let provider: [Arc<str>; 1] = [Arc::from("provider")];
     let waiting = wait_for_provider_slot(&queue, &provider, 0, &control, &notify, Some(window_ends));
     let cancelling = async {
         tokio::time::sleep(Duration::from_secs(5)).await;

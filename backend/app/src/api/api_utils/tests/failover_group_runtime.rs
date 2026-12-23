@@ -2,10 +2,17 @@ use super::{
     group_playback_support::{
         disable_burst, first_keyframe_pcr, has_pid, member_pcr_gop, member_ts, read_body_until, GroupPlaybackEnv,
     },
-    support::FakeOriginMode,
+    support::{create_test_fingerprint, FakeOriginMode},
 };
-use shared::model::{EventMessage, FailoverGroupRuntimeConfig, SwitchReason};
-use std::time::Duration;
+use crate::api::endpoints::v1_api_playlist::{playlist_recording_stream, RecordingStreamQuery};
+use axum::response::IntoResponse;
+use futures::StreamExt;
+use shared::{
+    model::{EventMessage, FailoverGroupRuntimeConfig, SwitchReason},
+    utils::Internable,
+};
+use std::{sync::Arc, time::Duration};
+use tuliprox_core::model::ProviderCloseReason;
 
 const SOLIS_PID: u16 = 0x100;
 const KORATH_PID: u16 = 0x200;
@@ -44,6 +51,125 @@ async fn switches_member_on_upstream_eof_without_client_reconnect() {
     assert!(!ended, "the client body stays open across the switch");
     assert!(has_pid(&body, SOLIS_PID) && has_pid(&body, KORATH_PID));
     assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
+}
+
+/// Opens the group channel the way the recording worker does: with a slot reserved on `input`.
+/// Returns the response and the worker's own handle of that slot.
+async fn record_group(
+    env: &GroupPlaybackEnv,
+    input: &str,
+) -> (axum::response::Response, tuliprox_core::model::ProviderHandle) {
+    let reserved =
+        env.app_state.active_provider.acquire_connection_for_download(&input.intern(), 5).expect("reserved slot");
+    let token = crate::auth::create_access_token(
+        &env.app_state.app_config.access_token_secret,
+        60,
+        crate::auth::scope::INTERNAL_PLAYER,
+    );
+    let response = playlist_recording_stream(
+        create_test_fingerprint(([127, 0, 0, 1], 55_333).into()),
+        axum::http::Method::GET,
+        axum::extract::Path((token, "live".to_string(), env.group_vid)),
+        axum::extract::Query(RecordingStreamQuery {
+            target_name: env.target.name.clone(),
+            input_name: input.to_string(),
+            provider_allocation_id: Some(reserved.allocation_id),
+            join_shared: None,
+            priority: Some(5),
+        }),
+        axum::extract::State(Arc::clone(&env.app_state)),
+        axum::http::HeaderMap::new(),
+    )
+    .await
+    .into_response();
+    (response, reserved)
+}
+
+#[tokio::test]
+async fn a_recording_switches_member_and_still_reports_a_preemption() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .max_connections("korath", 1)
+        .origin_mode("solis", FakeOriginMode::FixedBytes(member_ts(SOLIS_PID, 40)))
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    disable_burst(&env);
+    let (response, reserved) = record_group(&env, "solis").await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body().into_data_stream();
+    let mut read = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !has_pid(&read, KORATH_PID) {
+            read.extend_from_slice(&body.next().await.expect("the recording goes on").expect("chunk"));
+        }
+    })
+    .await
+    .expect("the recording reaches the second member");
+    assert!(has_pid(&read, SOLIS_PID));
+    assert_ne!(reserved.get_close_reason(), ProviderCloseReason::PriorityPreempted);
+
+    // A viewer with a better priority takes the only slot of the member the recording moved to.
+    let drain = tokio::spawn(async move { while body.next().await.is_some() {} });
+    let viewer = env
+        .app_state
+        .active_provider
+        .acquire_connection_with_lease_for_session_await(
+            &"korath".intern(),
+            &([127, 0, 0, 1], 55_334).into(),
+            false,
+            0,
+            crate::api::model::ConnectionKind::Normal,
+            None,
+        )
+        .await;
+    assert!(viewer.is_some(), "the viewer gets the slot");
+    assert_eq!(reserved.get_close_reason(), ProviderCloseReason::PriorityPreempted, "the worker sees the preemption");
+    tokio::time::timeout(Duration::from_secs(5), drain).await.expect("the recording body ends").expect("drained");
+}
+
+#[tokio::test]
+async fn a_recording_can_be_served_by_the_slot_of_another_member() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    let inputs =
+        env.app_state.recording.capacity.inputs_for_recording(&env.target.name, &"solis".intern(), env.group_vid).await;
+    assert_eq!(inputs, ["solis".intern(), "korath".intern()]);
+
+    let (response, _reserved) = record_group(&env, "korath").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (0, 1));
+}
+
+#[tokio::test]
+async fn a_recording_never_moves_to_a_member_in_maintenance_or_records_a_notice() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).origin_status("solis", 503).build().await;
+    env.app_state.maintenance.add("korath", None, 1).await.expect("maintenance");
+    let (response, _reserved) = record_group(&env, "solis").await;
+    assert_eq!(response.status(), 503);
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 0));
+}
+
+#[tokio::test]
+async fn a_recording_without_a_member_left_ends_without_the_notice_video() {
+    const MEMBER_PID: u16 = 0x150;
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .channel_unavailable_video()
+        .with_failover(no_flap_guard(8, 2))
+        .origin_mode("solis", FakeOriginMode::FixedBytes(member_ts(MEMBER_PID, 10)))
+        .origin_mode("korath", FakeOriginMode::Status(503))
+        .build()
+        .await;
+    disable_burst(&env);
+    let (response, _reserved) = record_group(&env, "solis").await;
+    assert_eq!(response.status(), 200);
+    // The same case shows a viewer the video, see `failed_switch_shows_channel_unavailable_video`.
+    let (body, ended) = read_body_until(response, Duration::from_secs(8), |read| has_pid(read, 0x100)).await;
+    assert!(has_pid(&body, MEMBER_PID));
+    assert!(ended && !has_pid(&body, 0x100), "the recording ends with the last member");
 }
 
 #[tokio::test]
@@ -315,6 +441,7 @@ async fn preempted_shared_group_member_does_not_fail_over() {
         share_stream: true,
         base_channel: shared::model::StreamChannel::default(),
         shared_key: Some("group:1:preempted".into()),
+        recording_slot: None,
     };
     let slot = env
         .app_state

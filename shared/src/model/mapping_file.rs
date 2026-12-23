@@ -5,12 +5,16 @@ use serde::{Deserialize, Serialize};
 /// `text` is the file content exactly as written on disk. `${env:VAR}`
 /// references in it are never resolved. `hash` is the lowercase hex blake3
 /// digest of the raw file bytes and is sent back on save to detect changes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A file that is not valid UTF-8 is listed with `unreadable: true`, empty
+/// text and no mapping ids; its hash still covers the raw bytes.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MappingFileDto {
     pub name: String,
     pub text: String,
     pub hash: String,
     pub mapping_ids: Vec<String>,
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 /// Save body for one mapping file: the new raw text plus the hash the client

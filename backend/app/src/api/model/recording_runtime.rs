@@ -78,6 +78,33 @@ impl RecordingCapacityPort for ProviderCapacityAdapter {
 
     fn is_input_in_maintenance(&self, input_name: &str) -> bool { self.maintenance.is_in_maintenance(input_name) }
 
+    fn inputs_for_recording<'a>(
+        &'a self,
+        target_name: &'a str,
+        input_name: &'a Arc<str>,
+        virtual_id: u32,
+    ) -> BoxFuture<'a, Vec<Arc<str>>> {
+        Box::pin(async move {
+            let mut inputs = vec![Arc::clone(input_name)];
+            let (Some(app_config), Some(playlists)) = (&self.app_config, &self.playlists) else { return inputs };
+            let target = app_config.sources.load().get_target_by_name(target_name).cloned();
+            let Some(target) = target else { return inputs };
+            let resolved = tuliprox_repository::classify_virtual_id(
+                app_config,
+                playlists,
+                &target,
+                shared::model::VirtualId::new(virtual_id),
+            )
+            .await;
+            for member in resolved.group().map(|group| group.members.as_slice()).unwrap_or_default() {
+                if !inputs.contains(&member.input_name) {
+                    inputs.push(Arc::clone(&member.input_name));
+                }
+            }
+            inputs
+        })
+    }
+
     fn shared_stream_available<'a>(
         &'a self,
         target_name: &'a str,
