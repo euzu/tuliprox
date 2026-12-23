@@ -1577,30 +1577,36 @@ fn same_entry(resolved: &Value, wanted: &Value) -> bool {
         }
 }
 
+/// Whether two rules name a common network, which makes them the same rule after an edit of its other fields.
+fn shares_network(resolved: &Value, wanted: &Value) -> bool {
+    let networks = |rule: &Value| rule.get("networks").and_then(Value::as_array).cloned().unwrap_or_default();
+    let wanted = networks(wanted);
+    networks(resolved).iter().any(|network| wanted.iter().any(|other| same_entry(network, other)))
+}
+
 /// Restores the references of a list into `target`. Entries pair up one
-/// to one: first by equal value, then the rest by position among the
-/// unmatched ones. A pair with equal values takes the raw spelling; a
+/// to one: first by equal value, then by a common network. An entry that is
+/// left over pairs up only when it is the single one on both sides of a list
+/// that kept its length, everything else could be a new entry. A pair with equal values takes the raw spelling; a
 /// changed pair only recurses, so a changed scalar never takes a
 /// reference and an unchanged field of a changed entry keeps its own.
 fn keep_env_list(target: &mut [Value], raw: &[Value], resolved: &[Value], wanted: &[Value]) {
     let mut used = vec![false; resolved.len()];
     let mut pairs: Vec<Option<usize>> = vec![None; wanted.len()];
-    for (wanted_index, wanted_item) in wanted.iter().enumerate() {
-        let equal = resolved
-            .iter()
-            .enumerate()
-            .find(|(resolved_index, resolved_item)| !used[*resolved_index] && same_entry(resolved_item, wanted_item))
-            .map(|(resolved_index, _)| resolved_index);
-        if let Some(resolved_index) = equal {
-            used[resolved_index] = true;
-            pairs[wanted_index] = Some(resolved_index);
+    for is_same in [same_entry, shares_network] {
+        for (wanted_item, pair) in wanted.iter().zip(&mut pairs).filter(|(_, pair)| pair.is_none()) {
+            let found = resolved.iter().zip(&used).position(|(resolved, used)| !used && is_same(resolved, wanted_item));
+            if let Some(resolved_index) = found {
+                used[resolved_index] = true;
+                *pair = Some(resolved_index);
+            }
         }
     }
-    let unmatched: Vec<usize> = (0..resolved.len()).filter(|index| !used[*index]).collect();
-    let unmatched_wanted: Vec<usize> =
-        pairs.iter().enumerate().filter(|(_, pair)| pair.is_none()).map(|(index, _)| index).collect();
-    for (wanted_index, resolved_index) in unmatched_wanted.into_iter().zip(unmatched) {
-        pairs[wanted_index] = Some(resolved_index);
+    let is_single = used.iter().filter(|used| !**used).count() == 1;
+    if is_single && resolved.len() == wanted.len() {
+        if let Some(pair) = pairs.iter_mut().find(|pair| pair.is_none()) {
+            *pair = used.iter().position(|used| !used);
+        }
     }
     for (wanted_index, pair) in pairs.iter().enumerate() {
         let Some(resolved_index) = *pair else { continue };
@@ -2188,27 +2194,30 @@ fn resolve_env_strings(value: &mut Value) {
     }
 }
 
-fn prepare_target_users(users: &mut [TargetUserDto]) -> bool {
-    users.iter_mut().flat_map(|user| user.credentials.iter_mut()).all(|credential| credential.prepare().is_ok())
-}
-
 /// Whether the users as written in the file are the loaded ones, in the
 /// same order and with every field equal. A policy-only edit (for
 /// example `proxy_by_network`) must fail this guard like a credential
 /// edit does, or the move would overwrite it with the loaded state.
-fn same_users(file_users: &[TargetUserDto], users: &[TargetUser]) -> bool {
+fn same_users(file_users: &[TargetUserDto], loaded: &ApiProxyConfig) -> bool {
+    // Both sides take the same way: plans resolved, normalized, and written, which leaves blank fields out.
+    let written = |mut users: Vec<TargetUser>| {
+        loaded.resolve_target_users(&mut users);
+        let mut users: Vec<TargetUserDto> = users.iter().map(TargetUserDto::from).collect();
+        let mut credentials = users.iter_mut().flat_map(|user| user.credentials.iter_mut());
+        let is_valid = credentials.all(|user| user.prepare_with_templates(loaded.templates.as_deref()).is_ok());
+        is_valid.then(|| serde_json::to_value(&users).ok()).flatten()
+    };
     let resolved = serde_json::to_value(file_users).map(|mut value| {
         resolve_env_strings(&mut value);
         serde_json::from_value::<Vec<TargetUserDto>>(value)
     });
     let Ok(Ok(mut file)) = resolved else { return false };
-    if !prepare_target_users(&mut file) {
+    let mut credentials = file.iter_mut().flat_map(|user| user.credentials.iter_mut());
+    if !credentials.all(|user| user.prepare_with_templates(loaded.templates.as_deref()).is_ok()) {
         return false;
     }
-    // The loaded users went through this conversion, which unifies some spellings.
-    file = file.iter().map(|user| TargetUserDto::from(&TargetUser::from(user))).collect();
-    let mut loaded: Vec<TargetUserDto> = users.iter().map(TargetUserDto::from).collect();
-    prepare_target_users(&mut file) && prepare_target_users(&mut loaded) && file == loaded
+    let file = written(file.iter().map(TargetUser::from).collect());
+    file.is_some() && file == written(loaded.user.clone())
 }
 
 // we have the option to store user in the config file or in the user_db
@@ -2299,7 +2308,7 @@ fn read_file_users_as_written(
 ) -> Result<ApiProxyConfigDto, TuliproxError> {
     let dto = read_api_proxy_file(api_proxy_file, false)?
         .ok_or_else(|| TuliproxError::ConfigApiProxy(format!("{api_proxy_file} is missing")))?;
-    if !same_users(&dto.user, &loaded.user) {
+    if !same_users(&dto.user, loaded) {
         return Err(TuliproxError::ConfigApiProxy(format!("{api_proxy_file} changed while its users were loaded")));
     }
     Ok(dto)
@@ -3241,6 +3250,45 @@ sources:
         assert_eq!(errors, Vec::<String>::new());
         let stored = tuliprox_repository::load_api_user(&app_config).await.expect("load user db");
         assert_eq!(stored.iter().map(|target| target.credentials.len()).sum::<usize>(), 1);
+    }
+
+    #[tokio::test]
+    async fn users_with_a_plan_a_template_filter_and_blank_fields_move() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = format!(
+            "use_user_db: true\n{ALICE_YAML}        plan: family\n        comment: \"\"\n        epg_timeshift: \" \"\n        \
+             filter: 'Group = \"!groups!\"'\n"
+        );
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), &yaml).await;
+        let mut template = shared::model::PatternTemplate {
+            name: "groups".to_string(),
+            value: shared::model::TemplateValue::Single("Sports".to_string()),
+            placeholder: String::new(),
+        };
+        template.prepare();
+        let path = proxy_path.to_string_lossy();
+        let dto = super::read_api_proxy_file_with_templates(&path, true, Some(std::slice::from_ref(&template)))
+            .expect("read")
+            .expect("found");
+        let mut api_proxy =
+            tuliprox_core::model::ApiProxyConfig::from_dto_with_templates(&dto, Some(std::sync::Arc::from([template])));
+        let plan = shared::model::UserPlanDto {
+            name: "family".to_string(),
+            proxy: Some(shared::model::ProxyType::Reverse(None)),
+            ..Default::default()
+        };
+        api_proxy.set_plans(vec![std::sync::Arc::new((&plan).into())]);
+        assert!(super::same_users(
+            &super::read_api_proxy_file(&path, false).expect("read").expect("found").user,
+            &api_proxy
+        ));
+
+        let mut errors = Vec::new();
+        super::migrate_api_user(&mut api_proxy, &app_config, &mut errors).await;
+
+        assert_eq!(errors, Vec::<String>::new());
+        let text = tokio::fs::read_to_string(&proxy_path).await.expect("api-proxy.yml");
+        assert!(!text.contains("alice"), "{text}");
     }
 
     #[tokio::test]
@@ -4393,6 +4441,21 @@ plans:
 
         let kept = serde_json::json!([rule("192.168.0.0/16", "${env:MODE}"), rule("172.16.0.0/12", "redirect")]);
         assert_eq!(target, kept);
+    }
+
+    #[test]
+    fn a_new_rule_before_a_changed_rule_takes_no_reference() {
+        let rule = |network: &str, proxy: &str| serde_json::json!({"networks": [network], "proxy": proxy});
+        let raw = serde_json::json!([rule("10.0.0.0/8", "${env:MODE}")]);
+        let resolved = serde_json::json!([rule("10.0.0.0/8", "redirect")]);
+        for wanted in [
+            serde_json::json!([rule("172.16.0.0/12", "redirect"), rule("10.0.0.0/8", "reverse")]),
+            serde_json::json!([rule("172.16.0.0/12", "redirect"), rule("192.168.0.0/16", "reverse")]),
+        ] {
+            let mut target = wanted.clone();
+            super::keep_env_references(&mut target, &raw, &resolved, &wanted, &[]);
+            assert_eq!(target, wanted);
+        }
     }
 
     #[test]

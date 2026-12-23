@@ -162,8 +162,9 @@ fn warn_about_forwarding(
     if proxies.is_proxy(peer) {
         if trusted.is_none() && FORWARDING_WARNINGS.should_warn(peer, Instant::now()) {
             warn!(
-                "The forwarding headers from proxy {peer} do not prove a client address, network rules deny such \
-                 requests; if several proxies stand in a row, add all of them to reverse_proxy.trusted_proxies"
+                "The forwarding headers from proxy {} do not prove a client address, network rules deny such \
+                 requests; if several proxies stand in a row, add all of them to reverse_proxy.trusted_proxies",
+                shared::utils::sanitize_sensitive_info(&peer.to_string())
             );
         }
         return;
@@ -172,8 +173,9 @@ fn warn_about_forwarding(
         || chain.split(',').filter_map(parse_header_ip).any(|ip| ip != peer);
     if names_other && FORWARDING_WARNINGS.should_warn(peer, Instant::now()) {
         warn!(
-            "Ignoring forwarding headers from untrusted peer {peer}; if a reverse proxy stands in front, \
-             add its address to reverse_proxy.trusted_proxies"
+            "Ignoring forwarding headers from untrusted peer {}; if a reverse proxy stands in front, \
+             add its address to reverse_proxy.trusted_proxies",
+            shared::utils::sanitize_sensitive_info(&peer.to_string())
         );
     }
 }

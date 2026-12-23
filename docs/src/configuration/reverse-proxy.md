@@ -163,7 +163,9 @@ reverse_proxy:
 ### Example: Cloudflare plus local nginx
 
 Both proxies are listed. Nginx appends the Cloudflare edge address it saw, Cloudflare appends the client
-address, so the chain read from the end skips the Cloudflare entry and lands on the client:
+address, so the chain read from the end skips the Cloudflare entry and lands on the client. The lists here are
+shortened: enter all IPv4 and IPv6 ranges that Cloudflare publishes at <https://www.cloudflare.com/ips/>, in addition
+to the address of nginx. With a missing range, clients that come through it are checked by the edge address:
 
 ```yaml
 reverse_proxy:
