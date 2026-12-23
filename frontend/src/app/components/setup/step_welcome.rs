@@ -7,7 +7,6 @@ use crate::{
 use yew::prelude::*;
 
 const LABEL_SETUP_WELCOME: &str = "SETUP.LABEL.WELCOME";
-const LABEL_SETUP_STEP: &str = "SETUP.LABEL.STEP";
 const LABEL_SETUP_WEBUI_USERNAME: &str = "SETUP.LABEL.WEBUI_USERNAME";
 const LABEL_SETUP_WEBUI_PASSWORD: &str = "SETUP.LABEL.WEBUI_PASSWORD";
 const LABEL_SETUP_WEBUI_PASSWORD_REPEAT: &str = "SETUP.LABEL.WEBUI_PASSWORD_REPEAT";
@@ -37,17 +36,8 @@ pub fn WelcomeStep() -> Html {
             move_to_next_step(&setup_ctx, SetupStep::Welcome);
         })
     };
-    let step_message = format!(
-        "{} {}/{}: {}",
-        translate.t(LABEL_SETUP_STEP),
-        setup_ctx.step_position(SetupStep::Welcome),
-        setup_ctx.step_total(),
-        translate.t(SetupStep::Welcome.description_key())
-    );
-    let next_title = setup_ctx.next_step(SetupStep::Welcome).map_or_else(
-        || translate.t("SETUP.LABEL.NEXT"),
-        |next_step| format!("{}: {}", translate.t("SETUP.LABEL.NEXT"), translate.t(next_step.title_key())),
-    );
+    let step_message = setup_ctx.step_message(&translate, SetupStep::Welcome);
+    let next_title = setup_ctx.next_title(&translate, SetupStep::Welcome);
 
     html! {
         <div class="tp__setup__step tp__setup__step-welcome">

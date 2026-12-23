@@ -411,7 +411,7 @@ fn PluginFormActions(props: &PluginFormActionsProps) -> Html {
                     let busy = running.as_deref() == Some(action.id.as_str());
                     let title = if busy { translate.t("MESSAGES.PLUGIN_ACTION_RUNNING") } else { action.title.clone() };
                     html! {
-                        <TextButton class="secondary" name={action.id.clone()} icon="PlayArrow" title={title}
+                        <TextButton name={action.id.clone()} icon="PlayArrow" title={title}
                             disabled={running.is_some() || (action.needs_write && !props.allow_write)}
                             onclick={on_click.clone()} />
                     }

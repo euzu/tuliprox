@@ -1,6 +1,6 @@
 use crate::{
     app::components::{
-        config::HasFormData, BlockId, BlockInstance, Card, EditMode, FilterInput, SourceEditorContext, TextButton,
+        config::HasFormData, BlockId, BlockInstance, Card, EditMode, EditorFormShell, FilterInput, SourceEditorContext,
     },
     config_field_bool, config_field_child, config_field_optional, edit_field_bool, edit_field_text_option,
     generate_form_reducer,
@@ -110,22 +110,8 @@ pub fn M3uTargetOutputView(props: &M3uTargetOutputViewProps) -> Html {
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-            <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-                <TextButton class="secondary" name="cancel_m3u_output"
-                    icon="Cancel"
-                    title={ translate.t("LABEL.CANCEL")}
-                    onclick={handle_cancel}></TextButton>
-                if props.allow_write {
-                    <TextButton class="primary" name="apply_m3u_output"
-                        icon="Accept"
-                        title={ translate.t("LABEL.OK")}
-                        onclick={handle_apply}></TextButton>
-                }
-            </div>
-            <div class="tp__input-form__body">
-                { render_output() }
-            </div>
-        </div>
+        <EditorFormShell name="m3u_output" allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply}>
+            { render_output() }
+        </EditorFormShell>
     }
 }

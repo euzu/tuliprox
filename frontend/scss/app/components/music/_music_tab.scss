@@ -26,9 +26,9 @@
       box-sizing: border-box;
 
       &.active {
-        background-color: var(--text-button-active-background-color);
-        color: var(--text-button-active-color);
-        fill: var(--text-button-active-color);
+        background-color: var(--menu-item-active-background-color);
+        color: var(--text-color);
+        fill: var(--text-color);
       }
     }
   }
@@ -120,7 +120,6 @@
     overflow-x: auto;
     padding-bottom: var(--gap-small);
     scroll-snap-type: x proximity;
-    scrollbar-width: thin;
   }
 
   &__tile {
@@ -288,7 +287,6 @@
     gap: var(--gap-large);
     overflow-x: auto;
     padding-bottom: var(--gap-small);
-    scrollbar-width: thin;
 
     > .tp__music-tab__album-card,
     > .tp__music-tab__station-card {
@@ -362,6 +360,7 @@
   }
 
   &__genre-chip {
+    min-height: 0;
     padding: var(--tag-padding);
     border: 1px solid var(--card-border-color);
     border-radius: var(--tag-border-radius);
@@ -401,7 +400,7 @@
       border-radius: var(--border-radius);
       background: linear-gradient(
         to inline-end,
-        color-mix(in srgb, var(--music-accent, var(--theme-brand-primary)) 20%, transparent),
+        color-mix(in srgb, var(--music-accent, var(--theme-primary)) 20%, transparent),
         transparent 70%
       );
     }
@@ -513,6 +512,7 @@
   }
 
   &__cell-link {
+    font-weight: normal;
     justify-content: flex-start;
     max-width: 100%;
     min-width: 0;
@@ -534,8 +534,8 @@
   }
 
   &__star--active {
-    color: var(--theme-brand-primary);
-    fill: var(--theme-brand-primary);
+    color: var(--theme-primary);
+    fill: var(--theme-primary);
   }
 
   &__danger {
@@ -670,12 +670,12 @@
 
   &__import-error {
     margin: 0;
-    color: var(--theme-brand-danger);
+    color: var(--theme-danger);
   }
 
   &__import-warning {
     margin: 0;
-    color: var(--theme-brand-warning);
+    color: var(--theme-warning);
   }
 
   &__import-result {
@@ -774,9 +774,8 @@
       flex-flow: row nowrap;
       width: 100%;
       overflow-x: auto;
+      scrollbar-width: none;
       position: static;
-      padding-bottom: var(--gap-small);
-      scrollbar-width: thin;
 
       .tp__menu-item {
         flex: none;
@@ -815,12 +814,12 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background-color: var(--theme-brand-tertiary-surface);
-    border: 1px solid var(--theme-brand-tertiary-border);
+    background-color: var(--theme-accent-soft);
+    border: 1px solid var(--theme-accent-border);
   }
 
   &__station-initials {
-    color: var(--theme-brand-tertiary-text);
+    color: var(--theme-accent-text);
     font-size: var(--font-size-xl, 2rem);
     font-weight: bold;
     letter-spacing: 0.04em;
@@ -833,8 +832,8 @@
     z-index: 2;
     padding: var(--padding-mini) var(--padding-small, 0.5rem);
     border-radius: var(--border-radius-small);
-    background-color: var(--theme-brand-primary);
-    color: var(--theme-brand-text-inverse);
+    background-color: var(--theme-primary);
+    color: var(--theme-contrast-inverse);
     font-size: var(--font-size-sm);
     font-weight: bold;
     line-height: 1.2;
@@ -912,8 +911,8 @@
   &__source {
     padding: 0 var(--padding-mini);
     border-radius: var(--border-radius-small);
-    background-color: var(--theme-brand-primary);
-    color: var(--theme-brand-text-inverse);
+    background-color: var(--theme-primary);
+    color: var(--theme-contrast-inverse);
     font-size: var(--font-size-xs);
     line-height: 1.4;
   }

@@ -279,7 +279,7 @@ pub fn AutocompleteInput(props: &AutocompleteInputProps) -> Html {
                                     html! {
                                         <li
                                             id={opt_id}
-                                            key={opt.value.clone()}
+                                            key={idx}
                                             class={classes!("tp__autocomplete-item", if is_active { "tp__autocomplete-item--active" } else { "" })}
                                             role="option"
                                             aria-selected={is_active.to_string()}

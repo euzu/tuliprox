@@ -5,30 +5,16 @@
     overflow: auto; pointer-events: auto;
     touch-action: pan-x pan-y;
     -webkit-overflow-scrolling: touch;
-
-    > :nth-child(even) {
-      border-left: 2px solid  var(--output-xtream-color);
-      border-top-left-radius: var(--border-radius);
-      border-bottom-left-radius: var(--border-radius);
-    }
-
-    > :nth-child(odd) {
-      border-left: 2px solid var(--output-hdhomerun-color);
-      border-top-left-radius: var(--border-radius);
-      border-bottom-left-radius: var(--border-radius);
-    }
   }
 
   &__source {
     display: flex;
     flex-flow: column;
-    border-top: 1px solid var(--border-color);
-    border-bottom: 1px solid var(--border-color);
-    border-right: 1px solid var(--border-color);
     box-sizing: border-box;
-    border-top-right-radius: var(--border-radius);
-    border-bottom-right-radius: var(--border-radius);
-    padding: var(--padding-mini);
+    padding: var(--padding-small);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+    background-color: var(--card-background-color);
     gap: var(--gap-default);
 
     .svg-icon {
@@ -42,12 +28,12 @@
         flex-flow: row;
         align-items: center;
         gap: var(--gap-default);
-        font-size: var(--font-size-xl);
+        font-size: var(--font-size-md);
+        font-weight: 600;
     }
     &-label {
       color: var(--modest-text-color);
       fill: currentColor;
-
     }
   }
 }

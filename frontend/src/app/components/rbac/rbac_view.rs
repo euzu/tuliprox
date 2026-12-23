@@ -1,6 +1,6 @@
 use super::{group_management::GroupManagement, user_management::UserManagement};
 use crate::{
-    app::components::{TabItem, TabSet},
+    app::components::{PageHeader, TabItem, TabSet},
     hooks::use_service_context,
     i18n::use_translation,
 };
@@ -77,9 +77,7 @@ pub fn RbacView() -> Html {
 
     html! {
         <div class="tp__config-view">
-            <div class="tp__config-view__header">
-                <h1>{ translate.t("LABEL.RBAC") }</h1>
-            </div>
+            <PageHeader title={translate.t("LABEL.RBAC")} />
             <div class="tp__config-view__body">
                 <TabSet tabs={tabs} class="tp__config-view__tabset"/>
             </div>

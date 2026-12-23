@@ -1,5 +1,5 @@
 .tp__progress {
-  --tp-progress-color: var(--theme-brand-primary-spinner);
+  --tp-progress-color: var(--theme-primary-spinner);
   --tp-progress-track: var(--spinner-color);
 
   display: flex;
@@ -9,24 +9,24 @@
   flex-shrink: 0;
   padding: var(--margin-mini) var(--margin-small);
   box-sizing: border-box;
-  border: 1px solid var(--theme-brand-border-soft);
+  border: 1px solid var(--theme-border-soft);
   border-radius: var(--border-radius-small);
-  background: var(--theme-brand-surface-soft);
+  background: var(--theme-surface-soft);
 
   &--primary {
-    --tp-progress-color: var(--theme-brand-primary-spinner);
+    --tp-progress-color: var(--theme-primary-spinner);
   }
 
   &--success {
-    --tp-progress-color: var(--theme-brand-positive);
+    --tp-progress-color: var(--theme-success);
   }
 
   &--warning {
-    --tp-progress-color: var(--theme-brand-warning);
+    --tp-progress-color: var(--theme-warning);
   }
 
   &--danger {
-    --tp-progress-color: var(--theme-brand-danger);
+    --tp-progress-color: var(--theme-danger);
   }
 
   &--small {
@@ -58,7 +58,7 @@
     align-items: center;
     gap: var(--margin-micro);
     font-weight: 500;
-    color: var(--theme-brand-text);
+    color: var(--theme-text);
     min-width: 0;
   }
 
@@ -75,7 +75,7 @@
     flex-shrink: 0;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-    color: var(--theme-brand-text);
+    color: var(--theme-text);
   }
 
   &__track {
@@ -105,7 +105,7 @@
 
   &__detail {
     font-size: var(--font-size-xs);
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
   }
@@ -125,10 +125,10 @@
     align-items: center;
     gap: 0.35em;
     font-size: var(--font-size-xs);
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
 
     &--active {
-      color: var(--theme-brand-text);
+      color: var(--theme-text);
       font-weight: 600;
 
       .tp__progress__step-dot {
@@ -138,11 +138,11 @@
     }
 
     &--completed {
-      color: var(--theme-brand-positive);
+      color: var(--theme-success);
     }
 
     &--error {
-      color: var(--theme-brand-danger);
+      color: var(--theme-danger);
     }
   }
 
@@ -161,7 +161,7 @@
     height: 0.5rem;
     border-radius: 50%;
     flex-shrink: 0;
-    background-color: var(--theme-brand-border-strong);
+    background-color: var(--theme-border);
   }
 }
 

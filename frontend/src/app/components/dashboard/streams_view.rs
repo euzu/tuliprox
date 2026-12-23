@@ -1,10 +1,9 @@
 use crate::{
     app::{
-        components::{dashboard::stream_display::get_stream_info_config, Card, StatusCard, StreamDisplay},
+        components::{dashboard::stream_display::get_stream_info_config, Card, PageHeader, StatusCard, StreamDisplay},
         ConfigContext, StatusContext,
     },
     hooks::use_service_context,
-    html_if,
     i18n::use_translation,
     model::EventMessage,
 };
@@ -60,11 +59,9 @@ pub fn StreamsView(props: &StreamsViewProps) -> Html {
 
     html! {
       <div class="tp__streams">
-        { html_if!(!props.embedded, {
-         <div class="tp__streams__header">
-          <h1>{ translate.t("LABEL.STREAMS")}</h1>
-         </div>
-         })}
+        if !props.embedded {
+            <PageHeader title={translate.t("LABEL.STREAMS")} />
+        }
         <div class="tp__streams__body">
            <div class="tp__stats__body-group">
                 <Card><StatusCard title={translate.t("LABEL.ACTIVE_USERS")} data={status_ctx.status.as_ref().map_or_else(|| translate.t("LABEL.LOADING"), |status| status.active_users.to_string())} /></Card>

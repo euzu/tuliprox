@@ -130,7 +130,7 @@
 
   &__categories {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(size.$playlist-categories-grid-cell-width, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, size.$playlist-categories-grid-cell-width), 1fr));
     gap: var(--gap-large);
     padding: var(--padding-default) 0;
     box-sizing: border-box;

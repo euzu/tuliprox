@@ -7,10 +7,10 @@
 .tp__plugin-badge {
   display: inline-block;
   padding: 0 var(--margin-mini);
-  border: 1px solid var(--theme-brand-border-soft);
+  border: 1px solid var(--theme-border-soft);
   border-radius: var(--border-radius-small);
   font-size: var(--font-size-xs);
-  color: var(--theme-brand-text-muted);
+  color: var(--theme-text-muted);
 }
 
 .tp__plugin--disabled {
@@ -19,7 +19,7 @@
 }
 
 .tp__plugin__reason {
-  color: var(--theme-brand-text-muted);
+  color: var(--theme-text-muted);
   font-size: var(--font-size-sm);
 }
 
@@ -135,7 +135,7 @@
     display: flex;
     align-items: center;
     gap: var(--margin-mini);
-    border-top: 1px solid var(--theme-brand-border-soft);
+    border-top: 1px solid var(--theme-border-soft);
     padding-top: var(--margin-mini);
   }
 
@@ -147,26 +147,26 @@
   }
 
   &__error {
-    color: var(--theme-brand-danger);
+    color: var(--theme-danger);
     font-size: var(--font-size-sm);
   }
 }
 
 .tp__source-editor__plugin-tile {
   position: absolute;
-  border: 1px dashed var(--theme-brand-border);
+  border: 1px dashed var(--theme-border);
   border-radius: var(--border-radius);
-  background: var(--theme-brand-surface);
+  background: var(--theme-surface);
 }
 
 .tp__epg__plugin-overlay {
-  border-top: 1px solid var(--theme-brand-border-soft);
-  background: var(--theme-brand-surface);
+  border-top: 1px solid var(--theme-border-soft);
+  background: var(--theme-surface);
 }
 
-.tp__status-card--info { border-left: 3px solid var(--theme-brand-info); }
-.tp__status-card--warn { border-left: 3px solid var(--theme-brand-warning); }
-.tp__status-card--error { border-left: 3px solid var(--theme-brand-danger); }
+.tp__status-card--info { border-left: 3px solid var(--theme-info); }
+.tp__status-card--warn { border-left: 3px solid var(--theme-warning); }
+.tp__status-card--error { border-left: 3px solid var(--theme-danger); }
 
 // Keep plugin dialog headings and actions visible while long content scrolls.
 .tp__content-dialog:has(> .tp__plugin-upload, > .tp__plugin-settings) {
@@ -246,15 +246,15 @@
     gap: var(--margin-small);
     padding: var(--margin-mini) var(--margin-small);
     border-radius: var(--border-radius-small);
-    border-left: 3px solid var(--theme-brand-warning);
-    background: var(--theme-brand-surface-soft);
+    border-left: 3px solid var(--theme-warning);
+    background: var(--theme-surface-soft);
 
     .svg-icon {
       width: 1.25rem;
       height: 1.25rem;
       flex-shrink: 0;
       margin-top: 0.1rem;
-      fill: var(--theme-brand-warning);
+      fill: var(--theme-warning);
     }
 
     p {
@@ -262,7 +262,7 @@
     }
 
     &--network {
-      border-left-color: var(--theme-brand-danger);
+      border-left-color: var(--theme-danger);
     }
   }
 
@@ -280,8 +280,8 @@
       gap: var(--margin-mini);
       padding: var(--margin-mini) var(--margin-small);
       border-radius: var(--border-radius-small);
-      border-left: 3px solid var(--theme-brand-warning);
-      background: var(--theme-brand-surface-soft);
+      border-left: 3px solid var(--theme-warning);
+      background: var(--theme-surface-soft);
     }
 
     .svg-icon {
@@ -289,7 +289,7 @@
       height: 1.15rem;
       flex-shrink: 0;
       margin-top: 0.1rem;
-      fill: var(--theme-brand-warning);
+      fill: var(--theme-warning);
     }
   }
 
@@ -299,7 +299,7 @@
   }
 
   &__error {
-    color: var(--theme-brand-danger);
+    color: var(--theme-danger);
   }
 
   // An update review marks what the installed approval lacks.
@@ -311,13 +311,13 @@
     margin-left: var(--margin-mini);
     padding: 0 var(--margin-mini);
     border-radius: var(--border-radius-small);
-    background: var(--theme-brand-warning);
-    color: var(--theme-brand-surface);
+    background: var(--theme-warning);
+    color: var(--theme-surface);
     font-size: 0.8em;
   }
 
   &__removed {
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     text-decoration: line-through;
   }
 
@@ -326,7 +326,7 @@
     align-items: center;
     gap: var(--margin-small);
     padding-top: var(--margin-small);
-    border-top: 1px solid var(--theme-brand-border-soft);
+    border-top: 1px solid var(--theme-border-soft);
   }
 
   &__file-picker {
@@ -337,7 +337,7 @@
   }
 
   &__file-name {
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-size: var(--font-size-sm);
     overflow-wrap: anywhere;
   }
@@ -364,8 +364,8 @@
   &__in-use {
     padding: var(--margin-mini) var(--margin-small);
     border-radius: var(--border-radius-small);
-    border-left: 3px solid var(--theme-brand-warning);
-    background: var(--theme-brand-surface-soft);
+    border-left: 3px solid var(--theme-warning);
+    background: var(--theme-surface-soft);
 
     p,
     ul {
@@ -392,12 +392,12 @@
   align-items: center;
   gap: var(--margin-mini);
   padding: var(--margin-mini) var(--margin-small);
-  border-left: 3px solid var(--theme-brand-warning);
-  background: var(--theme-brand-surface-soft);
+  border-left: 3px solid var(--theme-warning);
+  background: var(--theme-surface-soft);
 }
 
 .tp__plugins__update-added {
-  color: var(--theme-brand-danger);
+  color: var(--theme-danger);
 }
 
 // The list sits in `.tp__config-view__body`, a flex column with `overflow: hidden`:
@@ -462,7 +462,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--margin-micro) var(--margin-mini);
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-size: var(--font-size-xs);
 
     // The "Pending approval" pill opens the review: a TextButton that keeps
@@ -522,14 +522,14 @@
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
   }
 
   .tp__plugins__counters {
     display: flex;
     flex-wrap: wrap;
     gap: var(--margin-micro) var(--margin-small);
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-size: var(--font-size-xs);
   }
 
@@ -564,7 +564,7 @@
 
   .tp__plugins__task-last-run {
     font-size: var(--font-size-xs);
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
   }
 }
 
@@ -572,10 +572,10 @@
 .tp__plugins__origin {
   display: inline-block;
   padding: 0 var(--margin-mini);
-  border: 1px solid var(--theme-brand-border-soft);
+  border: 1px solid var(--theme-border-soft);
   border-radius: var(--border-radius-small);
   font-size: var(--font-size-xs);
-  color: var(--theme-brand-text-muted);
+  color: var(--theme-text-muted);
 }
 
 .tp__plugins__marketplace {
@@ -667,8 +667,8 @@
 
 .tp__plugins__also-in {
   padding: var(--margin-mini) var(--margin-small);
-  border-left: 3px solid var(--theme-brand-warning);
-  background: var(--theme-brand-surface-soft);
+  border-left: 3px solid var(--theme-warning);
+  background: var(--theme-surface-soft);
 }
 
 .tp__plugins__releases {
@@ -726,7 +726,7 @@
   .tp__plugins__update-blockers {
     flex-basis: 100%;
     margin: 0;
-    padding-left: var(--margin-normal);
+    padding-left: var(--margin-default);
   }
 
   .tp__plugins__update-changelog {
@@ -753,6 +753,11 @@
   flex-direction: column;
   gap: var(--margin-small);
 
+  p {
+    margin: 0;
+    font-size: var(--font-size-sm);
+  }
+
   fieldset {
     display: flex;
     flex-wrap: wrap;
@@ -761,6 +766,11 @@
     margin: 0;
     padding: 0;
     border: 0;
+
+    .tp__form-field {
+      flex: 1 1 size.$config-field-min-width;
+      max-width: size.$config-grid-cell-width;
+    }
   }
 
   &__toolbar {
@@ -773,7 +783,7 @@
 
 .tp__plugins__boot-entries {
   margin: 0;
-  padding-left: var(--margin-normal);
+  padding-left: var(--margin-default);
 }
 
 // `SchemaForm`: the fields of a plugin's settings and of its input/output forms.
@@ -817,7 +827,7 @@
 
   &__hint {
     margin: 0;
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-size: var(--font-size-sm);
   }
 
@@ -846,7 +856,7 @@
 
     input[type='range'] {
       flex: 1;
-      accent-color: var(--theme-brand-primary);
+      accent-color: var(--theme-primary);
     }
   }
 
@@ -878,7 +888,7 @@
 
   &__options-loading {
     padding: var(--padding-mini) 0;
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-size: var(--font-size-sm);
   }
 
@@ -982,7 +992,7 @@
 .tp__plugin-form {
   &__section-description {
     margin: 0 0 var(--margin-small);
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     font-size: var(--font-size-sm);
   }
 
@@ -1004,15 +1014,15 @@
     flex-direction: column;
     gap: var(--margin-micro);
     padding: var(--margin-mini) var(--margin-small);
-    border-left: 3px solid var(--theme-brand-info);
+    border-left: 3px solid var(--theme-info);
     border-radius: var(--border-radius-small);
-    background: var(--theme-brand-surface-soft);
+    background: var(--theme-surface-soft);
     overflow-wrap: anywhere;
     // A text answer keeps its line breaks (a check that reports one line per item).
     white-space: pre-line;
 
     &--error {
-      border-left-color: var(--theme-brand-danger);
+      border-left-color: var(--theme-danger);
     }
 
     pre {
@@ -1031,9 +1041,9 @@
   &__invalid {
     margin-bottom: var(--margin-small);
     padding: var(--margin-mini) var(--margin-small);
-    border-left: 3px solid var(--theme-brand-danger);
+    border-left: 3px solid var(--theme-danger);
     border-radius: var(--border-radius-small);
-    background: var(--theme-brand-surface-soft);
-    color: var(--theme-brand-danger);
+    background: var(--theme-surface-soft);
+    color: var(--theme-danger);
   }
 }

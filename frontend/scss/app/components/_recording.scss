@@ -181,13 +181,6 @@
   flex-wrap: wrap;
 }
 
-.tp__recording-rules-view {
-  display: flex;
-  flex-flow: column;
-  gap: var(--gap-default);
-  padding: var(--padding-default);
-}
-
 .tp__recording-rules__list {
   list-style: none;
   padding: 0;

@@ -8,12 +8,6 @@
   overflow: hidden;
   gap: var(--gap-default);
 
-  &__header {
-    display: flex;
-    flex-flow: row nowrap;
-    align-items: center;
-  }
-
   &__toolbar {
     display: flex;
     flex-flow: row wrap;

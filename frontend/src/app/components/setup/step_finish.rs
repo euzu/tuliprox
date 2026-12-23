@@ -15,7 +15,6 @@ use yew::{platform::spawn_local, prelude::*};
 
 const LABEL_SETUP_FINISH: &str = "SETUP.LABEL.FINISH_SETUP";
 const LABEL_SETUP_BACK: &str = "SETUP.LABEL.BACK";
-const LABEL_SETUP_STEP: &str = "SETUP.LABEL.STEP";
 const LABEL_SETUP_WEBUI_USER: &str = "SETUP.LABEL.WEBUI_USER";
 const LABEL_SETUP_API_USERS: &str = "SETUP.LABEL.API_USERS";
 const LABEL_SETUP_SUBMITTING: &str = "SETUP.LABEL.SUBMITTING";
@@ -109,13 +108,7 @@ pub fn FinishStep() -> Html {
         })
     };
     let step = SetupStep::Finish;
-    let step_message = format!(
-        "{} {}/{}: {}",
-        translate.t(LABEL_SETUP_STEP),
-        setup_ctx.step_position(step),
-        setup_ctx.step_total(),
-        translate.t(step.description_key())
-    );
+    let step_message = setup_ctx.step_message(&translate, step);
 
     html! {
         <div class="tp__setup__step tp__setup__step-finish">
@@ -170,7 +163,6 @@ pub fn FinishStep() -> Html {
                 </div>
                 <div class="tp__config-view__toolbar tp__form-page__toolbar">
                     <TextButton
-                        class="secondary"
                         name="setup_finish_previous"
                         icon="ArrowLeft"
                         title={translate.t(LABEL_SETUP_BACK)}

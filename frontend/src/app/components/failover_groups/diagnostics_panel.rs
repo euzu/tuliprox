@@ -271,10 +271,10 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
                 <h3>{ translate.t("LABEL.FAILOVER_GROUPS_UNRESOLVED") }</h3>
                 <p class="tp__failover-groups__hint">{ translate.t("MESSAGES.FAILOVER_GROUPS_UNRESOLVED_HINT") }</p>
                 <ul class="tp__failover-groups__problem-list">
-                    { for diagnostics.unresolved_refs.iter().map(|unresolved| {
+                    { for diagnostics.unresolved_refs.iter().enumerate().map(|(index, unresolved)| {
                         let group = group_ref_for_key(&props.draft, &unresolved.group);
                         html! {
-                            <li key={format!("{}:{}", unresolved.group, member_label(&unresolved.member_ref))}>
+                            <li key={format!("{index}:{}", unresolved.group)}>
                                 <span class="tp__failover-groups__problem-name">
                                     { format!("{}: {}", unresolved.group, member_label(&unresolved.member_ref)) }
                                 </span>

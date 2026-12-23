@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
+  width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
+  list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
+  of icons only, and keep the buttons in view while the fields scroll.
+  Blocks of the source editor are neutral cards with a narrow colour marker, wide enough for longer names, and the
+  tiles at the side take less room. Every page starts with the same head: the title on one side, its actions on the
+  other. A block of several accounts carries a batch badge, outputs are named as such, and the cards of the dashboard
+  and the stats page share one even grid. Scrollbars are slim and quiet, and table heads line up with their columns.
+- **Simpler themes.** Every theme sets the same named colours, and the rest of the interface uses them directly instead of
+  through several layers of other names. All palettes stay.
+  Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
+  small texts are easier to read. Fixed on the way: the GitHub icon was invisible in bright
+  themes, and a few places used colours that no theme defined.
+- Fixed: the Web UI stopped reacting on the target analytics page when an input had two EPG sources from the same host,
+  and in the settings when two HDHomeRun devices got the same port. Only reloading the page helped.
+- Buttons that save are blue everywhere, and red is left to buttons that cancel or delete. Names of albums, artists and
+  genres in the music pages are plain links.
+- The setup wizard shows the right step numbers and translated texts in every step, and no longer reports that table
+  settings could not be loaded.
+- **Proxy mode by client network.** With `proxy_by_network` a user gets another proxy mode depending on where the
+  player is: the first rule whose networks contain the client address wins. Players at home can get redirects, while
+  players outside get their streams through the server.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

@@ -122,7 +122,7 @@ mod tests {
     fn image_button_styles_use_theme_focus_token() {
         let styles = include_str!("../../../scss/app/components/_image_button.scss");
 
-        assert!(styles.contains("outline: 2px solid var(--theme-palette-border-focus);"));
+        assert!(styles.contains("outline: 2px solid var(--theme-border-focus);"));
         assert!(styles.contains("background: none;"));
         assert!(styles.contains(".tp__image-button {"));
     }

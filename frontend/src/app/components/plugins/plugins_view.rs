@@ -16,8 +16,8 @@ use crate::{
             },
             plugin_upload::PluginUpload,
         },
-        Card, Checkbox, Chip, ConfirmDialog, ContentDialog, LoadingIndicator, NoContent, ProgressSize, TabItem, TabSet,
-        Table, TableDefinition, TextButton, ToggleSwitch,
+        Card, Checkbox, Chip, ConfirmDialog, ContentDialog, LoadingIndicator, NoContent, PageHeader, ProgressSize,
+        TabItem, TabSet, Table, TableDefinition, TextButton, ToggleSwitch,
     },
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
@@ -1137,9 +1137,7 @@ pub fn PluginsView() -> Html {
 
     html! {
         <div class="tp__config-view tp__plugins">
-            <div class="tp__config-view__header">
-                <h1>{ translate.t("LABEL.PLUGINS") }</h1>
-                <div class="tp__config-view__header-tools">
+            <PageHeader title={translate.t("LABEL.PLUGINS")}>
                     if can_write {
                         <TextButton name="install" icon="Add" title={translate.t("LABEL.PLUGIN_INSTALL")}
                             disabled={*acting} onclick={on_open_upload} />
@@ -1152,8 +1150,7 @@ pub fn PluginsView() -> Html {
                     }
                     <TextButton name="refresh" icon="Refresh" title={translate.t("LABEL.REFRESH")}
                         disabled={*loading} onclick={on_refresh} />
-                </div>
-            </div>
+            </PageHeader>
             <LoadingIndicator loading={*loading || *acting} />
             <div class="tp__config-view__body">
                 <TabSet tabs={tabs} class="tp__config-view__tabset" on_tab_change={on_tab_change} />

@@ -5,6 +5,8 @@
   min-width: var(--sidebar-width-expanded);
 
   .tp__app-sidebar__content {
+    gap: var(--gap-micro);
+    padding: var(--padding-mini);
   }
 
   .tp__app-header__logo {
@@ -62,7 +64,7 @@
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
-  background-color: var(--app-header-background-color);
+  background: linear-gradient(var(--app-header-background-color) 0 100%) var(--background-color);
   box-shadow: 0 0 0 transparent;
 
   &__scroll {

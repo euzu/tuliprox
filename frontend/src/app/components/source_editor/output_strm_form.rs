@@ -1,7 +1,7 @@
 use crate::{
     app::components::{
         build_options, config::HasFormData, select::Select, selection_parse_first, BlockId, BlockInstance, Card,
-        DropDownSelection, EditMode, FilterInput, IconButton, Panel, SourceEditorContext, TextButton,
+        DropDownSelection, EditMode, EditorFormShell, FilterInput, FormSection, Panel, SourceEditorContext,
     },
     config_field, config_field_bool, config_field_child, config_field_optional, edit_field_bool,
     edit_field_list_option, edit_field_text, edit_field_text_option, generate_form_reducer,
@@ -224,27 +224,21 @@ pub fn StrmTargetOutputView(props: &StrmTargetOutputViewProps) -> Html {
 
     let render_edit_mode = || {
         html! {
-            <div class="tp__source-editor-form__body">
-                <div class="tp__source-editor-form__body__pages">
+            <>
                     <Panel value={StrmFormPage::Main.intern()} active={view_visible.intern()}>
                         {render_main()}
                     </Panel>
                     <Panel value={StrmFormPage::Options.intern()} active={view_visible.intern()}>
                         {render_options()}
                     </Panel>
-                </div>
-            </div>
+                </>
         }
     };
 
-    let render_sidebar = || {
-        html! {
-            <div class="tp__source-editor-form__sidebar">
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", StrmFormPage::Main, if *view_visible == StrmFormPage::Main { " active" } else {""})}  icon="Settings" hint={translate.t(LABEL_MAIN)} name={StrmFormPage::Main.to_string()} onclick={&handle_menu_click}></IconButton>
-            <IconButton class={format!("tp__app-sidebar-menu--{}{}", StrmFormPage::Options, if *view_visible == StrmFormPage::Options { " active" } else {""})}  icon="Options" hint={translate.t(LABEL_OPTIONS)} name={StrmFormPage::Options.to_string()} onclick={&handle_menu_click}></IconButton>
-          </div>
-        }
-    };
+    let sections = vec![
+        FormSection::new(StrmFormPage::Main, translate.t(LABEL_MAIN), "Settings"),
+        FormSection::new(StrmFormPage::Options, translate.t(LABEL_OPTIONS), "Options"),
+    ];
 
     let handle_apply = {
         let source_editor_ctx = source_editor_ctx.clone();
@@ -267,23 +261,9 @@ pub fn StrmTargetOutputView(props: &StrmTargetOutputViewProps) -> Html {
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-            <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-                <TextButton class="secondary" name="cancel_strm_output"
-                    icon="Cancel"
-                    title={ translate.t("LABEL.CANCEL")}
-                    onclick={handle_cancel}></TextButton>
-                if props.allow_write {
-                    <TextButton class="primary" name="apply_strm_output"
-                        icon="Accept"
-                        title={ translate.t("LABEL.OK")}
-                        onclick={handle_apply}></TextButton>
-                }
-            </div>
-            <div class="tp__source-editor-form__content">
-                { render_sidebar() }
-                { render_edit_mode() }
-            </div>
-        </div>
+        <EditorFormShell name="strm_output" {sections} active={view_visible.to_string()} on_select={handle_menu_click}
+             allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply}>
+            { render_edit_mode() }
+        </EditorFormShell>
     }
 }

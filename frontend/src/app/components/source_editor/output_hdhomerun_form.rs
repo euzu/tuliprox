@@ -1,7 +1,7 @@
 use crate::{
     app::components::{
         build_options, config::HasFormData, select::Select, selection_parse_first, BlockId, BlockInstance, Card,
-        DropDownSelection, EditMode, SourceEditorContext, TextButton,
+        DropDownSelection, EditMode, EditorFormShell, SourceEditorContext,
     },
     config_field, config_field_child, edit_field_text, generate_form_reducer,
     i18n::use_translation,
@@ -129,22 +129,8 @@ pub fn HdHomeRunTargetOutputView(props: &HdHomeRunTargetOutputViewProps) -> Html
     };
 
     html! {
-        <div class="tp__source-editor-form tp__config-view-page">
-            <div class="tp__source-editor-form__toolbar tp__form-page__toolbar">
-                <TextButton class="secondary" name="cancel_hdhomerun_output"
-                    icon="Cancel"
-                    title={ translate.t("LABEL.CANCEL")}
-                    onclick={handle_cancel}></TextButton>
-                if props.allow_write {
-                    <TextButton class="primary" name="apply_hdhomerun_output"
-                        icon="Accept"
-                        title={ translate.t("LABEL.OK")}
-                        onclick={handle_apply}></TextButton>
-                }
-            </div>
-            <div class="tp__input-form__body">
-                { render_output() }
-            </div>
-        </div>
+        <EditorFormShell name="hdhomerun_output" allow_write={props.allow_write} on_cancel={handle_cancel} on_apply={handle_apply}>
+            { render_output() }
+        </EditorFormShell>
     }
 }

@@ -175,7 +175,6 @@ pub fn MusicBulkBar(props: &MusicBulkBarProps) -> Html {
             />
             <TextButton
                 name="music-bulk-clear"
-                class="secondary"
                 title={translate.t("LABEL.MUSIC_CLEAR_SELECTION")}
                 onclick={clear}
             />
@@ -218,7 +217,7 @@ pub fn MetadataField(props: &MetadataFieldProps) -> Html {
         html! {
             <TextButton
                 name={format!("{}-reset", props.name)}
-                class="tertiary tp__music-edit__reset"
+                class="link tp__music-edit__reset"
                 title={translate.t("LABEL.MUSIC_METADATA_RESET")}
                 onclick={Callback::from(move |_: String| on_reset.emit(name.clone()))}
             />
@@ -649,7 +648,7 @@ pub fn TrackMetadataEditDialog(props: &TrackMetadataEditDialogProps) -> Html {
                     <CoverImage cover_url={dto.cover_url.clone()} size={128} class="tp__music-edit__cover-image" generated_id={track.id.clone()} generated_name={track.title.clone()} />
                     <input ref={cover_input_ref.clone()} type="file" accept="image/jpeg,image/png" class="tp__music-edit__file" onchange={on_cover_file} />
                     <div class="tp__music-edit__cover-actions">
-                        <TextButton name="music-metadata-cover-choose" class="secondary" title={translate.t("LABEL.MUSIC_METADATA_CHOOSE_COVER")} onclick={Callback::from(move |_: String| {
+                        <TextButton name="music-metadata-cover-choose" title={translate.t("LABEL.MUSIC_METADATA_CHOOSE_COVER")} onclick={Callback::from(move |_: String| {
                             if let Some(input) = cover_input_ref.cast::<web_sys::HtmlInputElement>() {
                                 input.click();
                             }
@@ -657,7 +656,7 @@ pub fn TrackMetadataEditDialog(props: &TrackMetadataEditDialogProps) -> Html {
                         { (*cover_file).as_ref().map(|file| html! { <span class="tp__music-tab__dialog-hint">{ file.name() }</span> }) }
                     </div>
                     <div class="tp__music-edit__cover-actions">
-                        <TextButton name="music-metadata-cover-upload" class="secondary" title={translate.t("LABEL.MUSIC_METADATA_UPLOAD_COVER")} disabled={cover_file.is_none()} onclick={upload_cover} />
+                        <TextButton name="music-metadata-cover-upload" title={translate.t("LABEL.MUSIC_METADATA_UPLOAD_COVER")} disabled={cover_file.is_none()} onclick={upload_cover} />
                         if dto.has_custom_cover {
                             <TextButton name="music-metadata-cover-remove" class="secondary" title={translate.t("LABEL.MUSIC_METADATA_REMOVE_COVER")} onclick={remove_cover} />
                         }
@@ -963,13 +962,13 @@ pub fn BulkMetadataDialog(props: &BulkMetadataDialogProps) -> Html {
                     </div>
                     <input ref={cover_input_ref.clone()} type="file" accept="image/jpeg,image/png" class="tp__music-edit__file" onchange={on_cover_file} />
                     <div class="tp__music-edit__cover-actions">
-                        <TextButton name="music-bulk-cover-choose" class="secondary" title={translate.t("LABEL.MUSIC_METADATA_CHOOSE_COVER")} onclick={Callback::from(move |_: String| {
+                        <TextButton name="music-bulk-cover-choose" title={translate.t("LABEL.MUSIC_METADATA_CHOOSE_COVER")} onclick={Callback::from(move |_: String| {
                             if let Some(input) = cover_input_ref.cast::<web_sys::HtmlInputElement>() {
                                 input.click();
                             }
                         })} />
                         { (*cover_file).as_ref().map(|file| html! { <span class="tp__music-tab__dialog-hint">{ file.name() }</span> }) }
-                        <TextButton name="music-bulk-cover-upload" class="secondary" title={translate.t("LABEL.MUSIC_METADATA_UPLOAD_COVER")} disabled={cover_file.is_none()} onclick={upload_cover} />
+                        <TextButton name="music-bulk-cover-upload" title={translate.t("LABEL.MUSIC_METADATA_UPLOAD_COVER")} disabled={cover_file.is_none()} onclick={upload_cover} />
                     </div>
                     <p class="tp__music-tab__dialog-hint">{ translate.t("LABEL.MUSIC_METADATA_COVER_HINT") }</p>
                 </div>

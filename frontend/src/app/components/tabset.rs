@@ -1,6 +1,8 @@
-use crate::app::components::{IconButton, Panel, TextButton};
+use crate::app::components::{AppIcon, Panel};
 use shared::utils::Internable;
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement};
 use yew::prelude::*;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -11,7 +13,7 @@ pub struct TabItem {
     pub children: Html,
     pub active_class: Option<String>,
     pub inactive_class: Option<String>,
-    /// Optional count shown after the title on wide screens.
+    /// Optional count shown after the title.
     pub badge: Option<String>,
 }
 
@@ -24,6 +26,25 @@ pub struct TabSetProps {
     pub active_tab: Option<String>,
     #[prop_or_default]
     pub on_tab_change: Option<Callback<String>>,
+    /// Shows the tabs as a list beside the content on wide screens. For pages with many tabs.
+    #[prop_or_default]
+    pub side: bool,
+}
+
+/// Scrolls the strip so that its active tab is in the middle. The page itself never moves.
+fn center_active_tab(header: &HtmlElement) {
+    let Ok(Some(tab)) = header.query_selector("[aria-selected=\"true\"]") else {
+        return;
+    };
+    let (outer, inner) = (header.get_bounding_client_rect(), tab.get_bounding_client_rect());
+    let to_middle = |outer_start: f64, outer_size: f64, inner_start: f64, inner_size: f64| {
+        #[allow(clippy::cast_possible_truncation)]
+        let distance = (inner_start + inner_size / 2.0 - outer_start - outer_size / 2.0).round() as i32;
+        distance
+    };
+    // Added to the current position, this also works from right to left, where positions are negative.
+    header.set_scroll_left(header.scroll_left() + to_middle(outer.left(), outer.width(), inner.left(), inner.width()));
+    header.set_scroll_top(header.scroll_top() + to_middle(outer.top(), outer.height(), inner.top(), inner.height()));
 }
 
 #[component]
@@ -56,11 +77,22 @@ pub fn TabSet(props: &TabSetProps) -> Html {
         })
     };
 
+    let header_ref = use_node_ref();
+    {
+        let header_ref = header_ref.clone();
+        use_effect_with((*active_tab).clone(), move |_| {
+            if let Some(header) = header_ref.cast::<HtmlElement>() {
+                center_active_tab(&header);
+            }
+        });
+    }
+
     // Arrow/Home/End keyboard navigation over the tablist
     let handle_header_keydown = {
         let tabs = props.tabs.clone();
         let active_tab = active_tab.clone();
         let handle_tab_click = handle_tab_click.clone();
+        let header_ref = header_ref.clone();
         Callback::from(move |event: KeyboardEvent| {
             let count = tabs.len();
             if count == 0 {
@@ -76,6 +108,13 @@ pub fn TabSet(props: &TabSetProps) -> Html {
             };
             if let Some(idx) = next {
                 event.prevent_default();
+                let tab = header_ref
+                    .cast::<Element>()
+                    .and_then(|header| header.children().item(u32::try_from(idx).unwrap_or_default()))
+                    .and_then(|tab| tab.dyn_into::<HtmlElement>().ok());
+                if let Some(tab) = tab {
+                    let _ = tab.focus();
+                }
                 handle_tab_click.emit(tabs[idx].id.clone());
             }
         })
@@ -90,47 +129,36 @@ pub fn TabSet(props: &TabSetProps) -> Html {
             let is_active = tab_id == active_tab_id;
             let click_handler = handle_click.clone();
 
-            html! {
-                <div key={tab.id.clone()} role="presentation" class={classes!(
-                    "tp__tab-set__tab",
-                    if is_active { tab.active_class.as_ref().map_or("tp__tab-set__tab--active".to_string(), std::clone::Clone::clone)
-                    } else {  tab.inactive_class.as_ref().map_or_else(String::new, std::clone::Clone::clone)  }
-                )}>
-                    // Desktop: TextButton
-                    <TextButton
-                        name={tab_id.clone()}
-                        title={tab.title.clone()}
-                        icon={tab.icon.clone()}
-                        badge={tab.badge.clone()}
-                        class={if is_active { "tp__tab-set__tab-desktop active" } else { "tp__tab-set__tab-desktop" }}
-                        onclick={
-                            let click_handler = click_handler.clone();
-                            Callback::from(move |name: String| {
-                                click_handler.emit(name);
-                            })
-                        }
-                    />
+            let state_class = if is_active { tab.active_class.clone() } else { tab.inactive_class.clone() };
+            let onclick = Callback::from(move |event: MouseEvent| {
+                event.prevent_default();
+                event.stop_propagation();
+                click_handler.emit(tab_id.clone());
+            });
 
-                    // Mobile: IconButton
-                    <div class="tp__tab-set__tab-mobile">
-                        <IconButton
-                            name={tab_id}
-                            icon={tab.icon.clone()}
-                            class={if is_active { "active" } else { "" }}
-                            onclick={
-                                let click_handler = click_handler.clone();
-                                Callback::from(move |(name, _): (String, MouseEvent)| {
-                                    click_handler.emit(name);
-                                })
-                            }
-                        />
-                    </div>
-                </div>
+            html! {
+                <button
+                    key={tab.id.clone()}
+                    type="button"
+                    role="tab"
+                    aria-selected={is_active.to_string()}
+                    tabindex={if is_active { "0" } else { "-1" }}
+                    class={classes!("tp__tab-set__tab", is_active.then_some("tp__tab-set__tab--active"), state_class)}
+                    {onclick}
+                >
+                    if !tab.icon.is_empty() {
+                        <AppIcon name={tab.icon.clone()} />
+                    }
+                    <span class="tp__tab-set__tab-title">{ tab.title.clone() }</span>
+                    if let Some(badge) = tab.badge.as_ref() {
+                        <span class="tp__tab-set__tab-badge">{ badge.clone() }</span>
+                    }
+                </button>
             }
         };
 
         html! {
-            <div class="tp__tab-set__header" role="tablist" tabindex="0" onkeydown={handle_header_keydown.clone()}>
+            <div ref={header_ref} class="tp__tab-set__header" role="tablist" onkeydown={handle_header_keydown.clone()}>
                 for tab in tabs.iter() {
                     { render_tab_button(tab) }
                 }
@@ -159,7 +187,7 @@ pub fn TabSet(props: &TabSetProps) -> Html {
     };
 
     html! {
-        <div class={classes!("tp__tab-set", props.class.clone())}>
+        <div class={classes!("tp__tab-set", props.side.then_some("tp__tab-set--side"), props.class.clone())}>
             { render_tab_buttons }
             { render_tab_content }
         </div>

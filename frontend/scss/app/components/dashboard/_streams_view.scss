@@ -3,16 +3,13 @@
 .tp__streams {
   display: flex;
   flex-flow: column;
+  gap: var(--gap-default);
+  padding-top: var(--padding-default);
   flex: 1 1 auto;
   min-height: 0;
   box-sizing: border-box;
   width: 100%;
   overflow: hidden;
-
-  &__header {
-    display: flex;
-    flex-flow: row nowrap;
-  }
 
   &__body {
     display: flex;
@@ -56,13 +53,6 @@
         }
         &-group-mobile {
           display: flex;
-        }
-      }
-
-      &-group-provider {
-        @media (max-width: size.$dashboard-mobile-breakpoint) {
-          display: flex;
-          flex-flow: row wrap;
         }
       }
     }
@@ -164,7 +154,7 @@
     fill: var(--text-color);
     cursor: pointer;
     &:hover {
-      background: var(--menu-background-active-color);
+      background: var(--menu-item-active-background-color);
       color: var(--text-color);
     }
   }
@@ -334,7 +324,7 @@
   }
 
   &__stat-label {
-    color: var(--tertiary-title-text-color);
+    color: var(--modest-text-color);
     font-size: var(--font-size-xs);
     font-weight: 700;
     text-transform: uppercase;
@@ -362,7 +352,7 @@
   }
 
   &__epg-now {
-    color: var(--theme-brand-positive-strong);
+    color: var(--theme-success-text);
   }
 
   &__epg-time {

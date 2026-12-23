@@ -8,7 +8,7 @@
   box-sizing: border-box;
   width: 100%;
   gap: var(--gap-default);
-  padding-bottom: var(--padding-default);
+  padding: var(--padding-default) 0;
 
   &__body {
     display: flex;

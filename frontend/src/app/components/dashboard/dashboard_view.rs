@@ -2,7 +2,7 @@ use crate::{
     app::{
         components::{
             Card, CreditsActionCard, DiscordActionCard, DocumentationActionCard, GithubActionCard, IpinfoActionCard,
-            MaintenanceActionCard, PluginSlot, UserActionCard, VersionActionCard,
+            MaintenanceActionCard, PageHeader, PluginSlot, UserActionCard, VersionActionCard,
         },
         context::StatusContext,
     },
@@ -20,9 +20,7 @@ pub fn DashboardView() -> Html {
 
     html! {
       <div class="tp__dashboard">
-        <div class="tp__dashboard__header">
-         <h1>{ translate.t("LABEL.DASHBOARD")}</h1>
-        </div>
+        <PageHeader title={translate.t("LABEL.DASHBOARD")} />
         <div class="tp__dashboard__body">
             <div class="tp__dashboard__body-actions">
               <Card>

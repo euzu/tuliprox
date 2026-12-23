@@ -55,6 +55,9 @@ const MAX_ERROR_CHARS: usize = 500;
 /// document gets an opaque origin, which keeps it away from the admin token.
 const FRAME_SANDBOX: &str = "allow-scripts";
 
+/// Carries the colour scheme of the theme, so that the frame resolves `light-dark()` like the app.
+const COLOR_SCHEME_TOKEN: &str = "--color-scheme";
+
 /// The CSS custom properties a frame receives as its theme. A fixed list: the
 /// frame sees the semantic tokens it needs to match the app, not the whole
 /// computed style.
@@ -304,8 +307,9 @@ pub fn read_theme() -> BTreeMap<String, String> {
     let Some(win) = window() else { return theme };
     let Some(body) = win.document().and_then(|document| document.body()) else { return theme };
     let Ok(Some(style)) = win.get_computed_style(&body) else { return theme };
-    for name in THEME_TOKENS {
-        if let Ok(value) = style.get_property_value(name) {
+    let tokens = THEME_TOKENS.map(|name| (name, name));
+    for (name, property) in tokens.into_iter().chain([(COLOR_SCHEME_TOKEN, "color-scheme")]) {
+        if let Ok(value) = style.get_property_value(property) {
             let value = value.trim();
             if !value.is_empty() {
                 theme.insert(name.to_owned(), value.to_owned());
@@ -590,10 +594,8 @@ pub fn PluginFrame(props: &PluginFrameProps) -> Html {
         use_effect_with((), move |()| {
             let callback =
                 Closure::<dyn FnMut(js_sys::Array, MutationObserver)>::wrap(Box::new(move |_records, _observer| {
-                    let next = read_theme();
-                    if next != *theme {
-                        theme.set(next);
-                    }
+                    // The handle still holds the theme of the first render, so there is nothing to compare with.
+                    theme.set(read_theme());
                 }));
             let observer = MutationObserver::new(callback.as_ref().unchecked_ref()).ok();
             if let (Some(observer), Some(body)) =

@@ -31,7 +31,7 @@
   color: var(--text-color);
   background: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--music-accent, var(--theme-brand-primary)) 22%, var(--card-background-color)),
+    color-mix(in srgb, var(--music-accent, var(--theme-primary)) 22%, var(--card-background-color)),
     var(--card-background-color) 60%
   );
 
@@ -82,11 +82,11 @@
 
     &--active {
       color: var(--text-color);
-      border-bottom-color: var(--music-accent, var(--theme-brand-primary));
+      border-bottom-color: var(--music-accent, var(--theme-primary));
     }
 
     &:focus-visible {
-      outline: 2px solid var(--theme-palette-border-focus);
+      outline: 2px solid var(--theme-border-focus);
       outline-offset: 2px;
     }
   }
@@ -166,7 +166,7 @@
     scroll-behavior: smooth;
 
     &:focus-visible {
-      outline: 2px solid var(--theme-palette-border-focus);
+      outline: 2px solid var(--theme-border-focus);
       outline-offset: 1px;
     }
   }
@@ -190,11 +190,11 @@
     &--active {
       color: var(--text-color);
       font-weight: bold;
-      background-color: color-mix(in srgb, var(--music-accent, var(--theme-brand-primary)) 20%, transparent);
+      background-color: color-mix(in srgb, var(--music-accent, var(--theme-primary)) 20%, transparent);
     }
 
     &:focus-visible {
-      outline: 2px solid var(--theme-palette-border-focus);
+      outline: 2px solid var(--theme-border-focus);
       outline-offset: 1px;
     }
   }

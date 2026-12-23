@@ -132,10 +132,7 @@ pub fn ConfigStep(props: &ConfigStepProps) -> Html {
     };
 
     let context = ConfigViewContext { edit_mode: edit_mode.clone(), show_restart_notice: false, on_form_change };
-    let next_title = setup_ctx.next_step(step).map_or_else(
-        || translate.t("SETUP.LABEL.NEXT"),
-        |next| format!("{}: {}", translate.t("SETUP.LABEL.NEXT"), translate.t(next.title_key())),
-    );
+    let next_title = setup_ctx.next_title(&translate, step);
 
     if step.config_page().is_none() {
         html! {}
@@ -151,19 +148,13 @@ pub fn ConfigStep(props: &ConfigStepProps) -> Html {
                             <div class="tp__config-view__body">
                                 <div class="tp__webui-config-view__info tp__config-view-page__info">
                                     <span class="info">
-                                        {format!(
-                                            "Step {}/{}: {}",
-                                            setup_ctx.step_position(step),
-                                            setup_ctx.step_total(),
-                                            translate.t(step.description_key())
-                                        )}
+                                        {setup_ctx.step_message(&translate, step)}
                                     </span>
                                 </div>
                                 {render_config_page(step)}
                             </div>
                             <div class="tp__config-view__toolbar tp__form-page__toolbar">
                                 <TextButton
-                                    class="secondary"
                                     name="setup_config_previous"
                                     icon="ArrowLeft"
                                     title={translate.t("SETUP.LABEL.BACK")}

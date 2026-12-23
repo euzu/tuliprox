@@ -1,9 +1,10 @@
 .tp__action-card {
   display: flex;
   flex-flow: row nowrap;
-  align-content: flex-start;
+  align-items: flex-start;
   flex: 1 1 auto;
-  gap: var(--gap-default);
+  gap: var(--gap-large);
+  height: 100%;
   fill: var(--card-color);
   box-sizing: border-box;
   min-width: 0;
@@ -27,31 +28,35 @@
     }
   }
 
+  // The action stands at the bottom of every card, whatever the length of the text.
   &__main {
     display: flex;
     flex-flow: column;
-    align-content: flex-start;
+    align-items: flex-start;
+    align-self: stretch;
+    justify-content: space-between;
     flex: 1 1 auto;
-    gap: var(--gap-small);
+    gap: var(--gap-default);
     min-width: 0;
   }
 
   &__body {
     display: flex;
     flex-flow: column;
-    align-content: flex-start;
-    flex: 1 1 auto;
-    gap: var(--gap-small);
+    min-width: 0;
+    gap: var(--gap-micro);
   }
 
   &__title {
     color: var(--text-color);
-    font-weight: bold;
+    font-weight: 600;
     font-size: var(--font-size-md);
   }
 
   &__content {
-
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    overflow-wrap: anywhere;
   }
 
   .tp__text-button {

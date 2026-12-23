@@ -2547,7 +2547,6 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                     {
                                                         html_if!(bulk_undo.is_some(), {
                                                             <TextButton
-                                                                class="secondary"
                                                                 name="undo_bulk"
                                                                 title={translate.t("LABEL.EXPLORER_BULK_UNDO")}
                                                                 onclick={handle_undo.clone()}
@@ -2561,7 +2560,6 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                                                             let items = filtered_items.clone();
                                                             html! {
                                                                 <TextButton
-                                                                    class="secondary"
                                                                     name="select_group"
                                                                     title={translate.t("LABEL.EXPLORER_SELECT_GROUP")}
                                                                     onclick={Callback::from(move |_: String| {

@@ -245,7 +245,7 @@
       }
 
       &:focus-visible {
-        outline: 2px solid var(--theme-palette-border-focus);
+        outline: 2px solid var(--theme-border-focus);
         outline-offset: 1px;
       }
     }
@@ -257,7 +257,7 @@
   }
 
   &__row--drag-over {
-    outline: 2px dashed var(--music-accent, var(--theme-brand-primary));
+    outline: 2px dashed var(--music-accent, var(--theme-primary));
     outline-offset: -2px;
   }
 
@@ -281,8 +281,8 @@
   align-items: center;
   padding: var(--padding-mini) var(--padding-small);
   border-radius: var(--border-radius-small);
-  background-color: var(--theme-brand-primary);
-  color: var(--theme-brand-text-inverse);
+  background-color: var(--theme-primary);
+  color: var(--theme-contrast-inverse);
   font-size: var(--font-size-sm);
   font-weight: bold;
   letter-spacing: 0.06em;
@@ -293,9 +293,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background-color: var(--theme-brand-tertiary-surface);
-  border: 1px solid var(--theme-brand-tertiary-border);
-  color: var(--theme-brand-tertiary-text);
+  background-color: var(--theme-accent-soft);
+  border: 1px solid var(--theme-accent-border);
+  color: var(--theme-accent-text);
   font-weight: bold;
 }
 
@@ -307,7 +307,7 @@
 }
 
 .tp__radio-station-dialog__error {
-  color: var(--error-color, var(--theme-palette-error-500));
+  color: var(--error-color);
   font-size: var(--font-size-sm);
 }
 

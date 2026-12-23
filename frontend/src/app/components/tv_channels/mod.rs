@@ -1,9 +1,9 @@
 use crate::{
     app::{
         components::{
-            input::Input, menu_item::MenuItem, popup_menu::PopupMenu, source_editor::TvChannelDialog, Breadcrumbs,
-            Card, ContentDialog, DropDownOption, DropDownSelection, IconButton, NoContent, Select, Table, TableColumn,
-            TableColumnLabel, TableDefinition, TextButton,
+            input::Input, menu_item::MenuItem, popup_menu::PopupMenu, source_editor::TvChannelDialog, Card,
+            ContentDialog, DropDownOption, DropDownSelection, IconButton, NoContent, PageHeader, Select, Table,
+            TableColumn, TableColumnLabel, TableDefinition, TextButton,
         },
         context::ConfigContext,
     },
@@ -1353,9 +1353,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
 
     html! {
         <div class="tp__tv-channels tp__list-view">
-            <div class="tp__list-view__title-row">
-                <Breadcrumbs items={Rc::new(vec![translate.t("LABEL.TV_CHANNELS")])} />
-                <div class="tp__toolbar">
+            <PageHeader title={translate.t("LABEL.TV_CHANNELS")}>
                     <TextButton
                         class="primary"
                         name="refresh_tv_channels"
@@ -1369,8 +1367,7 @@ pub fn TvChannelsView(props: &TvChannelsViewProps) -> Html {
                             bump_guide_revision(&guide_revision_counter, &guide_revision);
                         } })}
                     />
-                </div>
-            </div>
+            </PageHeader>
             <div class="tp__tv-channels__content">
                 <Card class="tp__tv-channels__table-card">
                     { if channels.is_empty() && !*loading {

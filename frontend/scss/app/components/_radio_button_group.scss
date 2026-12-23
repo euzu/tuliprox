@@ -1,37 +1,88 @@
+@use '../../size';
+
+// A sunken track. The selected options lie raised on it, the others have no background.
 .tp__radio-button-group {
   display: flex;
-  flex-flow: row nowrap;
+  align-self: flex-start;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  gap: var(--segment-track-gap);
+  padding: var(--segment-track-gap);
+  border: 1px solid var(--segment-track-border-color);
+  border-radius: calc(var(--border-radius) + var(--segment-track-gap));
+  background-color: var(--segment-track-background-color);
+  box-shadow: var(--segment-track-shadow);
 
-  &:not(&--wrap) {
-    button {
-      margin: 0;
+  &__option {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: center;
+    gap: var(--gap-default);
+    box-sizing: border-box;
+    min-height: var(--segment-height);
+    padding: 0 var(--segment-padding);
+    border: 0;
+    border-radius: var(--border-radius);
+    background-color: transparent;
+    color: var(--segment-color);
+    fill: currentColor;
+    font-size: var(--font-size-base);
+    font-weight: 600;
+    white-space: nowrap;
+
+    .svg-icon {
+      width: 1rem;
+      height: 1rem;
     }
 
-    button:not(:first-child) {
-      border-top-left-radius: 0;
-      border-bottom-left-radius: 0;
-      margin-left: -1px;
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: -2px;
     }
 
-    button:not(:last-child) {
-      border-top-right-radius: 0;
-      border-bottom-right-radius: 0;
+    @media (hover: hover) and (pointer: fine) {
+      &:hover:not(:disabled) {
+        color: var(--segment-hover-color);
+      }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        background-color 160ms ease,
+        box-shadow 160ms ease,
+        color 160ms ease;
     }
   }
 
-  &--wrap {
+  &__selected {
+    background-color: var(--segment-selected-background-color);
+    box-shadow: var(--segment-selected-shadow);
+    color: var(--segment-selected-color);
+  }
+
+  // One choice stays on one line. More parts than fit are reached by swiping.
+  &--track {
+    flex-flow: row nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+
+    @media (max-width: size.$mobile-breakpoint) {
+      align-self: stretch;
+      width: 100%;
+
+      .tp__radio-button-group__option {
+        flex: 1 0 auto;
+      }
+    }
+  }
+
+  &--pills {
     flex-flow: row wrap;
-    gap: var(--gap-small);
-
-    button {
-      margin: 0;
-    }
-  }
-
-  &__selected, &__selected:focus {
-    background-color: var(--text-button-active-background-color);
-    color: var(--text-button-active-color);
-    border-color: var(--text-button-active-border-color);
-    z-index: 1;
   }
 }

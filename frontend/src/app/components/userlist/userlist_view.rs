@@ -94,7 +94,10 @@ pub fn UserlistView(props: &UserlistViewProps) -> Html {
     html! {
         <ContextProvider<UserlistContext> context={userlist_context}>
             <div class="tp__userlist-view tp__list-view">
-                <Breadcrumbs items={&*breadcrumbs} onclick={ handle_breadcrumb_select }/>
+                // The list shows its own title. The form needs the way back.
+                if *active_page != UserlistPage::List {
+                    <Breadcrumbs items={&*breadcrumbs} onclick={handle_breadcrumb_select} />
+                }
                 <div class="tp__userlist-view__body tp__list-view__body">
                     <Panel value={UserlistPage::List.intern()} active={active_page.intern()}>
                         <UserlistList />

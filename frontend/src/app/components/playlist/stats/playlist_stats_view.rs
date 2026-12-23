@@ -4,7 +4,7 @@ use crate::{
             catchup_panel::CatchupPanel, epg_coverage_panel::EpgCoveragePanel, input_output_panel::InputOutputPanel,
             kpi_row::KpiRow, stats_meta_line::StatsMetaLine, targets_table::TargetsTable,
         },
-        Breadcrumbs, DropDownOption, DropDownSelection, LoadingIndicator, NoContent, Select, TextButton,
+        DropDownOption, DropDownSelection, LoadingIndicator, NoContent, PageHeader, Select, TextButton,
     },
     hooks::use_service_context,
     html_if,
@@ -211,17 +211,17 @@ pub fn PlaylistStatsView() -> Html {
         })
     };
 
-    let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.PLAYLIST_STATS")]));
+    let title = translate.t("LABEL.PLAYLIST_STATS_TITLE");
 
     if *is_loading {
         return html! {
-            <div class="tp__playlist-stats"><Breadcrumbs items={&*breadcrumbs} /><LoadingIndicator loading={true} /></div>
+            <div class="tp__playlist-stats"><PageHeader title={title} /><LoadingIndicator loading={true} /></div>
         };
     }
 
     if targets.is_empty() {
         return html! {
-            <div class="tp__playlist-stats"><Breadcrumbs items={&*breadcrumbs} /><NoContent text={translate.t("LABEL.PLAYLIST_STATS_NO_TARGETS")} /></div>
+            <div class="tp__playlist-stats"><PageHeader title={title} /><NoContent text={translate.t("LABEL.PLAYLIST_STATS_NO_TARGETS")} /></div>
         };
     }
 
@@ -240,13 +240,7 @@ pub fn PlaylistStatsView() -> Html {
 
     html! {
         <div class="tp__playlist-stats">
-            <Breadcrumbs items={&*breadcrumbs} />
-            <div class="tp__playlist-stats__header">
-                <div class="tp__playlist-stats__header-left">
-                    <h1>{translate.t("LABEL.PLAYLIST_STATS_TITLE")}</h1>
-                    <p>{translate.t("LABEL.PLAYLIST_STATS_SUBTITLE")}</p>
-                </div>
-                <div class="tp__playlist-stats__header-tools">
+            <PageHeader title={title} subtitle={translate.t("LABEL.PLAYLIST_STATS_SUBTITLE")}>
                     <Select
                         name="playlist_stats_target_select"
                         class="tp__target-select"
@@ -262,8 +256,7 @@ pub fn PlaylistStatsView() -> Html {
                             onclick={handle_update_now}
                         />
                     })}
-                </div>
-            </div>
+            </PageHeader>
             <div class="tp__playlist-stats__body">
             { if let Some(entry) = effective_target {
                 html! {
