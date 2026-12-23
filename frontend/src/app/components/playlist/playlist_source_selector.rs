@@ -11,7 +11,8 @@ use crate::{
     hooks::use_service_context,
     html_if,
     i18n::use_translation,
-    model::{BusyStatus, EventMessage, ExplorerSourceType},
+    model::{BusyStatus, DialogResult, EventMessage, ExplorerSourceType},
+    services::DialogService,
 };
 use shared::{
     model::{InputType, PlaylistRequest, PlaylistRequestM3u, PlaylistRequestXtream},
@@ -37,6 +38,7 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
     let services_ctx = use_service_context();
     let playlist_ctx = use_context::<PlaylistContext>().expect("Playlist context not found");
     let playlist_explorer_ctx = use_context::<PlaylistExplorerContext>();
+    let dialog = use_context::<DialogService>();
     let active_source = use_state(|| ExplorerSourceType::Hosted);
     let loading = use_state(|| false);
     let picker_expanded = use_state(|| true);
@@ -64,6 +66,7 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
         });
     }
 
+    let channel_order_dirty = playlist_explorer_ctx.as_ref().map(|ctx| Rc::clone(&ctx.channel_order_dirty));
     let handle_source_download = {
         let services = services_ctx.clone();
         let set_loading = loading.clone();
@@ -123,6 +126,25 @@ pub fn PlaylistSourceSelector(props: &PlaylistSourceSelectorProps) -> Html {
                 }
             })
         }
+    };
+
+    // Another source closes the channel order; an unsaved order asks first.
+    let handle_source_download = {
+        let translate = translate.clone();
+        Callback::from(move |request: PlaylistRequest| {
+            let is_dirty = channel_order_dirty.as_ref().is_some_and(|dirty| *dirty.borrow());
+            let Some(dialog) = dialog.clone().filter(|_| is_dirty) else {
+                handle_source_download.emit(request);
+                return;
+            };
+            let title = translate.t("MESSAGES.PLAYLIST_EXPLORER.CHANNEL_ORDER_DISCARD_CONFIRM");
+            let handle_source_download = handle_source_download.clone();
+            spawn_local(async move {
+                if dialog.confirm(&title).await == DialogResult::Ok {
+                    handle_source_download.emit(request);
+                }
+            });
+        })
     };
 
     let handle_custom_source = {
