@@ -139,6 +139,8 @@
   "settings.nascar_base_url.description": "العنوان الأساسي لخلاصة جدول NASCAR. غيّره للمرور عبر وكيل أو خادم اختبار.",
   "settings.squiggle_base_url.title": "عنوان Squiggle الأساسي",
   "settings.squiggle_base_url.description": "العنوان الأساسي لواجهة برمجة تطبيقات Squiggle. غيّره للمرور عبر وكيل أو خادم اختبار.",
+  "settings.bellmedia_base_url.title": "عنوان Bell Media الأساسي",
+  "settings.bellmedia_base_url.description": "العنوان الأساسي لواجهة برمجة تطبيقات Bell Media (TSN). غيّره للمرور عبر وكيل أو خادم اختبار.",
   "settings.sources.title": "المصادر",
   "settings.sources.description": "مدخلات tuliprox التي تُفحص بحثًا عن بثوث الأحداث. يحدد المصدر المدخل ومجموعات المزوّد التي تُقرأ؛ تضيّق المرشّحات الفحص.",
   "settings.sources.items.input.title": "المدخل",

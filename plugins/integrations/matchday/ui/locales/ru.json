@@ -139,6 +139,8 @@
   "settings.nascar_base_url.description": "Базовый URL фида расписания NASCAR. Измените его, чтобы идти через прокси или тестовый сервер.",
   "settings.squiggle_base_url.title": "Базовый URL Squiggle",
   "settings.squiggle_base_url.description": "Базовый URL API Squiggle. Измените его, чтобы идти через прокси или тестовый сервер.",
+  "settings.bellmedia_base_url.title": "Базовый URL Bell Media",
+  "settings.bellmedia_base_url.description": "Базовый URL виджет-API Bell Media (TSN). Измените его, чтобы идти через прокси или тестовый сервер.",
   "settings.sources.title": "Источники",
   "settings.sources.description": "Входы tuliprox, которые просматриваются в поисках стримов событий. Источник задаёт вход и группы провайдера для чтения; фильтры сужают поиск.",
   "settings.sources.items.input.title": "Вход",

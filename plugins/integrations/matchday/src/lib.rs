@@ -131,6 +131,12 @@ mod plugin {
             deserialize_with = "crate::settings::lenient_string"
         )]
         pub squiggle_base_url: String,
+        /// The Bell Media TSN widget API base URL.
+        #[serde(
+            default = "crate::settings::default_bellmedia_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub bellmedia_base_url: String,
         /// Inputs to scan for event streams, with group and name filters.
         #[serde(default)]
         pub sources: serde_json::Value,

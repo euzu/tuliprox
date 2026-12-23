@@ -139,6 +139,8 @@
   "settings.nascar_base_url.description": "Basis-URL des NASCAR-Zeitplans. Ändern, um über einen Proxy oder einen Testserver zu gehen.",
   "settings.squiggle_base_url.title": "Squiggle-Basis-URL",
   "settings.squiggle_base_url.description": "Basis-URL der Squiggle-API. Ändern, um über einen Proxy oder einen Testserver zu gehen.",
+  "settings.bellmedia_base_url.title": "Bell-Media-Basis-URL",
+  "settings.bellmedia_base_url.description": "Basis-URL der Bell-Media-API (TSN-Widget). Ändern, um über einen Proxy oder einen Testserver zu gehen.",
   "settings.sources.title": "Quellen",
   "settings.sources.description": "Tuliprox-Inputs, die nach Event-Streams durchsucht werden. Eine Quelle nennt den Input und die zu lesenden Anbietergruppen; die Filter verengen die Suche.",
   "settings.sources.items.input.title": "Input",

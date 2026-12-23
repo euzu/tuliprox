@@ -1,0 +1,10 @@
+{
+  "season": 2026,
+  "weeklyCalendar": {
+    "11": { "weekId": 11, "startDate": "2026-08-13", "endDate": "2026-08-15", "label": "Week 11" },
+    "12": { "weekId": 12, "startDate": "2026-08-20", "endDate": "2026-08-22", "label": "Week 12" }
+  },
+  "monthlyCalendar": {
+    "2026-08": { "calendarDates": ["2026-08-13", "2026-08-14", "2026-08-20"] }
+  }
+}

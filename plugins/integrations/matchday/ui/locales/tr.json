@@ -139,6 +139,8 @@
   "settings.nascar_base_url.description": "NASCAR yayın akışının temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
   "settings.squiggle_base_url.title": "Squiggle temel URL'si",
   "settings.squiggle_base_url.description": "Squiggle API'sinin temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
+  "settings.bellmedia_base_url.title": "Bell Media temel URL'si",
+  "settings.bellmedia_base_url.description": "Bell Media (TSN) widget API'sinin temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
   "settings.sources.title": "Kaynaklar",
   "settings.sources.description": "Etkinlik yayınları için taranacak tuliprox girişleri. Bir kaynak girişi ve okunacak sağlayıcı gruplarını belirtir; filtreler taramayı daraltır.",
   "settings.sources.items.input.title": "Giriş",

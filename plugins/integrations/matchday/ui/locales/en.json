@@ -139,6 +139,8 @@
   "settings.nascar_base_url.description": "Base URL of the NASCAR schedule feed. Change it to go through a proxy or a test server.",
   "settings.squiggle_base_url.title": "Squiggle base URL",
   "settings.squiggle_base_url.description": "Base URL of the Squiggle API. Change it to go through a proxy or a test server.",
+  "settings.bellmedia_base_url.title": "Bell Media base URL",
+  "settings.bellmedia_base_url.description": "Base URL of the Bell Media (TSN) widget API. Change it to go through a proxy or a test server.",
   "settings.sources.title": "Sources",
   "settings.sources.description": "Tuliprox inputs to scan for event streams. A source names the input and the provider groups to read; the filters narrow the scan.",
   "settings.sources.items.input.title": "Input",

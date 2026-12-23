@@ -1164,6 +1164,13 @@
       "default": "https://api.squiggle.com.au",
       "format": "uri"
     },
+    "bellmedia_base_url": {
+      "type": "string",
+      "title": "settings.bellmedia_base_url.title",
+      "description": "settings.bellmedia_base_url.description",
+      "default": "https://next-gen.sports.bellmedia.ca/v2",
+      "format": "uri"
+    },
     "sources": {
       "type": "array",
       "title": "settings.sources.title",

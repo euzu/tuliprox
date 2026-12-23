@@ -1,0 +1,147 @@
+{
+  "Week 11": [
+    {
+      "eventId": 13419712,
+      "season": 2026,
+      "date": "2026-08-13",
+      "seasonTypeId": 1,
+      "event": {
+        "status": "Final",
+        "venue": "McMahon Stadium",
+        "title": "Week 11",
+        "dateGMT": "2026-08-14T01:00:00",
+        "formattedTime": "Final",
+        "broadcast": "TSN",
+        "broadcastStations": [{ "callLetters": "TSN" }, { "callLetters": "TSN1" }],
+        "top": {
+          "competitorId": 93775,
+          "location": "BC",
+          "name": "Lions",
+          "shortName": "BC",
+          "score": 30,
+          "seoIdentifier": "bc-lions"
+        },
+        "bottom": {
+          "competitorId": 112939,
+          "location": "Calgary",
+          "name": "Stampeders",
+          "shortName": "CGY",
+          "score": 26,
+          "seoIdentifier": "calgary-stampeders"
+        }
+      }
+    },
+    {
+      "eventId": 13419713,
+      "season": 2026,
+      "date": "2026-08-14",
+      "seasonTypeId": 1,
+      "event": {
+        "status": "In Progress",
+        "venue": "BC Place",
+        "title": "Week 11",
+        "dateGMT": "2026-08-14T23:30:00",
+        "formattedTime": "3rd 05:12",
+        "broadcast": "CTV",
+        "broadcastStations": [],
+        "top": {
+          "competitorId": 110380,
+          "location": "Winnipeg",
+          "name": "Blue Bombers",
+          "shortName": "WPG",
+          "score": 17
+        },
+        "bottom": {
+          "competitorId": 93775,
+          "location": "BC",
+          "name": "Lions",
+          "shortName": "BC",
+          "score": 20,
+          "seoIdentifier": "bc-lions"
+        }
+      }
+    },
+    {
+      "eventId": 13419714,
+      "season": 2026,
+      "date": "2026-08-15",
+      "seasonTypeId": 1,
+      "event": {
+        "status": "Postponed",
+        "venue": "Princess Auto Stadium",
+        "title": "Week 11",
+        "dateGMT": "2026-08-15T19:00:00",
+        "formattedTime": "Postponed",
+        "broadcast": "TSN",
+        "broadcastStations": [],
+        "top": {
+          "competitorId": 93775,
+          "location": "BC",
+          "name": "Lions",
+          "shortName": "BC",
+          "seoIdentifier": "bc-lions"
+        },
+        "bottom": {
+          "competitorId": 110380,
+          "location": "Winnipeg",
+          "name": "Blue Bombers",
+          "shortName": "WPG"
+        }
+      }
+    },
+    {
+      "eventId": 13419715,
+      "season": 2026,
+      "date": "2026-08-15",
+      "seasonTypeId": 0,
+      "event": {
+        "status": "Cancelled",
+        "venue": "McMahon Stadium",
+        "title": "Preseason Week 2",
+        "dateGMT": "2026-08-15T22:00:00",
+        "formattedTime": "Cancelled",
+        "broadcastStations": [],
+        "top": {
+          "competitorId": 112939,
+          "location": "Calgary",
+          "name": "Stampeders",
+          "shortName": "CGY",
+          "score": 10,
+          "seoIdentifier": "calgary-stampeders"
+        },
+        "bottom": {
+          "competitorId": 110380,
+          "location": "Winnipeg",
+          "name": "Blue Bombers",
+          "shortName": "WPG",
+          "score": 7
+        }
+      }
+    },
+    {
+      "eventId": 13419716,
+      "season": 2026,
+      "date": "2026-08-16",
+      "seasonTypeId": 1,
+      "event": {
+        "status": "Scheduled",
+        "noTimeSet": true,
+        "dateGMT": "2026-08-16T01:00:00",
+        "top": { "competitorId": 93775, "name": "Lions", "shortName": "BC" },
+        "bottom": { "competitorId": 112939, "name": "Stampeders", "shortName": "CGY" }
+      }
+    },
+    {
+      "eventId": 13419717,
+      "season": 2026,
+      "date": "2026-08-16",
+      "seasonTypeId": 1,
+      "event": {
+        "status": "Scheduled",
+        "dateGMT": "tomorrow",
+        "top": { "competitorId": 93775, "name": "Lions", "shortName": "BC" },
+        "bottom": { "competitorId": 112939, "name": "Stampeders", "shortName": "CGY" }
+      }
+    }
+  ]
+}

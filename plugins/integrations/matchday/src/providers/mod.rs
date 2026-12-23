@@ -4,6 +4,7 @@
 //! (`espn` by default); unknown dotted league codes route to ESPN soccer.
 
 pub mod backoff;
+pub mod bellmedia;
 pub mod espn;
 pub mod hockeytech;
 pub mod jolpica;
@@ -205,6 +206,8 @@ pub enum ProviderKind {
     Nascar,
     /// Squiggle AFL API.
     Squiggle,
+    /// Bell Media TSN widget API.
+    BellMedia,
 }
 
 impl ProviderKind {
@@ -247,6 +250,9 @@ impl ProviderKind {
             if provider.eq_ignore_ascii_case(squiggle::PROVIDER) {
                 return Some(Self::Squiggle);
             }
+            if provider.eq_ignore_ascii_case(bellmedia::PROVIDER) {
+                return Some(Self::BellMedia);
+            }
             warn!("league `{code}` names unknown provider `{provider}`, skipping it");
             return None;
         }
@@ -282,6 +288,7 @@ mod tests {
                 {"league_code": "echl", "provider": "HockeyTech", "provider_league_id": "echl"},
                 {"league_code": "nascar-cup", "provider": "nascar", "provider_league_id": "1"},
                 {"league_code": "afl", "provider": "Squiggle", "provider_league_id": "afl"},
+                {"league_code": "ohl", "provider": "BellMedia", "provider_league_id": "ohl"},
                 {"league_code": "bad.1", "provider": "nosuchprovider", "provider_league_id": "1"}
             ]"#,
         )
@@ -296,6 +303,7 @@ mod tests {
         assert_eq!(ProviderKind::of_in(&rows, "ECHL"), Some(ProviderKind::HockeyTech));
         assert_eq!(ProviderKind::of_in(&rows, "nascar-cup"), Some(ProviderKind::Nascar));
         assert_eq!(ProviderKind::of_in(&rows, "afl"), Some(ProviderKind::Squiggle));
+        assert_eq!(ProviderKind::of_in(&rows, "OHL"), Some(ProviderKind::BellMedia));
         assert_eq!(ProviderKind::of_in(&rows, "bad.1"), None);
         assert!(
             mock::logs().iter().any(|entry| entry.message.contains("unknown provider `nosuchprovider`")),
@@ -306,6 +314,9 @@ mod tests {
         assert_eq!(ProviderKind::of("milb-aaa"), Some(ProviderKind::MlbStats));
         assert_eq!(ProviderKind::of("nascar-truck"), Some(ProviderKind::Nascar));
         assert_eq!(ProviderKind::of("afl"), Some(ProviderKind::Squiggle));
+        assert_eq!(ProviderKind::of("cfl"), Some(ProviderKind::BellMedia));
+        assert_eq!(ProviderKind::of("ohl"), Some(ProviderKind::BellMedia));
+        assert_eq!(ProviderKind::of("qmjhl"), Some(ProviderKind::BellMedia));
         assert_eq!(ProviderKind::of("mlb"), Some(ProviderKind::Espn), "ESPN keeps the leagues it serves");
     }
 

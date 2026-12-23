@@ -139,6 +139,8 @@
   "settings.nascar_base_url.description": "URL base del feed de calendarios de NASCAR. Cámbiala para pasar por un proxy o un servidor de pruebas.",
   "settings.squiggle_base_url.title": "URL base de Squiggle",
   "settings.squiggle_base_url.description": "URL base de la API de Squiggle. Cámbiala para pasar por un proxy o un servidor de pruebas.",
+  "settings.bellmedia_base_url.title": "URL base de Bell Media",
+  "settings.bellmedia_base_url.description": "URL base de la API de widgets de Bell Media (TSN). Cámbiala para pasar por un proxy o un servidor de pruebas.",
   "settings.sources.title": "Fuentes",
   "settings.sources.description": "Entradas de tuliprox que se analizan en busca de streams de eventos. Una fuente indica la entrada y los grupos del proveedor que se leen; los filtros acotan el análisis.",
   "settings.sources.items.input.title": "Entrada",
