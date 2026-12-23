@@ -4,12 +4,6 @@
   gap: var(--gap-default);
   height: 100%;
 
-  &__header-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-mini);
-  }
-
   &__content {
     display: flex;
     flex-direction: column;

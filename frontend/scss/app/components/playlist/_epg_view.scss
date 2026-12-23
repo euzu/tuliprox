@@ -7,30 +7,6 @@ $epg-border-size: 4px;
   height: 100%;
   position: relative;
 
-  &__header {
-    display: flex;
-    flex-flow: row;
-    align-items: center;
-    gap: var(--gap-default);
-    padding: 0 var(--padding-default);
-    flex-shrink: 0;
-
-    h1 {
-      flex-shrink: 0;
-      margin: 0;
-    }
-
-    &-toolbar {
-      display: flex;
-      flex-flow: row;
-      box-sizing: border-box;
-      width: 100%;
-      justify-content: flex-end;
-      align-items: center;
-      gap: var(--gap-default);
-    }
-  }
-
   &__main {
     display: flex;
     flex-flow: row;

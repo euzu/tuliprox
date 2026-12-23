@@ -553,6 +553,7 @@ impl<E: EventSink + Clone, M: MetadataUpdateSink, P: PluginHost> Clone for Playl
             provider_manager: self.provider_manager.clone(),
             metadata_manager: self.metadata_manager.clone(),
             pre_processed_inputs: self.pre_processed_inputs.clone(),
+            epg_refresh: self.epg_refresh.clone(),
             stalker_refresh_mode: self.stalker_refresh_mode,
             partial_refresh: Arc::clone(&self.partial_refresh),
             had_quality_rejections: Arc::clone(&self.had_quality_rejections),

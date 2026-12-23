@@ -1282,6 +1282,9 @@ answers `504`. The routes never return tokens, passwords or URLs.
 | `GET`  | `/api/v1/config/mapping-files`           | List mapping files (raw text and hash)   |
 | `PUT`  | `/api/v1/config/mapping-files/{name}`    | Save one mapping file (hash-checked)     |
 | `POST` | `/api/v1/config/mapping-files/check`     | Validate a mapping file without saving   |
+| `GET`  | `/api/v1/config/template-files`          | List template files (raw text and hash)  |
+| `PUT`  | `/api/v1/config/template-files/{name}`   | Save one template file (hash-checked)    |
+| `POST` | `/api/v1/config/template-files/check`    | Validate a template file without saving  |
 
 The mapping-file routes serve the files behind `mapping_path` (one file or a directory) in merge order.
 Each entry carries `name`, the raw `text` exactly as written (`${env:VAR}` references are never resolved),
@@ -1292,6 +1295,11 @@ templates, filters, mapper and Rhai scripts, stage conflicts, removal of an id a
 not validate. With `in_script: true` the position counts from the start of the mapper script, otherwise from
 the start of the file. Nothing invalid reaches the disk; a valid save is written byte for byte (comments stay),
 backed up, and reloaded. Reading needs `config.read`, saving and checking need `config.write`.
+
+The template-file routes serve the files behind `template_path` the same way: each entry carries `name`, the raw
+`text`, the `hash` and the `template_names` the file defines. `POST /api/v1/config/template-files/check` and the
+save validate the complete set including target filters, mappings and user filters, so removing a template that
+is still used is refused with `400`.
 
 ### Personal settings (`me`)
 

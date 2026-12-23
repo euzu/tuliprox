@@ -1349,14 +1349,12 @@ pub fn EpgView() -> Html {
 
     html! {
         <div class="tp__epg tp__list-view">
-            <Breadcrumbs items={&*breadcrumbs}/>
-            <div class="tp__epg__header">
-                <h1>{translate.t("LABEL.PLAYLIST_EPG")}</h1>
-                <div class="tp__epg__header-toolbar">
-                    <Search onsearch={handle_search}/>
-                </div>
+            <div class="tp__list-view__title-row">
+                <Breadcrumbs items={&*breadcrumbs}/>
+                <Search onsearch={handle_search}/>
             </div>
-            <EpgSourceSelector on_select={handle_select_source} hide_title=true />
+            <EpgSourceSelector on_select={handle_select_source} hide_title=true
+                selected={(*selected_epg_source).clone()} />
             { if stale_target {
                 html! { <div class="tp__epg__main"><p role="alert">{translate.t("MESSAGES.CONFIG_CHANGED")}</p></div> }
             } else {

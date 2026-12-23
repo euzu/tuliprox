@@ -3,13 +3,13 @@ use super::{
     background_download_should_wait, broadcast_required_worker_mutation, broadcast_worker_mutation,
     cancel_active_and_promote, capacities_have_free_slot, commit_acquired_download, commit_failed_active_download,
     continue_after_pause, download_file, finish_active_and_promote, mark_recording_metadata_notification,
-    preemption_reason_for, prepare_active_retry, promote_ready_downloads, publish_recording_change,
-    recording_deadline_instant, recording_execution_download, refresh_recording_progress, refused_before_start,
-    requeue_active_download_for_retry, reserve_recording_slot, set_active_download_state,
-    should_exit_worker_after_preempt, spawn_recording_notification_after_persist, take_active, wait_for_provider_slot,
-    write_completion_sidecar, ProviderAcquireResult, ProviderCapacities, QuotaGate, RecordingNotificationPlan,
-    RetryCommit, SlotAttempt, DOWNLOAD_PREEMPTED_REASON, LIVE_CAPACITY_WINDOW_CLOSED, MAINTENANCE_REASON,
-    RECORDING_PROGRESS_UPDATE_INTERVAL,
+    next_download_control, preemption_reason_for, prepare_active_retry, promote_ready_downloads,
+    publish_recording_change, recording_deadline_instant, recording_execution_download, refresh_recording_progress,
+    refused_before_start, requeue_active_download_for_retry, reserve_recording_slot, set_active_download_state,
+    settle_pending_cancel, should_exit_worker_after_preempt, spawn_recording_notification_after_persist, take_active,
+    wait_for_provider_slot, write_completion_sidecar, ProviderAcquireResult, ProviderCapacities, QuotaGate,
+    RecordingNotificationPlan, RetryCommit, SlotAttempt, DOWNLOAD_PREEMPTED_REASON, LIVE_CAPACITY_WINDOW_CLOSED,
+    MAINTENANCE_REASON, RECORDING_PROGRESS_UPDATE_INTERVAL,
 };
 use crate::recording::{
     recording_capacity::RecordingCapacityPort,
@@ -154,7 +154,7 @@ async fn fail_active_download_worker<E: EventSink + Clone>(
         }
         Ok(true)
     } else {
-        Ok(false)
+        broadcast_worker_mutation(event_manager, settle_pending_cancel(dq, uuid).await, "cancelled state")
     }
 }
 
@@ -855,7 +855,18 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                             }
                                             break;
                                         }
-                                        Ok(None) => break,
+                                        Ok(None) => {
+                                            match broadcast_worker_mutation(
+                                                &event_manager,
+                                                settle_pending_cancel(&dq, &worker_uuid).await,
+                                                "cancelled state",
+                                            ) {
+                                                Ok(true) => continue,
+                                                Ok(false) => {}
+                                                Err(err) => error!("Download worker commit failed: {err}"),
+                                            }
+                                            break;
+                                        }
                                         Err(err) => {
                                             error!("Failed to persist retry state: {err}");
                                             break;
@@ -865,8 +876,8 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     let retry_wait_outcome = loop {
                                         tokio::select! {
                                             () = &mut retry_sleep => break DownloadExecutionResult::Retryable(String::new()),
-                                            () = control_notify.notified() => {
-                                                match *control_signal.read().await {
+                                            control = next_download_control(&control_signal, &control_notify) => {
+                                                match control {
                                                     RecordingControl::Pause => break DownloadExecutionResult::Paused,
                                                     RecordingControl::Cancel => break DownloadExecutionResult::Cancelled,
                                                     RecordingControl::Restart => break DownloadExecutionResult::Preempted,

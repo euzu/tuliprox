@@ -95,6 +95,7 @@ fn schedules_changed_detects_task_type_changes() {
     let a = vec![ScheduleConfig {
         schedule: "0 0 3 * * * *".to_string(),
         task_type: ScheduleTaskType::PlaylistUpdate,
+        epg_sources: None,
         targets: None,
         plugin: None,
         task: None,
@@ -102,6 +103,7 @@ fn schedules_changed_detects_task_type_changes() {
     let b = vec![ScheduleConfig {
         schedule: "0 0 3 * * * *".to_string(),
         task_type: ScheduleTaskType::GeoIpUpdate,
+        epg_sources: None,
         targets: None,
         plugin: None,
         task: None,
@@ -115,6 +117,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
         ScheduleConfig {
             schedule: "0 0 3 * * * *".to_string(),
             task_type: ScheduleTaskType::GeoIpUpdate,
+            epg_sources: None,
             targets: None,
             plugin: None,
             task: None,
@@ -122,6 +125,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
         ScheduleConfig {
             schedule: "0 0 8 * * * *".to_string(),
             task_type: ScheduleTaskType::PlaylistUpdate,
+            epg_sources: None,
             targets: Some(vec!["a".to_string(), "b".to_string()]),
             plugin: None,
             task: None,
@@ -131,6 +135,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
         ScheduleConfig {
             schedule: "0 0 8 * * * *".to_string(),
             task_type: ScheduleTaskType::PlaylistUpdate,
+            epg_sources: None,
             targets: Some(vec!["b".to_string(), "a".to_string()]),
             plugin: None,
             task: None,
@@ -138,6 +143,7 @@ fn schedules_changed_treats_same_entries_as_unchanged() {
         ScheduleConfig {
             schedule: "0 0 3 * * * *".to_string(),
             task_type: ScheduleTaskType::GeoIpUpdate,
+            epg_sources: None,
             targets: None,
             plugin: None,
             task: None,

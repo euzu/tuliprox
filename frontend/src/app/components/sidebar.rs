@@ -164,10 +164,6 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                     access.show_streams_page && access.system_read,
                     NavEntry::new(ViewType::Streams, "Streams", "LABEL.STREAMS"),
                 ),
-                (
-                    access.system_read && TV_CHANNELS_ENABLED,
-                    NavEntry::new(ViewType::TvChannels, "Receiver", "LABEL.TV_CHANNELS"),
-                ),
                 (access.system_read, NavEntry::new(ViewType::Logs, "Log", "LABEL.LOGS")),
                 (access.jobs_read, NavEntry::new(ViewType::Jobs, "Hourglass", "LABEL.JOBS")),
                 (access.show_stream_history, NavEntry::new(ViewType::StreamHistory, "Clock", "LABEL.STREAM_HISTORY")),
@@ -183,6 +179,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.config_read, NavEntry::new(ViewType::Plans, "Group", "LABEL.PLANS")),
                 (access.source_read, NavEntry::new(ViewType::SourceEditor, "SourceEditor", "LABEL.SOURCE_EDITOR")),
                 (access.config_read, NavEntry::new(ViewType::Mappings, "Mapping", "LABEL.MAPPINGS")),
+                (access.config_read, NavEntry::new(ViewType::Templates, "Text", "LABEL.TEMPLATES")),
                 (access.playlist_read, NavEntry::new(ViewType::FailoverGroups, "Failover", "LABEL.FAILOVER_GROUPS")),
             ],
         ),
@@ -194,6 +191,10 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.playlist_read, NavEntry::new(ViewType::PlaylistExplorer, "Live", "LABEL.PLAYLIST_VIEWER")),
                 (access.playlist_read, NavEntry::new(ViewType::MetadataQueue, "Metadata", "LABEL.METADATA_QUEUE")),
                 (access.epg_read, NavEntry::new(ViewType::PlaylistEpg, "Epg", "LABEL.PLAYLIST_EPG")),
+                (
+                    access.system_read && TV_CHANNELS_ENABLED,
+                    NavEntry::new(ViewType::TvChannels, "Receiver", "LABEL.TV_CHANNELS"),
+                ),
                 (
                     access.source_read || access.playlist_read,
                     NavEntry::new(ViewType::PlaylistSettings, "PlayArrowOutline", "LABEL.PLAYLIST_OVERVIEW"),
@@ -580,7 +581,6 @@ mod tests {
                 ViewType::Dashboard,
                 ViewType::Stats,
                 ViewType::Streams,
-                ViewType::TvChannels,
                 ViewType::Logs,
                 ViewType::Jobs,
                 ViewType::StreamHistory,
@@ -591,12 +591,14 @@ mod tests {
                 ViewType::Plans,
                 ViewType::SourceEditor,
                 ViewType::Mappings,
+                ViewType::Templates,
                 ViewType::FailoverGroups,
                 ViewType::PlaylistUpdate,
                 ViewType::PlaylistStats,
                 ViewType::PlaylistExplorer,
                 ViewType::MetadataQueue,
                 ViewType::PlaylistEpg,
+                ViewType::TvChannels,
                 ViewType::PlaylistSettings,
                 ViewType::RecordingLibrary,
                 ViewType::RecordingRules,
@@ -635,7 +637,7 @@ mod tests {
         let config_reader = NavAccess { config_read: true, ..NavAccess::default() };
         assert_eq!(
             views(&nav_sections(&config_reader)),
-            vec![ViewType::Dashboard, ViewType::Config, ViewType::Plans, ViewType::Mappings]
+            vec![ViewType::Dashboard, ViewType::Config, ViewType::Plans, ViewType::Mappings, ViewType::Templates]
         );
     }
 

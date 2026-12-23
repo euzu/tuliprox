@@ -1,5 +1,17 @@
-use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent};
-use yew::{component, html, use_effect_with, use_mut_ref, use_node_ref, Callback, Html, Properties, TargetCast};
+use super::highlight::{tokens, TokenKind};
+use wasm_bindgen::{closure::Closure, JsCast};
+use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent, ResizeObserver};
+use yew::{
+    component, html, use_effect_with, use_mut_ref, use_node_ref, use_state_eq, Callback, Html, NodeRef, Properties,
+    TargetCast,
+};
+
+/// Only a window of lines around the visible ones is coloured. The window moves in steps, so
+/// scrolling within a step renders nothing.
+const WINDOW_STEP: usize = 40;
+const WINDOW_LINES: usize = 240;
+/// Steps of the window that are above and below the visible lines.
+const WINDOW_SPARE_STEPS: usize = 3;
 
 /// Asks the editor to place the cursor at a line and column; `seq` tells repeated asks apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,13 +142,67 @@ fn focus_line(textarea: &HtmlTextAreaElement, text: &str, target: CursorTarget) 
     }
 }
 
-/// A plain textarea with a gutter of line numbers. Tab inserts two spaces; Escape followed by
+/// The first line of the coloured window for the line at the top of the view.
+const fn window_start(top_line: usize) -> usize { (top_line / WINDOW_STEP).saturating_sub(1) * WINDOW_STEP }
+
+/// The number of lines in the coloured window for a view with `visible` lines.
+fn window_lines(visible: usize) -> usize {
+    ((visible.div_ceil(WINDOW_STEP) + WINDOW_SPARE_STEPS) * WINDOW_STEP).max(WINDOW_LINES)
+}
+
+/// The coloured window: its lines and the height of the text above it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColorWindow {
+    first: usize,
+    lines: usize,
+    offset: f64,
+}
+
+impl Default for ColorWindow {
+    fn default() -> Self { Self { first: 0, lines: WINDOW_LINES, offset: 0.0 } }
+}
+
+/// Moves the coloured text along with the textarea and returns the window to render.
+fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize) -> ColorWindow {
+    if let Some(colors) = colors.cast::<web_sys::HtmlElement>() {
+        let shift = format!("translate({}px, {}px)", -textarea.scroll_left(), -textarea.scroll_top());
+        let _ = colors.style().set_property("transform", &shift);
+    }
+    let padding = web_sys::window()
+        .and_then(|window| window.get_computed_style(textarea).ok().flatten())
+        .and_then(|style| style.get_property_value("padding-top").ok())
+        .and_then(|value| value.trim_end_matches("px").parse::<f64>().ok())
+        .unwrap_or_default();
+    let line_height = (f64::from(textarea.scroll_height()) - 2.0 * padding) / lines.max(1) as f64;
+    if line_height <= 0.0 {
+        return ColorWindow::default();
+    }
+    let first = window_start((f64::from(textarea.scroll_top().max(0)) / line_height) as usize);
+    let visible = (f64::from(textarea.client_height()) / line_height) as usize;
+    ColorWindow { first, lines: window_lines(visible), offset: first as f64 * line_height }
+}
+
+fn colored_line(line: &str) -> Html {
+    let spans = tokens(line).into_iter().map(|(kind, at)| {
+        let text = line[at].to_string();
+        if kind == TokenKind::Plain {
+            html! { { text } }
+        } else {
+            html! { <span class={kind.class()}>{ text }</span> }
+        }
+    });
+    html! { <>{ for spans }{ "\n" }</> }
+}
+
+/// A textarea with coloured text behind it and a gutter of line numbers. Tab inserts two spaces; Escape followed by
 /// Tab leaves the field, so the keyboard is not trapped in the editor. The gutter scrolls with
 /// the text and marks the error line, when the page passes one.
 #[component]
 pub fn TextEditor(props: &TextEditorProps) -> Html {
     let textarea_ref = use_node_ref();
     let gutter_ref = use_node_ref();
+    let colors_ref = use_node_ref();
+    let window = use_state_eq(ColorWindow::default);
     let escape_armed = use_mut_ref(|| false);
     let applied_cursor = use_mut_ref(|| 0_u32);
 
@@ -221,14 +287,59 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
         })
     };
 
+    let lines = line_count(&props.value);
+    {
+        let textarea_ref = textarea_ref.clone();
+        let colors_ref = colors_ref.clone();
+        let window = window.clone();
+        use_effect_with(props.value.clone(), move |_| {
+            if let Some(textarea) = textarea_ref.cast::<HtmlTextAreaElement>() {
+                window.set(sync_colors(&textarea, &colors_ref, lines));
+            }
+            || ()
+        });
+    }
+
+    // A new size can bring another font size and with it other line heights.
+    {
+        let textarea_ref = textarea_ref.clone();
+        let colors_ref = colors_ref.clone();
+        let window = window.clone();
+        use_effect_with(lines, move |&lines| {
+            let textarea = textarea_ref.cast::<HtmlTextAreaElement>();
+            let update = {
+                let textarea = textarea.clone();
+                move || {
+                    if let Some(textarea) = &textarea {
+                        window.set(sync_colors(textarea, &colors_ref, lines));
+                    }
+                }
+            };
+            let callback = Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(move |_, _| update());
+            let observer = ResizeObserver::new(callback.as_ref().unchecked_ref()).ok();
+            if let (Some(observer), Some(textarea)) = (&observer, &textarea) {
+                observer.observe(textarea);
+            }
+            move || {
+                if let Some(observer) = observer {
+                    observer.disconnect();
+                }
+                drop(callback);
+            }
+        });
+    }
+
     let handle_scroll = {
         let textarea_ref = textarea_ref.clone();
+        let colors_ref = colors_ref.clone();
+        let window = window.clone();
         let gutter_ref = gutter_ref.clone();
         Callback::from(move |_: web_sys::Event| {
             if let (Some(textarea), Some(gutter)) =
                 (textarea_ref.cast::<HtmlTextAreaElement>(), gutter_ref.cast::<web_sys::HtmlElement>())
             {
                 gutter.set_scroll_top(textarea.scroll_top());
+                window.set(sync_colors(&textarea, &colors_ref, lines));
             }
         })
     };
@@ -238,7 +349,6 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
         Callback::from(move |_: web_sys::FocusEvent| *escape_armed.borrow_mut() = false)
     };
 
-    let lines = line_count(&props.value);
     let (gutter_before, gutter_marked, gutter_after) = gutter_parts(lines, props.error_line);
     let gutter = match gutter_marked {
         Some(marked) => html! {
@@ -251,6 +361,11 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
             <div class="tp__mappings-editor__gutter" ref={gutter_ref} aria-hidden="true">
                 { gutter }
             </div>
+            <div class="tp__mappings-editor__code">
+            <pre class="tp__mappings-editor__colors" ref={colors_ref} aria-hidden="true">
+                <div style={format!("height:{}px", window.offset)}></div>
+                { for props.value.split('\n').skip(window.first).take(window.lines).map(colored_line) }
+            </pre>
             <textarea
                 class="tp__mappings-editor__textarea"
                 ref={textarea_ref}
@@ -264,6 +379,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
                 onscroll={handle_scroll}
                 onblur={handle_blur}
             />
+            </div>
         </div>
     }
 }
@@ -272,7 +388,26 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
 mod tests {
     use super::{
         byte_offset_for_line_column, byte_offset_for_utf16, gutter_parts, insert_indent, line_count, selection_offset,
+        window_lines, window_start, WINDOW_LINES, WINDOW_STEP,
     };
+
+    #[test]
+    fn the_coloured_window_starts_one_step_above_the_view() {
+        assert_eq!(window_start(0), 0);
+        assert_eq!(window_start(WINDOW_STEP * 2 - 1), 0);
+        assert_eq!(window_start(WINDOW_STEP * 2), WINDOW_STEP);
+        assert_eq!(window_start(1_000), 960);
+    }
+
+    #[test]
+    fn the_coloured_window_reaches_the_end_of_a_tall_view() {
+        assert_eq!(window_lines(0), WINDOW_LINES);
+        for visible in [40, 161, 300, 1_000] {
+            for top in [0, 79, 80, 999] {
+                assert!(window_start(top) + window_lines(visible) > top + visible, "{visible} {top}");
+            }
+        }
+    }
 
     #[test]
     fn line_count_counts_newlines_plus_one() {

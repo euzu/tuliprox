@@ -98,6 +98,8 @@ mod tests {
     }
 }
 
+pub const BLOCK_TYPES_EPG: [BlockType; 1] = [BlockType::EpgSource];
+
 pub const BLOCK_TYPES_TARGET: [BlockType; 1] = [BlockType::Target];
 
 pub const BLOCK_TYPES_OUTPUT: [BlockType; 6] = [
@@ -301,6 +303,11 @@ pub fn SourceEditorSidebar(props: &SourceEditorSidebarProps) -> Html {
                             <CollapsePanel title={translate.t("LABEL.INPUTS")}>
                                 <div class="tp__source-editor__sidebar-bricks-group">
                                     { group(&input_types) }
+                                </div>
+                            </CollapsePanel>
+                            <CollapsePanel title={translate.t("LABEL.EPG")}>
+                                <div class="tp__source-editor__sidebar-bricks-group">
+                                    { group(&BLOCK_TYPES_EPG) }
                                 </div>
                             </CollapsePanel>
                             <CollapsePanel title={translate.t("LABEL.TARGETS")}>

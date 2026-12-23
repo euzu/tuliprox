@@ -9,6 +9,7 @@ use crate::{
     html_if,
     i18n::use_translation,
     model::ExplorerSourceType,
+    utils::is_mobile_viewport,
 };
 use shared::{model::PlaylistEpgRequest, utils::Internable};
 use std::rc::Rc;
@@ -21,6 +22,9 @@ pub struct EpgSourceSelectorProps {
     pub hide_title: bool,
     #[prop_or_default]
     pub source_types: Option<Vec<ExplorerSourceType>>,
+    /// The source on display; its button is marked.
+    #[prop_or_default]
+    pub selected: Option<PlaylistEpgRequest>,
     #[prop_or_default]
     pub on_select: Callback<PlaylistEpgRequest>,
 }
@@ -31,6 +35,7 @@ pub fn EpgSourceSelector(props: &EpgSourceSelectorProps) -> Html {
     let services_ctx = use_service_context();
     let playlist_ctx = use_context::<PlaylistContext>().expect("Playlist context not found");
     let active_source = use_state(|| ExplorerSourceType::Hosted);
+    let expanded = use_state(|| true);
     let url_ref = use_node_ref();
     let source_types = use_memo(props.source_types.clone(), |st| {
         build_source_type_options(
@@ -43,7 +48,14 @@ pub fn EpgSourceSelector(props: &EpgSourceSelectorProps) -> Html {
 
     let handle_source_download = {
         let on_select = props.on_select.clone();
-        Callback::from(move |request: PlaylistEpgRequest| on_select.emit(request))
+        let expanded = expanded.clone();
+        Callback::from(move |request: PlaylistEpgRequest| {
+            // A phone has no room for the picker next to the guide.
+            if is_mobile_viewport() {
+                expanded.set(false);
+            }
+            on_select.emit(request);
+        })
     };
 
     let handle_custom_source = {
@@ -75,6 +87,7 @@ pub fn EpgSourceSelector(props: &EpgSourceSelectorProps) -> Html {
     let render_hosted = {
         let playlist_ctx_clone = playlist_ctx.clone();
         let handle_defined_source = handle_source_download.clone();
+        let selected = props.selected.clone();
         move || {
             html! {
             <>
@@ -86,8 +99,10 @@ pub fn EpgSourceSelector(props: &EpgSourceSelectorProps) -> Html {
                                 .map(Rc::clone)
                                 .map(|target| {
                                     let handle_click = handle_defined_source.clone();
+                                    let active = selected == Some(PlaylistEpgRequest::Target(target.id));
                                     html! {
-                                    <TextButton name={target.name.clone()} title={target.name.clone()} icon={"Download"}
+                                    <TextButton name={target.name.clone()} title={target.name.clone()} icon={"Epg"}
+                                    class={if active { "active" } else { "" }}
                                     onclick={move |_| handle_click.emit(PlaylistEpgRequest::Target(target.id))}/>
                                     }
                             })}
@@ -161,12 +176,33 @@ pub fn EpgSourceSelector(props: &EpgSourceSelectorProps) -> Html {
         }
     };
 
+    let on_state_change = {
+        let expanded = expanded.clone();
+        Callback::from(move |open: bool| expanded.set(open))
+    };
+    let selected_name = match &props.selected {
+        Some(PlaylistEpgRequest::Target(id)) => playlist_ctx
+            .sources
+            .iter()
+            .flat_map(|data| data.iter())
+            .flat_map(|(_, targets)| targets)
+            .find(|target| target.id == *id)
+            .map(|target| target.name.clone()),
+        Some(PlaylistEpgRequest::Input(name)) => Some(name.clone()),
+        Some(PlaylistEpgRequest::Custom(_)) => Some(translate.t("LABEL.CUSTOM")),
+        None => None,
+    };
+    let title = match selected_name {
+        Some(name) => format!("{}: {name}", translate.t("LABEL.SOURCE_PICKER")),
+        None => translate.t("LABEL.SOURCE_PICKER"),
+    };
     let active_source_interned = (*active_source).intern();
     html! {
-      <div class="tp__playlist-source-selector tp__list-list">
+      <div class="tp__playlist-source-selector tp__epg-source-selector tp__list-list">
         <div class="tp__playlist-source-selector__body tp__list-list__body">
-            <CollapsePanel class="tp__playlist-source-selector__source-picker" expanded={true}
-               title={translate.t("LABEL.SOURCE_PICKER")}>
+            <CollapsePanel class="tp__playlist-source-selector__source-picker" expanded={*expanded}
+               on_state_change={on_state_change}
+               title={title}>
                <Card>
                 <div class="tp__playlist-source-selector__source-picker__header">
                     <RadioButtonGroup options={source_types.clone()}

@@ -96,7 +96,8 @@ $port-size: 10px;
   &-label {
     display: block;
     width: 100%;
-    height: 100%;
+    flex: 1 1 0;
+    min-height: 0;
     text-overflow: ellipsis;
     text-align: center;
     pointer-events: none;
@@ -107,6 +108,7 @@ $port-size: 10px;
 
   &-sub-label {
     display: block;
+    flex: none;
     max-width: 100%;
     min-width: 0;
     overflow: hidden;
@@ -253,6 +255,11 @@ $port-size: 10px;
   &-Target {
     border-color: var(--brick-target-border-color);
     background-color: var(--brick-target-background-color);
+  }
+
+  &-EpgSource {
+    border-color: var(--brick-epg-source-border-color);
+    background-color: var(--brick-epg-source-background-color);
   }
 
   &-OutputM3u {
@@ -408,6 +415,10 @@ $port-size: 10px;
                       var(--brick-target-border-color)
       );
     }
+  }
+
+  &-EpgSource {
+    @include brick-handle-output-color(var(--brick-epg-source-background-color), var(--brick-epg-source-border-color));
   }
 
   &-OutputM3u {

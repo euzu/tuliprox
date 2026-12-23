@@ -32,9 +32,15 @@ pub fn EpgConfigView(props: &EpgConfigViewProps) -> Html {
             } else {
                 html! {
                   for entry in sources.iter() {
-                    <Card key={entry.url.clone()} class="tp__config-view__card">
+                    <Card key={entry.link_name().unwrap_or(&entry.url).to_string()} class="tp__config-view__card">
                         <h1>{translate.t("LABEL.SOURCE")}</h1>
-                        { config_field!(entry, translate.t("LABEL.URL"), url) }
+                        if let Some(name) = entry.link_name() {
+                            { config_field_child!(translate.t("LABEL.EPG_SOURCE"), "EPG_SOURCE.SOURCE", {
+                                html! { <span class="tp__form-field__value">{name.to_string()}</span> }
+                            })}
+                        } else {
+                            { config_field!(entry, translate.t("LABEL.URL"), url) }
+                        }
                         { config_field!(entry, translate.t("LABEL.PRIORITY"), priority) }
                         { config_field_bool!(entry, translate.t("LABEL.LOGO_OVERRIDE"), logo_override) }
                     </Card>

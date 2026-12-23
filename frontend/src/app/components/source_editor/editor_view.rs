@@ -1,15 +1,16 @@
 use crate::{
     app::{
         components::{
-            auto_unlink_target_outputs, block_plugin_id, block_warning_key,
+            add_link, auto_unlink_target_outputs, block_plugin_id, block_warning_key,
             bouquet_editor::TargetBouquetView,
-            can_connect, plugin_block_label, plugin_issue_text, plugin_ref_issue,
+            can_connect, epg_source_name, plugin_block_label, plugin_issue_text, plugin_ref_issue, remove_link,
+            rename_link,
             source_editor::layout::{layout, plugin_tile_origin},
-            target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block, BlockId, BlockInstance,
-            BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PluginTileKind, PluginTileView,
-            PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar, SubsonicApiHint, TargetMediaKind,
-            TextButton, BLOCK_HEADER_HEIGHT, BLOCK_HEIGHT, BLOCK_PORT_HEIGHT, BLOCK_WIDTH, TOAST_IPTV_AUTO_UNLINKED,
-            TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
+            sync_epg_connections, target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block,
+            BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PluginTileKind,
+            PluginTileView, PortStatus, SourceEditorContext, SourceEditorForm, SourceEditorSidebar, SubsonicApiHint,
+            TargetMediaKind, TextButton, BLOCK_HEADER_HEIGHT, BLOCK_HEIGHT, BLOCK_PORT_HEIGHT, BLOCK_WIDTH,
+            TOAST_IPTV_AUTO_UNLINKED, TOAST_MULTIPLE_SUBSONIC_AUTO_UNLINKED, TOAST_SUBSONIC_AUTO_UNLINKED,
         },
         ConfigContext, PlaylistContext,
     },
@@ -22,9 +23,9 @@ use gloo_timers::callback::Timeout;
 use shared::{
     model::{
         permission::Permission, ConfigInputDto, ConfigInputStagedDto, ConfigSourceDto, ConfigTargetDto,
-        HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto, OutputMediaViolation, PluginSlotDto,
-        PluginTargetOutputDto, SourcesConfigDto, StrmTargetOutputDto, SubsonicTargetOutputDto, TargetOutputDto,
-        XtreamTargetOutputDto,
+        HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto, NamedEpgSourceDto, OutputMediaViolation,
+        PluginSlotDto, PluginTargetOutputDto, SourcesConfigDto, StrmTargetOutputDto, SubsonicTargetOutputDto,
+        TargetOutputDto, XtreamTargetOutputDto,
     },
     utils::BATCH_SCHEME_PREFIX,
 };
@@ -273,6 +274,10 @@ fn duplicate_selection_in_graph(editor_state: &mut EditorState) -> (bool, Vec<Au
         })
         .collect();
 
+    let mut epg_source_names: HashSet<String> =
+        editor_state.blocks.iter().filter_map(epg_source_name).map(ToString::to_string).collect();
+    let mut epg_source_rename: Vec<(String, String)> = Vec::new();
+
     let mut old_to_new: HashMap<BlockId, BlockId> = HashMap::new();
     let mut input_rename: HashMap<String, String> = HashMap::new();
     let mut new_blocks: Vec<Block> = Vec::with_capacity(selected.len());
@@ -312,6 +317,16 @@ fn duplicate_selection_in_graph(editor_state: &mut EditorState) -> (bool, Vec<Au
                 BlockInstance::Target(Rc::new(cloned))
             }
             BlockInstance::Output(dto) => BlockInstance::Output(Rc::new(dto.as_ref().clone())),
+            BlockInstance::EpgSource(dto) => {
+                let mut cloned = dto.as_ref().clone();
+                let new_name = unique_copy_name(&cloned.name, &epg_source_names);
+                if !new_name.is_empty() {
+                    epg_source_names.insert(new_name.clone());
+                    epg_source_rename.push((cloned.name.trim().to_string(), new_name.clone()));
+                    cloned.name = new_name;
+                }
+                BlockInstance::EpgSource(Rc::new(cloned))
+            }
         };
 
         new_blocks.push(Block { id: new_id, block_type, position, instance });
@@ -344,6 +359,13 @@ fn duplicate_selection_in_graph(editor_state: &mut EditorState) -> (bool, Vec<Au
         }
     }
 
+    // The same for an input that is cloned together with its EPG source.
+    for block in &mut new_blocks {
+        for (old_name, new_name) in &epg_source_rename {
+            rename_link(block, old_name, new_name);
+        }
+    }
+
     // Duplicate connections fully contained in the selection.
     let cloned_connections: Vec<Connection> = editor_state
         .connections
@@ -358,6 +380,7 @@ fn duplicate_selection_in_graph(editor_state: &mut EditorState) -> (bool, Vec<Au
     let new_ids: HashSet<BlockId> = new_blocks.iter().map(|b| b.id).collect();
     editor_state.blocks.extend(new_blocks);
     editor_state.connections.extend(cloned_connections);
+    sync_epg_connections(&editor_state.blocks, &mut editor_state.connections);
     editor_state.selection.selected_blocks = new_ids;
     editor_state.block_elements.clear();
     editor_state.connection_elements.clear();
@@ -380,8 +403,11 @@ fn targets_fed_by(state: &EditorState, input_id: BlockId) -> Vec<BlockId> {
 /// without re-evaluating any target. Returns whether a block
 /// was deleted.
 fn delete_block_no_unlink(state: &mut EditorState, block_id: BlockId) -> bool {
-    if state.get_block(block_id).is_none() {
-        return false;
+    let Some(block) = state.get_block(block_id) else { return false };
+    if let Some(name) = epg_source_name(block).map(ToString::to_string) {
+        for block in &mut state.blocks {
+            remove_link(block, &name);
+        }
     }
     state.blocks.retain(|block| block.id != block_id);
     state.connections.retain(|connection| connection.from != block_id && connection.to != block_id);
@@ -464,6 +490,11 @@ fn remove_connection_from_graph(
         }
         _ => Vec::new(),
     };
+    if let Some(name) = state.get_block(from).and_then(epg_source_name).map(ToString::to_string) {
+        if let Some(input) = state.get_block_mut(to) {
+            remove_link(input, &name);
+        }
+    }
     let before_connections = state.connections.len();
     state.connections.retain(|connection| !(connection.from == from && connection.to == to));
     let changed = before_connections != state.connections.len();
@@ -480,6 +511,14 @@ fn apply_block_instance(
     instance: BlockInstance,
 ) -> Vec<AutoUnlinkedOutput> {
     let is_input = matches!(instance, BlockInstance::Input(_));
+    if let BlockInstance::EpgSource(source) = &instance {
+        let old_name = state.get_block(block_id).and_then(epg_source_name).map(ToString::to_string);
+        if let Some(old_name) = old_name.filter(|name| *name != source.name) {
+            for block in &mut state.blocks {
+                rename_link(block, &old_name, &source.name);
+            }
+        }
+    }
     if let Some(block) = state.get_block_mut(block_id) {
         block.instance = match instance {
             BlockInstance::Input(input_cfg) => {
@@ -490,6 +529,7 @@ fn apply_block_instance(
             other => other,
         };
     }
+    sync_epg_connections(&state.blocks, &mut state.connections);
     if !is_input {
         return Vec::new();
     }
@@ -694,6 +734,7 @@ fn create_instance(spec: &BlockSpec) -> BlockInstance {
             input.plugin = spec.plugin.as_deref().map(Arc::from);
             BlockInstance::Input(Rc::new(input))
         }
+        BlockType::EpgSource => BlockInstance::EpgSource(Rc::new(NamedEpgSourceDto::default())),
         BlockType::Target => {
             let dto = ConfigTargetDto { name: String::new(), ..ConfigTargetDto::default() };
             BlockInstance::Target(Rc::new(dto))
@@ -967,6 +1008,16 @@ fn editor_state_to_sources_config(base_sources: &SourcesConfigDto, editor_state:
     }
     sources_config.provider = if all_providers.is_empty() { None } else { Some(all_providers) };
 
+    let epg_sources: Vec<NamedEpgSourceDto> = editor_state
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.instance {
+            BlockInstance::EpgSource(source) => Some(source.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    sources_config.epg_sources = (!epg_sources.is_empty()).then_some(epg_sources);
+
     sources_config.inputs = gen_inputs;
     sources_config.sources = gen_sources;
     sources_config
@@ -1176,6 +1227,13 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                                 ));
                             }
                         }
+
+                        for source in app_config.iter().flat_map(|cfg| cfg.sources.epg_sources.iter().flatten()) {
+                            let instance = BlockInstance::EpgSource(Rc::new(source.clone()));
+                            gen_blocks.push(create_block(current_id, BlockType::EpgSource, instance));
+                            current_id += 1;
+                        }
+                        sync_epg_connections(&gen_blocks, &mut gen_connections);
 
                         // Rebuild staged provider links from config (staged input -> provider input).
                         let input_name_to_id: HashMap<String, BlockId> = gen_blocks
@@ -1697,7 +1755,14 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                             }
                         };
                         if let Some(con) = connection {
-                            editor_state_ref.borrow_mut().connections.push(con);
+                            let mut editor_state = editor_state_ref.borrow_mut();
+                            if let Some(name) = epg_source_name(&from_block) {
+                                if let Some(input) = editor_state.get_block_mut(to_id) {
+                                    add_link(input, name);
+                                }
+                            }
+                            editor_state.connections.push(con);
+                            drop(editor_state);
                             changed = true;
                             maybe_subsonic_hint.emit(from_block.block_type);
                             maybe_subsonic_hint.emit(to_block.block_type);
@@ -2353,7 +2418,45 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         })
     };
 
+    let add_epg_source = {
+        let editor_state_ref = editor_state_ref.clone();
+        let edit_mode = edit_mode.clone();
+        let force_update = force_update.clone();
+        let emit_sources_change = emit_sources_change.clone();
+        Callback::from(move |source: NamedEpgSourceDto| {
+            if !can_write_sources {
+                return;
+            }
+            let mut editor_state = editor_state_ref.borrow_mut();
+            // In the column of the edited input, below every other block, so it covers none.
+            let bottom = editor_state.blocks.iter().map(|block| block.position.1).fold(0.0, f32::max);
+            let column = match &*edit_mode {
+                EditMode::Active(block) => block.position.0,
+                EditMode::Inactive => 0.0,
+            };
+            let position = (column, bottom + BLOCK_HEIGHT + CLONE_OFFSET);
+            let id = editor_state.next_id;
+            editor_state.next_id += 1;
+            let instance = BlockInstance::EpgSource(Rc::new(source));
+            editor_state.blocks.push(Block { id, block_type: BlockType::EpgSource, position, instance });
+            drop(editor_state);
+            force_update.set(*force_update + 1);
+            emit_sources_change.emit(());
+        })
+    };
+    let other_epg_sources = {
+        let edited_id = match &*edit_mode {
+            EditMode::Active(block) => Some(block.id),
+            EditMode::Inactive => None,
+        };
+        let editor_state = editor_state_ref.borrow();
+        let others = editor_state.blocks.iter().filter(|block| Some(block.id) != edited_id);
+        Rc::new(others.filter_map(epg_source_name).map(ToString::to_string).collect::<Vec<_>>())
+    };
+
     let editor_context = SourceEditorContext {
+        other_epg_sources,
+        add_epg_source,
         on_form_change: form_changed,
         open_target_bouquet,
         bouquet_revision: *bouquet_revision,
@@ -3261,5 +3364,75 @@ mod tests {
         assert_eq!(unlinked, Vec::<AutoUnlinkedOutput>::new());
         assert_eq!(state.connections.len(), 3);
         assert!(state.connections.contains(&Connection { from: 4, to: 5 }));
+    }
+
+    /// An EPG source (1) linked by two inputs (2 and 3).
+    fn epg_scene() -> EditorState {
+        let mut state = EditorState::default();
+        let source =
+            NamedEpgSourceDto { name: "guide".into(), url: "http://a.invalid/x.xml".into(), ..Default::default() };
+        state.blocks.push(create_block(1, BlockType::EpgSource, BlockInstance::EpgSource(Rc::new(source))));
+        for (id, name) in [(2, "one"), (3, "two")] {
+            let mut input = ConfigInputDto::new_with_type(InputType::Xtream);
+            input.name = name.into();
+            let mut block = create_block(id, BlockType::InputXtream, BlockInstance::Input(Rc::new(input)));
+            add_link(&mut block, "guide");
+            state.blocks.push(block);
+        }
+        sync_epg_connections(&state.blocks, &mut state.connections);
+        state.next_id = 4;
+        state
+    }
+
+    /// The linked names per input as they are saved.
+    fn saved_links(state: &EditorState) -> Vec<Vec<String>> {
+        editor_state_to_sources_config(&SourcesConfigDto::default(), state)
+            .inputs
+            .iter()
+            .map(|input| {
+                let sources = input.epg.iter().flat_map(|epg| epg.sources.iter().flatten());
+                sources.filter_map(|source| source.link_name().map(ToString::to_string)).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn renaming_an_epg_source_renames_its_links() {
+        let mut state = epg_scene();
+        let renamed =
+            NamedEpgSourceDto { name: "main".into(), url: "http://a.invalid/x.xml".into(), ..Default::default() };
+        apply_block_instance(&mut state, 1, BlockInstance::EpgSource(Rc::new(renamed.clone())));
+        assert_eq!(saved_links(&state), [["main"], ["main"]]);
+        assert_eq!(state.connections.len(), 2);
+        let saved = editor_state_to_sources_config(&SourcesConfigDto::default(), &state);
+        assert_eq!(saved.epg_sources, Some(vec![renamed]));
+    }
+
+    #[test]
+    fn deleting_a_connection_or_an_epg_source_removes_the_links() {
+        let mut state = epg_scene();
+        remove_connection_from_graph(&mut state, 1, 2);
+        assert_eq!(saved_links(&state), [Vec::<String>::new(), vec!["guide".to_string()]]);
+
+        remove_block_from_graph(&mut state, 1);
+        assert_eq!(saved_links(&state), [Vec::<String>::new(), Vec::new()]);
+        assert_eq!(state.connections, Vec::<Connection>::new());
+        assert_eq!(editor_state_to_sources_config(&SourcesConfigDto::default(), &state).epg_sources, None);
+    }
+
+    #[test]
+    fn a_copied_input_follows_its_copied_epg_source() {
+        let mut state = epg_scene();
+        state.selection.selected_blocks = HashSet::from([1, 2]);
+        assert!(duplicate_selection_in_graph(&mut state).0);
+        assert_eq!(saved_links(&state), [["guide"], ["guide"], ["guide_copy"]]);
+        assert_eq!(state.connections.len(), 3);
+
+        // Alone, the copy keeps the source of the original.
+        let mut state = epg_scene();
+        state.selection.selected_blocks = HashSet::from([2]);
+        assert!(duplicate_selection_in_graph(&mut state).0);
+        assert_eq!(saved_links(&state), [["guide"], ["guide"], ["guide"]]);
+        assert_eq!(state.connections.len(), 3);
     }
 }

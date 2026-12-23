@@ -1,10 +1,65 @@
 use super::{
     ics::{strip_prefix_ignore_ascii_case, validate_ics_config, validate_ics_url_scheme},
-    EpgConfigDto, EpgSourceDto, EpgSourceTypeDto, IcsEpgSourceConfigDto, AUTO_URL,
+    EpgConfigDto, EpgSourceDto, EpgSourceTypeDto, IcsEpgSourceConfigDto, NamedEpgSourceDto, AUTO_URL,
 };
 use crate::{error::TuliproxError, utils::parse_duration_seconds};
 
+impl NamedEpgSourceDto {
+    /// Checks the settings and trims the name. `auto` needs the account of an input, so it is refused here.
+    pub(in crate::model::config) fn prepare(&mut self) -> Result<(), TuliproxError> {
+        self.name = self.name.trim().to_string();
+        if self.name.is_empty() {
+            return Err(TuliproxError::ConfigEpg("An entry in epg_sources has no name".to_string()));
+        }
+        let refused = |reason: &str| TuliproxError::ConfigEpg(format!("EPG source '{}': {reason}", self.name));
+        if self.url.trim().eq_ignore_ascii_case(AUTO_URL) {
+            return Err(refused("url: auto is only possible in the epg block of an input"));
+        }
+        self.settings().prepare().map_err(|err| refused(&err.to_string()))
+    }
+
+    fn settings(&self) -> EpgSourceDto {
+        EpgSourceDto {
+            source_type: self.source_type,
+            url: self.url.clone(),
+            channel_id: self.channel_id.clone(),
+            channel_title: self.channel_title.clone(),
+            match_names: self.match_names.clone(),
+            ics: self.ics.clone(),
+            cache_duration: self.cache_duration.clone(),
+            t_name: Some(self.name.clone()),
+            ..EpgSourceDto::default()
+        }
+    }
+}
+
 impl EpgSourceDto {
+    /// The name of the linked `epg_sources` entry, `None` for a source with its own settings.
+    pub fn link_name(&self) -> Option<&str> { self.source.as_deref().map(str::trim).filter(|name| !name.is_empty()) }
+
+    /// The settings of the linked source with the priority and logo choice of this link, `None` when this is no link.
+    pub(in crate::model::config) fn resolve_link(
+        &self,
+        named: &[NamedEpgSourceDto],
+    ) -> Result<Option<Self>, TuliproxError> {
+        let Some(name) = self.link_name() else { return Ok(None) };
+        let own_settings = Self {
+            source: self.source.clone(),
+            priority: self.priority,
+            logo_override: self.logo_override,
+            ..Self::default()
+        };
+        if *self != own_settings {
+            return Err(TuliproxError::ConfigEpg(format!(
+                "The link to EPG source '{name}' can only set priority and logo_override"
+            )));
+        }
+        let Some(found) = named.iter().find(|source| source.name.trim() == name) else {
+            return Err(TuliproxError::ConfigEpg(format!("EPG source '{name}' is not defined in epg_sources")));
+        };
+        Ok(Some(Self { priority: self.priority, logo_override: self.logo_override, ..found.settings() }))
+    }
+
     /// The cache duration in seconds, `None` when it is not set.
     pub(in crate::model::config) fn parse_cache_duration(&self) -> Result<Option<u64>, TuliproxError> {
         let Some(duration) = self.cache_duration.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
@@ -89,17 +144,31 @@ impl EpgSourceDto {
 impl EpgConfigDto {
     /// Prepares the EPG configuration by resolving all source URLs into `t_sources`.
     ///
+    /// - `named` are the `epg_sources` that a source can link.
     /// - `create_auto_url` derives an XMLTV URL from the parent input when XMLTV `url` is `auto`.
     /// - `include_computed` skips resolution when serialisation round-trips do not need computed URLs.
-    pub fn prepare<F>(&mut self, create_auto_url: F, include_computed: bool) -> Result<(), TuliproxError>
+    pub fn prepare<F>(
+        &mut self,
+        named: &[NamedEpgSourceDto],
+        create_auto_url: F,
+        include_computed: bool,
+    ) -> Result<(), TuliproxError>
     where
         F: Fn() -> Result<String, String>,
     {
         if include_computed {
+            self.t_declared = Vec::new();
             self.t_sources = Vec::new();
             if let Some(epg_sources) = self.sources.as_mut() {
-                for epg_source in epg_sources.iter_mut() {
-                    epg_source.prepare()?;
+                for declared in epg_sources.iter_mut() {
+                    let epg_source = if let Some(mut linked) = declared.resolve_link(named)? {
+                        linked.prepare()?;
+                        linked
+                    } else {
+                        declared.prepare()?;
+                        declared.clone()
+                    };
+                    self.t_declared.push(epg_source.clone());
                     if !epg_source.is_valid() {
                         continue;
                     }
@@ -109,14 +178,12 @@ impl EpgConfigDto {
                     {
                         match create_auto_url() {
                             Ok(provider_url) => {
-                                let mut resolved = epg_source.clone();
-                                resolved.url = provider_url;
-                                self.t_sources.push(resolved);
+                                self.t_sources.push(EpgSourceDto { url: provider_url, ..epg_source });
                             }
                             Err(err) => return Err(TuliproxError::ConfigEpg(err.clone())),
                         }
                     } else {
-                        self.t_sources.push(epg_source.clone());
+                        self.t_sources.push(epg_source);
                     }
                 }
             }

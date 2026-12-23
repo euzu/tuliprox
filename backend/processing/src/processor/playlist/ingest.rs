@@ -128,6 +128,24 @@ impl Drop for EpgArtifact {
     }
 }
 
+/// What a run that only refreshes guides downloads: the named EPG sources, or every source with `None`.
+///
+/// A selected source is downloaded even while its cache is valid. The others keep their stored file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EpgRefresh {
+    pub sources: Option<Vec<String>>,
+}
+
+impl EpgRefresh {
+    /// Whether a source with this name in `epg_sources` is downloaded; `None` is a source without a name.
+    #[must_use]
+    pub fn selects(&self, name: Option<&str>) -> bool {
+        self.sources
+            .as_ref()
+            .is_none_or(|selected| name.is_some_and(|name| selected.iter().any(|candidate| candidate == name)))
+    }
+}
+
 /// The EPG downloads of one run, keyed like [`RecentEpgDownloads`]. A run always reuses its own.
 pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, Arc<EpgArtifact>>>>;
 
@@ -219,6 +237,8 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
     pub provider_manager: Option<Arc<ActiveProviderManager>>,
     pub metadata_manager: Option<Arc<M>>,
     pub pre_processed_inputs: Option<Arc<HashSet<Arc<str>>>>,
+    /// Set when the run exists to refresh guides, see [`EpgRefresh`].
+    pub epg_refresh: Option<Arc<EpgRefresh>>,
     pub stalker_refresh_mode: StalkerRefreshMode,
     /// Resumable Stalker work that must remain `Pending` at input level.
     pub partial_refresh: Arc<std::sync::atomic::AtomicBool>,
@@ -292,6 +312,7 @@ impl PlaylistProcessingContext<shared::model::NoopSink> {
             provider_manager: None,
             metadata_manager: None,
             pre_processed_inputs: None,
+            epg_refresh: None,
             stalker_refresh_mode: StalkerRefreshMode::Complete,
             partial_refresh: Arc::default(),
             had_quality_rejections: Arc::default(),

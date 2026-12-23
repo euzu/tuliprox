@@ -239,6 +239,7 @@ fn processing_context_with_events<E: EventSink>(storage_dir: &Path, events: E) -
         provider_manager: None,
         metadata_manager: None,
         pre_processed_inputs: None,
+        epg_refresh: None,
         input_refresh: None,
         library_update_mode: LibraryUpdateMode::ExistingCatalog,
         stalker_refresh_mode: StalkerRefreshMode::Complete,
@@ -2119,6 +2120,7 @@ async fn maintenance_input_skips_epg_download_and_keeps_existing_file() {
     let mut ctx = processing_context(temp.path());
     let mut input = (*test_input(&server.base_url, quality_95(), 0, &[])).clone();
     let epg_source = EpgSource {
+        name: None,
         source_type: EpgSourceType::Xmltv,
         url: format!("{}/xmltv.php", server.base_url),
         priority: 0,

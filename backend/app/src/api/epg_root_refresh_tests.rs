@@ -180,7 +180,7 @@ impl Fixture {
             Persistence::Yaml => {
                 let doc = SourcesConfigDto { inputs: vec![dto.clone()], ..Default::default() };
                 tokio::fs::write(&path, serde_saphyr::to_string(&doc).unwrap()).await.unwrap();
-                dto.prepare_epg(true).unwrap();
+                dto.prepare_epg(true, &[]).unwrap();
             }
             Persistence::Csv => {
                 let base = &server.base;
@@ -495,7 +495,7 @@ async fn root_rotation_isolated_between_inputs_of_same_provider() {
             doc.inputs.push(peer.clone());
             tokio::fs::write(&fixture.path, serde_saphyr::to_string(&doc).unwrap()).await.unwrap();
         }
-        peer.prepare_epg(true).unwrap();
+        peer.prepare_epg(true, &[]).unwrap();
         let mut peer = ConfigInput::from(&peer);
         peer.prepare(&[]).unwrap();
         let peer = Arc::new(peer);

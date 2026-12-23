@@ -133,8 +133,8 @@ and the `library`/`music_library` inputs.
 
 ### Metadata, EPG, and stream intelligence
 
-- **Multi-source EPG** - prioritized sources, automatic provider EPG URLs, and ICS/iCalendar converted
-  to XMLTV programmes.
+- **Multi-source EPG** - prioritized sources, named sources shared by several inputs, automatic provider
+  EPG URLs, ICS/iCalendar converted to XMLTV programmes, and schedules that refresh only the guides.
 - **Smart EPG matching** - fuzzy matching between playlist and EPG channels, with normalization,
   optional clearing of invalid IDs, logo overrides, authenticated image proxying, and an in-memory cache.
 - **XMLTV timeshift and sync** - configurable guide timeshift with timezone and DST support, async
