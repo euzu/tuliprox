@@ -237,7 +237,8 @@ impl ConfigInput {
             epg: Some(EpgConfigDto { sources: Some(sources.clone()), ..Default::default() }),
             ..Default::default()
         };
-        input.prepare_epg(true)?;
+        // The declared sources hold no links any more, see `EpgConfigDto::t_declared`.
+        input.prepare_epg(true, &[])?;
         if let (Some(epg), Some(prepared)) = (self.epg.as_mut(), input.epg) {
             epg.sources = prepared.t_sources.iter().map(crate::model::EpgSource::from).collect();
         }

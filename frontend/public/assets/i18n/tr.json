@@ -492,7 +492,18 @@
       "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa girişin önbellek süresi geçerlidir, 0 her güncellemede indirir, ancak aynı kaynağın son iki dakika içinde tamamlanan indirmesi yeniden kullanılır.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
+      "SOURCE": "Tuvaldeki adlandırılmış bir EPG kaynağı veya yalnızca bu giriş için bir URL. Öncelik ve logo değiştirme girişte kalır.",
       "URL": "The URL of the XMLTV EPG file."
+    },
+    "NAMED_EPG_SOURCE": {
+      "NAME": "Bu EPG kaynağının benzersiz adı. Girişler bu ada başvurur ve EPG durumu onu gösterir.",
+      "TYPE": "Kanalları ve programları olan rehber için XMLTV, tek kanala dönüşen takvim için ICS.",
+      "URL": "Rehberin URL'si veya yerel yolu. Bağlı tüm girişler tek bir indirmeyi paylaşır.",
+      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir.",
+      "CHANNEL_ID": "Takvimden oluşturulan kanalın kimliği. Listedeki kanallar EPG kimlikleriyle buna başvurur.",
+      "CHANNEL_TITLE": "Takvim kanalının görünen adı. Boşsa kanal kimliği kullanılır.",
+      "MATCH_NAMES": "Akıllı eşleştirmenin takvim kanalını bulacağı diğer adlar.",
+      "TIMEZONE": "Saat dilimi belirtmeyen etkinlikler için saat dilimi, örneğin Europe/Berlin."
     },
     "FFPROBE": "FFprobe controls how stream analysis is performed.\n\nTurns technical stream analysis on or off and configures timeouts and probe depths. \nExample:\n```\nffprobe:\n  enabled: true\n  timeout: 60\n  analyze_duration: 10s\n  probe_size: 10MB\n```",
     "FFPROBE_CONFIG": {
@@ -1554,6 +1565,11 @@
     "EPG_SMART_MATCH": "EPG Smart Match",
     "EPG_SOURCES": "EPG Sources",
     "EPG_SOURCE_URL": "EPG Source URL",
+    "EPG_SOURCE": "EPG kaynağı",
+    "EPG_SOURCE_OWN_URL": "Kendi URL'si",
+    "EPG_SOURCE_SHARE": "Birden çok girişte kullan",
+    "EPG_CHANNEL_TITLE": "Kanal başlığı",
+    "EPG_MATCH_NAMES": "Diğer adlar",
     "EPG_TIMESHIFT": "Epg Timeshift",
     "EPISODE_PATTERN": "Episode Pattern",
     "EXAMPLES": "Examples",
@@ -3878,7 +3894,12 @@
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "Müzik parolası oluşturulamadı. Tarayıcının güvenli rastgele üreteci kullanılamıyor; parolayı el ile yazın.",
     "TV_CHANNEL_RESTARTED": "TV kanalı yeniden başlatma istendi",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "TV kanalı kaydedildi ancak güncellenen yapılandırma yeniden yüklenemedi. Yeniden düzenlemeden önce en son sürümü yüklemek için tekrar deneyin.",
-    "RADIO_STATION_REQUIRED": "Uygulamadan önce en az bir radyo istasyonu ekleyin."
+    "RADIO_STATION_REQUIRED": "Uygulamadan önce en az bir radyo istasyonu ekleyin.",
+    "EPG_SOURCE_NAME_REQUIRED": "EPG kaynağı için bir ad girin.",
+    "EPG_SOURCE_NAME_TAKEN": "Bu ad başka bir EPG kaynağı tarafından kullanılıyor.",
+    "EPG_SOURCE_URL_REQUIRED": "EPG kaynağının URL'sini girin.",
+    "EPG_SOURCE_AUTO_REFUSED": "`auto` tek bir girişe aittir. O girişin EPG listesinde ayarlayın.",
+    "EPG_SOURCE_CHANNEL_ID_REQUIRED": "Takvim kaynağı için kanal kimliği gerekir."
   },
   "SETUP": {
     "DESC": {
@@ -3958,6 +3979,7 @@
     "BRICK_InputPlugin": "Eklenti",
     "BRICK_InputXtream": "Xtream",
     "BRICK_InputStalker": "Stalker",
+    "BRICK_EpgSource": "EPG",
     "BRICK_OutputHdHomeRun": "HDHR",
     "BRICK_OutputM3u": "M3u",
     "BRICK_OutputPlugin": "Eklenti",

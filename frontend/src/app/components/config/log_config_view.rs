@@ -455,7 +455,13 @@ mod browser_tests {
         let config = ConfigDto { log: Some(log), ..Default::default() };
         AppConfigDto {
             config,
-            sources: SourcesConfigDto { templates: None, provider: None, inputs: vec![], sources: vec![] },
+            sources: SourcesConfigDto {
+                templates: None,
+                provider: None,
+                epg_sources: None,
+                inputs: vec![],
+                sources: vec![],
+            },
             mappings: None,
             templates: None,
             api_proxy: None,

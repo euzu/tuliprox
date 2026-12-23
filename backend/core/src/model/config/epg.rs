@@ -33,6 +33,8 @@ impl From<EpgSourceType> for EpgSourceTypeDto {
 
 #[derive(Debug, Clone)]
 pub struct EpgSource {
+    /// Name in `epg_sources`, `None` for a source defined in the input.
+    pub name: Option<Arc<str>>,
     pub source_type: EpgSourceType,
     pub url: String,
     pub priority: i16,
@@ -49,6 +51,7 @@ macros::from_impl!(EpgSource);
 impl From<&EpgSourceDto> for EpgSource {
     fn from(dto: &EpgSourceDto) -> Self {
         Self {
+            name: dto.t_name.as_deref().map(Internable::intern),
             source_type: EpgSourceType::from(dto.source_type),
             url: dto.url.clone(),
             priority: dto.priority,
@@ -144,7 +147,7 @@ pub struct IcsDummyPolicy {
 #[derive(Debug, Clone)]
 pub struct EpgConfig {
     pub sources: Vec<EpgSource>,
-    /// Original declarations, retained separately from resolved and deduplicated runtime sources.
+    /// Declared sources with links resolved, retained separately from resolved and deduplicated runtime sources.
     pub configured_sources: Option<Vec<EpgSourceDto>>,
     pub smart_match: Option<EpgSmartMatchConfig>,
 }
@@ -154,7 +157,7 @@ impl From<&EpgConfigDto> for EpgConfig {
     fn from(dto: &EpgConfigDto) -> Self {
         Self {
             sources: dto.t_sources.iter().map(EpgSource::from).collect(),
-            configured_sources: dto.sources.clone(),
+            configured_sources: dto.sources.is_some().then(|| dto.t_declared.clone()),
             smart_match: dto.smart_match.as_ref().map(EpgSmartMatchConfig::from),
         }
     }
@@ -164,6 +167,47 @@ impl From<&EpgConfigDto> for EpgConfig {
 mod tests {
     use super::*;
     use shared::model::{EpgSourceTypeDto, IcsEpgSourceConfigDto};
+
+    #[test]
+    fn refreshing_auto_keeps_a_linked_source() {
+        let named = [shared::model::NamedEpgSourceDto {
+            name: "guide".into(),
+            url: "https://example.invalid/guide.xml".into(),
+            cache_duration: Some("12h".into()),
+            ..Default::default()
+        }];
+        let mut input = shared::model::ConfigInputDto {
+            url: "https://old.example.invalid".into(),
+            username: Some("old".into()),
+            password: Some("secret".into()),
+            epg: Some(EpgConfigDto {
+                sources: Some(vec![
+                    EpgSourceDto {
+                        source: Some("guide".into()),
+                        priority: 3,
+                        logo_override: true,
+                        ..Default::default()
+                    },
+                    EpgSourceDto { url: "auto".into(), ..Default::default() },
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        input.prepare_epg(true, &named).unwrap();
+        let mut runtime = crate::model::ConfigInput::from(&input);
+        runtime.username = Some("new".into());
+        runtime.refresh_auto_epg_sources().unwrap();
+
+        let sources = &runtime.epg.as_ref().unwrap().sources;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].url, "https://example.invalid/guide.xml");
+        assert_eq!(sources[0].name.as_deref(), Some("guide"));
+        assert_eq!((sources[0].priority, sources[0].logo_override), (3, true));
+        assert_eq!(sources[0].cache_duration_seconds, Some(12 * 3600));
+        assert_eq!(sources[1].name, None);
+        assert!(sources[1].url.contains("username=new"), "{}", sources[1].url);
+    }
 
     #[test]
     fn runtime_epg_conversion_preserves_configured_source_origin() {
@@ -193,7 +237,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        input.prepare_epg(true).unwrap();
+        input.prepare_epg(true, &[]).unwrap();
         let dto = input.epg.as_ref().unwrap();
         assert_eq!(dto.t_sources.len(), 2);
         let runtime = EpgConfig::from(dto);

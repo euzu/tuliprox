@@ -255,6 +255,11 @@ $port-size: 10px;
     background-color: var(--brick-target-background-color);
   }
 
+  &-EpgSource {
+    border-color: var(--brick-epg-source-border-color);
+    background-color: var(--brick-epg-source-background-color);
+  }
+
   &-OutputM3u {
     border-color: var(--brick-output-m3u-border-color);
     background-color: var(--brick-output-m3u-background-color);
@@ -408,6 +413,10 @@ $port-size: 10px;
                       var(--brick-target-border-color)
       );
     }
+  }
+
+  &-EpgSource {
+    @include brick-handle-output-color(var(--brick-epg-source-background-color), var(--brick-epg-source-border-color));
   }
 
   &-OutputM3u {

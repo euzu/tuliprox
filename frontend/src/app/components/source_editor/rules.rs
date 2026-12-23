@@ -1,7 +1,7 @@
-use crate::app::components::{target_input_types, Block, BlockType, Connection};
+use crate::app::components::{epg_source_name, target_input_types, Block, BlockType, Connection};
 
 /// Determines whether two blocks can be connected based on explicit editor rules.
-/// Allowed: Provider Input -> Target, Staged Input -> Provider Input, Target -> Output.
+/// Allowed: Provider Input -> Target, Staged Input -> Provider Input, EPG Source -> Input, Target -> Output.
 /// Target can have multiple Inputs.
 /// Output can only have one Target.
 /// Target can connect to:
@@ -18,6 +18,13 @@ pub fn can_connect(from_block: &Block, to_block: &Block, connections: &[Connecti
     // Prevent self-connection
     if from_block.id == to_block.id {
         return false;
+    }
+
+    // An EPG source needs a name before an input can link it.
+    if from_block.block_type == BlockType::EpgSource {
+        return to_block.block_type.accepts_epg_source()
+            && epg_source_name(from_block).is_some()
+            && !connections.iter().any(|c| c.from == from_block.id && c.to == to_block.id);
     }
 
     // Identify block categories
@@ -37,7 +44,10 @@ pub fn can_connect(from_block: &Block, to_block: &Block, connections: &[Connecti
     // A provider input can have only one staged overlay connection.
     if from_is_staged && to_is_child_input {
         let stage_has_provider = connections.iter().any(|c| c.from == from_block.id);
-        let provider_has_stage = connections.iter().any(|c| c.to == to_block.id);
+        let provider_has_stage = connections.iter().any(|c| {
+            c.to == to_block.id
+                && blocks.iter().any(|b| b.id == c.from && matches!(b.block_type, BlockType::InputStaged))
+        });
         if stage_has_provider || provider_has_stage {
             return false;
         }
@@ -142,6 +152,35 @@ mod tests {
         let provider = block(2, BlockType::InputXtream);
 
         assert!(can_connect(&staged, &provider, &[], &[staged.clone(), provider.clone()]));
+    }
+
+    #[test]
+    fn an_epg_source_connects_once_and_does_not_block_a_staged_input() {
+        let named = |id: u16, name: &str| Block {
+            id,
+            block_type: BlockType::EpgSource,
+            position: (0.0, 0.0),
+            instance: BlockInstance::EpgSource(Rc::new(shared::model::NamedEpgSourceDto {
+                name: name.to_string(),
+                ..Default::default()
+            })),
+        };
+        let blocks = vec![
+            named(1, "guide"),
+            named(2, " "),
+            block(3, BlockType::InputXtream),
+            block(4, BlockType::InputStaged),
+            block(5, BlockType::InputLibrary),
+            block(6, BlockType::Target),
+        ];
+        let connected = [Connection { from: 1, to: 3 }];
+        assert!(can_connect(&blocks[0], &blocks[2], &[], &blocks));
+        assert!(!can_connect(&blocks[0], &blocks[2], &connected, &blocks));
+        assert!(can_connect(&blocks[3], &blocks[2], &connected, &blocks));
+        assert!(!can_connect(&blocks[1], &blocks[2], &[], &blocks), "a source without a name");
+        for other in [&blocks[4], &blocks[5], &blocks[3]] {
+            assert!(!can_connect(&blocks[0], other, &[], &blocks), "{}", other.block_type);
+        }
     }
 
     fn typed_input(id: u16, input_type: InputType) -> Block {

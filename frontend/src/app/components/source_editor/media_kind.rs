@@ -203,7 +203,7 @@ pub fn block_warning_key(blocks: &[Block], connections: &[Connection], block: &B
                 .collect();
             output_media_violation(&input_types, &outputs).map(violation_key)
         }
-        BlockInstance::Input(_) => None,
+        BlockInstance::Input(_) | BlockInstance::EpgSource(_) => None,
     }
 }
 

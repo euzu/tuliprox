@@ -736,6 +736,7 @@ mod tests {
     fn sources_dto() -> SourcesConfigDto {
         SourcesConfigDto {
             templates: None,
+            epg_sources: None,
             provider: None,
             inputs: vec![ConfigInputDto {
                 name: "first-input".into(),

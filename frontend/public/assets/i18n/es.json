@@ -484,7 +484,18 @@
       "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada, 0 descarga en cada actualización, excepto que se reutiliza una descarga de la misma fuente terminada en los últimos dos minutos.",
       "LOGO_OVERRIDE": "Reemplaza los logotipos de la lista de reproducción/proveedor con iconos de esta fuente EPG XMLTV.",
       "PRIORITY": "Determina qué fuente EPG se prefiere si varias fuentes proporcionan datos para el mismo canal.",
+      "SOURCE": "Una fuente EPG con nombre del lienzo, o una URL propia solo para esta entrada. La prioridad y el reemplazo de logos se quedan en la entrada.",
       "URL": "La URL del archivo EPG XMLTV."
+    },
+    "NAMED_EPG_SOURCE": {
+      "NAME": "Nombre único de esta fuente EPG. Las entradas hacen referencia a él y el estado EPG lo muestra.",
+      "TYPE": "XMLTV para una guía con canales y programas, ICS para un calendario que se convierte en un canal.",
+      "URL": "URL o ruta local de la guía. Todas las entradas conectadas comparten una sola descarga.",
+      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee.",
+      "CHANNEL_ID": "ID del canal que se crea a partir del calendario. Los canales de la lista hacen referencia a él con su ID EPG.",
+      "CHANNEL_TITLE": "Nombre visible del canal del calendario. Vacío usa el ID de canal.",
+      "MATCH_NAMES": "Más nombres con los que la coincidencia inteligente encuentra el canal del calendario.",
+      "TIMEZONE": "Zona horaria para eventos que no indican ninguna, por ejemplo Europe/Berlin."
     },
     "FFPROBE": "FFprobe controla cómo se realiza el análisis del stream.\n\nActiva o desactiva el análisis técnico del stream y configura los tiempos de espera y las profundidades de sondeo. \nEjemplo:\n```\nffprobe:\n  enabled: true\n  timeout: 60\n  analyze_duration: 10s\n  probe_size: 10MB\n```",
     "FFPROBE_CONFIG": {
@@ -1548,6 +1559,11 @@
     "EPG_SMART_MATCH": "Coincidencia inteligente de EPG",
     "EPG_SOURCES": "Fuentes EPG",
     "EPG_SOURCE_URL": "URL de fuente EPG",
+    "EPG_SOURCE": "Fuente EPG",
+    "EPG_SOURCE_OWN_URL": "URL propia",
+    "EPG_SOURCE_SHARE": "Usar para varias entradas",
+    "EPG_CHANNEL_TITLE": "Título del canal",
+    "EPG_MATCH_NAMES": "Más nombres",
     "EPG_TIMESHIFT": "Desplazamiento de tiempo EPG",
     "EPISODE_PATTERN": "Patrón de episodio",
     "EXAMPLES": "Ejemplos",
@@ -3870,7 +3886,12 @@
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "No se pudo generar la contraseña de música. El generador aleatorio seguro del navegador no está disponible; introduce una contraseña manualmente.",
     "TV_CHANNEL_RESTARTED": "Reinicio del canal de TV solicitado",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "Canal de TV guardado, pero no se pudo recargar la configuración actualizada. Reintenta para cargar la revisión más reciente antes de editar de nuevo.",
-    "RADIO_STATION_REQUIRED": "Añade al menos una estación de radio antes de aplicar."
+    "RADIO_STATION_REQUIRED": "Añade al menos una estación de radio antes de aplicar.",
+    "EPG_SOURCE_NAME_REQUIRED": "Introduce un nombre para la fuente EPG.",
+    "EPG_SOURCE_NAME_TAKEN": "Otra fuente EPG ya usa este nombre.",
+    "EPG_SOURCE_URL_REQUIRED": "Introduce la URL de la fuente EPG.",
+    "EPG_SOURCE_AUTO_REFUSED": "`auto` pertenece a una sola entrada. Configúralo en la lista EPG de esa entrada.",
+    "EPG_SOURCE_CHANNEL_ID_REQUIRED": "Una fuente de calendario necesita un ID de canal."
   },
   "SETUP": {
     "DESC": {
@@ -3950,6 +3971,7 @@
     "BRICK_InputPlugin": "Plugin",
     "BRICK_InputXtream": "Xtream",
     "BRICK_InputStalker": "Stalker",
+    "BRICK_EpgSource": "EPG",
     "BRICK_OutputHdHomeRun": "HDHR",
     "BRICK_OutputM3u": "M3u",
     "BRICK_OutputPlugin": "Plugin",

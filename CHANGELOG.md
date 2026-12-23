@@ -4,6 +4,10 @@
 
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
+- **Named EPG sources.** A guide that several inputs use is defined once in `epg_sources` of `source.yml` and linked by
+  name; priority and logo override stay with each input. The Source Editor shows it as an EPG block that is connected to
+  the inputs. Existing sources with an own URL keep working. See
+  [Named EPG sources](docs/src/configuration/source.md#named-epg-sources-epg_sources).
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since
   its last download. With `A-IM: item-delta` and the tag in `If-None-Match` the server answers `226 IM Used` with only
   the added, changed and removed items and the new order, `304` when nothing changed, or the full list when a delta makes

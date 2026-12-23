@@ -1252,7 +1252,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                                             </div>
                                             <div class="tp__form-list__item-content">
                                                 <span>
-                                                    {&source.url}
+                                                    {source.link_name().unwrap_or(&source.url)}
                                                     {" ("}
                                                     {source.priority}
                                                     {", "}

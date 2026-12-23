@@ -17,16 +17,18 @@ architectural layers:
 ```yaml
 templates:
 provider:
+epg_sources:
 inputs:
 sources:
 ```
 
-| Block       | Description                                                           | Link                                                       |
-|:------------|:----------------------------------------------------------------------|:-----------------------------------------------------------|
-| `templates` | *(Legacy)* Inline templates for filter macros. Prefer `template.yml`. |                                                            |
-| `provider`  | Provider Failover & DNS Rotation definitions.                         | [See section](#1-provider-failover--dns-rotation-provider) |
-| `inputs`    | Data Sources (Providers, Files, Batches, Library).                    | [See section](#2-inputs-data-sources-inputs)               |
-| `sources`   | Routing logic combining inputs to output targets.                     | [See section](#3-routing--targets-sources)                 |
+| Block         | Description                                                           | Link                                                       |
+|:--------------|:----------------------------------------------------------------------|:-----------------------------------------------------------|
+| `templates`   | *(Legacy)* Inline templates for filter macros. Prefer `template.yml`. |                                                            |
+| `provider`    | Provider Failover & DNS Rotation definitions.                         | [See section](#1-provider-failover--dns-rotation-provider) |
+| `epg_sources` | EPG sources with a name that several inputs share.                    | [See section](#named-epg-sources-epg_sources)              |
+| `inputs`      | Data Sources (Providers, Files, Batches, Library).                    | [See section](#2-inputs-data-sources-inputs)               |
+| `sources`     | Routing logic combining inputs to output targets.                     | [See section](#3-routing--targets-sources)                 |
 
 ---
 
@@ -695,17 +697,64 @@ epg:
 
 #### EPG Source Parameters (`sources`)
 
-| Parameter            | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                          |
-| :------------------- | :----- | :------: | :------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`type`**           | Enum   |    No    | `xmltv` | Defines the source format. Supported values are `xmltv` and `ics`. Existing configurations without `type` are treated as `xmltv`.                                                                                      |
-| **`url`**            | String |   Yes    |         | The EPG source URL or local path. For XMLTV sources, use **`auto`** with Xtream inputs to automatically generate the native XMLTV URL using your credentials. For ICS sources, this points to an `.ics` calendar file. |
-| **`priority`**       | Int    |    No    | `0`     | Determines the lookup order. **Lower numbers have higher priority.** For example, `-2` is processed before `0`. Use negative numbers for primary sources.                                                              |
-| **`logo_override`**  | Bool   |    No    | `false` | If set to `true`, channel logos from the provider are replaced by icons found in the EPG source. This mainly applies to XMLTV sources.                                                                                 |
-| **`channel_id`**     | String | ICS only |         | Required for `type: ics`. Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.                          |
-| **`channel_title`**  | String |    No    |         | Optional display name for the generated ICS EPG channel. If omitted, `channel_id` is used as fallback. This value is also used as a Smart Match candidate.                                                             |
-| **`match_names`**    | List   |    No    | `[]`    | Optional additional names for matching the generated ICS channel to playlist entries. Useful when the playlist channel name differs from the calendar title, for example `F1`, `Formula One`, or `Formel 1`.           |
-| **`cache_duration`** | String |    No    | input   | How long a downloaded file of this source is reused (`12h`, `2d`). Empty uses the input `cache_duration`. `0` downloads on every update, except a download of the same source from the last two minutes is reused.     |
-| **`ics`**            | Object | ICS only |         | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                                                                   |
+| Parameter            | Type   | Required | Default | Technical Impact & Background                                                                                                                                                                                                                           |
+| :------------------- | :----- | :------: | :------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **`type`**           | Enum   |    No    | `xmltv` | Defines the source format. Supported values are `xmltv` and `ics`. Existing configurations without `type` are treated as `xmltv`.                                                                                                                       |
+| **`source`**         | String |    No    |         | Name of an entry in [`epg_sources`](#named-epg-sources-epg_sources). Such a link takes only `priority` and `logo_override` besides the name; everything else comes from the named source.                                                               |
+| **`url`**            | String |   Yes    |         | Not used together with `source`. The EPG source URL or local path. For XMLTV sources, use **`auto`** with Xtream inputs to automatically generate the native XMLTV URL using your credentials. For ICS sources, this points to an `.ics` calendar file. |
+| **`priority`**       | Int    |    No    | `0`     | Determines the lookup order. **Lower numbers have higher priority.** For example, `-2` is processed before `0`. Use negative numbers for primary sources.                                                                                               |
+| **`logo_override`**  | Bool   |    No    | `false` | If set to `true`, channel logos from the provider are replaced by icons found in the EPG source. This mainly applies to XMLTV sources.                                                                                                                  |
+| **`channel_id`**     | String | ICS only |         | Required for `type: ics`. Defines the generated XMLTV channel ID for the imported calendar. Playlist entries can reference this value through their EPG ID or receive it through Smart Match.                                                           |
+| **`channel_title`**  | String |    No    |         | Optional display name for the generated ICS EPG channel. If omitted, `channel_id` is used as fallback. This value is also used as a Smart Match candidate.                                                                                              |
+| **`match_names`**    | List   |    No    | `[]`    | Optional additional names for matching the generated ICS channel to playlist entries. Useful when the playlist channel name differs from the calendar title, for example `F1`, `Formula One`, or `Formel 1`.                                            |
+| **`cache_duration`** | String |    No    | input   | How long a downloaded file of this source is reused (`12h`, `2d`). Empty uses the input `cache_duration`. `0` downloads on every update, except a download of the same source from the last two minutes is reused.                                      |
+| **`ics`**            | Object | ICS only |         | Additional configuration for `type: ics`. See [ICS Calendar Source Parameters](#ics-calendar-source-parameters-ics).                                                                                                                                    |
+
+#### Named EPG sources (`epg_sources`)
+
+When several inputs use the same guide, define it once at the top level of `source.yml` and link it by name:
+
+```yaml
+epg_sources:
+  - name: guide
+    url: "https://example.org/xmltv.xml"
+    cache_duration: 12h
+
+inputs:
+  - name: provider_a
+    # ...
+    epg:
+      sources:
+        - url: auto
+          priority: -2
+        - source: guide
+  - name: provider_b
+    # ...
+    epg:
+      sources:
+        - source: guide
+          priority: 5
+          logo_override: true
+```
+
+| Parameter                                           | Type   | Required | Description                                                                                     |
+| :-------------------------------------------------- | :----- | :------: | :---------------------------------------------------------------------------------------------- |
+| `name`                                              | String |   Yes    | Unique name. `auto` is not allowed. The EPG status shows it instead of the host of the URL.     |
+| `type`                                              | Enum   |    No    | `xmltv` (default) or `ics`.                                                                     |
+| `url`                                               | String |   Yes    | URL or local path of the guide. `auto` is refused, because it is built from one single input.   |
+| `cache_duration`                                    | String |    No    | Like `cache_duration` of a source of an input. Empty uses the value of the input that reads it. |
+| `channel_id`, `channel_title`, `match_names`, `ics` |        | ICS only | The same settings as for an [ICS source](#ics-calendar-sources) of an input.                    |
+
+* `priority` and `logo_override` belong to the link, so every input decides on its own.
+* A link to a name that does not exist, a name that is used twice, and a link with other settings of its own are
+  configuration errors.
+* Sources with an own `url` keep working and can be mixed with links. Nothing is converted automatically.
+* Inputs that link the same source also share its download, see below.
+
+In the Web UI every named source is an **EPG** block in the Source Editor. Connect it to an Xtream, M3U or Stalker input
+to add the link, remove the connection to drop it. Renaming a source updates the links of all inputs, deleting it removes
+them. The EPG list of an input offers the named sources too, and **Use for several inputs** turns a source with an own URL
+into a named one.
 
 #### Shared EPG downloads
 

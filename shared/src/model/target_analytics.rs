@@ -36,6 +36,9 @@ pub struct EpgSourceAnalytics {
     pub failed_at: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Name in `epg_sources`, absent for a source defined in the input.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -262,6 +265,7 @@ mod tests {
                     fetched_at: Some(1_699_990_000),
                     failed_at: None,
                     error: None,
+                    name: None,
                 }],
                 missing_by_group: vec![GroupCount { name: "Local".to_string(), count: 10 }],
                 missing_other: 0,

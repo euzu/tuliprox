@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::model::{ConfigInputDto, ConfigTargetDto, InputType, TargetOutputDto};
+use shared::model::{ConfigInputDto, ConfigTargetDto, InputType, NamedEpgSourceDto, TargetOutputDto};
 use std::{fmt, rc::Rc};
 use yew::{Callback, UseStateHandle};
 
@@ -23,6 +23,8 @@ pub enum BlockType {
     /// A `type: plugin` input: the id of the providing plugin lives in
     /// `ConfigInputDto::plugin` and is picked in the source editor.
     InputPlugin,
+    /// An entry of `epg_sources`, wired to the inputs that link it.
+    EpgSource,
     Target,
     OutputM3u,
     OutputXtream,
@@ -52,6 +54,7 @@ impl BlockType {
     pub const INPUT_STALKER: &'static str = "InputStalker";
     pub const INPUT_STAGED: &'static str = "InputStaged";
     pub const INPUT_PLUGIN: &'static str = "InputPlugin";
+    pub const EPG_SOURCE: &'static str = "EpgSource";
     pub const TARGET: &'static str = "Target";
     pub const OUTPUT_M3U: &'static str = "OutputM3u";
     pub const OUTPUT_XTREAM: &'static str = "OutputXtream";
@@ -95,11 +98,14 @@ impl BlockType {
     /// A `type: plugin` input or output: the block names the plugin it runs on.
     pub fn is_plugin(&self) -> bool { matches!(self, Self::InputPlugin | Self::OutputPlugin) }
 
+    /// Inputs that read a guide from `epg.sources`.
+    pub fn accepts_epg_source(&self) -> bool { matches!(self, Self::InputXtream | Self::InputM3u | Self::InputStalker) }
+
     /// Left port — block can receive a connection.
-    pub fn has_input_port(&self) -> bool { self.is_target() || self.is_output() || self.is_chainable_input() }
+    pub fn has_input_port(&self) -> bool { self.is_target() || self.is_output() || self.accepts_epg_source() }
 
     /// Right port — block can be the source of a connection.
-    pub fn has_output_port(&self) -> bool { self.is_target() || self.is_input() }
+    pub fn has_output_port(&self) -> bool { self.is_target() || self.is_input() || matches!(self, Self::EpgSource) }
 }
 
 // Convert from String to BlockType
@@ -120,6 +126,7 @@ impl From<&str> for BlockType {
             BlockType::INPUT_STALKER => BlockType::InputStalker,
             BlockType::INPUT_STAGED => BlockType::InputStaged,
             BlockType::INPUT_PLUGIN => BlockType::InputPlugin,
+            BlockType::EPG_SOURCE => BlockType::EpgSource,
             BlockType::TARGET => BlockType::Target,
             BlockType::OUTPUT_M3U => BlockType::OutputM3u,
             BlockType::OUTPUT_XTREAM => BlockType::OutputXtream,
@@ -167,6 +174,7 @@ impl fmt::Display for BlockType {
             BlockType::InputStalker => Self::INPUT_STALKER,
             BlockType::InputStaged => Self::INPUT_STAGED,
             BlockType::InputPlugin => Self::INPUT_PLUGIN,
+            BlockType::EpgSource => Self::EPG_SOURCE,
             BlockType::Target => Self::TARGET,
             BlockType::OutputM3u => Self::OUTPUT_M3U,
             BlockType::OutputXtream => Self::OUTPUT_XTREAM,
@@ -312,6 +320,7 @@ pub enum BlockInstance {
     Input(Rc<ConfigInputDto>),
     Target(Rc<ConfigTargetDto>),
     Output(Rc<TargetOutputDto>),
+    EpgSource(Rc<NamedEpgSourceDto>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -329,6 +338,10 @@ pub struct SourceEditorContext {
     /// The edited target reads music inputs only; IPTV-only target
     /// settings stay hidden then.
     pub target_music_only: bool,
+    /// Names of the EPG source blocks except the edited one.
+    pub other_epg_sources: Rc<Vec<String>>,
+    /// Adds a block for a source that was defined in an input until now.
+    pub add_epg_source: Callback<NamedEpgSourceDto>,
     pub edit_mode: UseStateHandle<EditMode>,
     pub allow_write: bool,
 }

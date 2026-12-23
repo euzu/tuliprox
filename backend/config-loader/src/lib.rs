@@ -829,7 +829,7 @@ pub async fn prepare_sources_batch(
             }
         }
         // we need to prepare epg after alias, because epg `auto` depends on the first input url.
-        input.prepare_epg(include_computed)?;
+        input.prepare_epg(include_computed, sources.epg_sources.as_deref().unwrap_or_default())?;
     }
     Ok(())
 }

@@ -54,6 +54,7 @@ pub async fn get_input_raw_xmltv_file_path(
     storage_dir: &str,
 ) -> std::io::Result<PathBuf> {
     let source = EpgSource {
+        name: None,
         source_type: EpgSourceType::Xmltv,
         url: url.to_string(),
         priority: 0,
@@ -624,6 +625,7 @@ mod tests {
 
     fn source(source_type: EpgSourceType, url: &str, channel_id: Option<&str>) -> EpgSource {
         EpgSource {
+            name: None,
             source_type,
             url: url.to_string(),
             priority: 0,
@@ -1078,7 +1080,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        dto_a.prepare_epg(true).expect("prepare auto epg");
+        dto_a.prepare_epg(true, &[]).expect("prepare auto epg");
         let input_a = ConfigInput::from(&dto_a);
         let expanded_url = format!("{}/xmltv.php?username=u&password=p", server.base_url);
         let input_b = xmltv_input("input-b", &expanded_url);

@@ -1,11 +1,15 @@
 use crate::{
+    check_provider_scheme_url,
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
         config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto,
-        HdHomeRunDeviceOverview, InputType, OutputMediaViolation, PatternTemplate,
+        HdHomeRunDeviceOverview, InputType, NamedEpgSourceDto, OutputMediaViolation, PatternTemplate,
     },
-    utils::{arc_str_vec_serde, is_sanitize_sensitive_info_enabled, Internable},
+    utils::{
+        arc_str_vec_serde, is_sanitize_sensitive_info_enabled, parse_provider_scheme_url_parts,
+        sanitize_sensitive_info, Internable, PROVIDER_SCHEME_PREFIX,
+    },
 };
 use log::warn;
 use std::{
@@ -114,6 +118,8 @@ pub struct SourcesConfigDto {
     pub templates: Option<Vec<PatternTemplate>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Vec<ConfigProviderDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_sources: Option<Vec<NamedEpgSourceDto>>,
     pub inputs: Vec<ConfigInputDto>,
     pub sources: Vec<ConfigSourceDto>,
 }
@@ -129,6 +135,7 @@ impl SourcesConfigDto {
             if prepared_templates.is_none() { self.prepare_local_templates()? } else { None };
         let templates_to_use = prepared_templates.or(local_prepared_templates.as_deref());
         let provider_names = self.prepare_providers()?;
+        self.prepare_epg_sources(&provider_names)?;
         self.prepare_sources(include_computed, hdhr_config, &provider_names, templates_to_use)?;
         self.check_unique_target_names()?;
         Ok(())
@@ -149,6 +156,28 @@ impl SourcesConfigDto {
             }
         }
         Ok(names)
+    }
+
+    /// Checks the named EPG sources and every link to them, so that a bad reference is refused before a save.
+    fn prepare_epg_sources(&mut self, provider_names: &HashSet<String>) -> Result<(), TuliproxError> {
+        let mut names = HashSet::new();
+        for source in self.epg_sources.iter_mut().flatten() {
+            source.prepare()?;
+            let url = source.url.trim();
+            check_provider_scheme_url!(url, provider_names);
+            if !names.insert(source.name.as_str()) {
+                return Err(TuliproxError::ConfigEpg(format!("EPG source names should be unique: {}", source.name)));
+            }
+        }
+        let named = self.epg_sources.as_deref().unwrap_or_default();
+        for input in &self.inputs {
+            for source in input.epg.iter().flat_map(|epg| epg.sources.iter().flatten()) {
+                source
+                    .resolve_link(named)
+                    .map_err(|err| TuliproxError::ConfigInput(format!("Input '{}': {err}", input.name)))?;
+            }
+        }
+        Ok(())
     }
 
     fn prepare_sources(
@@ -900,5 +929,39 @@ sources: []
         };
         assert!(validate_target_output_media(&target, &[InputType::MusicRadio]).is_ok());
         assert!(validate_target_output_media(&target, &[InputType::MusicLibrary]).is_err());
+    }
+
+    fn check_epg_sources(epg_sources: &str, input_source: &str) -> Result<SourcesConfigDto, TuliproxError> {
+        prepare_sources_yaml(&format!(
+            "epg_sources:\n{epg_sources}\ninputs:\n  - name: tv\n    type: m3u\n    url: http://example.invalid/tv.m3u\n    epg:\n      sources:\n        - {input_source}\nsources: []\n"
+        ))
+    }
+
+    #[test]
+    fn named_epg_sources_are_checked_before_a_save() {
+        let guide = "  - {name: guide, url: 'http://example.invalid/guide.xml'}";
+        let sources = check_epg_sources(guide, "{source: guide, priority: 1}").expect("a known link is valid");
+        assert_eq!(sources.epg_sources.unwrap()[0].name, "guide");
+
+        for (epg_sources, input_source, expected) in [
+            (guide.to_string(), "{source: other}", "Input 'tv': "),
+            (
+                format!("{guide}\n  - {{name: ' guide ', url: 'http://b.invalid/x.xml'}}"),
+                "{source: guide}",
+                "unique: guide",
+            ),
+            ("  - {name: guide, url: Auto}".to_string(), "{url: auto}", "url: auto is only possible"),
+            ("  - {name: ' ', url: 'http://b.invalid/x.xml'}".to_string(), "{url: auto}", "has no name"),
+            ("  - {name: guide, url: ''}".to_string(), "{source: guide}", "url is empty"),
+            ("  - {name: guide, url: 'provider://none/x.xml'}".to_string(), "{source: guide}", "none is not defined"),
+            (
+                "  - {name: guide, url: 'http://b.invalid/x.xml', cache_duration: soon}".to_string(),
+                "{source: guide}",
+                "'guide': ",
+            ),
+        ] {
+            let err = check_epg_sources(&epg_sources, input_source).expect_err(expected).to_string();
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
     }
 }

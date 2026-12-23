@@ -492,7 +492,18 @@
       "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input, 0 downloads on every update, except that a download of the same source finished within the last two minutes is reused.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
+      "SOURCE": "A named EPG source from the canvas, or an own URL for this input only. Priority and logo override stay with the input.",
       "URL": "The URL of the XMLTV EPG file."
+    },
+    "NAMED_EPG_SOURCE": {
+      "NAME": "Unique name of this EPG source. Inputs refer to it, and the EPG status shows it.",
+      "TYPE": "XMLTV for a guide with channels and programmes, ICS for a calendar that becomes one channel.",
+      "URL": "URL or local path of the guide. Every input connected to this source shares one download.",
+      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it.",
+      "CHANNEL_ID": "ID of the channel that is created from the calendar. Playlist channels refer to it by their EPG ID.",
+      "CHANNEL_TITLE": "Display name of the calendar channel. Empty uses the channel ID.",
+      "MATCH_NAMES": "More names under which smart matching finds the calendar channel.",
+      "TIMEZONE": "Time zone for events that name none, for example Europe/Berlin."
     },
     "FFPROBE": "FFprobe controls how stream analysis is performed.\n\nTurns technical stream analysis on or off and configures timeouts and probe depths. \nExample:\n```\nffprobe:\n  enabled: true\n  timeout: 60\n  analyze_duration: 10s\n  probe_size: 10MB\n```",
     "FFPROBE_CONFIG": {
@@ -1559,6 +1570,11 @@
     "EPG_SMART_MATCH": "EPG Smart Match",
     "EPG_SOURCES": "EPG Sources",
     "EPG_SOURCE_URL": "EPG Source URL",
+    "EPG_SOURCE": "EPG source",
+    "EPG_SOURCE_OWN_URL": "Own URL",
+    "EPG_SOURCE_SHARE": "Use for several inputs",
+    "EPG_CHANNEL_TITLE": "Channel title",
+    "EPG_MATCH_NAMES": "More names",
     "EPG_TIMESHIFT": "Epg Timeshift",
     "EPISODE_PATTERN": "Episode Pattern",
     "EXAMPLES": "Examples",
@@ -3878,7 +3894,12 @@
     "SUBSONIC_PASSWORD_GENERATE_FAILED": "Could not generate the music password. The browser secure random generator is unavailable; type a password manually.",
     "TV_CHANNEL_RESTARTED": "TV channel restart requested",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "TV channel saved, but the updated config could not be reloaded. Retry to load the latest revision before editing again.",
-    "RADIO_STATION_REQUIRED": "Add at least one radio station before applying."
+    "RADIO_STATION_REQUIRED": "Add at least one radio station before applying.",
+    "EPG_SOURCE_NAME_REQUIRED": "Enter a name for the EPG source.",
+    "EPG_SOURCE_NAME_TAKEN": "This name is already used by another EPG source.",
+    "EPG_SOURCE_URL_REQUIRED": "Enter the URL of the EPG source.",
+    "EPG_SOURCE_AUTO_REFUSED": "`auto` belongs to one input. Set it in the EPG list of that input.",
+    "EPG_SOURCE_CHANNEL_ID_REQUIRED": "A calendar source needs a channel ID."
   },
   "SETUP": {
     "DESC": {
@@ -3958,6 +3979,7 @@
     "BRICK_InputPlugin": "Plugin",
     "BRICK_InputXtream": "Xtream",
     "BRICK_InputStalker": "Stalker",
+    "BRICK_EpgSource": "EPG",
     "BRICK_OutputHdHomeRun": "HDHR",
     "BRICK_OutputM3u": "M3u",
     "BRICK_OutputPlugin": "Plugin",
