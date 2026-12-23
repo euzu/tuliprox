@@ -20,8 +20,9 @@ use crate::{
         context::ConfigContext,
     },
     config_field, config_field_bool, config_field_child, config_field_hide, config_field_optional, edit_field_bool,
-    edit_field_byte_size_option, edit_field_list, edit_field_number, edit_field_number_f64, edit_field_number_u16,
-    edit_field_number_u64, edit_field_number_usize, edit_field_text, edit_field_text_option, generate_form_reducer,
+    edit_field_byte_size_option, edit_field_list, edit_field_list_option, edit_field_number, edit_field_number_f64,
+    edit_field_number_u16, edit_field_number_u64, edit_field_number_usize, edit_field_text, edit_field_text_option,
+    generate_form_reducer,
     i18n::{use_translation, YewI18n},
 };
 use shared::{
@@ -111,6 +112,8 @@ const LABEL_X_HEADER: &str = "LABEL.X_HEADER";
 const LABEL_CF_HEADER: &str = "LABEL.CF_HEADER";
 const LABEL_CUSTOM_HEADERS: &str = "LABEL.CUSTOM_HEADERS";
 const LABEL_ADD_HEADER: &str = "LABEL.ADD_HEADER";
+const LABEL_TRUSTED_PROXIES: &str = "LABEL.TRUSTED_PROXIES";
+const LABEL_ADD_TRUSTED_PROXY: &str = "LABEL.ADD_TRUSTED_PROXY";
 const LABEL_GEOIP: &str = "LABEL.GEOIP";
 const LABEL_GEOIP_UNAVAILABLE_POLICY: &str = "LABEL.GEOIP_UNAVAILABLE_POLICY";
 const LABEL_URL: &str = "LABEL.URL";
@@ -299,6 +302,7 @@ generate_form_reducer!(
     fields {
         ResourceRewriteDisabled => resource_rewrite_disabled: bool,
         RewriteSecret => rewrite_secret: String,
+        TrustedProxies => trusted_proxies: Option<Vec<String>>,
     }
 );
 
@@ -1466,11 +1470,19 @@ pub fn ReverseProxyConfigView() -> Html {
     };
 
     let render_settings_view = || {
+        let trusted_proxies = reverse_proxy_state
+            .form
+            .trusted_proxies
+            .as_ref()
+            .filter(|list| !list.is_empty())
+            .map(|list| list.join(", "))
+            .unwrap_or_else(|| "-".to_string());
         html! {
             <Card class="tp__config-view__card">
                 <h1>{translate.t(LABEL_SETTINGS)}</h1>
                 { config_field_bool!(reverse_proxy_state.form, translate.t(LABEL_RESOURCE_REWRITE_DISABLED), resource_rewrite_disabled) }
                 { config_field_hide!(reverse_proxy_state.form, translate.t(LABEL_REWRITE_SECRET), rewrite_secret) }
+                { config_field_child!(translate.t(LABEL_TRUSTED_PROXIES), "REVERSE_PROXY_CONFIG.TRUSTED_PROXIES", { html! { <span class="tp__form-field__value">{trusted_proxies}</span> } }) }
             </Card>
         }
     };
@@ -1481,6 +1493,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 <h1>{translate.t(LABEL_SETTINGS)}</h1>
                 { edit_field_bool!(reverse_proxy_state, translate.t(LABEL_RESOURCE_REWRITE_DISABLED), resource_rewrite_disabled, ReverseProxyConfigFormAction::ResourceRewriteDisabled) }
                 { edit_field_text!(reverse_proxy_state, translate.t(LABEL_REWRITE_SECRET), rewrite_secret, ReverseProxyConfigFormAction::RewriteSecret, true) }
+                { edit_field_list_option!(reverse_proxy_state, translate.t(LABEL_TRUSTED_PROXIES), trusted_proxies, ReverseProxyConfigFormAction::TrustedProxies, translate.t(LABEL_ADD_TRUSTED_PROXY)) }
             </Card>
         }
     };

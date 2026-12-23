@@ -34,27 +34,19 @@ pub(super) fn read_record<V: LookupRecord>(path: &Path, key: &str) -> Option<V> 
     })
 }
 
-/// Reads every record. Blocking. Records behind a damaged part are left out.
-pub(super) fn read_all<V: LookupRecord>(path: &Path) -> Vec<(String, V)> {
+/// Reads every record. Blocking. A missing file reads as empty; any
+/// other failure is an error, so a damaged part is not read as a
+/// shorter list.
+pub(super) fn read_all<V: LookupRecord>(path: &Path) -> io::Result<Vec<(String, V)>> {
     if !path.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let mut query = BPlusTreeQuery::<String, V>::try_new(path)?;
     let mut records = Vec::new();
-    match BPlusTreeQuery::<String, V>::try_new(path) {
-        Ok(mut query) => {
-            for record in query.iter() {
-                match record {
-                    Ok(record) => records.push(record),
-                    Err(err) => {
-                        error!("Failed to read the lookup records of {}: {err}", path.display());
-                        break;
-                    }
-                }
-            }
-        }
-        Err(err) => error!("Failed to open the lookup records of {}: {err}", path.display()),
+    for record in query.iter() {
+        records.push(record?);
     }
-    records
+    Ok(records)
 }
 
 fn open_for_update<V: LookupRecord>(path: &Path) -> io::Result<BPlusTreeUpdate<String, V>> {
@@ -66,6 +58,16 @@ fn open_for_update<V: LookupRecord>(path: &Path) -> io::Result<BPlusTreeUpdate<S
     }
     BPlusTree::<String, V>::new().store(path)?;
     BPlusTreeUpdate::try_new(path)
+}
+
+fn stored_ages<V: LookupRecord>(path: &Path) -> io::Result<Vec<(String, i64)>> {
+    let mut query = BPlusTreeQuery::<String, V>::try_new(path)?;
+    let mut ages = Vec::new();
+    for record in query.iter() {
+        let (key, value) = record?;
+        ages.push((key, value.updated_at()));
+    }
+    Ok(ages)
 }
 
 /// What a job has to do after [`take_stale`].
@@ -88,18 +90,26 @@ pub(super) fn take_stale<V: LookupRecord, T>(
 ) -> io::Result<StaleRecords<T>> {
     let mut tree = open_for_update::<V>(path)?;
     let mut gone = Vec::new();
-    let mut query = BPlusTreeQuery::<String, V>::try_new(path)?;
-    for record in query.iter() {
-        let (key, value) = record?;
+    let stored = match stored_ages::<V>(path) {
+        Ok(stored) => stored,
+        Err(err) => {
+            // Without this a damaged part would fail every later run too.
+            error!("The lookup records in {} are unreadable and start over: {err}", path.display());
+            drop(tree);
+            BPlusTree::<String, V>::new().store(path)?;
+            tree = BPlusTreeUpdate::try_new(path)?;
+            Vec::new()
+        }
+    };
+    for (key, updated_at) in stored {
         if !library.contains_key(&key) {
             if drop_gone {
                 gone.push(key);
             }
-        } else if now_secs.saturating_sub(value.updated_at()) < max_age {
+        } else if now_secs.saturating_sub(updated_at) < max_age {
             library.remove(&key);
         }
     }
-    drop(query);
     if !gone.is_empty() {
         tree.delete_batch(&gone.iter().collect::<Vec<_>>())?;
     }

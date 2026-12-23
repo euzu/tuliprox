@@ -12,6 +12,21 @@
   kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
   Versions before this one do not know `input`, so restore the backup before going back.
   In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
+- Fixed: mapping scripts count only the values of a split result toward the 1 MiB text limit, and a limit failure
+  inside `for_each` or a block is reported instead of silently dropped.
+- Fixed: saving users keeps `${env:VAR}` references of a changed rule when another rule is added or removed, and
+  entries with the same value keep their own spelling and position.
+- Fixed: a policy-only edit (for example `proxy_by_network`) that lands while users move between `api-proxy.yml` and
+  the user database is no longer overwritten with the older state.
+- Fixed: a `proxy_by_network` rule with an IPv4-mapped network such as `::ffff:192.168.0.0/112` now matches IPv4
+  clients.
+- Fixed: when the stored MusicBrainz facts cannot be read, the music index keeps the previous index (with a warning)
+  instead of rebuilding albums without year, genre and cover.
+- Fixed: a match cache saved under old settings no longer brings back automatic matches after a settings, feed-term or
+  alias change cleared them. User corrections stay.
+- Fixed: a Matchday provider failure that answers after the run budget counts as a failure, so a run without a success
+  no longer reports all is fine. A Bell Media budget stop in the team refresh counts as a budget stop.
+
 - **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
   the members also stay in their own playlist group, beside the group channel.
 - **Viewers of a shared stream are shown together.** The stream list names the channel once and lists everybody who
@@ -45,6 +60,13 @@
 - **Proxy mode by client network.** With `proxy_by_network` a user gets another proxy mode depending on where the
   player is: the first rule whose networks contain the client address wins. Players at home can get redirects, while
   players outside get their streams through the server.
+- **Trusted proxies.** The new `reverse_proxy.trusted_proxies` setting lists the networks or addresses of
+  reverse proxies in front of Tuliprox. Only their `X-Forwarded-For` and `X-Real-IP` headers count as the
+  client address for `network_access`, GeoIP country checks, `proxy_by_network` and the sign-in throttle,
+  so a direct client can no longer fake its address with those headers. Without the setting, local
+  addresses count as proxies as before. Users with `network_access` behind a proxy with a public address
+  (for example Cloudflare) must add that proxy's networks to the list, or their clients are denied by the
+  network rules. The same goes for two proxies in a row (for example a Cloudflare tunnel and nginx): list both.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback

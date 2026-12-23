@@ -927,6 +927,7 @@ mod tests {
                     interval_secs: 300,
                     compaction_interval_secs: 86_400,
                 }),
+                trusted_proxies: vec![],
             }),
             ..Config::default()
         };

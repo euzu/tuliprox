@@ -244,6 +244,7 @@ pub(in crate::utils::network::request::tests) fn test_retry_config(max_attempts:
         qos_aggregation: None,
         hls_cache: None,
         hls_origin_telemetry: None,
+        trusted_proxies: vec![],
     });
     make_test_app_config(config)
 }

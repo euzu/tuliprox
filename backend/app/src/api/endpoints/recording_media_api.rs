@@ -946,6 +946,20 @@ mod tests {
         let allowed_resp = router.clone().oneshot(req_allowed).await?;
         assert_ne!(allowed_resp.status(), StatusCode::FORBIDDEN);
 
+        // A direct public peer cannot fake the allowed network with a header.
+        let mut req_spoofed = Request::builder()
+            .method("POST")
+            .uri("/api/v1/recording/requests")
+            .header(header::AUTHORIZATION, format!("Bearer {player_priv_token}"))
+            .header("x-forwarded-for", "10.0.0.1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&body)?))?;
+        req_spoofed
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 7], 12345))));
+        let spoofed_resp = router.clone().oneshot(req_spoofed).await?;
+        assert_eq!(spoofed_resp.status(), StatusCode::FORBIDDEN);
+
         // 6. Real route test: GET /api/v1/recording/rules enforces network access (403 denied, 200 allowed)
         let mut req_rules_denied = Request::builder()
             .method("GET")

@@ -880,6 +880,7 @@
     "REVERSE_PROXY_CONFIG": {
       "ADMISSION_STRATEGIES": "Defines what Tuliprox may still try after the normal user admission is already exhausted.\n\nUse this to control short transition grace during switching or to evict an existing user stream, either from the same IP only or across the whole user account, instead of rejecting the new request immediately.\n\nStrategies are evaluated from top to bottom.\n\nGrace strategies only work when `grace_period_millis` is greater than 0. Only one grace strategy can be active at a time.",
       "FAILOVER_REDIRECT_PATTERNS": "Regex patterns determining which HTTP error responses trigger an automatic failover rotation.",
+      "TRUSTED_PROXIES": "Tuliprox'un önündeki ters proxy'lerin ağları veya adresleri. Yalnızca bu peer'lardan gelen iletme başlıkları sayılır ve istemci adresini belirtir. Sade bir adres yalnızca o hosta güvenir. Bu ayar olmadan yerel adresler proxy sayılır.",
       "RESOURCE_REWRITE_DISABLED": "If enabled, URL rewriting for logos and EPG is disabled (also disables caching).",
       "REWRITE_SECRET": "Persistent secret for stable resource URLs across restarts. \nExample:\n```\nreverse_proxy:\n  rewrite_secret: A1B2C3D4E5F60718293A4B5C6D7E8F90\n```",
       "STREAM_HISTORY": "Stores stream lifecycle telemetry in daily binary files. This is the raw data source for debugging, QoS analysis, and future failover tuning.",
@@ -1551,6 +1552,8 @@
     "CUSTOM": "Custom",
     "CUSTOM_ATTRIBUTES": "Custom Attributes",
     "CUSTOM_HEADERS": "Custom headers",
+    "TRUSTED_PROXIES": "Güvenilir proxy'ler",
+    "ADD_TRUSTED_PROXY": "Proxy ekle",
     "CUSTOM_STREAM_RESPONSE_PATH": "Custom Stream Response dir",
     "CUSTOM_STREAM_RESPONSE_TIMEOUT_SECS": "Custom Stream Response Timeout (secs)",
     "CUSTOM_STREAM_RESPONSE_ENABLED": "Custom Stream Response enabled",

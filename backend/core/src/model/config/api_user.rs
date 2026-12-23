@@ -81,7 +81,7 @@ impl From<&NetworkAccessDto> for NetworkAccess {
                 networks
                     .iter()
                     .filter_map(|n| match n.trim().parse::<ipnet::IpNet>() {
-                        Ok(net) => Some(net),
+                        Ok(net) => Some(canonical_network(net)),
                         Err(err) => {
                             warn!("Skipping invalid CIDR '{n}': {err}");
                             None
@@ -116,13 +116,26 @@ pub struct ProxyByNetwork {
     pub proxy: ProxyType,
 }
 
+/// An IPv4-mapped IPv6 network counts as its IPv4 network, so an IPv4
+/// client address matches it.
+fn canonical_network(net: ipnet::IpNet) -> ipnet::IpNet {
+    let ipnet::IpNet::V6(net) = net else { return net };
+    if net.prefix_len() < 96 {
+        return ipnet::IpNet::V6(net);
+    }
+    match net.addr().to_ipv4_mapped().and_then(|addr| ipnet::Ipv4Net::new(addr, net.prefix_len() - 96).ok()) {
+        Some(ipv4) => ipnet::IpNet::V4(ipv4),
+        None => ipnet::IpNet::V6(net),
+    }
+}
+
 impl From<&ProxyByNetworkDto> for ProxyByNetwork {
     fn from(dto: &ProxyByNetworkDto) -> Self {
         let networks = dto
             .networks
             .iter()
             .filter_map(|n| match n.trim().parse::<ipnet::IpNet>() {
-                Ok(net) => Some(net),
+                Ok(net) => Some(canonical_network(net)),
                 Err(err) => {
                     warn!("Skipping invalid proxy_by_network CIDR '{n}': {err}");
                     None
@@ -1502,6 +1515,24 @@ mod tests {
         let user = user_with_proxy_rules();
         assert_eq!(user.effective_proxy("192.168.9.9".parse().ok()), ProxyType::Redirect);
         assert_eq!(user.effective_proxy("fd12:3456::1".parse().ok()), ProxyType::Reverse(Some(ClusterFlags::Vod)));
+    }
+
+    #[test]
+    fn effective_proxy_matches_an_ipv4_mapped_network() {
+        let dto = ProxyUserCredentialsDto {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            proxy: ProxyType::Reverse(None),
+            proxy_by_network: Some(vec![ProxyByNetworkDto {
+                networks: vec!["::ffff:192.168.0.0/112".to_string()],
+                proxy: ProxyType::Redirect,
+            }]),
+            ..Default::default()
+        };
+        let user = ProxyUserCredentials::from(&dto);
+        assert_eq!(user.effective_proxy("192.168.9.9".parse().ok()), ProxyType::Redirect);
+        assert_eq!(user.effective_proxy("192.169.9.9".parse().ok()), ProxyType::Reverse(None));
+        assert_eq!(user.proxy_by_network[0].networks[0].to_string(), "192.168.0.0/16");
     }
 
     #[test]

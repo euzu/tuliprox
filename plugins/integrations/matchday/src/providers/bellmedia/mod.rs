@@ -276,6 +276,21 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_failure_after_the_deadline_is_not_the_deadline() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
+        for _ in 0..3 {
+            mock::http_respond(http::Method::Get, &calendar_url(), 500, "");
+        }
+        assert_eq!(
+            provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), 0),
+            Err(Error::Http(client::Error::Status(500))),
+            "a failed calendar request stays a failure"
+        );
+    }
+
+    #[test]
     fn an_answer_without_its_list_is_an_error() {
         mock::reset();
         let provider = Provider::new(BASE);
