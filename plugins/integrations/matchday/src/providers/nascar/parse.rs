@@ -21,11 +21,7 @@ const RUN_RACE: i64 = 3;
 /// object keyed by `series_2` / `series_3`.
 #[must_use]
 pub fn events(payload: &Value, series: &str, league: &str, sport: &str, now_unix: i64) -> Vec<Event> {
-    let list = match list_key(series) {
-        Some(key) => payload.get(key).and_then(Value::as_array),
-        None => payload.as_array().or_else(|| payload.get("series_1").and_then(Value::as_array)),
-    };
-    let Some(list) = list else {
+    let Some(list) = payload.pointer(list_pointer(payload, series)).and_then(Value::as_array) else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
@@ -95,11 +91,14 @@ pub fn event(payload: &Value, league: &str, sport: &str, now_unix: i64) -> Optio
     })
 }
 
-fn list_key(series: &str) -> Option<&'static str> {
+/// Where the race list of `series` stands in `payload`; the empty pointer is
+/// the payload itself.
+pub fn list_pointer(payload: &Value, series: &str) -> &'static str {
     match series.trim() {
-        "2" => Some("series_2"),
-        "3" => Some("series_3"),
-        _ => None,
+        "2" => "/series_2",
+        "3" => "/series_3",
+        _ if payload.is_object() => "/series_1",
+        _ => "",
     }
 }
 
