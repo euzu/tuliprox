@@ -59,8 +59,7 @@ pub(super) fn recording_proxy_route(
     let account_name =
         provider_handle.and_then(|handle| handle.allocation.get_provider_config()).map(|cfg| Arc::clone(&cfg.name));
     let sources = app_config.sources.load();
-    let input_key: Arc<str> = Arc::from(input_name);
-    let Some(input) = sources.get_input_by_name(&input_key) else {
+    let Some(input) = sources.get_input_by_member_name(input_name) else {
         if input_name.is_empty() {
             return snapshot.route(ProxySelection::Default);
         }
@@ -304,9 +303,14 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     let virtual_id = source.virtual_id.parse::<u32>().unwrap_or(0);
                                     capacity.inputs_for_recording(&source.target_id, &input_name, virtual_id).await
                                 } else {
-                                    vec![input_name]
+                                    vec![Arc::clone(&input_name)]
                                 };
                                 loop {
+                                    if inputs.is_empty() {
+                                        break ProviderAcquireResult::InputRemoved(format!(
+                                            "Recording input {input_name} is not configured"
+                                        ));
+                                    }
                                     if let Some(stopped) = acquire_result_for_control(*control_signal.read().await) {
                                         break stopped;
                                     }
@@ -419,6 +423,22 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     &event_manager,
                                     &worker_uuid,
                                     MAINTENANCE_REASON,
+                                )
+                                .await
+                                {
+                                    error!("Download worker commit failed: {err}");
+                                    break 'worker;
+                                }
+                                continue;
+                            }
+                            ProviderAcquireResult::InputRemoved(reason) => {
+                                if let Err(err) = fail_active_download_worker(
+                                    &dq,
+                                    &app_config,
+                                    &client,
+                                    &event_manager,
+                                    &worker_uuid,
+                                    &reason,
                                 )
                                 .await
                                 {

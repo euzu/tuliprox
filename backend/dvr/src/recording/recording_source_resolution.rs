@@ -39,13 +39,13 @@ pub fn resolve_recording_config(
     target_name: &str,
     input_name: &str,
 ) -> Option<ResolvedRecordingConfig> {
+    // A channel fetched through an alias names the alias, the source lists the owning input.
+    let input = sources.get_input_by_member_name(input_name)?;
     let source = sources.sources.iter().find(|source| {
-        source.inputs.iter().any(|configured_input| configured_input.as_ref() == input_name)
-            && source.targets.iter().any(|target| target.name == target_name)
+        source.inputs.contains(&input.name) && source.targets.iter().any(|target| target.name == target_name)
     })?;
     let target = source.targets.iter().find(|target| target.name == target_name)?.clone();
-    let input = sources.inputs.iter().find(|input| input.name.as_ref() == input_name)?.clone();
-    Some(ResolvedRecordingConfig { target, input })
+    Some(ResolvedRecordingConfig { target, input: Arc::clone(input) })
 }
 
 pub fn resolve_recording_target(

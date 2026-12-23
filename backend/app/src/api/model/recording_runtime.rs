@@ -86,7 +86,12 @@ impl RecordingCapacityPort for ProviderCapacityAdapter {
     ) -> BoxFuture<'a, Vec<Arc<str>>> {
         Box::pin(async move {
             let mut inputs = vec![Arc::clone(input_name)];
-            let (Some(app_config), Some(playlists)) = (&self.app_config, &self.playlists) else { return inputs };
+            let Some(app_config) = &self.app_config else { return inputs };
+            // A removed input has no failover: no inputs are offered for it.
+            if !input_name.is_empty() && app_config.get_input_by_member_name(input_name).is_none() {
+                return Vec::new();
+            }
+            let Some(playlists) = &self.playlists else { return inputs };
             let target = app_config.sources.load().get_target_by_name(target_name).cloned();
             let Some(target) = target else { return inputs };
             let resolved = tuliprox_repository::classify_virtual_id(

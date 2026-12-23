@@ -78,6 +78,40 @@ fn a_recording_whose_input_is_gone_gets_no_route() {
     assert_eq!(route.selection, ProxySelection::Default);
 }
 
+#[test]
+fn a_recording_fetched_through_an_alias_belongs_to_the_owning_input() {
+    use super::super::worker::recording_proxy_route;
+    use crate::recording::recording_source_resolution::resolve_recording_config;
+    use std::collections::HashMap;
+    use tuliprox_core::model::{
+        ConfigInput, ConfigSource, ConfigTarget, ProxyAssignments, ProxyClientSet, ProxySelection, ProxySnapshot,
+        SourcesConfig,
+    };
+
+    let app_config = bare_app_config();
+    let input = ConfigInput { name: Arc::from("input_a"), ..ConfigInput::default() };
+    let target = ConfigTarget::from(&shared::model::ConfigTargetDto {
+        name: "target".to_string(),
+        ..shared::model::ConfigTargetDto::default()
+    });
+    app_config.sources.store(Arc::new(SourcesConfig {
+        inputs: vec![Arc::new(input)],
+        sources: vec![ConfigSource { inputs: vec![Arc::from("input_a")], targets: vec![Arc::new(target)] }],
+        group_lookup: HashMap::from([(Arc::from("alias_a"), Arc::from("input_a"))]),
+        ..SourcesConfig::default()
+    }));
+    let clients =
+        HashMap::from([(ProxySelection::Default, Arc::new(ProxyClientSet::direct().expect("default client set")))]);
+    let snapshot = ProxySnapshot::new(ProxyAssignments::default(), clients);
+
+    let route = recording_proxy_route(&app_config, &snapshot, "alias_a", None).expect("the alias has an input");
+    assert_eq!(route.selection, ProxySelection::Default);
+    let sources = app_config.sources.load();
+    let resolved = resolve_recording_config(&sources, "target", "alias_a").expect("the alias is part of the source");
+    assert_eq!((resolved.input.name.as_ref(), resolved.target.name.as_str()), ("input_a", "target"));
+    assert!(resolve_recording_config(&sources, "target", "alias_b").is_none());
+}
+
 #[tokio::test]
 async fn vod_and_series_resume_at_the_saved_byte_offset() {
     for kind in [RecordingKind::Vod, RecordingKind::Series] {
