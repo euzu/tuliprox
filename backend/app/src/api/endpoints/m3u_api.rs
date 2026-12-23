@@ -1754,7 +1754,7 @@ async fn m3u_api_resource(
         None => axum::http::StatusCode::NOT_FOUND.into_response(),
         Some(url) => {
             if user.proxy.is_redirect(m3u_item.item_type) || target.is_force_redirect(m3u_item.item_type) {
-                let input = app_state.app_config.get_input_by_name(&m3u_item.input_name);
+                let input = app_state.app_config.get_input_by_member_name(&m3u_item.input_name);
                 let redirect_url = crate::api::api_utils::resolve_redirect_location(input.as_deref(), &url);
                 match redirect_url {
                     Ok(redirect_url) => {

@@ -358,7 +358,7 @@ fn filter_app_config_by_permissions(
     // returned mask back from the stored value.
     for input in &mut app_config.sources.inputs {
         if let Some(signing) = input.options.as_mut().and_then(|options| options.redirect_signing.as_mut()) {
-            signing.redact_secret();
+            signing.redact_secret_with_tag(signing_secret_tag);
         }
     }
     // The source editor selects scan directories by name, so a
@@ -783,7 +783,15 @@ fn restore_written_signing_secrets(
     }
 }
 
-/// Puts the stored signing secret back when the client returned the mask unchanged.
+/// Tells masked signing secrets apart without revealing them: the key is random and stays in this process.
+fn signing_secret_tag(secret: &str) -> String {
+    static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+    blake3::keyed_hash(&KEY, secret.as_bytes()).to_hex()[..16].to_string()
+}
+
+/// Puts the stored signing secret back when the client returned the mask unchanged. The tag of the
+/// mask finds the secret, so an input that was renamed or moved keeps its own. A mask without a tag
+/// falls back to the input name.
 fn restore_signing_secrets(
     incoming: &mut shared::model::SourcesConfigDto,
     stored: &shared::model::SourcesConfigDto,
@@ -798,10 +806,15 @@ fn restore_signing_secrets(
         let stored_secret = stored
             .inputs
             .iter()
-            .find(|candidate| candidate.name == input.name)
-            .and_then(|candidate| candidate.options.as_ref())
-            .and_then(|options| options.redirect_signing.as_ref())
-            .map(|stored| stored.secret.clone());
+            .filter_map(|candidate| {
+                let secret = &candidate.options.as_ref()?.redirect_signing.as_ref()?.secret;
+                Some((&candidate.name, secret))
+            })
+            .find(|(name, secret)| match signing.redaction_tag() {
+                Some(tag) => signing_secret_tag(secret) == tag,
+                None => **name == input.name,
+            })
+            .map(|(_, secret)| secret.clone());
         match stored_secret {
             Some(secret) => signing.restore_secret(&secret),
             None => return Err(redacted_secret_error(&input.name)),
@@ -3287,9 +3300,14 @@ mod tests {
 
         let mut literal = app_with("literal-secret-value");
         filter_app_config_by_permissions(&mut literal, None, false, false);
-        assert_eq!(secret_of(&literal), REDACTED_SECRET);
+        assert!(secret_of(&literal).starts_with(REDACTED_SECRET), "{}", secret_of(&literal));
+        assert!(!secret_of(&literal).contains("literal-secret-value"));
 
         let stored = app_with("literal-secret-value");
+        let mut plain_mask = app_with(REDACTED_SECRET);
+        restore_signing_secrets(&mut plain_mask.sources, &stored.sources).expect("a plain mask goes by the name");
+        assert_eq!(secret_of(&plain_mask), "literal-secret-value");
+
         let mut incoming = literal.sources.clone();
         restore_signing_secrets(&mut incoming, &stored.sources).expect("restore");
         assert_eq!(
@@ -3304,6 +3322,42 @@ mod tests {
         let mut orphan = literal.sources.clone();
         let empty = shared::model::SourcesConfigDto::default();
         assert!(restore_signing_secrets(&mut orphan, &empty).is_err(), "a mask without a stored value must fail");
+    }
+
+    #[test]
+    fn renamed_and_swapped_inputs_keep_their_own_signing_secret() {
+        use shared::{
+            model::{ConfigInputDto, ConfigInputOptionsDto, RedirectSigningDto},
+            utils::Internable,
+        };
+
+        let input = |name: &str, secret: &str| ConfigInputDto {
+            name: name.intern(),
+            options: Some(ConfigInputOptionsDto {
+                redirect_signing: Some(RedirectSigningDto { secret: secret.to_string(), ..Default::default() }),
+                ..ConfigInputOptionsDto::default()
+            }),
+            ..ConfigInputDto::default()
+        };
+        let mut stored = AppConfigDto::default();
+        stored.sources.inputs = vec![input("a", "secret-a"), input("b", "secret-b"), input("c", "secret-c")];
+        let mut shown = stored.clone();
+        filter_app_config_by_permissions(&mut shown, None, false, false);
+
+        let mut incoming = shown.sources;
+        incoming.inputs[0].name = "b".intern();
+        incoming.inputs[1].name = "a".intern();
+        incoming.inputs[2].name = "new".intern();
+        restore_signing_secrets(&mut incoming, &stored.sources).expect("every mask has a stored secret");
+        let secrets: Vec<(&str, &str)> = incoming
+            .inputs
+            .iter()
+            .map(|input| {
+                let signing = input.options.as_ref().and_then(|options| options.redirect_signing.as_ref());
+                (input.name.as_ref(), signing.expect("signing").secret.as_str())
+            })
+            .collect();
+        assert_eq!(secrets, vec![("b", "secret-a"), ("a", "secret-b"), ("new", "secret-c")]);
     }
 
     #[tokio::test]

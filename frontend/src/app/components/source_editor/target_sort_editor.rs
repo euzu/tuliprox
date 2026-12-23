@@ -87,6 +87,13 @@ pub fn sort_field_options(target: SortTarget, current: ItemField) -> Vec<ItemFie
     fields
 }
 
+/// The field and touched flag after a target selection: a selection that moves
+/// the shown field counts as touching it, so a round trip keeps the shown field.
+pub fn field_after_target_selection(current: ItemField, target: SortTarget, touched: bool) -> (ItemField, bool) {
+    let next = field_after_target_change(current, target);
+    (next, touched || next != current)
+}
+
 /// The field a dialog switching `target` starts from: `Group` for group
 /// rules, and the channel default when coming from `Group`.
 pub fn field_after_target_change(current: ItemField, target: SortTarget) -> ItemField {
@@ -352,8 +359,10 @@ pub fn TargetSortEditor(props: &TargetSortEditorProps) -> Html {
         Callback::from(move |(_name, selection): (String, DropDownSelection)| {
             if let Some(value) = selection_first(&selection) {
                 if let Ok(target) = SortTarget::from_str(value) {
-                    draft_field.set(field_after_target_change(*draft_field, target));
-                    draft_field_touched.set(false);
+                    let (next_field, next_touched) =
+                        field_after_target_selection(*draft_field, target, *draft_field_touched);
+                    draft_field.set(next_field);
+                    draft_field_touched.set(next_touched);
                     draft_target.set(target);
                 }
             }
@@ -740,8 +749,8 @@ pub fn TargetSortEditor(props: &TargetSortEditorProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::{
-        field_after_target_change, saved_rule, sequence_entry_error, sequence_with_pending, sort_field_options,
-        sort_to_option, upsert_rule, with_rules, CHANNEL_SORT_FIELDS,
+        field_after_target_change, field_after_target_selection, saved_rule, sequence_entry_error,
+        sequence_with_pending, sort_field_options, sort_to_option, upsert_rule, with_rules, CHANNEL_SORT_FIELDS,
     };
     use shared::model::{
         ConfigSortDto, ConfigSortRuleDto, ItemField, PatternTemplate, SortOrder, SortTarget, TemplateValue,
@@ -828,6 +837,43 @@ mod tests {
         assert_eq!(field_after_target_change(ItemField::Title, SortTarget::Group), ItemField::Group);
         assert_eq!(field_after_target_change(ItemField::Group, SortTarget::Channel), ItemField::Title);
         assert_eq!(field_after_target_change(ItemField::Name, SortTarget::Channel), ItemField::Name);
+    }
+
+    #[test]
+    fn a_target_round_trip_keeps_the_field_it_showed_last() {
+        let original = rule(SortTarget::Channel, ItemField::Name, None);
+        let (field, touched) = field_after_target_selection(original.field, SortTarget::Group, false);
+        assert_eq!((field, touched), (ItemField::Group, true));
+        let (field, touched) = field_after_target_selection(field, SortTarget::Channel, touched);
+        assert_eq!((field, touched), (ItemField::Title, true));
+        let saved = saved_rule(
+            Some(&original),
+            SortTarget::Channel,
+            field,
+            touched,
+            SortOrder::Asc,
+            false,
+            original.filter.clone(),
+            &[],
+            false,
+        );
+        assert_eq!(saved.field, ItemField::Title);
+
+        // Reselecting the same target touches nothing: the saved field survives.
+        let (field, touched) = field_after_target_selection(ItemField::Name, SortTarget::Channel, false);
+        assert_eq!((field, touched), (ItemField::Name, false));
+        let saved = saved_rule(
+            Some(&original),
+            SortTarget::Channel,
+            field,
+            touched,
+            SortOrder::Asc,
+            false,
+            original.filter.clone(),
+            &[],
+            false,
+        );
+        assert_eq!(saved.field, ItemField::Name);
     }
 
     #[test]

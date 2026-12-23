@@ -152,6 +152,15 @@ mod tests {
         }
     }
 
+    fn plugin_input_block(id: u16) -> Block {
+        Block {
+            id,
+            block_type: BlockType::InputPlugin,
+            position: (0.0, 0.0),
+            instance: BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::Plugin))),
+        }
+    }
+
     fn input(block: &Block) -> &ConfigInputDto {
         match &block.instance {
             BlockInstance::Input(input) => input,
@@ -172,6 +181,17 @@ mod tests {
         assert_eq!(connections, expected);
         sync_epg_connections(&blocks, &mut connections);
         assert_eq!(connections, expected);
+    }
+
+    #[test]
+    fn a_plugin_input_shows_and_follows_its_named_guide_links() {
+        assert!(BlockType::InputPlugin.accepts_epg_source());
+        assert!(BlockType::InputPlugin.has_input_port());
+        let mut blocks = vec![epg_block(1, "guide"), plugin_input_block(2)];
+        add_link(&mut blocks[1], "guide");
+        let mut connections = Vec::new();
+        sync_epg_connections(&blocks, &mut connections);
+        assert_eq!(connections, vec![Connection { from: 1, to: 2 }]);
     }
 
     #[test]
