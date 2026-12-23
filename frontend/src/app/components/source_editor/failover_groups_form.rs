@@ -216,6 +216,14 @@ pub(super) fn TargetFailoverGroupsView(props: &TargetFailoverGroupsViewProps) ->
                 set: |config, value| config.name_strip_quality = value,
                 global: |global| global.name_strip_quality,
             }, bool_label) }
+            { override_row!(OverrideField::<bool> {
+                label: "LABEL.FAILOVER_GROUPS_KEEP_MEMBERS",
+                field_id: "FAILOVER_GROUPS_CONFIG.KEEP_MEMBERS",
+                values: &[true, false],
+                get: |config| config.keep_members,
+                set: |config, value| config.keep_members = value,
+                global: |global| global.keep_members,
+            }, bool_label) }
             { override_row!(OverrideField::<FailoverGroupPolicy> {
                 label: "LABEL.FAILOVER_GROUPS_POLICY",
                 field_id: "FAILOVER_GROUPS_CONFIG.POLICY",

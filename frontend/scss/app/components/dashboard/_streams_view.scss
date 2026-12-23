@@ -220,6 +220,37 @@
     color: var(--stream-tech-chip-video-codec-color);
   }
 
+  &__viewer-count {
+    font-weight: bold;
+  }
+
+  &__viewers {
+    display: flex;
+    flex-flow: column;
+    margin: var(--margin-small) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  &__viewer {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    padding-block: var(--padding-small);
+    border-top: 1px solid var(--card-border-color);
+  }
+
+  &__viewer-name {
+    display: flex;
+    flex: 1 1 10rem;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-small);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
   &__user-comment {
     color: var(--modest-text-color);
   }

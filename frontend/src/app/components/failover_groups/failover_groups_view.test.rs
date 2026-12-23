@@ -294,6 +294,8 @@ fn member_rows_pair_health_by_reference() {
             confidence: None,
             failure_streak: 0,
             resolution: None,
+            picture_size: None,
+            fps: None,
             codec: None,
             bitrate_kbps: Some(3000),
             circuit: "closed".to_string(),
