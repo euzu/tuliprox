@@ -1,5 +1,8 @@
 use crate::{
-    api::model::{AppState, UserApiRequest},
+    api::{
+        api_utils::PlaybackSource,
+        model::{AppState, UserApiRequest},
+    },
     model::{AppConfig, ConfigInput, ConfigTarget, ProxyUserCredentials},
 };
 use shared::model::ProxyType;
@@ -146,6 +149,28 @@ pub(crate) fn recording_headers_differ(app_config: &AppConfig, input: &ConfigInp
     let sources = app_config.sources.load();
     let original_input = sources.get_input_by_name(&input.name);
     adds_recording_headers(recording_headers, original_input.map_or(input, |v| v.as_ref()))
+}
+
+/// Whether the recording headers change the upstream request on any input the playback can open. A group
+/// playback can start on or switch to every member, so one differing member rules out sharing for all.
+pub(crate) fn recording_headers_differ_for_source(app_config: &AppConfig, source: &PlaybackSource<'_>) -> bool {
+    match source {
+        PlaybackSource::Single { input, .. } => recording_headers_differ(app_config, input),
+        PlaybackSource::Group { group, .. } => {
+            recording_headers_differ_for_inputs(app_config, group.members.iter().map(|member| &member.input_name))
+        }
+    }
+}
+
+/// Like [`recording_headers_differ`] for several inputs; an input that is not configured cannot be opened.
+pub(crate) fn recording_headers_differ_for_inputs<'a>(
+    app_config: &AppConfig,
+    input_names: impl IntoIterator<Item = &'a Arc<str>>,
+) -> bool {
+    input_names
+        .into_iter()
+        .filter_map(|name| app_config.get_input_by_name(name))
+        .any(|input| recording_headers_differ(app_config, &input))
 }
 
 /// Whether merging the recording headers adds one the input does not set itself;

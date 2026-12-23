@@ -556,6 +556,7 @@ impl ConfigFile {
             return Err(err);
         }
 
+        let sources_reloaded = matches!(follow_up, PreparedFollowUp::Sources(_));
         let follow_up_result: Result<(), TuliproxError> = match follow_up {
             PreparedFollowUp::Unchanged => Ok(()),
             PreparedFollowUp::Sources(prepared) => Self::apply_sources_reload(app_state, *prepared, false).await,
@@ -590,6 +591,9 @@ impl ConfigFile {
             Self::announce_failover_change(app_state, &swap.previous, &swap.next).await;
         }
 
+        if sources_reloaded {
+            app_state.event_manager.send_event(EventMessage::ConfigChange(ConfigType::Sources));
+        }
         info!("Loaded config file {config_file}");
         Ok(())
     }
@@ -1069,7 +1073,11 @@ mod tests {
                 &config_yml,
                 format!("{MINIMAL_CONFIG}storage_dir: {}\nmapping_path: mapping_{name}.yml\n", storage.display()),
             )?;
+            let mut events = app_state.event_manager.get_event_channel();
             ConfigFile::Config.reload(&config_yml, &app_state).await?;
+            let announced = std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, EventMessage::ConfigChange(shared::model::ConfigType::Sources)));
+            assert!(announced, "the web UI reloads the sources");
             let has_mapping = app_state.app_config.sources.load().sources[0].targets[0].mapping.load().is_some();
             assert_eq!(has_mapping, applied, "mapping_{name}.yml must be the one in use");
         }

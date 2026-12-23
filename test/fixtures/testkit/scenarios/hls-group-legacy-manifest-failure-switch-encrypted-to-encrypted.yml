@@ -53,7 +53,7 @@ steps:
   - command_id: read-after-switch
     pause_millis: 6000
   - command_id: stop-playback
-    stop: { playback_id: playback-1 }
+    stop: { playback_id: playback-1, after_account: input-b }
     assert_origin:
       latest_segment_account: input-b
 policy_contract:

@@ -145,6 +145,51 @@ async fn a_recording_can_be_served_by_the_slot_of_another_member() {
 }
 
 #[tokio::test]
+async fn recording_headers_missing_on_one_member_rule_out_sharing_for_the_whole_group() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).build().await;
+    let app_config = &env.app_state.app_config;
+    let mut config = app_config.config.load().as_ref().clone();
+    let mut recording = tuliprox_core::model::RecordingConfig::from(&shared::model::RecordingConfigDto::default());
+    recording.headers = std::collections::HashMap::from([("X-Custom-Rec".to_string(), "value".to_string())]);
+    let mut video = config
+        .video
+        .clone()
+        .unwrap_or_else(|| tuliprox_core::model::VideoConfig::from(&shared::model::VideoConfigDto::default()));
+    video.recording = Some(recording);
+    config.video = Some(video);
+    app_config.config.store(Arc::new(config));
+    let set_header = |names: &[&str]| {
+        let mut sources = app_config.sources.load().as_ref().clone();
+        for input in &mut sources.inputs {
+            if names.contains(&input.name.as_ref()) {
+                for name in ["x-custom-rec", "user-agent"] {
+                    Arc::make_mut(input).headers.insert(name.to_string(), "own".to_string());
+                }
+            }
+        }
+        app_config.sources.store(Arc::new(sources));
+    };
+    let classified = tuliprox_repository::classify_virtual_id(
+        app_config,
+        &env.app_state.playlists,
+        &env.target,
+        shared::model::VirtualId::new(env.group_vid),
+    )
+    .await;
+    let source = crate::api::api_utils::PlaybackSource::Group {
+        group: Arc::clone(classified.group().expect("group")),
+        mode: tuliprox_session::failover_group::SelectionMode::Live,
+        prefer: Some(0),
+    };
+    let differ = || crate::api::api_utils::auth::recording_headers_differ_for_source(app_config, &source);
+
+    set_header(&["solis"]);
+    assert!(differ(), "korath still gets an extra header");
+    set_header(&["korath"]);
+    assert!(!differ(), "no member gets an extra header");
+}
+
+#[tokio::test]
 async fn a_recording_never_moves_to_a_member_in_maintenance_or_records_a_notice() {
     let env = GroupPlaybackEnv::builder(&["solis", "korath"]).origin_status("solis", 503).build().await;
     env.app_state.maintenance.add("korath", None, 1).await.expect("maintenance");

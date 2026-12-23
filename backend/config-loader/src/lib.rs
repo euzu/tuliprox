@@ -1343,17 +1343,24 @@ fn take_env_scalars(value: &mut Value, scalars: &mut Vec<String>) {
     }
 }
 
-/// Position of a YAML error, with the field name for an unknown or missing field. The parser quotes the text
-/// around an error and the values it stumbled over; both can be a password of the file and are left out.
+/// Position of a YAML error, with the field name for a missing field. The parser quotes the text around an
+/// error, the values it stumbled over and unknown field names; all of them can be a password of the file, or
+/// one that an env reference resolved to, and are left out.
 fn yaml_error_without_content(err: &serde_saphyr::Error) -> String {
     let message = err.render_with_options(serde_saphyr::render_options! { snippets: serde_saphyr::SnippetMode::Off });
-    let field = ["unknown field `", "missing field `"].into_iter().find_map(|start| {
-        let (_, rest) = message.split_once(start)?;
-        let (name, _) = rest.split_once('`')?;
-        let is_name = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        is_name.then(|| format!("{start}{name}`"))
-    });
-    let reason = field.unwrap_or_else(|| "invalid YAML or a value of the wrong type".to_string());
+    // The parser takes the name of a missing field from the schema, unless an unknown field stands before it.
+    let reason = if message.contains("unknown field `") {
+        "unknown field".to_string()
+    } else {
+        message
+            .split_once("missing field `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .filter(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .map_or_else(
+                || "invalid YAML or a value of the wrong type".to_string(),
+                |(name, _)| format!("missing field `{name}`"),
+            )
+    };
     match err.location() {
         Some(location) => format!("{reason} at line {}, column {}", location.line(), location.column()),
         None => reason,
@@ -4180,8 +4187,8 @@ plans:
         };
 
         let unknown = message("inputs:\n  - name: demo\n    passwort: plainsecret9\nsources: []\n");
-        assert!(unknown.contains("passwort") && unknown.contains("line 3"), "{unknown}");
-        assert!(!unknown.contains("plainsecret9"), "{unknown}");
+        assert!(unknown.starts_with("unknown field at line 3"), "{unknown}");
+        assert!(!unknown.contains("passwort") && !unknown.contains("plainsecret9"), "{unknown}");
         for value in ["plainsecret9", "'plain\"secret9'", "47119"] {
             let wrong_type = message(&format!("inputs: {value}\nsources: []\n"));
             assert!(wrong_type.contains("line 1"), "{wrong_type}");
@@ -4194,7 +4201,7 @@ plans:
         ] {
             if let Err(err) = shared::utils::yaml_from_str::<shared::model::SourcesConfigDto>(yaml) {
                 let text = super::yaml_error_without_content(&err);
-                assert!(text.starts_with("unknown field") || !text.contains("plainsecret9"), "{text}");
+                assert!(!text.contains("plainsecret9"), "{text}");
             }
         }
     }

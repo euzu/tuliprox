@@ -126,6 +126,9 @@ impl HlsOriginProfile {
         if self.accounts.keys().any(String::is_empty) {
             return Err(TestkitError::Configuration("HLS profile account names must not be empty".to_owned()));
         }
+        if self.accounts.keys().any(|name| name.contains(';')) {
+            return Err(TestkitError::Configuration("HLS profile account names must not contain ';'".to_owned()));
+        }
         Ok(())
     }
 
@@ -316,7 +319,7 @@ fn encrypt_aes128_cbc(padded: &[u8], cipher: &Aes128, iv: &[u8; AES_BLOCK_BYTES]
 
 const ACCOUNT_TOKEN_PREFIX: &[u8] = b"tpx-account=";
 
-/// Account marker bytes carried inside fMP4 init and media segments.
+/// Account marker bytes carried inside init and media segments; `;` ends the name.
 #[must_use]
 pub fn account_token_bytes(label: &str) -> Vec<u8> { format!("tpx-account={label};").into_bytes() }
 
@@ -325,19 +328,9 @@ pub fn account_token_bytes(label: &str) -> Vec<u8> { format!("tpx-account={label
 pub fn extract_account_token(bytes: &[u8]) -> Option<String> {
     let start = bytes.windows(ACCOUNT_TOKEN_PREFIX.len()).position(|window| window == ACCOUNT_TOKEN_PREFIX)?
         + ACCOUNT_TOKEN_PREFIX.len();
-    let mut end = start;
-    while end < bytes.len() {
-        let byte = bytes[end];
-        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
-            end += 1;
-        } else {
-            break;
-        }
-    }
-    if end == start {
-        return None;
-    }
-    String::from_utf8(bytes[start..end].to_vec()).ok()
+    let len = bytes[start..].iter().position(|byte| *byte == b';')?;
+    let name = std::str::from_utf8(&bytes[start..start + len]).ok()?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn fmp4_box(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {

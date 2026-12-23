@@ -883,6 +883,9 @@ pub struct Start {
 #[serde(deny_unknown_fields)]
 pub struct Stop {
     pub playback_id: String,
+    /// Stop only after the held HLS viewer decoded and validated a segment of this origin account.
+    #[serde(default)]
+    pub after_account: Option<String>,
 }
 
 /// A controller-side step that arms or disarms one origin fault mid-scenario.
