@@ -99,7 +99,9 @@ impl BlockType {
     pub fn is_plugin(&self) -> bool { matches!(self, Self::InputPlugin | Self::OutputPlugin) }
 
     /// Inputs that read a guide from `epg.sources`.
-    pub fn accepts_epg_source(&self) -> bool { matches!(self, Self::InputXtream | Self::InputM3u | Self::InputStalker) }
+    pub fn accepts_epg_source(&self) -> bool {
+        matches!(self, Self::InputXtream | Self::InputM3u | Self::InputStalker | Self::InputPlugin)
+    }
 
     /// Left port — block can receive a connection.
     pub fn has_input_port(&self) -> bool { self.is_target() || self.is_output() || self.accepts_epg_source() }

@@ -497,7 +497,7 @@
     "NAMED_EPG_SOURCE": {
       "NAME": "Nombre único de esta fuente EPG. Las entradas hacen referencia a él y el estado EPG lo muestra.",
       "TYPE": "XMLTV para una guía con canales y programas, ICS para un calendario que se convierte en un canal.",
-      "URL": "URL o ruta local de la guía. Todas las entradas conectadas comparten una sola descarga.",
+      "URL": "URL o ruta local de la guía. Todas las entradas conectadas comparten una sola descarga, salvo que las entradas usen rutas de proxy o encabezados diferentes, lo que puede causar descargas separadas.",
       "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee.",
       "CHANNEL_ID": "ID del canal que se crea a partir del calendario. Los canales de la lista hacen referencia a él con su ID EPG.",
       "CHANNEL_TITLE": "Nombre visible del canal del calendario. Vacío usa el ID de canal.",
@@ -897,7 +897,7 @@
       "TYPE": "El tipo de tarea a realizar en el momento programado (p. ej. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Complemento instalado al que pertenece la tarea programada.",
       "PLUGIN_TASK": "Tarea declarada en el manifiesto del complemento seleccionado.",
-      "EPG_SOURCES": "Fuentes EPG con nombre (`epg_sources` en source.yml) para descargar según lo programado. Sin selección se descargan todas las fuentes EPG, incluidas las fuentes con su propia URL en una entrada. Con selección solo se descargan las fuentes con nombre."
+      "EPG_SOURCES": "Fuentes EPG con nombre (`epg_sources` en source.yml) para descargar según lo programado. Sin selección se descargan todas las fuentes EPG, incluidas las fuentes con su propia URL en una entrada. Con selección solo se descargan las fuentes con nombre, más cualquier guía que nunca se haya almacenado, con nombre o sin él, porque el destino la perdería en caso contrario."
     },
     "STAGED_INPUT": {
       "HEADERS": "Cabeceras HTTP personalizadas enviadas al obtener esta configuración por etapas.",
@@ -3908,7 +3908,7 @@
     "TEMPLATES_SAVED": "Archivo de plantilla guardado.",
     "TEMPLATES_LOAD_FAILED": "No se pudieron cargar los archivos de plantilla: {error}",
     "TEMPLATES_NO_FILES": "No se encontró ningún archivo de plantilla.",
-    "TEMPLATES_NO_FILES_HINT": "Establece template_path en config.yml a un archivo template.yml o a una carpeta con archivos YAML de plantillas y luego recarga esta página.",
+    "TEMPLATES_NO_FILES_HINT": "Establece template_path en config.yml a un archivo template.yml o a una carpeta con archivos YAML de plantillas, luego reinicia el servidor y recarga esta página.",
     "TEMPLATES_CHANGED_ELSEWHERE": "Este archivo de plantilla cambió en otro lugar (archivo u otra pestaña). Recarga y descarta tus cambios, o sigue editando. Guardar será rechazado hasta que recargues.",
     "TEMPLATES_EXTERNAL_CHANGE": "Los archivos de plantilla cambiaron en otro lugar. Recarga para obtener el texto actual o sigue editando tu texto sin guardar.",
     "TEMPLATES_READ_ONLY": "Solo lectura: necesitas el permiso de escritura de configuración para editar archivos de plantilla.",

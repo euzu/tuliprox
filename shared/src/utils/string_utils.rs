@@ -170,10 +170,13 @@ pub fn small_vecs_equal_unordered<T: PartialEq>(a: &[T], b: &[T]) -> bool {
         return false;
     }
 
+    let mut used = vec![false; b.len()];
     for item in a {
-        if !b.iter().any(|x| x == item) {
+        let Some(index) = b.iter().enumerate().find(|(index, x)| !used[*index] && *x == item).map(|(index, _)| index)
+        else {
             return false;
-        }
+        };
+        used[index] = true;
     }
     true
 }
@@ -671,6 +674,15 @@ mod charset_tests {
     fn empty_effective_charset_is_error() {
         assert!(build_charset("ab", "ab").is_err());
         assert!(build_charset("", "").is_err());
+    }
+
+    #[test]
+    fn equal_unordered_counts_duplicates() {
+        assert!(small_vecs_equal_unordered(&["a", "b"], &["b", "a"]));
+        assert!(small_vecs_equal_unordered(&["a", "a"], &["a", "a"]));
+        assert!(!small_vecs_equal_unordered(&["sport", "sport"], &["sport", "news"]));
+        assert!(!small_vecs_equal_unordered(&["sport", "news"], &["sport", "sport"]));
+        assert!(!small_vecs_equal_unordered(&["a"], &["a", "a"]));
     }
 
     #[test]

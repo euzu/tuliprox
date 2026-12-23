@@ -809,7 +809,7 @@ inputs:
 
 | Parameter                                           | Type   | Required | Description                                                                                     |
 | :-------------------------------------------------- | :----- | :------: | :---------------------------------------------------------------------------------------------- |
-| `name`                                              | String |   Yes    | Unique name. `auto` is not allowed. The EPG status shows it instead of the host of the URL.     |
+| `name`                                              | String |   Yes    | Unique name. The EPG status shows it instead of the host of the URL.                            |
 | `type`                                              | Enum   |    No    | `xmltv` (default) or `ics`.                                                                     |
 | `url`                                               | String |   Yes    | URL or local path of the guide. `auto` is refused, because it is built from one single input.   |
 | `cache_duration`                                    | String |    No    | Like `cache_duration` of a source of an input. Empty uses the value of the input that reads it. |

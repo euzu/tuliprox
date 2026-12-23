@@ -505,7 +505,7 @@
     "NAMED_EPG_SOURCE": {
       "NAME": "Eindeutiger Name dieser EPG-Quelle. Inputs verweisen darauf, und der EPG-Status zeigt ihn an.",
       "TYPE": "XMLTV für ein Programm mit Sendern und Sendungen, ICS für einen Kalender, aus dem ein Sender wird.",
-      "URL": "URL oder lokaler Pfad des Programms. Alle verbundenen Inputs teilen sich einen Download.",
+      "URL": "URL oder lokaler Pfad des Programms. Alle verbundenen Inputs teilen sich einen Download, es sei denn, die Inputs verwenden unterschiedliche Proxy-Routen oder Header, was getrennte Downloads verursachen kann.",
       "CACHE_DURATION": "Wie lange das geladene Programm weiterverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, der es liest.",
       "CHANNEL_ID": "ID des Senders, der aus dem Kalender entsteht. Sender der Playlist verweisen über ihre EPG-ID darauf.",
       "CHANNEL_TITLE": "Anzeigename des Kalendersenders. Leer gilt die Sender-ID.",
@@ -898,7 +898,7 @@
       "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
       "PLUGIN": "Installiertes Plugin, dem der geplante Task gehört.",
       "PLUGIN_TASK": "Im Manifest des ausgewählten Plugins definierter Task für den Zeitplan.",
-      "EPG_SOURCES": "Benannte EPG-Quellen (`epg_sources` in source.yml), die planmäßig heruntergeladen werden. Ohne Auswahl werden alle EPG-Quellen heruntergeladen, auch Quellen mit eigener URL in einer Eingabe. Mit Auswahl werden nur die benannten Quellen heruntergeladen."
+      "EPG_SOURCES": "Benannte EPG-Quellen (`epg_sources` in source.yml), die planmäßig heruntergeladen werden. Ohne Auswahl werden alle EPG-Quellen heruntergeladen, auch Quellen mit eigener URL in einer Eingabe. Mit Auswahl werden nur die benannten Quellen heruntergeladen, plus jedes Programm, das noch nie gespeichert wurde, benannt oder nicht, weil das Ziel es sonst verlieren würde."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -3916,7 +3916,7 @@
     "TEMPLATES_SAVED": "Template-Datei gespeichert.",
     "TEMPLATES_LOAD_FAILED": "Template-Dateien konnten nicht geladen werden: {error}",
     "TEMPLATES_NO_FILES": "Keine Template-Datei gefunden.",
-    "TEMPLATES_NO_FILES_HINT": "Setze template_path in der config.yml auf eine template.yml-Datei oder auf ein Verzeichnis mit YAML-Template-Dateien und lade diese Seite dann neu.",
+    "TEMPLATES_NO_FILES_HINT": "Setze template_path in der config.yml auf eine template.yml-Datei oder auf ein Verzeichnis mit YAML-Template-Dateien, starte dann den Server neu und lade diese Seite neu.",
     "TEMPLATES_CHANGED_ELSEWHERE": "Diese Template-Datei wurde anderswo geändert (Datei oder anderer Tab). Neu laden und deine Änderungen verwerfen oder weiter bearbeiten? Das Speichern wird abgelehnt, bis du neu lädst.",
     "TEMPLATES_EXTERNAL_CHANGE": "Die Template-Dateien wurden anderswo geändert. Lade neu, um den aktuellen Text zu erhalten, oder bearbeite deinen nicht gespeicherten Text weiter.",
     "TEMPLATES_READ_ONLY": "Nur lesend: Zum Bearbeiten von Template-Dateien brauchst du die Schreibberechtigung für die Konfiguration.",
