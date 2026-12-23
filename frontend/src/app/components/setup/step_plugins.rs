@@ -23,10 +23,7 @@ pub fn PluginsStep() -> Html {
         let setup_ctx = setup_ctx.clone();
         Callback::from(move |_| move_to_next_step(&setup_ctx, step))
     };
-    let next_title = setup_ctx.next_step(step).map_or_else(
-        || translate.t("SETUP.LABEL.NEXT"),
-        |next| format!("{}: {}", translate.t("SETUP.LABEL.NEXT"), translate.t(next.title_key())),
-    );
+    let next_title = setup_ctx.next_title(&translate, step);
 
     html! {
         <div class="tp__setup__step tp__setup__step-plugins">
@@ -37,20 +34,13 @@ pub fn PluginsStep() -> Html {
                 <div class="tp__config-view__body">
                     <div class="tp__webui-config-view__info tp__config-view-page__info">
                         <span class="info">
-                            {format!(
-                                "{} {}/{}: {}",
-                                translate.t("SETUP.LABEL.STEP"),
-                                setup_ctx.step_position(step),
-                                setup_ctx.step_total(),
-                                translate.t(step.description_key())
-                            )}
+                            {setup_ctx.step_message(&translate, step)}
                         </span>
                     </div>
                     <PluginSlot slot={PluginSlotDto::SetupWizardStep} />
                 </div>
                 <div class="tp__config-view__toolbar tp__form-page__toolbar">
                     <TextButton
-                        class="secondary"
                         name="setup_plugins_previous"
                         icon="ArrowLeft"
                         title={translate.t("SETUP.LABEL.BACK")}

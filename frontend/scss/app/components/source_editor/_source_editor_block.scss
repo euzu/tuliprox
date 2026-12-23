@@ -130,7 +130,8 @@ $port-size: 10px;
     box-sizing: border-box;
     width: 100%;
     height: $block-height;
-    padding: 0 var(--padding-default) 0 var(--padding-small);
+    padding-block: 0;
+    padding-inline: var(--padding-small) var(--padding-default);
     border: 1px solid var(--border-color);
     border-radius: var(--border-radius);
     // Cards are translucent in dark themes, a block has to cover the lines behind it.

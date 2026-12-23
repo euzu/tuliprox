@@ -2281,6 +2281,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Weekly timeslot",
     "RECORDING_RULE_SERIES_ID": "Series ID (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Title pattern (optional)",
+    "ADD_RECORDING_RULE": "Regel hinzufügen",
     "RECORDING_RULES": "Recurring Rules",
     "RECORDING_FORM_TARGET_ID": "Target ID",
     "RECORDING_FORM_VIRTUAL_ID": "Virtual ID",

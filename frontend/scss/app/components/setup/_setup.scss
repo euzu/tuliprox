@@ -53,7 +53,7 @@
     color: var(--text-color);
     background: transparent;
     cursor: pointer;
-    text-align: left;
+    text-align: start;
     transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 
     &:hover:enabled {
@@ -61,12 +61,18 @@
     }
 
     &.active {
-      border-color: var(--theme-primary);
-      background: var(--setup-sidebar-item-active-background-color);
+      background: var(--menu-item-active-background-color);
+      font-weight: 600;
+
+      .tp__setup-sidebar__index {
+        border-color: var(--text-button-primary-border-color);
+        background: var(--text-button-primary-background-color);
+        color: var(--text-button-primary-color);
+      }
     }
 
     &.locked {
-      opacity: 0.45;
+      color: var(--modest-text-color);
       cursor: not-allowed;
     }
   }
@@ -79,8 +85,9 @@
     height: 1.6rem;
     font-size: var(--font-size-xs);
     border-radius: 999px;
-    background: var(--table-header-background-color);
-    color: var(--modest-text-color);
+    border: 1px solid var(--border-color);
+    box-sizing: border-box;
+    color: inherit;
     flex-shrink: 0;
   }
 
@@ -101,10 +108,26 @@
 
 .tp__setup__step {
   width: 100%;
+
+  // The step text explains, it does not warn.
+  .tp__config-view-page__info .info {
+    color: var(--modest-text-color);
+  }
+
+  // Back on one side, next on the other.
+  .tp__form-page__toolbar {
+    justify-content: flex-start;
+
+    > .tp__text-button:last-child {
+      margin-inline-start: auto;
+    }
+  }
 }
 
 .tp__setup__step-sources-card {
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .tp__setup__source-editor-wrap {
@@ -116,6 +139,11 @@
 
 .tp__setup__source-editor-wrap .tp__source-editor {
   height: 100%;
+}
+
+// The step shows the title already.
+.tp__setup__source-editor-wrap .tp__page-header {
+  display: none;
 }
 
 .tp__setup__source-editor-wrap .tp__source-editor__content {
@@ -144,14 +172,17 @@
     touch-action: pan-x pan-y;
     -webkit-overflow-scrolling: touch;
 
+    flex: none;
+    scrollbar-width: none;
+
     &__list {
       flex-flow: row;
       align-items: stretch;
       min-width: max-content;
     }
 
-    &__item-wrap {
-      min-width: 11rem;
+    &__item {
+      white-space: nowrap;
     }
   }
 

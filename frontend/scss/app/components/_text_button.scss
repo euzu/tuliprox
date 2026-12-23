@@ -122,6 +122,26 @@
   }
 }
 
+// Reads as text, for names inside cards, tables and lists that open something.
+.tp__text-button.link:not(.active) {
+  min-height: 0;
+  padding-block: var(--padding-micro);
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text-color);
+  fill: currentColor;
+  @include text-button-highlight {
+    background-color: transparent;
+    color: var(--playlist-stats-link-color);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+    outline: none;
+  }
+  &:focus-visible {
+    border-color: var(--input-focus-border-color);
+  }
+}
+
 .tp__text-button.active,
 .tp__text-button.primary.active,
 .tp__text-button.secondary.active,

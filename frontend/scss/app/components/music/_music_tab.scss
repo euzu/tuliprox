@@ -26,9 +26,9 @@
       box-sizing: border-box;
 
       &.active {
-        background-color: var(--text-button-active-background-color);
-        color: var(--text-button-active-color);
-        fill: var(--text-button-active-color);
+        background-color: var(--menu-item-active-background-color);
+        color: var(--text-color);
+        fill: var(--text-color);
       }
     }
   }
@@ -359,7 +359,8 @@
     gap: var(--gap-small);
   }
 
-  &__genre-chip {
+  &__genre-chip.tp__text-button {
+    min-height: 0;
     padding: var(--tag-padding);
     border: 1px solid var(--card-border-color);
     border-radius: var(--tag-border-radius);
@@ -511,6 +512,7 @@
   }
 
   &__cell-link {
+    font-weight: normal;
     justify-content: flex-start;
     max-width: 100%;
     min-width: 0;
@@ -772,8 +774,8 @@
       flex-flow: row nowrap;
       width: 100%;
       overflow-x: auto;
+      scrollbar-width: none;
       position: static;
-      padding-bottom: var(--gap-small);
 
       .tp__menu-item {
         flex: none;

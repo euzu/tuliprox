@@ -341,7 +341,7 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                         name="Save"
                         title={translate.t("LABEL.SAVE")}
                         icon="Save"
-                        class="secondary"
+                        class="primary"
                         disabled={!can_write || !*has_unsaved_changes}
                         onclick={handle_save}
                     />

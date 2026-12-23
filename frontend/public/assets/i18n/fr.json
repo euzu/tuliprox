@@ -2288,6 +2288,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Créneau hebdomadaire",
     "RECORDING_RULE_SERIES_ID": "ID de série (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Motif de titre (optionnel)",
+    "ADD_RECORDING_RULE": "Ajouter une règle",
     "RECORDING_RULES": "Règles récurrentes",
     "RECORDING_FORM_TARGET_ID": "ID cible",
     "RECORDING_FORM_VIRTUAL_ID": "ID virtuel",

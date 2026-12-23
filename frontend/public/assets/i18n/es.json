@@ -2277,6 +2277,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Franja horaria semanal",
     "RECORDING_RULE_SERIES_ID": "ID de serie (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Patrón de título (opcional)",
+    "ADD_RECORDING_RULE": "Añadir regla",
     "RECORDING_RULES": "Reglas recurrentes",
     "RECORDING_FORM_TARGET_ID": "ID de destino",
     "RECORDING_FORM_VIRTUAL_ID": "ID virtual",

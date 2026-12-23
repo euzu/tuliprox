@@ -189,6 +189,15 @@
   inline-size: 100%;
 
   &__content { flex: 1 1 auto; min-inline-size: 0; }
+
+  &__alert {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    padding: var(--padding-small) var(--padding-default);
+    color: var(--warn-color);
+  }
   .tp__table-header { min-inline-size: max-content; }
   .tp__table-header svg { flex-shrink: 0; }
   &__rail {

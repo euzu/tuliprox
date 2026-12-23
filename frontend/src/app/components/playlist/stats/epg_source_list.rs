@@ -9,7 +9,7 @@ use yew::prelude::*;
 pub fn epg_source_list(sources: &[EpgSourceAnalytics], now: u64, translate: &YewI18n) -> Html {
     html! {
         <div class="tp__playlist-stats__source-list">
-            { for sources.iter().map(|src| {
+            { for sources.iter().enumerate().map(|(index, src)| {
                 let is_failed = src.failed_at.is_some();
                 let kind = match src.kind {
                     shared::model::EpgSourceTypeDto::Xmltv => "XMLTV",
@@ -52,7 +52,7 @@ pub fn epg_source_list(sources: &[EpgSourceAnalytics], now: u64, translate: &Yew
                 };
 
                 html! {
-                    <div class="tp__playlist-stats__source-list-row" key={format!("{}/{}", src.input, src.label)}>
+                    <div class="tp__playlist-stats__source-list-row" key={index}>
                         <div class="source-info">
                             <span class="source-name">{src.name.as_ref().unwrap_or(&src.label)}</span>
                             if !src.url.is_empty() && src.url != src.label {

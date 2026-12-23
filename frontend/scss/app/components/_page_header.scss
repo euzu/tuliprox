@@ -21,6 +21,7 @@
 
     p {
       margin-top: var(--gap-micro);
+      overflow-wrap: anywhere;
       color: var(--modest-text-color);
       font-size: var(--font-size-sm);
     }

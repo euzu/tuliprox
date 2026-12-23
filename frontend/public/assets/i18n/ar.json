@@ -2695,6 +2695,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "موعد أسبوعي",
     "RECORDING_RULE_SERIES_ID": "معرّف المسلسل (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "نمط العنوان (اختياري)",
+    "ADD_RECORDING_RULE": "إضافة قاعدة",
     "RECORDING_RULES": "القواعد المتكررة",
     "RECORDING_FORM_TARGET_ID": "معرّف الهدف",
     "RECORDING_FORM_VIRTUAL_ID": "المعرّف الافتراضي",

@@ -1153,7 +1153,6 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                         { placement_state.failure().unwrap_or_default().to_string() }
                     </span>
                     <TextButton
-                        class="secondary"
                         name="retry_placement"
                         icon="Refresh"
                         title={translate.t("LABEL.RETRY")}

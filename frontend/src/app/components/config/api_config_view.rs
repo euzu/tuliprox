@@ -309,7 +309,7 @@ fn CredentialGenEdit(props: &CredentialGenEditProps) -> Html {
             }) }
             <div class="tp__api-config-view__credential-gen__actions">
                 <TextButton
-                    class="secondary"
+                    class="primary"
                     name={format!("{name}_add")}
                     icon="Add"
                     title={translate.t(LABEL_CREDENTIAL_ADD_SEGMENT)}

@@ -346,7 +346,7 @@ fn track_link(track: &MusicTrackDto, artist: bool, props: &NowPlayingProps) -> H
     html! {
         <TextButton
             name={if artist { "now-playing-artist" } else { "now-playing-album" }}
-            class="tertiary tp__music-now-playing__link"
+            class="link tp__music-now-playing__link"
             title={name}
             onclick={Callback::from(move |_: String| {
                 callback.emit(target.clone());
@@ -405,7 +405,7 @@ fn lyrics_panel(
                 html! {
                     <TextButton
                         name={format!("lyric-line-{index}")}
-                        class={format!("tertiary tp__music-now-playing__lyric-line tp__music-now-playing__lyric-line--synced{}", if is_active { " tp__music-now-playing__lyric-line--active" } else { "" })}
+                        class={format!("link tp__music-now-playing__lyric-line tp__music-now-playing__lyric-line--synced{}", if is_active { " tp__music-now-playing__lyric-line--active" } else { "" })}
                         title={text.clone()}
                         aria_label={Some(text)}
                         aria_pressed={is_active.then_some("true")}

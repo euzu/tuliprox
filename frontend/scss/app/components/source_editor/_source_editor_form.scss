@@ -283,11 +283,6 @@
   }
 }
 
-.tp__source-editor-form.disabled {
-  pointer-events: none;
-  opacity: 0.3;
-}
-
 // The page list becomes one line above the fields.
 @media (max-width: size.$mobile-breakpoint) {
   .tp__source-editor-form {

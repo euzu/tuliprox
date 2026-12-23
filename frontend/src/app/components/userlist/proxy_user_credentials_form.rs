@@ -1202,7 +1202,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                             &|key: &str| translate.t(key),
                         ) }
                         <TextButton
-                            class="secondary"
+                            class="primary"
                             name="add_proxy_by_network_rule"
                             icon="Add"
                             title={translate.t("LABEL.ADD_PROXY_BY_NETWORK_RULE")}

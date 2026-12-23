@@ -8,6 +8,7 @@ use crate::{
         context::{ConfigContext, PlaylistContext},
     },
     hooks::use_service_context,
+    i18n::use_translation,
 };
 use shared::model::SourcesConfigDto;
 use std::rc::Rc;
@@ -15,6 +16,7 @@ use yew::prelude::*;
 
 #[component]
 pub fn SourcesStep() -> Html {
+    let translate = use_translation();
     let setup_ctx = use_context::<SetupContext>().expect("Setup context not found");
     let config_ctx = use_context::<ConfigContext>().expect("ConfigContext not found");
     let services = use_service_context();
@@ -73,9 +75,12 @@ pub fn SourcesStep() -> Html {
     html! {
         <div class="tp__setup__step tp__setup__step-sources">
             <Card class="tp__setup__step-sources-card">
+                <div class="tp__config-view__header">
+                    <h1>{translate.t(SetupStep::Sources.title_key())}</h1>
+                </div>
                 <div class="tp__webui-config-view__info tp__config-view-page__info">
                     <span class="info">
-                        {"Step 13/16: configure source.yml using the source editor."}
+                        {setup_ctx.step_message(&translate, SetupStep::Sources)}
                     </span>
                 </div>
                 <div class="tp__setup__source-editor-wrap">
@@ -87,17 +92,16 @@ pub fn SourcesStep() -> Html {
                 </div>
                 <div class="tp__config-view__toolbar tp__form-page__toolbar">
                     <TextButton
-                        class="secondary"
                         name="setup_sources_previous"
                         icon="ArrowLeft"
-                        title={"Back"}
+                        title={translate.t("SETUP.LABEL.BACK")}
                         onclick={handle_previous}
                     />
                     <TextButton
                         class="primary"
                         name="setup_sources_next"
                         icon="ArrowRight"
-                        title={"Next: ApiUsers"}
+                        title={setup_ctx.next_title(&translate, SetupStep::Sources)}
                         onclick={handle_next}
                     />
                 </div>

@@ -2695,6 +2695,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Еженедельное время",
     "RECORDING_RULE_SERIES_ID": "ID серии (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Шаблон названия (необязательно)",
+    "ADD_RECORDING_RULE": "Добавить правило",
     "RECORDING_RULES": "Повторяющиеся правила",
     "RECORDING_FORM_TARGET_ID": "ID цели",
     "RECORDING_FORM_VIRTUAL_ID": "Виртуальный ID",

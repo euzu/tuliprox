@@ -521,7 +521,7 @@ pub fn recording_rules_view(props: &RecordingRulesViewProps) -> Html {
             <div class="tp__recording-rules-view__body tp__list-view__body">
                 <div class="tp__recording-rules tp__list-list">
                     <PageHeader title={translate.t("LABEL.RECORDING_RULES")}>
-                        <TextButton name="rule_create" icon="" title={format!("+ {}", translate.t("LABEL.RECORDING_RULES"))} onclick={on_create_click} />
+                        <TextButton class="primary" name="rule_create" icon="Add" title={translate.t("LABEL.ADD_RECORDING_RULE")} onclick={on_create_click} />
                     </PageHeader>
                     <div class="tp__recording-rules__body tp__list-list__body">
                         { form }

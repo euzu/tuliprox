@@ -8,16 +8,6 @@
   flex-direction: column;
   overflow: hidden;
 
-  &__header {
-    display: flex;
-    flex-flow: row wrap;
-    box-sizing: border-box;
-    width: 100%;
-    justify-content: space-between;
-    align-items: center;
-    gap: var(--gap-default);
-  }
-
   &__body {
     flex: 1 1 0;
     min-height: 0;

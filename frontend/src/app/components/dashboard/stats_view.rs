@@ -121,8 +121,10 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
                      <h1>{ translate.t("LABEL.STATS")}</h1>
                     </div>
                     })}>
-                    <div class="tp__stats__body-group">
-                      { render_system_stats(cache) }
+                    <div class="tp__stats__body">
+                      <div class="tp__stats__body-group">
+                         { render_system_stats(cache) }
+                      </div>
                     </div>
                 </CollapsePanel>
                 <CollapsePanel expanded={true} label={Some(translate.t("LABEL.STREAMS"))} title_content={Some(html! {

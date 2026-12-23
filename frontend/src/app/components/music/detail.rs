@@ -260,8 +260,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
             html! {
                 <TextButton
                     name="album-select-all"
-                    icon="Check"
-                    class="secondary"
+                    icon="SelectAll"
                     title={translate.t("LABEL.MUSIC_SELECT_ALL_TRACKS")}
                     onclick={Callback::from(move |_: String| controller.select_all(&all_tracks))}
                 />
@@ -314,7 +313,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
             html! {
                 <TextButton
                     name="album-artist-link"
-                    class="tertiary tp__music-tab__hero-link"
+                    class="link tp__music-tab__hero-link"
                     title={artist_name}
                     onclick={Callback::from(move |_: String| callback.emit(target.clone()))}
                 />
@@ -379,7 +378,7 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                     <p class="tp__music-tab__hero-meta">{ meta }</p>
                     <div class="tp__music-tab__hero-actions">
                         <TextButton name="album-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
-                        <TextButton name="album-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
+                        <TextButton name="album-shuffle" icon="Shuffle" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         <MusicStarButton kind={STAR_KIND_ALBUM} id={album.id.clone()} starred={album.starred} overrides={star_overrides.clone()} on_overrides={on_star_overrides.clone()} />
                         { select_all_tracks }
                     </div>
@@ -391,7 +390,6 @@ pub fn AlbumPage(props: &AlbumPageProps) -> Html {
                 <div class="tp__music-tab__load-more">
                     <TextButton
                         name="album-tracks-more"
-                        class="secondary"
                         title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
                         disabled={*loading_more}
                         onclick={load_more}
@@ -681,8 +679,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
             html! {
                 <TextButton
                     name="artist-select-all"
-                    icon="Check"
-                    class="secondary"
+                    icon="SelectAll"
                     title={translate.t("LABEL.MUSIC_SELECT_ALL_TRACKS")}
                     onclick={Callback::from(move |_: String| controller.select_all(&all_tracks))}
                 />
@@ -751,7 +748,7 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                     <p class="tp__music-tab__hero-meta">{ meta }</p>
                     <div class="tp__music-tab__hero-actions">
                         <TextButton name="artist-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
-                        <TextButton name="artist-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
+                        <TextButton name="artist-shuffle" icon="Shuffle" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         <MusicStarButton kind={STAR_KIND_ARTIST} id={artist.id.clone()} starred={artist.starred} overrides={star_overrides.clone()} on_overrides={on_star_overrides.clone()} />
                         { select_all_tracks }
                     </div>
@@ -773,7 +770,6 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                 <div class="tp__music-tab__load-more">
                     <TextButton
                         name="artist-top-retry"
-                        class="secondary"
                         title={translate.t("LABEL.RETRY")}
                         disabled={*loading_more}
                         onclick={on_top_retry}
@@ -800,7 +796,6 @@ pub fn ArtistPage(props: &ArtistPageProps) -> Html {
                 <div class="tp__music-tab__load-more">
                     <TextButton
                         name="artist-more"
-                        class="secondary"
                         title={translate.t("LABEL.MUSIC_BROWSE_LOAD_MORE")}
                         disabled={*loading_more || (*top_restart_failed && !has_more_albums)}
                         onclick={load_more}
@@ -924,7 +919,7 @@ pub fn GenrePage(props: &GenrePageProps) -> Html {
                     <p class="tp__music-tab__hero-meta">{ meta }</p>
                     <div class="tp__music-tab__hero-actions">
                         <TextButton name="genre-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
-                        <TextButton name="genre-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
+                        <TextButton name="genre-shuffle" icon="Shuffle" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                     </div>
                 </div>
             </div>
@@ -1722,16 +1717,15 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
                     <p class="tp__music-tab__hero-meta">{ meta }</p>
                     <div class="tp__music-tab__hero-actions">
                         <TextButton name="playlist-play" icon="Play" class="primary" title={translate.t("LABEL.MUSIC_PLAY")} onclick={play} />
-                        <TextButton name="playlist-shuffle" icon="Shuffle" class="secondary" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
+                        <TextButton name="playlist-shuffle" icon="Shuffle" title={translate.t("LABEL.MUSIC_SHUFFLE")} onclick={shuffle} />
                         if is_owner {
                             if playlist.source_url.as_ref().is_some_and(|url| !url.is_empty()) {
-                                <TextButton name="playlist-reimport" icon="Refresh" class="secondary" title={translate.t("LABEL.MUSIC_IMPORT_REIMPORT")} disabled={*busy} onclick={open_reimport} />
+                                <TextButton name="playlist-reimport" icon="Refresh" title={translate.t("LABEL.MUSIC_IMPORT_REIMPORT")} disabled={*busy} onclick={open_reimport} />
                             }
-                            <TextButton name="playlist-rename" icon="Edit" class="secondary" title={translate.t("LABEL.MUSIC_BROWSE_RENAME_PLAYLIST")} disabled={*busy} onclick={open_rename} />
+                            <TextButton name="playlist-rename" icon="Edit" title={translate.t("LABEL.MUSIC_BROWSE_RENAME_PLAYLIST")} disabled={*busy} onclick={open_rename} />
                             <TextButton
                                 name="playlist-public"
                                 icon={if playlist.public { "Lock" } else { "Globe" }}
-                                class="secondary"
                                 title={translate.t(if playlist.public { "LABEL.MUSIC_BROWSE_MAKE_PRIVATE" } else { "LABEL.MUSIC_BROWSE_MAKE_PUBLIC" })}
                                 disabled={*busy}
                                 onclick={toggle_public}
@@ -1761,7 +1755,7 @@ pub fn PlaylistPage(props: &PlaylistPageProps) -> Html {
             if *page_failed {
                 <div class="tp__music-tab__dialog-hint">
                     <p>{ translate.t("LABEL.MUSIC_LOAD_FAILED") }</p>
-                    <TextButton name="playlist-page-retry" icon="Refresh" class="secondary" title={translate.t("LABEL.RETRY")} onclick={on_retry_page} />
+                    <TextButton name="playlist-page-retry" icon="Refresh" title={translate.t("LABEL.RETRY")} onclick={on_retry_page} />
                 </div>
             }
             { rename_dialog }

@@ -15,6 +15,12 @@
   Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
   small texts are easier to read. Fixed on the way: the GitHub icon was invisible in bright
   themes, and a few places used colours that no theme defined.
+- Fixed: the Web UI stopped reacting on the target analytics page when an input had two EPG sources from the same host,
+  and in the settings when two HDHomeRun devices got the same port. Only reloading the page helped.
+- Buttons that save are blue everywhere, and red is left to buttons that cancel or delete. Names of albums, artists and
+  genres in the music pages are plain links.
+- The setup wizard shows the right step numbers and translated texts in every step, and no longer reports that table
+  settings could not be loaded.
 - **Proxy mode by client network.** With `proxy_by_network` a user gets another proxy mode depending on where the
   player is: the first rule whose networks contain the client address wins. Players at home can get redirects, while
   players outside get their streams through the server.

@@ -85,10 +85,7 @@ pub fn ApiUsersStep() -> Html {
         })
     };
 
-    let next_title = setup_ctx.next_step(step).map_or_else(
-        || translate.t("SETUP.LABEL.NEXT"),
-        |next| format!("{}: {}", translate.t("SETUP.LABEL.NEXT"), translate.t(next.title_key())),
-    );
+    let next_title = setup_ctx.next_title(&translate, step);
 
     html! {
         <div class="tp__setup__step tp__setup__step-api-users">
@@ -99,11 +96,7 @@ pub fn ApiUsersStep() -> Html {
                 <div class="tp__config-view__body">
                     <div class="tp__webui-config-view__info tp__config-view-page__info">
                         <span class="info">
-                            {format!(
-                                "Step {}/{}: create API users for playlists and token-based access (api-proxy.yml).",
-                                setup_ctx.step_position(step),
-                                setup_ctx.step_total()
-                            )}
+                            {setup_ctx.step_message(&translate, step)}
                         </span>
                     </div>
                     <ContextProvider<ConfigContext> context={local_config_context}>
@@ -120,7 +113,6 @@ pub fn ApiUsersStep() -> Html {
                 </div>
                 <div class="tp__config-view__toolbar tp__form-page__toolbar">
                     <TextButton
-                        class="secondary"
                         name="setup_api_users_previous"
                         icon="ArrowLeft"
                         title={translate.t("SETUP.LABEL.BACK")}

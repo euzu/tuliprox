@@ -458,11 +458,11 @@ const fn section_icon(section: MusicSection) -> &'static str {
     match section {
         MusicSection::Home => "Clock",
         MusicSection::Search => "Search",
-        MusicSection::Albums => "Record",
+        MusicSection::Albums => "Gallery",
         MusicSection::Artists => "User",
-        MusicSection::Songs => "Headphones",
+        MusicSection::Songs => "Playlist",
         MusicSection::Genres => "Music",
-        MusicSection::Playlists => "Playlist",
+        MusicSection::Playlists => "PlaylistAdd",
         MusicSection::Radio => "PlayCircle",
     }
 }

@@ -81,7 +81,7 @@ mod tests {
 
         assert!(keyboard.contains("&:focus-visible {\n    @content;"));
         assert!(mouse.contains("&:focus,\n    &:hover {\n      @content;"));
-        assert_eq!(variants.matches("@include text-button-highlight {").count(), 5);
+        assert_eq!(variants.matches("@include text-button-highlight {").count(), 6);
         assert!(!variants.contains("&:hover"));
         assert!(!variants.contains("&:focus"));
         assert!(variants.contains("font-weight: bold;"));

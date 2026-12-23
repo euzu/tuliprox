@@ -2552,7 +2552,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         <div class={classes!("tp__source-editor", if *is_mobile { "mobile" } else { "" })}>
             <PageHeader title={translate.t(LABEL_SOURCE_EDITOR)}>
                 if props.show_save_button && services.auth.has_permission(Permission::SourceWrite) {
-                    <TextButton name="sources_save" class="secondary" icon="Save"
+                    <TextButton name="sources_save" class="primary" icon="Save"
                         title={translate.t(LABEL_SAVE)} onclick={handle_confirm_save.clone()} />
                 }
             </PageHeader>
