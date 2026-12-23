@@ -11,7 +11,9 @@
   other. A block of several accounts carries a batch badge, outputs are named as such, and the cards of the dashboard
   and the stats page share one even grid. Scrollbars are slim and quiet, and table heads line up with their columns.
 - **Simpler themes.** Every theme sets the same named colours, and the rest of the interface uses them directly instead of
-  through several layers of other names. All palettes stay. Fixed on the way: the GitHub icon was invisible in bright
+  through several layers of other names. All palettes stay.
+  Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
+  small texts are easier to read. Fixed on the way: the GitHub icon was invisible in bright
   themes, and a few places used colours that no theme defined.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5

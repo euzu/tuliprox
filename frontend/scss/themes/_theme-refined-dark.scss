@@ -20,7 +20,6 @@ body[data-theme="refined-dark"] {
   --theme-surface-tab: #44567388;
   --theme-surface-raised: #55657d88;
   --theme-surface-table: #1b2b42;
-  --theme-surface-table-alternate: #1b2b4288;
   --theme-surface-solid: #121a27;
   --theme-surface-code: #171e2a99;
   --theme-surface-code-solid: #171e2a;
@@ -42,31 +41,13 @@ body[data-theme="refined-dark"] {
   --theme-text-muted: #9eb0cd;
   --theme-text-soft: #8396b6;
   --theme-text-disabled: #9caecc;
-  --theme-text-disabled-border: #7383a0;
-  --theme-text-disabled-surface: #4c5870;
 
   --theme-text-header: #b8d6ff;
   --theme-text-label: #93c5fd;
-  --theme-text-menu-warn: #b96665;
-  --theme-text-menu-warn-strong: #dd7573;
 
-  --theme-primary: rgba(96, 165, 250, 0.32);
-  --theme-primary-soft: rgba(59, 130, 246, 0.14);
-  --theme-primary-hover-soft: rgba(96, 165, 250, 0.16);
-  --theme-primary-active-soft: rgba(96, 165, 250, 0.22);
-  --theme-primary-hover: rgba(59, 130, 246, 0.34);
   --theme-primary-hover-strong: rgba(96, 165, 250, 0.74);
-  --theme-primary-border: rgba(96, 165, 250, 0.72);
-  --theme-primary-menu-hover: rgba(59, 130, 246, 0.24);
-  --theme-primary-tool-hover: #2563eb70;
-  --theme-primary-tab-hover: #315e9c80;
-  --theme-primary-tab-active: #22457488;
   --theme-primary-tab-border: #6aa7ff;
   --theme-primary-spinner: #60a5fa;
-
-  --theme-secondary-soft: rgba(244, 114, 182, 0.2);
-  --theme-secondary-hover: rgba(244, 114, 182, 0.4);
-  --theme-secondary-border: rgba(244, 114, 182, 0.42);
 
   --theme-danger: #fb7185;
   --theme-danger-strong: #f43f5e;
@@ -75,47 +56,18 @@ body[data-theme="refined-dark"] {
   --theme-success-bright: #5eead4;
   --theme-success: #34d399;
   --theme-success-strong: #14b8a6;
-  --theme-success-soft: rgba(20, 184, 166, 0.2);
-  --theme-success-border: rgba(52, 211, 153, 0.34);
-  --theme-success-solid: rgba(52, 211, 153, 0.68);
-  --theme-success-hover: rgb(20 184 166 / 28%);
-  --theme-success-text: rgb(153, 246, 228);
 
   --theme-warning-bright: #fbbf24;
   --theme-warning-strong: #f59e0b;
   --theme-warning: #f6c453;
-  --theme-warning-soft: #f6c45344;
 
   --theme-info-bright: #67e8f9;
   --theme-info: #22d3ee;
-  --theme-info-surface: #132c3a88;
-  --theme-info-border: #2f6280;
 
   --theme-accent: #a855f7;
-  --theme-accent-soft: rgba(168, 85, 247, 0.12);
-  --theme-accent-soft-hover: rgba(168, 85, 247, 0.22);
-  --theme-accent-border: rgba(168, 85, 247, 0.34);
-  --theme-accent-text: rgb(228, 198, 255);
-  --theme-accent-text-soft: rgb(243, 224, 255);
 
   --theme-quaternary: #818cf8;
   --theme-emphasis: #fb7185;
-
-  --theme-status-tag-surface: #26324688;
-  --theme-status-tag-active-text: #5eead4;
-  --theme-status-tag-active-surface: #14373288;
-  --theme-status-tag-active-border: #245548;
-  --theme-status-tag-alt-text: #d8b4fe;
-  --theme-status-tag-alt-surface: #341b4588;
-  --theme-status-tag-alt-border: #6d28d9;
-  --theme-status-tag-expired-text: #efda8f;
-  --theme-status-tag-expired-surface: #39332088;
-  --theme-status-tag-expired-border: #c49b4a;
-  --theme-status-tag-banned-text: #fda4af;
-  --theme-status-tag-banned-surface: #4c233188;
-  --theme-status-tag-banned-border: #9d3950;
-
-  --theme-status-series-surface: #313b7b88;
 
   --theme-shadow-popup: 0 12px 30px rgba(0, 0, 0, 0.46), inset 0 0 16px rgba(125, 184, 255, 0.06);
   --theme-shadow-card: 0 10px 24px rgba(0, 0, 0, 0.28);
@@ -161,18 +113,6 @@ body[data-theme="refined-dark"] {
   --theme-particle-2: #203147;
   --theme-particle-alpha-boost: 1.08;
 
-  --theme-chip-container-text: #93c5fd;
-  --theme-chip-container-surface: #203147;
-  --theme-chip-video-text: #99f6e4;
-  --theme-chip-video-surface: #1d3a37;
-  --theme-chip-resolution-text: #fda4af;
-  --theme-chip-resolution-surface: #432531;
-  --theme-chip-fps-text: #fde68a;
-  --theme-chip-fps-surface: #47361f;
-  --theme-chip-audio-text: #e9d5ff;
-  --theme-chip-audio-surface: #3c284a;
-  --theme-chip-audio-channels-text: #f3e8ff;
-
   --theme-graph-input-xtream: #0061cf;
   --theme-graph-input-m3u: #5c88ff;
   --theme-graph-input-library: #c341db;
@@ -201,12 +141,6 @@ body[data-theme="refined-dark"] {
   --theme-explorer-poster-placeholder-2: #1c2a3b;
   --theme-explorer-rating-surface: rgba(0, 0, 0, 0.67);
   --theme-explorer-rating-text: #ffc078;
-  --theme-explorer-new-surface: #0b393f;
-  --theme-explorer-new-text: #86efac;
-  --theme-explorer-edited: #38bdf8;
-  --theme-explorer-edited-surface: #0e3c4d;
-  --theme-explorer-epg-missing: #ffc078;
-  --theme-explorer-epg-missing-surface: #3c301b;
   --theme-explorer-row-hover: rgba(96, 165, 250, 0.16);
   --theme-explorer-selected: rgba(96, 165, 250, 0.22);
   --theme-explorer-text-secondary: var(--theme-text-menu);

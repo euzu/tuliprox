@@ -20,7 +20,6 @@ body[data-theme="bright"] {
   --theme-surface-tab: #f3f8fd;
   --theme-surface-raised: #f1f5f9;
   --theme-surface-table: #f1f5f9;
-  --theme-surface-table-alternate: #f1f5f9;
   --theme-surface-solid: #e4ecf4;
   --theme-surface-code: #fdfdfd;
   --theme-surface-code-solid: #fdfdfd;
@@ -42,31 +41,13 @@ body[data-theme="bright"] {
   --theme-text-muted: #5a7084;
   --theme-text-soft: #64748b;
   --theme-text-disabled: #9b9b9b;
-  --theme-text-disabled-border: #434343;
-  --theme-text-disabled-surface: #717171;
 
   --theme-text-header: #2563eb;
   --theme-text-label: #3b82f6;
-  --theme-text-menu-warn: #b96665;
-  --theme-text-menu-warn-strong: #dc2626;
 
-  --theme-primary: #2f6fa8;
-  --theme-primary-soft: rgba(37, 99, 235, 0.06);
-  --theme-primary-hover-soft: rgba(47, 111, 168, 0.1);
-  --theme-primary-active-soft: rgba(47, 111, 168, 0.16);
-  --theme-primary-hover: #d8e5f1;
   --theme-primary-hover-strong: #25597e;
-  --theme-primary-border: #3b82f6;
-  --theme-primary-menu-hover: #25597e;
-  --theme-primary-tool-hover: #25597e;
-  --theme-primary-tab-hover: #dce8f3;
-  --theme-primary-tab-active: #d1e1ef;
   --theme-primary-tab-border: #4f81ad;
   --theme-primary-spinner: #3b82f6;
-
-  --theme-secondary-soft: #fee2e2;
-  --theme-secondary-hover: #fecaca;
-  --theme-secondary-border: #fca5a5;
 
   --theme-danger: #ef4444;
   --theme-danger-strong: #dc2626;
@@ -75,47 +56,18 @@ body[data-theme="bright"] {
   --theme-success-bright: #22c55e;
   --theme-success: #22c55e;
   --theme-success-strong: #15803d;
-  --theme-success-soft: #dcfce7;
-  --theme-success-border: #86efac;
-  --theme-success-solid: #22c55e;
-  --theme-success-hover: #bbf7d0;
-  --theme-success-text: #166534;
 
   --theme-warning-bright: #f59e0b;
   --theme-warning-strong: #f59e0b;
   --theme-warning: #eab308;
-  --theme-warning-soft: #eab30844;
 
   --theme-info-bright: #155e75;
   --theme-info: #06b6d4;
-  --theme-info-surface: #ecfeff;
-  --theme-info-border: #a5f3fc;
 
   --theme-accent: #8b5cf6;
-  --theme-accent-soft: #faf5ff;
-  --theme-accent-soft-hover: #f3e8ff;
-  --theme-accent-border: #e9d5ff;
-  --theme-accent-text: #6b21a8;
-  --theme-accent-text-soft: #581c87;
 
   --theme-quaternary: #6366f1;
   --theme-emphasis: #f43f5e;
-
-  --theme-status-tag-surface: #f1f5f9;
-  --theme-status-tag-active-text: #166534;
-  --theme-status-tag-active-surface: #f0fdf4;
-  --theme-status-tag-active-border: #86efac;
-  --theme-status-tag-alt-text: #6b21a8;
-  --theme-status-tag-alt-surface: #faf5ff;
-  --theme-status-tag-alt-border: #e9d5ff;
-  --theme-status-tag-expired-text: #92400e;
-  --theme-status-tag-expired-surface: #fffbeb;
-  --theme-status-tag-expired-border: #fde68a;
-  --theme-status-tag-banned-text: #991b1b;
-  --theme-status-tag-banned-surface: #fee2e2;
-  --theme-status-tag-banned-border: #fecaca;
-
-  --theme-status-series-surface: #eef2ff;
 
   --theme-shadow-popup: 0 10px 25px -5px rgba(0, 0, 0, 0.05), 0 8px 10px -6px rgba(0, 0, 0, 0.05);
   --theme-shadow-card: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
@@ -161,18 +113,6 @@ body[data-theme="bright"] {
   --theme-particle-2: #9bb8cf;
   --theme-particle-alpha-boost: 1.45;
 
-  --theme-chip-container-text: #2563eb;
-  --theme-chip-container-surface: #dbeafe;
-  --theme-chip-video-text: #15803d;
-  --theme-chip-video-surface: #dcfce7;
-  --theme-chip-resolution-text: #b91c1c;
-  --theme-chip-resolution-surface: #fee2e2;
-  --theme-chip-fps-text: #b45309;
-  --theme-chip-fps-surface: #fef3c7;
-  --theme-chip-audio-text: #be185d;
-  --theme-chip-audio-surface: #fce7f3;
-  --theme-chip-audio-channels-text: #9d174d;
-
   --theme-graph-input-xtream: #3b82f6;
   --theme-graph-input-m3u: #0ea5e9;
   --theme-graph-input-library: #8b5cf6;
@@ -201,12 +141,6 @@ body[data-theme="bright"] {
   --theme-explorer-poster-placeholder-2: #dbe6f1;
   --theme-explorer-rating-surface: #eddbba;
   --theme-explorer-rating-text: #845608;
-  --theme-explorer-new-surface: #bfdad3;
-  --theme-explorer-new-text: #116430;
-  --theme-explorer-edited: #066879;
-  --theme-explorer-edited-surface: #c1e6f2;
-  --theme-explorer-epg-missing: #845608;
-  --theme-explorer-epg-missing-surface: #ecdfc4;
   --theme-explorer-row-hover: rgba(47, 111, 168, 0.1);
   --theme-explorer-selected: rgba(47, 111, 168, 0.16);
   --theme-explorer-text-secondary: var(--theme-text-menu);

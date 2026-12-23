@@ -127,6 +127,218 @@ body {
   --theme-contrast-base: #000000;
   --theme-contrast-inverse: #ffffff;
 
+  // Tones made from the base colours of the theme. A theme sets one of these only when the mix does not fit.
+  --theme-primary: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 30%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 36%, transparent)
+  );
+  --theme-primary-soft: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 12%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 18%, transparent)
+  );
+  --theme-primary-hover-soft: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 12%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 16%, transparent)
+  );
+  --theme-primary-active-soft: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 20%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 24%, transparent)
+  );
+  --theme-primary-hover: color-mix(in srgb, var(--theme-primary-spinner) 38%, transparent);
+  --theme-primary-border: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 70%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 80%, transparent)
+  );
+  --theme-primary-menu-hover: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 24%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 30%, transparent)
+  );
+  --theme-primary-tool-hover: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 40%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 50%, transparent)
+  );
+  --theme-primary-tab-hover: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 22%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 30%, transparent)
+  );
+  --theme-primary-tab-active: light-dark(
+    color-mix(in srgb, var(--theme-primary-spinner) 32%, transparent),
+    color-mix(in srgb, var(--theme-primary-spinner) 40%, transparent)
+  );
+
+  --theme-secondary-soft: light-dark(
+    color-mix(in srgb, var(--theme-danger-strong) 16%, transparent),
+    color-mix(in srgb, var(--theme-danger-strong) 25%, transparent)
+  );
+  --theme-secondary-hover: light-dark(
+    color-mix(in srgb, var(--theme-danger-strong) 28%, transparent),
+    color-mix(in srgb, var(--theme-danger-strong) 45%, transparent)
+  );
+  --theme-secondary-border: light-dark(
+    color-mix(in srgb, var(--theme-danger-strong) 50%, transparent),
+    color-mix(in srgb, var(--theme-danger-strong) 55%, transparent)
+  );
+
+  --theme-success-soft: light-dark(
+    color-mix(in srgb, var(--theme-success) 18%, transparent),
+    color-mix(in srgb, var(--theme-success) 20%, transparent)
+  );
+  --theme-success-border: light-dark(
+    color-mix(in srgb, var(--theme-success) 45%, transparent),
+    color-mix(in srgb, var(--theme-success) 40%, transparent)
+  );
+  --theme-success-solid: light-dark(
+    color-mix(in srgb, var(--theme-success) 80%, transparent),
+    color-mix(in srgb, var(--theme-success) 72%, transparent)
+  );
+  --theme-success-hover: light-dark(
+    color-mix(in srgb, var(--theme-success) 28%, transparent),
+    color-mix(in srgb, var(--theme-success) 30%, transparent)
+  );
+  --theme-success-text: color-mix(in srgb, var(--theme-success) 45%, var(--theme-text));
+
+  --theme-warning-soft: color-mix(in srgb, var(--theme-warning) 27%, transparent);
+
+  --theme-info-surface: light-dark(
+    color-mix(in srgb, var(--theme-info) 14%, transparent),
+    color-mix(in srgb, var(--theme-info) 16%, transparent)
+  );
+  --theme-info-border: light-dark(
+    color-mix(in srgb, var(--theme-info) 45%, transparent),
+    color-mix(in srgb, var(--theme-info) 42%, transparent)
+  );
+
+  --theme-accent-soft: color-mix(in srgb, var(--theme-accent) 12%, transparent);
+  --theme-accent-soft-hover: light-dark(
+    color-mix(in srgb, var(--theme-accent) 20%, transparent),
+    color-mix(in srgb, var(--theme-accent) 22%, transparent)
+  );
+  --theme-accent-border: color-mix(in srgb, var(--theme-accent) 45%, transparent);
+  --theme-accent-text: light-dark(
+    color-mix(in srgb, var(--theme-accent) 20%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-accent) 45%, var(--theme-text))
+  );
+  --theme-accent-text-soft: light-dark(
+    color-mix(in srgb, var(--theme-accent) 18%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-accent) 25%, var(--theme-text))
+  );
+
+  --theme-status-tag-surface: light-dark(
+    color-mix(in srgb, var(--theme-text) 8%, transparent),
+    color-mix(in srgb, var(--theme-text) 10%, transparent)
+  );
+  --theme-status-tag-active-text: light-dark(
+    color-mix(in srgb, var(--theme-success) 45%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-success) 55%, var(--theme-text))
+  );
+  --theme-status-tag-active-surface: color-mix(in srgb, var(--theme-success) 16%, transparent);
+  --theme-status-tag-active-border: color-mix(in srgb, var(--theme-success) 45%, transparent);
+  --theme-status-tag-alt-text: light-dark(
+    color-mix(in srgb, var(--theme-accent) 18%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-accent) 45%, var(--theme-text))
+  );
+  --theme-status-tag-alt-surface: light-dark(
+    color-mix(in srgb, var(--theme-accent) 16%, transparent),
+    color-mix(in srgb, var(--theme-accent) 18%, transparent)
+  );
+  --theme-status-tag-alt-border: color-mix(in srgb, var(--theme-accent) 45%, transparent);
+  --theme-status-tag-expired-text: light-dark(
+    color-mix(in srgb, var(--theme-warning) 28%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-warning) 50%, var(--theme-text))
+  );
+  --theme-status-tag-expired-surface: light-dark(
+    color-mix(in srgb, var(--theme-warning) 18%, transparent),
+    color-mix(in srgb, var(--theme-warning) 16%, transparent)
+  );
+  --theme-status-tag-expired-border: color-mix(in srgb, var(--theme-warning) 50%, transparent);
+  --theme-status-tag-banned-text: color-mix(in srgb, var(--theme-danger-strong) 45%, var(--theme-text));
+  --theme-status-tag-banned-surface: light-dark(
+    color-mix(in srgb, var(--theme-danger-strong) 14%, transparent),
+    color-mix(in srgb, var(--theme-danger-strong) 18%, transparent)
+  );
+  --theme-status-tag-banned-border: color-mix(in srgb, var(--theme-danger-strong) 45%, transparent);
+  --theme-status-series-surface: light-dark(
+    color-mix(in srgb, var(--theme-quaternary) 16%, transparent),
+    color-mix(in srgb, var(--theme-quaternary) 22%, transparent)
+  );
+
+  --theme-chip-container-text: light-dark(
+    color-mix(in srgb, var(--theme-info) 18%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-info) 45%, var(--theme-text))
+  );
+  --theme-chip-container-surface: color-mix(in srgb, var(--theme-info) 16%, transparent);
+  --theme-chip-video-text: light-dark(
+    color-mix(in srgb, var(--theme-success) 45%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-success) 50%, var(--theme-text))
+  );
+  --theme-chip-video-surface: color-mix(in srgb, var(--theme-success) 16%, transparent);
+  --theme-chip-resolution-text: color-mix(in srgb, var(--theme-danger) 45%, var(--theme-text));
+  --theme-chip-resolution-surface: light-dark(
+    color-mix(in srgb, var(--theme-danger) 14%, transparent),
+    color-mix(in srgb, var(--theme-danger) 18%, transparent)
+  );
+  --theme-chip-fps-text: light-dark(
+    color-mix(in srgb, var(--theme-warning) 28%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-warning) 45%, var(--theme-text))
+  );
+  --theme-chip-fps-surface: light-dark(
+    color-mix(in srgb, var(--theme-warning) 18%, transparent),
+    color-mix(in srgb, var(--theme-warning) 16%, transparent)
+  );
+  --theme-chip-audio-text: light-dark(
+    color-mix(in srgb, var(--theme-accent) 18%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-accent) 45%, var(--theme-text))
+  );
+  --theme-chip-audio-surface: light-dark(
+    color-mix(in srgb, var(--theme-accent) 16%, transparent),
+    color-mix(in srgb, var(--theme-accent) 18%, transparent)
+  );
+  --theme-chip-audio-channels-text: light-dark(
+    color-mix(in srgb, var(--theme-accent) 18%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-accent) 30%, var(--theme-text))
+  );
+
+  --theme-explorer-new-text: light-dark(
+    color-mix(in srgb, var(--theme-success) 35%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-success) 50%, var(--theme-text))
+  );
+  --theme-explorer-new-surface: color-mix(in srgb, var(--theme-success) 18%, var(--theme-page));
+  --theme-explorer-edited: light-dark(
+    color-mix(in srgb, var(--theme-info) 14%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-info) 60%, var(--theme-text))
+  );
+  --theme-explorer-edited-surface: light-dark(
+    color-mix(in srgb, var(--theme-info) 18%, var(--theme-page)),
+    color-mix(in srgb, var(--theme-info) 20%, var(--theme-page))
+  );
+  --theme-explorer-epg-missing: light-dark(
+    color-mix(in srgb, var(--theme-warning) 22%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-warning) 55%, var(--theme-text))
+  );
+  --theme-explorer-epg-missing-surface: light-dark(
+    color-mix(in srgb, var(--theme-warning) 20%, var(--theme-page)),
+    color-mix(in srgb, var(--theme-warning) 18%, var(--theme-page))
+  );
+
+  --theme-text-disabled-border: color-mix(in srgb, var(--theme-text-disabled) 60%, transparent);
+  --theme-text-disabled-surface: light-dark(
+    color-mix(in srgb, var(--theme-text-disabled) 25%, transparent),
+    color-mix(in srgb, var(--theme-text-disabled) 30%, transparent)
+  );
+  --theme-text-menu-warn-strong: light-dark(
+    color-mix(in srgb, var(--theme-danger-strong) 55%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-danger-strong) 50%, var(--theme-text))
+  );
+  --theme-text-menu-warn: light-dark(
+    color-mix(in srgb, var(--theme-danger-strong) 45%, var(--theme-text)),
+    color-mix(in srgb, var(--theme-danger-strong) 40%, var(--theme-text))
+  );
+
+  --theme-surface-table-alternate: light-dark(
+    color-mix(in srgb, var(--theme-surface-table) 50%, transparent),
+    color-mix(in srgb, var(--theme-surface-table) 53%, transparent)
+  );
+
   // The same in every theme.
   --theme-surface-input: transparent;
   --theme-log-console-background: #121212;
