@@ -25,6 +25,8 @@ pub enum Error {
     UnknownLeague(String),
     /// The request or its JSON failed.
     Http(client::Error),
+    /// The run had no time left for the remaining schedule groupings.
+    Deadline,
 }
 
 impl std::fmt::Display for Error {
@@ -34,6 +36,7 @@ impl std::fmt::Display for Error {
                 write!(f, "unknown league `{code}`: it has no bellmedia entry in the built-in league table")
             }
             Self::Http(err) => err.fmt(f),
+            Self::Deadline => write!(f, "no time left in this run for the remaining schedule groupings"),
         }
     }
 }
@@ -72,8 +75,16 @@ impl Provider {
 
     /// Every game of `league` the calendar groups of `start..=end` name. The
     /// competitor list enriches the event teams; when it cannot be read, the
-    /// games parse from their own team fields.
-    pub fn events_between(&self, league: &str, start: NaiveDate, end: NaiveDate) -> Result<Vec<Event>, Error> {
+    /// games parse from their own team fields. A daily league needs one request
+    /// per game day, so no request starts after `deadline`; the answers so far
+    /// stay cached for the next run.
+    pub fn events_between(
+        &self,
+        league: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+        deadline: i64,
+    ) -> Result<Vec<Event>, Error> {
         let (code, sport, provider_league_id) = resolve_league(league)?;
         let teams_by_id = match self.client.competitors(sport, provider_league_id) {
             Ok(payload) => parse::teams_by_id(&payload, code, sport, provider_league_id),
@@ -90,7 +101,11 @@ impl Provider {
         let (season, groupings) = parse::calendar_groups(&calendar, start, end);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut all_empty = true;
         for grouping in &groupings {
+            if clock::now_unix() >= deadline {
+                return Err(Error::Deadline);
+            }
             let payload = self.client.schedule_group(sport, provider_league_id, grouping, season)?;
             if !payload.is_object() {
                 return Err(client::Error::Decode("the schedule groups are missing".to_string()).into());
@@ -100,6 +115,12 @@ impl Provider {
                     out.push(event);
                 }
             }
+            all_empty &= payload.as_object().is_some_and(serde_json::Map::is_empty);
+        }
+        // A later week can be named before its games are published. When every named
+        // grouping is empty, the answer must not replace the stored games.
+        if all_empty && !groupings.is_empty() {
+            return Err(client::Error::Decode("every schedule group is empty".to_string()).into());
         }
         Ok(out)
     }
@@ -153,7 +174,7 @@ mod tests {
         mock::reset();
         let provider = Provider::new(BASE);
         assert_eq!(
-            provider.events_between("nfl", day(2026, 8, 13), day(2026, 8, 15)),
+            provider.events_between("nfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX),
             Err(Error::UnknownLeague("nfl".to_string()))
         );
         assert_eq!(provider.teams("nope"), Err(Error::UnknownLeague("nope".to_string())));
@@ -163,7 +184,8 @@ mod tests {
         mock::http_respond(http::Method::Get, &calendar_url(), 200, CALENDAR);
         mock::http_respond(http::Method::Get, &schedule_url("11"), 200, SCHEDULE);
 
-        let events = provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15)).expect("range parses");
+        let events =
+            provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX).expect("range parses");
         assert_eq!(events.len(), 4);
         assert_eq!(events[0].league, "cfl");
         assert_eq!(events[0].sport, "football");
@@ -183,7 +205,7 @@ mod tests {
         mock::http_respond(http::Method::Get, &schedule_url("11"), 200, SCHEDULE);
 
         let events = provider
-            .events_between("cfl", day(2026, 8, 13), day(2026, 8, 15))
+            .events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX)
             .expect("range parses without competitors");
         assert_eq!(events.len(), 4);
         assert_eq!(events[0].home.name, "Calgary Stampeders");
@@ -201,9 +223,32 @@ mod tests {
         mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
         mock::http_respond(http::Method::Get, &calendar_url(), 200, CALENDAR);
 
-        let events = provider.events_between("cfl", day(2026, 8, 16), day(2026, 8, 19)).expect("an empty range parses");
+        let events = provider
+            .events_between("cfl", day(2026, 8, 16), day(2026, 8, 19), i64::MAX)
+            .expect("an empty range parses");
         assert_eq!(events, Vec::<Event>::new());
         assert_eq!(mock::http_requests().len(), 2, "no grouping overlaps the range");
+    }
+
+    #[test]
+    fn an_empty_answer_for_every_named_grouping_is_an_error() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
+        mock::http_respond(http::Method::Get, &calendar_url(), 200, CALENDAR);
+        mock::http_respond(http::Method::Get, &schedule_url("11"), 200, "{}");
+        assert!(provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX).is_err());
+    }
+
+    #[test]
+    fn no_grouping_is_requested_after_the_deadline() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
+        mock::http_respond(http::Method::Get, &calendar_url(), 200, CALENDAR);
+        mock::http_respond(http::Method::Get, &schedule_url("11"), 200, SCHEDULE);
+        assert_eq!(provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), 0), Err(Error::Deadline));
+        assert_eq!(mock::http_requests().len(), 2, "only the competitors and the calendar");
     }
 
     #[test]
@@ -213,6 +258,6 @@ mod tests {
         mock::http_respond(http::Method::Get, &competitors_url(), 200, "{}");
         mock::http_respond(http::Method::Get, &calendar_url(), 200, "{}");
         assert!(provider.teams("cfl").is_err());
-        assert!(provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15)).is_err());
+        assert!(provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX).is_err());
     }
 }

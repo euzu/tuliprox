@@ -505,8 +505,10 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         }
     }
 
-    let bellmedia_from = time::shift(today, -2).unwrap_or(today);
-    let bellmedia_to = time::shift(today, days_ahead.saturating_add(1)).unwrap_or(today);
+    // Bell Media groups by the North American day, which can be a day off the
+    // local one, so the range is a day wider than the days that are stored.
+    let bellmedia_from = time::shift(today, -3).unwrap_or(today);
+    let bellmedia_to = time::shift(today, days_ahead.saturating_add(2)).unwrap_or(today);
     'bellmedia: for code in &codes {
         if ProviderKind::of(code) != Some(ProviderKind::BellMedia) {
             continue;
@@ -519,7 +521,9 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             &tz,
             deadline,
             &|league| {
-                bellmedia.events_between(league, bellmedia_from, bellmedia_to).map_err(|err| (err.backoff_until(), err))
+                bellmedia
+                    .events_between(league, bellmedia_from, bellmedia_to, deadline)
+                    .map_err(|err| (err.backoff_until(), err))
             },
             &|league| format!("{league} {bellmedia_from}..{bellmedia_to}"),
             None,
@@ -1343,7 +1347,7 @@ fn refresh_bellmedia_teams(
         out,
         &|_| 0,
         &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
-        &|league, _| provider.events_between(league, start, end).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| provider.events_between(league, start, end, deadline).map_err(|err| (err.backoff_until(), err)),
         &|league, _| format!("`{league}` schedule {start}..{end}"),
     );
     if backoff.is_some() {

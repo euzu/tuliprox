@@ -542,6 +542,45 @@ fn a_previous_channel_inside_its_window_is_carried() {
 }
 
 #[test]
+fn switching_the_feed_separation_replaces_the_previous_channels() {
+    let event = make_event("e1", "mlb", "baseball", IN_TWO_HOURS);
+    let mut home = stream("m3u:1", "e1", "Game Home");
+    home.feed_side = Some(FeedSide::Home);
+    home.feed_team_id = Some("10".to_string());
+    let mut away = stream("m3u:2", "e1", "Game Away");
+    away.feed_side = Some(FeedSide::Away);
+    away.feed_team_id = Some("20".to_string());
+    let previous = |id: &str, feed_team: Option<&str>, streams: &[&str]| PreviousChannel {
+        id: id.to_string(),
+        event_id: "e1".to_string(),
+        feed_team_id: feed_team.map(str::to_string),
+        members: streams
+            .iter()
+            .map(|key| PreviousMember { input: String::new(), stream_key: (*key).to_string() })
+            .collect(),
+        ..PreviousChannel::default()
+    };
+
+    let mut separated = settings();
+    separated.feed_separation.enabled = true;
+    let mut plan_input = input(vec![event.clone()], vec![home.clone(), away.clone()], separated);
+    plan_input.previous = vec![previous("matchday-event-e1", None, &["m3u:1", "m3u:2"])];
+    let plan = plan_channels(plan_input);
+    assert_eq!(plan.ids(), vec!["matchday-event-e1-feed-10", "matchday-event-e1-feed-20"]);
+    assert_eq!(plan.removed.len(), 1);
+    assert_eq!(plan.removed[0].reason, RemovalReason::Replaced);
+
+    let mut plan_input = input(vec![event], vec![home, away], settings());
+    plan_input.previous = vec![
+        previous("matchday-event-e1-feed-10", Some("10"), &["m3u:1"]),
+        previous("matchday-event-e1-feed-20", Some("20"), &["m3u:2"]),
+    ];
+    let plan = plan_channels(plan_input);
+    assert_eq!(plan.ids(), vec!["matchday-event-e1"]);
+    assert_eq!(plan.removed.len(), 2);
+}
+
+#[test]
 fn a_previous_channel_past_its_delete_time_is_removed() {
     let mut settings = settings();
     settings.timing.delete = DeleteTiming::AfterEvent;

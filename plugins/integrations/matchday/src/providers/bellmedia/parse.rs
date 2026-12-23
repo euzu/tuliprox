@@ -189,7 +189,14 @@ fn event_team(
     };
     let seo = text(data, "seoIdentifier");
     let logo = (!seo.is_empty()).then(|| logo_url(provider_league_id, &seo));
-    let id = data.get("competitorId").and_then(id_text).unwrap_or(seo);
+    // Home and away feeds are told apart by the team id, so it is never empty.
+    let id = data.get("competitorId").and_then(id_text).unwrap_or_else(|| {
+        if seo.is_empty() {
+            name.to_lowercase()
+        } else {
+            seo
+        }
+    });
     Some(Team {
         id,
         provider: PROVIDER.to_string(),
@@ -263,8 +270,9 @@ fn parse_season_type(row: &Value, inner: &Value, league: &str) -> Option<SeasonT
         _ => None,
     };
     if league.eq_ignore_ascii_case("cfl") {
-        let title = text(inner, "title").to_ascii_lowercase();
-        let markers = ["semi final", "semifinal", "eastern final", "western final", "grey cup"];
+        let title = text(inner, "title").to_ascii_lowercase().replace('-', " ");
+        let markers =
+            ["semi final", "semifinal", "eastern final", "western final", "east final", "west final", "grey cup"];
         if markers.iter().any(|marker| title.contains(marker)) {
             season_type = Some(SeasonType::Postseason);
         }
@@ -445,6 +453,16 @@ mod tests {
     }
 
     #[test]
+    fn a_team_without_ids_is_identified_by_its_name() {
+        let team = |name: &str| {
+            let data = serde_json::json!({ "location": "Bay", "name": name });
+            event_team(Some(&data), "ohl", "hockey", "ohl", &HashMap::new()).expect("team parses").id
+        };
+        assert_eq!(team("Kings"), "bay kings");
+        assert_ne!(team("Kings"), team("Queens"));
+    }
+
+    #[test]
     fn season_types_map_and_the_cfl_title_correction_applies() {
         for (season_type_id, expected) in [
             (0, Some(SeasonType::Preseason)),
@@ -459,6 +477,9 @@ mod tests {
         let row = serde_json::json!({ "seasonTypeId": 1 });
         assert_eq!(parse_season_type(&row, &inner, "cfl"), Some(SeasonType::Postseason));
         assert_eq!(parse_season_type(&row, &inner, "ohl"), Some(SeasonType::Regular));
+
+        let inner = serde_json::json!({ "title": "Eastern Semi-Final" });
+        assert_eq!(parse_season_type(&row, &inner, "cfl"), Some(SeasonType::Postseason));
 
         let inner = serde_json::json!({ "title": "Week 21" });
         assert_eq!(parse_season_type(&row, &inner, "cfl"), Some(SeasonType::Regular));
@@ -482,7 +503,7 @@ mod tests {
         assert_eq!(parsed.away_score, Some(4), "a numeric string score reads");
         assert_eq!(parsed.home_score, None, "a broken score reads empty");
         assert_eq!(parsed.away.logo_url, None, "no SEO identifier on the event team either");
-        assert_eq!(parsed.away.id, "", "no competitor id and no SEO identifier");
+        assert_eq!(parsed.away.id, "toronto sceptres", "no competitor id and no SEO identifier");
         assert_eq!(parsed.away.name, "Toronto Sceptres");
         assert_eq!(parsed.home.name, "Calgary Stampeders", "the competitor lookup wins");
 
