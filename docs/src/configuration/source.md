@@ -2160,6 +2160,43 @@ The available groups are read from the raw catalogs produced by playlist process
 raw catalog therefore shows no available groups until a playlist update has completed. Missing catalogs and a missing
 saved bouquet are normal states, not configuration errors.
 
+##### Single channels
+
+A whitelist can also name single channels, for example to publish a handful of channels of a large provider. Select the
+channels in the Explorer, open the bulk panel and choose:
+
+* **Publish only these**: the target publishes nothing else of this kind (live, video or series). Groups and channels
+  chosen before are replaced.
+* **Add to target**: the channels are published in addition to the chosen groups and channels.
+* **Remove from target**: the channels are taken off the list. A channel stays published when its group is chosen.
+
+Show an input in the Explorer to add channels that the target does not publish yet. The panel then asks for the target.
+The bouquet editor lists the chosen channels and marks those that the input no longer has. They stay on the list, so
+they return when the provider brings them back.
+
+A channel is stored with its input and the ID that also identifies its overrides, not with its name. Renaming it or
+moving it to another group does not matter. When several entries of an input share one ID, all of them are published.
+The target `filter` still applies before the bouquet, so a channel that the filter removes is not published. The file
+is `bouquets/<target>.yml` in the configuration directory:
+
+```yaml
+version: 2
+target: living_room
+mode: whitelist
+groups:
+  live:
+    - News
+  vod: null
+  series: null
+channels:
+  provider:
+    live:
+      "1234": Example HD
+```
+
+The name next to the ID is only for reading. For video and series, `null` without channels means that everything is
+published, an empty list means nothing.
+
 Bouquet files are associated with the unique target name rather than the transient numeric target ID used by the Web
 UI. Renaming a target through the Source Editor removes the bouquet stored under the old name; no bouquet is created or
 moved under the new target name. Deleting a target removes its bouquet together with the target.

@@ -8,6 +8,7 @@ use crate::{
                 resolve_save_revision, resolved_parent_input, translate_bulk_error, undo_after_save, BulkTools,
                 BulkUndoEmission, CachedOverrideEntries, UndoCapturePayload,
             },
+            channel_choice::ChannelChoice,
             edit_panel::explorer_rating_source,
             epg_picker::EpgPicker,
             identity::{item_override_id, BulkSavedRows, CatalogGeneration, GroupOrderUpdate, Id},
@@ -1447,6 +1448,7 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                 </div>
             </div>
 
+            <ChannelChoice items={props.items.clone()} target_name={props.target_name.clone()} />
             <BulkTools
                 items={props.items.clone()}
                 scope={*props.active_scope}

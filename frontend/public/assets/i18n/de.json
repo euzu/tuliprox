@@ -1392,6 +1392,11 @@
     "LASTFM_DISABLED": "Die Last.fm-Weiterleitung ist in den Subsonic-Einstellungen deaktiviert."
   },
   "LABEL": {
+    "TARGET_CHANNELS": "Einzelne Sender im Target",
+    "TARGET_CHANNELS_ONLY": "Nur diese veröffentlichen",
+    "TARGET_CHANNELS_ADD": "Zum Target hinzufügen",
+    "TARGET_CHANNELS_REMOVE": "Aus dem Target entfernen",
+    "TARGET_CHANNEL_MISSING": "Nicht mehr im Input",
     "BATCH": "Batch",
     "EXPAND_COLLAPSE": "Auf- oder zuklappen",
     "COLLAPSE_ALIASES": "Aliasse von {name} einklappen",
@@ -3788,6 +3793,11 @@
       }
     },
     "TARGET_BOUQUET": {
+      "CONFIRM_ONLY": "Nur die {count} ausgewählten Sender im Target \"{target}\" veröffentlichen? Gewählte Gruppen und Sender derselben Art werden ersetzt.",
+      "CHANNELS_SAVED": "Für Target \"{target}\" gespeichert. Das nächste Playlist-Update wendet es an.",
+      "CONFIRM_LAST_CHANNEL": "Das ist die letzte Auswahl dieses Targets. Ohne sie veröffentlicht das Target alles. Entfernen?",
+      "CHANNELS_HINT": "Diese Sender werden zusätzlich zu den gewählten Gruppen veröffentlicht. Weitere im Explorer hinzufügen: Sender auswählen und \"Zum Target hinzufügen\" wählen.",
+      "STATUS_CHANNELS": "Whitelist · {count} Gruppen, {channels} Sender",
       "CHANGES_APPLY_ON_UPDATE": "Changes are applied by the next playlist update.",
       "NO_FILTER": "No bouquet filter",
       "NO_TARGETS": "No targets configured.",

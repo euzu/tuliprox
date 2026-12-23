@@ -1,6 +1,6 @@
 use crate::{
     app::components::{
-        bouquet_editor::{BouquetEditor, BouquetOrigins, BouquetSelection},
+        bouquet_editor::{chosen_channels::ChosenChannels, BouquetEditor, BouquetOrigins, BouquetSelection},
         LoadingIndicator, RadioButtonGroup, TextButton,
     },
     hooks::use_service_context,
@@ -8,8 +8,8 @@ use crate::{
     services::TargetBouquetService,
 };
 use shared::model::{
-    permission::Permission, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto, TargetBouquetDto,
-    TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
+    permission::Permission, ChosenChannelDto, OverrideItemKind, PlaylistClusterBouquetDto,
+    PlaylistClusterCategoriesDto, TargetBouquetDto, TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
 };
 use std::{
     cell::RefCell,
@@ -79,6 +79,25 @@ fn unavailable_groups(
     unavailable
 }
 
+/// Selecting all groups means "no restriction", which single channels of the same kind would turn into "only these
+/// channels". Such a kind is saved with its groups by name.
+fn keep_groups_next_to_channels(
+    mut groups: PlaylistClusterBouquetDto,
+    categories: &PlaylistClusterCategoriesDto,
+    channels: &[ChosenChannelDto],
+) -> PlaylistClusterBouquetDto {
+    for (kind, chosen, available) in [
+        (OverrideItemKind::Live, &mut groups.live, &categories.live),
+        (OverrideItemKind::Vod, &mut groups.vod, &categories.vod),
+        (OverrideItemKind::Series, &mut groups.series, &categories.series),
+    ] {
+        if chosen.is_none() && channels.iter().any(|channel| channel.kind == kind) {
+            chosen.clone_from(available);
+        }
+    }
+    groups
+}
+
 #[derive(Properties, PartialEq)]
 pub struct TargetBouquetViewProps {
     pub target_name: String,
@@ -102,6 +121,27 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
     let has_unsaved_changes = use_state(|| false);
     let reload_nonce = use_state(|| 0_u64);
     let request_generation = use_mut_ref(|| 0_u64);
+    let channels = use_state(Rc::<Vec<ChosenChannelDto>>::default);
+    let channels_nonce = use_state(|| 0_u64);
+
+    {
+        let (channels, services) = (channels.clone(), services.clone());
+        use_effect_with((props.target_name.clone(), *reload_nonce, *channels_nonce), move |(target_name, _, _)| {
+            let is_current = Rc::new(std::cell::Cell::new(true));
+            let (target_name, is_shown) = (target_name.clone(), Rc::clone(&is_current));
+            spawn_local(async move {
+                let loaded = TargetBouquetService::fetch_channels(&target_name).await;
+                if !is_shown.get() {
+                    return;
+                }
+                match loaded {
+                    Ok(loaded) => channels.set(Rc::new(loaded)),
+                    Err(err) => services.toastr.error(err.to_string()),
+                }
+            });
+            move || is_current.set(false)
+        });
+    }
 
     {
         let target_name = props.target_name.clone();
@@ -249,10 +289,12 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
         let reload_nonce = reload_nonce.clone();
         let services = services.clone();
         let translate = translate.clone();
+        let channels = channels.clone();
 
         Callback::from(move |_: String| {
             let groups = if *selection_has_changed {
-                pending_selection.borrow().to_target_dto(&categories, *bouquet_mode)
+                let groups = pending_selection.borrow().to_target_dto(&categories, *bouquet_mode);
+                keep_groups_next_to_channels(groups, &categories, &channels)
             } else {
                 active_bouquet.as_ref().map_or_else(PlaylistClusterBouquetDto::default, |value| value.groups.clone())
             };
@@ -393,6 +435,18 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                                 }) }
                             </div>
                         } } }
+                        if *bouquet_mode == TargetBouquetMode::Whitelist || !channels.is_empty() {
+                            <ChosenChannels
+                                target_name={props.target_name.clone()}
+                                channels={(*channels).clone()}
+                                has_groups={active_bouquet.as_ref().is_some_and(|value| {
+                                    let groups = &value.groups;
+                                    [&groups.live, &groups.vod, &groups.series].into_iter().flatten().any(|names| !names.is_empty())
+                                })}
+                                {can_write}
+                                on_changed={let nonce = channels_nonce.clone(); move |()| nonce.set(nonce.wrapping_add(1))}
+                            />
+                        }
                         <BouquetEditor
                             categories={Some((*categories).clone())}
                             bouquet={active_bouquet.as_ref().map(|value| value.groups.clone())}
@@ -411,6 +465,24 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_groups_next_to_a_channel_are_saved_by_name() {
+        let categories = PlaylistClusterCategoriesDto {
+            live: Some(vec!["Kids".to_string(), "News".to_string()]),
+            vod: Some(vec!["Action".to_string()]),
+            series: None,
+        };
+        let channel = ChosenChannelDto {
+            input: "a".to_string(),
+            kind: OverrideItemKind::Live,
+            id: "1".to_string(),
+            name: "One".to_string(),
+            state: shared::model::OverrideEntryState::Active,
+        };
+        let groups = keep_groups_next_to_channels(PlaylistClusterBouquetDto::default(), &categories, &[channel]);
+        assert_eq!((groups.live, groups.vod), (categories.live, None));
+    }
 
     #[test]
     fn unavailable_selection_is_preserved_for_display() {
