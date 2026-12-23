@@ -157,12 +157,12 @@
   border-radius: 10px;
   font-size: var(--font-size-xs);
   line-height: 1.2;
-  background: var(--theme-brand-surface-soft);
+  background: var(--theme-surface-soft);
   // The strongest text color: muted or title text on a soft surface is too close to the background.
-  color: var(--theme-brand-text);
+  color: var(--theme-text);
 }
 
 .tp__text-button.active .tp__text-button__badge {
-  background: var(--theme-brand-primary-active-soft);
-  color: var(--theme-brand-text);
+  background: var(--theme-primary-active-soft);
+  color: var(--theme-text);
 }

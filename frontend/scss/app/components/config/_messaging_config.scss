@@ -14,7 +14,7 @@
   h3 {
     margin: var(--gap-small) 0;
     font-size: var(--font-size-norm);
-    color: var(--text-color-secondary);
+    color: var(--theme-text-muted);
   }
 }
 
@@ -23,6 +23,6 @@
   h3 {
     margin: var(--gap-small) 0;
     font-size: var(--font-size-base);
-    color: var(--text-color-secondary);
+    color: var(--theme-text-muted);
   }
 }

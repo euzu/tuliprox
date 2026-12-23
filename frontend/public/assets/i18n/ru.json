@@ -1384,6 +1384,7 @@
     "LASTFM_DISABLED": "Пересылка в Last.fm отключена в настройках Subsonic."
   },
   "LABEL": {
+    "BATCH": "Пакет",
     "EXPAND_COLLAPSE": "Развернуть или свернуть",
     "COLLAPSE_ALIASES": "Свернуть алиасы {name}",
     "EXPAND_ALIASES": "Развернуть алиасы {name}",

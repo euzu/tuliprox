@@ -1384,6 +1384,7 @@
     "LASTFM_DISABLED": "إعادة توجيه Last.fm معطلة في إعدادات Subsonic."
   },
   "LABEL": {
+    "BATCH": "دفعة",
     "EXPAND_COLLAPSE": "توسيع أو طي",
     "COLLAPSE_ALIASES": "طي أسماء {name} المستعارة",
     "EXPAND_ALIASES": "توسيع أسماء {name} المستعارة",

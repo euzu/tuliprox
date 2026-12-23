@@ -353,11 +353,11 @@ mod scss_tests {
             "every dark theme must be checked"
         );
         for (name, scss) in DARK_THEME_STYLES {
-            let surface = declared_value(scss, "--theme-palette-explorer-rating-surface");
+            let surface = declared_value(scss, "--theme-explorer-rating-surface");
             let alpha = rgba_alpha(surface);
             let component = 255.0 * (1.0 - alpha);
             let background = (component, component, component);
-            let text = hex_rgb(resolved_value(scss, "--theme-palette-explorer-rating-text"));
+            let text = hex_rgb(resolved_value(scss, "--theme-explorer-rating-text"));
             let ratio = contrast(text, background);
             assert!(ratio >= 4.5, "{name}: rating text contrast is {ratio:.3}, expected at least 4.5");
         }
@@ -366,8 +366,8 @@ mod scss_tests {
     #[test]
     fn sun_washed_soft_secondary_text_meets_contrast() {
         let scss = include_str!("../../../scss/themes/_theme-sun-washed-soft.scss");
-        let text = hex_rgb(resolved_value(scss, "--theme-palette-explorer-text-secondary"));
-        let surface = hex_rgb(resolved_value(scss, "--theme-palette-neutral-surface-920"));
+        let text = hex_rgb(resolved_value(scss, "--theme-explorer-text-secondary"));
+        let surface = hex_rgb(resolved_value(scss, "--theme-surface-soft"));
         let ratio = contrast(text, surface);
         assert!(ratio >= 4.5, "secondary text contrast is {ratio:.3}, expected at least 4.5");
     }
@@ -423,26 +423,26 @@ mod scss_tests {
     #[test]
     fn every_theme_colours_plugin_bricks_and_no_plugin_hue_meets_a_built_in_one() {
         const BUILT_IN_BRICKS: [&str; 16] = [
-            "--theme-palette-graph-input-xtream",
-            "--theme-palette-graph-input-m3u",
-            "--theme-palette-graph-input-library",
-            "--theme-palette-graph-input-music-library",
-            "--theme-palette-graph-input-music-radio",
-            "--theme-palette-graph-input-staged",
-            "--theme-palette-graph-input-stalker",
-            "--theme-palette-graph-input-jellyfin",
-            "--theme-palette-graph-input-emby",
-            "--theme-palette-graph-input-plex",
-            "--theme-palette-graph-target",
-            "--theme-palette-graph-output-xtream",
-            "--theme-palette-graph-output-m3u",
-            "--theme-palette-graph-output-hdhomerun",
-            "--theme-palette-graph-output-strm",
-            "--theme-palette-graph-output-subsonic",
+            "--theme-graph-input-xtream",
+            "--theme-graph-input-m3u",
+            "--theme-graph-input-library",
+            "--theme-graph-input-music-library",
+            "--theme-graph-input-music-radio",
+            "--theme-graph-input-staged",
+            "--theme-graph-input-stalker",
+            "--theme-graph-input-jellyfin",
+            "--theme-graph-input-emby",
+            "--theme-graph-input-plex",
+            "--theme-graph-target",
+            "--theme-graph-output-xtream",
+            "--theme-graph-output-m3u",
+            "--theme-graph-output-hdhomerun",
+            "--theme-graph-output-strm",
+            "--theme-graph-output-subsonic",
         ];
         assert_eq!(ALL_THEME_STYLES.len(), Theme::ALL.len(), "every theme must be checked");
         for (name, scss) in ALL_THEME_STYLES {
-            let plugin = hue(resolved_value(scss, "--theme-palette-graph-plugin"))
+            let plugin = hue(resolved_value(scss, "--theme-graph-plugin"))
                 .unwrap_or_else(|| panic!("{name}: the plugin brick colour must not be a grey"));
             for brick in BUILT_IN_BRICKS {
                 let built_in =
@@ -461,8 +461,7 @@ mod scss_tests {
     fn the_plugin_brick_variables_are_wired_for_bricks_and_blocks() {
         let theme = include_str!("../../../scss/_theme.scss");
         let bricks = include_str!("../../../scss/app/components/source_editor/_source_editor_block.scss");
-        assert!(theme.contains("--theme-brand-brick-plugin: var(--theme-palette-graph-plugin)"));
-        assert!(theme.contains("--brick-plugin-color: var(--theme-brand-brick-plugin)"));
+        assert!(theme.contains("--brick-plugin-color: var(--theme-graph-plugin)"));
         assert!(bricks.contains("var(--brick-plugin-color)"));
         for block_type in ["InputPlugin", "OutputPlugin"] {
             assert!(bricks.contains(&format!("&-{block_type}")), "{block_type} has no brick rule");
@@ -507,23 +506,34 @@ mod scss_tests {
         }
         assert_eq!(bricks.matches("@include block-type-colors;").count(), 2, "tiles and blocks share the colours");
         let theme = include_str!("../../../scss/_theme.scss");
-        for (brand, brick) in [
-            (
-                "--theme-brand-brick-input-music-library: var(--theme-palette-graph-input-music-library)",
-                "--brick-input-music-library",
-            ),
-            (
-                "--theme-brand-brick-input-music-radio: var(--theme-palette-graph-input-music-radio)",
-                "--brick-input-music-radio",
-            ),
-            (
-                "--theme-brand-brick-output-subsonic: var(--theme-palette-graph-output-subsonic)",
-                "--brick-output-subsonic",
-            ),
-        ] {
-            assert!(theme.contains(brand), "{brand} is not declared");
-            assert!(theme.contains(&format!("{brick}-color: var(")), "{brick} is not derived in the theme");
-            assert!(bricks.contains(&format!("var({brick}-color)")), "no rule uses {brick}");
+        for name in ["input-music-library", "input-music-radio", "output-subsonic"] {
+            let declared = format!("--brick-{name}-color: var(--theme-graph-{name});");
+            assert!(theme.contains(&declared), "{declared} is missing in the theme");
+            assert!(bricks.contains(&format!("var(--brick-{name}-color)")), "no rule uses the colour of {name}");
+        }
+    }
+
+    /// The names a stylesheet declares.
+    fn declared_names(scss: &str) -> std::collections::BTreeSet<&str> {
+        scss.lines()
+            .filter_map(|line| line.trim().split_once(':'))
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("--"))
+            .collect()
+    }
+
+    #[test]
+    fn every_theme_sets_the_same_colours_and_no_shared_colour_is_undefined() {
+        let shared = include_str!("../../../scss/_theme.scss");
+        let (first, scss) = ALL_THEME_STYLES[0];
+        let expected = declared_names(scss);
+        for (name, scss) in ALL_THEME_STYLES {
+            assert_eq!(declared_names(scss), expected, "{name} and {first} set different names");
+        }
+        let known: std::collections::BTreeSet<&str> = expected.union(&declared_names(shared)).copied().collect();
+        for usage in shared.split("var(").skip(1) {
+            let name = usage.split([')', ',']).next().unwrap_or_default();
+            assert!(known.contains(name), "{name} is used and never set");
         }
     }
 }

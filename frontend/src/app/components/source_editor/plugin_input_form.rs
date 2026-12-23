@@ -176,10 +176,8 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
     let main_panel = html! {
         <Card class="tp__config-view__card">
         <fieldset class="tp__plugin-ext__fields" disabled={!props.allow_write}>
-            <div class="tp__config-view__cols-2">
-                { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
-                { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
-            </div>
+            { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
+            { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
             if picks_plugin {
                 <PluginPicker name="plugin" label={translate.t(LABEL_PLUGIN)} field_id="INPUT_FORM.PLUGIN_ID"
                     hint_key={Some(HINT_PLUGIN.to_string())}

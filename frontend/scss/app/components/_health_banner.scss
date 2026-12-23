@@ -1,5 +1,5 @@
 .tp__health-banner {
-  --health-color: var(--theme-brand-positive);
+  --health-color: var(--theme-success);
 
   position: relative;
   display: inline-flex;
@@ -22,19 +22,19 @@
   }
 
   &--healthy {
-    --health-color: var(--theme-brand-positive);
+    --health-color: var(--theme-success);
   }
 
   &--degraded {
-    --health-color: var(--theme-brand-warning);
+    --health-color: var(--theme-warning);
   }
 
   &--unhealthy {
-    --health-color: var(--theme-brand-danger);
+    --health-color: var(--theme-danger);
   }
 
   &--unknown {
-    --health-color: var(--theme-brand-border);
+    --health-color: var(--theme-border);
   }
 
   &__dot {
@@ -61,7 +61,7 @@
     padding: 14px;
     border-radius: 10px;
     border: 1px solid var(--popup-border-color);
-    background: var(--theme-brand-surface-code-solid);
+    background: var(--theme-surface-code-solid);
     background: rgb(from var(--popup-background-color) r g b / 1);
     color: var(--popup-color);
     box-shadow: var(--popup-shadow);
@@ -75,7 +75,7 @@
     white-space: normal;
     overflow-wrap: anywhere;
     scrollbar-width: thin;
-    scrollbar-color: var(--theme-brand-text-muted) rgb(from var(--popup-background-color) r g b / 1);
+    scrollbar-color: var(--theme-text-muted) rgb(from var(--popup-background-color) r g b / 1);
     visibility: hidden;
     opacity: 0;
 
@@ -105,7 +105,7 @@
     }
 
     &:focus-visible {
-      outline: 2px solid var(--theme-brand-primary);
+      outline: 2px solid var(--theme-primary);
       outline-offset: 2px;
     }
   }
@@ -126,7 +126,7 @@
 
   &__popover-since {
     font-size: 12px;
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
     flex: none;
   }
 
@@ -148,7 +148,7 @@
   &__row-label {
     grid-column: 2;
     min-width: 0;
-    color: var(--theme-brand-text-muted);
+    color: var(--theme-text-muted);
   }
 
   &__row-value {
@@ -165,11 +165,11 @@
     height: 8px;
     border-radius: 50%;
     flex: none;
-    background: var(--theme-brand-border);
+    background: var(--theme-border);
 
-    &--ok { background: var(--theme-brand-positive); }
-    &--warn { background: var(--theme-brand-warning); }
-    &--bad { background: var(--theme-brand-danger); }
+    &--ok { background: var(--theme-success); }
+    &--warn { background: var(--theme-warning); }
+    &--bad { background: var(--theme-danger); }
   }
 
   &__providers {
@@ -183,7 +183,7 @@
     scrollbar-width: thin;
 
     &:focus-visible {
-      outline: 2px solid var(--theme-brand-primary);
+      outline: 2px solid var(--theme-primary);
       outline-offset: -2px;
     }
   }
@@ -229,10 +229,10 @@
     border-radius: 3px;
     overflow: hidden;
     background: var(--border-color);
-    color: var(--theme-brand-positive);
+    color: var(--theme-success);
 
-    &.tp__health-banner__signal--warn { color: var(--theme-brand-warning); }
-    &.tp__health-banner__signal--bad { color: var(--theme-brand-danger); }
+    &.tp__health-banner__signal--warn { color: var(--theme-warning); }
+    &.tp__health-banner__signal--bad { color: var(--theme-danger); }
     &::-webkit-progress-bar { background: var(--border-color); }
     &::-webkit-progress-value { background: currentColor; }
     &::-moz-progress-bar { background: currentColor; }

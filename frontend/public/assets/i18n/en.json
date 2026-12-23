@@ -1392,6 +1392,7 @@
     "LASTFM_DISABLED": "Last.fm forwarding is disabled in the Subsonic settings."
   },
   "LABEL": {
+    "BATCH": "Batch",
     "EXPAND_COLLAPSE": "Expand or collapse",
     "COLLAPSE_ALIASES": "Collapse aliases of {name}",
     "EXPAND_ALIASES": "Expand aliases of {name}",

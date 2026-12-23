@@ -9,11 +9,14 @@
     align-items: center;
     gap: var(--gap-small);
     color: var(--modest-text-color);
-    fill:  currentColor;
+    fill: currentColor;
+    font-size: var(--font-size-sm);
   }
   &__body {
     color: var(--text-color);
-    font-size: var(--font-size-md);
+    font-size: var(--font-size-lg);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
   &__chart {
     margin-top: auto;
@@ -21,5 +24,10 @@
   }
   &__footer {
     color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+
+    &:empty {
+      display: none;
+    }
   }
 }

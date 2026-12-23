@@ -161,7 +161,7 @@
     fill: var(--text-color);
     cursor: pointer;
     &:hover {
-      background: var(--menu-background-active-color);
+      background: var(--menu-item-active-background-color);
       color: var(--text-color);
     }
   }
@@ -331,7 +331,7 @@
   }
 
   &__stat-label {
-    color: var(--tertiary-title-text-color);
+    color: var(--modest-text-color);
     font-size: var(--font-size-xs);
     font-weight: 700;
     text-transform: uppercase;
@@ -359,7 +359,7 @@
   }
 
   &__epg-now {
-    color: var(--theme-brand-positive-strong);
+    color: var(--theme-success-solid);
   }
 
   &__epg-time {

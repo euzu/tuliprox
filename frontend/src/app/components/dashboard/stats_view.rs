@@ -89,21 +89,21 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
 
     let render_system_stats = |cache| {
         html! {
-           <div class="tp__stats__body-group">
-               <Card class="tp__stats__system"><StatusCard icon="CPU" title={translate.t("LABEL.CPU")} data={cpu.clone()}
+           <>
+               <Card><StatusCard icon="CPU" title={translate.t("LABEL.CPU")} data={cpu.clone()}
                    chart={Some(html! { <Sparkline class="tp__sparkline--cpu" format={SparklineFormat::Percent}
                        series={sparkline_data.cpu.clone()} /> })} /></Card>
-               <Card class="tp__stats__system"><StatusCard icon="Memory" title={translate.t("LABEL.MEMORY")} data={mem.clone()}
+               <Card><StatusCard icon="Memory" title={translate.t("LABEL.MEMORY")} data={mem.clone()}
                    chart={Some(html! { <Sparkline class="tp__sparkline--memory" format={SparklineFormat::Percent}
                        series={sparkline_data.memory.clone()} /> })} /></Card>
-               <Card class="tp__stats__system"><StatusCard icon="NetworkSpeed" title={translate.t("LABEL.NETWORK")} data={net.clone()}
+               <Card><StatusCard icon="NetworkSpeed" title={translate.t("LABEL.NETWORK")} data={net.clone()}
                    footer={net_total.clone()}
                    chart={Some(html! { <Sparkline class="tp__sparkline--network" format={SparklineFormat::BytesPerSec}
                        series={sparkline_data.network.clone()} /> })} /></Card>
-               <Card class="tp__stats__system"><StatusCard icon="Cache" title={translate.t("LABEL.CACHE")} data={cache} /></Card>
-               <Card class="tp__stats__system"><StatusCard icon="Storage" title={translate.t("LABEL.DISK")} data={disk.clone()} /></Card>
-               <Card class="tp__stats__system"><StatusCard icon="Clock" title={translate.t("LABEL.UPTIME")} data={uptime.clone()} /></Card>
-            </div>
+               <Card><StatusCard icon="Cache" title={translate.t("LABEL.CACHE")} data={cache} /></Card>
+               <Card><StatusCard icon="Storage" title={translate.t("LABEL.DISK")} data={disk.clone()} /></Card>
+               <Card><StatusCard icon="Clock" title={translate.t("LABEL.UPTIME")} data={uptime.clone()} /></Card>
+            </>
         }
     };
 
@@ -121,7 +121,7 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
                      <h1>{ translate.t("LABEL.STATS")}</h1>
                     </div>
                     })}>
-                    <div class="tp__stats__body">
+                    <div class="tp__stats__body-group">
                       { render_system_stats(cache) }
                     </div>
                 </CollapsePanel>
@@ -231,8 +231,8 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
           <div class="tp__stats">
             <PageHeader title={translate.t("LABEL.STATS")} />
             <div class="tp__stats__body">
-                { render_system_stats(cache) }
-                <div class="tp__stats__body-group tp__stats__body-group-provider">
+                <div class="tp__stats__body-group">
+                    { render_system_stats(cache) }
                     <Card><StatusCard title={translate.t("LABEL.ACTIVE_USERS")} data={users}
                         chart={Some(html! { <Sparkline class="tp__sparkline--users" format={SparklineFormat::Count}
                             series={sparkline_data.users.clone()} /> })} /></Card>

@@ -1392,6 +1392,7 @@
     "LASTFM_DISABLED": "Die Last.fm-Weiterleitung ist in den Subsonic-Einstellungen deaktiviert."
   },
   "LABEL": {
+    "BATCH": "Batch",
     "EXPAND_COLLAPSE": "Auf- oder zuklappen",
     "COLLAPSE_ALIASES": "Aliasse von {name} einklappen",
     "EXPAND_ALIASES": "Aliasse von {name} ausklappen",

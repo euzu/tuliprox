@@ -112,7 +112,7 @@
 
     @media (hover: hover) and (pointer: fine) {
       &:hover:not(:disabled) {
-        background-color: var(--theme-brand-primary-hover-soft);
+        background-color: var(--theme-primary-hover-soft);
         color: var(--text-color);
       }
     }

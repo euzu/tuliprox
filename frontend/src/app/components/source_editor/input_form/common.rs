@@ -87,10 +87,8 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
     if !props.allow_write {
         return html! {
             <Card class="tp__config-view__card">
-                <div class="tp__config-view__cols-2">
-                    { config_field_bool!(state.form, translate.t(LABEL_ENABLED), enabled) }
-                    { config_field!(state.form, translate.t(LABEL_NAME), name) }
-                </div>
+                { config_field_bool!(state.form, translate.t(LABEL_ENABLED), enabled) }
+                { config_field!(state.form, translate.t(LABEL_NAME), name) }
                 { props.lead.clone() }
                 { html_if!(props.sequential_group, {
                     <div class="tp__config-view__cols-2">
@@ -140,10 +138,8 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
 
     html! {
         <Card class="tp__config-view__card">
-            <div class="tp__config-view__cols-2">
-                { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, ConfigInputFormAction::Enabled) }
-                { edit_field_text!(state, translate.t(LABEL_NAME), name, ConfigInputFormAction::Name) }
-            </div>
+            { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, ConfigInputFormAction::Enabled) }
+            { edit_field_text!(state, translate.t(LABEL_NAME), name, ConfigInputFormAction::Name) }
             { props.lead.clone() }
             { html_if!(props.sequential_group, {
                 <div class="tp__config-view__cols-2">

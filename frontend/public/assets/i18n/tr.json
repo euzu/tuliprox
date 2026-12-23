@@ -1392,6 +1392,7 @@
     "LASTFM_DISABLED": "Last.fm iletimi Subsonic ayarlarında devre dışı."
   },
   "LABEL": {
+    "BATCH": "Toplu",
     "EXPAND_COLLAPSE": "Genişlet veya daralt",
     "COLLAPSE_ALIASES": "{name} takma adlarını daralt",
     "EXPAND_ALIASES": "{name} takma adlarını genişlet",

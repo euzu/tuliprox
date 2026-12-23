@@ -168,14 +168,14 @@
 
     &--accepted,
     &--persisted-ok {
-      --status-color: var(--theme-brand-positive);
+      --status-color: var(--theme-success);
       color: var(--success-color);
       background-color: var(--success-background-color);
       border-color: color-mix(in srgb, var(--ok-color) 40%, transparent);
     }
 
     &--rejected {
-      --status-color: var(--theme-brand-warning);
+      --status-color: var(--theme-warning);
       color: var(--warn-color);
       background-color: var(--warn-background-color);
       border-color: var(--warn-color);
@@ -197,7 +197,7 @@
     }
 
     &--error {
-      --status-color: var(--theme-brand-danger);
+      --status-color: var(--theme-danger);
       color: var(--error-color);
       background-color: var(--error-background-color);
       border-color: var(--error-color);
@@ -244,14 +244,14 @@
     --text-button-background-color: transparent;
     --text-button-border-color: var(--table-border-color);
     --text-button-color: var(--text-color);
-    --text-button-hover-background-color: var(--theme-brand-primary-soft);
+    --text-button-hover-background-color: var(--theme-primary-soft);
     --text-button-hover-color: var(--text-color);
     // Same surface/text pair the theme uses for hovered text buttons, so the label stays readable in every theme.
-    --text-button-active-background-color: var(--theme-brand-primary-hover);
-    --text-button-active-hover-background-color: var(--theme-brand-primary-hover);
+    --text-button-active-background-color: var(--theme-primary-hover);
+    --text-button-active-hover-background-color: var(--theme-primary-hover);
     --text-button-active-border-color: var(--input-focus-border-color);
-    --text-button-active-color: var(--theme-brand-text);
-    --text-button-active-hover-color: var(--theme-brand-text);
+    --text-button-active-color: var(--theme-text);
+    --text-button-active-hover-color: var(--theme-text);
   }
 
   &__target-toggle.tp__text-button,
@@ -504,8 +504,8 @@
     --quality-color: var(--modest-text-color);
     min-width: 0;
 
-    &--accepted { --quality-color: var(--theme-brand-positive); }
-    &--rejected { --quality-color: var(--theme-brand-warning); }
+    &--accepted { --quality-color: var(--theme-success); }
+    &--rejected { --quality-color: var(--theme-warning); }
     > .tp__playlist-update-view__secondary-facts dd { font-size: 13px; }
   }
 

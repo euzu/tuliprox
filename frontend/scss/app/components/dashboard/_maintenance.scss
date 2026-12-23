@@ -1,6 +1,6 @@
 .tp__card--maintenance {
-  background-color: color-mix(in srgb, var(--theme-brand-danger) 22%, transparent);
-  border-color: var(--theme-brand-danger-strong);
+  background-color: color-mix(in srgb, var(--theme-danger) 22%, transparent);
+  border-color: var(--theme-danger-strong);
 }
 
 // Doubled class: `.tp__custom-dialog` sets `width: auto` and `max-width: 90%` and must not win.

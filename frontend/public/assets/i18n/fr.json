@@ -1392,6 +1392,7 @@
     "LASTFM_DISABLED": "Le renvoi vers Last.fm est désactivé dans les paramètres Subsonic."
   },
   "LABEL": {
+    "BATCH": "Lot",
     "EXPAND_COLLAPSE": "Déplier ou replier",
     "COLLAPSE_ALIASES": "Replier les alias de {name}",
     "EXPAND_ALIASES": "Développer les alias de {name}",
