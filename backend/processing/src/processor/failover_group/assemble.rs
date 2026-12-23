@@ -597,11 +597,11 @@ pub(in crate::processor) fn visible_member_uuid(member: &UUIDType) -> UUIDType {
     create_alias_uuid(member, "failover-group|visible-member")
 }
 
-fn visible_member(member: &PlaylistItem, is_representative: bool, group_chno: u32) -> PlaylistItem {
+fn visible_member(member: &PlaylistItem, is_representative: bool) -> PlaylistItem {
     let mut visible = member.clone();
     visible.header.uuid = visible_member_uuid(&resolve_item_uuid(member).unwrap_or(member.header.uuid));
-    // The number of the representative, or the one a forced group took over, goes to the group channel.
-    if is_representative || visible.header.chno == group_chno {
+    // The number of the representative goes to the group channel.
+    if is_representative {
         visible.header.chno = 0;
     }
     visible
@@ -653,7 +653,7 @@ fn materialize_groups(
             if let Some(mut item) = snapshot.take_or_clone(pos) {
                 if config.keep_members && !used_positions.contains(&pos) {
                     if let Some(slot) = slots.get_mut(pos.0) {
-                        slot.kept.insert(pos.1, visible_member(&item, pos == rep_pos, group_header.chno));
+                        slot.kept.insert(pos.1, visible_member(&item, pos == rep_pos));
                     }
                 }
                 // Only the first group keeps the original member uuid; later shared groups alias it
@@ -703,6 +703,15 @@ fn materialize_groups(
             if let Some(slot) = slots.get_mut(pos.0).and_then(|g| g.channels.get_mut(pos.1)) {
                 *slot = None;
             }
+        }
+    }
+
+    // A forced group takes the number of any of its members, and a shared member can stand in
+    // several groups, so the numbers are compared once all groups are known.
+    let group_chnos: HashSet<u32> = group_headers.iter().map(|header| header.chno).filter(|chno| *chno != 0).collect();
+    for member in slots.iter_mut().flat_map(|slot| slot.kept.values_mut()) {
+        if group_chnos.contains(&member.header.chno) {
+            member.header.chno = 0;
         }
     }
 

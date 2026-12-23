@@ -621,14 +621,15 @@ async fn health_falls_back_to_stored_probe_without_runtime_probe() {
     assert_eq!(without.codec, None);
     assert_eq!(without.bitrate_kbps, None);
 
-    // A newer probe with another resolution outdates the stored pixel size.
+    // A newer probe with another resolution outdates the stored pixel size and frame rate.
     let key = tuliprox_session::failover_group::member_key(&stored_member);
     env.state.member_health.set_member_keys(std::collections::HashSet::from([key.clone()]));
     let video = r#"{"codec_name":"h264","width":1280,"height":720}"#;
     env.state.member_health.patch_probe(&key, Some(video), 2_000);
     let report: FailoverGroupHealthDto = get_json(&router(&env), "/failover/health?target=Main&group=4000").await;
     let probed = report.members.iter().find(|m| m.member_vid == VirtualId::new(4001)).expect("probed member");
-    assert_eq!((probed.resolution.clone(), probed.picture_size.as_deref()), (Some(VideoResolution::P720), None));
+    assert_eq!(probed.resolution, Some(VideoResolution::P720));
+    assert_eq!((probed.picture_size.as_deref(), probed.fps.as_deref()), (None, None));
 }
 
 #[tokio::test]
