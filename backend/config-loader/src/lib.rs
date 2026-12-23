@@ -594,6 +594,12 @@ fn is_missing_template(err: &TuliproxError) -> bool {
     message.contains("Failed to load template") || message.contains("Unknown template placeholder")
 }
 
+/// Whether the template file fails on its own: unreadable, duplicate names or a cycle. A template that is only
+/// missing may be defined in the sources or the mappings, so it does not count.
+fn template_file_is_broken(template_path: &str, resolve_env: bool) -> bool {
+    read_templates(Some(template_path), resolve_env, None, None).is_err_and(|err| !is_missing_template(&err))
+}
+
 /// The warning for a tolerated mapping failure. The error itself never enters the text: it can
 /// quote resolved file content, including env values.
 fn mapping_failure_warning(mapping_path: &str, stage: &str) -> String {
@@ -662,9 +668,9 @@ async fn read_app_config_dto_inner(
         mappings.as_ref().and_then(|mapping| mapping.mappings.templates.as_deref()),
     ) {
         Ok(bundle) => bundle,
-        Err(_) if tolerant && read_templates_file(&effective_template_path, resolve_env).is_err() => {
+        Err(_) if tolerant && template_file_is_broken(&effective_template_path, resolve_env) => {
             // The parser quotes the text around an error, which can hold env values.
-            warn!("Failed to read template file {effective_template_path}; continuing without templates");
+            warn!("Failed to load template file {effective_template_path}; continuing without templates");
             templates_incomplete = true;
             PreparedTemplateBundle { definition: None, prepared: None, files_used: None }
         }
@@ -1807,6 +1813,24 @@ pub async fn save_templates_config(
 /// The complete new content of the template file when a sources save moves the inline templates of
 /// `source.yml` there, or `None` when there is nothing to move. The templates the file already holds
 /// stay, and `${env:VAR}` references are kept as written.
+/// The templates of the sources file with their env references. The other sections stay unread: an env reference in
+/// a number does not fit the type of its field before it is resolved.
+async fn read_raw_inline_templates(sources_file: &Path) -> Result<Vec<PatternTemplate>, TuliproxError> {
+    #[derive(serde::Deserialize)]
+    struct InlineTemplates {
+        #[serde(default)]
+        templates: Option<Vec<PatternTemplate>>,
+    }
+    let read_error = |err: &dyn std::fmt::Display| {
+        TuliproxError::ConfigSource(format!("Can't read the templates of {}: {err}", sources_file.display()))
+    };
+    let content = fs::read(sources_file).await.map_err(|err| read_error(&err))?;
+    let reader = utils::file_reader(std::io::Cursor::new(content));
+    shared::utils::yaml_from_reader::<_, InlineTemplates>(reader)
+        .map(|sources| sources.templates.unwrap_or_default())
+        .map_err(|err| read_error(&yaml_error_without_content(&err)))
+}
+
 async fn build_templates_to_persist(
     app_config: &Arc<AppConfig>,
     dto: &SourcesConfigDto,
@@ -1848,10 +1872,7 @@ async fn build_templates_to_persist(
     let moved = match &dto.templates {
         Some(templates) => templates.clone(),
         None if existing_source_inline_templates.is_some() => {
-            parse_sources_file_from_path(Path::new(paths.sources_file_path.as_str()), false)
-                .await?
-                .templates
-                .unwrap_or_default()
+            read_raw_inline_templates(Path::new(paths.sources_file_path.as_str())).await?
         }
         None => Vec::new(),
     };
@@ -4514,6 +4535,16 @@ plans:
         assert_eq!(dto.mappings.expect("the mappings use no template").mappings.mapping[0].id, "sports");
         let strict = super::read_app_config_dto(&paths, true, false).await;
         assert!(strict.is_err(), "the strict read must still fail for a broken template file");
+
+        let cyclic = "templates:\n  - name: A\n    value: '!B!'\n  - name: B\n    value: '!A!'\n";
+        tokio::fs::write(&template_path, cyclic).await.expect("template file");
+        let dto = super::read_app_config_dto_tolerant(&paths, true, false)
+            .await
+            .expect("templates that refer to each other must not fail the tolerant read");
+        assert!(dto.templates.is_none());
+        assert_eq!(dto.mappings.expect("the mappings use no template").mappings.mapping[0].id, "sports");
+        assert_tolerant_sources(&dto.sources);
+        assert!(super::read_app_config_dto(&paths, true, false).await.is_err(), "the strict read rejects the cycle");
     }
 
     #[tokio::test]
@@ -4670,9 +4701,10 @@ plans:
             .unwrap();
         std::fs::write(
             &sources_file,
-            "templates:\n  - name: INLINE\n    value: 'Group ~ \"${env:HOME}/inline\"'\ninputs: []\nsources: []\n",
+            "templates:\n  - name: INLINE\n    value: 'Group ~ \"${env:HOME}/inline\"'\ninputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\n    max_connections: ${env:TULIPROX_TEST_TEMPLATE_LIMIT}\nsources: []\n",
         )
         .unwrap();
+        std::env::set_var("TULIPROX_TEST_TEMPLATE_LIMIT", "2");
         let app_config = Arc::new(test_app_config_with_proxy(&dir.path().join("api-proxy.yml")));
         let mut paths = app_config.paths.load_full().as_ref().clone();
         paths.config_path = dir.path().to_string_lossy().into_owned();
@@ -4686,6 +4718,7 @@ plans:
             .await
             .expect("valid sources")
             .expect("inline templates to move");
+        std::env::remove_var("TULIPROX_TEST_TEMPLATE_LIMIT");
         super::persist_templates_config(&app_config, &templates).await.expect("templates saved");
 
         let (_, saved) = super::read_templates_file(&template_file.to_string_lossy(), false).unwrap().unwrap();
