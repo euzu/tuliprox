@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Colours in the mapping and template editors.** Keys, texts, comments, `@fields`, `!templates!`, functions and
+  operators are coloured while typing, in the colours of the chosen theme.
+- **Tidier Web UI pages.** The Playlist EPG page shows its targets on a phone, marks the chosen one and gives the guide
+  more room; **TV Channels** stands above **Overview** in the menu and its fields have help texts; the filters of the
+  Metadata Queue stand in one line.
+- Fixed: scan directories used only by a `tv_channel` or `music_radio` input were skipped by the library scan, so
+  these channels stayed off air without a library input next to them.
 - **Sort, favourites and deduplicate in the source editor.** The target form gains a Sort page (rules with
   target, field, order, natural flag, filter and sequence, plus `match_as_ascii`; a plugin `strategy` is shown
   read-only and kept), a Favourites page (cluster, group, filter, `match_as_ascii`), and deduplicate controls

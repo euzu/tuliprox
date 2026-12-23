@@ -1303,6 +1303,28 @@
       "LISTENBRAINZ_TOKEN": "El token de ListenBrainz del usuario de listenbrainz.org. Guardar lo almacena, Borrar lo elimina.",
       "LASTFM_STATUS": "Si este usuario conectó una cuenta de Last.fm.",
       "LASTFM_USERNAME": "El nombre de la cuenta de Last.fm de la conexión."
+    },
+    "TV_CHANNEL": {
+      "CHANNELS": "Cada canal reproduce las entradas coincidentes de la videoteca como una emisión continua en directo.",
+      "NAME": "Nombre del canal. Obligatorio y único dentro de esta entrada.",
+      "NUMBER": "Número de canal de 1 a 99999, único dentro de esta entrada. Déjelo vacío para un canal sin número.",
+      "LOGO": "Dirección del logotipo del canal.",
+      "TIME_ZONE": "Zona horaria para los inicios fijos, por ejemplo Europe/Berlin.",
+      "IDLE": "Qué hace el codificador cuando nadie está viendo el canal. Bajo demanda lo detiene; mantener activo lo deja en marcha una vez que el primer espectador lo ha iniciado.",
+      "RESOLUTION": "Tamaño de imagen de la emisión.",
+      "VIDEO_BITRATE": "Tasa de bits de vídeo en kbit/s. Un valor más alto da mejor imagen y necesita más ancho de banda.",
+      "AUDIO_BITRATE": "Tasa de bits de audio en kbit/s.",
+      "HWACCEL": "Hardware gráfico que codifica el vídeo. Si no arranca, el canal usa la CPU.",
+      "SCHEDULE_FILTER": "Selecciona las entradas de la videoteca para este bloque. Déjelo vacío para usarlas todas.",
+      "SCHEDULE_ORDER": "Orden en que se reproducen las entradas seleccionadas.",
+      "SCHEDULE_MODE": "Cuánto reproduce este bloque antes de que empiece el siguiente: una entrada, un número de entradas, un número de minutos o continuo, que dura hasta el próximo inicio fijo.",
+      "SCHEDULE_START": "Dinámico empieza justo después del bloque anterior. Fijo empieza a la hora indicada. Una entrada en curso siempre termina antes; solo continuo se detiene a la hora exacta.",
+      "FILLER_FILTER": "Selecciona entradas que llenan el hueco antes de un inicio fijo. Déjelo vacío para no usar relleno.",
+      "FILLER_SLATE": "Imagen que se muestra cuando no hay nada que reproducir."
+    },
+    "METADATA_QUEUE": {
+      "TMDB_ONLY": "Muestra solo las entradas que esperan una consulta a TMDB.",
+      "TYPE": "Tipo de entradas que se muestran."
     }
   },
   "HINT": {
@@ -3448,7 +3470,9 @@
     "DEDUPLICATE_MATCH_BY_TMDB_THEN_CAPTION": "ID de TMDB, luego caption",
     "DEDUPLICATE_KEEP": "Conservar",
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Mejor calidad",
-    "DEDUPLICATE_KEEP_FIRST": "Primero"
+    "DEDUPLICATE_KEEP_FIRST": "Primero",
+    "TV_CHANNEL_SCHEDULE_MODE": "Modo de reproducción",
+    "TV_CHANNEL_SCHEDULE_START": "Hora de inicio"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
@@ -3502,7 +3526,10 @@
       "API_PROXY_PLANS_TITLE": "Sin planes",
       "API_PROXY_PLANS_HINT": "Añada un plan para definir niveles de capacidad reutilizables (clústeres, límites de conexión, filtros de contenido) para sus usuarios.",
       "NAMED_PROXIES_TITLE": "Sin proxys con nombre",
-      "NAMED_PROXIES_HINT": "Añada un proxy con nombre o una ruta directa para asignar conexiones salientes por proveedor, entrada o alias."
+      "NAMED_PROXIES_HINT": "Añada un proxy con nombre o una ruta directa para asignar conexiones salientes por proveedor, entrada o alias.",
+      "TV_CHANNELS_TITLE": "No hay canales de TV",
+      "TV_CHANNELS_HINT": "Añada una entrada de canal de TV en el editor de fuentes.",
+      "TV_GUIDE_TITLE": "Seleccione un canal para ver su guía."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "La URL de WebPlayer copiada es válida durante 30 segundos."

@@ -331,19 +331,23 @@ impl DirectoryConsumption {
 }
 
 /// The consumed set of every scan directory, in scan directory order,
-/// derived from the enabled inputs: a `library` input consumes the
-/// video kind, a `music_library` input the music kind, of every
-/// directory it selects (all of them without a `directories` selection).
+/// derived from the enabled inputs: a `library` or `tv_channel` input
+/// consumes the video kind, a `music_library` or `music_radio` input the
+/// music kind, of every directory it selects (all of them without a `directories` selection).
 pub fn consumption_from_inputs(
     inputs: &[std::sync::Arc<ConfigInput>],
     scan_directories: &[LibraryScanDirectory],
 ) -> Vec<DirectoryConsumption> {
     let mut consumption = vec![DirectoryConsumption::default(); scan_directories.len()];
     for input in inputs {
-        if !input.enabled || input.account_disabled || !input.input_type.is_library() {
+        if !input.enabled || input.account_disabled {
             continue;
         }
-        let video = input.input_type == InputType::Library;
+        let video = match input.input_type {
+            InputType::Library | InputType::TvChannel => true,
+            InputType::MusicLibrary | InputType::MusicRadio => false,
+            _ => continue,
+        };
         for (index, dir) in scan_directories.iter().enumerate() {
             let selected =
                 input.directories.is_empty() || input.directories.iter().any(|name| name.as_ref() == dir.name);
@@ -467,7 +471,7 @@ impl LibraryScanner {
             return Err(io::Error::other("Library rescan requires an enabled scan directory"));
         }
         if self.consumption.is_some() && !any_consumed {
-            info!("Library scan skipped: no enabled library or music_library input uses any scan directory");
+            info!("Library scan skipped: no enabled library, music_library, tv_channel or music_radio input uses any scan directory");
             return Ok(ScanOutcome::default());
         }
 
@@ -1002,6 +1006,17 @@ mod tests {
             ]
         );
         assert_eq!(consumption_from_inputs(&[], &dirs), vec![DirectoryConsumption::default(); 2]);
+
+        // Channels and stations play from the catalog without a library input next to them.
+        let channel = input(InputType::TvChannel, true, &["movies"]);
+        let station = input(InputType::MusicRadio, true, &["music"]);
+        assert_eq!(
+            consumption_from_inputs(&[channel, station], &dirs),
+            vec![
+                DirectoryConsumption { video: true, music: false },
+                DirectoryConsumption { video: false, music: true },
+            ]
+        );
     }
 
     /// With consumption gating an auto directory catalogs only the

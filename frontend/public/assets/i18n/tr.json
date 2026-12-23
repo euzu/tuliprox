@@ -1311,6 +1311,28 @@
       "LISTENBRAINZ_TOKEN": "Kullanıcının listenbrainz.org'dan ListenBrainz jetonu. Kaydet kaydeder, Temizle kaldırır.",
       "LASTFM_STATUS": "Bu kullanıcının bir Last.fm hesabı bağlayıp bağlamadığı.",
       "LASTFM_USERNAME": "Bağlantıdan gelen Last.fm hesap adı."
+    },
+    "TV_CHANNEL": {
+      "CHANNELS": "Her kanal, video kütüphanesindeki eşleşen kayıtları kesintisiz tek bir canlı yayın olarak oynatır.",
+      "NAME": "Kanalın adı. Zorunludur ve bu girdi içinde benzersiz olmalıdır.",
+      "NUMBER": "1 ile 99999 arasında, bu girdi içinde benzersiz kanal numarası. Numarasız kanal için boş bırakın.",
+      "LOGO": "Kanal logosunun adresi.",
+      "TIME_ZONE": "Sabit başlangıçlar için saat dilimi, örneğin Europe/Berlin.",
+      "IDLE": "Kimse izlemezken kodlayıcının ne yapacağı. İsteğe bağlı durdurur, sürekli açık tut ise ilk izleyici başlattıktan sonra çalışır bırakır.",
+      "RESOLUTION": "Yayının görüntü boyutu.",
+      "VIDEO_BITRATE": "Video bit hızı, kbit/s. Yüksek değer daha iyi görüntü verir ve daha çok bant genişliği ister.",
+      "AUDIO_BITRATE": "Ses bit hızı, kbit/s.",
+      "HWACCEL": "Videoyu kodlayan grafik donanımı. Başlamazsa kanal işlemciyi kullanır.",
+      "SCHEDULE_FILTER": "Bu blok için video kütüphanesinden kayıtları seçer. Hepsini kullanmak için boş bırakın.",
+      "SCHEDULE_ORDER": "Seçilen kayıtların oynatılma sırası.",
+      "SCHEDULE_MODE": "Sonraki blok başlamadan önce bu bloğun ne kadar oynatacağı: bir kayıt, belirli sayıda kayıt, belirli sayıda dakika veya bir sonraki sabit başlangıca kadar süren doldurma.",
+      "SCHEDULE_START": "Dinamik, önceki bloğun hemen ardından başlar. Sabit, verilen saatte başlar. Oynayan kayıt her zaman sonuna kadar oynar, yalnızca doldurma zamanında durur.",
+      "FILLER_FILTER": "Sabit başlangıçtan önceki boşluğu dolduran kayıtları seçer. Dolgu istemiyorsanız boş bırakın.",
+      "FILLER_SLATE": "Oynatılacak bir şey olmadığında gösterilen görüntü."
+    },
+    "METADATA_QUEUE": {
+      "TMDB_ONLY": "Yalnızca TMDB sorgusu bekleyen kayıtları gösterir.",
+      "TYPE": "Gösterilecek kayıt türü."
     }
   },
   "HINT": {
@@ -3456,7 +3478,9 @@
     "DEDUPLICATE_MATCH_BY_TMDB_THEN_CAPTION": "TMDB kimliği, sonra caption",
     "DEDUPLICATE_KEEP": "Sakla",
     "DEDUPLICATE_KEEP_BEST_QUALITY": "En iyi kalite",
-    "DEDUPLICATE_KEEP_FIRST": "İlk"
+    "DEDUPLICATE_KEEP_FIRST": "İlk",
+    "TV_CHANNEL_SCHEDULE_MODE": "Oynatma modu",
+    "TV_CHANNEL_SCHEDULE_START": "Başlangıç zamanı"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3510,7 +3534,10 @@
       "API_PROXY_PLANS_TITLE": "No plans",
       "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
       "NAMED_PROXIES_TITLE": "Adlandırılmış proxy yok",
-      "NAMED_PROXIES_HINT": "Sağlayıcı, giriş veya takma ad başına giden bağlantılar atamak için adlandırılmış bir proxy veya doğrudan rota ekleyin."
+      "NAMED_PROXIES_HINT": "Sağlayıcı, giriş veya takma ad başına giden bağlantılar atamak için adlandırılmış bir proxy veya doğrudan rota ekleyin.",
+      "TV_CHANNELS_TITLE": "TV kanalı yok",
+      "TV_CHANNELS_HINT": "Kaynak düzenleyicide bir TV kanalı girdisi ekleyin.",
+      "TV_GUIDE_TITLE": "Rehberini görmek için bir kanal seçin."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."

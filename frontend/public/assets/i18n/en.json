@@ -1311,6 +1311,28 @@
       "LISTENBRAINZ_TOKEN": "The user's ListenBrainz token from listenbrainz.org. Save stores it, Clear removes it.",
       "LASTFM_STATUS": "Whether this user connected a Last.fm account.",
       "LASTFM_USERNAME": "The Last.fm account name from the connection."
+    },
+    "TV_CHANNEL": {
+      "CHANNELS": "Each channel plays matching entries of the video library as one continuous live stream.",
+      "NAME": "Name of the channel. Required and unique within this input.",
+      "NUMBER": "Channel number from 1 to 99999, unique within this input. Leave empty for a channel without a number.",
+      "LOGO": "Address of the channel logo.",
+      "TIME_ZONE": "Time zone for fixed start times, for example Europe/Berlin.",
+      "IDLE": "What the encoder does when nobody is watching. On demand stops it, keep running leaves it on once the first viewer has started it.",
+      "RESOLUTION": "Picture size of the stream.",
+      "VIDEO_BITRATE": "Video bitrate in kbit/s. A higher value gives a better picture and needs more bandwidth.",
+      "AUDIO_BITRATE": "Audio bitrate in kbit/s.",
+      "HWACCEL": "Graphics hardware that encodes the video. If it does not start, the channel uses the CPU.",
+      "SCHEDULE_FILTER": "Selects the entries of the video library for this block. Leave empty to use all of them.",
+      "SCHEDULE_ORDER": "Order in which the selected entries play.",
+      "SCHEDULE_MODE": "How much this block plays before the next one starts: one entry, a number of entries, a number of minutes, or flood, which plays until the next fixed start.",
+      "SCHEDULE_START": "Dynamic starts right after the block before it. Fixed starts at the given time of day. A running entry always ends first, only flood stops on time.",
+      "FILLER_FILTER": "Selects entries that fill the gap before a fixed start. Leave empty for no filler.",
+      "FILLER_SLATE": "Picture shown when there is nothing to play."
+    },
+    "METADATA_QUEUE": {
+      "TMDB_ONLY": "Shows only entries that wait for a TMDB lookup.",
+      "TYPE": "Kind of entry to show."
     }
   },
   "HINT": {
@@ -3456,7 +3478,9 @@
     "DEDUPLICATE_MATCH_BY_TMDB_THEN_CAPTION": "TMDB id, then caption",
     "DEDUPLICATE_KEEP": "Keep",
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Best quality",
-    "DEDUPLICATE_KEEP_FIRST": "First"
+    "DEDUPLICATE_KEEP_FIRST": "First",
+    "TV_CHANNEL_SCHEDULE_MODE": "Play mode",
+    "TV_CHANNEL_SCHEDULE_START": "Start time"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3510,7 +3534,10 @@
       "API_PROXY_PLANS_TITLE": "No plans",
       "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
       "NAMED_PROXIES_TITLE": "No named proxies",
-      "NAMED_PROXIES_HINT": "Add a named proxy or direct route to assign outgoing connections per provider, input, or alias."
+      "NAMED_PROXIES_HINT": "Add a named proxy or direct route to assign outgoing connections per provider, input, or alias.",
+      "TV_CHANNELS_TITLE": "No TV channels",
+      "TV_CHANNELS_HINT": "Add a TV channel input in the source editor.",
+      "TV_GUIDE_TITLE": "Select a channel to see its guide."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."
