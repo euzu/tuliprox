@@ -962,7 +962,12 @@
     "DEEZER_CONFIG": {
       "ENABLED": "Görüntüsü olmayan albüm ve sanatçılar için Deezer kapak aramasını etkinleştirir.\n\nYalnızca sanatçı, başlık ve albüm adları gönderilir; başka hiçbir veri sunucuyu terk etmez.",
       "RATE_LIMIT_PER_SEC": "Saniyede en fazla Deezer isteği (1 ile 10 arası).\n\nDüşük değerler Deezer API'sine daha naziktir.",
-      "CACHE_DAYS": "Başarısız Deezer aramasının yeniden denenmeden önce önbellekte kaldığı gün sayısı.\n\nBaşarılı sonuçlar sanatçı, albüm veya başlık değişene kadar önbellekte kalır."
+      "CACHE_DAYS": "Başarısız Deezer aramasının yeniden denenmeden önce önbellekte kaldığı gün sayısı.\n\nBaşarılı sonuçlar sanatçı, albüm veya başlık değişene kadar önbellekte kalır.",
+      "SIMILAR_ARTISTS": "Kitaplıktaki her sanatçı için benzer sanatçıları ve popüler şarkıları da arar.\n\nOynatıcılar bunları benzer sanatçılar, popüler şarkılar ve sanatçı radyosu olarak gösterir. Yalnızca sanatçı adları gönderilir."
+    },
+    "MUSIC_BRAINZ_CONFIG": {
+      "ENABLED": "Albümlerin eksik yıl, tür ve kapaklarını MusicBrainz ve Cover Art Archive'dan tamamlar.\n\nEtiketler ve mevcut kapaklar asla değiştirilmez. Yalnızca sanatçı ve albüm adları gönderilir, anahtar gerekmez.",
+      "CACHE_DAYS": "Hâlâ eksiği olan bir albümün yeniden aranmasına kadar geçen gün sayısı."
     },
     "IMDB_CONFIG": {
       "ENABLED": "IMDb puan dizinini etkinleştirir.\n\nKapalıyken hiçbir veri kümesi yüklenmez ve bellek kullanılmaz.",
@@ -2232,6 +2237,7 @@
     "CREDITS_CONTENT": "Attributions and third-party notices",
     "CREDITS_MATCHDAY": "Matchday eklentisi Teamarr'ın bir uyarlamasıdır ve AGPL-3.0-only ile lisanslanmıştır.",
     "CREDITS_DEEZER": "Kapak arama: Deezer",
+    "CREDITS_MUSICBRAINZ": "Albüm bilgileri: MusicBrainz, kapaklar: Cover Art Archive",
     "CREDITS_MATCHDAY_SOURCE": "Matchday kaynak kodu",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
@@ -2425,6 +2431,7 @@
     "TIMEZONE": "Timezone",
     "TMDB": "TMDB",
     "DEEZER": "Deezer",
+    "MUSICBRAINZ": "MusicBrainz",
     "TOKEN": "Token",
     "TOKEN_TTL_MINS": "Token ttl (mins)",
     "CURATION": "Curation",
@@ -3181,7 +3188,7 @@
     "MUSIC_METADATA_UPLOAD_COVER": "Kapak yükle",
     "MUSIC_METADATA_CHOOSE_COVER": "Kapağı seç",
     "MUSIC_METADATA_REMOVE_COVER": "Kapağı kaldır",
-    "MUSIC_METADATA_COVER_HINT": "JPEG veya PNG, en fazla 5 MiB. Özel kapak gömülü, klasör ve Deezer görsellerini yener.",
+    "MUSIC_METADATA_COVER_HINT": "JPEG veya PNG, en fazla 5 MiB. Özel kapak gömülü, klasör ve çevrimiçi bulunan görselleri yener.",
     "MUSIC_METADATA_RENUMBER": "Parçaları dosya adına göre numarala",
     "MUSIC_METADATA_SAVED": "{count} parça için kaydedildi",
     "MUSIC_METADATA_SAVE_FAILED": "Meta veriler kaydedilemedi",
@@ -3197,6 +3204,7 @@
     "MUSIC_METADATA_SOURCE_EMBEDDED": "Gömülü",
     "MUSIC_METADATA_SOURCE_FOLDER": "Klasör",
     "MUSIC_METADATA_SOURCE_DEEZER": "Deezer",
+    "MUSIC_METADATA_SOURCE_MUSICBRAINZ": "MusicBrainz",
     "MUSIC_BROWSE_ACTIONS": "Eylemler",
     "MUSIC_BROWSE_GO_TO_ALBUM": "Albüme git",
     "MUSIC_BROWSE_GO_TO_ARTIST": "Sanatçıya git",
@@ -3387,7 +3395,8 @@
     "METADATA_QUEUE_LOAD_FAILED": "Metadata kuyruğu yüklenemedi.",
     "METADATA_QUEUE_COL_TYPE": "Tür",
     "METADATA_QUEUE_COL_ENQUEUED": "Kuyruğa giriş",
-    "VIEW_TYPE_METADATA_QUEUE": "Meta Veri Kuyruğu"
+    "VIEW_TYPE_METADATA_QUEUE": "Meta Veri Kuyruğu",
+    "SIMILAR_ARTISTS": "Benzer sanatçılar ve popüler şarkılar"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",

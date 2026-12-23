@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Similar artists, top songs and artist radio.** Music players that speak Subsonic now get similar songs for an
+  artist, an album or a song from the library. With `metadata_update.deezer.similar_artists` the server also looks up
+  the similar artists and the top songs of every artist in the library at Deezer. No key is needed, only artist names
+  are sent, and the switch is off by default. See [Metadata Update](docs/src/configuration/metadata-update.md).
+- **Missing years, genres and covers of music albums.** With `metadata_update.musicbrainz.enabled` the server fills what
+  the tags leave open from MusicBrainz and the Cover Art Archive. Tags and existing covers are never replaced, the
+  files stay untouched, and ratings and play counts stay with their albums. No key is needed, only artist and album
+  names are sent, and the switch is off by default.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** shows the error of a mapping file at once.
 - **Delta updates for playlists.** A player that keeps the Xtream lists in its own database can ask for the changes since

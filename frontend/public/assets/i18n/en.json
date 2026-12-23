@@ -969,7 +969,12 @@
     "DEEZER_CONFIG": {
       "ENABLED": "Enables artwork lookup from Deezer for albums and artists without images.\n\nOnly artist, title and album names are sent; no other data leaves the server.",
       "RATE_LIMIT_PER_SEC": "Maximum Deezer requests per second (1 to 10).\n\nLower values are gentler to the Deezer API.",
-      "CACHE_DAYS": "Days a missed Deezer lookup stays cached before it is retried.\n\nHits stay cached until the artist, album or title changes."
+      "CACHE_DAYS": "Days a missed Deezer lookup stays cached before it is retried.\n\nHits stay cached until the artist, album or title changes.",
+      "SIMILAR_ARTISTS": "Also looks up similar artists and top songs of every artist in the library.\n\nPlayers show them as similar artists, top songs and artist radio. Only artist names are sent."
+    },
+    "MUSIC_BRAINZ_CONFIG": {
+      "ENABLED": "Fills missing years, genres and covers of albums from MusicBrainz and the Cover Art Archive.\n\nTags and existing covers are never replaced. Only artist and album names are sent; no key is needed.",
+      "CACHE_DAYS": "Days until an album that still misses something is looked up again."
     },
     "IMDB_CONFIG": {
       "ENABLED": "Enables the IMDb ratings index.\n\nWhen disabled, no dataset is loaded and no memory is used.",
@@ -2239,6 +2244,7 @@
     "CREDITS_CONTENT": "Attributions and third-party notices",
     "CREDITS_MATCHDAY": "The Matchday plugin is a port of Teamarr and is licensed AGPL-3.0-only.",
     "CREDITS_DEEZER": "Artwork lookup: Deezer",
+    "CREDITS_MUSICBRAINZ": "Album data: MusicBrainz, covers: Cover Art Archive",
     "CREDITS_MATCHDAY_SOURCE": "Matchday source",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
@@ -2432,6 +2438,7 @@
     "TIMEZONE": "Timezone",
     "TMDB": "TMDB",
     "DEEZER": "Deezer",
+    "MUSICBRAINZ": "MusicBrainz",
     "TOKEN": "Token",
     "TOKEN_TTL_MINS": "Token ttl (mins)",
     "CURATION": "Curation",
@@ -3181,7 +3188,7 @@
     "MUSIC_METADATA_UPLOAD_COVER": "Upload cover",
     "MUSIC_METADATA_CHOOSE_COVER": "Choose cover",
     "MUSIC_METADATA_REMOVE_COVER": "Remove cover",
-    "MUSIC_METADATA_COVER_HINT": "JPEG or PNG, at most 5 MiB. A custom cover wins over embedded, folder and Deezer art.",
+    "MUSIC_METADATA_COVER_HINT": "JPEG or PNG, at most 5 MiB. A custom cover wins over embedded, folder and looked-up art.",
     "MUSIC_METADATA_RENUMBER": "Number tracks by file name",
     "MUSIC_METADATA_SAVED": "Saved for {count} tracks",
     "MUSIC_METADATA_SAVE_FAILED": "The metadata could not be saved",
@@ -3197,6 +3204,7 @@
     "MUSIC_METADATA_SOURCE_EMBEDDED": "Embedded",
     "MUSIC_METADATA_SOURCE_FOLDER": "Folder",
     "MUSIC_METADATA_SOURCE_DEEZER": "Deezer",
+    "MUSIC_METADATA_SOURCE_MUSICBRAINZ": "MusicBrainz",
     "MUSIC_BROWSE_ACTIONS": "Actions",
     "MUSIC_BROWSE_GO_TO_ALBUM": "Go to album",
     "MUSIC_BROWSE_GO_TO_ARTIST": "Go to artist",
@@ -3387,7 +3395,8 @@
     "METADATA_QUEUE_LOAD_FAILED": "The metadata queue could not be loaded.",
     "METADATA_QUEUE_COL_TYPE": "Type",
     "METADATA_QUEUE_COL_ENQUEUED": "Enqueued",
-    "VIEW_TYPE_METADATA_QUEUE": "Metadata Queue"
+    "VIEW_TYPE_METADATA_QUEUE": "Metadata Queue",
+    "SIMILAR_ARTISTS": "Similar artists and top songs"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",

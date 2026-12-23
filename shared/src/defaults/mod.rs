@@ -84,6 +84,7 @@ mod mcp;
 mod media_server;
 mod metadata;
 mod monitoring;
+mod musicbrainz;
 mod network;
 mod paths;
 mod primitives;
@@ -94,7 +95,7 @@ mod trakt;
 
 pub use self::{
     auth::*, deezer::*, epg::*, hdhomerun::*, hls::*, imdb::*, library::*, mcp::*, media_server::*, metadata::*,
-    monitoring::*, network::*, paths::*, primitives::*, qos::*, stream_history::*, tmdb::*, trakt::*,
+    monitoring::*, musicbrainz::*, network::*, paths::*, primitives::*, qos::*, stream_history::*, tmdb::*, trakt::*,
 };
 
 /// Streaming-side defaults (auth, hls, hdhomerun, library, mcp, `media_server`).
@@ -106,7 +107,7 @@ pub mod config {
 
 /// External-service defaults (epg, metadata, tmdb, trakt).
 pub mod integrations {
-    pub use super::{deezer::*, epg::*, imdb::*, metadata::*, tmdb::*, trakt::*};
+    pub use super::{deezer::*, epg::*, imdb::*, metadata::*, musicbrainz::*, tmdb::*, trakt::*};
 }
 
 /// Runtime/infrastructure defaults (monitoring, network, paths, primitives, `QoS`, stream history).

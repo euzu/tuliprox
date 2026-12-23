@@ -156,6 +156,7 @@ metadata_update:
     enabled: false
     rate_limit_per_sec: 5
     cache_days: 30
+    similar_artists: false
 ```
 
 | Parameter             | Type   | Default | Description                                                                                  |
@@ -163,6 +164,7 @@ metadata_update:
 | `enabled`             | Bool   | `false` | Global switch for Deezer artwork lookups. No requests run while disabled.                    |
 | `rate_limit_per_sec`  | Int    | `5`     | Maximum requests per second (1 to 10).                                                       |
 | `cache_days`          | Int    | `30`    | Days a miss stays cached before it is retried. Hits stay cached until the names change.      |
+| `similar_artists`     | Bool   | `false` | Also look up similar artists and top songs of every artist in the library.                   |
 
 The same job first resolves ambiguous single folders (see [Music names](./local-library.md)): up to five
 sampled tracks per folder vote, with the same strict matching and the same rate limit and stop rules, whether
@@ -178,7 +180,46 @@ ratio of at least 0.8. Only artist, title and album strings are sent to Deezer; 
 server. Downloaded images (JPEG or PNG, at most 2 MiB) are stored below the metadata cache path in the
 `deezer` directory and serve as album and track covers and artist images in the Web UI and in Subsonic
 `getCoverArt` and artist info. HTTP 429 and 5xx answers stop the run; one job runs at a time.
+
+With `similar_artists: true` the job then asks for the similar artists and the top songs of every artist, three
+requests per artist and only with the artist name. Players use the answers for similar artists, top songs and artist
+radio, see [Music API](./music-api.md). An answer is kept for `cache_days` (at least one day). The first run over a
+large library takes a while: 1000 artists need about ten minutes at the default rate. A new scan or a restart does not
+start it over, the job continues with the artists that are missing. The data lives in `deezer/relations.db` and is read
+from disk per request.
+
 The dashboard credits dialog shows an "Artwork lookup: Deezer" note while the lookup is enabled.
+
+## 4b. MusicBrainz Album Lookup (`musicbrainz`)
+
+Opt-in lookup for music albums without a year, a genre, a cover or a MusicBrainz release group id. The data comes from
+[MusicBrainz](https://musicbrainz.org), the covers from the [Cover Art Archive](https://coverartarchive.org). Neither
+needs a key.
+
+```yaml
+metadata_update:
+  musicbrainz:
+    enabled: false
+    cache_days: 90
+```
+
+| Parameter    | Type | Default | Description                                                                            |
+|:-------------|:-----|:--------|:---------------------------------------------------------------------------------------|
+| `enabled`    | Bool | `false` | Global switch for the album lookup. No requests run while disabled.                    |
+| `cache_days` | Int  | `90`    | Days until an album that still misses something is looked up again (at least one day). |
+
+The lookup only fills empty fields. Tags, your own edits, embedded and folder covers and Deezer covers always win, and
+the media files stay untouched. The MusicBrainz artist id is filled as well, for players that show or use it. An album
+keeps its id, its ratings and its play counts.
+
+The job runs after a library scan, behind the Deezer job. MusicBrainz allows one request per second, and an album needs
+one or two, so 1000 incomplete albums take about half an hour. Every album is stored when it is finished: a restart or a
+new scan continues with the albums that are missing. The artist and the title must match after folding case, diacritics
+and punctuation. Only artist and album names leave the server. HTTP 429 and 5xx answers stop the run until the next one.
+
+Records and covers live in the `musicbrainz` directory below the metadata cache path. The entry of an album that left
+the library is removed together with its cover. The dashboard credits dialog names both sources while the lookup is
+enabled.
 
 ## 5. IMDb Ratings (`imdb`)
 

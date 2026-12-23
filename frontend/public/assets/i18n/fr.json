@@ -969,7 +969,12 @@
     "DEEZER_CONFIG": {
       "ENABLED": "Active la recherche de pochettes Deezer pour les albums et artistes sans image.\n\nSeuls les noms d'artiste, de titre et d'album sont envoyés ; aucune autre donnée ne quitte le serveur.",
       "RATE_LIMIT_PER_SEC": "Nombre maximal de requêtes Deezer par seconde (1 à 10).\n\nDes valeurs plus basses sont plus douces pour l'API Deezer.",
-      "CACHE_DAYS": "Jours pendant lesquels un échec de recherche Deezer reste en cache avant un nouvel essai.\n\nLes résultats restent en cache jusqu'au changement d'artiste, d'album ou de titre."
+      "CACHE_DAYS": "Jours pendant lesquels un échec de recherche Deezer reste en cache avant un nouvel essai.\n\nLes résultats restent en cache jusqu'au changement d'artiste, d'album ou de titre.",
+      "SIMILAR_ARTISTS": "Recherche aussi les artistes similaires et les meilleurs titres de chaque artiste de la bibliothèque.\n\nLes lecteurs les affichent comme artistes similaires, meilleurs titres et radio d'artiste. Seuls les noms d'artistes sont envoyés."
+    },
+    "MUSIC_BRAINZ_CONFIG": {
+      "ENABLED": "Complète les années, genres et pochettes manquants des albums depuis MusicBrainz et Cover Art Archive.\n\nLes tags et les pochettes existantes ne sont jamais remplacés. Seuls les noms d'artistes et d'albums sont envoyés ; aucune clé n'est nécessaire.",
+      "CACHE_DAYS": "Nombre de jours avant qu'un album encore incomplet soit recherché à nouveau."
     },
     "IMDB_CONFIG": {
       "ENABLED": "Active l'index des notes IMDb.\n\nLorsqu'il est désactivé, aucun jeu de données n'est chargé et aucune mémoire n'est utilisée.",
@@ -2239,6 +2244,7 @@
     "CREDITS_CONTENT": "Attributions et mentions tierces",
     "CREDITS_MATCHDAY": "Le plugin Matchday est un portage de Teamarr sous licence AGPL-3.0-only.",
     "CREDITS_DEEZER": "Recherche de pochettes : Deezer",
+    "CREDITS_MUSICBRAINZ": "Données d'albums : MusicBrainz, pochettes : Cover Art Archive",
     "CREDITS_MATCHDAY_SOURCE": "Source de Matchday",
     "REMOVE_DUPLICATES": "Supprimer les doublons",
     "CLEAR_INVALID_EPG_IDS": "Effacer les ID EPG invalides",
@@ -2432,6 +2438,7 @@
     "TIMEZONE": "Fuseau horaire",
     "TMDB": "TMDB",
     "DEEZER": "Deezer",
+    "MUSICBRAINZ": "MusicBrainz",
     "TOKEN": "Jeton",
     "TOKEN_TTL_MINS": "Durée de vie du jeton (min)",
     "CURATION": "Curation",
@@ -3181,7 +3188,7 @@
     "MUSIC_METADATA_UPLOAD_COVER": "Téléverser la pochette",
     "MUSIC_METADATA_CHOOSE_COVER": "Choisir la pochette",
     "MUSIC_METADATA_REMOVE_COVER": "Retirer la pochette",
-    "MUSIC_METADATA_COVER_HINT": "JPEG ou PNG, 5 Mio max. Une pochette personnalisée prime sur l'image intégrée, du dossier et Deezer.",
+    "MUSIC_METADATA_COVER_HINT": "JPEG ou PNG, 5 Mio max. Une pochette personnalisée prime sur l'image intégrée, du dossier et trouvée en ligne.",
     "MUSIC_METADATA_RENUMBER": "Numéroter les pistes par nom de fichier",
     "MUSIC_METADATA_SAVED": "Enregistré pour {count} pistes",
     "MUSIC_METADATA_SAVE_FAILED": "Les métadonnées n'ont pas pu être enregistrées",
@@ -3197,6 +3204,7 @@
     "MUSIC_METADATA_SOURCE_EMBEDDED": "Intégrée",
     "MUSIC_METADATA_SOURCE_FOLDER": "Dossier",
     "MUSIC_METADATA_SOURCE_DEEZER": "Deezer",
+    "MUSIC_METADATA_SOURCE_MUSICBRAINZ": "MusicBrainz",
     "MUSIC_BROWSE_ACTIONS": "Actions",
     "MUSIC_BROWSE_GO_TO_ALBUM": "Aller à l'album",
     "MUSIC_BROWSE_GO_TO_ARTIST": "Aller à l'artiste",
@@ -3387,7 +3395,8 @@
     "METADATA_QUEUE_LOAD_FAILED": "La file de métadonnées n'a pas pu être chargée.",
     "METADATA_QUEUE_COL_TYPE": "Type",
     "METADATA_QUEUE_COL_ENQUEUED": "Mis en file",
-    "VIEW_TYPE_METADATA_QUEUE": "File de métadonnées"
+    "VIEW_TYPE_METADATA_QUEUE": "File de métadonnées",
+    "SIMILAR_ARTISTS": "Artistes similaires et meilleurs titres"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
