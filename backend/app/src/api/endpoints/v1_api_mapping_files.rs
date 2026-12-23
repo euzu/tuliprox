@@ -1,8 +1,8 @@
 use super::v1_api_config_files::{
     check_text_size, config_files_context, error_response, file_error, file_for_path_in_message, live_mapping_ids,
-    plain_error, read_sources_dto, read_texts, register_config_files, register_config_files_with_permissions,
-    resolve_entry, validation_error, yaml_error_position, ConfigFileKind, ConfigFilesContext, ReadTexts,
-    ValidationError,
+    plain_error, read_sources_dto, read_texts, redact_env_values_and, register_config_files,
+    register_config_files_with_permissions, resolve_entry, validation_error, yaml_error_position, ConfigFileKind,
+    ConfigFilesContext, ReadTexts, ValidationError,
 };
 pub(crate) use super::v1_api_config_files::{redact_env_values, related_texts};
 #[cfg(test)]
@@ -495,17 +495,11 @@ fn test_field_key(field: ItemField) -> &'static str {
     }
 }
 
-/// Removes the stream addresses of this channel from a result text and then
-/// hides resolved env values. A script can copy an address into any field, so
-/// every returned text goes through this, not only the url field itself.
+/// Removes the stream addresses of this channel and hides resolved env values.
+/// A script can copy an address into any field, so every returned text goes
+/// through this, not only the url field itself.
 fn clean_test_text(text: &str, stream_urls: &[String], redaction_texts: &[String]) -> String {
-    let mut cleaned = text.to_string();
-    for url in stream_urls {
-        if !url.is_empty() {
-            cleaned = cleaned.replace(url.as_str(), "");
-        }
-    }
-    redact_env_values(&cleaned, redaction_texts)
+    redact_env_values_and(text, redaction_texts, stream_urls)
 }
 
 fn test_channel_dto(
@@ -528,7 +522,6 @@ fn test_channel_dto(
     for item in &outcome.virtual_items {
         collect_urls(item);
     }
-    stream_urls.sort_by_key(|url| std::cmp::Reverse(url.len()));
     let mut changed_fields: Vec<MappingTestChangedFieldDto> = Vec::new();
     if let Some(after) = &outcome.channel {
         for field in TEST_RUN_FIELDS {
@@ -1579,6 +1572,21 @@ mod tests {
         let url_change = delta.changed_fields.iter().find(|field| field.field == "url").expect("url change");
         assert!(url_change.old_value.is_empty() && url_change.new_value.is_empty());
         std::env::remove_var("TULIPROX_TEST_RUN_SECRET");
+    }
+
+    #[test]
+    fn a_stream_url_that_starts_an_env_value_leaves_no_rest_behind() {
+        std::env::set_var("TULIPROX_TEST_FULL_URL", "https://provider.example/live/1?token=private");
+        std::env::set_var("TULIPROX_TEST_SHORT", "env");
+        let urls = ["https://provider.example/live/1".to_string()];
+        let texts = ["${env:TULIPROX_TEST_FULL_URL} ${env:TULIPROX_TEST_SHORT}".to_string()];
+
+        let cleaned = |text: &str| super::clean_test_text(text, &urls, &texts);
+
+        assert_eq!(cleaned("https://provider.example/live/1?token=private"), "${env:TULIPROX_TEST_FULL_URL}");
+        assert_eq!(cleaned("a https://provider.example/live/1 b"), "a  b");
+        std::env::remove_var("TULIPROX_TEST_FULL_URL");
+        std::env::remove_var("TULIPROX_TEST_SHORT");
     }
 
     #[tokio::test]

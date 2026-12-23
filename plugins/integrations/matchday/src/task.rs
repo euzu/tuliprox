@@ -493,10 +493,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             &mut skipped,
         );
         match step {
-            RangeStep::Next => {
-                // The schedule parsed, but its optional seasons view may have asked for a wait.
-                hockeytech_backoff_until = hockeytech_backoff_until.or_else(|| hockeytech.backoff_until());
-            }
+            RangeStep::Next => {}
             RangeStep::Deadline => {
                 stopped_early = true;
                 break 'hockeytech;
@@ -565,11 +562,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
                 break;
             }
             let events = match squiggle.season(code, season) {
-                Ok(events) => {
-                    // The games parsed, but the optional teams request may have asked for a wait.
-                    squiggle_backoff_until = squiggle_backoff_until.or_else(|| squiggle.backoff_until());
-                    events
-                }
+                Ok(events) => events,
                 Err(err) => {
                     if let Some(until) = err.backoff_until() {
                         info!("squiggle asked to slow down; the run fetches nothing before {until}");
@@ -718,8 +711,11 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     openligadb_backoff_until = openligadb_backoff_until.or(teams.openligadb_backoff);
     thesportsdb_backoff_until = thesportsdb_backoff_until.or(teams.thesportsdb_backoff).or(tsdb_days.backoff);
     mlbstats_backoff_until = mlbstats_backoff_until.or(teams.mlbstats_backoff);
-    hockeytech_backoff_until = hockeytech_backoff_until.or(teams.hockeytech_backoff);
-    squiggle_backoff_until = squiggle_backoff_until.or(teams.squiggle_backoff);
+    // An optional request can ask for a wait although the games arrived. The team schedules above are
+    // built from those games without a request, so such a wait only goes into the report.
+    hockeytech_backoff_until =
+        hockeytech_backoff_until.or(teams.hockeytech_backoff).or_else(|| hockeytech.backoff_until());
+    squiggle_backoff_until = squiggle_backoff_until.or(teams.squiggle_backoff).or_else(|| squiggle.backoff_until());
     bellmedia_backoff_until = bellmedia_backoff_until.or(teams.bellmedia_backoff);
 
     let records = if espn_backoff_until.is_none() {

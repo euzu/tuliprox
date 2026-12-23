@@ -310,31 +310,29 @@ pub fn should_refresh_after_save<E>(outcome: &Result<ConfigFileSaveOutcome, E>) 
 /// counts too. Text that does not parse falls back to the line scan, which
 /// still finds the plain `id:` lines of a broken edit.
 pub fn mapping_ids_in_text(text: &str) -> Vec<String> {
-    if let Ok(value) = shared::utils::yaml_from_str::<serde_json::Value>(text) {
-        let mut ids: Vec<String> = Vec::new();
-        let entries =
-            value.get("mappings").and_then(|mappings| mappings.get("mapping")).and_then(serde_json::Value::as_array);
-        if let Some(entries) = entries {
-            for entry in entries {
-                let id = match entry.get("id") {
-                    Some(serde_json::Value::String(id)) => Some(id.clone()),
-                    Some(serde_json::Value::Number(number)) => Some(number.to_string()),
-                    Some(serde_json::Value::Bool(flag)) => Some(flag.to_string()),
-                    _ => None,
-                };
-                if let Some(id) = id.filter(|id| !id.is_empty()) {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-            return ids;
-        }
-        if text.trim().is_empty() || value.is_null() {
-            return ids;
+    // Read as text like on the server, so `id: on` or `id: 0x2A` keep their spelling.
+    #[derive(serde::Deserialize)]
+    struct File {
+        mappings: Option<Mappings>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Mappings {
+        mapping: Option<Vec<Entry>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        id: Option<String>,
+    }
+    let Ok(file) = shared::utils::yaml_from_str::<File>(text) else {
+        return mapping_ids_by_lines(text);
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for id in file.mappings.and_then(|mappings| mappings.mapping).into_iter().flatten().filter_map(|entry| entry.id) {
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
         }
     }
-    mapping_ids_by_lines(text)
+    ids
 }
 
 /// The line scan behind [`mapping_ids_in_text`] for text that does not parse:
@@ -683,6 +681,10 @@ mod tests {
         assert_eq!(
             mapping_ids_in_text("mappings: {mapping: [{id: sports}, {id: news}, {id: sports}]}\n"),
             vec!["sports".to_string(), "news".to_string()]
+        );
+        assert_eq!(
+            mapping_ids_in_text("mappings:\n  mapping:\n    - id: on\n    - id: 0x2A\n    - id: 007\n"),
+            vec!["on".to_string(), "0x2A".to_string(), "007".to_string()]
         );
         assert_eq!(
             mapping_ids_in_text("mappings:\n  mapping: [sports\n    - id: broken\n"),

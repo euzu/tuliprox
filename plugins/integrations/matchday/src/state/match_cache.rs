@@ -192,6 +192,8 @@ pub fn invalidate_on_feed_terms_change(fingerprint: &str) -> Result<bool, String
     if stored.as_deref() == Some(fingerprint) {
         return Ok(false);
     }
+    // An unreadable list of inputs must not pass for an empty one: their caches would keep the old terms.
+    chunk::load::<Vec<String>>(INPUTS_KEY)?;
     clear_all_unpinned()?;
     chunk::store(FEED_TERMS_KEY, &fingerprint.to_string())?;
     Ok(true)

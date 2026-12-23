@@ -332,6 +332,14 @@ The `$secret` in nginx is the same value the environment variable holds for Tuli
 `"$secure_link_expires$uri$remote_addr$secret"`. Use plain stream paths without characters that
 nginx would decode differently in `$uri`; Tuliprox signs the path as it appears in the URL.
 
+Limits of both recipes:
+
+* The location above covers live streams. Movies, series and catch-up use other paths (for example `/movie/`, `/series/`
+  and `/timeshift/`), so add a location with the same check for each one your viewers use.
+* Segments with a relative address in an HLS playlist are requested without the signature and get a `403`. Use the
+  recipes for MPEG-TS streams and files, or let your origin sign the segment addresses as well.
+* `{path}` carries no query. If the provider URL needs its own query parameters, add them at the origin.
+
 ### JWT (HS256) example
 
 Tuliprox side:

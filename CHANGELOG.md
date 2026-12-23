@@ -44,8 +44,7 @@
   the catch-up token; the signed-redirect recipes now send viewers to the origin host.
 - Fixed (matchday): games with numeric ids such as `mlbstats-100` no longer share one event, accented feed
   badge terms match, Bell Media keeps the stored games on an unusable answer and ends at the time budget
-  like the other providers, waits from optional requests appear in the report, and two unnamed NASCAR
-  practices get distinct codes.
+  like the other providers, and waits from optional requests appear in the report.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged

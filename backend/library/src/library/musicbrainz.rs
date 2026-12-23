@@ -323,25 +323,16 @@ pub async fn run_musicbrainz_lookups(
 }
 
 /// Counts only what reached the disk: a count without a stored record would rebuild the index and
-/// look up the same albums again and again. A commit whose WAL cleanup failed still landed, so
-/// its records count as found; a failure before the commit stays uncounted.
+/// look up the same albums again and again.
 async fn store_facts(
     path: &Path,
     pending: &mut Vec<(String, AlbumFacts)>,
     found: &mut usize,
     summary: &mut MusicBrainzRunSummary,
 ) -> io::Result<()> {
-    match flush(path, pending).await {
-        Ok(()) => {
-            summary.found += std::mem::take(found);
-            Ok(())
-        }
-        Err(err) if tuliprox_btree::committed_cleanup_pending(&err) => {
-            summary.found += std::mem::take(found);
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
+    flush(path, pending).await?;
+    summary.found += std::mem::take(found);
+    Ok(())
 }
 
 /// The albums whose stored record names a cover file that is gone from `dir`.

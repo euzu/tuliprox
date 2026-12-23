@@ -208,6 +208,12 @@ async fn list_entries(kind: ConfigFileKind, path: &str) -> Result<Vec<ConfigFile
 /// single-quote doubling, both combined, and a plain multiline scalar
 /// folded onto one line.
 pub(crate) fn redact_env_values(message: &str, texts: &[String]) -> String {
+    redact_env_values_and(message, texts, &[])
+}
+
+/// Like [`redact_env_values`], and removes the `secrets` as well. Both go into one list, longest first:
+/// a secret that is the start of an env value must not leave the rest of that value behind.
+pub(crate) fn redact_env_values_and(message: &str, texts: &[String], secrets: &[String]) -> String {
     let mut replacements: Vec<(String, String)> = Vec::new();
     for text in texts {
         for captures in CONSTANTS.re_env_var.captures_iter(text) {
@@ -238,12 +244,33 @@ pub(crate) fn redact_env_values(message: &str, texts: &[String]) -> String {
             }
         }
     }
-    replacements.sort_by_key(|item| std::cmp::Reverse(item.0.len()));
-    let mut redacted = message.to_string();
-    for (value, placeholder) in &replacements {
-        redacted = redacted.replace(value.as_str(), placeholder.as_str());
+    for secret in secrets {
+        if !secret.is_empty() && !replacements.iter().any(|(known, _)| known == secret) {
+            replacements.push((secret.clone(), String::new()));
+        }
     }
-    redacted
+    replacements.sort_by_key(|item| std::cmp::Reverse(item.0.len()));
+    // Text that was put in is never searched again, so a short value cannot break a placeholder.
+    let mut parts: Vec<(std::borrow::Cow<'_, str>, bool)> = vec![(message.into(), false)];
+    for (value, placeholder) in &replacements {
+        parts = parts
+            .into_iter()
+            .flat_map(|(part, is_done)| {
+                if is_done || !part.contains(value.as_str()) {
+                    return vec![(part, is_done)];
+                }
+                let mut pieces = Vec::new();
+                for (index, piece) in part.split(value.as_str()).enumerate() {
+                    if index > 0 {
+                        pieces.push((placeholder.as_str().into(), true));
+                    }
+                    pieces.push((piece.to_string().into(), false));
+                }
+                pieces
+            })
+            .collect();
+    }
+    parts.into_iter().map(|(part, _)| part).collect()
 }
 
 /// The 1-based line and column of a YAML error in `text`, when the parser

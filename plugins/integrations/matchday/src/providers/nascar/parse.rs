@@ -6,7 +6,7 @@ use crate::{
     time,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Seconds after the start of the last session after which a NASCAR weekend
 /// counts as final; the feed has no results that would say so.
@@ -56,16 +56,6 @@ pub fn event(payload: &Value, league: &str, sport: &str, now_unix: i64) -> Optio
         return None;
     }
     sessions.sort_by_key(|session| session.start_unix);
-    // Two sessions can carry the same generic code (two unnamed practices);
-    // the later ones get a numbered code so each session stays its own segment.
-    let mut code_counts: HashMap<String, usize> = HashMap::new();
-    for session in &mut sessions {
-        let count = code_counts.entry(session.code.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            session.code = format!("{}{}", session.code, *count);
-        }
-    }
     let start_unix = sessions.first().map_or(0, |session| session.start_unix);
     let last_start_unix = sessions.last().map_or(start_unix, |session| session.start_unix);
 
@@ -280,22 +270,5 @@ mod tests {
         let expected = time::rfc3339_unix("2026-05-24T14:00:00Z").expect("time");
         assert_eq!(parsed.sessions.len(), 1);
         assert_eq!((parsed.start_unix, parsed.sessions[0].start_unix), (expected, expected));
-    }
-
-    #[test]
-    fn two_unnamed_practices_get_distinct_codes() {
-        let race = serde_json::json!({
-            "race_id": 5678,
-            "race_name": "Cup Race",
-            "schedule": [
-                { "event_name": "Practice", "start_time_utc": "2026-05-22T19:30:00", "run_type": 1 },
-                { "event_name": "Practice", "start_time_utc": "2026-05-23T19:30:00", "run_type": 1 },
-                { "event_name": "Qualifying", "start_time_utc": "2026-05-23T21:00:00", "run_type": 2 },
-                { "event_name": "Race", "start_time_utc": "2026-05-24T19:00:00", "run_type": 3 }
-            ]
-        });
-        let parsed = event(&race, "nascar-cup", "racing", 0).expect("the race parses");
-        let codes: Vec<&str> = parsed.sessions.iter().map(|session| session.code.as_str()).collect();
-        assert_eq!(codes, ["practice", "practice2", "qualifying", "race"]);
     }
 }
