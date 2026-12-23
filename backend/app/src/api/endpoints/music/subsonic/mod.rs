@@ -18,6 +18,7 @@ pub(super) mod lyrics;
 pub(super) mod media;
 pub(super) mod model;
 pub(super) mod params;
+mod related;
 pub(super) mod response;
 mod system;
 pub(super) mod user;
@@ -205,13 +206,13 @@ fn endpoint_definitions() -> Vec<EndpointDef> {
         endpoint("getSongsByGenre", AuthKind::Authenticated, async_handler(browsing::get_songs_by_genre)),
         endpoint("search2", AuthKind::Authenticated, async_handler(browsing::search2)),
         endpoint("search3", AuthKind::Authenticated, async_handler(browsing::search3)),
-        endpoint("getArtistInfo", AuthKind::Authenticated, async_handler(browsing::get_artist_info)),
-        endpoint("getArtistInfo2", AuthKind::Authenticated, async_handler(browsing::get_artist_info2)),
-        endpoint("getAlbumInfo", AuthKind::Authenticated, async_handler(browsing::get_album_info)),
-        endpoint("getAlbumInfo2", AuthKind::Authenticated, async_handler(browsing::get_album_info2)),
-        endpoint("getSimilarSongs", AuthKind::Authenticated, async_handler(browsing::get_similar_songs)),
-        endpoint("getSimilarSongs2", AuthKind::Authenticated, async_handler(browsing::get_similar_songs2)),
-        endpoint("getTopSongs", AuthKind::Authenticated, async_handler(browsing::get_top_songs)),
+        endpoint("getArtistInfo", AuthKind::Authenticated, async_handler(related::get_artist_info)),
+        endpoint("getArtistInfo2", AuthKind::Authenticated, async_handler(related::get_artist_info2)),
+        endpoint("getAlbumInfo", AuthKind::Authenticated, async_handler(related::get_album_info)),
+        endpoint("getAlbumInfo2", AuthKind::Authenticated, async_handler(related::get_album_info)),
+        endpoint("getSimilarSongs", AuthKind::Authenticated, async_handler(related::get_similar_songs)),
+        endpoint("getSimilarSongs2", AuthKind::Authenticated, async_handler(related::get_similar_songs2)),
+        endpoint("getTopSongs", AuthKind::Authenticated, async_handler(related::get_top_songs)),
         endpoint("getUser", AuthKind::Authenticated, async_handler(browsing::get_user)),
         endpoint("getScanStatus", AuthKind::Authenticated, async_handler(browsing::get_scan_status)),
         writing_endpoint("startScan", AuthKind::Authenticated, async_handler(browsing::start_scan)),

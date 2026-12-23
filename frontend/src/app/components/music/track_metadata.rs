@@ -106,6 +106,7 @@ fn source_label_key(source: &str) -> &'static str {
         "embedded" => "LABEL.MUSIC_METADATA_SOURCE_EMBEDDED",
         "folder" => "LABEL.MUSIC_METADATA_SOURCE_FOLDER",
         "deezer" => "LABEL.MUSIC_METADATA_SOURCE_DEEZER",
+        "musicbrainz" => "LABEL.MUSIC_METADATA_SOURCE_MUSICBRAINZ",
         _ => "LABEL.MUSIC_METADATA_SOURCE_DERIVED",
     }
 }

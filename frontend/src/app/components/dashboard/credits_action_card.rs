@@ -35,7 +35,7 @@ fn credits_content(
     ersatztv_logo: String,
     ersatztv_notice: String,
     matchday: Option<MatchdayCredit>,
-    deezer: Option<String>,
+    lookups: &[String],
 ) -> Html {
     html! {
         <section class="tp__credits" aria-labelledby="tp-credits-title">
@@ -55,9 +55,7 @@ fn credits_content(
                     <a href={ERSATZTV_SOURCE_URL} target="_blank" rel="noopener noreferrer">{"ErsatzTV"}</a>
                 </p>
             </div>
-            if let Some(deezer_notice) = deezer {
-                <p class="tp__credits__deezer">{ deezer_notice }</p>
-            }
+            { for lookups.iter().map(|notice| html! { <p class="tp__credits__lookup">{ notice }</p> }) }
             if let Some(matchday) = matchday {
                 <p class="tp__credits__plugin">
                     {matchday.notice}
@@ -78,10 +76,11 @@ pub fn CreditsActionCard() -> Html {
     let dialog = use_context::<DialogService>();
     let plugin_ui = use_plugin_ui();
     let config_ctx = use_context::<ConfigContext>();
-    let deezer_enabled = config_ctx
+    let (deezer_enabled, musicbrainz_enabled) = config_ctx
         .as_ref()
         .and_then(|ctx| ctx.config.as_ref())
-        .is_some_and(|app| app.config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled));
+        .and_then(|app| app.config.metadata_update.as_ref())
+        .map_or((false, false), |update| (update.deezer.enabled, update.musicbrainz.enabled));
 
     let web_path = services.config.ui_config.web_path.as_deref();
     let app_logo = asset_url(web_path, "/assets/tuliprox-logo.svg");
@@ -93,7 +92,12 @@ pub fn CreditsActionCard() -> Html {
         let ersatztv_logo = ersatztv_logo.clone();
         let title = translate.t("LABEL.CREDITS");
         let ersatztv_notice = translate.t("LABEL.CREDITS_ERSATZTV");
-        let deezer_credit = deezer_enabled.then(|| translate.t("LABEL.CREDITS_DEEZER"));
+        let lookup_credits: Vec<String> =
+            [(deezer_enabled, "LABEL.CREDITS_DEEZER"), (musicbrainz_enabled, "LABEL.CREDITS_MUSICBRAINZ")]
+                .into_iter()
+                .filter(|(enabled, _)| *enabled)
+                .map(|(_, key)| translate.t(key))
+                .collect();
         let matchday_credit = MatchdayCredit {
             notice: translate.t("LABEL.CREDITS_MATCHDAY"),
             source: translate.t("LABEL.CREDITS_MATCHDAY_SOURCE"),
@@ -112,7 +116,7 @@ pub fn CreditsActionCard() -> Html {
                     ersatztv_logo.clone(),
                     ersatztv_notice.clone(),
                     matchday,
-                    deezer_credit.clone(),
+                    &lookup_credits,
                 );
                 let dialog = dialog.clone();
                 spawn_local(async move {
@@ -155,7 +159,7 @@ mod tests {
             "/assets/ersatztv-logo.svg".into(),
             "24/7 TV channel scheduling and streaming are based on ErsatzTV (zlib license).".into(),
             None,
-            None,
+            &[],
         );
         let tree = format!("{content:?}");
         assert!(!tree.contains(TEAMARR_URL), "matchday credit shown without the plugin");
@@ -188,11 +192,11 @@ mod tests {
             "/assets/ersatztv-logo.svg".into(),
             "ErsatzTV notice".into(),
             None,
-            Some("Artwork lookup: Deezer".into()),
+            &["Artwork lookup: Deezer".into()],
         );
         let tree = format!("{content:?}");
         assert!(tree.contains("Artwork lookup: Deezer"), "missing Deezer credit notice");
-        assert!(tree.contains("tp__credits__deezer"), "missing Deezer credit class");
+        assert!(tree.contains("tp__credits__lookup"), "missing Deezer credit class");
     }
 
     #[test]
@@ -205,7 +209,7 @@ mod tests {
             "/assets/ersatztv-logo.svg".into(),
             "ErsatzTV notice".into(),
             Some(credit),
-            None,
+            &[],
         );
         let tree = format!("{content:?}");
         for required in [TMDB_API_NOTICE, "Matchday notice", "Matchday source", TEAMARR_URL, MATCHDAY_SOURCE_URL] {

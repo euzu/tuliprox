@@ -56,7 +56,7 @@ That makes it usable both for IPTV players and for media-server-oriented workflo
 - scan local media
 - combine local library content with IPTV-oriented outputs
 - derive music names from folders, files, or a scan directory `name_pattern`, and fill missing music artwork
-  from Deezer (optional)
+  from Deezer and missing years, genres and covers from MusicBrainz (both optional)
 - edit music track metadata and covers in the Playlist Explorer (stored as overrides, files untouched)
 
 ## Operational features

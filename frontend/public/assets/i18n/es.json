@@ -992,7 +992,12 @@
     "DEEZER_CONFIG": {
       "ENABLED": "Activa la búsqueda de portadas en Deezer para álbumes y artistas sin imágenes.\n\nSolo se envían los nombres de artista, título y álbum; ningún otro dato sale del servidor.",
       "RATE_LIMIT_PER_SEC": "Solicitudes máximas a Deezer por segundo (de 1 a 10).\n\nLos valores más bajos son más respetuosos con la API de Deezer.",
-      "CACHE_DAYS": "Días que un fallo de búsqueda en Deezer permanece en caché antes de reintentarlo.\n\nLos aciertos permanecen en caché hasta que cambie el artista, el álbum o el título."
+      "CACHE_DAYS": "Días que un fallo de búsqueda en Deezer permanece en caché antes de reintentarlo.\n\nLos aciertos permanecen en caché hasta que cambie el artista, el álbum o el título.",
+      "SIMILAR_ARTISTS": "Busca también artistas similares y canciones populares de cada artista de la biblioteca.\n\nLos reproductores los muestran como artistas similares, canciones populares y radio del artista. Solo se envían nombres de artistas."
+    },
+    "MUSIC_BRAINZ_CONFIG": {
+      "ENABLED": "Completa los años, géneros y portadas que faltan en los álbumes desde MusicBrainz y Cover Art Archive.\n\nLas etiquetas y las portadas existentes nunca se reemplazan. Solo se envían nombres de artistas y álbumes; no se necesita clave.",
+      "CACHE_DAYS": "Días hasta que se vuelve a consultar un álbum al que aún le falta algo."
     },
     "IMDB_CONFIG": {
       "ENABLED": "Habilita el índice de valoraciones de IMDb.\n\nSi se desactiva, no se carga ningún conjunto de datos ni se usa memoria.",
@@ -2289,6 +2294,7 @@
     "CREDITS_CONTENT": "Atribuciones y avisos de terceros",
     "CREDITS_MATCHDAY": "El plugin Matchday es una adaptación de Teamarr y tiene licencia AGPL-3.0-only.",
     "CREDITS_DEEZER": "Búsqueda de portadas: Deezer",
+    "CREDITS_MUSICBRAINZ": "Datos de álbumes: MusicBrainz, portadas: Cover Art Archive",
     "CREDITS_MATCHDAY_SOURCE": "Código fuente de Matchday",
     "REMOVE_DUPLICATES": "Eliminar flujos de entrada duplicados",
     "CLEAR_INVALID_EPG_IDS": "Borrar ID de EPG no válidos",
@@ -2494,6 +2500,7 @@
     "TIMEZONE": "Zona horaria",
     "TMDB": "TMDB",
     "DEEZER": "Deezer",
+    "MUSICBRAINZ": "MusicBrainz",
     "TOKEN": "Token",
     "TOKEN_TTL_MINS": "TTL del token (mins)",
     "CURATION": "Curación",
@@ -3247,7 +3254,7 @@
     "MUSIC_METADATA_UPLOAD_COVER": "Subir portada",
     "MUSIC_METADATA_CHOOSE_COVER": "Elegir portada",
     "MUSIC_METADATA_REMOVE_COVER": "Quitar portada",
-    "MUSIC_METADATA_COVER_HINT": "JPEG o PNG, máximo 5 MiB. Una portada personalizada gana a la incrustada, a la de carpeta y a Deezer.",
+    "MUSIC_METADATA_COVER_HINT": "JPEG o PNG, máximo 5 MiB. Una portada personalizada gana a la incrustada, a la de carpeta y a la encontrada en línea.",
     "MUSIC_METADATA_RENUMBER": "Numerar pistas por nombre de archivo",
     "MUSIC_METADATA_SAVED": "Guardado para {count} pistas",
     "MUSIC_METADATA_SAVE_FAILED": "No se pudieron guardar los metadatos",
@@ -3263,6 +3270,7 @@
     "MUSIC_METADATA_SOURCE_EMBEDDED": "Incrustada",
     "MUSIC_METADATA_SOURCE_FOLDER": "Carpeta",
     "MUSIC_METADATA_SOURCE_DEEZER": "Deezer",
+    "MUSIC_METADATA_SOURCE_MUSICBRAINZ": "MusicBrainz",
     "MUSIC_BROWSE_ACTIONS": "Acciones",
     "MUSIC_BROWSE_GO_TO_ALBUM": "Ir al álbum",
     "MUSIC_BROWSE_GO_TO_ARTIST": "Ir al artista",
@@ -3454,6 +3462,7 @@
     "METADATA_QUEUE_COL_TYPE": "Tipo",
     "METADATA_QUEUE_COL_ENQUEUED": "En cola desde",
     "VIEW_TYPE_METADATA_QUEUE": "Cola de metadatos",
+    "SIMILAR_ARTISTS": "Artistas similares y canciones populares",
     "ADD_SORT_RULE": "Añadir regla de ordenación",
     "EDIT_SORT_RULE": "Editar regla de ordenación",
     "SORT_TARGET": "Destino de la ordenación",

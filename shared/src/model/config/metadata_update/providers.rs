@@ -4,11 +4,12 @@ use crate::{
         default_deezer_cache_days, default_deezer_rate_limit_per_sec, default_imdb_min_votes, default_imdb_url,
         default_metadata_ffprobe_analyze_duration, default_metadata_ffprobe_live_analyze_duration,
         default_metadata_ffprobe_live_probe_size, default_metadata_ffprobe_probe_size, default_metadata_tmdb_cooldown,
-        default_tmdb_api_key, default_tmdb_cache_duration_days, default_tmdb_language, default_tmdb_match_threshold,
-        default_tmdb_rate_limit_ms, is_default_deezer_cache_days, is_default_deezer_rate_limit_per_sec,
-        is_default_imdb_min_votes, is_default_imdb_url, is_default_metadata_ffprobe_analyze_duration,
-        is_default_metadata_ffprobe_live_analyze_duration, is_default_metadata_ffprobe_live_probe_size,
-        is_default_metadata_ffprobe_probe_size, is_default_metadata_tmdb_cooldown, is_default_tmdb_cache_duration_days,
+        default_musicbrainz_cache_days, default_tmdb_api_key, default_tmdb_cache_duration_days, default_tmdb_language,
+        default_tmdb_match_threshold, default_tmdb_rate_limit_ms, is_default_deezer_cache_days,
+        is_default_deezer_rate_limit_per_sec, is_default_imdb_min_votes, is_default_imdb_url,
+        is_default_metadata_ffprobe_analyze_duration, is_default_metadata_ffprobe_live_analyze_duration,
+        is_default_metadata_ffprobe_live_probe_size, is_default_metadata_ffprobe_probe_size,
+        is_default_metadata_tmdb_cooldown, is_default_musicbrainz_cache_days, is_default_tmdb_cache_duration_days,
         is_default_tmdb_language, is_default_tmdb_match_threshold, is_default_tmdb_rate_limit_ms, is_false,
         is_tmdb_default_api_key, TMDB_API_KEY,
     },
@@ -292,6 +293,9 @@ pub struct DeezerConfigDto {
     pub rate_limit_per_sec: u32,
     #[serde(default = "default_deezer_cache_days", skip_serializing_if = "is_default_deezer_cache_days")]
     pub cache_days: u32,
+    /// Also look up similar artists and top songs of every artist.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub similar_artists: bool,
 }
 
 impl Default for DeezerConfigDto {
@@ -300,6 +304,7 @@ impl Default for DeezerConfigDto {
             enabled: false,
             rate_limit_per_sec: default_deezer_rate_limit_per_sec(),
             cache_days: default_deezer_cache_days(),
+            similar_artists: false,
         }
     }
 }
@@ -309,6 +314,7 @@ impl DeezerConfigDto {
         !self.enabled
             && self.rate_limit_per_sec == default_deezer_rate_limit_per_sec()
             && self.cache_days == default_deezer_cache_days()
+            && !self.similar_artists
     }
 
     pub(super) fn clean(&mut self) { self.rate_limit_per_sec = self.rate_limit_per_sec.clamp(1, 10); }
@@ -317,6 +323,26 @@ impl DeezerConfigDto {
         self.clean();
         Ok(())
     }
+}
+
+/// Opt-in album lookup at `MusicBrainz` and the Cover Art Archive.
+/// It fills missing years, genres and covers. The public API needs
+/// no key; only artist and album names leave the server.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MusicBrainzConfigDto {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_musicbrainz_cache_days", skip_serializing_if = "is_default_musicbrainz_cache_days")]
+    pub cache_days: u32,
+}
+
+impl Default for MusicBrainzConfigDto {
+    fn default() -> Self { Self { enabled: false, cache_days: default_musicbrainz_cache_days() } }
+}
+
+impl MusicBrainzConfigDto {
+    pub fn is_empty(&self) -> bool { *self == Self::default() }
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]

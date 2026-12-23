@@ -34,6 +34,14 @@
 - Fixed: Matchday now recognizes home and away feed badges in stream names (such as `(Home)` or `Away Feed`), so
   `feed_separation` splits those feeds into their own labelled channels. Extra badge terms can be configured with
   `home_terms` and `away_terms`.
+- **Similar artists, top songs and artist radio.** Music players that speak Subsonic now get similar songs for an
+  artist, an album or a song from the library. With `metadata_update.deezer.similar_artists` the server also looks up
+  the similar artists and the top songs of every artist in the library at Deezer. No key is needed, only artist names
+  are sent, and the switch is off by default. See [Metadata Update](docs/src/configuration/metadata-update.md).
+- **Missing years, genres and covers of music albums.** With `metadata_update.musicbrainz.enabled` the server fills what
+  the tags leave open from MusicBrainz and the Cover Art Archive. Tags and existing covers are never replaced, the
+  files stay untouched, and ratings and play counts stay with their albums. No key is needed, only artist and album
+  names are sent, and the switch is off by default.
 - Fixed: a broken mapping or template file no longer locks the Web UI. It loads without the content of that file, and
   **Settings > Mappings** and **Settings > Templates** show the error of the file at once.
 - Fixed: a cancel right after a failed recording download is no longer ignored until the next retry, and checking a

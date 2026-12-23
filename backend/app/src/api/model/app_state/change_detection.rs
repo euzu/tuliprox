@@ -126,8 +126,8 @@ impl AppState {
                 || old_config.subsonic != config.subsonic
                 || changed_storage_dir
                 || changed_music_storage
-                || old_config.metadata_update.as_ref().map(|update| &update.deezer)
-                    != config.metadata_update.as_ref().map(|update| &update.deezer),
+                || old_config.metadata_update.as_ref().map(|update| (&update.deezer, &update.musicbrainz))
+                    != config.metadata_update.as_ref().map(|update| (&update.deezer, &update.musicbrainz)),
             UpdateChangesFlags::MusicIndex,
         );
         changes
@@ -350,7 +350,7 @@ mod tests {
         let deezer_toggled = state.detect_changes_for_config(&Config {
             storage_dir: "/tmp/tuliprox-change-test".to_string(),
             metadata_update: Some(MetadataUpdateConfig {
-                deezer: tuliprox_core::model::DeezerConfig { enabled: true, rate_limit_per_sec: 10, cache_days: 30 },
+                deezer: tuliprox_core::model::DeezerConfig { enabled: true, ..Default::default() },
                 ..MetadataUpdateConfig::default()
             }),
             ..Config::default()

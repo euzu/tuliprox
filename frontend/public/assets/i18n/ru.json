@@ -992,7 +992,12 @@
     "DEEZER_CONFIG": {
       "ENABLED": "Включает поиск обложек в Deezer для альбомов и исполнителей без изображений.\n\nОтправляются только названия исполнителя, трека и альбома; никакие другие данные не покидают сервер.",
       "RATE_LIMIT_PER_SEC": "Максимум запросов к Deezer в секунду (от 1 до 10).\n\nМеньшие значения бережнее к API Deezer.",
-      "CACHE_DAYS": "Сколько дней неудачный поиск в Deezer хранится в кэше перед повтором.\n\nУспешные результаты хранятся до изменения исполнителя, альбома или названия."
+      "CACHE_DAYS": "Сколько дней неудачный поиск в Deezer хранится в кэше перед повтором.\n\nУспешные результаты хранятся до изменения исполнителя, альбома или названия.",
+      "SIMILAR_ARTISTS": "Дополнительно ищет похожих исполнителей и популярные песни для каждого исполнителя библиотеки.\n\nПлееры показывают их как похожих исполнителей, популярные песни и радио исполнителя. Отправляются только имена исполнителей."
+    },
+    "MUSIC_BRAINZ_CONFIG": {
+      "ENABLED": "Дополняет недостающие годы, жанры и обложки альбомов из MusicBrainz и Cover Art Archive.\n\nТеги и имеющиеся обложки никогда не заменяются. Отправляются только имена исполнителей и названия альбомов, ключ не нужен.",
+      "CACHE_DAYS": "Через сколько дней повторно искать альбом, в котором ещё чего-то не хватает."
     },
     "IMDB_CONFIG": {
       "ENABLED": "Включает индекс рейтингов IMDb.\n\nЕсли выключено, набор данных не загружается и память не расходуется.",
@@ -2189,6 +2194,7 @@
     "CREDITS_CONTENT": "Благодарности и сторонние уведомления",
     "CREDITS_MATCHDAY": "Плагин Matchday — порт Teamarr, распространяется по лицензии AGPL-3.0-only.",
     "CREDITS_DEEZER": "Поиск обложек: Deezer",
+    "CREDITS_MUSICBRAINZ": "Данные альбомов: MusicBrainz, обложки: Cover Art Archive",
     "CREDITS_MATCHDAY_SOURCE": "Исходный код Matchday",
     "REMOVE_DUPLICATES": "Удалять дубли входных потоков",
     "CLEAR_INVALID_EPG_IDS": "Очистить недействительные EPG ID",
@@ -2394,6 +2400,7 @@
     "TIMEZONE": "Часовой пояс",
     "TMDB": "TMDB",
     "DEEZER": "Deezer",
+    "MUSICBRAINZ": "MusicBrainz",
     "TOKEN": "Токен",
     "TOKEN_TTL_MINS": "TTL токена (мин)",
     "CURATION": "Подбор контента",
@@ -3247,7 +3254,7 @@
     "MUSIC_METADATA_UPLOAD_COVER": "Загрузить обложку",
     "MUSIC_METADATA_CHOOSE_COVER": "Выбрать обложку",
     "MUSIC_METADATA_REMOVE_COVER": "Убрать обложку",
-    "MUSIC_METADATA_COVER_HINT": "JPEG или PNG, не более 5 МиБ. Своя обложка выигрывает у встроенной, папки и Deezer.",
+    "MUSIC_METADATA_COVER_HINT": "JPEG или PNG, не более 5 МиБ. Своя обложка выигрывает у встроенной, из папки и найденной в сети.",
     "MUSIC_METADATA_RENUMBER": "Нумеровать треки по имени файла",
     "MUSIC_METADATA_SAVED": "Сохранено для треков: {count}",
     "MUSIC_METADATA_SAVE_FAILED": "Не удалось сохранить метаданные",
@@ -3263,6 +3270,7 @@
     "MUSIC_METADATA_SOURCE_EMBEDDED": "Встроена",
     "MUSIC_METADATA_SOURCE_FOLDER": "Папка",
     "MUSIC_METADATA_SOURCE_DEEZER": "Deezer",
+    "MUSIC_METADATA_SOURCE_MUSICBRAINZ": "MusicBrainz",
     "MUSIC_BROWSE_ACTIONS": "Действия",
     "MUSIC_BROWSE_GO_TO_ALBUM": "Перейти к альбому",
     "MUSIC_BROWSE_GO_TO_ARTIST": "Перейти к исполнителю",
@@ -3454,6 +3462,7 @@
     "METADATA_QUEUE_COL_TYPE": "Тип",
     "METADATA_QUEUE_COL_ENQUEUED": "В очереди с",
     "VIEW_TYPE_METADATA_QUEUE": "Очередь метаданных",
+    "SIMILAR_ARTISTS": "Похожие исполнители и популярные песни",
     "ADD_SORT_RULE": "Добавить правило сортировки",
     "EDIT_SORT_RULE": "Изменить правило сортировки",
     "SORT_TARGET": "Цель сортировки",

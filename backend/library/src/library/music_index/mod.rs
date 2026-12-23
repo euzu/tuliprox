@@ -58,10 +58,20 @@ pub enum MusicCover {
     /// Deezer directory. Embedded and folder art always win;
     /// this variant only fills albums and artists without art.
     Deezer(Arc<str>),
+    /// A Cover Art Archive file name in the `MusicBrainz` directory
+    /// of the metadata storage. It fills what Deezer left open.
+    MusicBrainz(Arc<str>),
     /// A custom cover file name uploaded by an admin, stored in
     /// the metadata storage override covers directory. It wins
     /// over every other artwork source.
     Custom(Arc<str>),
+}
+
+/// Results of the online lookups that extend an index build.
+#[derive(Clone, Copy)]
+pub struct MusicLookups<'a> {
+    pub deezer: &'a crate::library::DeezerArtwork,
+    pub facts: &'a crate::library::MusicBrainzFacts,
 }
 
 /// Replay gain values of one track. Gains are decibels, peaks linear.
@@ -336,13 +346,7 @@ impl MusicIndex {
         scan_dirs: &[MusicScanDir],
         ignored_articles: &str,
     ) -> Self {
-        build::build_index(
-            entries,
-            scan_dirs,
-            ignored_articles,
-            &crate::library::DeezerArtwork::default(),
-            &std::collections::BTreeMap::new(),
-        )
+        Self::build_with_deezer(entries, scan_dirs, ignored_articles, &crate::library::DeezerArtwork::default())
     }
 
     /// Builds an index with Deezer artwork filling albums,
@@ -353,7 +357,8 @@ impl MusicIndex {
         ignored_articles: &str,
         deezer: &crate::library::DeezerArtwork,
     ) -> Self {
-        build::build_index(entries, scan_dirs, ignored_articles, deezer, &std::collections::BTreeMap::new())
+        let overrides = std::collections::BTreeMap::new();
+        Self::build_with_deezer_and_overrides(entries, scan_dirs, ignored_articles, deezer, &overrides)
     }
 
     /// Builds an index with Deezer artwork and admin metadata
@@ -367,7 +372,20 @@ impl MusicIndex {
         deezer: &crate::library::DeezerArtwork,
         overrides: &std::collections::BTreeMap<String, crate::library::TrackMetadataOverride>,
     ) -> Self {
-        build::build_index(entries, scan_dirs, ignored_articles, deezer, overrides)
+        let lookups = MusicLookups { deezer, facts: &crate::library::MusicBrainzFacts::default() };
+        Self::build_with_lookups(entries, scan_dirs, ignored_articles, lookups, overrides)
+    }
+
+    /// [`Self::build_with_deezer_and_overrides`] with album facts
+    /// that fill the years, genres and covers still missing.
+    pub fn build_with_lookups(
+        entries: &[crate::library::MetadataCacheEntry],
+        scan_dirs: &[MusicScanDir],
+        ignored_articles: &str,
+        lookups: MusicLookups<'_>,
+        overrides: &std::collections::BTreeMap<String, crate::library::TrackMetadataOverride>,
+    ) -> Self {
+        build::build_index(entries, scan_dirs, ignored_articles, lookups, overrides)
     }
 
     #[must_use]
@@ -450,6 +468,9 @@ impl MusicIndex {
 
     #[must_use]
     pub fn track(&self, id: &str) -> Option<&MusicTrack> { self.track_by_id.get(id).map(|index| &self.tracks[*index]) }
+
+    #[must_use]
+    pub fn track_position(&self, id: &str) -> Option<usize> { self.track_by_id.get(id).copied() }
 
     #[must_use]
     pub fn album_position(&self, id: &str) -> Option<usize> { self.album_by_id.get(id).copied() }
@@ -1079,6 +1100,12 @@ impl MusicIndexHolder {
         state.dirty = false;
         state.generation = state.generation.wrapping_add(1);
         Some(DeezerJobGuard { state: Arc::clone(&self.deezer_state), generation: state.generation, finished: false })
+    }
+
+    /// Whether a trigger waits for the running Deezer job to end.
+    #[must_use]
+    pub fn deezer_job_requested(&self) -> bool {
+        self.deezer_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dirty
     }
 
     /// Whether a Deezer artwork job currently holds this holder slot.

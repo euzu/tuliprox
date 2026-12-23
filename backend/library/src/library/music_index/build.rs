@@ -1,10 +1,11 @@
 use super::{
     letter_of, normalize_words, MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicDiscSubtitle, MusicFolder,
-    MusicGenre, MusicIndex, MusicReplayGain, MusicScanDir, MusicTrack, MusicTrackTags, PositionSet, TrackTagStore,
+    MusicGenre, MusicIndex, MusicLookups, MusicReplayGain, MusicScanDir, MusicTrack, MusicTrackTags, PositionSet,
+    TrackTagStore,
 };
 use crate::library::{
-    apply_folder_decision, apply_override_to_metadata_with_derived, derive_music_names_for_path, DeezerArtwork,
-    MediaMetadata, MetadataCacheEntry, MusicMetadata, TrackMetadataOverride, UNKNOWN_ALBUM, UNKNOWN_ARTIST,
+    apply_folder_decision, apply_override_to_metadata_with_derived, derive_music_names_for_path, MediaMetadata,
+    MetadataCacheEntry, MusicMetadata, TrackMetadataOverride, UNKNOWN_ALBUM, UNKNOWN_ARTIST,
 };
 use shared::model::LibraryContentType;
 use std::{
@@ -116,7 +117,7 @@ fn cover_rank(cover: &MusicCover) -> u8 {
         MusicCover::Custom(_) => 4,
         MusicCover::Thumbnail(_) => 3,
         MusicCover::Path(_) => 2,
-        MusicCover::Deezer(_) => 1,
+        MusicCover::Deezer(_) | MusicCover::MusicBrainz(_) => 1,
     }
 }
 
@@ -291,7 +292,7 @@ pub(super) fn build_index(
     entries: &[MetadataCacheEntry],
     scan_dirs: &[MusicScanDir],
     ignored_articles: &str,
-    deezer: &DeezerArtwork,
+    lookups: MusicLookups<'_>,
     overrides: &BTreeMap<String, TrackMetadataOverride>,
 ) -> MusicIndex {
     let articles_lower: Vec<String> = ignored_articles.split_whitespace().map(str::to_lowercase).collect();
@@ -322,10 +323,10 @@ pub(super) fn build_index(
         let folder_id = folder_id_of_root.get(&root).copied();
         // A stored folder resolution refines the derived names
         // before grouping; tags still win inside the overlay.
-        let owned_metadata = if deezer.folders.is_empty() || roots[root].has_name_pattern {
+        let owned_metadata = if lookups.deezer.folders.is_empty() || roots[root].has_name_pattern {
             None
         } else {
-            deezer.folder_decision(&roots[root].path, Path::new(&entry.file_path)).map(|decision| {
+            lookups.deezer.folder_decision(&roots[root].path, Path::new(&entry.file_path)).map(|decision| {
                 let mut refined = (*metadata).clone();
                 let folders = relative_folder_names(&roots[root].path, &entry.file_path);
                 let file_name = Path::new(&entry.file_path)
@@ -349,12 +350,12 @@ pub(super) fn build_index(
             owned_metadata.as_ref().unwrap_or(metadata)
         };
         let custom_cover = track_override.and_then(|override_| override_.cover_file.as_deref());
-        push_track(&mut builders, &mut tracks, entry, effective, folder_id, deezer, custom_cover);
+        push_track(&mut builders, &mut tracks, entry, effective, folder_id, lookups, custom_cover);
     }
 
     let genre_names = sort_genres(&builders.genre_names, &mut tracks);
-    let albums = finalize_albums(&builders, &tracks, &genre_names, deezer);
-    let artists = finalize_artists(&builders, &albums, &articles_lower, deezer);
+    let albums = finalize_albums(&builders, &tracks, &genre_names, lookups);
+    let artists = finalize_artists(&builders, &albums, &articles_lower, lookups);
     let (dirs, folder_root_dirs) = build_dirs(&tracks, &folders, &roots);
     let search_strings = build_search(&tracks, &albums, &artists);
     let genre_by_name: HashMap<Arc<str>, usize> =
@@ -547,7 +548,7 @@ fn push_track(
     entry: &MetadataCacheEntry,
     m: &MusicMetadata,
     folder_id: Option<u32>,
-    deezer: &DeezerArtwork,
+    lookups: MusicLookups<'_>,
     custom_cover: Option<&str>,
 ) {
     let mut artist_names = effective_artists(m);
@@ -562,7 +563,12 @@ fn push_track(
     let primary_album_name = album_artist_names.first().map_or(UNKNOWN_ARTIST, String::as_str);
     let album_idx = resolve_album(builders, m, folder_id, &album_artist_ids, primary_album_name);
 
-    let genre_ids = effective_genres(m).iter().map(|name| builders.genre_idx(name)).collect::<Vec<_>>();
+    let facts = lookups.facts.album(primary_album_name, non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM));
+    let mut genres = effective_genres(m);
+    if genres.is_empty() {
+        genres.extend(facts.and_then(|facts| facts.genre.clone()));
+    }
+    let genre_ids = genres.iter().map(|name| builders.genre_idx(name)).collect::<Vec<_>>();
     let title_fallback_owned;
     let title: &str = if let Some(value) = non_empty(&m.title) {
         value
@@ -595,17 +601,24 @@ fn push_track(
         album_name: builders.interner.intern(non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM)),
         disc: m.disc,
         track_number: m.track,
-        year: m.year,
+        year: m.year.or_else(|| facts.and_then(|facts| facts.year)),
         genre_ids,
         duration_secs: m.duration_secs,
         path: Arc::from(entry.file_path.as_str()),
         cover: custom_cover.filter(|name| !name.is_empty()).map_or_else(
             || {
-                track_cover(m, entry.thumbnail_hash.as_deref()).or_else(|| {
-                    deezer
-                        .track_cover(primary_album_name, non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM), title)
-                        .map(|file| MusicCover::Deezer(Arc::from(file)))
-                })
+                track_cover(m, entry.thumbnail_hash.as_deref())
+                    .or_else(|| {
+                        lookups
+                            .deezer
+                            .track_cover(primary_album_name, non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM), title)
+                            .map(|file| MusicCover::Deezer(Arc::from(file)))
+                    })
+                    .or_else(|| {
+                        facts
+                            .and_then(|facts| facts.cover_file.as_deref())
+                            .map(|file| MusicCover::MusicBrainz(file.into()))
+                    })
             },
             |name| Some(MusicCover::Custom(Arc::from(name))),
         ),
@@ -676,7 +689,7 @@ fn finalize_albums(
     builders: &Builders,
     tracks: &[MusicTrack],
     genre_names: &[Arc<str>],
-    deezer: &DeezerArtwork,
+    lookups: MusicLookups<'_>,
 ) -> Vec<MusicAlbum> {
     builders
         .albums
@@ -719,13 +732,13 @@ fn finalize_albums(
                     }
                 }
             }
-            if cover.is_none() {
-                let album_artist_name = builders.artists[build.album_artist].name.as_ref();
-                if !album_artist_name.eq_ignore_ascii_case(UNKNOWN_ARTIST) {
-                    cover = deezer
-                        .album_cover(album_artist_name, build.name.as_ref())
-                        .map(|file| MusicCover::Deezer(Arc::from(file)));
-                }
+            let album_artist_name = builders.artists[build.album_artist].name.as_ref();
+            let facts = lookups.facts.album(album_artist_name, build.name.as_ref());
+            if cover.is_none() && !album_artist_name.eq_ignore_ascii_case(UNKNOWN_ARTIST) {
+                cover = lookups
+                    .deezer
+                    .album_cover(album_artist_name, build.name.as_ref())
+                    .map(|file| MusicCover::Deezer(Arc::from(file)));
             }
             let mut genre_ids: Vec<usize> = genre_counts.keys().copied().collect();
             genre_ids.sort_by_cached_key(|genre_id| {
@@ -753,7 +766,10 @@ fn finalize_albums(
                 music_folder_id: build.folder_ids.iter().next().copied(),
                 music_folder_ids: build.folder_ids.iter().copied().collect(),
                 mb_album_id: build.mb_album_id.clone(),
-                mb_release_group_id: build.mb_release_group_id.clone(),
+                mb_release_group_id: build
+                    .mb_release_group_id
+                    .clone()
+                    .or_else(|| facts.and_then(|facts| facts.release_group_id.as_deref()).map(Arc::from)),
                 track_ids,
             }
         })
@@ -764,7 +780,7 @@ fn finalize_artists(
     builders: &Builders,
     albums: &[MusicAlbum],
     articles_lower: &[String],
-    deezer: &DeezerArtwork,
+    lookups: MusicLookups<'_>,
 ) -> Vec<MusicArtist> {
     builders
         .artists
@@ -789,7 +805,9 @@ fn finalize_artists(
             }
             let cover = cover.or_else(|| {
                 (!build.name.eq_ignore_ascii_case(UNKNOWN_ARTIST))
-                    .then(|| deezer.artist_cover(build.name.as_ref()).map(|file| MusicCover::Deezer(Arc::from(file))))
+                    .then(|| {
+                        lookups.deezer.artist_cover(build.name.as_ref()).map(|file| MusicCover::Deezer(Arc::from(file)))
+                    })
                     .flatten()
             });
             MusicArtist {
@@ -800,7 +818,10 @@ fn finalize_artists(
                 album_count: album_ids.len(),
                 album_ids,
                 cover,
-                mb_artist_id: build.mb_artist_id.clone(),
+                mb_artist_id: build.mb_artist_id.clone().or_else(|| {
+                    let mut names = build.album_builds.iter().map(|index| albums[*index].name.as_ref());
+                    names.find_map(|album| lookups.facts.album(&build.name, album)?.artist_id.as_deref()).map(Arc::from)
+                }),
                 sort_name,
             }
         })
