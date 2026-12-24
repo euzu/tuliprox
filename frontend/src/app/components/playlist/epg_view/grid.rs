@@ -18,8 +18,8 @@ use std::{
 use wasm_bindgen::{prelude::Closure, JsCast};
 use web_sys::{window, HtmlElement, MouseEvent, TouchEvent, WheelEvent};
 use yew::{
-    component, html, use_effect, use_effect_with, use_memo, use_mut_ref, use_node_ref, use_state, use_state_eq,
-    AttrValue, Callback, Html, NodeRef, Properties, UseStateSetter,
+    classes, component, html, use_effect, use_effect_with, use_memo, use_mut_ref, use_node_ref, use_state,
+    use_state_eq, AttrValue, Callback, Html, NodeRef, Properties, UseStateSetter,
 };
 
 #[derive(Properties)]
@@ -31,6 +31,13 @@ pub struct EpgGridProps {
     pub on_record: Callback<(usize, usize)>,
     /// `(channel key, Some(programme index))`, or `(channel key, None)` for the channel itself.
     pub on_focus: Callback<(usize, Option<usize>)>,
+    /// Key of the channel to mark, for example the one that plays.
+    #[prop_or_default]
+    pub active: Option<usize>,
+    /// The drawn rows come near the last one: the parent may add channels to the model. A model that only adds
+    /// channels keeps scroll position and zoom.
+    #[prop_or_default]
+    pub on_end: Option<Callback<()>>,
     /// Parent increments this after a size change so the grid recomputes its viewport.
     #[prop_or_default]
     pub resize_tick: u64,
@@ -45,6 +52,7 @@ impl std::fmt::Debug for EpgGridProps {
             .field("model", &self.model.as_ref().map(|m| Rc::as_ptr(&m.0)))
             .field("visible", &self.visible)
             .field("can_record", &self.can_record)
+            .field("active", &self.active)
             .field("resize_tick", &self.resize_tick)
             .finish_non_exhaustive()
     }
@@ -57,12 +65,16 @@ impl PartialEq for EpgGridProps {
             && self.can_record == other.can_record
             && self.on_record == other.on_record
             && self.on_focus == other.on_focus
+            && self.active == other.active
+            && self.on_end == other.on_end
             && self.resize_tick == other.resize_tick
             && self.children == other.children
     }
 }
 
 const PROGRAM_GRID_PANNING_CLASS: &str = "tp__epg__program-grid-panning";
+/// Rows below the drawn ones that are asked for ahead of time.
+const END_MARGIN_ROWS: usize = 15;
 const TIMELINE_PANNING_CLASS: &str = "tp__epg__timeline-shell-panning";
 
 type MouseHandle = Rc<RefCell<Option<Closure<dyn FnMut(MouseEvent)>>>>;
@@ -154,6 +166,15 @@ fn update_now_line(
     }
 }
 
+/// Whether the grid keeps scroll position and zoom when it goes from `previous` to `current`.
+fn continues_load(previous: Option<&ModelRef>, current: Option<&ModelRef>) -> bool {
+    match (previous, current) {
+        (None, None) => true,
+        (Some(previous), Some(current)) => previous == current || current.0.continues(&previous.0),
+        _ => false,
+    }
+}
+
 fn now_minute(start_window_min: i64) -> i64 { Utc::now().timestamp() / 60 - start_window_min }
 
 fn recompute_viewport(
@@ -202,8 +223,8 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     let timeline_pan_state = use_mut_ref(|| None::<TimelinePanState>);
     let program_pan_listeners: PanListeners = use_mut_ref(|| None);
     let timeline_pan_listeners: PanListeners = use_mut_ref(|| None);
-    // Model and visible-list identity seen by the last effect run; 0 means no model yet.
-    let prev_model = use_mut_ref(|| 0usize);
+    // Model and visible-list identity seen by the last effect run.
+    let prev_model = use_mut_ref(|| None::<ModelRef>);
     let prev_visible = use_mut_ref(|| 0usize);
     let geometry = use_mut_ref(|| Geometry {
         row_height: read_css_var_px("--epg-row-height", FALLBACK_ROW_HEIGHT_PX),
@@ -220,7 +241,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     let epg_window: EpgWindow = props.model.as_ref().map(|m| (m.0.start, m.0.stop, m.0.start_window_min));
     let num_blocks = props.model.as_ref().map_or(0, |m| m.0.num_blocks);
     let start_window_min = epg_window.map_or(0, |(_, _, start_window_min)| start_window_min);
-    let model_ptr = props.model.as_ref().map_or(0, |m| Rc::as_ptr(&m.0) as usize);
+    let same_load = continues_load(prev_model.borrow().as_ref(), props.model.as_ref());
     let visible_ptr = Rc::as_ptr(&props.visible) as usize;
     let timeline_zoom = *pixels_per_min;
     {
@@ -308,6 +329,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         let raf_closure = raf_closure.clone();
         let prev_model = prev_model.clone();
         let prev_visible = prev_visible.clone();
+        let model = props.model.clone();
         let set_viewport = viewport.setter();
         let set_now_min = now_min.setter();
         let recompute = recompute.clone();
@@ -315,9 +337,9 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         use_effect(move || {
             // 0. A new model or filter list starts like a fresh load: scroll and viewport
             // reset, pending zoom dropped, and a loaded model recenters on the now line.
-            if *prev_model.borrow() != model_ptr {
-                *prev_model.borrow_mut() = model_ptr;
-                *pending_recenter.borrow_mut() = model_ptr != 0;
+            let same_load = continues_load(prev_model.borrow().as_ref(), model.as_ref());
+            if !same_load {
+                *pending_recenter.borrow_mut() = model.is_some();
                 *pending_anchor.borrow_mut() = None;
                 *pending_zoom.borrow_mut() = None;
                 if let Some(id) = raf_id.borrow_mut().take() {
@@ -332,9 +354,13 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                     el.set_scroll_left(0);
                 }
             }
+            let added_channels = same_load && *prev_model.borrow() != model;
+            (*prev_model.borrow_mut()).clone_from(&model);
             if *prev_visible.borrow() != visible_ptr {
                 *prev_visible.borrow_mut() = visible_ptr;
-                if let Some(el) = container_ref.cast::<HtmlElement>() {
+                if added_channels {
+                    // The rows before stay where they are.
+                } else if let Some(el) = container_ref.cast::<HtmlElement>() {
                     el.set_scroll_top(0);
                 }
             }
@@ -772,7 +798,16 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
 
     // The first render of a new model still sees the old viewport state; draw the cleared
     // viewport until the effect above has applied the reset.
-    let render_viewport = if *prev_model.borrow() == model_ptr { *viewport } else { Viewport::default() };
+    let render_viewport = if same_load { *viewport } else { Viewport::default() };
+    {
+        let total = props.visible.len();
+        let near_end = total > 0 && render_viewport.row_end + END_MARGIN_ROWS >= total;
+        use_effect_with((near_end, total, props.on_end.clone()), |(near_end, _, on_end)| {
+            if let Some(on_end) = on_end.as_ref().filter(|_| *near_end) {
+                on_end.emit(());
+            }
+        });
+    }
     let body = match &props.model {
         None => props.children.clone(),
         Some(model_ref) => {
@@ -797,7 +832,9 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                     { for visible.iter().map(|&idx| {
                         let ch = &model.channels[idx];
                         html! {
-                            <div key={ch.key} class="tp__epg__channel" title={concat_string!(&ch.title, " (", &ch.epg_id, ")")}
+                            <div key={ch.key}
+                                 class={classes!("tp__epg__channel", (props.active == Some(ch.key)).then_some("tp__epg__channel-active"))}
+                                 title={concat_string!(&ch.title, " (", &ch.epg_id, ")")}
                                  style={channel_style.clone()}
                                  onclick={{
                                      let on_focus = props.on_focus.clone();
@@ -886,7 +923,17 @@ mod tests {
         resize_tick: u64,
         children: Html,
     ) -> EpgGridProps {
-        EpgGridProps { model, visible, can_record, on_record, on_focus, resize_tick, children }
+        EpgGridProps {
+            model,
+            visible,
+            can_record,
+            on_record,
+            on_focus,
+            active: None,
+            on_end: None,
+            resize_tick,
+            children,
+        }
     }
 
     #[test]

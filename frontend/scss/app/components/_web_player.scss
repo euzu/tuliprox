@@ -34,6 +34,27 @@
     }
   }
 
+  &__tools {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+    padding-block-end: var(--padding-small);
+    background-color: var(--background-color);
+  }
+
+  // The guide scrolls inside itself in both directions.
+  &__menu--guide {
+    overflow: hidden;
+  }
+
+  &__guide {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
   &__count,
   &__number {
     flex: 0 0 auto;

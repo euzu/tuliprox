@@ -6,7 +6,8 @@ use crate::{
 use std::rc::Rc;
 use web_sys::{HtmlElement, KeyboardEvent, MouseEvent, PointerEvent};
 use yew::{
-    classes, component, html, use_mut_ref, use_node_ref, use_state, AttrValue, Callback, Classes, Html, Properties,
+    classes, component, html, use_effect_with, use_mut_ref, use_node_ref, use_state, AttrValue, Callback, Classes,
+    Html, Properties,
 };
 
 const COLLAPSED_TOLERANCE_PX: f64 = 1.0;
@@ -164,6 +165,15 @@ fn pointer_pos(e: &PointerEvent, direction: SplitDirection) -> i32 {
     }
 }
 
+/// The remembered size, else the collapsed one, else the start size.
+fn first_size(storage_key: Option<&str>, initial_size: &str, collapsed: Option<f64>) -> f64 {
+    storage_key
+        .and_then(get_local_storage_item)
+        .and_then(|value| value.parse::<f64>().ok())
+        .or(collapsed)
+        .unwrap_or_else(|| resolve_css_length_px(initial_size).unwrap_or(FALLBACK_INITIAL_PX))
+}
+
 #[component]
 pub fn SplitPane(props: &SplitPaneProps) -> Html {
     let translate = use_translation();
@@ -182,17 +192,20 @@ pub fn SplitPane(props: &SplitPaneProps) -> Html {
         let initial_size = props.initial_size.clone();
         let start_collapsed = props.start_collapsed;
         use_state(move || {
-            let stored = storage_key.as_deref().and_then(get_local_storage_item).and_then(|v| v.parse::<f64>().ok());
-            let initial = stored.unwrap_or_else(|| {
-                if start_collapsed {
-                    bounds.min
-                } else {
-                    resolve_css_length_px(&initial_size).unwrap_or(FALLBACK_INITIAL_PX)
-                }
-            });
-            bounds.clamp(initial)
+            bounds.clamp(first_size(storage_key.as_deref(), &initial_size, start_collapsed.then_some(bounds.min)))
         })
     };
+    {
+        // Another key means another use of the panes with a size of its own.
+        let size = size.setter();
+        let shown_key = use_mut_ref(|| props.storage_key.clone());
+        let initial_size = props.initial_size.clone();
+        use_effect_with(props.storage_key.clone(), move |key| {
+            if std::mem::replace(&mut *shown_key.borrow_mut(), key.clone()) != *key {
+                size.set(bounds.clamp(first_size(key.as_deref(), &initial_size, None)));
+            }
+        });
+    }
     let last_expanded = {
         let initial_size = props.initial_size.clone();
         use_mut_ref(move || resolve_css_length_px(&initial_size).unwrap_or(FALLBACK_INITIAL_PX))

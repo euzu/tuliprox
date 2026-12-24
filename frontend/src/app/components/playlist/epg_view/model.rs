@@ -1,6 +1,6 @@
 use super::layout::TIME_BLOCK_MINS;
 use chrono::{Local, Offset, TimeZone, Utc};
-use shared::model::{EpgGridRow, EpgTv, SearchRequest, REGEX_CACHE};
+use shared::model::{EpgGridRow, EpgTv, SearchRequest, UserLiveGuideChannelDto, REGEX_CACHE};
 use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
 pub struct EpgGridProgramme {
@@ -57,7 +57,7 @@ pub(super) fn format_time_label(start: i64, stop: i64, offset_secs: &mut impl Fn
     format!("{start_h:02}:{start_m:02}-{stop_h:02}:{stop_m:02}")
 }
 
-pub(super) fn local_offset_secs(ts: i64) -> i32 {
+pub fn local_offset_secs(ts: i64) -> i32 {
     Utc.timestamp_opt(ts, 0).single().map_or(0, |utc| utc.with_timezone(&Local).offset().fix().local_minus_utc())
 }
 
@@ -209,6 +209,56 @@ impl EpgGridModel {
     }
 }
 
+impl EpgGridModel {
+    /// Model without channels for a fixed time window; pages are added with [`Self::with_page`].
+    pub fn for_window(start: i64, stop: i64) -> Self {
+        let (start_window_min, num_blocks) = window_layout(start, stop);
+        Self { start, stop, start_window_min, num_blocks, channels: Vec::new() }
+    }
+
+    /// The same window with one more page of channels. The channels before are shared, not built again.
+    pub fn with_page(&self, page: &[UserLiveGuideChannelDto], mut offset_secs: impl FnMut(i64) -> i32) -> Self {
+        let last_min = self.num_blocks * TIME_BLOCK_MINS;
+        let mut channels = self.channels.clone();
+        channels.extend(page.iter().enumerate().map(|(index, row)| {
+            let mut channel = build_channel(
+                ChannelSource {
+                    key: self.channels.len() + index,
+                    epg_id: row.epg_channel_id.as_deref().unwrap_or_default().into(),
+                    virtual_id: Some(row.virtual_id),
+                    title: &row.name,
+                    icon: (!row.logo.is_empty()).then(|| row.logo.as_str().into()),
+                    programmes: row.programmes.iter().map(|p| (p.start_ts, p.stop_ts, Some(p.title.as_str()))),
+                },
+                self.start_window_min,
+                &mut offset_secs,
+            );
+            // Programmes may begin before the window and end after it.
+            for programme in &mut channel.programmes {
+                programme.left_min = programme.left_min.clamp(0, last_min);
+                programme.right_min = programme.right_min.clamp(0, last_min);
+            }
+            Rc::new(channel)
+        }));
+        Self {
+            start: self.start,
+            stop: self.stop,
+            start_window_min: self.start_window_min,
+            num_blocks: self.num_blocks,
+            channels,
+        }
+    }
+
+    /// Whether this model only adds channels to `previous`.
+    pub(super) fn continues(&self, previous: &Self) -> bool {
+        let same = |index: usize| {
+            self.channels.get(index).zip(previous.channels.get(index)).is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+        };
+        (self.start, self.stop) == (previous.start, previous.stop)
+            && previous.channels.len().checked_sub(1).is_some_and(|last| same(0) && same(last))
+    }
+}
+
 /// Index range of programmes that may overlap `[from_min, to_min)`. `max_stop_prefix` is
 /// monotonic, so everything before `first` ended before the window even when individual
 /// `stop` values are not sorted. Callers still skip entries with `right_min <= from_min`.
@@ -239,7 +289,7 @@ pub(super) fn filter_channel_indices(model: &EpgGridModel, filter: &SearchReques
 mod tests {
     use super::*;
     use shared::{
-        model::{EpgChannel, EpgGridProgrammeDto, EpgProgramme, EpgTv},
+        model::{EpgChannel, EpgGridProgrammeDto, EpgProgramme, EpgTv, UserLiveGuideProgrammeDto},
         utils::Internable,
     };
     use std::cell::{Cell, RefCell};
@@ -267,6 +317,46 @@ mod tests {
         let p = &model.channels[0].programmes[0];
         assert_eq!((p.left_min, p.right_min), (10, 40));
         assert_eq!(&*p.time_label, "10:10-10:40");
+    }
+
+    fn guide_channel(virtual_id: u32, programmes: &[(i64, i64)]) -> UserLiveGuideChannelDto {
+        let programme = |&(start_ts, stop_ts): &(i64, i64)| UserLiveGuideProgrammeDto {
+            start: String::new(),
+            start_ts,
+            stop: String::new(),
+            stop_ts,
+            title: "P".to_string(),
+        };
+        UserLiveGuideChannelDto {
+            virtual_id,
+            name: format!("Channel {virtual_id}"),
+            channel_no: virtual_id,
+            logo: String::new(),
+            group: "News".to_string(),
+            epg_channel_id: None,
+            has_catchup: false,
+            programmes: programmes.iter().map(programme).collect(),
+        }
+    }
+
+    #[test]
+    fn pages_continue_the_model_and_stay_inside_its_window() {
+        let base = 36_000; // 10:00 UTC
+        let empty = EpgGridModel::for_window(base, base + 7200);
+        let first =
+            empty.with_page(&[guide_channel(7, &[(base - 3600, base + 600), (base + 600, base + 9000)])], |_| 0);
+        let minutes: Vec<_> = first.channels[0].programmes.iter().map(|p| (p.left_min, p.right_min)).collect();
+        assert_eq!(minutes, vec![(0, 10), (10, 120)]);
+        assert_eq!(&*first.channels[0].programmes[0].time_label, "09:00-10:10");
+
+        let second = first.with_page(&[guide_channel(8, &[])], |_| 0);
+        assert_eq!(
+            second.channels.iter().map(|c| (c.key, c.virtual_id)).collect::<Vec<_>>(),
+            vec![(0, Some(7)), (1, Some(8))]
+        );
+        assert!(second.continues(&first));
+        assert!(!first.continues(&empty));
+        assert!(!empty.with_page(&[guide_channel(7, &[])], |_| 0).continues(&first));
     }
 
     #[test]

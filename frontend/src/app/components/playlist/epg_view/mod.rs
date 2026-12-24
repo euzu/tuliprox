@@ -35,10 +35,8 @@ mod row;
 
 pub use grid::EpgGrid;
 use group_list::EpgGroupList;
-use model::{
-    cached_offsets, filter_channel_indices, finish_load, local_offset_secs, EpgGridChannel, EpgGridModel, ModelRef,
-    RequestSeq,
-};
+use model::{cached_offsets, filter_channel_indices, finish_load, EpgGridChannel, RequestSeq};
+pub use model::{local_offset_secs, EpgGridModel, ModelRef};
 
 /// One group load of a target.
 struct GridLoad {
