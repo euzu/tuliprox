@@ -164,6 +164,7 @@ pub(in crate::api::endpoints) trait StoredPlaylistRecord {
     fn category_id(&self) -> Option<u32>;
     fn channel_no(&self) -> u32;
     fn source_ordinal(&self) -> u32;
+    fn time_shift(&self) -> Option<&str>;
     fn additional_properties(&self) -> Option<&StreamProperties>;
 }
 
@@ -200,6 +201,8 @@ impl StoredPlaylistRecord for XtreamPlaylistItem {
 
     fn source_ordinal(&self) -> u32 { self.source_ordinal }
 
+    fn time_shift(&self) -> Option<&str> { None }
+
     fn additional_properties(&self) -> Option<&StreamProperties> { self.additional_properties.as_ref() }
 }
 
@@ -228,6 +231,8 @@ impl StoredPlaylistRecord for M3uPlaylistItem {
     fn channel_no(&self) -> u32 { self.chno }
 
     fn source_ordinal(&self) -> u32 { self.source_ordinal }
+
+    fn time_shift(&self) -> Option<&str> { Some(&self.time_shift) }
 
     fn additional_properties(&self) -> Option<&StreamProperties> { self.additional_properties.as_ref() }
 }
@@ -262,6 +267,8 @@ impl StoredPlaylistRecord for PlaylistItemHeader {
     fn channel_no(&self) -> u32 { self.chno }
 
     fn source_ordinal(&self) -> u32 { self.source_ordinal }
+
+    fn time_shift(&self) -> Option<&str> { Some(&self.time_shift) }
 
     fn additional_properties(&self) -> Option<&StreamProperties> { self.additional_properties.as_ref() }
 }
@@ -538,7 +545,7 @@ pub(in crate::api::endpoints) fn stored_item_key<R: StoredPlaylistRecord>(
 ///
 /// The skip count is complete only once the stream is exhausted, so it is read after the loop. A stream error aborts
 /// the drain: a partial result must not be mistaken for a complete one.
-pub(super) async fn drain_records<R>(
+pub(in crate::api::endpoints) async fn drain_records<R>(
     mut records: LockedReceiverStream<Result<R, TuliproxError>>,
     mut visit: impl FnMut(R) -> ControlFlow<()>,
 ) -> Result<usize, TuliproxError> {
@@ -2017,6 +2024,17 @@ pub(super) async fn list_playlist_sources(State(app_state): State<Arc<AppState>>
     axum::Json(response).into_response()
 }
 
+/// Whether a stored playlist record is a live channel visible to `user`.
+pub(in crate::api::endpoints) fn is_live_record_visible<R>(record: &R, user: &ProxyUserCredentials) -> bool
+where
+    R: StoredPlaylistRecord,
+    for<'a> shared::model::PlaylistItem: From<&'a R>,
+{
+    record.item_type().is_cluster(XtreamCluster::Live)
+        && user.allows_item_type(record.item_type())
+        && crate::api::endpoints::hls_api::user_allows_entry_filter(user, record)
+}
+
 fn match_live_channel<R>(
     record: &R,
     user: &ProxyUserCredentials,
@@ -2028,9 +2046,6 @@ where
     R: StoredPlaylistRecord,
     for<'a> shared::model::PlaylistItem: From<&'a R>,
 {
-    if !record.item_type().is_cluster(XtreamCluster::Live) || !user.allows_item_type(record.item_type()) {
-        return None;
-    }
     if group.is_some_and(|g| record.group() != g) {
         return None;
     }
@@ -2043,7 +2058,7 @@ where
             return None;
         }
     }
-    if !crate::api::endpoints::hls_api::user_allows_entry_filter(user, record) {
+    if !is_live_record_visible(record, user) {
         return None;
     }
     let vid = record.virtual_id();
