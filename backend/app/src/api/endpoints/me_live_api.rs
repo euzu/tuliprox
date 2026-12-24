@@ -7,6 +7,7 @@ use crate::{
     api::{
         auth_middleware::ApiUserContext,
         endpoints::{
+            me_catalog_api::chosen_groups,
             v1_api_playlist::{
                 epg_inspect::query_channels_epg_programmes,
                 items::{drain_records, is_live_record_visible, StoredPlaylistRecord},
@@ -16,7 +17,7 @@ use crate::{
         model::AppState,
     },
     model::{ConfigTarget, ProxyUserCredentials},
-    repository::{iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist},
+    repository::{iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, UserBouquetFilter},
 };
 use axum::{
     extract::{Query, State},
@@ -142,14 +143,35 @@ trait LiveRecordVisitor {
         for<'a> PlaylistItem: From<&'a R>;
 }
 
-struct LiveGroupCollector<'a> {
+/// What the caller may see and wants to see.
+struct LiveView<'a> {
     user: &'a ProxyUserCredentials,
+    groups: Option<UserBouquetFilter>,
+}
+
+impl<'a> LiveView<'a> {
+    async fn new(app_state: &AppState, api_user: &'a ApiUserContext) -> Self {
+        Self { user: &api_user.user, groups: chosen_groups(app_state, api_user, XtreamCluster::Live).await }
+    }
+
+    fn shows<R>(&self, record: &R) -> bool
+    where
+        R: StoredPlaylistRecord,
+        for<'b> PlaylistItem: From<&'b R>,
+    {
+        self.groups.as_ref().is_none_or(|groups| groups.allows(record.group()))
+            && is_live_record_visible(record, self.user)
+    }
+}
+
+struct LiveGroupCollector<'a> {
+    view: LiveView<'a>,
     groups: Vec<(Arc<str>, usize)>,
     index_by_name: HashMap<Arc<str>, usize>,
 }
 
 impl<'a> LiveGroupCollector<'a> {
-    fn new(user: &'a ProxyUserCredentials) -> Self { Self { user, groups: Vec::new(), index_by_name: HashMap::new() } }
+    fn new(view: LiveView<'a>) -> Self { Self { view, groups: Vec::new(), index_by_name: HashMap::new() } }
 
     fn into_dtos(self) -> Vec<UserLiveGroupDto> {
         self.groups
@@ -165,7 +187,7 @@ impl LiveRecordVisitor for LiveGroupCollector<'_> {
         R: StoredPlaylistRecord,
         for<'b> PlaylistItem: From<&'b R>,
     {
-        if !is_live_record_visible(record, self.user) {
+        if !self.view.shows(record) {
             return ControlFlow::Continue(());
         }
         let group_name = record.group();
@@ -182,7 +204,7 @@ impl LiveRecordVisitor for LiveGroupCollector<'_> {
 }
 
 struct LiveChannelPageCollector<'a> {
-    user: &'a ProxyUserCredentials,
+    view: LiveView<'a>,
     group: &'a str,
     offset: usize,
     limit: usize,
@@ -195,7 +217,7 @@ struct LiveChannelPageCollector<'a> {
 
 impl<'a> LiveChannelPageCollector<'a> {
     fn new(
-        user: &'a ProxyUserCredentials,
+        view: LiveView<'a>,
         group: &'a str,
         offset: usize,
         limit: usize,
@@ -203,7 +225,7 @@ impl<'a> LiveChannelPageCollector<'a> {
         resource_url: &'a str,
     ) -> Self {
         Self {
-            user,
+            view,
             group,
             offset,
             limit,
@@ -227,7 +249,7 @@ impl LiveRecordVisitor for LiveChannelPageCollector<'_> {
         R: StoredPlaylistRecord,
         for<'b> PlaylistItem: From<&'b R>,
     {
-        if record.group() != self.group || !is_live_record_visible(record, self.user) {
+        if record.group() != self.group || !self.view.shows(record) {
             return ControlFlow::Continue(());
         }
         let index = self.seen;
@@ -345,8 +367,14 @@ async fn collect_live_channel_page(
         concat_path_leading_slash(web_ui_path, "api/v1/playlist/resource")
     };
     let encrypt_secret = app_state.get_encrypt_secret();
-    let mut collector =
-        LiveChannelPageCollector::new(&api_user.user, group, offset, limit, encrypt_secret, &resource_url);
+    let mut collector = LiveChannelPageCollector::new(
+        LiveView::new(app_state, api_user).await,
+        group,
+        offset,
+        limit,
+        encrypt_secret,
+        &resource_url,
+    );
     scan_target_live_records(app_state, &api_user.target, &mut collector)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_channels"))?;
@@ -387,7 +415,7 @@ pub async fn get_me_live_groups(State(app_state): State<Arc<AppState>>, api_user
     if !api_user.user.allows_cluster(XtreamCluster::Live) {
         return private_json_response(&Vec::<UserLiveGroupDto>::new());
     }
-    let mut collector = LiveGroupCollector::new(&api_user.user);
+    let mut collector = LiveGroupCollector::new(LiveView::new(&app_state, &api_user).await);
     if scan_target_live_records(&app_state, &api_user.target, &mut collector).await.is_err() {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_channels");
     }

@@ -7,8 +7,8 @@
 //! addresses, as in the catalog. No provider is contacted.
 
 use super::me_catalog_api::{
-    error_response, forbidden, scan_catalog_records, title_dto, web_player_allowed, CatalogAccess, CatalogKind,
-    CatalogPictures, CatalogRecord, CatalogRecordRef,
+    chosen_groups, error_response, forbidden, scan_catalog_records, title_dto, web_player_allowed, CatalogAccess,
+    CatalogKind, CatalogPictures, CatalogRecord, CatalogRecordRef,
 };
 use crate::api::{
     auth_middleware::ApiUserContext,
@@ -31,6 +31,7 @@ use shared::{
 };
 use std::sync::Arc;
 use tuliprox_core::model::ProxyUserCredentials;
+use tuliprox_repository::UserBouquetFilter;
 
 const SEARCH_DEFAULT_LIMIT: usize = 20;
 const SEARCH_MAX_LIMIT: usize = 50;
@@ -49,11 +50,17 @@ fn live_allowed(app_state: &AppState, api_user: &ApiUserContext) -> bool {
 }
 
 /// Whether one live record may be seen by the caller under the search text:
-/// a live item the content filter allows, matching name or title.
-fn live_visible(user: &ProxyUserCredentials, view: CatalogRecordRef<'_>, needle: &CaseInsensitiveNeedle) -> bool {
+/// a live item of a chosen group the content filter allows, matching name or title.
+fn live_visible(
+    user: &ProxyUserCredentials,
+    groups: Option<&UserBouquetFilter>,
+    view: CatalogRecordRef<'_>,
+    needle: &CaseInsensitiveNeedle,
+) -> bool {
     let item_type = view.item_type();
     item_type.is_cluster(XtreamCluster::Live)
         && user.allows_item_type(item_type)
+        && groups.is_none_or(|groups| groups.allows(view.group()))
         && (needle.is_in(view.name()) || needle.is_in(view.title()))
         && (user.t_filter.is_none() || user_allows_entry_filter(user, &view))
 }
@@ -88,7 +95,7 @@ async fn scan_search_titles(
     needle: &CaseInsensitiveNeedle,
     limit: usize,
 ) -> Result<Vec<CatalogRecord>, TuliproxError> {
-    let access = CatalogAccess::new(app_state, api_user, kind);
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
     if !access.cluster_allowed() {
         return Ok(Vec::new());
     }
@@ -118,9 +125,10 @@ async fn scan_search_live(
     if !live_allowed(app_state, api_user) {
         return Ok(Vec::new());
     }
+    let groups = chosen_groups(app_state, api_user, XtreamCluster::Live).await;
     let mut records = Vec::with_capacity(limit);
     scan_catalog_records(app_state, api_user, XtreamCluster::Live, |view| {
-        if !live_visible(&api_user.user, view, needle) {
+        if !live_visible(&api_user.user, groups.as_ref(), view, needle) {
             return true;
         }
         if records.len() >= limit {
@@ -183,7 +191,7 @@ mod tests {
     use crate::{
         api::model::create_test_app_state,
         auth::create_jwt_api_user,
-        model::{ApiProxyConfig, Config, ConfigSource, ConfigTarget, SourcesConfig},
+        model::{ApiProxyConfig, Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig},
     };
     use axum::{
         body::{to_bytes, Body},
@@ -269,16 +277,18 @@ mod tests {
         };
         let config = Config {
             storage_dir: dir.path().to_string_lossy().to_string(),
+            user_config_dir: Some(dir.path().join("users").to_string_lossy().to_string()),
             web_ui: Some((&web_ui_dto).into()),
             ..Default::default()
         };
         let app_state = create_test_app_state(config);
         let main_target = search_target(1, "main", true);
         let m3u_target = search_target(2, "m3uonly", false);
+        let provider = ConfigInput { id: 1, name: "provider".into(), enabled: true, ..Default::default() };
         let sources = SourcesConfig {
-            inputs: Vec::new(),
+            inputs: vec![Arc::new(provider)],
             sources: vec![
-                ConfigSource { inputs: Vec::new(), targets: vec![Arc::clone(&main_target)] },
+                ConfigSource { inputs: vec!["provider".into()], targets: vec![Arc::clone(&main_target)] },
                 ConfigSource { inputs: Vec::new(), targets: vec![m3u_target] },
             ],
             ..Default::default()
@@ -713,5 +723,54 @@ mod tests {
         let (_, result) = search(&router, "/api/v1/me/search?q=alpha", &env.bob_token).await;
         assert_eq!(search_ids(&result), (vec![101], vec![201], vec![301]));
         assert!(result.live[0].has_catchup);
+    }
+
+    #[tokio::test]
+    async fn search_finds_only_titles_of_the_chosen_groups() {
+        let env = setup_search_env();
+        seed_all(&env);
+        let router = search_router(&env);
+        let hidden = shared::model::PlaylistBouquetDto {
+            xtream: Some(shared::model::PlaylistClusterBouquetDto {
+                live: Some(vec!["News".into()]),
+                vod: Some(vec!["Docs".into()]),
+                series: None,
+            }),
+            xtream_mode: shared::model::TargetBouquetMode::Blacklist,
+            ..Default::default()
+        };
+        tuliprox_repository::save_user_bouquet(&env.app_state.app_config, "main", "bob", &hidden).await.unwrap();
+
+        let (_, result) = search(&router, "/api/v1/me/search?q=alpha", &env.bob_token).await;
+        assert_eq!(result.live.iter().filter(|channel| channel.group == "News").count(), 0);
+        assert_eq!(search_ids(&result).1, vec![201]);
+        let (_, result) = search(&router, "/api/v1/me/search?q=gamma", &env.bob_token).await;
+        assert_eq!(search_ids(&result).1, Vec::<u32>::new());
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/groups", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let groups: Vec<shared::model::CatalogGroupDto> = serde_json::from_slice(&bytes).unwrap();
+        assert!(!groups.is_empty() && groups.iter().all(|group| group.group != "Docs"), "{groups:?}");
+        let (status, _) = request(&router, "GET", "/api/v1/me/catalog/movies/203", &env.bob_token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/live/groups", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let groups: Vec<shared::model::UserLiveGroupDto> = serde_json::from_slice(&bytes).unwrap();
+        assert!(groups.iter().all(|group| group.name != "News"), "{groups:?}");
+        let (_, bytes) = request(&router, "GET", "/api/v1/me/live/channels?group=News", &env.bob_token).await;
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn films_of_a_disabled_input_are_hidden() {
+        let env = setup_search_env();
+        seed_all(&env);
+        let mut sources = env.app_state.app_config.sources.load().as_ref().clone();
+        Arc::make_mut(&mut sources.inputs[0]).enabled = false;
+        env.app_state.app_config.sources.store(Arc::new(sources));
+        let (_, result) = search(&search_router(&env), "/api/v1/me/search?q=alpha", &env.bob_token).await;
+        assert_eq!(search_ids(&result), (vec![104, 101], Vec::new(), vec![302]));
     }
 }

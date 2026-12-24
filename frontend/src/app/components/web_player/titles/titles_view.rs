@@ -446,6 +446,8 @@ struct TitlesMainBodyProps {
     has_error: bool,
     grid_scroll_ref: NodeRef,
     grid_ref: NodeRef,
+    /// Text the list is filtered by when the page comes back from the details.
+    search_query: Option<String>,
     on_search: Callback<SearchRequest>,
     on_open: Callback<Rc<CatalogTitleDto>>,
     on_hover_start: Callback<Rc<CatalogTitleDto>>,
@@ -467,6 +469,7 @@ impl PartialEq for TitlesMainBodyProps {
             && self.has_error == other.has_error
             && self.grid_scroll_ref == other.grid_scroll_ref
             && self.grid_ref == other.grid_ref
+            && self.search_query == other.search_query
             && self.on_search == other.on_search
             && self.on_open == other.on_open
             && self.on_hover_start == other.on_hover_start
@@ -480,6 +483,8 @@ impl PartialEq for TitlesMainBodyProps {
 
 #[component]
 fn TitlesMainBody(props: &TitlesMainBodyProps) -> Html {
+    // Only the text at the start: later ones come from the field itself.
+    let first_text = use_memo(props.kind, |_| props.search_query.clone());
     html! {
         <>
             <div class="tp__web-titles__toolbar">
@@ -489,6 +494,7 @@ fn TitlesMainBody(props: &TitlesMainBodyProps) -> Html {
                         key={format!("search-{:?}", props.kind)}
                         min_length={1}
                         regex={false}
+                        value={(*first_text).clone()}
                         onsearch={Some(props.on_search.clone())}
                     />
                 </div>
@@ -803,6 +809,8 @@ fn use_paging_loader(args: PagingLoaderArgs) {
             }
         }
         if should_load {
+            // The old titles go at once, also while their last page still blocks the next request.
+            paging_tick.set((*paging_tick).wrapping_add(1));
             fetch_next_page(Rc::clone(&service), paging.clone(), paging_tick.clone(), on_first_page);
         }
         || ()
@@ -816,6 +824,7 @@ struct TitlesViewRender {
     groups: Rc<Vec<CatalogGroupDto>>,
     selected_group: Option<String>,
     active_group_heading: String,
+    search_query: Option<String>,
     selected_detail: Option<Rc<CatalogTitleDto>>,
     paging: Rc<RefCell<CatalogPagingState>>,
     grid_scroll_ref: NodeRef,
@@ -862,6 +871,7 @@ fn render_titles_view(v: TitlesViewRender) -> Html {
             } else {
                 <TitlesMainBody
                     kind={v.kind}
+                    search_query={v.search_query}
                     active_group_heading={v.active_group_heading}
                     {items}
                     {is_loading_initial}
@@ -971,6 +981,7 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
         groups: Rc::clone(&groups),
         selected_group: (*selected_group).clone(),
         active_group_heading,
+        search_query: (*search_query).clone(),
         selected_detail: (*selected_detail).clone(),
         paging,
         grid_scroll_ref,

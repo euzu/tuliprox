@@ -160,6 +160,8 @@ impl FavouritesModel {
     pub fn finish_error(&mut self, key: FavouriteKey) -> ErrorOutcome {
         let entry = self.pending.remove(&key);
         let queued = entry.and_then(|item| item.queued);
+        // The list still being loaded decides again.
+        self.touched_during_load.remove(&key);
         let server_state = self.confirmed.contains(key.kind, key.virtual_id);
         let prev_displayed = self.displayed.contains(key.kind, key.virtual_id);
         self.displayed.set(key.kind, key.virtual_id, server_state);
@@ -726,5 +728,16 @@ mod tests {
         assert_eq!(outcome.changed_keys, vec![FavouriteKey::new(PlayerFavouriteKind::Live, 6)]);
         assert!(!model.is_favourite(clicked));
         assert!(model.is_favourite(FavouriteKey::new(PlayerFavouriteKind::Live, 6)));
+    }
+
+    #[test]
+    fn a_refused_click_during_the_first_load_keeps_the_stored_favourite() {
+        let mut model = FavouritesModel::new();
+        let key = FavouriteKey::new(PlayerFavouriteKind::Movie, 7);
+        assert_eq!(model.toggle(key), Some(true));
+        model.finish_error(key);
+        assert!(!model.is_favourite(key));
+        model.apply_initial_page(0, &fav_page(vec![fav_item(key.kind, 7)], None));
+        assert!(model.is_favourite(key));
     }
 }

@@ -299,6 +299,7 @@ pub fn EpgView() -> Html {
         let last_group = last_group.clone();
         let load_grid = load_grid.clone();
         let playlist_revision = playlist_revision.clone();
+        let grid_paging = grid_paging.clone();
         Callback::from(move |(target_id, filter, preferred): (u16, Option<EpgChannelFilter>, Option<Arc<str>>)| {
             let Some(revision) = playlist_revision.clone() else { return };
             let token = epg_request_seq.borrow_mut().begin();
@@ -314,6 +315,8 @@ pub fn EpgView() -> Html {
             let load_grid = load_grid.clone();
             // The listed groups belong to the previous request until the new list arrives.
             groups_ready.set(false);
+            grid_paging.borrow_mut().hold();
+            let grid_paging = grid_paging.clone();
             service_ctx.event.broadcast(EventMessage::Busy(BusyStatus::Show));
             spawn_local(async move {
                 let result = service_ctx.playlist.get_epg_groups(target_id, filter.clone(), &revision).await;
@@ -348,6 +351,7 @@ pub fn EpgView() -> Html {
                         Ok(None) => group_index_missing.set(true),
                         Err(err) => {
                             groups_ready.set(true);
+                            grid_paging.borrow_mut().fail();
                             service_ctx.toastr.error(format!("{}: {err}", translate.t("LABEL.EPG_GROUPS")));
                         }
                     },
@@ -649,7 +653,8 @@ pub fn EpgView() -> Html {
     html! {
         <div class="tp__epg tp__list-view">
             <PageHeader title={translate.t("LABEL.PLAYLIST_EPG")}>
-                <Search onsearch={handle_search}/>
+                // A new source drops the text and a search still waiting to be sent.
+                <Search key={*source_generation} onsearch={handle_search}/>
             </PageHeader>
             <EpgSourceSelector on_select={handle_select_source} hide_title=true
                 selected={(*selected_epg_source).clone().filter(|_| !stale_target)} />

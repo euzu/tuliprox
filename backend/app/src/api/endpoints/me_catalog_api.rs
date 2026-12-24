@@ -4,8 +4,7 @@
 //! in-memory target cache when present, otherwise the target B+Tree files,
 //! read record by record. Only a details request with `load=true` contacts
 //! the provider, through the shared Xtream stream-info path. A title is visible only
-//! when the caller's clusters and content filter allow it, exactly as for
-//! the live channels of `/me/channels`; hidden titles answer as absent.
+//! when the caller's clusters, chosen groups and content filter allow it; hidden titles answer as absent.
 
 use crate::{
     api::{
@@ -44,10 +43,10 @@ use std::{
     collections::{BinaryHeap, HashMap},
     sync::Arc,
 };
-use tuliprox_core::model::ProxyUserCredentials;
+use tuliprox_core::model::{ProxyUserCredentials, VodCatalogueSources};
 use tuliprox_repository::{
-    iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, load_target_playlist_item, LoadedTargetPlaylistItem,
-    LockedReceiverStream, TargetPlaylistStorage,
+    iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, load_target_playlist_item, user_get_bouquet_filter,
+    LoadedTargetPlaylistItem, LockedReceiverStream, TargetPlaylistStorage, UserBouquetFilter,
 };
 
 const DEFAULT_LIMIT: usize = 60;
@@ -93,18 +92,47 @@ impl CatalogKind {
     }
 }
 
+/// Groups the caller chose for `cluster` of the output the catalog is read from, `None` for all.
+pub(super) async fn chosen_groups(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    cluster: XtreamCluster,
+) -> Option<UserBouquetFilter> {
+    // The M3U selection keeps the groups of every item type under `Live`.
+    let (output, cluster) = if api_user.target.has_output(TargetType::Xtream) {
+        (TargetType::Xtream, cluster)
+    } else {
+        (TargetType::M3u, XtreamCluster::Live)
+    };
+    user_get_bouquet_filter(&app_state.app_config, &api_user.user.username, output, cluster).await
+}
+
 /// Visibility of the caller for one catalog kind: cluster rights, the target
-/// cluster skip and the content filter of the user.
+/// cluster skip, the chosen groups and the content filter of the user.
 pub(super) struct CatalogAccess<'a> {
     user: &'a ProxyUserCredentials,
     kind: CatalogKind,
     target_skips: bool,
+    groups: Option<UserBouquetFilter>,
+    /// Inputs whose films the Xtream output lists; `None` for series.
+    film_sources: Option<VodCatalogueSources>,
 }
 
 impl<'a> CatalogAccess<'a> {
-    pub(super) fn new(app_state: &AppState, api_user: &'a ApiUserContext, kind: CatalogKind) -> Self {
+    pub(super) async fn new(app_state: &AppState, api_user: &'a ApiUserContext, kind: CatalogKind) -> Self {
         let skipped = app_state.app_config.skipped_playlist_clusters(&api_user.target.name);
-        Self { user: &api_user.user, kind, target_skips: skipped.contains(kind.flag()) }
+        Self {
+            user: &api_user.user,
+            kind,
+            target_skips: skipped.contains(kind.flag()),
+            groups: chosen_groups(app_state, api_user, kind.cluster()).await,
+            film_sources: (kind == CatalogKind::Movies)
+                .then(|| app_state.app_config.vod_catalogue_sources(&api_user.target.name)),
+        }
+    }
+
+    fn lists_input(&self, input_name: &str) -> bool {
+        self.film_sources.as_ref().is_none_or(|sources| sources.owner_of(input_name).is_some())
     }
 
     pub(super) const fn cluster(&self) -> XtreamCluster { self.kind.cluster() }
@@ -133,6 +161,9 @@ where
         return false;
     }
     if group.is_some_and(|group| record.group() != group) {
+        return false;
+    }
+    if access.groups.as_ref().is_some_and(|groups| !groups.allows(record.group())) {
         return false;
     }
     if let Some(needle) = needle {
@@ -264,17 +295,14 @@ impl<'a> CatalogRecordRef<'a> {
         needle_in_group: bool,
     ) -> bool {
         match self {
-            Self::Xtream(item) => visible(access, *item, group, needle, needle_in_group),
+            Self::Xtream(item) => {
+                access.lists_input(&item.input_name) && visible(access, *item, group, needle, needle_in_group)
+            }
             Self::M3u(item) => visible(access, *item, group, needle, needle_in_group),
         }
     }
 
-    fn record_visible(&self, access: &CatalogAccess<'_>) -> bool {
-        match self {
-            Self::Xtream(item) => visible(access, *item, None, None, true),
-            Self::M3u(item) => visible(access, *item, None, None, true),
-        }
-    }
+    fn record_visible(&self, access: &CatalogAccess<'_>) -> bool { self.matches(access, None, None, true) }
 }
 
 impl CatalogRecord {
@@ -891,7 +919,7 @@ async fn get_catalog_groups(app_state: &AppState, api_user: &ApiUserContext, kin
     if !web_player_allowed(api_user) {
         return forbidden();
     }
-    let access = CatalogAccess::new(app_state, api_user, kind);
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
     if !access.cluster_allowed() {
         return Json(Vec::<CatalogGroupDto>::new()).into_response();
     }
@@ -911,7 +939,7 @@ async fn get_catalog_newest(
         return forbidden();
     }
     let limit = query.limit.unwrap_or(NEWEST_DEFAULT_LIMIT).clamp(1, NEWEST_MAX_LIMIT);
-    let access = CatalogAccess::new(app_state, api_user, kind);
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
     if !access.cluster_allowed() {
         return Json(Vec::<CatalogTitleDto>::new()).into_response();
     }
@@ -937,7 +965,7 @@ async fn get_catalog_page(
         return forbidden();
     }
     let (group, needle, offset, limit) = validate_list_query(query);
-    let access = CatalogAccess::new(app_state, api_user, kind);
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
     if !access.cluster_allowed() {
         return Json(CatalogTitlePageDto { items: Vec::new(), next_offset: None }).into_response();
     }
@@ -968,7 +996,7 @@ async fn load_visible_record(
     if virtual_id == 0 {
         return Err(error_response(StatusCode::BAD_REQUEST, "invalid_virtual_id"));
     }
-    let access = CatalogAccess::new(app_state, api_user, kind);
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
     if !access.cluster_allowed() {
         return Err(not_found());
     }
@@ -1018,7 +1046,7 @@ async fn maybe_load_details(
         pli.clear_series_details();
     }
     let _ = load_stream_info_from_provider(app_state, &api_user.user, &api_user.target, &pli, kind.cluster(), "").await;
-    let access = CatalogAccess::new(app_state, api_user, kind);
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
     match load_record(app_state, api_user, record.virtual_id(), kind).await {
         Some(loaded) if loaded.record_visible(&access) => loaded,
         _ => record.clone(),
@@ -1153,7 +1181,7 @@ mod tests {
     use crate::{
         api::model::create_test_app_state,
         auth::create_jwt_api_user,
-        model::{ApiProxyConfig, Config, ConfigSource, ConfigTarget, SourcesConfig},
+        model::{ApiProxyConfig, Config, ConfigInput, ConfigSource, ConfigTarget, SourcesConfig},
     };
     use axum::{
         body::{to_bytes, Body},
@@ -1245,10 +1273,11 @@ mod tests {
         let app_state = create_test_app_state(config);
         let main_target = catalog_target(1, "main", true);
         let m3u_target = catalog_target(2, "m3uonly", false);
+        let provider = ConfigInput { id: 1, name: "provider".into(), enabled: true, ..Default::default() };
         let sources = SourcesConfig {
-            inputs: Vec::new(),
+            inputs: vec![Arc::new(provider)],
             sources: vec![
-                ConfigSource { inputs: Vec::new(), targets: vec![Arc::clone(&main_target)] },
+                ConfigSource { inputs: vec!["provider".into()], targets: vec![Arc::clone(&main_target)] },
                 ConfigSource { inputs: Vec::new(), targets: vec![m3u_target] },
             ],
             ..Default::default()

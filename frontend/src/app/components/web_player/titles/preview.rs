@@ -111,6 +111,7 @@ impl PreviewDispatcher {
             }
             TitlePreviewEvent::OpenDetail(item) => {
                 self.cancel_timer();
+                self.targets.state.borrow_mut().clear_wanted();
                 let same_title = *self.current_id_ref.borrow() == Some(item.virtual_id);
                 *self.current_id_ref.borrow_mut() = Some(item.virtual_id);
                 self.current_title.set(Some(item));

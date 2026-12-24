@@ -108,6 +108,9 @@ impl GridPaging {
     }
 
     pub fn fail(&mut self) { self.loading = false; }
+
+    /// Starts no page while the groups are loaded again; `fail` or a new grid ends it.
+    pub fn hold(&mut self) { self.loading = true; }
 }
 
 /// Completes one load: applies `result` only if `token` is still current, and always hides
