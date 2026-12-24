@@ -464,9 +464,37 @@ pub fn move_file_platform(source: &Path, destination: &Path, replace_existing: b
 }
 
 /// Gives a file a new name on the same file system, also in another
-/// directory. An occupied name answers `AlreadyExists`.
+/// directory. An occupied name answers `AlreadyExists`. After an error the
+/// file only has its old name.
+#[cfg(target_os = "linux")]
+pub fn move_file_to_free_name(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match renameat2(source, destination, libc::RENAME_NOREPLACE) {
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) => {
+            rename_by_link(source, destination)
+        }
+        result => result,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn move_file_to_free_name(source: &Path, destination: &Path) -> std::io::Result<()> {
+    rename_by_link(source, destination)
+}
+
+#[cfg(not(unix))]
 pub fn move_file_to_free_name(source: &Path, destination: &Path) -> std::io::Result<()> {
     move_file_platform_inner(source, destination, false)
+}
+
+/// Unlike [`hard_link_move`] this fails when the old name stays.
+#[cfg(unix)]
+fn rename_by_link(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, destination)?;
+    fs::remove_file(source).inspect_err(|_| {
+        if let Err(err) = fs::remove_file(destination) {
+            warn!("could not remove {} after a failed rename: {err}", destination.display());
+        }
+    })
 }
 
 /// Swaps the names of two files in one step, so both names exist all the
@@ -840,10 +868,33 @@ mod tests {
         if super::exchange_files(&path("sub/a"), &path("b")).expect("exchange") {
             assert_eq!((text("sub/a"), text("b")), (Some("b".to_string()), Some("a".to_string())));
         }
-        #[cfg(target_os = "linux")]
-        {
-            let missing = super::exchange_files(&path("b"), &path("gone")).expect_err("missing");
-            assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        match super::exchange_files(&path("b"), &path("gone")) {
+            Ok(exchanged) => assert!(!exchanged),
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_by_link_keeps_only_the_old_name_when_that_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked");
+        let (source, destination) = (locked.join("a"), dir.path().join("a"));
+        std::fs::create_dir(&locked).expect("dir");
+        std::fs::write(&source, "a").expect("write");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        set_mode(0o555);
+        // Root may remove the file anyway.
+        let is_root = std::fs::write(locked.join("probe"), "").is_ok();
+        let result = super::rename_by_link(&source, &destination);
+        set_mode(0o755);
+        assert_eq!((result.is_ok(), source.exists(), destination.exists()), (is_root, !is_root, is_root));
+        if !is_root {
+            super::rename_by_link(&source, &destination).expect("rename");
+            assert_eq!((source.exists(), destination.exists()), (false, true));
         }
     }
 
