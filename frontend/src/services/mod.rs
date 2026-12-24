@@ -38,5 +38,7 @@ pub use self::{
 
 mod user_settings_service;
 mod web_catalog_service;
+mod web_favourites_service;
 pub use user_settings_service::*;
 pub use web_catalog_service::*;
+pub use web_favourites_service::*;

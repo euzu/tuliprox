@@ -4,7 +4,7 @@ use crate::{
         loading_indicator::BusyIndicator,
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
-        web_player::{TitleKind, WebPlayerLive, WebPlayerTitles},
+        web_player::{TitleKind, WebFavourites, WebPlayerLive, WebPlayerTitles},
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
         WebsocketStatus,
     },
@@ -91,6 +91,15 @@ pub fn ApiUserView() -> Html {
         tabs.swap_remove(0).children
     } else {
         html! { <TabSet tabs={Rc::new(tabs)} {on_tab_change} /> }
+    };
+    let body = if *player_available {
+        html! {
+            <WebFavourites>
+                { body }
+            </WebFavourites>
+        }
+    } else {
+        body
     };
     let body = if *music_available {
         html! {

@@ -3594,7 +3594,9 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Échec du chargement des détails du titre",
     "WEB_PLAYER_NO_EPISODES": "Aucun épisode disponible",
     "WEB_PLAYER_SEASON_NUMBER": "Saison {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "Lire l'épisode {episode} : {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "Lire l'épisode {episode} : {title}",
+    "WEB_PLAYER_ADD_FAVOURITE": "Ajouter aux favoris",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Retirer des favoris"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3607,7 +3609,9 @@
       "UNSUPPORTED_VIDEO": "Votre navigateur ne peut pas lire le format vidéo de ce titre.",
       "UNSUPPORTED_AUDIO": "Votre navigateur ne peut pas lire le format audio de ce titre.",
       "SERVER": "Le serveur n'a pas répondu. Réessayez.",
-      "PLAYBACK": "La lecture s'est arrêtée. La source est peut-être hors ligne."
+      "PLAYBACK": "La lecture s'est arrêtée. La source est peut-être hors ligne.",
+      "TOO_MANY_FAVOURITES": "Vous pouvez enregistrer au maximum 1000 favoris.",
+      "FAVOURITE_UPDATE_FAILED": "Impossible de mettre à jour les favoris. Réessayez."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
     "COPIED_TO_CLIPBOARD": "Copié dans le presse-papiers.",

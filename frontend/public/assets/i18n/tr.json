@@ -3594,7 +3594,9 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Başlık ayrıntıları yüklenemedi",
     "WEB_PLAYER_NO_EPISODES": "Kullanılabilir bölüm yok",
     "WEB_PLAYER_SEASON_NUMBER": "Sezon {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}",
+    "WEB_PLAYER_ADD_FAVOURITE": "Favorilere ekle",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Favorilerden çıkar"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3607,7 +3609,9 @@
       "UNSUPPORTED_VIDEO": "Tarayıcın bu içeriğin video biçimini oynatamıyor.",
       "UNSUPPORTED_AUDIO": "Tarayıcın bu içeriğin ses biçimini oynatamıyor.",
       "SERVER": "Sunucu yanıt vermedi. Tekrar dene.",
-      "PLAYBACK": "Oynatma durdu. Kaynak çevrimdışı olabilir."
+      "PLAYBACK": "Oynatma durdu. Kaynak çevrimdışı olabilir.",
+      "TOO_MANY_FAVOURITES": "En fazla 1000 favori kaydedebilirsin.",
+      "FAVOURITE_UPDATE_FAILED": "Favoriler güncellenemedi. Tekrar dene."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",

@@ -3586,7 +3586,9 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "فشل تحميل تفاصيل العنوان",
     "WEB_PLAYER_NO_EPISODES": "لا توجد حلقات متاحة",
     "WEB_PLAYER_SEASON_NUMBER": "الموسم {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}",
+    "WEB_PLAYER_ADD_FAVOURITE": "إضافة إلى المفضلة",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "إزالة من المفضلة"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3599,7 +3601,9 @@
       "UNSUPPORTED_VIDEO": "لا يمكن لمتصفحك تشغيل تنسيق الفيديو لهذا العنوان.",
       "UNSUPPORTED_AUDIO": "لا يمكن لمتصفحك تشغيل تنسيق الصوت لهذا العنوان.",
       "SERVER": "لم يستجب الخادم. حاول مرة أخرى.",
-      "PLAYBACK": "توقف التشغيل. قد يكون المصدر غير متصل."
+      "PLAYBACK": "توقف التشغيل. قد يكون المصدر غير متصل.",
+      "TOO_MANY_FAVOURITES": "يمكنك حفظ 1000 مفضلة كحد أقصى.",
+      "FAVOURITE_UPDATE_FAILED": "تعذر تحديث المفضلة. حاول مرة أخرى."
     },
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",
     "COPIED_TO_CLIPBOARD": "تم النسخ إلى الحافظة.",

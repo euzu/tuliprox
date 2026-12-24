@@ -3594,7 +3594,9 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Titeldetails konnten nicht geladen werden",
     "WEB_PLAYER_NO_EPISODES": "Keine Episoden verfügbar",
     "WEB_PLAYER_SEASON_NUMBER": "Staffel {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "Episode {episode} abspielen: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "Episode {episode} abspielen: {title}",
+    "WEB_PLAYER_ADD_FAVOURITE": "Zu Favoriten hinzufügen",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Aus Favoriten entfernen"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3607,7 +3609,9 @@
       "UNSUPPORTED_VIDEO": "Dein Browser kann das Videoformat dieses Titels nicht abspielen.",
       "UNSUPPORTED_AUDIO": "Dein Browser kann das Tonformat dieses Titels nicht abspielen.",
       "SERVER": "Der Server hat nicht geantwortet. Versuche es noch einmal.",
-      "PLAYBACK": "Die Wiedergabe wurde beendet. Vielleicht ist die Quelle offline."
+      "PLAYBACK": "Die Wiedergabe wurde beendet. Vielleicht ist die Quelle offline.",
+      "TOO_MANY_FAVOURITES": "Du kannst höchstens 1000 Favoriten speichern.",
+      "FAVOURITE_UPDATE_FAILED": "Favoriten konnten nicht aktualisiert werden. Versuche es noch einmal."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",

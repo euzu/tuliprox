@@ -3586,7 +3586,9 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "No se pudieron cargar los detalles del título",
     "WEB_PLAYER_NO_EPISODES": "No hay episodios disponibles",
     "WEB_PLAYER_SEASON_NUMBER": "Temporada {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "Reproducir episodio {episode}: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "Reproducir episodio {episode}: {title}",
+    "WEB_PLAYER_ADD_FAVOURITE": "Añadir a favoritos",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Quitar de favoritos"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3599,7 +3601,9 @@
       "UNSUPPORTED_VIDEO": "Tu navegador no puede reproducir el formato de vídeo de este título.",
       "UNSUPPORTED_AUDIO": "Tu navegador no puede reproducir el formato de audio de este título.",
       "SERVER": "El servidor no respondió. Inténtalo de nuevo.",
-      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea."
+      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea.",
+      "TOO_MANY_FAVOURITES": "Puedes guardar como máximo 1000 favoritos.",
+      "FAVOURITE_UPDATE_FAILED": "No se pudieron actualizar los favoritos. Inténtalo de nuevo."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
     "COPIED_TO_CLIPBOARD": "Copiado al portapapeles.",
