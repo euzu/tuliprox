@@ -1324,7 +1324,8 @@ mod tests {
         let analytics = |live: usize, movies: usize, series: usize, updated_at: u64, published_at: Option<u64>| {
             TargetAnalyticsDto {
                 version: TARGET_ANALYTICS_VERSION,
-                success: published_at.is_some(),
+                // The last run failed, an earlier publication still counts.
+                success: false,
                 updated_at,
                 published_at,
                 took_secs: 15,
