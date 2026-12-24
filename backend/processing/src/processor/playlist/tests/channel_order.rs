@@ -247,6 +247,31 @@ fn duplicate_saved_entries_first_wins() {
 }
 
 #[test]
+fn a_twin_removed_by_the_persist_filter_frees_the_saved_rank() {
+    // The persist filter drops d2 after the sort plan is built, so the Explorer counts the
+    // dup key once and saves its rank; the sort must count the same list.
+    let target = target_from_yaml(
+        "\
+name: Filtered
+output:
+  - type: m3u
+    filename: filtered.m3u
+filter:
+  persist: 'Name != \"d2\"'
+",
+    );
+    let mut playlist = vec![group(
+        "News",
+        vec![channel("u", "u", "News", 1), channel("d1", "dup", "News", 2), channel("d2", "dup", "News", 3)],
+    )];
+    let set = saved_set("News", &["dup", "u"]);
+
+    assert!(sort_playlist(&target, &mut playlist, None, Some(&set)));
+
+    assert_eq!(flat_names(&playlist), ["d1", "d2", "u"]);
+}
+
+#[test]
 fn a_key_shared_by_two_channels_gets_no_rank() {
     let mut playlist = vec![group(
         "News",

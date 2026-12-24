@@ -8,7 +8,7 @@ use shared::{
 };
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 use tuliprox_core::{
-    model::{override_key_for, ConfigSortRule, ConfigTarget, OverrideKey},
+    model::{is_valid, override_key_for, ConfigSortRule, ConfigTarget, OverrideKey},
     utils::normalized_source_ordinal,
 };
 
@@ -403,7 +403,7 @@ pub(in crate::processor) fn calculate_sort_plan(
         });
     }
 
-    let channel_indices = apply_channel_order(groups, channel_indices, channel_order);
+    let channel_indices = apply_channel_order(groups, channel_indices, channel_order, target.filter.persist.as_ref());
 
     SortPlan { group_indices, channel_indices }
 }
@@ -417,11 +417,14 @@ fn follows_show(header: &PlaylistItemHeader) -> bool {
 /// Stable-sorts each group's planned channel order by the saved ranks, as the last step of the
 /// plan. Ranked channels come first in saved order; unlisted channels keep their planned order
 /// behind them. A key that two channels of the group share gets no rank, like an ambiguous
-/// override key. Identity uses the frozen input id and URL, so target rewrites cannot lose it.
+/// override key. Duplicate counting sees only the channels the persist filter keeps, the same
+/// list the Playlist Explorer counts. Identity uses the frozen input id and URL, so target
+/// rewrites cannot lose it.
 fn apply_channel_order(
     groups: &[PlaylistGroup],
     mut channel_indices: Vec<Vec<usize>>,
     channel_order: Option<&ChannelOrderSet>,
+    persist_filter: Option<&shared::foundation::Filter>,
 ) -> Vec<Vec<usize>> {
     let Some(order) = channel_order else {
         return channel_indices;
@@ -447,7 +450,8 @@ fn apply_channel_order(
         let mut counts: HashMap<&(&str, OverrideKey), usize> = HashMap::new();
         for (key, item) in keys.iter().zip(&group.channels) {
             if let Some(key) = key {
-                *counts.entry(key).or_insert(0) += usize::from(!follows_show(&item.header));
+                let kept = persist_filter.is_none_or(|filter| is_valid(item, filter, false));
+                *counts.entry(key).or_insert(0) += usize::from(kept && !follows_show(&item.header));
             }
         }
         let rank_of = |key: &(&str, OverrideKey)| {

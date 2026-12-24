@@ -205,6 +205,31 @@ async fn mapping_removes_catchup_but_keeps_the_channel() {
     assert_eq!(summary.losses, vec![loss("StripMe", "G1", "mapping", "catchup_removed_by_mapping")]);
 }
 
+#[test]
+fn counts_only_items_counted_at_the_input() {
+    let mut tracker = CatchupLossTracker::new();
+    let mut mapped = catchup_item("Mapped", "G1");
+    mapped.header.id = "mapped".intern();
+    if let Some(StreamProperties::Live(live)) = mapped.header.additional_properties.as_mut() {
+        live.catchup = None;
+        live.tv_archive = None;
+        live.tv_archive_duration = None;
+    }
+    assert!(!live_item_has_catchup(&mapped), "no catch-up at the input");
+    let mut counted = catchup_item("Counted", "G1");
+    counted.header.id = "counted".intern();
+    tracker.note_input_item(&counted);
+    tracker.note_input_item(&mapped);
+    // A later stage grants the catch-up.
+    if let Some(StreamProperties::Live(live)) = mapped.header.additional_properties.as_mut() {
+        live.tv_archive = Some(1);
+        live.tv_archive_duration = Some(7);
+    }
+    assert!(live_item_has_catchup(&mapped), "the later stage granted the catch-up");
+    assert!(!tracker.counts(&mapped), "never counted at the input, so losing it is no loss");
+    assert!(tracker.counts(&counted), "counted at the input with catch-up from the start");
+}
+
 #[tokio::test]
 async fn mapping_removes_the_channel() {
     let discard = rhai_mapping("discard", r#"Name = "DropMe""#, "item = 1;");
@@ -447,6 +472,7 @@ async fn loss_list_is_capped_and_the_csv_says_so() {
         &analytics_input,
         &[],
         &[],
+        &[],
         Some(&CatchupLossData { summary, outputs: vec![] }),
     );
     let lines: Vec<&str> = loss_csv.lines().collect();
@@ -492,6 +518,7 @@ fn output_status_carried_dropped_and_not_supported() {
         "/tmp",
         &analytics_input,
         &watch,
+        &watch,
         &[],
         Some(&CatchupLossData { summary: tracker.summary(), outputs }),
     );
@@ -518,6 +545,53 @@ fn output_status_carried_dropped_and_not_supported() {
                 status: "not_supported".to_string(),
                 carried: 0,
                 dropped: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn output_status_uses_the_view_of_its_own_output() {
+    let mut tracker = CatchupLossTracker::new();
+    let mut base_items = vec![catchup_item("A", "G1"), catchup_item("B", "G1")];
+    base_items[0].header.chno = 1;
+    base_items[1].header.chno = 2;
+    for item in &base_items {
+        tracker.note_input_item(item);
+    }
+    // The Xtream view numbers its channels differently and adds a curated channel at Chno 1.
+    let mut xtream_items = vec![catchup_item("A", "G1"), catchup_item("B", "G1"), catchup_item("C", "G1")];
+    xtream_items[0].header.chno = 2;
+    xtream_items[1].header.chno = 3;
+    xtream_items[2].header.chno = 1;
+    let outputs = vec![
+        CatchupOutputSpec {
+            output: TargetType::M3u,
+            filter: Some(get_filter("Chno = 1", None).expect("filter parses")),
+        },
+        CatchupOutputSpec { output: TargetType::Xtream, filter: None },
+    ];
+    let analytics_input = TargetAnalyticsInput::new(Arc::new(SourceAnalyticsInfo::default()));
+    let base = one_group(base_items);
+    let xtream = one_group(xtream_items);
+    let (dto, ..) = compute_target_analytics(
+        "/tmp",
+        &analytics_input,
+        &base,
+        &xtream,
+        &[],
+        Some(&CatchupLossData { summary: tracker.summary(), outputs }),
+    );
+    let catchup = dto.catchup.expect("catchup analytics present");
+    assert_eq!(
+        catchup.outputs,
+        vec![
+            CatchupOutputAnalytics { output: TargetType::M3u, status: "supported".to_string(), carried: 1, dropped: 1 },
+            CatchupOutputAnalytics {
+                output: TargetType::Xtream,
+                status: "supported".to_string(),
+                carried: 3,
+                dropped: 0
             },
         ]
     );

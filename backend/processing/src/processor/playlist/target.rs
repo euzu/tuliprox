@@ -1672,7 +1672,7 @@ async fn record_unchanged_target_analytics(
     analytics_input: &TargetAnalyticsInput,
 ) {
     let (empty_analytics, empty_csv, empty_catchup_csv, empty_loss_csv) =
-        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[], None);
+        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[], &[], None);
     persist_target_analytics(
         config,
         target_name,
@@ -1912,6 +1912,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) = compute_target_analytics(
         &config.storage_dir,
         &prepared.analytics_input,
+        &finalized_base,
         watch_playlist,
         &new_epg,
         Some(&loss_data),

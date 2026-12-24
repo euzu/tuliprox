@@ -9,7 +9,10 @@ use std::{
     io::{Error, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+    },
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -255,6 +258,9 @@ struct RememberedDestination {
 /// can never open a connection to a local address.
 struct DestinationCache {
     destinations: Mutex<LruCache<String, RememberedDestination>>,
+    /// Rises when a verdict changes or one without an answer ends, so a tag of a rendered list
+    /// can tell that the next render may classify a host differently.
+    generation: AtomicU64,
 }
 
 impl DestinationCache {
@@ -263,6 +269,7 @@ impl DestinationCache {
             destinations: Mutex::new(LruCache::new(
                 NonZeroUsize::new(RESOURCE_DESTINATION_CACHE_CAPACITY).unwrap_or(NonZeroUsize::MIN),
             )),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -274,22 +281,47 @@ impl DestinationCache {
 
     fn verdict_and_answer(&self, host: &str) -> Option<(ResourceDestination, bool)> {
         let mut destinations = self.destinations.lock().unwrap_or_else(PoisonError::into_inner);
-        match destinations.get(host) {
-            Some(entry) if entry.expires_at > Instant::now() => Some((entry.verdict, entry.answered)),
-            Some(_) => {
-                destinations.pop(host);
-                None
-            }
-            None => None,
-        }
+        // An expired entry stays until it is replaced, so a change of the verdict is noticed.
+        destinations
+            .get(host)
+            .filter(|entry| entry.expires_at > Instant::now())
+            .map(|entry| (entry.verdict, entry.answered))
     }
 
     fn remember(&self, host: &str, verdict: ResourceDestination, answered: bool, ttl: Duration) {
         let mut destinations = self.destinations.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = destinations.get(host).is_some_and(|current| current.verdict != verdict || !current.answered);
         let entry = RememberedDestination { verdict, answered, expires_at: Instant::now() + ttl };
         destinations.put(host.to_owned(), entry);
+        drop(destinations);
+        if changed {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends every verdict without an answer whose time is over: the next lookup may answer, and an icon that
+    /// was left out comes back. An answer that expires changes nothing until another one replaces it.
+    fn generation(&self) -> u64 {
+        let mut destinations = self.destinations.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let ended: Vec<String> = destinations
+            .iter()
+            .filter(|(_, entry)| !entry.answered && entry.expires_at <= now)
+            .map(|(host, _)| host.clone())
+            .collect();
+        for host in &ended {
+            destinations.pop(host);
+        }
+        drop(destinations);
+        if !ended.is_empty() {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.generation.load(Ordering::Relaxed)
     }
 }
+
+/// Changes when a list that was rendered with the remembered verdicts could look different now.
+pub fn resource_destination_generation() -> u64 { DestinationCache::shared().generation() }
 
 /// Classifies a destination and reports whether the verdict came from a resolved answer.
 ///
@@ -342,4 +374,26 @@ pub(super) fn verdict_for_addresses(addresses: &[IpAddr]) -> (ResourceDestinatio
         ResourceDestination::Private | ResourceDestination::Blocked => RESOURCE_DESTINATION_PRIVATE_TTL,
     };
     (verdict, ttl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_rises_when_a_list_could_look_different() {
+        let cache = DestinationCache::new();
+        let long = Duration::from_mins(5);
+        cache.remember("a.example", ResourceDestination::Private, true, long);
+        cache.remember("a.example", ResourceDestination::Private, true, long);
+        assert_eq!(cache.generation(), 0, "a first or an equal verdict changes nothing");
+        cache.remember("a.example", ResourceDestination::Public, true, Duration::ZERO);
+        assert_eq!(cache.generation(), 1, "another verdict");
+        assert_eq!(cache.generation(), 1, "an expired answer alone changes nothing");
+        cache.remember("a.example", ResourceDestination::Private, true, long);
+        assert_eq!(cache.generation(), 2, "the next answer differs from the expired one");
+        cache.remember("b.example", ResourceDestination::Private, false, Duration::ZERO);
+        assert_eq!(cache.generation(), 3, "a missing answer has ended");
+        assert_eq!(cache.generation(), 3, "it ends once");
+    }
 }
