@@ -1408,7 +1408,7 @@
     padding: var(--padding-default);
     display: flex;
     flex-direction: column;
-    height: 100%;
+    flex: 0 0 auto;
     box-sizing: border-box;
     gap: var(--gap-default);
     overflow: hidden;
@@ -1909,6 +1909,61 @@
   flex-wrap: wrap;
   gap: var(--gap-micro);
   margin-block: var(--padding-mini);
+}
+
+.tp__channel-choice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-micro);
+  margin-block: var(--padding-mini);
+}
+
+.tp__explorer-bulk-panel {
+  > .tp__channel-choice,
+  > .tp__bulk-tools {
+    padding-inline: var(--padding-default);
+  }
+}
+
+.tp__chosen-channels {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-micro);
+
+  &__hint,
+  &__origin {
+    margin: 0;
+    color: var(--theme-explorer-text-secondary);
+  }
+
+  &__list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+    gap: var(--gap-micro) var(--gap-mini);
+    max-height: 40vh;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+
+    li {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-mini);
+      min-width: 0;
+    }
+  }
+
+  &__name,
+  &__origin {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__name {
+    flex: 1;
+  }
 }
 
 .tp__bulk-tool-form {

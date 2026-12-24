@@ -1391,6 +1391,11 @@
     "LASTFM_DISABLED": "El reenvío a Last.fm está desactivado en los ajustes de Subsonic."
   },
   "LABEL": {
+    "TARGET_CHANNELS": "Canales individuales del destino",
+    "TARGET_CHANNELS_ONLY": "Publicar solo estos",
+    "TARGET_CHANNELS_ADD": "Añadir al destino",
+    "TARGET_CHANNELS_REMOVE": "Quitar del destino",
+    "TARGET_CHANNEL_MISSING": "Ya no está en la entrada",
     "BATCH": "Lote",
     "EXPAND_COLLAPSE": "Expandir o contraer",
     "COLLAPSE_ALIASES": "Contraer los alias de {name}",
@@ -3804,6 +3809,11 @@
       }
     },
     "TARGET_BOUQUET": {
+      "CONFIRM_ONLY": "¿Publicar solo los {count} canales seleccionados en el destino \"{target}\"? Se reemplazan los grupos y canales elegidos del mismo tipo.",
+      "CHANNELS_SAVED": "Guardado para el destino \"{target}\". Se aplica con la próxima actualización de la lista.",
+      "CONFIRM_LAST_CHANNEL": "Es la última selección de este destino. Sin ella, el destino publica todo. ¿Quitarla?",
+      "CHANNELS_HINT": "Estos canales se publican además de los grupos elegidos. Añada más en el Explorador: seleccione canales y elija \"Añadir al destino\".",
+      "STATUS_CHANNELS": "Lista blanca · {count} grupos, {channels} canales",
       "CHANGES_APPLY_ON_UPDATE": "Los cambios se aplican con la siguiente actualización de la lista de reproducción.",
       "NO_FILTER": "Sin filtro de bouquet",
       "NO_TARGETS": "No hay destinos configurados.",

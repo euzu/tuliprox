@@ -6,6 +6,9 @@
   and move a single mapping or template into another or a new file, with a preview of the merge order. The same over the
   API: `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes`, and the MCP tools
   `change_mapping_files` and `change_template_files`. All changes of a request are applied together or not at all.
+- **Publish single channels in a target.** Select channels in the Explorer and publish only these in a target, or add
+  them to the groups that the target already has. The bouquet editor lists the chosen channels and shows which ones the
+  input no longer has. Also available as `/api/v1/target-bouquets/channels`.
 - Messages in the Web UI are a neutral box with a coloured line at the side instead of a fully coloured one, and stay
   inside the screen on a phone. "Configuration on server changed" stays for 15 seconds, with a line that shows the
   remaining time, and a repeated message starts its time again instead of showing up twice.

@@ -1399,6 +1399,11 @@
     "LASTFM_DISABLED": "Last.fm iletimi Subsonic ayarlarında devre dışı."
   },
   "LABEL": {
+    "TARGET_CHANNELS": "Hedefteki tek kanallar",
+    "TARGET_CHANNELS_ONLY": "Yalnızca bunları yayınla",
+    "TARGET_CHANNELS_ADD": "Hedefe ekle",
+    "TARGET_CHANNELS_REMOVE": "Hedeften çıkar",
+    "TARGET_CHANNEL_MISSING": "Artık girişte yok",
     "BATCH": "Toplu",
     "EXPAND_COLLAPSE": "Genişlet veya daralt",
     "COLLAPSE_ALIASES": "{name} takma adlarını daralt",
@@ -3812,6 +3817,11 @@
       }
     },
     "TARGET_BOUQUET": {
+      "CONFIRM_ONLY": "\"{target}\" hedefinde yalnızca seçilen {count} kanal yayınlansın mı? Aynı türden seçili gruplar ve kanallar değiştirilir.",
+      "CHANNELS_SAVED": "\"{target}\" hedefi için kaydedildi. Bir sonraki oynatma listesi güncellemesi uygular.",
+      "CONFIRM_LAST_CHANNEL": "Bu, hedefin son seçimi. Onsuz hedef her şeyi yayınlar. Çıkarılsın mı?",
+      "CHANNELS_HINT": "Bu kanallar seçilen gruplara ek olarak yayınlanır. Daha fazlası için Gezgin'de kanalları seçip \"Hedefe ekle\" düğmesine basın.",
+      "STATUS_CHANNELS": "Beyaz liste · {count} grup, {channels} kanal",
       "CHANGES_APPLY_ON_UPDATE": "Changes are applied by the next playlist update.",
       "NO_FILTER": "No bouquet filter",
       "NO_TARGETS": "No targets configured.",

@@ -894,6 +894,10 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
         let status = match &*bouquet_status {
             BouquetStatus::Loading => translate.t("LABEL.LOADING"),
             BouquetStatus::Unavailable => translate.t("MESSAGES.TARGET_BOUQUET.STATUS_UNAVAILABLE"),
+            BouquetStatus::Ready(Some(summary)) if summary.channel_count > 0 => translate
+                .t("MESSAGES.TARGET_BOUQUET.STATUS_CHANNELS")
+                .replace("{count}", &summary.group_count.to_string())
+                .replace("{channels}", &summary.channel_count.to_string()),
             BouquetStatus::Ready(Some(summary)) => match summary.mode {
                 Some(TargetBouquetMode::Whitelist) => translate
                     .t("MESSAGES.TARGET_BOUQUET.STATUS_WHITELIST")

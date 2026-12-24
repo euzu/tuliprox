@@ -1015,6 +1015,27 @@ The Bouquet API allows players to inspect and personalize category listings for 
 > Direct stream URLs for channels outside the bouquet still resolve if permitted by the user's plan. Access control is strictly
 > enforced by the user's and plan's content `filter`.
 
+#### Single channels of a target
+
+Administrators change the channels that a target publishes next to its chosen groups:
+
+- `GET /api/v1/target-bouquets/channels?target=<name>` (`playlist.read`): lists the chosen channels as
+  `{"input", "kind", "id", "name", "state"}`. `state` is `active`, `orphaned` (the input no longer has it) or `unknown`
+  (nothing stored for the input yet).
+- `POST /api/v1/target-bouquets/channels?target=<name>` (`playlist.write`): adds and removes channels.
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/target-bouquets/channels?target=living_room" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"replace": true, "add": {"provider": {"live": {"1234": "Example HD"}}}}'
+```
+
+With `replace` the target publishes only the added channels of the kinds in `add`. Without it they are added to the
+choice. `remove` has the same form as `add`. The answer is `400` for an input that the target does not have, and `409`
+when the change would have a side effect: adding to a target that publishes everything needs `replace`, removing the
+last choice needs `allow_everything`, and a blacklist that names groups takes no single channels. The next playlist update
+applies the change.
+
 ### 8. Recurring rules, watch progress, events, split, and sync
 
 Five player-facing features extend the integration surface. Each is gated by its own `player_features` flag and is
