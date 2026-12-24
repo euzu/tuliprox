@@ -102,6 +102,9 @@ pub struct MetadataUpdateManager {
     queue_stats: Arc<queue_view::QueueStatsState>,
     /// Queue change signal the API layer coalesces into events.
     queue_changed: Arc<queue_view::QueueChangeSignal>,
+    /// Runtime the manager was created on. Its workers outlive the update that queues them and use the
+    /// connections of the server, so they must not run on the low priority threads of that update.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 /// Generate `collect_{vod,series,live}_virtual_updates` from a single body.

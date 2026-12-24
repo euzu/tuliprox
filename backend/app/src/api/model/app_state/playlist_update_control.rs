@@ -7,6 +7,7 @@
 //! a `tuliprox-jobs` lane - so every update shares one queue size, one
 //! parallel limit, one history and one set of metrics.
 
+use super::update_runtime::{run_on, run_on_update_threads};
 use crate::{
     api::model::{AppState, UpdateGuard},
     model::{ProcessTargets, SourcesConfig},
@@ -589,45 +590,46 @@ async fn run_playlist_update_job(
     let update_guard = app_state.playlist_updates.update_guard.clone();
     let permit = update_guard.acquire_playlist_lock().await;
     let client = http_clients.default.load().as_ref().clone();
-    let outcome = exec_processing(
-        ProcessingRun::for_run(
-            job.run_id,
-            client,
-            Arc::clone(&app_state.app_config),
-            targets,
-            Arc::clone(&app_state.event_manager),
-        )
-        .with_http_clients(http_clients)
-        .with_expected_scope(job.expected_scope)
-        .with_replace_target_contents(job.replace_target_contents)
-        .with_manual_input_update(job.input_action)
-        .with_pre_processed_inputs(stored_inputs)
-        .with_epg_refresh(job.epg_refresh)
-        .with_bootstrap({
-            let state = Arc::clone(app_state);
-            move || {
-                let state = Arc::clone(&state);
-                async move {
-                    // Asks the provider panels, which a guide refresh has no reason to do.
-                    if !is_epg_refresh {
-                        crate::api::sync_panel_api_exp_dates(&state).await;
-                    }
+    let server = tokio::runtime::Handle::current();
+    let run = ProcessingRun::for_run(
+        job.run_id,
+        client,
+        Arc::clone(&app_state.app_config),
+        targets,
+        Arc::clone(&app_state.event_manager),
+    )
+    .with_http_clients(http_clients)
+    .with_expected_scope(job.expected_scope)
+    .with_replace_target_contents(job.replace_target_contents)
+    .with_manual_input_update(job.input_action)
+    .with_pre_processed_inputs(stored_inputs)
+    .with_epg_refresh(job.epg_refresh)
+    .with_bootstrap({
+        let state = Arc::clone(app_state);
+        move || {
+            let state = Arc::clone(&state);
+            let server = server.clone();
+            async move {
+                // Asks the provider panels, which a guide refresh has no reason to do. It uses the
+                // connections of the server, so it stays on the threads of the server.
+                if !is_epg_refresh {
+                    run_on(&server, async move { crate::api::sync_panel_api_exp_dates(&state).await }).await;
                 }
             }
-        })
-        .with_playlist_state(Arc::clone(&app_state.playlists))
-        .with_update_guard(update_guard)
-        .with_disabled_headers(app_state.get_disabled_headers())
-        .with_provider_manager(Arc::clone(&app_state.active_provider))
-        .with_maintenance(Arc::clone(&app_state.maintenance))
-        .with_metadata_manager(Arc::clone(&app_state.metadata_manager))
-        .with_plugins(crate::api::model::share_plugins(&app_state.plugins))
-        .with_override_status(app_state.override_status_store())
-        .with_cancellation(ctx.cancellation().clone())
-        .with_sources(prepared.sources)
-        .with_acquired_permit(permit),
-    )
-    .await;
+        }
+    })
+    .with_playlist_state(Arc::clone(&app_state.playlists))
+    .with_update_guard(update_guard)
+    .with_disabled_headers(app_state.get_disabled_headers())
+    .with_provider_manager(Arc::clone(&app_state.active_provider))
+    .with_maintenance(Arc::clone(&app_state.maintenance))
+    .with_metadata_manager(Arc::clone(&app_state.metadata_manager))
+    .with_plugins(crate::api::model::share_plugins(&app_state.plugins))
+    .with_override_status(app_state.override_status_store())
+    .with_cancellation(ctx.cancellation().clone())
+    .with_sources(prepared.sources)
+    .with_acquired_permit(permit);
+    let outcome = run_on_update_threads(exec_processing(run)).await;
     if outcome.cancelled {
         return JobOutcome {
             state: tuliprox_jobs::JobOutcomeState::Cancelled,

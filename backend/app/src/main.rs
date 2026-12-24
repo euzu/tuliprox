@@ -610,6 +610,7 @@ async fn start_in_server_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>)
     if let Err(err) = api::main_api::start_server(cfg, targets).await {
         exit!("Can't start server: {err}");
     }
+    api::model::stop_update_threads().await;
 }
 
 /// Builds a library processor from the application configuration.

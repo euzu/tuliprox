@@ -113,6 +113,7 @@ impl MetadataUpdateManager {
             queue_pause: Arc::new(super::queue_view::QueuePauseState::new()),
             queue_stats: Arc::new(super::queue_view::QueueStatsState::new()),
             queue_changed: Arc::new(super::queue_view::QueueChangeSignal::new()),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -250,11 +251,19 @@ impl MetadataUpdateManager {
         }
     }
 
+    /// Starts `work` on the runtime of the manager, wherever the caller runs.
+    pub(super) fn spawn(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        match &self.runtime {
+            Some(runtime) => drop(runtime.spawn(work)),
+            None => drop(tokio::spawn(work)),
+        }
+    }
+
     /// Spawn a background task to queue the update.
     /// This is a fire-and-forget method that returns immediately.
     pub fn queue_task_background(self: &Arc<Self>, input_name: Arc<str>, task: UpdateTask) {
         let this = self.clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             this.queue_task(input_name, task).await;
         });
     }
@@ -357,7 +366,7 @@ impl MetadataUpdateManager {
             if let Some((worker_id, worker)) = worker_to_spawn {
                 let workers_ref = self.workers.clone();
                 let input_name_for_cleanup = input_name.clone();
-                tokio::spawn(async move {
+                self.spawn(async move {
                     worker.run().await;
 
                     // Cleanup only if this exact worker context is still active.

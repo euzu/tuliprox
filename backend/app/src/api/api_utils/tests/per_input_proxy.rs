@@ -1229,6 +1229,40 @@ async fn stalker_stream_routes_via_assigned_named_or_global_proxy_and_direct_che
 }
 
 #[tokio::test]
+async fn an_update_opens_its_own_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let origin = listener.local_addr().expect("addr");
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opened = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut request = [0_u8; 2048];
+                while socket.read(&mut request).await.is_ok_and(|read| read > 0) {
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await;
+                }
+            });
+        }
+    });
+    let input = input_with(origin, "input_a", InputType::M3u, None);
+    let app_state = state_with(Config::default(), sources_with(vec![input]));
+    let run_sources = app_state.app_config.sources.load_full();
+    let pinned = crate::api::model::pin_http_clients(&app_state.http_clients, &app_state.app_config, &run_sources)
+        .expect("pinned clients");
+    let get = |client: Arc<reqwest::Client>| async move {
+        client.get(format!("http://{origin}/")).send().await.expect("answer").text().await.expect("text")
+    };
+    get(app_state.http_clients.default.load_full()).await;
+    get(app_state.http_clients.default.load_full()).await;
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1, "the server keeps its connection");
+    get(pinned.default.load_full()).await;
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2, "the update does not take it");
+    server.abort();
+}
+
+#[tokio::test]
 async fn pinned_run_keeps_routes_and_proxy_identity_across_reloads() {
     let global: SocketAddr = "127.0.0.1:9000".parse().expect("addr");
     let old_vpn: SocketAddr = "127.0.0.1:9001".parse().expect("addr");
