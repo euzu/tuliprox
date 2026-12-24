@@ -465,7 +465,7 @@ pub fn UserManagement(props: &UserManagementProps) -> Html {
                             html! {
                                 <>
                                     <Select
-                                        name="user_groups"
+                                        name="user_groups" aria_label={Some(translate.t("LABEL.GROUPS"))}
                                         options={group_options}
                                         multi_select={true}
                                         on_select={on_group_select.clone()}

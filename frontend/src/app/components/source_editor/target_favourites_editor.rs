@@ -320,7 +320,7 @@ pub fn TargetFavouritesEditor(props: &TargetFavouritesEditorProps) -> Html {
                                     { config_field_child!(translate.t("LABEL.CLUSTER"), "TARGET_FORM.FAVOURITES_CLUSTER", "TARGET_FORM.FAVOURITES_CLUSTER", {
                                         html! {
                                             <Select
-                                                name={"favourite_cluster"}
+                                                name={"favourite_cluster"} aria_label={Some(translate.t("LABEL.CLUSTER"))}
                                                 multi_select={false}
                                                 options={cluster_options}
                                                 on_select={on_cluster_select}

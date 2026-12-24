@@ -393,7 +393,7 @@ pub fn recording_rule_form(props: &RuleFormProps) -> Html {
     let input_select = {
         let form_state = form_state.clone();
         html! {
-            <Select name="input_name"
+            <Select name="input_name" aria_label={Some(translate.t("LABEL.RECORDING_FORM_INPUT_NAME"))}
                 multi_select={false}
                 on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                     if let Some(name) = selection_first_owned(selections) {
@@ -412,7 +412,7 @@ pub fn recording_rule_form(props: &RuleFormProps) -> Html {
     let target_select = {
         let form_state = form_state.clone();
         html! {
-            <Select name="target_id"
+            <Select name="target_id" aria_label={Some(translate.t("LABEL.RECORDING_FORM_TARGET_ID"))}
                 multi_select={false}
                 on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                     if let Some(name) = selection_first_owned(selections) {
@@ -427,7 +427,7 @@ pub fn recording_rule_form(props: &RuleFormProps) -> Html {
     let kind_select = {
         let form_state = form_state.clone();
         html! {
-            <Select name="kind"
+            <Select name="kind" aria_label={Some(translate.t("LABEL.RECORDING_RULE_KIND"))}
                 multi_select={false}
                 on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                     if let Some(next) = selection_first_owned(selections) {
@@ -442,7 +442,7 @@ pub fn recording_rule_form(props: &RuleFormProps) -> Html {
     let visibility_select = {
         let form_state = form_state.clone();
         html! {
-            <Select name="visibility"
+            <Select name="visibility" aria_label={Some(translate.t("LABEL.VISIBILITY"))}
                 multi_select={false}
                 on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                     if let Some(vis) = selection_first_owned(selections) {

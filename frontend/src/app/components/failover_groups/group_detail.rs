@@ -479,7 +479,7 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
                     <div class="tp__form-field tp__form-field__text">
                         <FieldLabel label={translate.t("LABEL.FAILOVER_GROUPS_POLICY")}
                             field_id="FAILOVER_GROUP_META.POLICY"/>
-                        <Select name="FAILOVER_GROUP_META.POLICY" multi_select={false} on_select={on_policy}
+                        <Select name="FAILOVER_GROUP_META.POLICY" aria_label={Some(translate.t("LABEL.FAILOVER_GROUPS_POLICY"))} multi_select={false} on_select={on_policy}
                             options={policy_options}/>
                     </div>
                 }

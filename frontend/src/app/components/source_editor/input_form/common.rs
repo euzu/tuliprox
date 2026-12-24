@@ -470,7 +470,7 @@ fn redirect_signing_options(
         let options = signing_scheme_options(signing.scheme);
         let state_scheme = state.clone();
         config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_SCHEME), "redirect_signing_scheme", {
-            html! { <Select name="redirect_signing_scheme" multi_select={false} required={true} {options}
+            html! { <Select name="redirect_signing_scheme" aria_label={Some(translate.t(LABEL_REDIRECT_SIGNING_SCHEME))} multi_select={false} required={true} {options}
             on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
                 if let Some(value) = selection_parse_first::<RedirectSigningScheme>(&selection) {
                     if let Some(mut signing) = state_scheme.form.redirect_signing.clone() {
@@ -519,7 +519,7 @@ fn redirect_signing_options(
         let options = signing_subject_options(signing.subject);
         let state_subject = state.clone();
         config_field_child!(translate.t(LABEL_REDIRECT_SIGNING_SUBJECT), "redirect_signing_subject", {
-            html! { <Select name="redirect_signing_subject" multi_select={false} required={true} {options}
+            html! { <Select name="redirect_signing_subject" aria_label={Some(translate.t(LABEL_REDIRECT_SIGNING_SUBJECT))} multi_select={false} required={true} {options}
             on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
                 let value = selection_parse_first::<String>(&selection);
                 let subject = match value.as_deref() {
@@ -608,7 +608,7 @@ fn m3u_options(
         let options = flussonic_hls_catchup_options(state.form.flussonic_hls_catchup);
         let state = state.clone();
         config_field_child!(label, "CONFIG_INPUT_OPTIONS.FLUSSONIC_HLS_CATCHUP", {
-            html! { <Select name="flussonic_hls_catchup" multi_select={false} required={true} {options}
+            html! { <Select name="flussonic_hls_catchup" aria_label={Some(label.clone())} multi_select={false} required={true} {options}
             on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
                 if let Some(value) = selection_parse_first::<FlussonicHlsCatchup>(&selection) {
                     state.dispatch(ConfigInputOptionsFormAction::FlussonicHlsCatchup(value));

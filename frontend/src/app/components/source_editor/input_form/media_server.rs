@@ -193,7 +193,7 @@ pub(super) fn MediaServerInputForm(props: &MediaServerInputFormProps) -> Html {
         };
         config_field_child!(translate.t(LABEL_MEDIA_SERVER), "INPUT_FORM.MEDIA_SERVER_FLAVOR", {
             html! {
-                <Select name="media_server_flavor" multi_select={false} required={true}
+                <Select name="media_server_flavor" aria_label={Some(translate.t(LABEL_MEDIA_SERVER))} multi_select={false} required={true}
                     options={options} on_select={on_flavor_select} />
             }
         })

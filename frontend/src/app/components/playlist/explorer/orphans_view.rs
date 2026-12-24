@@ -556,7 +556,7 @@ pub fn ExplorerOrphansView(props: &ExplorerOrphansViewProps) -> Html {
                     { config_field_child!(translate.t("LABEL.INPUT"), "PLAYLIST_OVERRIDE.INPUT", {
                         html! {
                             <Select
-                                name="orphans_input"
+                                name="orphans_input" aria_label={Some(translate.t("LABEL.INPUT"))}
                                 multi_select={false}
                                 required={true}
                                 on_select={on_input_select}

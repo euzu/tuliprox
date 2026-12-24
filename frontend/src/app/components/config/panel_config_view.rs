@@ -863,7 +863,7 @@ pub fn PanelConfigView() -> Html {
                                             <div class="tp__input">
                                                 <label>{ translate.t(LABEL_PANEL_PROVISION_METHOD) }</label>
                                                 <Select
-                                                    name="panel_provision_method"
+                                                    name="panel_provision_method" aria_label={Some(translate.t(LABEL_PANEL_PROVISION_METHOD))}
                                                     options={method_options.clone()}
                                                     on_select={on_method_select.clone()}
                                                     />

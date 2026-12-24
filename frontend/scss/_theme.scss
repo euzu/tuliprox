@@ -493,10 +493,14 @@ body {
   --text-button-tertiary-hover-background-color: var(--theme-accent-soft-hover);
   --text-button-tertiary-hover-color: var(--theme-accent-text-soft);
   --text-button-tertiary-border-color: var(--theme-accent-border);
-  --text-button-active-background-color: var(--theme-success-hover);
-  --text-button-active-color: var(--theme-success-text);
+  // Both states mix toward the theme text to keep contrast in every theme.
+  --text-button-active-background-color: light-dark(
+    color-mix(in srgb, var(--theme-success) 20%, transparent),
+    color-mix(in srgb, var(--theme-success) 22%, transparent)
+  );
+  --text-button-active-color: color-mix(in srgb, var(--theme-success) 25%, var(--theme-text));
   --text-button-active-hover-background-color: var(--theme-success-soft);
-  --text-button-active-hover-color: var(--theme-success-strong);
+  --text-button-active-hover-color: color-mix(in srgb, var(--theme-success-strong) 45%, var(--theme-text));
   --text-button-active-border-color: var(--theme-success-border);
   --text-button-disabled-background-color: var(--theme-text-disabled-surface);
   --text-button-disabled-color: var(--theme-text-disabled);

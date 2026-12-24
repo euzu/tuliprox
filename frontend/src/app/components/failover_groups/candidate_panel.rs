@@ -795,7 +795,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                     <span class="tp__failover-groups__candidates-target-label">
                         { translate.t("LABEL.FAILOVER_GROUPS_TARGET_GROUP") }
                     </span>
-                    <Select name="failover_candidate_target_group" multi_select={false} searchable={true}
+                    <Select name="failover_candidate_target_group" aria_label={Some(translate.t("LABEL.FAILOVER_GROUPS_TARGET_GROUP"))} multi_select={false} searchable={true}
                         popup_width={PopupMenuWidth::MatchAnchor} on_select={on_group_select} options={group_options}/>
                 </div>
             }
