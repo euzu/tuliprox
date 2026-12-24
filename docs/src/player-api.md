@@ -211,6 +211,10 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `GET`    | `/api/v1/me/live/groups`                     | Web player live    |
 | `GET`    | `/api/v1/me/live/channels`                   | Web player live    |
 | `GET`    | `/api/v1/me/live/guide`                      | Web player live    |
+| `GET`    | `/api/v1/me/shelf/favourites`                | Web player shelf   |
+| `PUT`    | `/api/v1/me/shelf/favourites/{kind}/{vid}`   | Web player shelf   |
+| `DELETE` | `/api/v1/me/shelf/favourites/{kind}/{vid}`   | Web player shelf   |
+| `GET`    | `/api/v1/me/shelf/continue`                  | Web player shelf   |
 | `GET`    | `/api/v1/me/streams`                         | Own streams        |
 | `GET`    | `/api/v1/me/streams/joinable`                | Shared streams     |
 | `DELETE` | `/api/v1/me/streams/{uid}`                   | Own streams        |
@@ -1040,6 +1044,65 @@ Error responses on `/api/v1/me/live/*` return JSON `{"error":"<code>"}`: `403 fe
 `400 invalid_offset`, `400 invalid_limit`, `400 invalid_from`, `400 invalid_to`, `400 to_must_be_after_from`,
 `400 window_exceeds_48_hours`, `500 failed_reading_channels`, `500 failed_reading_epg`. Hidden groups and missing live
 cluster access answer `200` with empty results so hidden items cannot be inferred.
+
+#### Web player shelf (favourites and continue watching)
+
+Requires `player_features.web_player: true`; otherwise returns `403 {"error":"feature_disabled"}`.
+
+`GET /api/v1/me/shelf/favourites` lists paged visible favourites of the caller, newest `added_at` first. Entries whose
+target item is removed or hidden from the caller stay stored and are omitted from visible results without affecting
+paging offsets or exposing gaps.
+
+| Parameter | Type    | Default | Notes                                                  |
+|:----------|:--------|:--------|:-------------------------------------------------------|
+| `kind`    | string  | none    | Optional filter: `live`, `movie`, or `series`          |
+| `offset`  | integer | `0`     | Zero-based visible item offset                         |
+| `limit`   | integer | `100`   | Positive integer, clamped to `1..500`                  |
+
+`PUT /api/v1/me/shelf/favourites/{kind}/{virtual_id}` adds a visible item (`204 No Content`, idempotent keeping the
+original `added_at`). Returns `404 {"error":"not_found"}` when missing or hidden from the caller, and
+`409 {"error":"too_many_favourites"}` once 1000 entries are stored for the user.
+
+`DELETE /api/v1/me/shelf/favourites/{kind}/{virtual_id}` removes an entry (`204 No Content`, also when absent or hidden).
+
+`GET /api/v1/me/shelf/continue?limit=N` (default `20`, clamped to `1..50`) returns unfinished visible movies and episodes
+from stored watch progress, newest `updated_at` first. Also requires `player_features.watch_progress: true`, otherwise
+answers `403 {"error":"feature_disabled"}`. Episodes include `series_virtual_id` when known.
+
+```json
+{
+  "items": [
+    {
+      "kind": "movie",
+      "virtual_id": 20,
+      "name": "Movie 20",
+      "logo": "/api/v1/playlist/resource/...",
+      "group": "Action",
+      "added_at": 1763678400
+    }
+  ],
+  "next_offset": null
+}
+```
+
+```json
+[
+  {
+    "kind": "episode",
+    "virtual_id": 201,
+    "name": "S01E01 - Pilot",
+    "logo": "/api/v1/playlist/resource/...",
+    "group": "Drama",
+    "position_secs": 300,
+    "duration_secs": 2400,
+    "updated_at": 1763678400,
+    "series_virtual_id": 200
+  }
+]
+```
+
+Favourites are stored per user in `{config_path}/user_settings/api_favourites/<encoded-username>.json` and removed when
+the user is deleted.
 
 ### 4.5 Bouquet and categories
 

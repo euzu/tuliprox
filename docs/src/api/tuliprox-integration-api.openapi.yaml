@@ -652,6 +652,184 @@ paths:
               schema:
                 $ref: '#/components/schemas/UserLiveErrorDto'
 
+  /api/v1/me/shelf/favourites:
+    get:
+      tags:
+        - Player API
+      operationId: getMeShelfFavourites
+      summary: List paged favourites for web player
+      description: |
+        Lists visible favourites of the caller, newest first. Hidden or deleted items are omitted without gaps.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/PlayerFavouriteKind'
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 500
+      responses:
+        '200':
+          description: Paged visible favourites.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlayerFavouritesPageDto'
+        '400':
+          description: Invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
+  /api/v1/me/shelf/favourites/{kind}/{virtual_id}:
+    parameters:
+      - name: kind
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/PlayerFavouriteKind'
+      - name: virtual_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+    put:
+      tags:
+        - Player API
+      operationId: putMeShelfFavourite
+      summary: Add one favourite
+      description: |
+        Adds a visible item to the caller's favourites. Idempotent when already stored.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Favourite stored or already present.
+        '400':
+          description: Invalid path parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '404':
+          description: Item missing or hidden from caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '409':
+          description: Favourites limit of 1000 entries reached.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+    delete:
+      tags:
+        - Player API
+      operationId: deleteMeShelfFavourite
+      summary: Remove one favourite
+      description: |
+        Removes a favourite entry if stored, even when absent or hidden.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Favourite removed or absent.
+        '400':
+          description: Invalid path parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
+  /api/v1/me/shelf/continue:
+    get:
+      tags:
+        - Player API
+      operationId: getMeShelfContinue
+      summary: List unfinished movies and episodes
+      description: |
+        Lists unfinished visible movies and episodes from the caller's watch progress, newest first.
+        Requires `player_features.web_player` and `player_features.watch_progress`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 50
+      responses:
+        '200':
+          description: Continue watching items.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ContinueWatchingItemDto'
+        '400':
+          description: Invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player or watch progress feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
   /api/v1/me/streams:
     get:
       tags:
@@ -4269,6 +4447,86 @@ components:
           type: integer
           nullable: true
           example: null
+
+    PlayerFavouriteKind:
+      type: string
+      enum:
+        - live
+        - movie
+        - series
+
+    PlayerFavouriteItemDto:
+      type: object
+      required:
+        - kind
+        - virtual_id
+        - name
+        - logo
+        - group
+        - added_at
+      properties:
+        kind:
+          $ref: '#/components/schemas/PlayerFavouriteKind'
+        virtual_id:
+          type: integer
+        name:
+          type: string
+        logo:
+          type: string
+        group:
+          type: string
+        added_at:
+          type: integer
+          format: int64
+
+    PlayerFavouritesPageDto:
+      type: object
+      required:
+        - items
+        - next_offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlayerFavouriteItemDto'
+        next_offset:
+          type: integer
+          nullable: true
+          example: null
+
+    ContinueWatchingItemDto:
+      type: object
+      required:
+        - kind
+        - virtual_id
+        - name
+        - logo
+        - group
+        - position_secs
+        - duration_secs
+        - updated_at
+      properties:
+        kind:
+          $ref: '#/components/schemas/WatchProgressKind'
+        virtual_id:
+          type: integer
+        name:
+          type: string
+        logo:
+          type: string
+        group:
+          type: string
+        position_secs:
+          type: integer
+        duration_secs:
+          type: integer
+          nullable: true
+        updated_at:
+          type: integer
+          format: int64
+        series_virtual_id:
+          type: integer
+          nullable: true
 
     PlaylistItemType:
       type: string

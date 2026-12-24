@@ -21,6 +21,7 @@ pub(in crate::api) mod me_live_api;
 pub(in crate::api) mod me_player_api;
 pub(in crate::api) mod me_plugins_rpc_api;
 pub(in crate::api) mod me_progress_api;
+pub(in crate::api) mod me_shelf_api;
 pub(in crate::api) mod me_sync_api;
 pub(in crate::api) mod media_server_api;
 pub(in crate::api) mod metadata_queue_api;

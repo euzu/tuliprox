@@ -297,6 +297,17 @@ async fn delete_config_api_proxy_user(
         }
     };
     let _progress_guard = app_state.app_config.file_locks.write_lock(&progress_path).await;
+    let favourites_path = match tuliprox_repository::player_favourites_repository::favourites_path(
+        Path::new(&paths.config_path),
+        &username,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                .into_response()
+        }
+    };
+    let _favourites_guard = app_state.app_config.file_locks.write_lock(&favourites_path).await;
     if let Some(old_api_proxy) = app_state.app_config.api_proxy.load().clone() {
         let mut api_proxy = (*old_api_proxy).clone();
         let mut modified = false;
@@ -371,6 +382,12 @@ async fn delete_config_api_proxy_user(
             }
             if let Err(err) =
                 tuliprox_repository::watch_progress_repository::remove_progress_unlocked(&progress_path).await
+            {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
+            if let Err(err) =
+                tuliprox_repository::player_favourites_repository::remove_favourites_unlocked(&favourites_path).await
             {
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
@@ -825,17 +842,23 @@ mod tests {
             tuliprox_repository::user_settings_repository::SettingsOwner::authenticated(&UserId::api("bob"), "bob")?;
         let settings_path = tuliprox_repository::user_settings_repository::settings_path(dir.path(), &settings_owner)?;
         let progress_path = tuliprox_repository::watch_progress_repository::watch_progress_path(dir.path(), "bob")?;
+        let favourites_path = tuliprox_repository::player_favourites_repository::favourites_path(dir.path(), "bob")?;
 
         if let Some(parent) = settings_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if let Some(parent) = favourites_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(&settings_path, b"preferences: {}\n")?;
         std::fs::write(&progress_path, b"[]")?;
+        std::fs::write(&favourites_path, br#"[{"kind":"live","virtual_id":42,"added_at":1000}]"#)?;
 
         let rule_repo = create_bob_recording_rule(dir.path()).await?;
 
         assert!(settings_path.exists());
         assert!(progress_path.exists());
+        assert!(favourites_path.exists());
         assert_eq!(rule_repo.list().await?.len(), 1);
 
         let subsonic_path = seed_bob_subsonic_state_and_change_password(&app_state, dir.path(), &writer).await?;
@@ -856,6 +879,7 @@ mod tests {
 
         assert!(!settings_path.exists(), "settings file should be removed on user deletion");
         assert!(!progress_path.exists(), "progress file should be removed on user deletion");
+        assert!(!favourites_path.exists(), "favourites file should be removed on user deletion");
         assert!(rule_repo.list().await?.is_empty(), "recording rules should be removed on user deletion");
         assert!(!subsonic_path.exists(), "subsonic state file should be removed on user deletion");
         assert!(
@@ -889,6 +913,13 @@ mod tests {
         assert!(fresh.starred.is_empty(), "recreated user inherits no stars");
         assert_eq!(fresh.listenbrainz_token, None, "recreated user inherits no ListenBrainz token");
         assert!(fresh.lastfm.is_none(), "recreated user inherits no Last.fm session");
+        let favs = tuliprox_repository::player_favourites_repository::list_favourites(
+            &favourites_path,
+            &app_state.app_config.file_locks,
+            None,
+        )
+        .await?;
+        assert_eq!(favs, Vec::new(), "recreated user inherits no favourites");
 
         Ok(())
     }
