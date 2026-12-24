@@ -3580,6 +3580,8 @@
     "WEB_PLAYER_MOVIES": "Фильмы",
     "WEB_PLAYER_SERIES": "Сериалы",
     "WEB_PLAYER_PLAY": "Воспроизвести",
+    "WEB_PLAYER_RESUME_FROM": "Продолжить с {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Воспроизвести с начала",
     "WEB_PLAYER_NO_TITLES": "Записи не найдены",
     "WEB_PLAYER_LOAD_FAILED": "Не удалось загрузить каталог",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Запись не найдена",

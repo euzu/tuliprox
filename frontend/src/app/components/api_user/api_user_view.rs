@@ -4,7 +4,7 @@ use crate::{
         loading_indicator::BusyIndicator,
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
-        web_player::{TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerTitles},
+        web_player::{TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerTitles, WebProgressGate},
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
         WebsocketStatus,
     },
@@ -13,7 +13,10 @@ use crate::{
     provider::DialogProvider,
 };
 use std::rc::Rc;
-use yew::{component, html, platform::spawn_local, use_callback, use_effect_with, use_state, Callback, Html};
+use yew::{
+    component, html, platform::spawn_local, use_callback, use_effect_with, use_memo, use_mut_ref, use_state, Callback,
+    ContextProvider, Html,
+};
 
 const TAB_PLAYLIST: &str = "playlist";
 const TAB_HOME: &str = "home";
@@ -42,19 +45,25 @@ pub fn ApiUserView() -> Html {
     let music_available = use_state(|| false);
     let player_available = use_state(|| false);
     let active_tab = use_state(|| TAB_PLAYLIST.to_string());
+    // The player opens first, unless the user already went somewhere.
+    let tab_chosen = use_mut_ref(|| false);
     let home_open_movie = use_state(|| None::<u32>);
     let home_open_series = use_state(|| None::<u32>);
+    let progress_gate = use_memo((), |()| WebProgressGate::default());
 
     {
         let (music_available, player_available, active_tab) =
             (music_available.clone(), player_available.clone(), active_tab.setter());
         let music = Rc::clone(&services.music);
+        let tab_chosen = Rc::clone(&tab_chosen);
         use_effect_with((), move |()| {
             spawn_local(async move {
                 if let Ok(Some(capabilities)) = music.get_capabilities().await {
                     music_available.set(capabilities.music);
                     if capabilities.web_player {
-                        active_tab.set(TAB_HOME.to_string());
+                        if !*tab_chosen.borrow() {
+                            active_tab.set(TAB_HOME.to_string());
+                        }
                         player_available.set(true);
                     }
                 }
@@ -126,6 +135,7 @@ pub fn ApiUserView() -> Html {
         let (set_tab, set_movie, set_series) =
             (active_tab.setter(), home_open_movie.setter(), home_open_series.setter());
         Callback::from(move |id| {
+            *tab_chosen.borrow_mut() = true;
             set_movie.set(None);
             set_series.set(None);
             set_tab.set(id);
@@ -138,9 +148,11 @@ pub fn ApiUserView() -> Html {
     };
     let body = if *player_available {
         html! {
-            <WebFavourites>
-                { body }
-            </WebFavourites>
+            <ContextProvider<WebProgressGate> context={(*progress_gate).clone()}>
+                <WebFavourites>
+                    { body }
+                </WebFavourites>
+            </ContextProvider<WebProgressGate>>
         }
     } else {
         body

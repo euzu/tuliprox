@@ -3588,6 +3588,8 @@
     "WEB_PLAYER_MOVIES": "Filmler",
     "WEB_PLAYER_SERIES": "Diziler",
     "WEB_PLAYER_PLAY": "Oynat",
+    "WEB_PLAYER_RESUME_FROM": "{time} konumundan devam et",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Baştan oynat",
     "WEB_PLAYER_NO_TITLES": "Başlık bulunamadı",
     "WEB_PLAYER_LOAD_FAILED": "Katalog yüklenemedi",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Başlık bulunamadı",

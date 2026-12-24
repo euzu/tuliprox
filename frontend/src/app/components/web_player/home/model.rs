@@ -1,8 +1,11 @@
-use super::super::titles::{PlayRequest, RequestGuard};
+use super::super::{
+    progress::{progress_percent_clamped, PlayProgressTarget},
+    titles::{PlayRequest, RequestGuard},
+};
 use crate::{error::Error, services::TitleKind};
 use shared::model::{
     CatalogTitleDto, ContinueWatchingItemDto, MeSearchDto, PlayerFavouriteItemDto, PlayerFavouriteKind,
-    SearchChannelDto,
+    SearchChannelDto, WatchProgressKind,
 };
 use std::rc::Rc;
 use yew::Reducible;
@@ -147,7 +150,7 @@ pub enum HomeAction {
 pub fn action_for_favourite(item: &PlayerFavouriteItemDto) -> HomeAction {
     match item.kind {
         PlayerFavouriteKind::Live => {
-            HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone() })
+            HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone(), progress: None })
         }
         PlayerFavouriteKind::Movie => HomeAction::OpenTitle { kind: TitleKind::Movies, virtual_id: item.virtual_id },
         PlayerFavouriteKind::Series => HomeAction::OpenTitle { kind: TitleKind::Series, virtual_id: item.virtual_id },
@@ -156,7 +159,14 @@ pub fn action_for_favourite(item: &PlayerFavouriteItemDto) -> HomeAction {
 
 /// Movies and episodes from continue watching play at once.
 pub fn action_for_continue(item: &ContinueWatchingItemDto) -> HomeAction {
-    HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone() })
+    let progress =
+        matches!(item.kind, WatchProgressKind::Movie | WatchProgressKind::Episode).then_some(PlayProgressTarget {
+            kind: item.kind,
+            item_id: item.virtual_id,
+            series_id: (item.kind == WatchProgressKind::Episode).then_some(item.series_virtual_id).flatten(),
+            start_secs: Some(item.position_secs),
+        });
+    HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone(), progress })
 }
 
 pub fn action_for_catalog(kind: TitleKind, item: &CatalogTitleDto) -> HomeAction {
@@ -164,17 +174,12 @@ pub fn action_for_catalog(kind: TitleKind, item: &CatalogTitleDto) -> HomeAction
 }
 
 pub fn action_for_search_channel(item: &SearchChannelDto) -> HomeAction {
-    HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone() })
+    HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone(), progress: None })
 }
 
 /// Watched share of a continue watching item in percent, clamped to `100`.
 pub fn progress_percent(position_secs: u32, duration_secs: Option<u32>) -> Option<u32> {
-    let duration = duration_secs?;
-    if duration == 0 {
-        return None;
-    }
-    let percent = u64::from(position_secs) * 100 / u64::from(duration);
-    Some(u32::try_from(percent.min(100)).unwrap_or(100))
+    progress_percent_clamped(position_secs, duration_secs)
 }
 
 /// What a home card shows. Landscape cards carry a logo or still, portrait cards a poster.
@@ -570,7 +575,7 @@ mod tests {
         let live = favourite(PlayerFavouriteKind::Live, 11);
         assert_eq!(
             action_for_favourite(&live),
-            HomeAction::Play(PlayRequest { virtual_id: 11, title: "Fav 11".to_string() })
+            HomeAction::Play(PlayRequest { virtual_id: 11, title: "Fav 11".to_string(), progress: None })
         );
         assert_eq!(
             action_for_favourite(&favourite(PlayerFavouriteKind::Movie, 12)),
@@ -584,14 +589,34 @@ mod tests {
 
     #[test]
     fn continue_and_catalog_and_search_clicks_follow_their_kind() {
-        use crate::app::components::web_player::PlayRequest;
+        use crate::app::components::web_player::{PlayProgressTarget, PlayRequest};
         assert_eq!(
             action_for_continue(&continue_item(WatchProgressKind::Movie, 21)),
-            HomeAction::Play(PlayRequest { virtual_id: 21, title: "Continue 21".to_string() })
+            HomeAction::Play(PlayRequest {
+                virtual_id: 21,
+                title: "Continue 21".to_string(),
+                progress: Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Movie,
+                    item_id: 21,
+                    series_id: None,
+                    start_secs: Some(600),
+                }),
+            })
         );
+        let mut ep = continue_item(WatchProgressKind::Episode, 22);
+        ep.series_virtual_id = Some(200);
         assert_eq!(
-            action_for_continue(&continue_item(WatchProgressKind::Episode, 22)),
-            HomeAction::Play(PlayRequest { virtual_id: 22, title: "Continue 22".to_string() })
+            action_for_continue(&ep),
+            HomeAction::Play(PlayRequest {
+                virtual_id: 22,
+                title: "Continue 22".to_string(),
+                progress: Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Episode,
+                    item_id: 22,
+                    series_id: Some(200),
+                    start_secs: Some(600),
+                }),
+            })
         );
         assert_eq!(
             action_for_catalog(TitleKind::Movies, &title(23)),
@@ -603,7 +628,7 @@ mod tests {
         );
         assert_eq!(
             action_for_search_channel(&channel(25)),
-            HomeAction::Play(PlayRequest { virtual_id: 25, title: "Channel 25".to_string() })
+            HomeAction::Play(PlayRequest { virtual_id: 25, title: "Channel 25".to_string(), progress: None })
         );
     }
 

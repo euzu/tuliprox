@@ -1,5 +1,6 @@
 use super::{
     super::{
+        progress::WebProgressGate,
         titles::{search_query_from_request, PlayRequest},
         WebPlayerWatching,
     },
@@ -142,12 +143,21 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
     Ok(ShelfRow::loaded(plain, page.map(|page| catalog_entries(kind, &page.items)).unwrap_or_default()))
 }
 
-async fn fetch_row(service: &WebHomeService, kind: HomeRowKind) -> Result<ShelfRow, Error> {
+async fn fetch_row(service: &WebHomeService, gate: &WebProgressGate, kind: HomeRowKind) -> Result<ShelfRow, Error> {
     let items = match kind {
-        HomeRowKind::ContinueWatching => match service.continue_watching(HOME_ROW_LIMIT).await {
-            Err(err) if is_forbidden_error(&err) => return Ok(ShelfRow::empty(kind, RowStatus::Hidden)),
-            items => continue_entries(&items?.unwrap_or_default()),
-        },
+        HomeRowKind::ContinueWatching => {
+            if gate.is_forbidden() {
+                return Ok(ShelfRow::empty(kind, RowStatus::Hidden));
+            }
+            gate.saves_done().await;
+            match service.continue_watching(HOME_ROW_LIMIT).await {
+                Err(err) if is_forbidden_error(&err) => {
+                    gate.mark_forbidden();
+                    return Ok(ShelfRow::empty(kind, RowStatus::Hidden));
+                }
+                items => continue_entries(&items?.unwrap_or_default()),
+            }
+        }
         HomeRowKind::Favourites => {
             let page = service.favourites(None, 0, HOME_ROW_LIMIT).await?;
             page.as_ref().map(favourite_entries).unwrap_or_default()
@@ -227,6 +237,8 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     let locale = use_active_locale();
     let is_rtl = locale.dir == "rtl";
     let service = use_memo((), |()| Rc::new(WebHomeService::new()));
+    let fallback_gate = use_memo((), |()| WebProgressGate::default());
+    let progress_gate = use_context::<WebProgressGate>().unwrap_or_else(|| (*fallback_gate).clone());
     let page = use_reducer(HomePageState::default);
     let playing = use_state(|| None::<PlayRequest>);
     let search_tick = use_state(|| 0u64);
@@ -249,12 +261,12 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     };
 
     let on_load = {
-        let (service, page) = (Rc::clone(&service), page.dispatcher());
+        let (service, gate, page) = (Rc::clone(&service), progress_gate.clone(), page.dispatcher());
         use_callback((), move |kind: HomeRowKind, ()| {
-            let (service, page) = (Rc::clone(&service), page.clone());
+            let (service, gate, page) = (Rc::clone(&service), gate.clone(), page.clone());
             page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
-                let row = fetch_row(&service, kind).await;
+                let row = fetch_row(&service, &gate, kind).await;
                 page.dispatch(RowUpdate(kind, row.unwrap_or_else(|_| ShelfRow::empty(kind, RowStatus::Failed))));
             });
         })

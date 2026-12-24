@@ -3588,6 +3588,8 @@
     "WEB_PLAYER_MOVIES": "Movies",
     "WEB_PLAYER_SERIES": "Series",
     "WEB_PLAYER_PLAY": "Play",
+    "WEB_PLAYER_RESUME_FROM": "Resume from {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Play from the beginning",
     "WEB_PLAYER_NO_TITLES": "No titles found",
     "WEB_PLAYER_LOAD_FAILED": "Failed to load catalog",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Title not found",
