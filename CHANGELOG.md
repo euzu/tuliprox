@@ -22,6 +22,14 @@
   kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
   Versions before this one do not know `input`, so restore the backup before going back.
   In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
+- Fixed: a guide icon whose host could not be checked comes back after the next check, also for players that ask
+  whether the guide has changed.
+- Fixed: a saved channel order is no longer ignored when the persist filter removes the duplicate of a channel.
+- Fixed: on Windows a playlist file without read permission no longer counts as unchanged.
+- Fixed: the catch-up figures of an M3U output count its own channels and numbers instead of those of the Xtream output.
+- Fixed: a channel that got catch-up only from a mapping no longer counts as a loss when it is removed later.
+- Fixed: switching deduplicate off and on again in the target form keeps all its settings.
+- Fixed: the guide page no longer marks another target after the targets were reordered.
 - Fixed: mapping scripts count only the values of a split result toward the 1 MiB text limit, and a limit failure
   inside `for_each` or a block is reported instead of silently dropped.
 - Fixed: saving users keeps `${env:VAR}` references of a changed rule when another rule is added or removed, and

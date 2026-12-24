@@ -138,6 +138,9 @@ pub(crate) struct ListFingerprint<'a> {
     pub proxy: &'a str,
     /// Generation of the sampled container extensions, `0` for a list that does not use them.
     pub sampled_extensions: u64,
+    /// Generation of the icon host verdicts the list was rendered with, `0` for a list that
+    /// does not classify icon hosts.
+    pub icon_verdicts: u64,
 }
 
 fn feed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -176,6 +179,7 @@ async fn fingerprint_at(
     hasher.update(&[u8::from(ctx.category_id.is_some())]);
     hasher.update(&ctx.category_id.unwrap_or_default().to_be_bytes());
     hasher.update(&ctx.sampled_extensions.to_be_bytes());
+    hasher.update(&ctx.icon_verdicts.to_be_bytes());
     feed_str(&mut hasher, ctx.content_type);
     feed_str(&mut hasher, ctx.output);
     feed_str(&mut hasher, ctx.proxy);
@@ -211,9 +215,22 @@ async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.metadata()).await?
 }
 
-/// On Windows an open handle would make a concurrent replacement of the file fail, so the file is not opened.
+/// On Windows the file is opened with read access under full sharing, so a denied read refuses
+/// the tag while a concurrent replacement of the file still succeeds.
 #[cfg(windows)]
-async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> { tokio::fs::metadata(path).await }
+async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)?
+            .metadata()
+    })
+    .await?
+}
 
 /// Feeds the modification time in nanoseconds into the hash. A file changed
 /// less than the recent window ago (or in the future) refuses the tag.
@@ -382,6 +399,7 @@ mod tests {
             output: "",
             proxy: "redirect",
             sampled_extensions: 0,
+            icon_verdicts: 0,
         }
     }
 
@@ -424,6 +442,12 @@ mod tests {
         assert_ne!(first, lowest);
         let sampled = ListFingerprint { sampled_extensions: 1, ..test_fingerprint() };
         assert_ne!(first, fingerprint_at(0, &sampled, &files, &database, later).await.expect("tag"));
+        let icons = ListFingerprint { icon_verdicts: 1, ..test_fingerprint() };
+        assert_ne!(
+            first,
+            fingerprint_at(0, &icons, &files, &database, later).await.expect("tag"),
+            "an expired icon host verdict is part of the tag"
+        );
         let proxied = ListFingerprint { proxy: "reverse", ..test_fingerprint() };
         assert_ne!(
             first,

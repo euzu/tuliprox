@@ -96,6 +96,7 @@ async fn m3u_api(
                 content_type,
                 output: "",
                 sampled_extensions: 0,
+                icon_verdicts: 0,
             };
             list_etag::fingerprint(request, &ctx, &files, &database).await
         }
