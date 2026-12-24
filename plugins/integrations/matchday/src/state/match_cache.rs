@@ -57,10 +57,8 @@ fn register(input: &str) -> Result<(), String> {
     chunk::store(INPUTS_KEY, &stored)
 }
 
-fn epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(EPOCH_KEY)?.unwrap_or(0)) }
-
 /// The committed epoch. The reset mark counts even when the epoch write after it failed.
-fn committed_epoch() -> Result<u64, String> { Ok(epoch()?.max(reset_epoch()?)) }
+fn epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(EPOCH_KEY)?.unwrap_or(0).max(reset_epoch()?)) }
 
 /// The epoch of the last full reset. A cache from before it holds no valid automatic match.
 fn reset_epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(RESET_EPOCH_KEY)?.unwrap_or(0)) }
@@ -89,7 +87,7 @@ fn drop_unpinned(cache: &mut StreamMatchCache) -> usize {
 /// that dropped them.
 pub fn load(input: &str) -> Result<StreamMatchCache, String> {
     let mut cache: StreamMatchCache = chunk::load(&key(input))?.unwrap_or_default();
-    let committed = committed_epoch()?;
+    let committed = epoch()?;
     if cache.epoch() < committed {
         drop_unpinned(&mut cache);
         cache.set_epoch(committed);
@@ -101,7 +99,7 @@ pub fn load(input: &str) -> Result<StreamMatchCache, String> {
 /// epoch than the stored one was invalidated while it was in use: its unpinned
 /// entries are dropped and only the user pins are written.
 pub fn save(input: &str, cache: &StreamMatchCache) -> Result<(), String> {
-    let current = committed_epoch()?;
+    let current = epoch()?;
     if cache.epoch() < current {
         let mut kept = cache.clone();
         drop_unpinned(&mut kept);
@@ -194,8 +192,9 @@ pub fn clear_all_unpinned() -> Result<usize, String> { clear_unpinned_of(&inputs
 
 fn clear_unpinned_of(inputs: &[String]) -> Result<usize, String> {
     // First the mark, then the epoch: a cache whose save fails below stays recognizable as outdated.
-    chunk::store(RESET_EPOCH_KEY, &epoch()?.saturating_add(1))?;
-    advance_epoch()?;
+    let next = epoch()?.saturating_add(1);
+    chunk::store(RESET_EPOCH_KEY, &next)?;
+    chunk::store(EPOCH_KEY, &next)?;
     let mut cleared = 0usize;
     for input in inputs {
         cleared += clear_unpinned(input)?;
@@ -487,7 +486,7 @@ mod tests {
 
         // The reset stored its mark, then the epoch write failed (quota).
         chunk::store(RESET_EPOCH_KEY, &1u64).expect("the reset mark commits");
-        assert_eq!(epoch().expect("the epoch reads"), 0, "the epoch write never landed");
+        assert_eq!(chunk::load::<u64>(EPOCH_KEY).expect("the epoch reads"), None, "the epoch write never landed");
 
         let loaded = load("Provider A").expect("the cache reads");
         assert_eq!(loaded.epoch(), 1, "the load carries the committed mark");
@@ -504,6 +503,13 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("fp-stale"), None, "the stale automatic match stays gone");
         assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
+
+        // The next reset outdates what was matched since then.
+        let mut in_use = load("Provider A").expect("the cache reads");
+        in_use.set_match("fp-new", &ev, "nfl", MatchMethod::Alias, 1);
+        clear_all_unpinned().expect("the reset commits");
+        save("Provider A", &in_use).expect("the late save commits its pins");
+        assert_eq!(load("Provider A").expect("the cache reads").get("fp-new"), None);
     }
 
     #[test]
