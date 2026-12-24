@@ -36,6 +36,11 @@ pub struct FixtureInputPlan<'a> {
     pub failover_runtime: Option<FixtureFailoverGroupsRuntime>,
     /// Managed-channel plugin references rendered on the generated input.
     pub managed_channels: &'a [String],
+    /// Managed-channel plugin references rendered on the generated target.
+    pub target_managed_channels: &'a [String],
+    /// Guide URLs rendered as `epg.sources[].url` on the generated input, with
+    /// `{mock_http_url}` already resolved.
+    pub epg_sources: &'a [String],
     /// Radio fixture inputs rendered instead of the provider input.
     pub radio: Option<&'a RadioConfig>,
     /// TV fixture inputs rendered instead of the provider input.
@@ -132,9 +137,11 @@ impl FixturePaths {
             let admin_line = "admin:$argon2id$v=19$m=19456,t=2,p=1$TjNpMk1qWGMwcm5XMVNUV1BzUlZzSnFtYWFuSzJObVRINnBDVGFEdnpYejZSb3VXYmthdWYzd0ZHcG5kRWpNSQ$dt199nB/Vs2AG21XUHrNEJqCW4v11kaDt4mufXy0fWM:admin\n";
             std::fs::write(root.join("web-users.txt"), admin_line)?;
         }
+        let epg_sources = resolve_epg_sources(input.epg_sources, mock_http_url);
+        let input = FixtureInputPlan { epg_sources: &epg_sources, ..*input };
         std::fs::write(
             &source_file,
-            render_sources(run_id, origin_address, channels, policy, fixture_stream, add_xtream_output, input),
+            render_sources(run_id, origin_address, channels, policy, fixture_stream, add_xtream_output, &input),
         )?;
         std::fs::write(&api_proxy_file, render_api_proxy(tuliprox_address, policy))?;
 
@@ -488,8 +495,9 @@ fn render_sources(
     let source_inputs = render_source_input_names(input);
     let failover_options =
         if input.failover_inputs.is_empty() { "" } else { "          failover_groups:\n            enabled: true\n" };
+    let target_managed_channels = render_target_managed_channels("        ", input.target_managed_channels);
     format!(
-        "inputs:\n{provider_config}sources:\n  - inputs:\n{source_inputs}    targets:\n      - name: testkit\n        output:\n          - type: m3u\n{extra_output}        options:\n          share_live_streams:\n            hls: {share_hls}\n            mpeg_ts: {share_mpeg_ts}\n{failover_options}# Origin markers for this fixture: {marker_comment}\n"
+        "inputs:\n{provider_config}sources:\n  - inputs:\n{source_inputs}    targets:\n      - name: testkit\n        output:\n          - type: m3u\n{extra_output}{target_managed_channels}        options:\n          share_live_streams:\n            hls: {share_hls}\n            mpeg_ts: {share_mpeg_ts}\n{failover_options}# Origin markers for this fixture: {marker_comment}\n"
     )
 }
 
@@ -515,7 +523,7 @@ fn render_provider_input(
     if !input.failover_inputs.is_empty() {
         return render_failover_inputs(run_id, origin_address, input);
     }
-    render_provider_pool(run_id, origin_address, policy, input.managed_channels)
+    render_provider_pool(run_id, origin_address, policy, input.managed_channels, input.epg_sources)
 }
 
 /// The `managed_channels` list of one input, indented for that input's block.
@@ -530,6 +538,43 @@ fn render_managed_channels(indent: &str, channels: &[String]) -> String {
     rendered
 }
 
+/// The `managed_channels` list of the target. A target binding is a mapping with a
+/// `plugin` key; the stage keeps its default.
+fn render_target_managed_channels(indent: &str, channels: &[String]) -> String {
+    if channels.is_empty() {
+        return String::new();
+    }
+    let mut rendered = format!("{indent}managed_channels:\n");
+    for channel in channels {
+        let _ = writeln!(rendered, "{indent}  - plugin: {}", yaml_string(channel));
+    }
+    rendered
+}
+
+/// The `epg.sources` list of one input, indented for that input's block.
+fn render_epg_sources(indent: &str, urls: &[String]) -> String {
+    if urls.is_empty() {
+        return String::new();
+    }
+    let mut rendered = format!("{indent}epg:\n{indent}  sources:\n");
+    for url in urls {
+        let _ = writeln!(rendered, "{indent}    - url: {}", yaml_string(url));
+    }
+    rendered
+}
+
+/// Guide URLs with `{mock_http_url}` replaced by the mock server address. Without a mock
+/// server the placeholder stays, like in plugin settings.
+fn resolve_epg_sources(sources: &[String], mock_http_url: Option<&str>) -> Vec<String> {
+    sources
+        .iter()
+        .map(|source| match mock_http_url {
+            Some(url) => source.replace("{mock_http_url}", url),
+            None => source.clone(),
+        })
+        .collect()
+}
+
 /// The fixture input for the emulated Stalker portal.
 ///
 /// The portal URL keeps the `/stalker_portal/c/` web-UI path a real Ministra install uses;
@@ -538,8 +583,9 @@ fn render_managed_channels(indent: &str, channels: &[String]) -> String {
 fn render_stalker_input(origin_address: SocketAddr, input: &FixtureInputPlan<'_>) -> String {
     let stalker = input.stalker;
     format!(
-        "  - name: testkit-origin\n    type: stalker\n    url: 'http://{origin_address}/stalker_portal/c/'\n{}    stalker:\n      auth_mode: mac_only\n      mag_preset: {}\n      endpoint_preference: server_load\n      device:\n        mac_address: {}\n",
+        "  - name: testkit-origin\n    type: stalker\n    url: 'http://{origin_address}/stalker_portal/c/'\n{}{}    stalker:\n      auth_mode: mac_only\n      mag_preset: {}\n      endpoint_preference: server_load\n      device:\n        mac_address: {}\n",
         render_managed_channels("    ", input.managed_channels),
+        render_epg_sources("    ", input.epg_sources),
         yaml_string(&stalker.mag_preset),
         yaml_string(&stalker.mac_address)
     )
@@ -552,9 +598,10 @@ fn render_failover_inputs(run_id: &str, origin_address: SocketAddr, input: &Fixt
         let group_title_param = if idx == 0 { "&group_title=General" } else { "" };
         let _ = writeln!(
             rendered,
-            "  - name: {}\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={name}&failover_member=true{group_title_param}\n{}",
+            "  - name: {}\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={name}&failover_member=true{group_title_param}\n{}{}",
             yaml_string(name),
-            render_managed_channels("    ", input.managed_channels)
+            render_managed_channels("    ", input.managed_channels),
+            render_epg_sources("    ", input.epg_sources)
         );
         rendered
     })
@@ -565,14 +612,16 @@ fn render_provider_pool(
     origin_address: SocketAddr,
     policy: Option<&PolicyContract>,
     managed_channels: &[String],
+    epg_sources: &[String],
 ) -> String {
     let accounts = policy.map(|contract| contract.provider_pool.as_slice()).unwrap_or_default();
     if let Some((root, aliases)) = accounts.split_first() {
         let mut rendered = format!(
-            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={}\n    max_connections: {}\n{}",
+            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={}\n    max_connections: {}\n{}{}",
             root.name,
             root.max_connections,
-            render_managed_channels("    ", managed_channels)
+            render_managed_channels("    ", managed_channels),
+            render_epg_sources("    ", epg_sources)
         );
         if let Some(priority) = root.priority {
             let _ = writeln!(rendered, "    priority: {priority}");
@@ -598,8 +647,9 @@ fn render_provider_pool(
             .and_then(|contract| contract.provider_max_connections)
             .map_or_else(String::new, |limit| format!("    max_connections: {limit}\n"));
         format!(
-            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}\n{provider_limit}{}",
-            render_managed_channels("    ", managed_channels)
+            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}\n{provider_limit}{}{}",
+            render_managed_channels("    ", managed_channels),
+            render_epg_sources("    ", epg_sources)
         )
     }
 }
@@ -754,6 +804,7 @@ fn mock_token_value(token: &str, now: i64) -> Result<String, TestkitError> {
         "now_plus_hours" => Ok(rfc3339_utc(now.saturating_add(offset.saturating_mul(3600)))),
         "now_date" => Ok(date_utc(now)),
         "now_date_plus_days" => Ok(date_utc(now.saturating_add(offset.saturating_mul(86_400)))),
+        "now_xmltv_plus_hours" => Ok(xmltv_utc(now.saturating_add(offset.saturating_mul(3600)))),
         other => Err(TestkitError::Configuration(format!("unknown mock_http token '{{{{{other}}}}}'"))),
     }
 }
@@ -768,6 +819,13 @@ fn rfc3339_utc(unix: i64) -> String {
 /// `20261129`, the ESPN scoreboard `dates` key.
 fn date_utc(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0).map(|instant| instant.format("%Y%m%d").to_string()).unwrap_or_default()
+}
+
+/// `20261129200000 +0000`, the XMLTV programme time form.
+fn xmltv_utc(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|instant| instant.format("%Y%m%d%H%M%S +0000").to_string())
+        .unwrap_or_default()
 }
 
 async fn mock_http_response(State(routes): State<Arc<HashMap<String, Vec<u8>>>>, uri: Uri) -> Response {
@@ -1219,6 +1277,8 @@ mod tests {
                 failover_inputs: &[],
                 failover_runtime: None,
                 managed_channels: &[],
+                target_managed_channels: &[],
+                epg_sources: &[],
                 radio: None,
                 tv: None,
             },
@@ -1265,6 +1325,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            target_managed_channels: &[],
+            epg_sources: &[],
             radio: None,
             tv: None,
         }
@@ -1285,6 +1347,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            target_managed_channels: &[],
+            epg_sources: &[],
             radio: None,
             tv: None,
         };
@@ -1328,6 +1392,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &references,
+            target_managed_channels: &[],
+            epg_sources: &[],
             radio: None,
             tv: None,
         };
@@ -1341,6 +1407,70 @@ mod tests {
             &plan,
         );
         assert!(source.contains("    managed_channels:\n      - 'plugin:matchday'\n"), "{source}");
+    }
+
+    #[test]
+    fn target_managed_references_render_on_the_target() {
+        let references = vec!["plugin:matchday".to_owned()];
+        let plan = FixtureInputPlan {
+            input_type: crate::config::FixtureInputType::M3u,
+            stalker: &crate::config::FixtureStalker::default(),
+            failover_inputs: &[],
+            failover_runtime: None,
+            managed_channels: &[],
+            target_managed_channels: &references,
+            epg_sources: &[],
+            radio: None,
+            tv: None,
+        };
+        let source = render_sources(
+            "run",
+            "127.0.0.1:9910".parse().unwrap(),
+            &HashMap::new(),
+            None,
+            &crate::config::FixtureStreamOptions::default(),
+            false,
+            &plan,
+        );
+        assert!(source.contains("        managed_channels:\n          - plugin: 'plugin:matchday'\n"), "{source}");
+        assert!(!source.contains("\n    managed_channels:"), "no input binding: {source}");
+    }
+
+    #[test]
+    fn guide_sources_render_on_the_generated_input() {
+        let guides = vec!["http://127.0.0.1:9911/guide.xmltv".to_owned()];
+        let plan = FixtureInputPlan {
+            input_type: crate::config::FixtureInputType::M3u,
+            stalker: &crate::config::FixtureStalker::default(),
+            failover_inputs: &[],
+            failover_runtime: None,
+            managed_channels: &[],
+            target_managed_channels: &[],
+            epg_sources: &guides,
+            radio: None,
+            tv: None,
+        };
+        let source = render_sources(
+            "run",
+            "127.0.0.1:9910".parse().unwrap(),
+            &HashMap::new(),
+            None,
+            &crate::config::FixtureStreamOptions::default(),
+            false,
+            &plan,
+        );
+        assert!(
+            source.contains("    epg:\n      sources:\n        - url: 'http://127.0.0.1:9911/guide.xmltv'\n"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn guide_sources_resolve_the_mock_url_placeholder() {
+        let resolved = resolve_epg_sources(&["{mock_http_url}/guide.xmltv".to_owned()], Some("http://127.0.0.1:9911"));
+        assert_eq!(resolved, ["http://127.0.0.1:9911/guide.xmltv"]);
+        let kept = resolve_epg_sources(&["{mock_http_url}/guide.xmltv".to_owned()], None);
+        assert_eq!(kept, ["{mock_http_url}/guide.xmltv"]);
     }
 
     #[test]
@@ -1377,11 +1507,12 @@ mod tests {
 
     #[test]
     fn mock_bodies_render_their_tokens_from_the_scenario_clock() {
-        let body = r#"{"date":"{{now_plus_hours:8}}","day":"{{now_date}}","later":"{{now_date_plus_days:2}}"}"#;
+        let body = r#"{"date":"{{now_plus_hours:8}}","day":"{{now_date}}","later":"{{now_date_plus_days:2}}","xmltv":"{{now_xmltv_plus_hours:8}}"}"#;
         let rendered = render_mock_template(body, Some(1_795_953_600)).expect("the tokens render");
         assert!(rendered.contains(r#""date":"2026-11-29T20:00:00Z""#), "{rendered}");
         assert!(rendered.contains(r#""day":"20261129""#), "{rendered}");
         assert!(rendered.contains(r#""later":"20261201""#), "{rendered}");
+        assert!(rendered.contains(r#""xmltv":"20261129200000 +0000""#), "{rendered}");
     }
 
     #[test]
@@ -1490,6 +1621,8 @@ mod tests {
                 same_source_retries: Some(1),
             }),
             managed_channels: &[],
+            target_managed_channels: &[],
+            epg_sources: &[],
             radio: None,
             tv: None,
         };
@@ -1561,6 +1694,8 @@ mod tests {
             failover_inputs: &names,
             failover_runtime: None,
             managed_channels: &[],
+            target_managed_channels: &[],
+            epg_sources: &[],
             radio: None,
             tv: None,
         };

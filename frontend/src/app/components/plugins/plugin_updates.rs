@@ -6,7 +6,8 @@
 //! existing upload review; nothing here approves a package by itself.
 use crate::{
     app::components::{
-        input::Input, Card, Chip, DropDownOption, DropDownSelection, LoadingIndicator, Select, TextButton, ToggleSwitch,
+        input::Input, Card, Chip, CollapsePanel, DropDownOption, DropDownSelection, LoadingIndicator, Select,
+        TextButton, ToggleSwitch,
     },
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
@@ -547,7 +548,7 @@ pub fn PluginBootReport() -> Html {
     }
 }
 
-/// The updates panel above the plugin list: the global settings and the boot report.
+/// The updates panel above the plugin list: the global settings and the boot report, closed until needed.
 #[derive(Properties, PartialEq)]
 pub struct PluginUpdatePanelProps {
     pub can_write: bool,
@@ -558,9 +559,10 @@ pub fn PluginUpdatePanel(props: &PluginUpdatePanelProps) -> Html {
     let translate = use_translation();
     html! {
         <Card class="tp__plugins__update-panel">
-            <h3>{ translate.t("LABEL.PLUGIN_UPDATES") }</h3>
-            <PluginUpdateSettings can_write={props.can_write} />
-            <PluginBootReport />
+            <CollapsePanel expanded={false} title={translate.t("LABEL.PLUGIN_UPDATES")}>
+                <PluginUpdateSettings can_write={props.can_write} />
+                <PluginBootReport />
+            </CollapsePanel>
         </Card>
     }
 }

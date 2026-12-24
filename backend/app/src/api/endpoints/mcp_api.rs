@@ -719,6 +719,10 @@ async fn call_tool_in(
         let bytes = read_capped(response.into_body(), max_bytes).await;
         let raw_text = body_to_text(&bytes, max_bytes);
         redact_split_stream_json(&raw_text)
+    } else if matches!(tool.name(), "list_mapping_files" | "list_template_files") && status.is_success() {
+        // All texts together can exceed the limit; leave them out instead of cutting the JSON.
+        let bytes = read_capped(response.into_body(), REDACT_BODY_LIMIT.max(max_bytes)).await;
+        config_file_list_text(&bytes, max_bytes)
     } else if !tool.redact_secrets() {
         let bytes = read_capped(response.into_body(), max_bytes).await;
         body_to_text(&bytes, max_bytes)
@@ -908,6 +912,39 @@ async fn read_capped(mut body: Body, max: usize) -> Vec<u8> {
         }
     }
     collected
+}
+
+/// The answer of a config file list within `max_bytes`. A list whose texts
+/// do not fit keeps name, hash and ids without the texts, and says so in
+/// `texts_omitted` and `note`; one file is then read alone by its name.
+fn config_file_list_text(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.len() <= max_bytes {
+        return body_to_text(bytes, max_bytes);
+    }
+    let Ok(Value::Array(files)) = serde_json::from_slice(bytes) else {
+        return body_to_text(bytes, max_bytes);
+    };
+    let files: Vec<Value> = files
+        .into_iter()
+        .map(|mut file| {
+            if let Some(fields) = file.as_object_mut() {
+                fields.remove("text");
+            }
+            file
+        })
+        .collect();
+    let note = if files.len() == 1 {
+        "The text of this file does not fit the response limit; raise mcp.max_response_bytes or read it over the REST API."
+    } else {
+        "The file texts do not fit the response limit and were left out; read one file with the name argument."
+    };
+    let answer = json!({ "files": files, "texts_omitted": true, "note": note });
+    let text = serde_json::to_string(&answer).unwrap_or_default();
+    if text.len() <= max_bytes {
+        text
+    } else {
+        body_to_text(text.as_bytes(), max_bytes)
+    }
 }
 
 fn body_to_text(bytes: &[u8], max: usize) -> String {
@@ -4014,5 +4051,82 @@ mod tests {
             post(&router, &call("change_mapping_files", change), &[("authorization", write_only.as_str())]).await;
         assert!(tool_text(&reply).starts_with("HTTP 403"), "{}", tool_text(&reply));
         assert!(!mapping_dir.join("c.yml").exists(), "a change needs the read permission too");
+    }
+
+    #[tokio::test]
+    async fn listing_config_files_leaves_out_texts_that_do_not_fit_and_reads_one_by_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mapping_dir = root.join("mappings.d");
+        let template_dir = root.join("templates.d");
+        let storage_dir = root.join("storage");
+        std::fs::create_dir_all(&mapping_dir).unwrap();
+        std::fs::create_dir_all(&template_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::write(root.join("source.yml"), "inputs: []\nsources: []\n").unwrap();
+        let pad = "# pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad\n";
+        let a_map = format!("mappings:\n  mapping:\n    - id: sports\n{pad}{pad}{pad}{pad}{pad}{pad}{pad}");
+        let b_map = format!("mappings:\n  mapping:\n    - id: news\n{pad}{pad}{pad}{pad}{pad}{pad}{pad}");
+        let a_tpl = format!("templates:\n  - name: KEEP\n    value: 'Sports'\n{pad}{pad}{pad}{pad}{pad}{pad}{pad}");
+        let b_tpl = format!("templates:\n  - name: OTHER\n    value: 'Other'\n{pad}{pad}{pad}{pad}{pad}{pad}{pad}");
+        std::fs::write(mapping_dir.join("a.yml"), &a_map).unwrap();
+        std::fs::write(mapping_dir.join("b.yml"), &b_map).unwrap();
+        std::fs::write(template_dir.join("a.yml"), &a_tpl).unwrap();
+        std::fs::write(template_dir.join("b.yml"), &b_tpl).unwrap();
+
+        let mut mcp = enabled(false);
+        mcp.max_response_bytes = 1024;
+        let mut config = config_with_mcp(true, mcp);
+        config.storage_dir = storage_dir.to_string_lossy().into_owned();
+        config.mapping_path = Some(mapping_dir.to_string_lossy().into_owned());
+        config.template_path = Some(template_dir.to_string_lossy().into_owned());
+        let writer = bearer(&token(&config, Permission::ConfigRead));
+        let app_state = create_test_app_state(config);
+        let mut paths = (**app_state.app_config.paths.load()).clone();
+        paths.config_path = root.to_string_lossy().into_owned();
+        paths.sources_file_path = root.join("source.yml").to_string_lossy().into_owned();
+        paths.mapping_file_path = Some(mapping_dir.to_string_lossy().into_owned());
+        paths.template_file_path = Some(template_dir.to_string_lossy().into_owned());
+        app_state.app_config.paths.store(Arc::new(paths));
+        let v1 = v1_api_register(true, &app_state, "");
+        let router = mcp_api_register_if_enabled::<()>(&v1, &app_state, true, "").unwrap().with_state(());
+        let headers = [("authorization", writer.as_str())];
+
+        for name in ["list_mapping_files", "list_template_files"] {
+            let (_, reply) = post(&router, &call(name, json!({})), &headers).await;
+            assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+            let text = tool_text(&reply);
+            assert!(text.len() <= 1024, "{name} answer over the limit: {} bytes", text.len());
+            let listed: Value = serde_json::from_str(text).expect("trimmed list stays JSON");
+            assert_eq!(listed["texts_omitted"], true, "{name}: {listed}");
+            let note = listed["note"].as_str().expect("the answer says that texts are left out");
+            assert!(note.contains("name"), "{name} note: {note}");
+            let files = listed["files"].as_array().expect("files list");
+            assert_eq!(files.len(), 2, "{name}");
+            assert_eq!(files[0]["name"], "a.yml", "{name}");
+            assert_eq!(files[1]["name"], "b.yml", "{name}");
+            assert!(files.iter().all(|file| file.get("text").is_none()), "{name} leaves texts out");
+            assert!(files.iter().all(|file| file["hash"].is_string()), "{name} keeps hashes");
+        }
+
+        let (_, reply) = post(&router, &call("list_mapping_files", json!({ "name": "b.yml" })), &headers).await;
+        assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+        let one: Value = serde_json::from_str(tool_text(&reply)).expect("single file JSON");
+        let files = one.as_array().expect("single file list");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "b.yml");
+        assert_eq!(files[0]["text"], b_map);
+
+        std::fs::write(
+            mapping_dir.join("b.yml"),
+            b_map.repeat(3).replace("mappings:\n  mapping:\n    - id: news\n", ""),
+        )
+        .unwrap();
+        let (_, reply) = post(&router, &call("list_mapping_files", json!({ "name": "b.yml" })), &headers).await;
+        let text = tool_text(&reply);
+        assert!(text.contains("mcp.max_response_bytes"), "a file over the limit names a way out: {text}");
+
+        let (_, reply) = post(&router, &call("list_mapping_files", json!({ "name": "nope.yml" })), &headers).await;
+        assert_eq!(reply["result"]["isError"], true, "an unknown name is an error: {}", tool_text(&reply));
     }
 }

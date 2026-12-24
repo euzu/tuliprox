@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "Yayın adları üzerinde düzenli ifadeler; bir yayının taranması için birine uyması gerekir. Boşsa tüm yayınlar kalır.",
   "settings.sources.items.exclude.title": "Hariç tut",
   "settings.sources.items.exclude.description": "Yayın adları üzerinde düzenli ifadeler; eşleşen yayın atlanır.",
+  "settings.sources.items.linear.title": "Normal kanallar",
+  "settings.sources.items.linear.description": "ESPN 2 gibi normal kanalların adları üzerinde düzenli ifadeler; maçlar bu kanalların rehber başlıklarında aranır. Kanalın sağlayıcıdan gelen bir rehber kimliği olmalıdır.",
   "settings.sources.items.leagues.title": "Ligler",
   "settings.sources.items.leagues.description": "Bu kaynağın eşleştiği ligler; boşsa genel lig listesi kullanılır.",
   "settings.sources.items.teams.title": "Takım deseni",

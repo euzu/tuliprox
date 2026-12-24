@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "تعبيرات نمطية على أسماء البثوث؛ يجب أن يطابق البث أحدها ليُفحص. فارغ يبقي كل البثوث.",
   "settings.sources.items.exclude.title": "استبعاد",
   "settings.sources.items.exclude.description": "تعبيرات نمطية على أسماء البثوث؛ يُتخطى البث المطابق.",
+  "settings.sources.items.linear.title": "القنوات العادية",
+  "settings.sources.items.linear.description": "تعبيرات نمطية على أسماء القنوات العادية مثل ESPN 2؛ يُبحث عن المباريات في عناوين دليلها. تحتاج القناة إلى معرّف دليل من المزوّد.",
   "settings.sources.items.leagues.title": "الدوريات",
   "settings.sources.items.leagues.description": "الدوريات التي يطابقها هذا المصدر؛ فارغ يستخدم قائمة الدوريات العامة.",
   "settings.sources.items.teams.title": "نمط الفرق",

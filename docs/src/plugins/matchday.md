@@ -68,9 +68,9 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 
 ## Requirements
 
-- tuliprox **3.3.214 or newer**. The manifest sets `min_tuliprox_version: 3.3.214`; an older host marks the plugin
-  invalid with ``it needs tuliprox 3.3.214 or newer, this is <version>``.
-- The host contract `managed-channel-hooks-v1-1`, the host import `host-v1-2` and plugin SDK 1.1.0.
+- tuliprox **3.4.25 or newer**. The manifest sets `min_tuliprox_version: 3.4.25`; an older host marks the plugin
+  invalid with ``it needs tuliprox 3.4.25 or newer, this is <version>``.
+- The host contract `managed-channel-hooks-v1-1`, the host imports `host-v1-2` and `host-v1-4`, and plugin SDK 1.1.0.
 - Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url`), the
   OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key), the Jolpica-F1 API
   (`https://api.jolpi.ca/ergast/f1`, or `jolpica_base_url`, no API key) and the TheSportsDB API
@@ -181,6 +181,30 @@ plugins:
 The settings above produce numbered channels in groups such as `Football | NFL`, created 60 minutes before kickoff
 and kept 60 minutes past the estimated end. `groups` holds regular expressions over provider group names; an empty
 list scans every group of the input. `include` and `exclude` narrow the scan by stream name.
+
+#### Games on normal channels
+
+A channel such as `ESPN 2` never names a game, but its guide does. List such channels under `linear`, and the game's
+event channel gets them as one more stream:
+
+```yaml
+sources:
+  - input: provider_a
+    groups: ["^US Sports Events"]
+    linear: ["^ESPN", "^FOX Sports 1$", "^TNT$"]
+```
+
+- Matchday compares the title and the subtitle of the programmes with the cached games by the same rules as stream names:
+  a game needs its teams, a race or a fight night its event name. The programme must begin between 60 minutes before and
+  30 minutes after the start.
+- Repeats are left out: programmes marked as previously shown, and titles with words such as "replay" or "highlights".
+- `groups`, `include` and `exclude` do not apply to `linear` channels. The channel needs a guide id from the
+  provider; without one it is treated like any other stream.
+- The titles come from the guide that the previous update stored for the target, so a new guide counts one update later.
+- It works for bindings on a target. An input has no stored guide.
+- Streams that name the game come first, unless an `ordering` rule says otherwise. With `fallback_streams: best_only` a
+  normal channel is therefore used only when no other stream shows the game. While a game is live, the stream it began
+  with stays first; set `ordering.pin_top_stream_while_live: false` when a better stream should take over at once.
 
 ### 3. Team mode
 
@@ -299,6 +323,7 @@ configuration never aborts the instance.
 | `groups` | `[]` | Regular expressions over provider group names. Empty scans every group of the input. |
 | `include` | `[]` | Regular expressions over stream names; a stream must match one. Empty keeps every stream. |
 | `exclude` | `[]` | Regular expressions over stream names; a matching stream is skipped. |
+| `linear` | `[]` | Regular expressions over the names of normal channels whose guide titles are searched for games. |
 | `leagues` | `[]` | Leagues this source matches against; empty uses the global `leagues`. |
 | `teams` | `""` | Regex extracting the two sides, with named groups `team1` and `team2`. |
 | `date`, `month`, `day`, `time`, `league`, `fighters`, `event_name` | `""` | Custom extraction regexes for stream names the built-in patterns do not cover. |
@@ -653,6 +678,12 @@ plan stays inside the host limits.
 
 ## Troubleshooting
 
+### A game on a `linear` channel is not found
+
+These channels have no row in the match report, because their names are not matched. Check that the channel has a guide id
+in the input, that the guide of the target shows the game with both teams in the title or subtitle, and that a second
+update ran after the guide was loaded. The debug log of the plugin names every game it finds this way.
+
 ### A stream does not become a channel
 
 Open **Match report** (or call `get-match-report`) and read the stream's category and reason. Channels rejected by the
@@ -719,8 +750,8 @@ is open`, `off-season` or `the game has no matched stream`).
 
 ### The plugin is invalid or never loads
 
-An older host reports ``it needs tuliprox 3.3.214 or newer``. A host without `managed-channel-hooks-v1-1` or
-`host-v1-2` cannot load the component at all. Approving without all four capabilities leaves the plugin unable to run
+An older host reports ``it needs tuliprox 3.4.25 or newer``. A host without `managed-channel-hooks-v1-1` or
+`host-v1-4` cannot load the component at all. Approving without all four capabilities leaves the plugin unable to run
 its task or its network calls.
 
 ### A provider is unreachable

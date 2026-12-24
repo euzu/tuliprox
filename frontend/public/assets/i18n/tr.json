@@ -1361,6 +1361,7 @@
       "FILLER_SLATE": "Oynatılacak bir şey olmadığında gösterilen görüntü."
     },
     "METADATA_QUEUE": {
+      "INPUT": "Yalnızca seçilen girişin kayıtlarını gösterir.",
       "TMDB_ONLY": "Yalnızca TMDB sorgusu bekleyen kayıtları gösterir.",
       "TYPE": "Gösterilecek kayıt türü."
     }
@@ -3521,6 +3522,7 @@
     "METADATA_QUEUE_PAUSED": "Duraklatıldı",
     "METADATA_QUEUE_RUNNING": "Çalışıyor",
     "METADATA_QUEUE_PAUSE_NOTE": "Duraklatmalar çalışma zamanı durumudur ve yeniden başlatmada biter. Kuyruğa ekleme sürer.",
+    "METADATA_QUEUE_ALL_INPUTS": "Tüm girişler",
     "METADATA_QUEUE_ALL_TYPES": "Tüm türler",
     "METADATA_QUEUE_TMDB_ONLY": "Yalnızca TMDB",
     "METADATA_QUEUE_IGNORE": "Yoksay",

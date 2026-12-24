@@ -22,8 +22,8 @@ use crate::{
     },
     model::{Config, ConfigTarget},
     repository::{
-        epg_query_channels_by_storage_key, iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist,
-        BPlusTreeQuery, LockedReceiverStream,
+        epg_query_channels_by_storage_key, epg_query_channels_ignoring_case, iter_raw_m3u_target_playlist,
+        iter_raw_xtream_target_playlist, BPlusTreeQuery, LockedReceiverStream,
     },
     utils::{canonicalize_untrusted_epg_id, with_folded_epg_id, EpgIdOutputCase, FileLockManager},
 };
@@ -597,14 +597,32 @@ pub(in crate::api::endpoints) async fn query_channel_epg_programmes(
     };
     let storage_key = canonicalize_untrusted_epg_id(channel_id, target.epg_id_case());
     let found =
-        epg_query_channels_by_storage_key(&app_state.app_config.file_locks, &epg_path, vec![Arc::clone(&storage_key)])
-            .await?;
-    let Some((_, Some(channel))) = found.into_iter().next() else {
+        epg_query_channels_by_storage_key(&app_state.app_config.file_locks, &epg_path, vec![storage_key]).await?;
+    let channel = found.into_iter().next().and_then(|(_, channel)| channel);
+    Ok(channel.map(|channel| into_window(channel, from, to)))
+}
+
+fn into_window(channel: EpgChannel, from: i64, to: i64) -> Vec<shared::model::EpgProgramme> {
+    channel.programmes.into_iter().filter(|p| p.stop > from && p.start < to).collect()
+}
+
+/// The programmes of several channels in `[from, to)`, in the order of `channel_ids`; a channel without a guide has
+/// none. `None` when the target has no EPG database.
+pub(in crate::api) async fn query_channels_epg_programmes(
+    app_state: &Arc<AppState>,
+    target: &ConfigTarget,
+    channel_ids: &[String],
+    from: i64,
+    to: i64,
+) -> Result<Option<Vec<Vec<shared::model::EpgProgramme>>>, TuliproxError> {
+    let config = app_state.app_config.config.load();
+    let Ok(EpgDb::Available(_, epg_path)) = resolve_epg_db(&config, target, None) else {
         return Ok(None);
     };
-    let programmes: Vec<shared::model::EpgProgramme> =
-        channel.programmes.into_iter().filter(|p| p.stop > from && p.start < to).collect();
-    Ok(Some(programmes))
+    let keys = channel_ids.iter().map(|id| canonicalize_untrusted_epg_id(id, target.epg_id_case())).collect();
+    let found = epg_query_channels_ignoring_case(&app_state.app_config.file_locks, &epg_path, keys).await?;
+    let rows = found.into_iter().map(|channel| channel.map_or_else(Vec::new, |c| into_window(c, from, to)));
+    Ok(Some(rows.collect()))
 }
 
 /// `[from, to)` as unix seconds; `from` defaults to `now` and `to` to 24 hours after `from`.

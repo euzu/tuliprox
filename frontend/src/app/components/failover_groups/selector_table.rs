@@ -420,7 +420,7 @@ pub fn SelectorTable(props: &SelectorTableProps) -> Html {
             <div class="tp__failover-groups__rules-header">
                 <h4>{ translate.t(heading_key) }</h4>
                 if props.manual && !props.read_only {
-                    <TextButton name="add_rule" icon="Add" class="tertiary"
+                    <TextButton name="add_rule" icon="Add"
                         title={translate.t("LABEL.FAILOVER_GROUPS_ADD_RULE")} onclick={on_add}/>
                 }
             </div>

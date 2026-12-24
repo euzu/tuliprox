@@ -471,6 +471,9 @@ pub struct SourceSettings {
     pub include: RegexList,
     /// Stream names to drop.
     pub exclude: RegexList,
+    /// Linear channels: their guide titles are matched instead of their names.
+    /// Empty turns this off.
+    pub linear: RegexList,
     /// The leagues this source matches against; empty uses the global list.
     pub leagues: Vec<String>,
     /// Per-source extraction patterns for the classifier.
@@ -481,6 +484,10 @@ impl SourceSettings {
     /// Whether `group` is one the source scans.
     #[must_use]
     pub fn allows_group(&self, group: &str) -> bool { self.groups.is_empty() || self.groups.matches(group) }
+
+    /// Whether the stream is a linear channel, matched by its guide.
+    #[must_use]
+    pub fn is_linear(&self, name: &str) -> bool { self.linear.matches(name) }
 
     /// Whether a stream name passes the include/exclude filters.
     #[must_use]
@@ -532,6 +539,7 @@ pub fn parse_sources(value: &Value) -> Vec<SourceSettings> {
             groups: RegexList::parse(section.strings("groups"), &format!("{}.groups", section.name)),
             include: RegexList::parse(section.strings("include"), &format!("{}.include", section.name)),
             exclude: RegexList::parse(section.strings("exclude"), &format!("{}.exclude", section.name)),
+            linear: RegexList::parse(section.strings("linear"), &format!("{}.linear", section.name)),
             leagues: normalize_codes(&section.strings("leagues")),
             custom_regex: parse_custom_regex(&section),
         });

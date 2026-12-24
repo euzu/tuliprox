@@ -1475,3 +1475,65 @@ fn a_terms_change_reclassifies_streams_on_the_next_pass() {
     let result = reconcile(&with_terms, &request("Main TV")).expect("the second reconcile succeeds");
     assert_eq!(result.channels.len(), 2, "the configured terms split the game");
 }
+
+#[test]
+fn a_linear_channel_joins_the_event_its_guide_shows() {
+    mock::reset();
+    mock::set_now(NOW);
+    let start = NOW + 1800;
+    seed_event(start);
+    let with_linear = settings(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "fallback_streams":"failover",
+            "sources":[{"input":"Provider A","groups":["^Sports$"],"linear":["^ESPN"]}],
+            "lifecycle":{"create":"before_event","pre_buffer_minutes":60,"delete":"after_event","post_buffer_minutes":60}
+        }"#,
+    );
+    let mut channels = two_streams();
+    let with_guide = |handle: u32, id: &str, name: &str, epg_id: Option<&str>| Channel {
+        epg_id: epg_id.map(str::to_string),
+        ..channel(handle, id, name, "USA", ItemType::Live)
+    };
+    channels.push(with_guide(2, "20", "ESPN 2", Some("espn2.us")));
+    channels.push(with_guide(3, "21", "ESPN 3", None));
+    channels.push(with_guide(4, "22", "CNN", Some("cnn.us")));
+    on_playlist_loaded(&with_linear, "Provider A", &channels).expect("the hook succeeds");
+
+    let keys: Vec<String> = inventory::load("Provider A")
+        .expect("the inventory reads")
+        .expect("the inventory exists")
+        .into_iter()
+        .map(|stream| stream.stream_key)
+        .collect();
+    assert_eq!(keys, ["10", "11", "20"], "a linear channel needs a guide id and a listed name");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    assert_eq!(report.streams.len(), 2, "the name of a linear channel is not matched");
+
+    // No guide yet: the event channel is built from the event streams alone.
+    let before = reconcile(&with_linear, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(before.channels.len(), 2, "one channel per stream");
+    assert!(!format!("{:?}", before.channels).contains("/20.ts"));
+
+    mock::add_guide_programme("Main TV", "espn2.us", start, start + 10_800, &format!("{AWAY} at {HOME}"));
+    let after = reconcile(&with_linear, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(after.channels.len(), 3, "the linear channel is one more stream of the event");
+    assert!(after.channels.iter().all(|channel| channel.failover_group == after.channels[0].failover_group));
+    assert!(format!("{:?}", after.channels).contains("https://provider.example/20.ts"));
+
+    // The user keeps the channel out, also while the game runs.
+    mock::set_now(start + 600);
+    let live = reconcile(&with_linear, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(live.channels.len(), 3);
+    crate::state::user::set_correction("Provider A", "20", Some("ignore")).expect("the correction is stored");
+    let ignored = reconcile(&with_linear, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(ignored.channels.len(), 2);
+    assert!(!format!("{:?}", ignored.channels).contains("/20.ts"));
+
+    // A pinned event counts without the guide.
+    crate::state::user::set_correction("Provider A", "20", Some("evt-1")).expect("the correction is stored");
+    let pinned = reconcile(&with_linear, &request("Other TV")).expect("the reconcile succeeds");
+    assert!(format!("{:?}", pinned.channels).contains("/20.ts"));
+}

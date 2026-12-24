@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "Регулярные выражения по названиям стримов; стрим должен совпасть с одним, чтобы его проверили. Пусто — сохраняются все стримы.",
   "settings.sources.items.exclude.title": "Исключить",
   "settings.sources.items.exclude.description": "Регулярные выражения по названиям стримов; совпавший стрим пропускается.",
+  "settings.sources.items.linear.title": "Обычные каналы",
+  "settings.sources.items.linear.description": "Регулярные выражения по названиям обычных каналов, например ESPN 2; матчи ищутся в заголовках их программы передач. Каналу нужен идентификатор программы от провайдера.",
   "settings.sources.items.leagues.title": "Лиги",
   "settings.sources.items.leagues.description": "Лиги, с которыми сопоставляет этот источник; пусто — используется глобальный список лиг.",
   "settings.sources.items.teams.title": "Шаблон команд",

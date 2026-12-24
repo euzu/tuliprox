@@ -59,7 +59,7 @@ mod analytics;
 mod channel_order;
 mod content;
 mod epg;
-pub(in crate::api::endpoints) mod epg_inspect;
+pub(in crate::api) mod epg_inspect;
 pub(in crate::api::endpoints) mod epg_status;
 mod error;
 mod filter_preview;

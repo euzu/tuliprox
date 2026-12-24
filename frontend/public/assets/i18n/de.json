@@ -1361,6 +1361,7 @@
       "FILLER_SLATE": "Bild, das erscheint, wenn es nichts zu spielen gibt."
     },
     "METADATA_QUEUE": {
+      "INPUT": "Zeigt nur Einträge des gewählten Inputs.",
       "TMDB_ONLY": "Zeigt nur Einträge, die auf eine TMDB-Abfrage warten.",
       "TYPE": "Art der angezeigten Einträge."
     }
@@ -3521,6 +3522,7 @@
     "METADATA_QUEUE_PAUSED": "Pausiert",
     "METADATA_QUEUE_RUNNING": "Läuft",
     "METADATA_QUEUE_PAUSE_NOTE": "Pausen sind Laufzeitzustand und enden mit einem Neustart. Das Einreihen läuft weiter.",
+    "METADATA_QUEUE_ALL_INPUTS": "Alle Inputs",
     "METADATA_QUEUE_ALL_TYPES": "Alle Typen",
     "METADATA_QUEUE_TMDB_ONLY": "Nur TMDB",
     "METADATA_QUEUE_IGNORE": "Ignorieren",

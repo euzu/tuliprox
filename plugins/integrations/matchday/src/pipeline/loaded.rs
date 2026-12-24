@@ -60,6 +60,9 @@ fn is_live(item_type: ItemType) -> bool {
 /// The comparison is exclusive: a step always gets its whole seconds.
 fn budget_spent(now: i64, started: i64, budget_secs: i64) -> bool { now.saturating_sub(started) > budget_secs }
 
+/// The host refuses a guide request with a longer channel id.
+const MAX_GUIDE_ID_LEN: usize = 256;
+
 /// The live channels of the configured groups in one batch, within the scan
 /// budget. The cheap checks run first: the item type, then the group regex, then
 /// the stream-name regex.
@@ -84,7 +87,11 @@ fn collect_inventory(
         if !is_live(channel.item_type) {
             continue;
         }
-        if !source.allows_group(&channel.group) || !source.allows_name(&channel.name) {
+        // A linear channel is listed by name, so the filters for event streams do
+        // not apply to it. Without a guide id there is nothing to match.
+        let epg_id = channel.epg_id.as_deref().map(str::trim).unwrap_or_default();
+        let linear = (1..=MAX_GUIDE_ID_LEN).contains(&epg_id.len()) && source.is_linear(&channel.name);
+        if !linear && (!source.allows_group(&channel.group) || !source.allows_name(&channel.name)) {
             continue;
         }
         let provider_stream_id = channel.input_stream_id.trim().to_string();
@@ -103,6 +110,7 @@ fn collect_inventory(
             url: channel.url.trim().to_string(),
             provider_stream_id,
             input: input.to_string(),
+            epg_id: if linear { epg_id.to_string() } else { String::new() },
             last_pass: pass,
         });
         if streams.len() >= MAX_INVENTORY_STREAMS {
@@ -518,9 +526,15 @@ pub fn on_playlist_loaded_batch_with_limits(
         passes::store(input, &state)?;
         return Ok(Vec::new());
     }
-    // The streams this pass's inventory holds, which decide the report prune.
-    let pass_keys: BTreeSet<String> =
-        merged.iter().filter(|stream| stream.last_pass == batch.pass).map(|stream| stream.stream_key.clone()).collect();
+    // The streams this pass's inventory holds, which decide the report prune. The
+    // names of linear channels are not matched, so they have no row.
+    let pass_keys: BTreeSet<String> = merged
+        .iter()
+        .filter(|stream| stream.last_pass == batch.pass && stream.epg_id.is_empty())
+        .map(|stream| stream.stream_key.clone())
+        .collect();
+    let named_streams: Vec<InventoryStream> =
+        batch_inventory.into_iter().filter(|stream| stream.epg_id.is_empty()).collect();
     let now = clock::now_unix();
     let run = BatchRun {
         generation: state.generation,
@@ -531,7 +545,7 @@ pub fn on_playlist_loaded_batch_with_limits(
         max_streams,
         budget_secs,
     };
-    let report = match_batch(settings, &source, input, &run, &batch_inventory, &pass_keys, now)?;
+    let report = match_batch(settings, &source, input, &run, &named_streams, &pass_keys, now)?;
     matches::store(&report)?;
     if complete {
         // Only a pass that completed all its calls and stored its report prunes:

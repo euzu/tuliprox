@@ -334,6 +334,40 @@ pub async fn epg_query_channels_by_storage_key(
     .await
 }
 
+/// The guides of `ids` in their order. An id without an exact match takes the first key that differs only in ASCII
+/// case: a provider id is written differently from the guide until a target adopts the spelling of the guide.
+pub async fn epg_query_channels_ignoring_case(
+    file_locks: &FileLockManager,
+    epg_path: &Path,
+    ids: Vec<Arc<str>>,
+) -> Result<Vec<Option<EpgChannel>>, TuliproxError> {
+    with_epg_storage_reader(file_locks, epg_path, move |reader| {
+        let mut rows = ids.iter().map(|id| query_epg_channel(reader, id)).collect::<Result<Vec<_>, _>>()?;
+        let mut spelled: HashMap<String, Option<Arc<str>>> = ids
+            .iter()
+            .zip(&rows)
+            .filter(|(_, row)| row.is_none())
+            .map(|(id, _)| (id.to_ascii_lowercase(), None))
+            .collect();
+        if spelled.is_empty() {
+            return Ok(rows);
+        }
+        let keys = reader.keys().collect::<Result<Vec<_>, _>>();
+        for key in keys.map_err(|err| cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err))? {
+            if let Some(found) = spelled.get_mut(&key.to_ascii_lowercase()) {
+                found.get_or_insert(key);
+            }
+        }
+        for (id, row) in ids.iter().zip(&mut rows).filter(|(_, row)| row.is_none()) {
+            if let Some(Some(key)) = spelled.get(&id.to_ascii_lowercase()) {
+                *row = query_epg_channel(reader, key)?;
+            }
+        }
+        Ok(rows)
+    })
+    .await
+}
+
 pub(crate) fn movie_guide_storage_keys(
     reader: &mut EpgReader,
     selection: GuideKeySelection,
@@ -449,6 +483,23 @@ mod tests {
         let rows: Vec<_> =
             results.iter().map(|(key, row)| (key.as_ref(), row.as_ref().map(|ch| ch.id.as_ref()))).collect();
         assert_eq!(rows, [("ch2", Some("ch2")), ("ch3", None), ("ch1", Some("ch1")), ("ch2", Some("ch2"))]);
+    }
+
+    #[tokio::test]
+    async fn a_guide_is_found_when_only_the_case_of_the_id_differs() {
+        let tmp = TempDir::new().expect("temp dir created");
+        let path = tmp.path().join("epg.db");
+        let mut tree = BPlusTree::<Arc<str>, EpgChannel>::new();
+        for id in ["cnn.us", "CNN.us", "espn2.us"] {
+            tree.insert(id.intern(), EpgChannel::new(id.intern()));
+        }
+        tree.store(&path).expect("store epg");
+
+        let ids = ["ESPN2.US", "cnn.us", "CNN.us", "CNN.US", "fox.us"].map(Internable::intern).to_vec();
+        let rows =
+            epg_query_channels_ignoring_case(&FileLockManager::new(), &path, ids).await.expect("the guide reads");
+        let found: Vec<_> = rows.iter().map(|row| row.as_ref().map(|channel| channel.id.as_ref())).collect();
+        assert_eq!(found, [Some("espn2.us"), Some("cnn.us"), Some("CNN.us"), Some("CNN.us"), None]);
     }
 
     #[tokio::test]

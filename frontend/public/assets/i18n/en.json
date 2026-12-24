@@ -1361,6 +1361,7 @@
       "FILLER_SLATE": "Picture shown when there is nothing to play."
     },
     "METADATA_QUEUE": {
+      "INPUT": "Shows only entries of the selected input.",
       "TMDB_ONLY": "Shows only entries that wait for a TMDB lookup.",
       "TYPE": "Kind of entry to show."
     }
@@ -3521,6 +3522,7 @@
     "METADATA_QUEUE_PAUSED": "Paused",
     "METADATA_QUEUE_RUNNING": "Running",
     "METADATA_QUEUE_PAUSE_NOTE": "Pauses are runtime state and end on restart. Enqueueing continues while paused.",
+    "METADATA_QUEUE_ALL_INPUTS": "All inputs",
     "METADATA_QUEUE_ALL_TYPES": "All types",
     "METADATA_QUEUE_TMDB_ONLY": "TMDB only",
     "METADATA_QUEUE_IGNORE": "Ignore",

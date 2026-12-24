@@ -1353,6 +1353,7 @@
       "FILLER_SLATE": "Изображение, которое показывается, когда воспроизводить нечего."
     },
     "METADATA_QUEUE": {
+      "INPUT": "Показывает только записи выбранного входа.",
       "TMDB_ONLY": "Показывает только записи, ожидающие запроса к TMDB.",
       "TYPE": "Вид отображаемых записей."
     }
@@ -3513,6 +3514,7 @@
     "METADATA_QUEUE_PAUSED": "На паузе",
     "METADATA_QUEUE_RUNNING": "Работает",
     "METADATA_QUEUE_PAUSE_NOTE": "Паузы являются состоянием выполнения и завершаются при перезапуске. Постановка в очередь продолжается.",
+    "METADATA_QUEUE_ALL_INPUTS": "Все входы",
     "METADATA_QUEUE_ALL_TYPES": "Все типы",
     "METADATA_QUEUE_TMDB_ONLY": "Только TMDB",
     "METADATA_QUEUE_IGNORE": "Игнорировать",

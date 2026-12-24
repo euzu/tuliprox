@@ -67,7 +67,7 @@ use tokio::{
     time::Instant,
 };
 use tuliprox_core::model::PluginsConfig;
-use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, host_v1_3};
+use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, host_v1_3, host_v1_4};
 use wasmtime::{
     component::{Component, HasSelf, Instance, InstancePre, Linker},
     Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap, UpdateDeadline,
@@ -746,6 +746,7 @@ fn linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
     host_v1_1::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
     host_v1_2::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
     host_v1_3::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
+    host_v1_4::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)?;
     Ok(linker)
 }
 

@@ -2736,6 +2736,8 @@ async fn run_controller(
                         .map_or(&[][..], |failover| failover.inputs.as_slice()),
                     failover_runtime: scenario.tuliprox.failover_groups.as_ref().and_then(|failover| failover.runtime),
                     managed_channels: &scenario.tuliprox.input_managed_channels,
+                    target_managed_channels: &scenario.tuliprox.target_managed_channels,
+                    epg_sources: &scenario.tuliprox.input_epg_sources,
                     radio: scenario.radio.as_ref(),
                     tv: scenario.tv.as_ref(),
                 },
@@ -4197,6 +4199,15 @@ async fn execute_scenario_steps<'a>(
     .await
 }
 
+/// The first occurrence mismatch in `body`, or `None` when every text appears exactly
+/// the requested number of times.
+fn occurrence_mismatch(body: &str, occurrences: &BTreeMap<String, usize>) -> Option<String> {
+    occurrences.iter().find_map(|(text, expected)| {
+        let actual = body.matches(text.as_str()).count();
+        (actual != *expected).then(|| format!("body contained '{text}' {actual} time(s), expected {expected}"))
+    })
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn execute_scenario_steps_with_probe<'a>(
     scenario: &'a Scenario,
@@ -4390,6 +4401,7 @@ async fn execute_scenario_steps_with_probe<'a>(
                 let needs_body = api_req.assert_body_contains.is_some()
                     || !api_req.assert_body_contains_all.is_empty()
                     || !api_req.assert_body_not_contains.is_empty()
+                    || !api_req.assert_body_occurrences.is_empty()
                     || path.contains("/split");
                 let expected_status = api_req.expect_status.unwrap_or(200);
                 let accepted = |status: u16| {
@@ -4462,6 +4474,10 @@ async fn execute_scenario_steps_with_probe<'a>(
                                 mismatch = format!("body unexpectedly contained '{forbidden}'");
                                 matches = false;
                             }
+                        }
+                        if let Some(found) = occurrence_mismatch(&text, &api_req.assert_body_occurrences) {
+                            mismatch = found;
+                            matches = false;
                         }
                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                             if let Some(url_str) = json.get("url").and_then(|v| v.as_str()) {
@@ -7530,6 +7546,8 @@ mod tests {
                 update_on_boot: true,
                 plugins: None,
                 input_managed_channels: Vec::new(),
+                target_managed_channels: Vec::new(),
+                input_epg_sources: Vec::new(),
             },
             origin: None,
             actors: vec![tuliprox_testkit::config::Actor {
@@ -7938,5 +7956,17 @@ mod tests {
         assert!(any_failed);
         assert_eq!(events, vec![("check", "assert_encoder_count_mismatch")]);
         assert!(elapsed >= Duration::from_secs(5), "the executor waits out the paused timeout: {elapsed:?}");
+    }
+
+    #[test]
+    fn occurrence_counts_match_exactly() {
+        let body = "a tvg-id=\"event\" b tvg-id=\"event\" c";
+        let two = BTreeMap::from([("tvg-id=\"event\"".to_owned(), 2)]);
+        assert_eq!(occurrence_mismatch(body, &two), None);
+        let one = BTreeMap::from([("tvg-id=\"event\"".to_owned(), 1)]);
+        let mismatch = occurrence_mismatch(body, &one).expect("one occurrence is a mismatch");
+        assert!(mismatch.contains("expected 1"), "{mismatch}");
+        let absent = BTreeMap::from([("tvg-id=\"other\"".to_owned(), 0)]);
+        assert_eq!(occurrence_mismatch(body, &absent), None);
     }
 }

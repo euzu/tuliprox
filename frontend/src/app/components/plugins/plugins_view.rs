@@ -1141,11 +1141,10 @@ pub fn PluginsView() -> Html {
                     if can_write {
                         <TextButton name="install" icon="Add" title={translate.t("LABEL.PLUGIN_INSTALL")}
                             disabled={*acting} onclick={on_open_upload} />
-                    }
-                    if can_write {
-                        <TextButton name="check-updates" icon="Refresh" title={translate.t("LABEL.PLUGIN_UPDATE_CHECK")}
+                        <TextButton name="check-updates" icon="UpdateChecked" title={translate.t("LABEL.PLUGIN_UPDATE_CHECK")}
                             disabled={*acting} onclick={on_check_updates} />
-                        <TextButton name="update-all" icon="Download" title={format!("{} ({eligible_count})", translate.t("LABEL.PLUGIN_UPDATE_ALL"))}
+                        <TextButton name="update-all" icon="Download" title={translate.t("LABEL.PLUGIN_UPDATE_ALL")}
+                            badge={(eligible_count > 0).then(|| eligible_count.to_string())}
                             disabled={*acting || eligible_count == 0} onclick={on_update_all} />
                     }
                     <TextButton name="refresh" icon="Refresh" title={translate.t("LABEL.REFRESH")}

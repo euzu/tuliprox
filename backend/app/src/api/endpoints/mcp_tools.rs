@@ -112,6 +112,9 @@ macro_rules! config_file_changes_schema {
 
 const NO_ARGUMENTS: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
+/// The one optional argument of the two config file list tools: read a single file by name.
+const CONFIG_FILE_LIST_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string","description":"Read only this one file, by the name an earlier list returned. Without a name, list all files."}},"additionalProperties":false}"#;
+
 pub(super) static MCP_TOOLS: &[McpTool] = &[
     McpTool {
         name: "get_status",
@@ -586,8 +589,8 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "list_mapping_files",
-        description: "List the mapping files behind mapping_path in load order, each with its raw text and `hash`. change_mapping_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file.",
-        input_schema: NO_ARGUMENTS,
+        description: "List the mapping files behind mapping_path in load order, each with its raw text and `hash`. change_mapping_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file. When the texts do not fit the response limit, the answer leaves them out (`texts_omitted` and a `note` say so) and keeps name, hash and mapping_ids; read one file with the `name` argument. A single file over the limit needs a higher `mcp.max_response_bytes` or the REST API.",
+        input_schema: CONFIG_FILE_LIST_SCHEMA,
         method: McpToolMethod::Get,
         path: "/config/mapping-files",
         kind: McpToolKind::Read,
@@ -612,8 +615,8 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "list_template_files",
-        description: "List the template files behind template_path in load order, each with its raw text and `hash`. change_template_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file.",
-        input_schema: NO_ARGUMENTS,
+        description: "List the template files behind template_path in load order, each with its raw text and `hash`. change_template_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file. When the texts do not fit the response limit, the answer leaves them out (`texts_omitted` and a `note` say so) and keeps name, hash and template_names; read one file with the `name` argument. A single file over the limit needs a higher `mcp.max_response_bytes` or the REST API.",
+        input_schema: CONFIG_FILE_LIST_SCHEMA,
         method: McpToolMethod::Get,
         path: "/config/template-files",
         kind: McpToolKind::Read,

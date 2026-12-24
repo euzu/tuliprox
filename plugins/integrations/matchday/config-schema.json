@@ -1212,6 +1212,15 @@
             },
             "default": []
           },
+          "linear": {
+            "type": "array",
+            "title": "settings.sources.items.linear.title",
+            "description": "settings.sources.items.linear.description",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
           "leagues": {
             "type": "array",
             "title": "settings.sources.items.leagues.title",

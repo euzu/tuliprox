@@ -20,6 +20,7 @@ the SDK offers is built on those imports. The component has no file system or so
 | `enqueue-job` | `enqueue-job(lane, args) -> result<string, string>` | In `host-v1-3`. Queues a job on the [job queue](../configuration/jobs.md); the capability depends on the lane. See [Queueing jobs](#queueing-jobs-host-v1-3) |
 | `job-status` | `job-status(lane, id) -> option<job-info>` | In `host-v1-3`. Only for jobs this plugin queued |
 | `cancel-job` | `cancel-job(lane, id) -> result<_, string>` | In `host-v1-3`. Only for jobs this plugin queued |
+| `guide-programmes` | `guide-programmes(target, channel-ids, start, end) -> result<list<guide-programme>, string>` | In `host-v1-4`. Needs capability `playlist_write` and hook `playlist.managed-channels`. See [Reading the stored guide](#reading-the-stored-guide-host-v1-4) |
 | `run-process` | `run-process(program, args, env, stdin, timeout-secs) -> result<process-output, string>` | Needs capability `process`. Starts a local program and waits. See [Running programs](./security.md#running-programs) |
 
 The `kv-error` cases are `quota-exceeded`, `key-too-large`, `value-too-large`, and `unavailable(string)`.
@@ -162,6 +163,32 @@ lane's history (`history_size`).
 of another plugin), `not-cancellable` (a library scan or a database download cannot stop midway, or another plugin, a user or a
 schedule waits on the job too because its identical request was folded into it),
 `finished`, `unavailable`.
+
+## Reading the stored guide (`host-v1-4`)
+
+A managed-channel plugin can read the programmes of a few channels from the guide that the last update
+stored for a target:
+
+```wit
+guide-programmes: func(target: string, channel-ids: list<string>, start: s64, end: s64)
+    -> result<list<guide-programme>, string>;
+```
+
+The answer holds the programmes that overlap `[start, end)` (Unix seconds), ordered by the position of the
+channel in `channel-ids` and then by start. `guide-programme.channel` is that position. A channel without a
+guide has no programmes in the answer, and a programme without a title is left out. During an update the
+guide is the one of the previous update.
+
+Limits: 200 channel ids of 256 bytes each and 14 days per call. The answer ends after 5000 programmes; a
+plugin that gets so many asks again from the channel the answer ended in. When a single channel fills the
+whole answer, it has to go on with the next channel, or use a shorter time range: the same request gives the
+same answer. The host waits at most 2 seconds. A channel id that differs from the guide only in upper and lower
+case is found as well.
+
+Errors: `forbidden`, `invalid-args:<reason>`, `unknown-target:<name>`, and `unavailable` (the target has no
+stored guide, it could not be read, or CLI mode).
+
+The SDK wraps it as `guide::programmes(target, &channel_ids, start, end)`.
 
 The host logs every queued job at info level with the plugin id, lane and job id.
 

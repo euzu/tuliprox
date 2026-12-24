@@ -644,7 +644,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
     };
 
     let can_edit = !read_only;
-    let apply_class = if status == SaveStatus::ApplyPending { "primary" } else { "tertiary" };
+    let apply_class = if status == SaveStatus::ApplyPending { "primary" } else { "" };
     let sent_group_name =
         selected_dto.as_ref().map(|dto| dto.name.clone()).or_else(|| selected_row.as_ref().map(|row| row.name.clone()));
 
@@ -766,13 +766,13 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
             </div>
             <div class="tp__failover-groups__toolbar">
                 if can_edit {
-                    <TextButton name="new_group" icon="Add" class="tertiary" title={translate.t("LABEL.FAILOVER_GROUPS_NEW_GROUP")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_NEW_GROUP"))}
+                    <TextButton name="new_group" icon="Add" title={translate.t("LABEL.FAILOVER_GROUPS_NEW_GROUP")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_NEW_GROUP"))}
                         onclick={on_new_group}/>
                 }
-                <TextButton name="refresh" icon="Refresh" class="tertiary" title={translate.t("LABEL.FAILOVER_GROUPS_REFRESH_PREVIEW")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_REFRESH_PREVIEW"))}
+                <TextButton name="refresh" icon="Refresh" title={translate.t("LABEL.FAILOVER_GROUPS_REFRESH_PREVIEW")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_REFRESH_PREVIEW"))}
                     onclick={on_refresh}/>
                 if can_edit {
-                    <TextButton name="undo" icon="Back" class="tertiary" title={translate.t("LABEL.FAILOVER_GROUPS_UNDO")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_UNDO"))}
+                    <TextButton name="undo" icon="Back" title={translate.t("LABEL.FAILOVER_GROUPS_UNDO")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_UNDO"))}
                         disabled={editor.undo.is_empty()} onclick={on_undo}/>
                     <TextButton name="discard" icon="Cancel" class="secondary" title={translate.t("LABEL.FAILOVER_GROUPS_DISCARD")} hint={Some(translate.t("LABEL.FAILOVER_GROUPS_HINT_DISCARD"))}
                         disabled={!editor.dirty} onclick={on_discard}/>
@@ -792,7 +792,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
             if editor.conflict.is_some() && !conflict_open {
                 <p class="tp__failover-groups__banner" role="alert">
                     { translate.t("MESSAGES.FAILOVER_GROUPS_CHANGED_ELSEWHERE_BANNER") }
-                    <TextButton name="reload" icon="Refresh" class="tertiary"
+                    <TextButton name="reload" icon="Refresh"
                         title={translate.t("LABEL.FAILOVER_GROUPS_RELOAD_DISCARD")} onclick={on_reload}/>
                 </p>
             }

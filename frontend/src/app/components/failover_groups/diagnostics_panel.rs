@@ -120,7 +120,7 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
     let read_only = props.read_only;
 
     let button = |name: &str, key: &str, icon: &str, onclick: Callback<String>| {
-        html! { <TextButton name={name.to_string()} icon={icon.to_string()} class="tertiary"
+        html! { <TextButton name={name.to_string()} icon={icon.to_string()}
         title={translate.t(key)} disabled={read_only} onclick={onclick}/> }
     };
     let op_button = |name: &str, key: &str, icon: &str, op: DraftOp| {
@@ -238,7 +238,7 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
                                     { format!("{name} ({})", translate.t("MESSAGES.FAILOVER_GROUPS_RESOLVED_MEMBERS")
                                         .replace("{count}", &inactive.resolved.to_string())) }
                                 </span>
-                                <TextButton name="open" icon="Edit" class="tertiary" title={translate.t("LABEL.FAILOVER_GROUPS_OPEN_GROUP")}
+                                <TextButton name="open" icon="Edit" title={translate.t("LABEL.FAILOVER_GROUPS_OPEN_GROUP")}
                                     onclick={open}/>
                                 { op_button("delete", "LABEL.FAILOVER_GROUPS_DELETE_GROUP", "Delete", DraftOp::Dissolve { group }) }
                             </li>
@@ -260,7 +260,7 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
                                 let title = translate.t("LABEL.FAILOVER_GROUPS_REMOVE_FROM").replace("{group}", &label);
                                 let on_op = props.on_op.clone();
                                 let op = DraftOp::ForgetRef { group, member: member.clone() };
-                                html! { <TextButton name="remove" icon="Delete" class="tertiary" title={title}
+                                html! { <TextButton name="remove" icon="Delete" title={title}
                                     disabled={read_only} onclick={Callback::from(move |_| on_op.emit(op.clone()))}/> }
                             }) }
                         </li>
@@ -308,7 +308,7 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
                                 <span class="tp__failover-groups__problem-name">
                                     { format!("{group_name}: {summary} ({status})") }
                                 </span>
-                                <TextButton name="edit_rule" icon="Edit" class="tertiary"
+                                <TextButton name="edit_rule" icon="Edit"
                                     title={translate.t("LABEL.FAILOVER_GROUPS_EDIT_RULE")} onclick={edit}/>
                             </li>
                         }

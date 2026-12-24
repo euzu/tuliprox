@@ -28,6 +28,7 @@ mod override_state;
 mod player_rpc_windows;
 mod playlist_update_control;
 #[cfg(feature = "plugins")]
+mod plugin_guide;
 mod plugin_jobs;
 mod plugin_state;
 mod recording_state;
@@ -42,8 +43,6 @@ mod transcode_gate;
 mod tv;
 mod view;
 
-#[cfg(feature = "plugins")]
-pub use self::plugin_jobs::AppPluginJobs;
 #[cfg(all(test, feature = "plugins"))]
 pub use self::test_support::create_test_plugin_system;
 #[cfg(test)]
@@ -59,6 +58,8 @@ pub use self::{
     player_rpc_windows::*, playlist_update_control::*, plugin_state::*, recording_state::*, reload::*,
     resource_cache::*, system_jobs::*, transcode_gate::*, tv::*, view::*,
 };
+#[cfg(feature = "plugins")]
+pub use self::{plugin_guide::AppPluginGuide, plugin_jobs::AppPluginJobs};
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never
 /// cloned, so a container that no subsystem shares on its own is held by

@@ -21,6 +21,7 @@ mod dispatch;
 mod epg_hooks;
 mod events;
 mod filter_batch;
+pub mod guide;
 mod header_inject;
 mod host_fns;
 mod http;

@@ -53,6 +53,8 @@ struct Host {
     process_log: Vec<ProcessRun>,
     playlist_requests: Vec<Vec<String>>,
     playlist_result: Option<Result<String, String>>,
+    /// `(target, channel id, programme)` rows of the stored guides.
+    guide: Vec<(String, String, crate::guide::GuideProgramme)>,
     job_requests: Vec<JobRequest>,
     job_results: BTreeMap<String, Result<String, String>>,
     jobs: BTreeMap<(String, String), crate::jobs::JobInfo>,
@@ -94,6 +96,7 @@ impl Host {
             process_log: Vec::new(),
             playlist_requests: Vec::new(),
             playlist_result: None,
+            guide: Vec::new(),
             job_requests: Vec::new(),
             job_results: BTreeMap::new(),
             jobs: BTreeMap::new(),
@@ -190,6 +193,59 @@ pub fn set_playlist_update_result(result: Result<&str, &str>) {
 /// The target lists passed to `host-v1-2::request-playlist-update`, in call order.
 #[must_use]
 pub fn playlist_update_requests() -> Vec<Vec<String>> { with(|host| host.playlist_requests.clone()) }
+
+/// Stores one programme in the guide of `target`. A target without programmes answers `unavailable`.
+pub fn add_guide_programme(target: &str, channel_id: &str, start: i64, stop: i64, title: &str) {
+    let programme = crate::guide::GuideProgramme {
+        channel: 0,
+        start,
+        stop,
+        title: title.to_string(),
+        sub_title: None,
+        is_live: false,
+        previously_shown: false,
+    };
+    set_guide_programme(target, channel_id, programme);
+}
+
+/// [`add_guide_programme`] with every field; the channel position is set by the read.
+pub fn set_guide_programme(target: &str, channel_id: &str, programme: crate::guide::GuideProgramme) {
+    with(|host| host.guide.push((target.to_string(), channel_id.to_string(), programme)));
+}
+
+pub(crate) fn guide_programmes(
+    target: &str,
+    channel_ids: &[String],
+    from: i64,
+    to: i64,
+) -> Result<Vec<crate::guide::GuideProgramme>, String> {
+    if channel_ids.len() > 200 || channel_ids.iter().any(|id| id.len() > 256) {
+        return Err("invalid-args:at most 200 channel ids of 256 bytes".to_string());
+    }
+    if to <= from || to.saturating_sub(from) > 14 * 24 * 60 * 60 {
+        return Err("invalid-args:the time range must be positive and at most 14 days".to_string());
+    }
+    with(|host| {
+        if !host.guide.iter().any(|(name, ..)| name == target) {
+            return Err("unavailable".to_string());
+        }
+        let mut found = Vec::new();
+        for (position, id) in (0u32..).zip(channel_ids) {
+            let mut rows: Vec<_> = host
+                .guide
+                .iter()
+                .filter(|(name, channel, row)| {
+                    name == target && channel.eq_ignore_ascii_case(id) && row.stop > from && row.start < to
+                })
+                .map(|(_, _, row)| crate::guide::GuideProgramme { channel: position, ..row.clone() })
+                .collect();
+            rows.sort_by_key(|row| row.start);
+            found.extend(rows);
+        }
+        found.truncate(5000);
+        Ok(found)
+    })
+}
 
 /// Sets the result of every later `host-v1-3::enqueue-job` for `lane`.
 /// Without one the call succeeds with `mock-job-<n>`, and the job reads back as `queued`.

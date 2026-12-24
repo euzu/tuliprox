@@ -9,6 +9,7 @@
 //! the network: the refresh task owns the ESPN requests.
 
 pub mod follow_up;
+pub mod guide_titles;
 pub mod loaded;
 pub mod reconcile;
 pub mod update;

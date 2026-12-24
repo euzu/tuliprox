@@ -176,9 +176,10 @@ pub struct AssertEncoderCount {
 /// A small read-only HTTP fixture served by the controller on a loopback port. The
 /// scenario can point a plugin setting at `{mock_http_url}`.
 ///
-/// A body may carry `{{now_plus_seconds:<n>}}`, `{{now_plus_hours:<n>}}`, `{{now_date}}` and
-/// `{{now_date_plus_days:<n>}}`; they render from `now_unix`, so a payload can place its
-/// event relative to the scenario's frozen plugin clock instead of a fixed date.
+/// A body may carry `{{now_plus_seconds:<n>}}`, `{{now_plus_hours:<n>}}`, `{{now_date}}`,
+/// `{{now_date_plus_days:<n>}}` and `{{now_xmltv_plus_hours:<n>}}` (the XMLTV form
+/// `20261129200000 +0000`); they render from `now_unix`, so a payload can place its event
+/// relative to the scenario's frozen plugin clock instead of a fixed date.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureMockHttp {
@@ -417,6 +418,15 @@ pub struct TuliproxConfig {
     /// (`managed-channels-v1.1`). Each entry is `plugin:<id>`.
     #[serde(default)]
     pub input_managed_channels: Vec<String>,
+    /// Managed-channel plugin references bound to the generated target. Each entry is
+    /// `plugin:<id>`. A target binding sees the guide the previous update stored for the
+    /// target, which an input binding has not.
+    #[serde(default)]
+    pub target_managed_channels: Vec<String>,
+    /// XMLTV guide URLs linked to the generated input (`epg.sources[].url`).
+    /// `{mock_http_url}` is replaced with the mock HTTP server address.
+    #[serde(default)]
+    pub input_epg_sources: Vec<String>,
 }
 
 /// Plugin host settings for an isolated fixture.
@@ -824,6 +834,9 @@ pub struct ApiRequestStep {
     /// No string may appear in the body.
     #[serde(default)]
     pub assert_body_not_contains: Vec<String>,
+    /// The body must contain each text exactly this many times.
+    #[serde(default)]
+    pub assert_body_occurrences: BTreeMap<String, usize>,
     /// Poll the request until its body assertions hold, or this many milliseconds pass.
     /// Zero or absent performs one request.
     #[serde(default)]
@@ -1025,6 +1038,11 @@ impl Scenario {
                 }
                 validate_timeout_millis("api_request.timeout_millis", api_req.timeout_millis, true)?;
                 validate_timeout_millis("api_request.poll_interval_millis", api_req.poll_interval_millis, false)?;
+                if let Some(text) = api_req.assert_body_occurrences.keys().find(|text| text.trim().is_empty()) {
+                    return Err(TestkitError::Configuration(format!(
+                        "api_request.assert_body_occurrences has an empty text: {text:?}"
+                    )));
+                }
                 continue;
             }
             if let Some(listen) = &step.radio_listen {
@@ -1315,6 +1333,14 @@ impl Scenario {
             return Err(TestkitError::Configuration(format!(
                 "input_managed_channels has an empty reference: {reference:?}"
             )));
+        }
+        if let Some(reference) = self.tuliprox.target_managed_channels.iter().find(|r| r.trim().is_empty()) {
+            return Err(TestkitError::Configuration(format!(
+                "target_managed_channels has an empty reference: {reference:?}"
+            )));
+        }
+        if let Some(source) = self.tuliprox.input_epg_sources.iter().find(|r| r.trim().is_empty()) {
+            return Err(TestkitError::Configuration(format!("input_epg_sources has an empty entry: {source:?}")));
         }
         Ok(())
     }
@@ -1696,6 +1722,8 @@ steps:
                 plugins: None,
                 update_on_boot: true,
                 input_managed_channels: Vec::new(),
+                target_managed_channels: Vec::new(),
+                input_epg_sources: Vec::new(),
                 base_url: "http://example.invalid".to_owned(),
                 api_base_url: None,
                 admin_username: None,
@@ -1840,6 +1868,100 @@ steps:
         let channel = &scenario.channels["nfl-lions-chiefs"];
         assert_eq!(channel.group.as_deref(), Some("Sports"));
         assert_eq!(channel.name.as_deref(), Some("NFL 01: Detroit Lions vs Kansas City Chiefs"));
+    }
+
+    #[test]
+    fn the_matchday_linear_scenario_parses_with_a_target_binding_and_a_guide() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/testkit/scenarios");
+        let scenario = Scenario::from_path(&root.join("matchday-linear-channel.yml")).expect("the scenario parses");
+        assert_eq!(scenario.tuliprox.target_managed_channels, ["plugin:matchday"]);
+        assert_eq!(scenario.tuliprox.input_epg_sources, ["{mock_http_url}/guide.xmltv"]);
+        assert!(scenario.tuliprox.input_managed_channels.is_empty(), "the plugin is bound to the target only");
+        let plugins = scenario.tuliprox.plugins.as_ref().expect("the plugin fixture is configured");
+        assert_eq!(plugins.entries[0].settings["fallback_streams"], "failover");
+        assert_eq!(plugins.entries[0].settings["sources"][0]["linear"], serde_json::json!(["^ESPN 2$"]));
+        let mock_http = scenario.mock_http.as_ref().expect("the mock server is configured");
+        assert_eq!(mock_http.routes.len(), 2);
+        assert_eq!(mock_http.routes[1].path, "/guide.xmltv");
+        let linear = &scenario.channels["espn2"];
+        assert_eq!(linear.tvg_id.as_deref(), Some("espn2-us"));
+        let check = scenario
+            .steps
+            .iter()
+            .find(|step| step.command_id == "linear-channel-joins-the-event-channel")
+            .expect("the check step exists");
+        let request = check.api_request.as_ref().expect("the check is an api request");
+        assert_eq!(
+            request.assert_body_occurrences.get("tvg-id=\"matchday-event-401671789\""),
+            Some(&2),
+            "the event channel carries the game stream and the normal channel"
+        );
+    }
+
+    #[test]
+    fn empty_target_references_and_guide_entries_are_refused() {
+        let scenario: Scenario = serde_saphyr::from_str(
+            r"
+schema_version: 1
+name: target-validation
+tuliprox:
+  base_url: http://example.invalid
+  execution_mode: existing_instance
+  target_managed_channels: ['']
+",
+        )
+        .unwrap();
+        let error = scenario.validate().expect_err("an empty target reference is refused");
+        assert!(
+            matches!(&error, TestkitError::Configuration(message) if message.contains("target_managed_channels")),
+            "{error}"
+        );
+
+        let scenario: Scenario = serde_saphyr::from_str(
+            r"
+schema_version: 1
+name: guide-validation
+tuliprox:
+  base_url: http://example.invalid
+  execution_mode: existing_instance
+  input_epg_sources: [' ']
+",
+        )
+        .unwrap();
+        let error = scenario.validate().expect_err("an empty guide entry is refused");
+        assert!(
+            matches!(&error, TestkitError::Configuration(message) if message.contains("input_epg_sources")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_empty_occurrence_text_is_refused() {
+        let scenario: Scenario = serde_saphyr::from_str(
+            r"
+schema_version: 1
+name: occurrence-validation
+tuliprox:
+  base_url: http://example.invalid
+  execution_mode: existing_instance
+actors:
+  - id: viewer
+    agent: local
+steps:
+  - command_id: check
+    api_request:
+      actor: viewer
+      method: GET
+      path: /m3u
+      assert_body_occurrences: { '': 2 }
+",
+        )
+        .unwrap();
+        let error = scenario.validate().expect_err("an empty occurrence text is refused");
+        assert!(
+            matches!(&error, TestkitError::Configuration(message) if message.contains("assert_body_occurrences")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2150,6 +2272,8 @@ steps:
                 plugins: None,
                 update_on_boot: true,
                 input_managed_channels: Vec::new(),
+                target_managed_channels: Vec::new(),
+                input_epg_sources: Vec::new(),
                 base_url: "http://example.invalid".to_owned(),
                 api_base_url: None,
                 admin_username: None,

@@ -40,7 +40,9 @@ credential handling, fail-closed authentication and response isolation.
 
 The `playlist_write` capability allows a plugin to contribute its own managed live channels
 to selected inputs or targets. It cannot delete provider channels through reconciliation. See
-[Managed Channels](./managed-channels.md) for identity, snapshot storage and failure behavior.
+[Managed Channels](./managed-channels.md) for identity, snapshot storage and failure behavior. Together with the
+`playlist.managed-channels` hook it also lets the plugin read titles and times from the stored guide of a target
+(`host-v1-4::guide-programmes`).
 
 The `system_jobs` capability lets a plugin queue maintenance work on the [job queue](../configuration/jobs.md)
 through `host-v1-3::enqueue-job`: library scans and GeoIP and IMDb downloads. It cannot change what

@@ -108,7 +108,11 @@ refused. Nothing is written before you confirm.
 Over the API, `POST /api/v1/config/mapping-files/changes` (and the
 `change_mapping_files` MCP tool) applies a list of `create`, `save`, `rename`, and `delete` operations in one
 request. It needs `config.write` and `config.read`, because the answer holds the text of every file. The hashes and
-texts come from `GET /api/v1/config/mapping-files` (`list_mapping_files` over MCP).
+texts come from `GET /api/v1/config/mapping-files` (`list_mapping_files` over MCP). That list accepts
+`?name=<file>` (the `name` argument over MCP) to read one file alone. When all texts together exceed the MCP
+response limit (`mcp.max_response_bytes`), the MCP answer leaves the texts out, keeps name, hash and
+`mapping_ids`, and says so with `texts_omitted` and a `note`; read the file then by its name. A single file
+over the limit needs a higher limit or the REST API.
 
 - Every `save`, `rename`, and `delete` carries the current `hash` (`409` on conflict). Moving a mapping id between
   files is a `save` of both files (or `create` plus `save`) in one request; deleting the last definition of a used

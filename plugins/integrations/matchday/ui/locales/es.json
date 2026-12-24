@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "Expresiones regulares sobre nombres de stream; un stream debe coincidir con una para analizarse. Vacío conserva todos los streams.",
   "settings.sources.items.exclude.title": "Excluir",
   "settings.sources.items.exclude.description": "Expresiones regulares sobre nombres de stream; un stream que coincide se omite.",
+  "settings.sources.items.linear.title": "Canales lineales",
+  "settings.sources.items.linear.description": "Expresiones regulares sobre los nombres de canales normales como ESPN 2; se buscan partidos en los títulos de su guía. El canal necesita un ID de guía del proveedor.",
   "settings.sources.items.leagues.title": "Ligas",
   "settings.sources.items.leagues.description": "Ligas contra las que casa esta fuente; vacío usa la lista global de ligas.",
   "settings.sources.items.teams.title": "Patrón de equipos",

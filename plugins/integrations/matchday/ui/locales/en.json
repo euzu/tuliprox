@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "Regular expressions over stream names; a stream must match one to be scanned. Empty keeps every stream.",
   "settings.sources.items.exclude.title": "Exclude",
   "settings.sources.items.exclude.description": "Regular expressions over stream names; a matching stream is skipped.",
+  "settings.sources.items.linear.title": "Linear channels",
+  "settings.sources.items.linear.description": "Regular expressions over the names of normal channels such as ESPN 2; their guide titles are searched for games. The channel needs a guide id from the provider.",
   "settings.sources.items.leagues.title": "Leagues",
   "settings.sources.items.leagues.description": "Leagues this source matches against; empty uses the global league list.",
   "settings.sources.items.teams.title": "Teams pattern",
