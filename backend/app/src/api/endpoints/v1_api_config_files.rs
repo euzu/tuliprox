@@ -816,6 +816,14 @@ fn check_new_target_path(
             target_name,
         )));
     }
+    // The loader does not follow links to directories.
+    if parent.ancestors().take_while(|dir| *dir != root).any(is_symlink) {
+        return Err(Box::new(file_error(
+            StatusCode::BAD_REQUEST,
+            format!("the directory of {} file '{target_name}' is a symlink", kind.label()),
+            target_name,
+        )));
+    }
     if !resolves_inside(parent, root) {
         return Err(Box::new(file_error(
             StatusCode::BAD_REQUEST,
@@ -1172,13 +1180,6 @@ fn build_prepared_changes(
     PreparedChanges { validation_files, response_items, replaced_names, replaced_previous_texts, mutations, all_texts }
 }
 
-enum AppliedStep {
-    Created { path: PathBuf },
-    Saved { path: PathBuf, previous_bytes: Vec<u8>, previous_mode: Option<u32> },
-    Renamed { from_path: PathBuf, to_path: PathBuf, bytes: Vec<u8> },
-    Deleted { path: PathBuf, previous_bytes: Vec<u8>, previous_mode: Option<u32> },
-}
-
 async fn backup_mutations(ctx: &ConfigFilesContext, mutations: &[FileMutation]) -> Result<(), String> {
     for mutation in mutations {
         let path = match mutation {
@@ -1292,8 +1293,9 @@ async fn write_text(path: &std::path::Path, text: &str) -> Result<(), ApplyError
         .map_err(|err| ApplyError::Failed(err.to_string()))
 }
 
-async fn apply_mutation(mutation: &FileMutation) -> Result<Option<AppliedStep>, ApplyError> {
-    Ok(Some(match mutation {
+/// `false` when there was nothing to do.
+async fn apply_mutation(mutation: &FileMutation) -> Result<bool, ApplyError> {
+    match mutation {
         FileMutation::Create { path, text } => {
             let draft = hidden_sibling(path);
             write_text(&draft, text).await?;
@@ -1301,46 +1303,74 @@ async fn apply_mutation(mutation: &FileMutation) -> Result<Option<AppliedStep>, 
                 let _ = tokio::fs::remove_file(&draft).await;
                 return Err(err);
             }
-            AppliedStep::Created { path: path.clone() }
         }
-        FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
+        FileMutation::Save { write_path, text, previous_bytes, .. } => {
             let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
             if current != *previous_bytes {
                 return Err(changed_elsewhere(write_path));
             }
             if text.as_bytes() == previous_bytes.as_slice() {
-                return Ok(None);
+                return Ok(false);
             }
             write_text(write_path, text).await?;
-            AppliedStep::Saved {
-                path: write_path.clone(),
-                previous_bytes: previous_bytes.clone(),
-                previous_mode: *previous_mode,
-            }
         }
-        FileMutation::Rename { from_path, to_path, bytes } => {
-            let aside = set_aside(from_path, bytes).await?;
-            if let Err(err) = move_to_free_name(&aside, to_path).await {
-                return Err(put_back(&aside, from_path, err).await);
-            }
-            AppliedStep::Renamed { from_path: from_path.clone(), to_path: to_path.clone(), bytes: bytes.clone() }
-        }
-        FileMutation::Delete { path, previous_bytes, previous_mode } => {
-            let aside = set_aside(path, previous_bytes).await?;
-            if let Err(err) = tokio::fs::remove_file(&aside).await {
-                return Err(put_back(&aside, path, err.into()).await);
-            }
-            AppliedStep::Deleted {
-                path: path.clone(),
-                previous_bytes: previous_bytes.clone(),
-                previous_mode: *previous_mode,
-            }
-        }
-    }))
+        FileMutation::Rename { from_path, to_path, bytes } => move_checked(from_path, to_path, bytes).await?,
+        FileMutation::Delete { path, previous_bytes, .. } => remove_checked(path, previous_bytes).await?,
+    }
+    Ok(true)
 }
 
-/// New files first and deletions last, so an interruption keeps as much as possible.
-async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<AppliedStep>, Result<(), ApplyError>) {
+/// Like the change itself, the way back leaves a file alone that someone else edited meanwhile.
+async fn undo_mutation(mutation: &FileMutation) -> Result<(), ApplyError> {
+    match mutation {
+        FileMutation::Create { path, text } => remove_checked(path, text.as_bytes()).await,
+        FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
+            let aside = set_aside(write_path, text.as_bytes()).await?;
+            if let Err(err) = restore_to_free_name(write_path, previous_bytes, *previous_mode).await {
+                return Err(put_back(&aside, write_path, err).await);
+            }
+            if let Err(err) = tokio::fs::remove_file(&aside).await {
+                error!("Failed to remove '{}': {err}", aside.display());
+            }
+            Ok(())
+        }
+        FileMutation::Rename { from_path, to_path, bytes } => move_checked(to_path, from_path, bytes).await,
+        FileMutation::Delete { path, previous_bytes, previous_mode } => {
+            restore_to_free_name(path, previous_bytes, *previous_mode).await
+        }
+    }
+}
+
+async fn move_checked(from: &std::path::Path, to: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(from, checked).await?;
+    match move_to_free_name(&aside, to).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(put_back(&aside, from, err).await),
+    }
+}
+
+async fn remove_checked(path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(path, checked).await?;
+    match tokio::fs::remove_file(&aside).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(put_back(&aside, path, err.into()).await),
+    }
+}
+
+async fn restore_to_free_name(path: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> Result<(), ApplyError> {
+    let draft = hidden_sibling(path);
+    let restored = match restore_previous_file(&draft, bytes, mode).await {
+        Ok(()) => move_to_free_name(&draft, path).await,
+        Err(err) => Err(err.into()),
+    };
+    if restored.is_err() {
+        let _ = tokio::fs::remove_file(&draft).await;
+    }
+    restored
+}
+
+/// New files first and deletions last, so an interruption keeps as much as possible. Returns what was applied.
+async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<&FileMutation>, Result<(), ApplyError>) {
     let order = |mutation: &&FileMutation| match mutation {
         FileMutation::Create { .. } => 0,
         FileMutation::Save { .. } => 1,
@@ -1352,7 +1382,8 @@ async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<AppliedStep>, Resul
     let mut applied = Vec::new();
     for mutation in ordered {
         match apply_mutation(mutation).await {
-            Ok(step) => applied.extend(step),
+            Ok(true) => applied.push(mutation),
+            Ok(false) => {}
             Err(err) => return (applied, Err(err)),
         }
     }
@@ -1379,39 +1410,26 @@ async fn mark_template_writes(app_state: &AppState, mutations: &[FileMutation]) 
     }
 }
 
-async fn undo_applied_steps(kind: ConfigFileKind, app_state: &AppState, applied: Vec<AppliedStep>) -> bool {
+async fn undo_mutations(kind: ConfigFileKind, app_state: &AppState, applied: &[&FileMutation]) -> bool {
     let mut undo_ok = true;
-    for step in applied.into_iter().rev() {
-        match step {
-            AppliedStep::Created { path } => {
-                if let Err(err) = tokio::fs::remove_file(&path).await {
-                    error!("Failed to remove created {} file '{}': {err}", kind.label(), path.display());
-                    undo_ok = false;
-                }
-            }
-            AppliedStep::Saved { path, previous_bytes, previous_mode }
-            | AppliedStep::Deleted { path, previous_bytes, previous_mode } => {
-                if let Err(err) = restore_previous_file(&path, &previous_bytes, previous_mode).await {
-                    error!("Failed to restore {} file '{}': {err}", kind.label(), path.display());
-                    undo_ok = false;
-                } else if kind == ConfigFileKind::Template {
-                    app_state.app_config.file_locks.mark_internal_write_content(&path, &previous_bytes).await;
-                }
-            }
-            AppliedStep::Renamed { from_path, to_path, bytes } => {
-                if let Err(err) = move_to_free_name(&to_path, &from_path).await {
-                    let err = err.message();
-                    error!(
-                        "Failed to restore renamed {} file '{}' back to '{}': {err}",
-                        kind.label(),
-                        to_path.display(),
-                        from_path.display()
-                    );
-                    undo_ok = false;
-                } else if kind == ConfigFileKind::Template {
-                    app_state.app_config.file_locks.mark_internal_write_content(&from_path, &bytes).await;
-                }
-            }
+    for mutation in applied.iter().rev() {
+        let path = match mutation {
+            FileMutation::Create { path, .. } | FileMutation::Delete { path, .. } => path,
+            FileMutation::Save { write_path, .. } => write_path,
+            FileMutation::Rename { from_path, .. } => from_path,
+        };
+        if let Err(err) = undo_mutation(mutation).await {
+            error!("Failed to undo the change of {} file '{}': {}", kind.label(), path.display(), err.message());
+            undo_ok = false;
+            continue;
+        }
+        let restored = match mutation {
+            FileMutation::Create { .. } => continue,
+            FileMutation::Save { previous_bytes, .. } | FileMutation::Delete { previous_bytes, .. } => previous_bytes,
+            FileMutation::Rename { bytes, .. } => bytes,
+        };
+        if kind == ConfigFileKind::Template {
+            app_state.app_config.file_locks.mark_internal_write_content(path, restored).await;
         }
     }
     undo_ok
@@ -1421,7 +1439,7 @@ async fn undo_applied_steps(kind: ConfigFileKind, app_state: &AppState, applied:
 async fn undo_and_reload(
     kind: ConfigFileKind,
     app_state: &Arc<AppState>,
-    applied: Vec<AppliedStep>,
+    applied: &[&FileMutation],
     redaction_texts: &[String],
     single_save_name: Option<&str>,
 ) -> (bool, String) {
@@ -1432,7 +1450,7 @@ async fn undo_and_reload(
         };
         return (true, answer);
     }
-    if !undo_applied_steps(kind, app_state, applied).await {
+    if !undo_mutations(kind, app_state, applied).await {
         let answer = match single_save_name {
             Some(name) => format!(
                 "{} file '{name}' could not be loaded and the previous file could not be written back",
@@ -1469,7 +1487,7 @@ async fn apply_error_response(
     kind: ConfigFileKind,
     app_state: &Arc<AppState>,
     err: &ApplyError,
-    applied: Vec<AppliedStep>,
+    applied: &[&FileMutation],
     redaction_texts: &[String],
     single_save_name: Option<&str>,
 ) -> Response {
@@ -1572,7 +1590,7 @@ async fn run_changes(
     }
     let (applied, write_res) = apply_mutations(&prepared.mutations).await;
     if let Err(err) = write_res {
-        return apply_error_response(kind, app_state, &err, applied, &redaction_texts, single_save_name).await;
+        return apply_error_response(kind, app_state, &err, &applied, &redaction_texts, single_save_name).await;
     }
     if let Err(err) = load_kind(kind, app_state, true).await {
         let message = redact_env_values(&err.to_string(), &redaction_texts);
@@ -1581,7 +1599,7 @@ async fn run_changes(
             ConfigFileKind::Template => "templates",
         };
         error!("Failed to reload {reloads} after changes: {message}");
-        let (_, answer) = undo_and_reload(kind, app_state, applied, &redaction_texts, single_save_name).await;
+        let (_, answer) = undo_and_reload(kind, app_state, &applied, &redaction_texts, single_save_name).await;
         return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
     }
     if kind == ConfigFileKind::Template {
@@ -1824,19 +1842,62 @@ mod tests {
         let (a, b) = (dir.path().join("a.yml"), dir.path().join("b.yml"));
         std::fs::write(&a, "a").expect("write");
         std::fs::write(&b, "edited").expect("write");
-        let (applied, result) = apply_mutations(&[
+        let mutations = [
             FileMutation::Delete { path: b.clone(), previous_bytes: b"b".to_vec(), previous_mode: None },
             FileMutation::Rename { from_path: a.clone(), to_path: dir.path().join("c.yml"), bytes: b"a".to_vec() },
             FileMutation::Create { path: dir.path().join("d.yml"), text: "d".to_string() },
-        ])
-        .await;
+        ];
+        let (applied, result) = apply_mutations(&mutations).await;
         assert!(conflict(&result));
         assert_eq!(applied.len(), 2);
         let err = result.expect_err("conflict");
-        let response = apply_error_response(ConfigFileKind::Mapping, &app_state, &err, applied, &[], None).await;
+        let response = apply_error_response(ConfigFileKind::Mapping, &app_state, &err, &applied, &[], None).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(names_in(dir.path()), ["a.yml", "b.yml"]);
         assert_eq!(std::fs::read(&b).expect("read"), b"edited");
+    }
+
+    #[tokio::test]
+    async fn the_way_back_restores_every_kind_of_change_or_leaves_a_new_edit_alone() {
+        for edited in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = |name: &str| dir.path().join(name);
+            for name in ["save", "from", "delete"] {
+                std::fs::write(path(name), "old").expect("write");
+            }
+            let old = b"old".to_vec();
+            let changes = [
+                FileMutation::Create { path: path("create"), text: "new".to_string() },
+                FileMutation::Save {
+                    write_path: path("save"),
+                    text: "new".to_string(),
+                    previous_bytes: old.clone(),
+                    previous_mode: None,
+                },
+                FileMutation::Rename { from_path: path("from"), to_path: path("to"), bytes: old.clone() },
+                FileMutation::Delete { path: path("delete"), previous_bytes: old, previous_mode: None },
+            ];
+            let (applied, result) = apply_mutations(&changes).await;
+            assert!(result.is_ok());
+            assert_eq!(names_in(dir.path()), ["create", "save", "to"]);
+            if edited {
+                for name in ["create", "save", "to", "delete"] {
+                    std::fs::write(path(name), "edited").expect("write");
+                }
+            }
+            for change in applied {
+                assert_eq!(conflict(&undo_mutation(change).await), edited);
+            }
+            let (names, text): (&[&str], &[u8]) = if edited {
+                (&["create", "delete", "save", "to"], b"edited")
+            } else {
+                (&["delete", "from", "save"], b"old")
+            };
+            assert_eq!(names_in(dir.path()), names);
+            for name in names {
+                assert_eq!(std::fs::read(path(name)).expect("read"), text, "{name}");
+            }
+        }
     }
 
     #[tokio::test]

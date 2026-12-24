@@ -2166,6 +2166,20 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_new_file_behind_a_linked_directory_is_refused() {
+        let setup = setup(&[("a.yml", SPORTS)], EMPTY_SOURCES, false);
+        std::fs::create_dir_all(setup.file("mappings.d/.data/sub")).expect("dir");
+        std::os::unix::fs::symlink(".data", setup.file("mappings.d/visible")).expect("link");
+        for name in ["visible/new.yml", "visible/sub/new.yml"] {
+            let change = serde_json::json!({ "op": "create", "name": name, "text": "mappings:\n  mapping: []\n" });
+            let (status, body) = call_changes(&setup, serde_json::json!({ "changes": [change] })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert!(body.contains("symlink"), "body: {body}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_file_with_a_link_to_it_can_not_be_renamed_or_deleted() {
         let beta = "mappings:\n  mapping:\n    - id: beta\n";
         let setup = setup(&[("a.yml", SPORTS), ("b.yml", beta)], EMPTY_SOURCES, false);
