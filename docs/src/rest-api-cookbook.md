@@ -1021,7 +1021,8 @@ Administrators change the channels that a target publishes next to its chosen gr
 
 - `GET /api/v1/target-bouquets/channels?target=<name>` (`playlist.read`): lists the chosen channels as
   `{"input", "kind", "id", "name", "state"}`. `state` is `active`, `orphaned` (the input no longer has it) or `unknown`
-  (nothing stored for the input yet).
+  (the input has no reliable stored inventory, because nothing is stored for it yet or the inventory could not be
+  read).
 - `POST /api/v1/target-bouquets/channels?target=<name>` (`playlist.write`): adds and removes channels.
 
 ```bash
@@ -1031,10 +1032,12 @@ curl -s -X POST "$BASE_URL/api/v1/target-bouquets/channels?target=living_room" \
 ```
 
 With `replace` the target publishes only the added channels of the kinds in `add`. Without it they are added to the
-choice. `remove` has the same form as `add`. The answer is `400` for an input that the target does not have, and `409`
-when the change would have a side effect: adding to a target that publishes everything needs `replace`, removing the
-last choice needs `allow_everything`, and a blacklist that names groups takes no single channels. The next playlist update
-applies the change.
+choice. `remove` has the same form as `add`. The answer is `400` only for an `add` that names an input that the target
+does not have; `remove` accepts the name under which the channels are stored, also for an input that the target no
+longer has. `409` conflicts are decided per kind in `add`: adding live channels to a target that already publishes
+everything live needs `replace` for live and leaves the other kinds unchanged. Removing the last choice needs
+`allow_everything`, and a blacklist that names groups takes no single channels. The next playlist update applies the
+change.
 
 ### 8. Recurring rules, watch progress, events, split, and sync
 

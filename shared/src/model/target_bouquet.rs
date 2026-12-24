@@ -143,7 +143,8 @@ pub struct ChangeBouquetChannelsDto {
     pub remove: BTreeMap<String, ChosenChannelsDto>,
 }
 
-/// What the bouquet editor saves. Without `channels` the stored single channels stay.
+/// What the bouquet editor saves. Without `channels` the stored single channels stay. `base` is the bouquet as
+/// loaded: the save is refused when mode or groups changed since. Without `base` there is no such check.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SaveTargetBouquetDto {
@@ -151,6 +152,8 @@ pub struct SaveTargetBouquetDto {
     pub groups: PlaylistClusterBouquetDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<BTreeMap<String, ChosenChannelsDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<TargetBouquetDto>,
 }
 
 /// One single channel of a target and whether its input still has it.

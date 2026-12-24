@@ -5,6 +5,8 @@
 - **Publish single channels in a target.** Select channels in the Explorer and publish only these in a target, or add
   them to the groups that the target already has. The bouquet editor lists the chosen channels and shows which ones the
   input no longer has. Also available as `/api/v1/target-bouquets/channels`.
+- The bouquet editor no longer overwrites a selection that was changed somewhere else in the meantime. It asks to
+  reload before saving.
 - Messages in the Web UI are a neutral box with a coloured line at the side instead of a fully coloured one, and stay
   inside the screen on a phone. "Configuration on server changed" stays for 15 seconds, with a line that shows the
   remaining time, and a repeated message starts its time again instead of showing up twice.

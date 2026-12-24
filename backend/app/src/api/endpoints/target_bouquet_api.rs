@@ -290,7 +290,20 @@ async fn save_target_bouquet_handler(
     }
 
     let saved = tuliprox_repository::update_target_bouquet(&app_state.app_config, &target.name, |stored| {
-        let SaveTargetBouquetDto { mode, groups, channels } = bouquet;
+        let SaveTargetBouquetDto { mode, groups, channels, base } = bouquet;
+        if let Some(mut base) = base {
+            base.canonicalize();
+            if let Ok(stored) = &stored {
+                let mut stored = stored.clone().unwrap_or_default();
+                stored.canonicalize();
+                // This save keeps the stored channels, so only the rest can get lost.
+                if (stored.mode, stored.groups) != (base.mode, base.groups) {
+                    return Err(BouquetChangeError::Refused(
+                        "The bouquet of this target changed since it was loaded. Reload before saving",
+                    ));
+                }
+            }
+        }
         // A stored file that can not be read is replaced, the editor says so.
         let channels =
             channels.unwrap_or_else(|| stored.ok().flatten().map(|stored| stored.channels).unwrap_or_default());
@@ -344,12 +357,28 @@ fn channels_by_parent(
         for kind in OverrideItemKind::ALL {
             let named = std::mem::take(chosen.of_kind_mut(kind));
             known.of_kind_mut(kind).extend(named.into_iter().filter_map(|(id, name)| {
-                let id = id.trim();
-                (!id.is_empty()).then(|| (id.to_string(), name.trim().chars().take(MAX_CHANNEL_NAME_CHARS).collect()))
+                (!id.trim().is_empty()).then(|| (id, name.trim().chars().take(MAX_CHANNEL_NAME_CHARS).collect()))
             }));
         }
     }
     Ok(by_parent)
+}
+
+/// Files removals under the parent of their account. A request can name an input and its alias, so the ids merge.
+fn remove_by_parent(
+    remove: BTreeMap<String, ChosenChannelsDto>,
+    aliases: &InputAliasMap,
+) -> BTreeMap<String, ChosenChannelsDto> {
+    let mut by_parent: BTreeMap<String, ChosenChannelsDto> = BTreeMap::new();
+    for (input, mut chosen) in remove {
+        let parent = aliases.parent_of(&input).map_or_else(|| input.clone(), str::to_string);
+        let known = by_parent.entry(parent).or_default();
+        for kind in OverrideItemKind::ALL {
+            let named = std::mem::take(chosen.of_kind_mut(kind));
+            known.of_kind_mut(kind).extend(named);
+        }
+    }
+    by_parent
 }
 
 fn unknown_input(target: &str, input: &str) -> Response {
@@ -374,11 +403,7 @@ async fn change_target_bouquet_channels(
         Err(input) => return unknown_input(&target.name, &input),
     }
     // Channels of an input that the target lost can still be removed, by the name they are stored under.
-    change.remove = change
-        .remove
-        .into_iter()
-        .map(|(input, chosen)| (aliases.parent_of(&input).map_or(input.clone(), str::to_string), chosen))
-        .collect();
+    change.remove = remove_by_parent(change.remove, &aliases);
 
     let saved = tuliprox_repository::update_target_bouquet(&app_state.app_config, &target.name, |stored| {
         let mut bouquet = stored?.unwrap_or_default();
@@ -664,6 +689,92 @@ mod tests {
             "the group is still chosen"
         );
         assert_eq!(call(&router, "GET", "channels", None).await.1, "[]");
+    }
+
+    #[test]
+    fn removals_of_an_input_and_its_alias_are_merged() {
+        use shared::model::ConfigInputAliasDto;
+        use std::collections::BTreeMap;
+        use tuliprox_core::model::{ConfigInput, ConfigInputAlias};
+
+        let alias = ConfigInputAlias::from(&ConfigInputAliasDto {
+            name: "second".into(),
+            url: "http://q.invalid".into(),
+            ..Default::default()
+        });
+        let first = Arc::new(ConfigInput { name: "first".into(), aliases: Some(vec![alias]), ..Default::default() });
+        let aliases = InputAliasMap::from_inputs(&[first]);
+        let chosen = |id: &str| ChosenChannelsDto {
+            live: BTreeMap::from([(id.to_string(), String::new())]),
+            ..Default::default()
+        };
+        let remove = BTreeMap::from([("first".to_string(), chosen("1")), ("second".to_string(), chosen("2"))]);
+
+        let merged = remove_by_parent(remove, &aliases);
+
+        assert_eq!(merged.keys().collect::<Vec<_>>(), vec!["first"]);
+        assert_eq!(merged["first"].live.keys().collect::<Vec<_>>(), vec!["1", "2"]);
+    }
+
+    #[tokio::test]
+    async fn channel_ids_are_stored_as_sent() {
+        use serde_json::json;
+        let temp_dir = TempDir::new().unwrap();
+        let app_state = setup_test_app_state(&temp_dir);
+        let router = target_bouquet_api_register_unprotected().with_state(Arc::clone(&app_state));
+
+        let choose = json!({ "replace": true, "add": { "provider1": { "live": { " 7 ": "One", " ": "blank" } } } });
+        assert_eq!(call(&router, "POST", "channels", Some(choose)).await.0, StatusCode::OK);
+
+        let (status, body) = call(&router, "GET", "channels", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let channels: Vec<ChosenChannelDto> = serde_json::from_str(&body).unwrap();
+        let found: Vec<_> = channels.iter().map(|channel| (channel.id.as_str(), channel.name.as_str())).collect();
+        assert_eq!(found, [(" 7 ", "One")]);
+    }
+
+    #[tokio::test]
+    async fn a_save_over_a_newer_selection_is_refused() {
+        use serde_json::json;
+        let temp_dir = TempDir::new().unwrap();
+        let app_state = setup_test_app_state(&temp_dir);
+        let router = target_bouquet_api_register_unprotected().with_state(Arc::clone(&app_state));
+        let live = |ids: serde_json::Value| json!({ "provider1": { "live": ids } });
+
+        let choose = json!({ "replace": true, "add": live(json!({ "7": "One" })) });
+        assert_eq!(call(&router, "POST", "channels", Some(choose)).await.0, StatusCode::OK);
+        let loaded = tuliprox_repository::load_target_bouquet(&app_state.app_config, "living_room")
+            .await
+            .unwrap()
+            .unwrap()
+            .bouquet;
+        let add = json!({ "add": live(json!({ "8": "Next" })) });
+        assert_eq!(call(&router, "POST", "channels", Some(add)).await.0, StatusCode::OK);
+
+        let everything = json!({ "live": null, "vod": null, "series": null });
+        let before_choice = json!({ "mode": "whitelist", "groups": everything.clone() });
+        let stale = json!({ "mode": "whitelist", "groups": everything, "base": before_choice });
+        assert_eq!(call(&router, "PUT", "selection", Some(stale)).await.0, StatusCode::CONFLICT);
+
+        let groups = json!({ "live": ["News"], "vod": null, "series": null });
+        let stored = tuliprox_repository::load_target_bouquet(&app_state.app_config, "living_room")
+            .await
+            .unwrap()
+            .unwrap()
+            .bouquet;
+        assert_eq!(stored.groups.live, Some(Vec::new()));
+        assert_eq!(stored.channels["provider1"].live.keys().collect::<Vec<_>>(), vec!["7", "8"]);
+
+        // Another channel since the load is no conflict, the save does not touch the channels.
+        let fresh = json!({ "mode": "whitelist", "groups": groups, "base": serde_json::to_value(&loaded).unwrap() });
+        assert_eq!(call(&router, "PUT", "selection", Some(fresh)).await.0, StatusCode::OK);
+        let stored = tuliprox_repository::load_target_bouquet(&app_state.app_config, "living_room")
+            .await
+            .unwrap()
+            .unwrap()
+            .bouquet;
+        assert_eq!(stored.groups.live, Some(vec!["News".to_string()]));
+        assert_eq!(stored.channels["provider1"].live.keys().collect::<Vec<_>>(), vec!["7", "8"]);
     }
 
     #[tokio::test]

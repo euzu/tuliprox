@@ -9,7 +9,7 @@ use crate::{
 };
 use shared::model::{
     permission::Permission, ChosenChannelDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto,
-    TargetBouquetDto, TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
+    SaveTargetBouquetDto, TargetBouquetDto, TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
 };
 use std::{
     cell::RefCell,
@@ -99,6 +99,23 @@ fn keep_kinds_without_groups(
     groups
 }
 
+/// The bouquet shown after a mode switch. It keeps the stored channels and the converted groups as they are, so
+/// switching back shows the groups from before and an empty list does not become unrestricted.
+fn bouquet_with_mode(
+    active: Option<&TargetBouquetDto>,
+    groups: PlaylistClusterBouquetDto,
+    mode: TargetBouquetMode,
+) -> TargetBouquetDto {
+    let channels = active.map_or_else(BTreeMap::new, |value| value.channels.clone());
+    TargetBouquetDto { mode, groups, channels }
+}
+
+/// Removal needs a channel list that was loaded successfully.
+fn removal_enabled(can_write: bool, channels_failed: bool) -> bool { can_write && !channels_failed }
+
+/// Without any channel the server reads an empty group list as everything, so the editor loads the groups again.
+fn groups_reload_needed(channels: &[ChosenChannelDto]) -> bool { channels.len() == 1 }
+
 #[derive(Properties, PartialEq)]
 pub struct TargetBouquetViewProps {
     pub target_name: String,
@@ -116,6 +133,7 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
     let origins = use_state(BouquetOrigins::default);
     let warnings = use_state(Vec::<String>::new);
     let active_bouquet = use_state(|| Option::<TargetBouquetDto>::None);
+    let loaded_bouquet = use_state(|| Option::<TargetBouquetDto>::None);
     let bouquet_mode = use_state(TargetBouquetMode::default);
     let pending_selection = use_mut_ref(BouquetSelection::default);
     let selection_has_changed = use_state(|| false);
@@ -123,10 +141,11 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
     let reload_nonce = use_state(|| 0_u64);
     let request_generation = use_mut_ref(|| 0_u64);
     let channels = use_state(Rc::<Vec<ChosenChannelDto>>::default);
+    let channels_failed = use_state(|| false);
     let channels_nonce = use_state(|| 0_u64);
 
     {
-        let (channels, services) = (channels.clone(), services.clone());
+        let (channels, channels_failed, services) = (channels.clone(), channels_failed.clone(), services.clone());
         use_effect_with((props.target_name.clone(), *reload_nonce, *channels_nonce), move |(target_name, _, _)| {
             let is_current = Rc::new(std::cell::Cell::new(true));
             let (target_name, is_shown) = (target_name.clone(), Rc::clone(&is_current));
@@ -136,8 +155,14 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                     return;
                 }
                 match loaded {
-                    Ok(loaded) => channels.set(Rc::new(loaded)),
-                    Err(err) => services.toastr.error(err.to_string()),
+                    Ok(loaded) => {
+                        channels_failed.set(false);
+                        channels.set(Rc::new(loaded));
+                    }
+                    Err(err) => {
+                        channels_failed.set(true);
+                        services.toastr.error(err.to_string());
+                    }
                 }
             });
             move || is_current.set(false)
@@ -152,6 +177,7 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
         let origins = origins.clone();
         let warnings = warnings.clone();
         let active_bouquet = active_bouquet.clone();
+        let loaded_bouquet = loaded_bouquet.clone();
         let bouquet_mode = bouquet_mode.clone();
         let pending_selection = pending_selection.clone();
         let selection_has_changed = selection_has_changed.clone();
@@ -178,6 +204,7 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
             origins.set(BouquetOrigins::default());
             warnings.set(Vec::new());
             active_bouquet.set(None);
+            loaded_bouquet.set(None);
             bouquet_mode.set(TargetBouquetMode::default());
             has_unsaved_changes.set(false);
 
@@ -221,6 +248,7 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                         warnings.set(loaded_warnings);
                         bouquet_mode
                             .set(selection.as_ref().map_or_else(TargetBouquetMode::default, |value| value.mode));
+                        loaded_bouquet.set(selection.clone());
                         active_bouquet.set(selection);
                         *pending_selection.borrow_mut() = BouquetSelection::default();
                         selection_has_changed.set(false);
@@ -271,7 +299,9 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
             if mode != *bouquet_mode {
                 if *selection_has_changed {
                     let groups = pending_selection.borrow().to_target_dto(&categories, mode);
-                    active_bouquet.set(Some(TargetBouquetDto::new(mode, groups)));
+                    let stored = active_bouquet.as_ref().map(|value| &value.groups);
+                    let groups = keep_kinds_without_groups(groups, &categories, stored);
+                    active_bouquet.set(Some(bouquet_with_mode(active_bouquet.as_ref(), groups, mode)));
                     selection_has_changed.set(false);
                 }
                 bouquet_mode.set(mode);
@@ -286,6 +316,7 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
         let selection_has_changed = selection_has_changed.clone();
         let categories = categories.clone();
         let active_bouquet = active_bouquet.clone();
+        let loaded_bouquet = loaded_bouquet.clone();
         let bouquet_mode = bouquet_mode.clone();
         let reload_nonce = reload_nonce.clone();
         let services = services.clone();
@@ -298,8 +329,14 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
             } else {
                 active_bouquet.as_ref().map_or_else(PlaylistClusterBouquetDto::default, |value| value.groups.clone())
             };
-            // Whether an empty choice means everything depends on the single channels, so the server decides.
-            let bouquet = TargetBouquetDto { mode: *bouquet_mode, groups, channels: BTreeMap::new() };
+            // Without channels the stored single channels stay. The loaded bouquet lets the server refuse a save
+            // over a selection that changed since.
+            let bouquet = SaveTargetBouquetDto {
+                mode: *bouquet_mode,
+                groups,
+                channels: None,
+                base: Some((*loaded_bouquet).clone().unwrap_or_default()),
+            };
             let services_state = services.clone();
             let translate_state = translate.clone();
             let reload_nonce_state = reload_nonce.clone();
@@ -444,8 +481,18 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                                     let groups = &value.groups;
                                     [&groups.live, &groups.vod, &groups.series].into_iter().flatten().any(|names| !names.is_empty())
                                 })}
-                                {can_write}
-                                on_changed={let nonce = channels_nonce.clone(); move |()| nonce.set(nonce.wrapping_add(1))}
+                                can_write={removal_enabled(can_write, *channels_failed)}
+                                on_changed={{
+                                    let nonce = channels_nonce.clone();
+                                    let reload = reload_nonce.clone();
+                                    let shown = (*channels).clone();
+                                    move |()| {
+                                        nonce.set(nonce.wrapping_add(1));
+                                        if groups_reload_needed(&shown) {
+                                            reload.set(reload.wrapping_add(1));
+                                        }
+                                    }
+                                }}
                             />
                         }
                         <BouquetEditor
@@ -485,5 +532,51 @@ mod tests {
         let categories = PlaylistClusterCategoriesDto { live: Some(vec!["News".to_string()]), vod: None, series: None };
 
         assert_eq!(unavailable_groups(Some(&bouquet), &categories), vec![(XtreamCluster::Live, "Temporary".into())]);
+    }
+
+    #[test]
+    fn a_mode_switch_keeps_channels_and_an_empty_group_list() {
+        let mut channels = BTreeMap::<String, shared::model::ChosenChannelsDto>::new();
+        channels.entry("provider".to_string()).or_default().live.insert("7".to_string(), "One".to_string());
+        let active = TargetBouquetDto {
+            mode: TargetBouquetMode::Whitelist,
+            groups: PlaylistClusterBouquetDto { live: Some(Vec::new()), vod: None, series: None },
+            channels,
+        };
+
+        let switched = bouquet_with_mode(Some(&active), active.groups.clone(), TargetBouquetMode::Blacklist);
+
+        assert_eq!(switched.mode, TargetBouquetMode::Blacklist);
+        assert_eq!((switched.groups.live, switched.groups.vod, switched.groups.series), (Some(Vec::new()), None, None));
+        assert_eq!(switched.channels["provider"].live.keys().collect::<Vec<_>>(), vec!["7"]);
+    }
+
+    #[test]
+    fn removal_needs_write_permission_and_a_successful_load() {
+        assert_eq!(
+            (removal_enabled(true, false), removal_enabled(true, true), removal_enabled(false, false)),
+            (true, false, false)
+        );
+    }
+
+    #[test]
+    fn only_the_last_channel_reloads_the_groups() {
+        use shared::model::{OverrideEntryState, OverrideItemKind};
+
+        let channel = |id: &str| ChosenChannelDto {
+            input: "provider".to_string(),
+            kind: OverrideItemKind::Live,
+            id: id.to_string(),
+            name: String::new(),
+            state: OverrideEntryState::Active,
+        };
+        assert_eq!(
+            (
+                groups_reload_needed(&[channel("7")]),
+                groups_reload_needed(&[channel("7"), channel("8")]),
+                groups_reload_needed(&[]),
+            ),
+            (true, false, false)
+        );
     }
 }
