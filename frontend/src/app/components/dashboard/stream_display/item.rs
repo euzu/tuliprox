@@ -494,6 +494,11 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
 
     let columns = viewer_columns(hide_properties, props.metrics_enabled);
     let viewer_count = props.viewers.len();
+    let viewers_label = if viewer_count == 1 {
+        translate.t("LABEL.STREAM_ONE_VIEWER")
+    } else {
+        t_fmt(&translate, "LABEL.STREAM_VIEWERS", &[("count", &viewer_count.to_string())])
+    };
     let show_group = !hide_properties.contains(StreamInfoFields::HideGroup);
     let show_shared = !hide_properties.contains(StreamInfoFields::HideShared) && stream.channel.shared;
     let has_meta = show_group || show_shared || !chips.is_empty();
@@ -540,10 +545,14 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                     </div>
                 </div>
                 <div class="tp__stream-display__head-meta">
-                    <span class="tp__stream-display__channel_type">{render_cluster(&stream.channel)}</span>
-                    <span class="tp__stream-display__viewer-count">
-                        {t_fmt(&translate, "LABEL.STREAM_VIEWERS", &[("count", &viewer_count.to_string())])}
-                    </span>
+                    <Chip
+                        label={render_cluster(&stream.channel)}
+                        class={Some("tp__stream-display__chip tp__stream-display__chip--live")}
+                    />
+                    <Chip
+                        label={viewers_label}
+                        class={Some("tp__stream-display__chip")}
+                    />
                 </div>
             </div>
             if has_meta {
@@ -555,7 +564,7 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                         </span>
                     }
                     if show_shared {
-                        <Chip label={translate.t("LABEL.SHARED")} class={Some("tp__stream-display__chip tp__stream-display__chip--container")} />
+                        <Chip label={translate.t("LABEL.SHARED")} class={Some("tp__stream-display__chip")} />
                     }
                     { for chips.into_iter().map(|(label, chip_class)| html! {
                         <Chip label={label} class={Some(format!("tp__stream-display__chip {chip_class}"))} />

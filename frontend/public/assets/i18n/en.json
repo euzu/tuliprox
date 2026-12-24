@@ -2318,6 +2318,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Weekly timeslot",
     "RECORDING_RULE_SERIES_ID": "Series ID (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Title pattern (optional)",
+    "STREAM_ONE_VIEWER": "1 viewer",
     "STREAM_VIEWERS": "{count} viewers",
     "CATCHUP_DAYS": "{days} days",
     "ADD_RECORDING_RULE": "Add rule",

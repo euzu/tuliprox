@@ -2311,6 +2311,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Weekly timeslot",
     "RECORDING_RULE_SERIES_ID": "Series ID (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Title pattern (optional)",
+    "STREAM_ONE_VIEWER": "1 izleyici",
     "STREAM_VIEWERS": "{count} izleyici",
     "CATCHUP_DAYS": "{days} gün",
     "ADD_RECORDING_RULE": "Kural ekle",

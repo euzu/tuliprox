@@ -264,7 +264,7 @@ fn render_details_hero(
                         />
                         if let (Some(label), Some(onclick)) = (action.beginning_label, action.on_beginning) {
                             <TextButton
-                                class="secondary tp__web-titles-details__play-beginning"
+                                class="tp__web-titles-details__play-beginning"
                                 name="play-title-beginning"
                                 icon="Refresh"
                                 title={label}

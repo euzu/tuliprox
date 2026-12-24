@@ -2318,6 +2318,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Créneau hebdomadaire",
     "RECORDING_RULE_SERIES_ID": "ID de série (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Motif de titre (optionnel)",
+    "STREAM_ONE_VIEWER": "1 spectateur",
     "STREAM_VIEWERS": "{count} spectateurs",
     "CATCHUP_DAYS": "{days} jours",
     "ADD_RECORDING_RULE": "Ajouter une règle",

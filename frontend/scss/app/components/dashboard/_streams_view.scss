@@ -114,7 +114,7 @@
   &__item {
     display: flex;
     flex-flow: column;
-    gap: var(--gap-small);
+    gap: var(--gap-default);
     padding: var(--padding-default);
     border: 1px solid var(--card-border-color);
     border-radius: var(--border-radius);
@@ -146,6 +146,7 @@
     align-items: center;
     justify-content: center;
     color: var(--modest-text-color);
+    fill: currentColor;
 
     svg {
       display: block;
@@ -158,7 +159,7 @@
     display: flex;
     flex: 1 1 auto;
     flex-flow: column;
-    gap: var(--gap-default);
+    gap: var(--gap-mini);
     min-width: 0;
   }
 
@@ -171,11 +172,10 @@
 
   &__head-meta {
     display: flex;
-    flex: 0 0 auto;
-    flex-flow: column;
-    align-items: flex-end;
-    gap: var(--gap-micro);
-    text-align: end;
+    flex: 0 1 auto;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-small);
   }
 
   &__recording-badge {
@@ -213,15 +213,6 @@
   &__username {
     font-weight: bold;
     color: var(--stream-tech-chip-video-codec-color);
-  }
-
-  &__viewer-count {
-    font-weight: bold;
-  }
-
-  &__channel_type {
-    font-weight: bold;
-    color: var(--stream-tech-chip-audio-codec-color);
   }
 
   &__provider {
@@ -388,6 +379,12 @@
     font-weight: 700;
     padding: var(--padding-micro) var(--padding-small) !important;
 
+    &--live {
+      color: var(--theme-success-text) !important;
+      background-color: var(--theme-success-soft) !important;
+      border-color: var(--theme-success-border) !important;
+    }
+
     &--container {
       color: var(--stream-tech-chip-container-color) !important;
       background-color: var(--stream-tech-chip-container-background-color) !important;
@@ -428,11 +425,6 @@
   @media (max-width: size.$dashboard-mobile-breakpoint) {
     &__item-head {
       flex-flow: column;
-    }
-
-    &__head-meta {
-      align-items: flex-start;
-      text-align: start;
     }
   }
 
