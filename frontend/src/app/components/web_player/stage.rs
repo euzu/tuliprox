@@ -1,12 +1,14 @@
 use super::{
+    controls::{action_for_key, AutoplayCountdown, KeyGuard, PlayerAction, NEXT_EPISODE_COUNTDOWN_SECS, SHORTCUT_HELP},
     home::is_forbidden_error,
     media::{self, Attached, AttachedProgress, VideoEventKind, VideoProgressPayload, VideoSnapshot},
     progress::{PlayProgressTarget, ProgressSaveState, SAVE_INTERVAL_MS},
-    WebProgressGate,
+    PlayRequest, WebProgressGate,
 };
 use crate::{
-    app::components::{LoadingIndicator, NoContent},
-    i18n::use_translation,
+    app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton},
+    hooks::{is_interactive_target, use_key_down},
+    i18n::{use_translation, YewI18n},
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
 use gloo_timers::callback::Interval;
@@ -94,6 +96,8 @@ struct ProgressRunner {
     state: RefCell<ProgressSaveState>,
     video: RefCell<Option<Element>>,
     observer: RefCell<Option<Weak<ProgressObserver>>>,
+    /// Told whether the picture ended (`true`) or plays again (`false`).
+    ended_mirror: Rc<RefCell<Option<Callback<bool>>>>,
 }
 
 impl ProgressRunner {
@@ -108,6 +112,7 @@ impl ProgressRunner {
             state: RefCell::new(state),
             video: RefCell::default(),
             observer: RefCell::default(),
+            ended_mirror: Rc::default(),
         }
     }
 
@@ -180,6 +185,13 @@ impl ProgressRunner {
         Some((generation, observer))
     }
 
+    fn emit_ended(&self, ended: bool) {
+        let mirror = self.ended_mirror.borrow().clone();
+        if let Some(mirror) = mirror {
+            mirror.emit(ended);
+        }
+    }
+
     fn handle_video_event(self: &Rc<Self>, video: &Element, payload: VideoProgressPayload) {
         self.sync_forbidden();
         match payload.kind {
@@ -189,12 +201,20 @@ impl ProgressRunner {
                     media::seek_to(video, f64::from(secs));
                 }
             }
-            VideoEventKind::Pause | VideoEventKind::Seeked | VideoEventKind::Ended => {
+            VideoEventKind::Pause | VideoEventKind::Seeked => {
                 let job = self.state.borrow_mut().record_sample(payload.sample());
                 if let Some(job) = job {
                     self.spawn_save(job);
                 }
             }
+            VideoEventKind::Ended => {
+                let job = self.state.borrow_mut().record_sample(payload.sample());
+                if let Some(job) = job {
+                    self.spawn_save(job);
+                }
+                self.emit_ended(true);
+            }
+            VideoEventKind::Play => self.emit_ended(false),
         }
     }
 
@@ -353,6 +373,116 @@ pub struct WebPlayerStageProps {
     /// Watch progress coordinates for movies and episodes; `None` for live channels.
     #[prop_or_default]
     pub progress: Option<PlayProgressTarget>,
+    /// Episode to offer when this one ends; `None` for movies, channels and the last episode.
+    #[prop_or_default]
+    pub next_episode: Option<Rc<PlayRequest>>,
+    /// Asked to play `next_episode` instead of the title on stage.
+    #[prop_or_default]
+    pub on_next_episode: Callback<PlayRequest>,
+    /// Buttons of the page around, shown first in the bar below the picture.
+    #[prop_or_default]
+    pub tools: Html,
+}
+
+/// What the next-episode panel shows and answers.
+struct NextPanelArgs<'a> {
+    translate: &'a YewI18n,
+    title: &'a str,
+    seconds: u32,
+    on_play_next: Callback<String>,
+    on_cancel_next: Callback<String>,
+}
+
+fn next_episode_panel(args: NextPanelArgs<'_>) -> Html {
+    let NextPanelArgs { translate, title, seconds, on_play_next, on_cancel_next } = args;
+    html! {
+        <div class="tp__web-player-stage__next-panel">
+            <strong>{ title }</strong>
+            <span>{ translate.t("LABEL.WEB_PLAYER_NEXT_EPISODE_IN").replace("{seconds}", &seconds.to_string()) }</span>
+            <TextButton
+                class="primary"
+                name="play-next-episode"
+                icon="Play"
+                title={translate.t("LABEL.WEB_PLAYER_PLAY_NEXT_NOW")}
+                onclick={on_play_next}
+            />
+            <TextButton name="cancel-next-episode" title={translate.t("LABEL.CANCEL")} onclick={on_cancel_next} />
+        </div>
+    }
+}
+
+/// What the stage toolbar shows and answers.
+struct StageToolbarArgs<'a> {
+    translate: &'a YewI18n,
+    pip_enabled: bool,
+    on_fullscreen: Callback<String>,
+    on_picture: Callback<String>,
+    on_help: Callback<String>,
+}
+
+fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
+    let StageToolbarArgs { translate, pip_enabled, on_fullscreen, on_picture, on_help } = args;
+    html! {
+        <>
+            <TextButton
+                name="fullscreen"
+                icon="Expand"
+                title={translate.t("LABEL.WEB_PLAYER_FULLSCREEN")}
+                onclick={on_fullscreen}
+            />
+            if pip_enabled {
+                <TextButton
+                    name="picture-in-picture"
+                    icon="Video"
+                    title={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
+                    onclick={on_picture}
+                />
+            }
+            <TextButton
+                name="shortcuts-help"
+                icon="Help"
+                title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+                onclick={on_help}
+            />
+        </>
+    }
+}
+
+/// What the shortcuts dialog shows and answers.
+struct ShortcutsDialogArgs<'a> {
+    translate: &'a YewI18n,
+    on_close: Callback<()>,
+    on_close_named: Callback<String>,
+}
+
+fn shortcuts_dialog(args: ShortcutsDialogArgs<'_>) -> Html {
+    let ShortcutsDialogArgs { translate, on_close, on_close_named } = args;
+    html! {
+        <CustomDialog
+            class="tp__content-dialog"
+            open={true}
+            modal={true}
+            close_on_backdrop_click={true}
+            on_close={Some(on_close)}
+            aria_label={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+        >
+            <h2>{ translate.t("LABEL.WEB_PLAYER_SHORTCUTS") }</h2>
+            <div class="tp__web-player-stage__help">
+                { for SHORTCUT_HELP.iter().map(|&(keys, label_key)| html! {
+                    <>
+                        <strong>{ keys }</strong>
+                        <span>{ translate.t(label_key) }</span>
+                    </>
+                }) }
+            </div>
+            <div class="tp__dialog__toolbar">
+                <div class="tp__dialog__toolbar-left"></div>
+                <div class="tp__dialog__toolbar-right">
+                    <TextButton name="close-shortcuts" title={translate.t("LABEL.CLOSE")} onclick={on_close_named} />
+                </div>
+            </div>
+        </CustomDialog>
+    }
 }
 
 /// The picture of the web player: starts the title, keeps its place on the server and gives it back.
@@ -374,6 +504,109 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             })
         })
     };
+
+    let stage_ref = use_node_ref();
+    let ended = use_state(|| false);
+    let panel_cancelled = use_state(|| false);
+    let countdown = use_state(AutoplayCountdown::default);
+    let help_open = use_state(|| false);
+    let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
+    {
+        // The runner lives in the memo above; the mirror always holds the newest setters.
+        let (ended, panel_cancelled, countdown) = (ended.clone(), panel_cancelled.clone(), countdown.clone());
+        *player.progress.ended_mirror.borrow_mut() = Some(Callback::from(move |is_ended: bool| {
+            ended.set(is_ended);
+            if !is_ended {
+                panel_cancelled.set(false);
+                countdown.set(AutoplayCountdown::default());
+            }
+        }));
+    }
+    {
+        let (ended, panel_cancelled, countdown) = (ended.clone(), panel_cancelled.clone(), countdown.clone());
+        let next_id = props.next_episode.as_ref().map(|request| request.virtual_id);
+        use_effect_with((props.virtual_id, next_id), move |_| {
+            ended.set(false);
+            panel_cancelled.set(false);
+            countdown.set(AutoplayCountdown::default());
+            || ()
+        });
+    }
+    let panel_active = *ended && !*panel_cancelled && props.next_episode.is_some();
+    {
+        let (countdown, next_episode, on_next_episode) =
+            (countdown.clone(), props.next_episode.clone(), props.on_next_episode.clone());
+        use_effect_with(panel_active, move |active| {
+            let mut interval = None;
+            if *active {
+                // The state handle keeps the value of its render, so the timer counts on its own.
+                let mut current = AutoplayCountdown::start(NEXT_EPISODE_COUNTDOWN_SECS);
+                countdown.set(current);
+                let shown = countdown.setter();
+                let tick = move || {
+                    let done = current.tick();
+                    shown.set(current);
+                    if let Some(next) = next_episode.as_ref().filter(|_| done) {
+                        on_next_episode.emit((**next).clone());
+                    }
+                };
+                interval = Some(Interval::new(1000, tick));
+            }
+            move || drop(interval)
+        });
+    }
+    {
+        let (video_ref, stage_ref) = (video.clone(), stage_ref.clone());
+        let is_live = props.progress.is_none();
+        let dialog_shown = *help_open;
+        let pip = *pip_enabled;
+        use_key_down((dialog_shown, is_live, pip), move |event: &KeyboardEvent| {
+            if dialog_shown {
+                return;
+            }
+            let Some(video) = video_ref.cast::<Element>() else {
+                return;
+            };
+            let guard = KeyGuard {
+                ctrl: event.ctrl_key(),
+                alt: event.alt_key(),
+                meta: event.meta_key(),
+                default_prevented: event.default_prevented(),
+                target_blocked: is_interactive_target(event),
+                is_live,
+                pip_enabled: pip,
+            };
+            let Some(action) = action_for_key(&event.key(), guard) else {
+                return;
+            };
+            // Claimed keys are kept from the native controls, so they never act twice.
+            match action {
+                PlayerAction::TogglePlay => {
+                    event.prevent_default();
+                    media::toggle_play(&video);
+                }
+                PlayerAction::ToggleMute => {
+                    event.prevent_default();
+                    media::toggle_mute(&video);
+                }
+                PlayerAction::SeekBy(delta) => {
+                    event.prevent_default();
+                    media::seek_by(&video, f64::from(delta));
+                }
+                PlayerAction::ToggleFullscreen => {
+                    event.prevent_default();
+                    if let Some(stage) = stage_ref.cast::<Element>() {
+                        media::toggle_fullscreen(&stage);
+                    }
+                }
+                PlayerAction::TogglePictureInPicture => {
+                    event.prevent_default();
+                    media::toggle_picture_in_picture(&video);
+                }
+                PlayerAction::ChannelUp | PlayerAction::ChannelDown => {}
+            }
+        });
+    }
 
     {
         let player = Rc::clone(&player);
@@ -444,27 +677,111 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let (player, virtual_id, progress) = (Rc::clone(&player), props.virtual_id, props.progress);
         Callback::from(move |()| player.play(virtual_id, progress))
     };
-    html! {
-        <div class="tp__web-player-stage">
-            {
-                match &*shown {
-                    Shown::Playing(session) => html! {
-                        <video key={session.session_id.clone()} ref={video} controls={true} playsinline={true}
-                            aria-label={session.title.clone()} />
-                    },
-                    Shown::Failed(problem) => html! {
-                        <NoContent
-                            icon="Warn"
-                            text={translate.t(problem.text_key())}
-                            action_label={if problem.can_retry() { translate.t("LABEL.RETRY") } else { String::new() }}
-                            action_icon="Refresh"
-                            onaction={problem.can_retry().then_some(retry)}
-                        />
-                    },
-                    Shown::Loading => html! { <LoadingIndicator loading={true} /> },
-                    Shown::Idle => Html::default(),
-                }
+    let on_fullscreen = {
+        let stage_ref = stage_ref.clone();
+        Callback::from(move |_: String| {
+            if let Some(stage) = stage_ref.cast::<Element>() {
+                media::toggle_fullscreen(&stage);
             }
+        })
+    };
+    let on_picture = {
+        let video_ref = video.clone();
+        Callback::from(move |_: String| {
+            if let Some(video) = video_ref.cast::<Element>() {
+                media::toggle_picture_in_picture(&video);
+            }
+        })
+    };
+    let on_help_open = {
+        let help_open = help_open.clone();
+        Callback::from(move |_: String| help_open.set(true))
+    };
+    let on_help_close = {
+        let help_open = help_open.clone();
+        Callback::from(move |()| help_open.set(false))
+    };
+    let on_help_close_named = {
+        let help_open = help_open.clone();
+        Callback::from(move |_: String| help_open.set(false))
+    };
+    let on_play_next = {
+        let (next, on_next, ended, countdown) =
+            (props.next_episode.clone(), props.on_next_episode.clone(), ended.clone(), countdown.clone());
+        Callback::from(move |_: String| {
+            countdown.set(AutoplayCountdown::default());
+            ended.set(false);
+            if let Some(next) = &next {
+                on_next.emit((**next).clone());
+            }
+        })
+    };
+    let on_cancel_next = {
+        let (panel_cancelled, countdown) = (panel_cancelled.clone(), countdown.clone());
+        Callback::from(move |_: String| {
+            panel_cancelled.set(true);
+            countdown.set(AutoplayCountdown::default());
+        })
+    };
+    // Always one node: a child that comes and goes would make a new video element of the one before it.
+    let next_panel = props.next_episode.as_ref().filter(|_| panel_active).map_or_else(Html::default, |next| {
+        next_episode_panel(NextPanelArgs {
+            translate: &translate,
+            title: &next.title,
+            seconds: countdown.remaining(),
+            on_play_next,
+            on_cancel_next,
+        })
+    });
+    let toolbar = if session.is_some() {
+        stage_toolbar(StageToolbarArgs {
+            translate: &translate,
+            pip_enabled: *pip_enabled,
+            on_fullscreen,
+            on_picture,
+            on_help: on_help_open,
+        })
+    } else {
+        Html::default()
+    };
+    let help_dialog = if *help_open {
+        shortcuts_dialog(ShortcutsDialogArgs {
+            translate: &translate,
+            on_close: on_help_close,
+            on_close_named: on_help_close_named,
+        })
+    } else {
+        Html::default()
+    };
+    html! {
+        <div class="tp__web-player-stage" ref={stage_ref}>
+            <div class="tp__web-player-stage__screen">
+                {
+                    match &*shown {
+                        Shown::Playing(session) => html! {
+                            <video key={session.session_id.clone()} ref={video} controls={true} playsinline={true}
+                                aria-label={session.title.clone()} />
+                        },
+                        Shown::Failed(problem) => html! {
+                            <NoContent
+                                icon="Warn"
+                                text={translate.t(problem.text_key())}
+                                action_label={if problem.can_retry() { translate.t("LABEL.RETRY") } else { String::new() }}
+                                action_icon="Refresh"
+                                onaction={problem.can_retry().then_some(retry)}
+                            />
+                        },
+                        Shown::Loading => html! { <LoadingIndicator loading={true} /> },
+                        Shown::Idle => Html::default(),
+                    }
+                }
+                { next_panel }
+            </div>
+            <div class="tp__web-player-stage__toolbar">
+                { props.tools.clone() }
+                { toolbar }
+            </div>
+            { help_dialog }
         </div>
     }
 }

@@ -164,6 +164,7 @@ export function observeProgress(video, onEvent) {
   };
   const onSeeked = () => emit('seeked');
   const onEnded = () => emit('ended');
+  const onPlay = () => emit('play');
 
   video.addEventListener('loadedmetadata', onLoadedMetadata);
   video.addEventListener('durationchange', onDurationChange);
@@ -171,6 +172,7 @@ export function observeProgress(video, onEvent) {
   video.addEventListener('pause', onPause);
   video.addEventListener('seeked', onSeeked);
   video.addEventListener('ended', onEnded);
+  video.addEventListener('play', onPlay);
 
   if (video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0) {
     queueMicrotask(() => emit('metadata'));
@@ -185,7 +187,59 @@ export function observeProgress(video, onEvent) {
     video.removeEventListener('pause', onPause);
     video.removeEventListener('seeked', onSeeked);
     video.removeEventListener('ended', onEnded);
+    video.removeEventListener('play', onPlay);
   }
 
   return { detach, snapshot: () => JSON.stringify(readState()) };
+}
+
+// Player controls around the video; every call stays silent when the browser cannot do it.
+export function togglePlay(video) {
+  if (!video) return;
+  if (video.paused || video.ended) video.play().catch(() => {});
+  else video.pause();
+}
+
+export function toggleMute(video) {
+  if (video) video.muted = !video.muted;
+}
+
+export function seekBy(video, deltaSeconds) {
+  if (!video || !Number.isFinite(deltaSeconds)) return;
+  const duration = video.duration;
+  const target = (video.currentTime || 0) + deltaSeconds;
+  video.currentTime = Number.isFinite(duration) && duration > 0
+    ? Math.min(Math.max(target, 0), duration)
+    : Math.max(target, 0);
+}
+
+export function toggleFullscreen(element) {
+  if (!element) return;
+  if (document.fullscreenElement) document.exitFullscreen()?.catch(() => {});
+  else element.requestFullscreen?.()?.catch(() => {});
+}
+
+export function isFullscreen() {
+  return Boolean(document.fullscreenElement);
+}
+
+export function togglePictureInPicture(video) {
+  if (!video) return;
+  if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+  else video.requestPictureInPicture?.().catch(() => {});
+}
+
+export function pictureInPictureEnabled() {
+  return Boolean(document.pictureInPictureEnabled);
+}
+
+export function dialogOpen() {
+  return Boolean(document.querySelector('.tp__custom-dialog'));
+}
+
+// Brings one loaded channel into view; the guide names its playing row instead of an id.
+export function scrollChannelIntoView(virtualId) {
+  const byId = document.querySelector(`[data-web-channel-id="${virtualId}"]`);
+  const active = byId ?? document.querySelector('.tp__epg__channel-active');
+  active?.scrollIntoView({ block: 'nearest' });
 }

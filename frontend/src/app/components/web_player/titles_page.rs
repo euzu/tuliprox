@@ -31,14 +31,14 @@ pub fn WebPlayerTitles(props: &WebPlayerTitlesProps) -> Html {
             <div class="tp__web-player-page__catalog" hidden={playing.is_some()}>
                 <TitlesView
                     kind={props.kind}
-                    {on_play}
+                    on_play={on_play.clone()}
                     open_virtual_id={props.open_virtual_id}
                     progress_refresh_tick={*progress_refresh_tick}
                     covered={playing.is_some()}
                 />
             </div>
             if let Some(request) = &*playing {
-                <WebPlayerWatching request={request.clone()} {on_back} />
+                <WebPlayerWatching request={request.clone()} {on_back} on_play={on_play.clone()} />
             }
         </div>
     }

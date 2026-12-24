@@ -1812,6 +1812,19 @@ The player has these pages:
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title.
 
+When an episode ends, the next one starts after 10 seconds unless it is cancelled. The next episode is known when the
+series was opened from its details page, not from *Continue watching*.
+
+| Key                      | Action                                    |
+|:-------------------------|:------------------------------------------|
+| `Space`, `K`             | Play or pause                             |
+| `F`                      | Full screen                               |
+| `M`                      | Mute or unmute                            |
+| `Left`, `Right`          | Back or forward 10 seconds, not for live  |
+| `P`                      | Picture in picture, if the browser has it |
+| `Page Up`, `Page Down`   | Previous or next channel of the list      |
+| `Esc`                    | Leave full screen, then go back           |
+
 ```yaml
 web_player:
   max_streams: 10

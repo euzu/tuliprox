@@ -297,6 +297,10 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             on_load.emit(HomeRowKind::ContinueWatching);
         })
     };
+    let on_play_again = {
+        let set_playing = playing.setter();
+        use_callback((), move |request: PlayRequest, ()| set_playing.set(Some(request)))
+    };
 
     use_search_loader(
         Rc::clone(&service),
@@ -333,7 +337,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                 </div>
             </div>
             if let Some(request) = &*playing {
-                <WebPlayerWatching request={request.clone()} {on_back} />
+                <WebPlayerWatching request={request.clone()} {on_back} on_play={on_play_again.clone()} />
             }
         </div>
     }

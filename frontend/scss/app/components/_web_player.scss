@@ -40,9 +40,15 @@
     z-index: 1;
     display: flex;
     flex: 0 0 auto;
+    flex-flow: row wrap;
+    gap: var(--gap-default);
     justify-content: flex-end;
     padding-block-end: var(--padding-small);
     background-color: var(--background-color);
+  }
+
+  &__channel-wrap {
+    display: block;
   }
 
   // The guide scrolls inside itself in both directions.
@@ -117,22 +123,66 @@
 }
 
 .tp__web-player-stage {
-  position: relative;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-flow: column nowrap;
   flex: 0 1 auto;
   width: 100%;
   min-height: 0;
-  aspect-ratio: 16 / 9;
-  overflow: hidden;
-  border-radius: var(--border-radius);
-  background-color: var(--card-background-color);
 
-  video {
+  &__screen {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     width: 100%;
+    min-height: 0;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: var(--border-radius);
+    background-color: var(--card-background-color);
+
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+
+  &__toolbar {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    padding-block-start: var(--padding-small);
+  }
+
+  &__next-panel {
+    position: absolute;
+    inset-inline-end: var(--padding-default);
+    bottom: var(--padding-larger);
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    padding: var(--padding-default);
+    border-radius: var(--border-radius);
+    background-color: var(--background-color);
+    color: var(--text-color);
+  }
+
+  &__help {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: var(--gap-small) var(--gap-large);
+  }
+
+  &:fullscreen {
     height: 100%;
-    object-fit: contain;
+    background-color: var(--background-color);
+
+    .tp__web-player-stage__screen {
+      flex: 1 1 auto;
+      aspect-ratio: auto;
+    }
   }
 }
 

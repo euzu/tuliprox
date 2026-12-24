@@ -34,6 +34,42 @@ pub(super) fn initial_live_group(live_favourites_count: usize, groups: &[UserLiv
     }
 }
 
+/// Direction of a channel step through the loaded list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChannelStep {
+    /// `PageUp`: the entry before the current one.
+    Up,
+    /// `PageDown`: the entry after the current one.
+    Down,
+}
+
+/// Index one step from `current` in a list of `len`, wrapping at both ends.
+pub(super) fn channel_step_index(current: Option<usize>, len: usize, step: ChannelStep) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current.filter(|index| *index < len) {
+        Some(index) => Some(match step {
+            ChannelStep::Up => (index + len - 1) % len,
+            ChannelStep::Down => (index + 1) % len,
+        }),
+        None => Some(match step {
+            ChannelStep::Up => len - 1,
+            ChannelStep::Down => 0,
+        }),
+    }
+}
+
+/// The channel one step from `current_id` among the loaded channels, if any.
+pub(super) fn channel_stepped(
+    items: &[Rc<UserLiveChannelDto>],
+    current_id: Option<u32>,
+    step: ChannelStep,
+) -> Option<Rc<UserLiveChannelDto>> {
+    let current = current_id.and_then(|id| items.iter().position(|channel| channel.virtual_id == id));
+    channel_step_index(current, items.len(), step).map(|index| Rc::clone(&items[index]))
+}
+
 pub(super) fn favourites_page_to_live_page(page: PlayerFavouritesPageDto) -> UserLivePageDto<UserLiveChannelDto> {
     let items = page
         .items
@@ -342,6 +378,52 @@ mod tests {
 
         let list = after(list, vec![ChannelAction::Open(named_favourites.clone(), None)]);
         assert_eq!(list.request(), Some(PageRequest { serial: 2, group: named_favourites, offset: 0, window: None }));
+    }
+
+    #[test]
+    fn channel_step_wraps_with_zero_one_and_many_channels() {
+        use ChannelStep::{Down, Up};
+        assert_eq!(channel_step_index(None, 0, Up), None);
+        assert_eq!(channel_step_index(None, 0, Down), None);
+        assert_eq!(channel_step_index(Some(0), 0, Down), None);
+
+        assert_eq!(channel_step_index(None, 1, Up), Some(0));
+        assert_eq!(channel_step_index(None, 1, Down), Some(0));
+        assert_eq!(channel_step_index(Some(0), 1, Up), Some(0));
+        assert_eq!(channel_step_index(Some(0), 1, Down), Some(0));
+
+        assert_eq!(channel_step_index(Some(0), 5, Up), Some(4));
+        assert_eq!(channel_step_index(Some(4), 5, Down), Some(0));
+        assert_eq!(channel_step_index(Some(2), 5, Up), Some(1));
+        assert_eq!(channel_step_index(Some(2), 5, Down), Some(3));
+        assert_eq!(channel_step_index(None, 5, Up), Some(4));
+        assert_eq!(channel_step_index(None, 5, Down), Some(0));
+        assert_eq!(channel_step_index(Some(9), 5, Down), Some(0));
+    }
+
+    #[test]
+    fn channel_stepped_finds_the_neighbour_in_the_loaded_list() {
+        use ChannelStep::{Down, Up};
+        let items: Vec<Rc<UserLiveChannelDto>> = [10, 20, 30]
+            .into_iter()
+            .map(|virtual_id| {
+                Rc::new(UserLiveChannelDto {
+                    virtual_id,
+                    name: format!("Channel {virtual_id}"),
+                    channel_no: virtual_id,
+                    logo: String::new(),
+                    group: "News".to_string(),
+                    epg_channel_id: None,
+                    has_catchup: false,
+                })
+            })
+            .collect();
+        assert_eq!(channel_stepped(&items, Some(10), Up).map(|c| c.virtual_id), Some(30));
+        assert_eq!(channel_stepped(&items, Some(30), Down).map(|c| c.virtual_id), Some(10));
+        assert_eq!(channel_stepped(&items, Some(20), Down).map(|c| c.virtual_id), Some(30));
+        assert_eq!(channel_stepped(&items, None, Down).map(|c| c.virtual_id), Some(10));
+        assert_eq!(channel_stepped(&items, Some(999), Up).map(|c| c.virtual_id), Some(30));
+        assert_eq!(channel_stepped(&[], Some(10), Down), None);
     }
 
     #[test]

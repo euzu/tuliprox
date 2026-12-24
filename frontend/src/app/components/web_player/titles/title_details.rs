@@ -9,8 +9,8 @@ use super::{
     },
     backdrop::BackdropStage,
     model::{
-        choose_backdrop, episode_play_title, format_rating, series_hero_episode, BackdropImage, CachedTitleDetails,
-        PlayRequest, RequestGuard,
+        choose_backdrop, episode_name, episode_play_requests, episode_play_title, format_rating, series_hero_episode,
+        BackdropImage, CachedTitleDetails, PlayRequest, RequestGuard,
     },
 };
 use crate::{
@@ -55,14 +55,33 @@ pub struct TitleDetailsProps {
     pub on_cache_details: Option<Callback<(TitleKind, u32, CachedTitleDetails)>>,
 }
 
-#[derive(Properties, Clone, PartialEq)]
+#[derive(Properties, Clone)]
 struct EpisodeCardProps {
     series_virtual_id: u32,
     series_title: String,
     episode: CatalogEpisodeDto,
     progress_percent: Option<u32>,
     start_secs: Option<u32>,
+    /// The episode after this one, ready to play.
+    next_episode: Option<Rc<PlayRequest>>,
     on_play: Callback<PlayRequest>,
+}
+
+impl PartialEq for EpisodeCardProps {
+    fn eq(&self, other: &Self) -> bool {
+        let same_next = match (&self.next_episode, &other.next_episode) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_next
+            && self.series_virtual_id == other.series_virtual_id
+            && self.series_title == other.series_title
+            && self.episode == other.episode
+            && self.progress_percent == other.progress_percent
+            && self.start_secs == other.start_secs
+            && self.on_play == other.on_play
+    }
 }
 
 #[component]
@@ -88,17 +107,21 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
         let virtual_id = episode.virtual_id;
         let series_id = props.series_virtual_id;
         let start_secs = props.start_secs;
+        let next_episode = props.next_episode.clone();
         Callback::from(move |_: MouseEvent| {
-            on_play.emit(PlayRequest {
-                virtual_id,
-                title: play_title.clone(),
-                progress: Some(PlayProgressTarget {
-                    kind: WatchProgressKind::Episode,
-                    item_id: virtual_id,
-                    series_id: Some(series_id),
-                    start_secs,
-                }),
-            });
+            on_play.emit(
+                PlayRequest::new(
+                    virtual_id,
+                    play_title.clone(),
+                    Some(PlayProgressTarget {
+                        kind: WatchProgressKind::Episode,
+                        item_id: virtual_id,
+                        series_id: Some(series_id),
+                        start_secs,
+                    }),
+                )
+                .with_next_episode(next_episode.clone()),
+            );
         })
     };
     let onerror = {
@@ -129,7 +152,7 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
             <div class="tp__web-titles-details__episode-body">
                 <div class="tp__web-titles-details__episode-head">
                     <span class="tp__web-titles-details__episode-title">
-                        { format!("{}. {}", episode.episode, episode.title) }
+                        { format!("{}. {}", episode.episode, episode_name(episode)) }
                     </span>
                     if let Some(duration) = episode.duration.as_deref().filter(|d| !d.trim().is_empty()) {
                         <span class="tp__web-titles-details__episode-duration">{ duration }</span>
@@ -150,24 +173,35 @@ struct HeroPlayAction {
     on_beginning: Option<Callback<String>>,
 }
 
+/// What the hero play buttons start.
+struct HeroPlayTarget {
+    virtual_id: u32,
+    title: String,
+    kind: WatchProgressKind,
+    series_id: Option<u32>,
+    resume_secs: Option<u32>,
+    next_episode: Option<Rc<PlayRequest>>,
+}
+
 fn build_hero_play_action(
     translate: &YewI18n,
     on_play: &Callback<PlayRequest>,
-    virtual_id: u32,
-    title: String,
-    target_kind: WatchProgressKind,
-    series_id: Option<u32>,
-    resume_secs: Option<u32>,
+    target: HeroPlayTarget,
 ) -> HeroPlayAction {
+    let HeroPlayTarget { virtual_id, title, kind: target_kind, series_id, resume_secs, next_episode } = target;
     let make_cb = |start_secs: Option<u32>| {
         let on_play = on_play.clone();
         let title = title.clone();
+        let next_episode = next_episode.clone();
         Callback::from(move |_: String| {
-            on_play.emit(PlayRequest {
-                virtual_id,
-                title: title.clone(),
-                progress: Some(PlayProgressTarget { kind: target_kind, item_id: virtual_id, series_id, start_secs }),
-            });
+            on_play.emit(
+                PlayRequest::new(
+                    virtual_id,
+                    title.clone(),
+                    Some(PlayProgressTarget { kind: target_kind, item_id: virtual_id, series_id, start_secs }),
+                )
+                .with_next_episode(next_episode.clone()),
+            );
         })
     };
     if let Some(pos) = resume_secs.filter(|&pos| pos > 0) {
@@ -314,6 +348,12 @@ fn render_series_seasons(
     }
 
     let series_id = series.details.virtual_id;
+    // Successor of each episode in listed order, built once from the loaded seasons.
+    let successors: HashMap<u32, Option<Rc<PlayRequest>>> =
+        episode_play_requests(&series.details.title, series_id, &series.seasons, episode_progress, progress_loaded)
+            .into_iter()
+            .map(|request| (request.virtual_id, request.next_episode.clone()))
+            .collect();
     let tabs: Vec<TabItem> = series
         .seasons
         .iter()
@@ -330,6 +370,7 @@ fn render_series_seasons(
                             || progress_loaded.then_some(0),
                             |dto| Some(resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched)),
                         );
+                        let next_episode = successors.get(&ep.virtual_id).cloned().unwrap_or_default();
                         html! {
                             <EpisodeCard
                                 key={ep.virtual_id}
@@ -338,6 +379,7 @@ fn render_series_seasons(
                                 episode={ep.clone()}
                                 {progress_percent}
                                 {start_secs}
+                                {next_episode}
                                 on_play={on_play.clone()}
                             />
                         }
@@ -421,11 +463,14 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
             let play_action = Some(build_hero_play_action(
                 args.translate,
                 args.on_play,
-                details.virtual_id,
-                details.title.clone(),
-                WatchProgressKind::Movie,
-                None,
-                resume_secs,
+                HeroPlayTarget {
+                    virtual_id: details.virtual_id,
+                    title: details.title.clone(),
+                    kind: WatchProgressKind::Movie,
+                    series_id: None,
+                    resume_secs,
+                    next_episode: None,
+                },
             ));
             render_details_hero(
                 args.translate,
@@ -444,14 +489,27 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
             let play_action =
                 series_hero_episode(&series.seasons, active_season_num, args.episode_progress).map(|(ep, pos)| {
                     let resume_secs = if pos > 0 { Some(pos) } else { args.progress_loaded.then_some(0) };
+                    let next_episode = episode_play_requests(
+                        &series.details.title,
+                        series.details.virtual_id,
+                        &series.seasons,
+                        args.episode_progress,
+                        args.progress_loaded,
+                    )
+                    .into_iter()
+                    .find(|request| request.virtual_id == ep.virtual_id)
+                    .and_then(|request| request.next_episode.clone());
                     build_hero_play_action(
                         args.translate,
                         args.on_play,
-                        ep.virtual_id,
-                        episode_play_title(&series.details.title, ep),
-                        WatchProgressKind::Episode,
-                        Some(series.details.virtual_id),
-                        resume_secs,
+                        HeroPlayTarget {
+                            virtual_id: ep.virtual_id,
+                            title: episode_play_title(&series.details.title, ep),
+                            kind: WatchProgressKind::Episode,
+                            series_id: Some(series.details.virtual_id),
+                            resume_secs,
+                            next_episode,
+                        },
                     )
                 });
             html! {
