@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "Reguläre Ausdrücke über Stream-Namen; ein Stream muss einem entsprechen, um geprüft zu werden. Leer behält jeden Stream.",
   "settings.sources.items.exclude.title": "Ausschließen",
   "settings.sources.items.exclude.description": "Reguläre Ausdrücke über Stream-Namen; ein passender Stream wird übersprungen.",
+  "settings.sources.items.linear.title": "Lineare Sender",
+  "settings.sources.items.linear.description": "Reguläre Ausdrücke über die Namen normaler Sender wie ESPN 2; ihre Guide-Titel werden nach Spielen durchsucht. Der Sender braucht eine Guide-ID vom Anbieter.",
   "settings.sources.items.leagues.title": "Ligen",
   "settings.sources.items.leagues.description": "Ligen, gegen die diese Quelle matcht; leer nutzt die globale Ligaliste.",
   "settings.sources.items.teams.title": "Team-Muster",

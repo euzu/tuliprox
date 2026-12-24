@@ -23,6 +23,10 @@ pub struct InventoryStream {
     pub provider_stream_id: String,
     /// The input the stream came from.
     pub input: String,
+    /// The guide id of a linear channel, matched by its guide titles; empty for
+    /// every other stream.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub epg_id: String,
     /// The id of the `playlist.loaded` pass that last saw the stream. A record
     /// whose id is not the running pass is pruned when that pass completes.
     #[serde(default)]
@@ -61,6 +65,7 @@ mod tests {
             url: format!("https://provider.example/{key}.ts"),
             provider_stream_id: key.to_string(),
             input: "Provider A".to_string(),
+            epg_id: String::new(),
             last_pass: 1,
         }
     }

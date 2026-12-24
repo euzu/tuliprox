@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Matchday finds games on normal channels.** Channels listed under `sources[].linear`, such as ESPN 2, are searched by
+  their guide titles, and a game's event channel gets them as one more stream.
+- Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
+  `host-v1-4`).
 - New dark theme Graphite: neutral dark grey without a blue tint.
 - Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).
 - Artist biographies and similar artists from Last.fm for `getArtistInfo` and `getArtistInfo2` (`metadata_update.lastfm`, uses the scrobbling API key).

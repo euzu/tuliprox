@@ -11,7 +11,11 @@
 //! makes the result unreliable is returned as an error, so the host keeps the
 //! last good snapshot.
 
-use super::{cached_events, channel_number, Renderer, MAX_CHANNELS, MAX_PROGRAMMES};
+use super::{
+    cached_events, channel_number,
+    guide_titles::{match_titles, LinearChannel, TitleMatchInput},
+    Renderer, MAX_CHANNELS, MAX_PROGRAMMES,
+};
 use crate::{
     cache,
     lifecycle::{plan_channels, LifecycleInput, LifecyclePlan, MatchedStream, PlannedChannel, StreamMatchType},
@@ -37,6 +41,9 @@ const KIND_TARGET: &str = "target";
 /// The host allows the hook 5 s. Rendering stops this far into the call, so the
 /// stored plan, the logo pass and the answer still fit.
 const HOOK_BUDGET_SECS: i64 = 4;
+
+/// Matching guide titles stops this far into the call and leaves the rest to rendering.
+const GUIDE_BUDGET_SECS: i64 = 2;
 
 /// Whether the hook has spent its rendering budget.
 fn rendering_budget_spent(deadline_unix: i64) -> bool { clock::now_unix() >= deadline_unix }
@@ -256,6 +263,43 @@ fn emit_event_channels(
     Emitted { channels, programmes, stored, games, capped, rendering_stopped }
 }
 
+/// The linear channels of the target's inputs that show an event by their guide.
+/// A channel the user corrected to "ignore" stays out.
+fn linear_streams(
+    settings: &Settings,
+    target: &str,
+    inventories: &BTreeMap<String, BTreeMap<String, InventoryStream>>,
+    corrections: &user::Corrections,
+    events: &BTreeMap<String, crate::model::Event>,
+    hook_started: i64,
+) -> Result<Vec<MatchedStream>, String> {
+    let mut channels = Vec::new();
+    for (input, inventory) in inventories {
+        let Some(source) = settings.source_for(input).filter(|source| !source.linear.is_empty()) else { continue };
+        let leagues = if source.leagues.is_empty() { settings.league_codes() } else { source.leagues };
+        channels.extend(
+            inventory
+                .values()
+                .filter(|stream| !stream.epg_id.is_empty() && source.linear.matches(&stream.name))
+                .filter(|stream| corrections.get(input, &stream.stream_key) != Some(user::IGNORE))
+                .map(|stream| LinearChannel { stream, leagues: leagues.clone() }),
+        );
+    }
+    if channels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let aliases = user::matcher_aliases()?;
+    let input = TitleMatchInput {
+        settings,
+        target,
+        events,
+        aliases: &aliases,
+        now: hook_started,
+        deadline_unix: hook_started.saturating_add(GUIDE_BUDGET_SECS),
+    };
+    Ok(match_titles(&input, &channels))
+}
+
 /// The `reconcile` body.
 pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<ManagedChannelResult, String> {
     let hook_started = clock::now_unix();
@@ -354,6 +398,10 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
             });
         }
         inventories.insert(input.to_string(), inventory);
+    }
+
+    if kind == KIND_TARGET {
+        streams.extend(linear_streams(settings, name, &inventories, &corrections, &all_events, hook_started)?);
     }
 
     let input_state = LifecycleInput {
@@ -495,6 +543,7 @@ mod tests {
             url: format!("https://provider.example/{key}.ts"),
             provider_stream_id: key.to_string(),
             input: input.to_string(),
+            epg_id: String::new(),
             last_pass: 1,
         }
     }
@@ -573,6 +622,7 @@ mod tests {
             url: format!("https://{}.example/{key}.ts", input.replace(' ', "-").to_ascii_lowercase()),
             provider_stream_id: key.to_string(),
             input: input.to_string(),
+            epg_id: String::new(),
             last_pass: 1,
         };
         let mut inventories: BTreeMap<String, BTreeMap<String, InventoryStream>> = BTreeMap::new();

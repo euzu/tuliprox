@@ -2,8 +2,8 @@ id: matchday
 name: Matchday
 version: 0.1.0
 api_version: 1
-# managed-channel-hooks-v1-1 and host-v1-2 (request-playlist-update) are new in this release.
-min_tuliprox_version: 3.3.214
+# host-v1-4 (guide-programmes) is new in this release.
+min_tuliprox_version: 3.4.22
 category: automation
 author: tuliprox
 homepage: https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday

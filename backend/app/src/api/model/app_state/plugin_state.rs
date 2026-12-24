@@ -423,7 +423,9 @@ pub async fn load_plugins(
         services = services.with_request_playlist_update(playlist_update_handler(queue, Arc::clone(app_config)));
     }
     if let Some(binding) = jobs {
-        services = services.with_jobs(Arc::new(super::AppPluginJobs::new(binding.clone())));
+        services = services
+            .with_jobs(Arc::new(super::AppPluginJobs::new(binding.clone())))
+            .with_guide(Arc::new(super::AppPluginGuide::new(binding.clone())));
     } else {
         // CLI one-shot runs have no job bridge; run background playlist.loaded hooks inline
         // so managed-channel acquisition sees fresh plugin outputs.

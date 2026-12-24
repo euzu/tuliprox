@@ -388,6 +388,8 @@ impl OrderingEngine {
             };
             self.priority(left_facts)
                 .cmp(&self.priority(right_facts))
+                // A stream that names the game beats a normal channel that only shows it.
+                .then_with(|| (left_facts.match_method == Some("epg")).cmp(&(right_facts.match_method == Some("epg"))))
                 .then_with(|| left_facts.input_name.to_lowercase().cmp(&right_facts.input_name.to_lowercase()))
                 .then_with(|| left_facts.stream_key.cmp(right_facts.stream_key))
         });
@@ -399,6 +401,14 @@ impl OrderingEngine {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_guide_match_follows_the_streams_that_name_the_game() {
+        let guide = StreamFacts { input_name: "a", stream_key: "1", match_method: Some("epg"), ..facts("ESPN 2") };
+        let named = StreamFacts { input_name: "b", stream_key: "2", match_method: Some("fuzzy"), ..facts("Lions") };
+        let baseline = engine(Vec::new());
+        assert_eq!(baseline.order(&[guide, named]), [1, 0]);
+    }
 
     fn rule(rule_type: RuleType, value: &str, priority: i64) -> OrderingRule {
         OrderingRule { rule_type, value: value.to_string(), priority, ..OrderingRule::default() }

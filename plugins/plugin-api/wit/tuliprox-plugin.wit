@@ -836,3 +836,31 @@ world host-v1-3-plugin {
   include base;
   import host-v1-3;
 }
+
+// Additive ABI 1.x host interface: the stored programme guide of a target.
+interface host-v1-4 {
+  record guide-programme {
+    // Position of the channel in `channel-ids` of the call.
+    channel: u32,
+    start: s64,                    // unix seconds
+    stop: s64,
+    title: string,
+    sub-title: option<string>,
+    is-live: bool,
+    previously-shown: bool,
+  }
+
+  // The programmes of a few guide channels that overlap [start, end), from the guide the last update stored for
+  // `target`. A channel without a guide has no programmes in the answer. The list is ordered by the position of
+  // the channel, then by start.
+  // Limits: 200 channel ids of 256 bytes each and 14 days per call. The answer ends after 5000 programmes.
+  // Capability playlist_write and the playlist.managed-channels hook.
+  // Errors: "forbidden", "invalid-args:<reason>", "unknown-target:<name>", "unavailable" (no guide could be read).
+  guide-programmes: func(target: string, channel-ids: list<string>, start: s64, end: s64)
+      -> result<list<guide-programme>, string>;
+}
+
+world host-v1-4-plugin {
+  include base;
+  import host-v1-4;
+}

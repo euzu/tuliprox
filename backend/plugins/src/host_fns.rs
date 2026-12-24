@@ -13,7 +13,7 @@ use crate::{
 use shared::model::PluginHook;
 use std::sync::Arc;
 use tuliprox_core::utils::Clock;
-use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, host_v1_3, types};
+use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, host_v1_3, host_v1_4, types};
 
 /// The host-fn side of a [`crate::state::PluginEnv`]: what all instances of one
 /// plugin share.
@@ -27,6 +27,8 @@ pub(crate) struct PluginHostEnv {
     pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
     /// The app's job queue (`host-v1-3`); `None` -> `unavailable`.
     pub(crate) jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    /// The app's stored guides (`host-v1-4`); `None` -> `unavailable`.
+    pub(crate) guide: Option<Arc<dyn crate::guide::PluginGuide>>,
 }
 
 impl PluginHostEnv {
@@ -36,8 +38,9 @@ impl PluginHostEnv {
         request_playlist_update: Option<RequestPlaylistUpdate>,
         playlist_updates: Arc<PlaylistUpdateLimiter>,
         jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+        guide: Option<Arc<dyn crate::guide::PluginGuide>>,
     ) -> Self {
-        Self { log, kv, request_playlist_update, playlist_updates, jobs }
+        Self { log, kv, request_playlist_update, playlist_updates, jobs, guide }
     }
 }
 
@@ -258,6 +261,30 @@ impl host_v1_3::Host for HostState {
             return Err(crate::jobs::PluginJobError::Unavailable.wire());
         };
         jobs.cancel(&self.env.id, &lane, &id).map_err(|error| error.wire())
+    }
+}
+
+impl host_v1_4::Host for HostState {
+    async fn guide_programmes(
+        &mut self,
+        target: String,
+        channel_ids: Vec<String>,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<host_v1_4::GuideProgramme>, String> {
+        let env = Arc::clone(&self.env);
+        crate::guide::admit(env.capabilities, &env.hooks, &channel_ids, from, to)?;
+        let unavailable = || crate::guide::PluginGuideError::Unavailable.wire();
+        let guide = env.host.guide.clone().ok_or_else(unavailable)?;
+        let read = guide.programmes(target, channel_ids, from, to);
+        match tokio::time::timeout(crate::guide::READ_TIMEOUT, read).await {
+            Ok(Ok(channels)) => Ok(crate::guide::to_wit(channels)),
+            Ok(Err(error)) => Err(error.wire()),
+            Err(_) => {
+                log::warn!("plugin `{}`: reading the stored guide took too long", env.id);
+                Err(unavailable())
+            }
+        }
     }
 }
 
@@ -559,6 +586,61 @@ mod tests {
 
         end_call(&mut second).await;
         assert_eq!(reader.kv_get("second".to_string()).await.expect("get"), Some(vec![2]));
+    }
+
+    /// One channel with one programme for target "tv"; target "slow" never answers.
+    struct FakeGuide;
+
+    impl crate::guide::PluginGuide for FakeGuide {
+        fn programmes(&self, target: String, ids: Vec<String>, from: i64, _to: i64) -> crate::guide::GuideFuture {
+            Box::pin(async move {
+                match target.as_str() {
+                    "tv" => Ok(ids
+                        .iter()
+                        .map(|id| {
+                            let mut programme = shared::model::EpgProgramme::new(from, from + 10, "".into());
+                            programme.title = Some(id.as_str().into());
+                            vec![programme]
+                        })
+                        .collect()),
+                    "slow" => std::future::pending().await,
+                    _ => Err(crate::guide::PluginGuideError::UnknownTarget(target)),
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guide_programmes_checks_the_plugin_and_answers_from_the_stored_guide() {
+        use host_v1_4::Host as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = Capabilities { playlist_write: true, ..Capabilities::default() };
+        let state = |capabilities, guide: bool| {
+            let mut services = PluginServices::new(reqwest::Client::new(), dir.path().to_path_buf());
+            if guide {
+                services = services.with_guide(Arc::new(FakeGuide));
+            }
+            let hooks = Arc::from(vec![PluginHook::ManagedChannels]);
+            let env = Shared::new(services)
+                .env_for(&Arc::from("sports"), capabilities, hooks, Arc::from("{}"), Arc::from([]))
+                .expect("env");
+            HostState::new(env, 1 << 20)
+        };
+        let ids = || vec!["one".to_string(), "two".to_string()];
+
+        let rows = state(writer, true).guide_programmes("tv".to_string(), ids(), 5, 50).await.expect("guide");
+        let rows: Vec<(u32, i64, &str)> = rows.iter().map(|row| (row.channel, row.start, row.title.as_str())).collect();
+        assert_eq!(rows, [(0, 5, "one"), (1, 5, "two")]);
+
+        for (capabilities, guide, target, error) in [
+            (Capabilities::default(), true, "tv", "forbidden"),
+            (writer, false, "tv", "unavailable"),
+            (writer, true, "slow", "unavailable"),
+            (writer, true, "other", "unknown-target:other"),
+        ] {
+            let answer = state(capabilities, guide).guide_programmes(target.to_string(), ids(), 5, 50).await;
+            assert_eq!(answer.expect_err("refused"), error);
+        }
     }
 
     /// A job bridge that remembers what the guest asked for and answers from a script.

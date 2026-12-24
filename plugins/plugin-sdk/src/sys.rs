@@ -27,6 +27,14 @@ mod imp {
     pub(crate) fn cancel_job(lane: &str, id: &str) -> Result<(), String> {
         crate::bindings::tuliprox::plugin::host_v1_3::cancel_job(lane, id)
     }
+    pub(crate) fn guide_programmes(
+        target: &str,
+        channel_ids: &[String],
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<crate::guide::GuideProgramme>, String> {
+        crate::bindings::tuliprox::plugin::host_v1_4::guide_programmes(target, channel_ids, from, to)
+    }
     pub(crate) fn run_process(
         program: &str,
         args: &[String],
@@ -61,6 +69,14 @@ mod imp {
     pub(crate) fn enqueue_job(lane: &str, args: &str) -> Result<String, String> { mock::enqueue_job(lane, args) }
     pub(crate) fn job_status(lane: &str, id: &str) -> Option<crate::jobs::JobInfo> { mock::job_status(lane, id) }
     pub(crate) fn cancel_job(lane: &str, id: &str) -> Result<(), String> { mock::cancel_job(lane, id) }
+    pub(crate) fn guide_programmes(
+        target: &str,
+        channel_ids: &[String],
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<crate::guide::GuideProgramme>, String> {
+        mock::guide_programmes(target, channel_ids, from, to)
+    }
     pub(crate) fn run_process(
         program: &str,
         args: &[String],

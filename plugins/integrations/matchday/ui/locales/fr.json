@@ -151,6 +151,8 @@
   "settings.sources.items.include.description": "Expressions régulières sur les noms de flux ; un flux doit en correspondre une pour être analysé. Vide garde tous les flux.",
   "settings.sources.items.exclude.title": "Exclure",
   "settings.sources.items.exclude.description": "Expressions régulières sur les noms de flux ; un flux correspondant est ignoré.",
+  "settings.sources.items.linear.title": "Chaînes linéaires",
+  "settings.sources.items.linear.description": "Expressions régulières sur les noms de chaînes normales comme ESPN 2 ; les matchs sont cherchés dans les titres de leur guide. La chaîne a besoin d'un identifiant de guide du fournisseur.",
   "settings.sources.items.leagues.title": "Championnats",
   "settings.sources.items.leagues.description": "Championnats contre lesquels cette source apparie ; vide utilise la liste globale.",
   "settings.sources.items.teams.title": "Motif d'équipes",

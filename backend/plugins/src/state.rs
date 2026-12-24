@@ -89,6 +89,8 @@ pub struct PluginServices {
     pub request_playlist_update: Option<RequestPlaylistUpdate>,
     /// The app's job queue for `host-v1-3`: `None` makes every call `unavailable`.
     pub jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    /// The app's stored guides for `host-v1-4`: `None` makes every call `unavailable`.
+    pub guide: Option<Arc<dyn crate::guide::PluginGuide>>,
     /// Run background `playlist.loaded` passes inline instead of detached (CLI one-shot mode).
     pub inline_background_loaded: bool,
 }
@@ -106,6 +108,7 @@ impl PluginServices {
             clock: HostClock::default(),
             request_playlist_update: None,
             jobs: None,
+            guide: None,
             inline_background_loaded: false,
         }
     }
@@ -140,6 +143,12 @@ impl PluginServices {
     }
 
     #[must_use]
+    pub fn with_guide(mut self, guide: Arc<dyn crate::guide::PluginGuide>) -> Self {
+        self.guide = Some(guide);
+        self
+    }
+
+    #[must_use]
     pub const fn with_inline_background_loaded(mut self, inline: bool) -> Self {
         self.inline_background_loaded = inline;
         self
@@ -161,6 +170,7 @@ pub(crate) struct Shared {
     kv_generations: Mutex<HashMap<Arc<str>, Arc<AtomicU64>>>,
     pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
     pub(crate) jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    pub(crate) guide: Option<Arc<dyn crate::guide::PluginGuide>>,
     pub(crate) inline_background_loaded: bool,
     /// Per-plugin request slots, kept across reloads like the KV handles.
     pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
@@ -176,6 +186,7 @@ impl Shared {
             clock,
             request_playlist_update,
             jobs,
+            guide,
             inline_background_loaded,
         } = services;
         Self {
@@ -188,6 +199,7 @@ impl Shared {
             kv_generations: Mutex::new(HashMap::new()),
             request_playlist_update,
             jobs,
+            guide,
             inline_background_loaded,
             playlist_updates: Arc::new(PlaylistUpdateLimiter::new()),
         }
@@ -226,6 +238,7 @@ impl Shared {
                 self.request_playlist_update.clone(),
                 Arc::clone(&self.playlist_updates),
                 self.jobs.clone(),
+                self.guide.clone(),
             ),
             http,
             images,
