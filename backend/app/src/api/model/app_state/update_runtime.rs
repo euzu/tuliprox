@@ -189,6 +189,33 @@ mod tests {
         assert!(matches!(*threads.0.lock().unwrap(), Threads::Stopped));
     }
 
+    #[test]
+    fn a_write_that_starts_after_the_stop_is_finished_before_the_server_ends() {
+        let threads = UpdateThreads::new();
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&written);
+        let server = Runtime::new().unwrap();
+        server.block_on(async {
+            assert!(threads.run(async { true }).await);
+            threads.stop().await;
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            threads
+                .run(async move {
+                    // Left behind like a write whose caller is gone.
+                    drop(tokio::task::spawn_blocking(move || {
+                        let _ = started_tx.send(());
+                        std::thread::sleep(Duration::from_millis(200));
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }));
+                })
+                .await;
+            started.await.unwrap();
+        });
+        assert!(!written.load(std::sync::atomic::Ordering::SeqCst), "still writing when the server ends");
+        drop(server);
+        assert!(written.load(std::sync::atomic::Ordering::SeqCst), "the write is finished");
+    }
+
     #[tokio::test]
     async fn a_panic_reaches_the_caller() {
         let result = tokio::spawn(run_on_update_threads(async { panic!("broken update") })).await;
