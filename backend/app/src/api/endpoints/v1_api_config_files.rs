@@ -1304,15 +1304,12 @@ async fn apply_mutation(mutation: &FileMutation) -> Result<bool, ApplyError> {
                 return Err(err);
             }
         }
-        FileMutation::Save { write_path, text, previous_bytes, .. } => {
-            let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
-            if current != *previous_bytes {
-                return Err(changed_elsewhere(write_path));
-            }
+        FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
             if text.as_bytes() == previous_bytes.as_slice() {
-                return Ok(false);
+                let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
+                return if current == *previous_bytes { Ok(false) } else { Err(changed_elsewhere(write_path)) };
             }
-            write_text(write_path, text).await?;
+            replace_checked(write_path, previous_bytes, text.as_bytes(), *previous_mode).await?;
         }
         FileMutation::Rename { from_path, to_path, bytes } => move_checked(from_path, to_path, bytes).await?,
         FileMutation::Delete { path, previous_bytes, .. } => remove_checked(path, previous_bytes).await?,
@@ -1325,14 +1322,7 @@ async fn undo_mutation(mutation: &FileMutation) -> Result<(), ApplyError> {
     match mutation {
         FileMutation::Create { path, text } => remove_checked(path, text.as_bytes()).await,
         FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
-            let aside = set_aside(write_path, text.as_bytes()).await?;
-            if let Err(err) = restore_to_free_name(write_path, previous_bytes, *previous_mode).await {
-                return Err(put_back(&aside, write_path, err).await);
-            }
-            if let Err(err) = tokio::fs::remove_file(&aside).await {
-                error!("Failed to remove '{}': {err}", aside.display());
-            }
-            Ok(())
+            replace_checked(write_path, text.as_bytes(), previous_bytes, *previous_mode).await
         }
         FileMutation::Rename { from_path, to_path, bytes } => move_checked(to_path, from_path, bytes).await,
         FileMutation::Delete { path, previous_bytes, previous_mode } => {
@@ -1355,6 +1345,35 @@ async fn remove_checked(path: &std::path::Path, checked: &[u8]) -> Result<(), Ap
         Ok(()) => Ok(()),
         Err(err) => Err(put_back(&aside, path, err.into()).await),
     }
+}
+
+/// The new text is ready before the old one leaves its name, so the name is free only for a moment.
+async fn replace_checked(
+    path: &std::path::Path,
+    checked: &[u8],
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), ApplyError> {
+    let draft = hidden_sibling(path);
+    let replaced = match restore_previous_file(&draft, bytes, mode).await {
+        Ok(()) => swap_in(&draft, path, checked).await,
+        Err(err) => Err(err.into()),
+    };
+    if replaced.is_err() {
+        let _ = tokio::fs::remove_file(&draft).await;
+    }
+    replaced
+}
+
+async fn swap_in(draft: &std::path::Path, path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(path, checked).await?;
+    if let Err(err) = move_to_free_name(draft, path).await {
+        return Err(put_back(&aside, path, err).await);
+    }
+    if let Err(err) = tokio::fs::remove_file(&aside).await {
+        error!("Failed to remove '{}': {err}", aside.display());
+    }
+    Ok(())
 }
 
 async fn restore_to_free_name(path: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> Result<(), ApplyError> {
@@ -1898,6 +1917,44 @@ mod tests {
                 assert_eq!(std::fs::read(path(name)).expect("read"), text, "{name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_while_saving_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.yml");
+        std::fs::write(&path, "old").expect("write");
+        let aside = set_aside(&path, b"old").await.expect("aside");
+        std::fs::write(&path, "edited").expect("write");
+        let draft = dir.path().join("draft");
+        std::fs::write(&draft, "new").expect("write");
+        assert!(conflict(&move_to_free_name(&draft, &path).await));
+        let kept = put_back(&aside, &path, changed_elsewhere(&path)).await;
+        assert!(matches!(kept, ApplyError::NotRestored(_)));
+        assert_eq!(std::fs::read(&path).expect("read"), b"edited");
+        assert_eq!(std::fs::read(&aside).expect("read"), b"old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_keeps_the_mode_and_leaves_no_other_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.yml");
+        std::fs::write(&path, "old").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        let save = |checked: &[u8]| FileMutation::Save {
+            write_path: path.clone(),
+            text: "new".to_string(),
+            previous_bytes: checked.to_vec(),
+            previous_mode: file_mode(&path),
+        };
+        assert!(conflict(&apply_mutation(&save(b"other")).await));
+        assert_eq!(std::fs::read(&path).expect("read"), b"old");
+        assert!(matches!(apply_mutation(&save(b"old")).await, Ok(true)));
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert_eq!(std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
     }
 
     #[tokio::test]

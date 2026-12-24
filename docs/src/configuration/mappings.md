@@ -124,10 +124,11 @@ texts come from `GET /api/v1/config/mapping-files` (`list_mapping_files` over MC
 - On a real write, saved, renamed and deleted files are backed up first, and everything is reloaded once. When a step
   fails, the files changed before are restored in reverse order. The answer says so when that also failed. The files
   are written one after the other: if the server itself stops in between, compare them with the backups.
-- Every file is compared again right before it is changed. When someone else edited, created or removed it in the
-  meantime, the request answers `409` and the earlier changes of the request are undone.
-  Undoing leaves a file alone when it was edited again; the answer is then `500`,
-  and the previous text is in the backup directory.
+- Every file is compared again at the moment it is changed. When someone else edited, created or removed it in the
+  meantime, the request answers `409` and the earlier changes of the request are undone. A file that disappears while
+  the backups are made gives `500`; nothing was changed then.
+- Undoing leaves a file alone when it was edited again; the answer is then `500`. The backup directory holds the files
+  as they were right before the first change. New files have no backup.
 
 When the mapping files change elsewhere (another tab, a save through the API, a hand edit), the page reloads
 the list if nothing is unsaved. With unsaved text it only shows a hint; the reload button there discards the
