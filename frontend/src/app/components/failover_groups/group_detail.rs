@@ -444,7 +444,7 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
     html! {
         <div class="tp__failover-groups__detail">
             <div class="tp__failover-groups__detail-header">
-                <TextButton name="back" icon="Back" class="tertiary tp__failover-groups__back"
+                <TextButton name="back" icon="Back" class="tp__failover-groups__back"
                     title={translate.t("LABEL.BACK")} onclick={props.on_back.reform(|_: String| ())}/>
                 <h3>{ title }</h3>
                 if let Some(row) = props.row.as_ref() {
@@ -456,7 +456,7 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
                         })}/>
                 }
                 if editable && (has_override || state == RowState::Dissolved) {
-                    <TextButton name="reset" icon="Refresh" class="tertiary"
+                    <TextButton name="reset" icon="Refresh"
                         title={translate.t("LABEL.FAILOVER_GROUPS_RESET_AUTO")} onclick={on_reset}/>
                 }
             </div>

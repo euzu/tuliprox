@@ -238,7 +238,7 @@
     min-width: 0;
   }
 
-  // Target toggles are compact buttons that use the primary color when selected.
+  // Target toggles are compact buttons with the shared green of an active button when selected.
   &__target-toggle.tp__text-button {
     // Hover must stay weaker than the selected state, otherwise a hovered button looks selected.
     --text-button-background-color: transparent;
@@ -246,12 +246,6 @@
     --text-button-color: var(--text-color);
     --text-button-hover-background-color: var(--theme-primary-soft);
     --text-button-hover-color: var(--text-color);
-    // Same surface/text pair the theme uses for hovered text buttons, so the label stays readable in every theme.
-    --text-button-active-background-color: var(--theme-primary-hover);
-    --text-button-active-hover-background-color: var(--theme-primary-hover);
-    --text-button-active-border-color: var(--input-focus-border-color);
-    --text-button-active-color: var(--theme-text);
-    --text-button-active-hover-color: var(--theme-text);
   }
 
   &__target-toggle.tp__text-button,

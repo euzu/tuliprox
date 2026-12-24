@@ -1353,6 +1353,7 @@
       "FILLER_SLATE": "Imagen que se muestra cuando no hay nada que reproducir."
     },
     "METADATA_QUEUE": {
+      "INPUT": "Muestra solo los registros de la entrada seleccionada.",
       "TMDB_ONLY": "Muestra solo las entradas que esperan una consulta a TMDB.",
       "TYPE": "Tipo de entradas que se muestran."
     }
@@ -3513,6 +3514,7 @@
     "METADATA_QUEUE_PAUSED": "Pausado",
     "METADATA_QUEUE_RUNNING": "En curso",
     "METADATA_QUEUE_PAUSE_NOTE": "Las pausas son estado de ejecución y terminan al reiniciar. La puesta en cola continúa.",
+    "METADATA_QUEUE_ALL_INPUTS": "Todas las entradas",
     "METADATA_QUEUE_ALL_TYPES": "Todos los tipos",
     "METADATA_QUEUE_TMDB_ONLY": "Solo TMDB",
     "METADATA_QUEUE_IGNORE": "Ignorar",

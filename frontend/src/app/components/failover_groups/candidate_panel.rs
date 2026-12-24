@@ -807,10 +807,10 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                     <span class="tp__failover-groups__selection-count">
                         { translate.t("LABEL.FAILOVER_GROUPS_SELECTED").replace("{count}", &selected_count.to_string()) }
                     </span>
-                    <TextButton name="add_selected" icon="Add" class="tertiary"
+                    <TextButton name="add_selected" icon="Add"
                         title={translate.t("LABEL.FAILOVER_GROUPS_ADD_SELECTED").replace("{group}", &group_name)}
                         disabled={!can_add || selected_count == 0} onclick={add_selected}/>
-                    <TextButton name="new_group" icon="Group" class="tertiary"
+                    <TextButton name="new_group" icon="Group"
                         title={translate.t("LABEL.FAILOVER_GROUPS_NEW_FROM_SELECTION")}
                         disabled={!can_create_new_group} onclick={on_new_group_open}/>
                 }

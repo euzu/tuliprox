@@ -1353,6 +1353,7 @@
       "FILLER_SLATE": "الصورة المعروضة عندما لا يوجد ما يُشغَّل."
     },
     "METADATA_QUEUE": {
+      "INPUT": "يعرض فقط إدخالات المصدر المحدد.",
       "TMDB_ONLY": "يعرض فقط الإدخالات التي تنتظر استعلام TMDB.",
       "TYPE": "نوع الإدخالات المعروضة."
     }
@@ -3513,6 +3514,7 @@
     "METADATA_QUEUE_PAUSED": "متوقف مؤقتًا",
     "METADATA_QUEUE_RUNNING": "قيد التشغيل",
     "METADATA_QUEUE_PAUSE_NOTE": "الإيقاف المؤقت حالة تشغيلية وينتهي عند إعادة التشغيل. تستمر الإضافة إلى قائمة الانتظار.",
+    "METADATA_QUEUE_ALL_INPUTS": "كل المدخلات",
     "METADATA_QUEUE_ALL_TYPES": "كل الأنواع",
     "METADATA_QUEUE_TMDB_ONLY": "TMDB فقط",
     "METADATA_QUEUE_IGNORE": "تجاهل",

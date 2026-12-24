@@ -9,6 +9,10 @@
 - **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
   browser has not shown yet.
 - New dark theme Graphite: neutral dark grey without a blue tint.
+- The Plugins page leaves more room for the plugins: the whole page scrolls on a phone, and the update settings are closed
+  until needed.
+- The input filter of the metadata queue is a selection instead of a text field.
+- Selected targets on the update page are green in every theme, and the Failover Groups page uses the common button colours.
 - Fixed: the MCP tools `list_mapping_files` and `list_template_files` no longer cut a long answer. They leave the texts
   out then, and `name` reads a single file.
 - Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).

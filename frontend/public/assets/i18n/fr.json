@@ -1361,6 +1361,7 @@
       "FILLER_SLATE": "Image affichée quand il n'y a rien à diffuser."
     },
     "METADATA_QUEUE": {
+      "INPUT": "Affiche uniquement les éléments de l'entrée choisie.",
       "TMDB_ONLY": "Affiche uniquement les entrées en attente d'une recherche TMDB.",
       "TYPE": "Type d'entrées à afficher."
     }
@@ -3521,6 +3522,7 @@
     "METADATA_QUEUE_PAUSED": "En pause",
     "METADATA_QUEUE_RUNNING": "En cours",
     "METADATA_QUEUE_PAUSE_NOTE": "Les pauses sont un état d'exécution et prennent fin au redémarrage. La mise en file continue.",
+    "METADATA_QUEUE_ALL_INPUTS": "Toutes les entrées",
     "METADATA_QUEUE_ALL_TYPES": "Tous les types",
     "METADATA_QUEUE_TMDB_ONLY": "TMDB uniquement",
     "METADATA_QUEUE_IGNORE": "Ignorer",

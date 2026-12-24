@@ -12,7 +12,7 @@ use super::format::{
 };
 use crate::{
     app::components::{
-        define_table_columns, input::Input, selection_first_owned, BulkActionBar, DropDownIconButton, DropDownOption,
+        define_table_columns, selection_first_owned, BulkActionBar, DropDownIconButton, DropDownOption,
         DropDownSelection, FieldLabel, KpiCard, LoadingIndicator, PageHeader, PagedTable, RegexSelectField,
         RegexSelectValue, Select, Selection, SelectionPageCheckbox, SelectionRowCheckbox, TableDefinition, TextButton,
         ToggleSwitch,
@@ -32,7 +32,10 @@ use shared::{
     },
     utils::current_time_secs,
 };
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    rc::Rc,
+};
 use yew::{platform::spawn_local, prelude::*};
 
 define_table_columns! {
@@ -229,7 +232,6 @@ pub fn MetadataQueueView() -> Html {
     let can_write = services.auth.has_permission(Permission::PlaylistWrite);
 
     let filter = use_state(MetadataQueueFilterDto::default);
-    let input_text = use_state(String::new);
     let regex_pattern = use_state(String::new);
     let regex_target = use_state(|| "title".to_string());
     let page = use_state(|| 1u32);
@@ -387,14 +389,13 @@ pub fn MetadataQueueView() -> Html {
         })
     };
 
-    let on_input_change = {
-        let input_text = input_text.clone();
+    let on_input_select = {
         let filter = filter.clone();
         let apply_filter = apply_filter.clone();
-        Callback::from(move |value: String| {
-            input_text.set(value.clone());
+        Callback::from(move |(_name, selection): (String, DropDownSelection)| {
+            let Some(id) = selection_first_owned(selection) else { return };
             let mut next = (*filter).clone();
-            next.input = (!value.is_empty()).then_some(value);
+            next.input = (!id.is_empty()).then_some(id);
             apply_filter.emit(next);
         })
     };
@@ -859,6 +860,24 @@ pub fn MetadataQueueView() -> Html {
         })
     };
 
+    let input_options = Rc::new({
+        // The queue can still hold entries of an input that is no longer configured.
+        let mut names: BTreeSet<String> = entries.iter().map(|entry| entry.input.clone()).collect();
+        names.extend(filter.input.clone());
+        if let Some(config) = services.config.server_config.borrow().as_ref() {
+            names.extend(config.sources.inputs.iter().map(|input| input.name.to_string()));
+        }
+        let mut options = vec![DropDownOption::new(
+            "",
+            html! { translate.t("LABEL.METADATA_QUEUE_ALL_INPUTS") },
+            filter.input.is_none(),
+        )];
+        options.extend(names.into_iter().map(|name| {
+            let selected = filter.input.as_deref() == Some(name.as_str());
+            DropDownOption::new(&name, html! { name.clone() }, selected)
+        }));
+        options
+    });
     let type_options = Rc::new({
         let mut options = vec![DropDownOption::new(
             "",
@@ -940,8 +959,10 @@ pub fn MetadataQueueView() -> Html {
             </PageHeader>
             { stats_header(&stats, &translate) }
             <div class="tp__metadata-queue__filters">
-                <Input name="metadata_queue_input_filter" label={Some(translate.t("LABEL.INPUT"))}
-                    value={(*input_text).clone()} on_change={Some(on_input_change.clone())} />
+                <div class="tp__form-field tp__form-field__text">
+                    <FieldLabel label={translate.t("LABEL.INPUT")} field_id="METADATA_QUEUE.INPUT" />
+                    <Select name="metadata_queue_input_filter" options={input_options} on_select={on_input_select.clone()} />
+                </div>
                 <div class="tp__form-field tp__form-field__text">
                     <FieldLabel label={translate.t("LABEL.METADATA_QUEUE_COL_TYPE")} field_id="METADATA_QUEUE.TYPE" />
                     <Select name="metadata_queue_type_filter" options={type_options} on_select={on_type_select.clone()} />

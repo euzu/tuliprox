@@ -407,6 +407,18 @@
   flex-shrink: 0;
 }
 
+// On a phone the whole page scrolls, so its head and tabs do not take the height from the plugins.
+@media (max-width: size.$mobile-breakpoint) {
+  .tp__plugins,
+  .tp__plugins > .tp__config-view__body,
+  .tp__plugins > .tp__config-view__body > .tp__tab-set,
+  .tp__plugins > .tp__config-view__body > .tp__tab-set > .tp__tab-set__body,
+  .tp__plugins > .tp__config-view__body > .tp__tab-set > .tp__tab-set__body > .tp__tab-set__panel {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+}
+
 // The installed plugins as compact cards, three to a row. An open log panel needs the width, so
 // that card takes the whole row.
 .tp__plugins__grid {
