@@ -16,6 +16,13 @@
   alias change cleared them. User corrections stay.
 - Fixed: a Matchday provider failure that answers after the run budget counts as a failure, so a run without a success
   no longer reports all is fine. A Bell Media budget stop in the team refresh counts as a budget stop.
+- Fixed: a new `proxy_by_network` rule no longer takes over the `${env:VAR}` reference of a changed rule for the same
+  network.
+- Fixed: users still move to the user database when an `${env:VAR}` reference in `api-proxy.yml` expands to text
+  with a `#`, for example in a comment.
+- Fixed: after a damaged MusicBrainz facts file all albums that need year, genre or cover are looked up again.
+- Fixed: a Matchday cache reset that could not be saved is no longer undone when only the failures are cleared
+  afterwards.
 
 - **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
   the members also stay in their own playlist group, beside the group channel.
