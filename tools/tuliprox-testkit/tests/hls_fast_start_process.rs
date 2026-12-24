@@ -85,6 +85,8 @@ async fn run(mode: StartupMode, missing: u32, abort: bool, unknown_length: bool)
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            target_managed_channels: &[],
+            epg_sources: &[],
             radio: None,
             tv: None,
         },

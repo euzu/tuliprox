@@ -1,0 +1,141 @@
+schema_version: 1
+name: matchday-linear-channel
+# Matchday finds a game on a normal channel through its guide titles (linear).
+#
+# Prerequisite:
+#   make plugins
+# stages the bundled Matchday wasm package into target/staged-plugins/matchday,
+# which is the plugin directory this scenario loads.
+#
+# The plugin is bound to the target, not the input: only a target has a stored
+# guide (see docs/src/plugins/matchday.md, "Games on normal channels"). The
+# generated input links the mock XMLTV guide; ESPN 2 carries its guide id
+# (espn2-us) in the provider playlist. The guide programme starts at kickoff,
+# rendered from the frozen clock with the XMLTV time form.
+#
+# Order: the task caches the schedules first. The first update imports the
+# playlist and stores the target guide. The plugin reads that stored guide, so
+# the normal channel joins the event channel one update later, in the second
+# update.
+#
+# Testkit keys this scenario uses (additions to the scenario schema):
+#   tuliprox.target_managed_channels - plugin references rendered as the
+#                                      generated target's managed_channels list.
+#   tuliprox.input_epg_sources       - guide URLs rendered as the generated
+#                                      input's epg.sources[].url; {mock_http_url}
+#                                      is replaced with the mock server.
+#   mock_http body token {{now_xmltv_plus_hours:<n>}} - XMLTV programme time.
+#   api_request.assert_body_occurrences - exact text counts in the body.
+#
+# Asserted from the outside:
+#   - the target M3U carries two entries with the event guide id: one for the
+#     stream that names the game and one for the normal channel from the guide.
+tuliprox:
+  base_url: http://fixture.invalid
+  execution_mode: isolated_fixture
+  update_on_boot: false
+  bootstrap:
+    command: "${env:TULIPROX_TESTKIT_SUT_BINARY}"
+    arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
+    readiness_url: "{base_url}/healthcheck"
+    # The first boot compiles the wasm component, so readiness can take a while.
+    readiness_timeout_millis: 120000
+    env:
+      TULIPROX_PLUGIN_FROZEN_CLOCK: "1795953600"
+  plugins:
+    directory: target/staged-plugins
+    batch_size: 2
+    entries:
+      - id: matchday
+        enabled: true
+        settings:
+          leagues: ["nfl"]
+          days_ahead: 1
+          timezone: UTC
+          cache_logos: false
+          fallback_streams: failover
+          espn_base_url: "{mock_http_url}"
+          sources:
+            - input: testkit-origin
+              groups: ["^Sports$"]
+              linear: ["^ESPN 2$"]
+  target_managed_channels:
+    - "plugin:matchday"
+  input_epg_sources:
+    - "{mock_http_url}/guide.xmltv"
+mock_http:
+  now_unix: 1795953600
+  routes:
+    - path: /football/nfl/scoreboard
+      fixture: fixtures/matchday/espn_scoreboard_nfl.json
+    - path: /guide.xmltv
+      fixture: fixtures/matchday/espn2_guide.xmltv
+channels:
+  nfl-lions-chiefs:
+    origin_marker: 21
+    protocol: mpeg_ts
+    name: "NFL 01: Detroit Lions vs Kansas City Chiefs"
+    group: "Sports"
+    tvg_id: "nfl-01"
+  espn2:
+    origin_marker: 22
+    protocol: mpeg_ts
+    name: "ESPN 2"
+    group: "General"
+    tvg_id: "espn2-us"
+actors:
+  - id: testkit-viewer
+    agent: local
+    username: testkit
+steps:
+  # The task caches the ESPN scoreboard and requests a playlist update, because
+  # the create window of the newly cached event opened.
+  - command_id: run-refresh-schedules
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/plugins/matchday/tasks/refresh-schedules/run
+      body: {}
+      assert_body_contains: 'refreshed 5 day(s) of 1 league(s), 5 events'
+  # First update: imports the playlist and stores the target guide. The stored
+  # guide counts one update later, so this update cannot use it yet. 202 means
+  # this request is queued, 409 means an update is still queued or running;
+  # either way a playlist is published.
+  - command_id: publish-playlist
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/playlist/update
+      body: { "targets": ["testkit"] }
+      expect_status_any: [202, 409]
+  # The guide has to be stored before the next update starts.
+  - command_id: guide-is-stored
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /xmltv.php?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains: 'Detroit Lions vs Kansas City Chiefs</title>'
+  # Second update: the plugin reads the guide stored by the first update and
+  # adds the normal channel to the event channel. Asked again until it is queued.
+  - command_id: publish-playlist-again
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/playlist/update
+      body: { "targets": ["testkit"] }
+      expect_status: 202
+      timeout_millis: 30000
+  - command_id: linear-channel-joins-the-event-channel
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /m3u?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - 'tvg-id="matchday-event-401671789"'
+        - 'tvg-name="NFL | DET/KC"'
+        - 'group-title="Football | NFL"'
+        - 'tvg-id="espn2-us"'
+      assert_body_occurrences:
+        'tvg-id="matchday-event-401671789"': 2
