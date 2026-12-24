@@ -186,7 +186,7 @@ pub fn EpgSmartMatchForm(props: &EpgSmartMatchFormProps) -> Html {
                 let form_state_mode = form_state.clone();
                 html! {
                     <Select
-                        name={"name_prefix_mode"}
+                        name={"name_prefix_mode"} aria_label={Some(translate.t(LABEL_NAME_PREFIX))}
                         multi_select={false}
                         on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
                             let mode = selection_first_owned(selection)

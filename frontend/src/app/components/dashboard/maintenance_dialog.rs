@@ -208,7 +208,7 @@ pub fn MaintenanceDialog(props: &MaintenanceDialogProps) -> Html {
                 <div class="tp__maintenance-dialog__form">
                     { config_field_child!(translate.t("LABEL.INPUT"), "MAINTENANCE.INPUT", {
                         html! {
-                            <Select name="maintenance_input" multi_select={false} required={true}
+                            <Select name="maintenance_input" aria_label={Some(translate.t("LABEL.INPUT"))} multi_select={false} required={true}
                                 on_select={on_select} options={options}/>
                         }
                     })}

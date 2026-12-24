@@ -173,7 +173,7 @@ where
 {
     let state = state.clone();
     config_field_child!(label, field_id, {
-        html! { <Select name={name} multi_select={false}
+        html! { <Select name={name} aria_label={Some(label.clone())} multi_select={false}
         on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
             if let Some(value) = selection_parse_first(&selections) {
                 let mut config = (*state).clone();

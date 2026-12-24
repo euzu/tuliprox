@@ -202,7 +202,7 @@ pub fn ChannelChoice(props: &ChannelChoiceProps) -> Html {
             <strong>{ translate.t("LABEL.TARGET_CHANNELS") }</strong>
             if props.target_name.is_none() {
                 <Select
-                    name="channel_choice_target"
+                    name="channel_choice_target" aria_label={Some(translate.t("LABEL.TARGET_CHANNELS"))}
                     options={Rc::new(targets.iter().map(|name| DropDownOption::new(name, html! { name }, *name == target)).collect::<Vec<_>>())}
                     on_select={on_pick}
                 />

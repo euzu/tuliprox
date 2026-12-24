@@ -3767,12 +3767,14 @@ async fn check_manifest_assertion<'a>(
     let mut matched = false;
     while tokio::time::Instant::now() < deadline {
         if let Ok(resp) = http_client.get(manifest_url).send().await {
-            let body = resp.text().await.unwrap_or_default();
-            if body.contains(expected_content) {
-                matched = true;
-                break;
+            // A failed body read only retries; the empty text is no answer.
+            if let Ok(body) = resp.text().await {
+                if body.contains(expected_content) {
+                    matched = true;
+                    break;
+                }
+                last_body = body;
             }
-            last_body = body;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -4456,40 +4458,49 @@ async fn execute_scenario_steps_with_probe<'a>(
                         }
                     }
                     if needs_body {
-                        let text = response.text().await.unwrap_or_default();
-                        if let Some(expected_body) = &api_req.assert_body_contains {
-                            if !text.contains(expected_body) {
-                                mismatch = format!("body did not contain '{expected_body}'");
+                        // A failed body read is a failed attempt: the empty
+                        // text would pass zero-occurrence assertions.
+                        match response.text().await {
+                            Ok(text) => {
+                                if let Some(expected_body) = &api_req.assert_body_contains {
+                                    if !text.contains(expected_body) {
+                                        mismatch = format!("body did not contain '{expected_body}'");
+                                        matches = false;
+                                    }
+                                }
+                                for expected_body in &api_req.assert_body_contains_all {
+                                    if !text.contains(expected_body) {
+                                        mismatch = format!("body did not contain '{expected_body}'");
+                                        matches = false;
+                                    }
+                                }
+                                for forbidden in &api_req.assert_body_not_contains {
+                                    if text.contains(forbidden) {
+                                        mismatch = format!("body unexpectedly contained '{forbidden}'");
+                                        matches = false;
+                                    }
+                                }
+                                if let Some(found) = occurrence_mismatch(&text, &api_req.assert_body_occurrences) {
+                                    mismatch = found;
+                                    matches = false;
+                                }
+                                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                                    if let Some(url_str) = json.get("url").and_then(|v| v.as_str()) {
+                                        let resolved = if url_str.starts_with('/') {
+                                            format!("{}{url_str}", scenario.tuliprox.base_url.trim_end_matches('/'))
+                                        } else {
+                                            url_str.to_owned()
+                                        };
+                                        resolved.clone_into(&mut last_split_url);
+                                    }
+                                }
+                                last_body = text;
+                            }
+                            Err(error) => {
+                                mismatch = format!("body read failed: {error}");
                                 matches = false;
                             }
                         }
-                        for expected_body in &api_req.assert_body_contains_all {
-                            if !text.contains(expected_body) {
-                                mismatch = format!("body did not contain '{expected_body}'");
-                                matches = false;
-                            }
-                        }
-                        for forbidden in &api_req.assert_body_not_contains {
-                            if text.contains(forbidden) {
-                                mismatch = format!("body unexpectedly contained '{forbidden}'");
-                                matches = false;
-                            }
-                        }
-                        if let Some(found) = occurrence_mismatch(&text, &api_req.assert_body_occurrences) {
-                            mismatch = found;
-                            matches = false;
-                        }
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if let Some(url_str) = json.get("url").and_then(|v| v.as_str()) {
-                                let resolved = if url_str.starts_with('/') {
-                                    format!("{}{url_str}", scenario.tuliprox.base_url.trim_end_matches('/'))
-                                } else {
-                                    url_str.to_owned()
-                                };
-                                resolved.clone_into(&mut last_split_url);
-                            }
-                        }
-                        last_body = text;
                     }
                     if matches {
                         succeeded = true;
@@ -4706,7 +4717,22 @@ async fn execute_scenario_steps_with_probe<'a>(
                             Ok(response) => {
                                 let status = response.status();
                                 let headers = response.headers().clone();
-                                let body = response.text().await.unwrap_or_default();
+                                // A failed body read is a failed attempt, not
+                                // an empty manifest: it retries until the
+                                // retry deadline and then fails the listen.
+                                let body = match response.text().await {
+                                    Ok(body) => body,
+                                    Err(error) => {
+                                        if tokio::time::Instant::now() < retry_deadline {
+                                            tokio::time::sleep(Duration::from_millis(500)).await;
+                                            continue;
+                                        }
+                                        eprintln!("tv_listen step {} failed: body read failed: {error}", step.command_id);
+                                        any_failed = true;
+                                        events.push((step.command_id.as_str(), "tv_listen_failed"));
+                                        break;
+                                    }
+                                };
                                 let has_segments = playlist_has_tv_segments(&body);
                                 let verdict = tv_hls_listen_verdict(
                                     status.as_u16(),
@@ -7745,6 +7771,63 @@ mod tests {
         assert!(elapsed < Duration::from_secs(1), "poll sleep escaped timeout bound: {elapsed:?}");
         assert!(any_failed);
         assert_eq!(events, vec![("poll", "api_status_mismatch")], "a failed poll must not report success");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn api_request_failed_body_read_does_not_pass_zero_occurrences() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 4096];
+                    let read = socket.read(&mut request).await.unwrap_or_default();
+                    let head = String::from_utf8_lossy(&request[..read]);
+                    if head.contains("/auth/token") {
+                        let body = r#"{"token":"tok"}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    } else {
+                        // The announced length never arrives: the body read fails.
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nshort")
+                            .await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let step: tuliprox_testkit::config::Step = serde_saphyr::from_str(&format!(
+            "command_id: truncated\napi_request: {{ actor: a, method: GET, url: {base}/poll, expect_status: 200, timeout_millis: 400, poll_interval_millis: 25, assert_body_occurrences: {{ needle: 0 }} }}\n"
+        ))
+        .unwrap();
+        let scenario = minimal_test_scenario(base, vec![step]);
+        let observer = TuliproxObserver::new("http://127.0.0.1:0", None);
+        let controller_state: ControllerState = Arc::new(SharedControllerState::new(RunId::new("test"), 1));
+        let (any_failed, _, events) = execute_scenario_steps(
+            &scenario,
+            &scenario.steps,
+            &observer,
+            None,
+            &controller_state,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(any_failed, "a failed body read must fail the attempt, got events {events:?}");
+        assert_eq!(events, vec![("truncated", "api_body_mismatch")]);
         server.abort();
     }
 

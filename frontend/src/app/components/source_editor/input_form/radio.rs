@@ -436,7 +436,7 @@ fn station_fields(
         }));
         config_field_child!(translate.t("LABEL.RADIO_ORDER"), "INPUT_FORM.RADIO_STATION_ORDER", {
             html! {
-                <Select name="station_order" {options}
+                <Select name="station_order" aria_label={Some(translate.t("LABEL.RADIO_ORDER"))} {options}
                     on_select={Callback::from(move |(_name, selection): (String, DropDownSelection)| {
                         if let DropDownSelection::Single(value) = selection {
                             if let Ok(order) = RadioOrder::from_str(&value) {
@@ -457,7 +457,7 @@ fn station_fields(
         }));
         config_field_child!(translate.t("LABEL.RADIO_FORMAT"), "INPUT_FORM.RADIO_STATION_FORMAT", {
             html! {
-                <Select name="station_format" {options}
+                <Select name="station_format" aria_label={Some(translate.t("LABEL.RADIO_FORMAT"))} {options}
                     on_select={Callback::from(move |(_name, selection): (String, DropDownSelection)| {
                         if let DropDownSelection::Single(value) = selection {
                             if let Ok(format) = RadioFormat::from_str(&value) {
@@ -493,7 +493,7 @@ fn station_fields(
         }));
         config_field_child!(translate.t("LABEL.RADIO_IDLE"), "INPUT_FORM.RADIO_STATION_IDLE", {
             html! {
-                <Select name="station_idle" {options}
+                <Select name="station_idle" aria_label={Some(translate.t("LABEL.RADIO_IDLE"))} {options}
                     on_select={Callback::from(move |(_name, selection): (String, DropDownSelection)| {
                         if let DropDownSelection::Single(value) = selection {
                             if let Ok(idle) = RadioIdle::from_str(&value) {

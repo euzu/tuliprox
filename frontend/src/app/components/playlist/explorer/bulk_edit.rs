@@ -1650,7 +1650,7 @@ fn render_bulk_field(
                 />
                 <div class="tp__bulk-action-select-wrap">
                     <Select
-                        name={format!("{field_id}_op")}
+                        name={format!("{field_id}_op")} aria_label={Some(translate.t(label_key))}
                         options={Rc::new(options)}
                         on_select={on_action_select}
                     />

@@ -746,14 +746,14 @@ pub fn SchedulesConfigView() -> Html {
                 html!{ <Input name="schedule" value={(*selected_schedule).as_ref().map_or_else(String::new, ToString::to_string)} on_change={handle_schedule_selection} /> }
             })}
             {config_field_child!(translate.t(LABEL_TYPE), "SCHEDULES_CONFIG.TYPE", {
-                 html!{ <Select name="type"
+                 html!{ <Select name="type" aria_label={Some(translate.t(LABEL_TYPE))}
                       on_select={on_select_type}
                       options={types}
                   />
              }})}
             {html_if!(matches!(*selected_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate), {
                 config_field_child!(translate.t(LABEL_TARGETS), "SCHEDULES_CONFIG.TARGETS", {
-                    html!{ <Select name="target"
+                    html!{ <Select name="target" aria_label={Some(translate.t(LABEL_TARGETS))}
                         multi_select={true}
                         on_select={handle_target_selection}
                         options={target_options.clone()}
@@ -763,7 +763,7 @@ pub fn SchedulesConfigView() -> Html {
             {html_if!(*selected_type == ScheduleTaskType::EpgUpdate, {
                 <>
                     {config_field_child!(translate.t(LABEL_EPG_SOURCES), "SCHEDULES_CONFIG.EPG_SOURCES", {
-                        html!{ <Select name="epg_source"
+                        html!{ <Select name="epg_source" aria_label={Some(translate.t(LABEL_EPG_SOURCES))}
                             multi_select={true}
                             on_select={handle_epg_source_selection}
                             options={epg_options.clone()}
@@ -777,13 +777,13 @@ pub fn SchedulesConfigView() -> Html {
             {html_if!(*selected_type == ScheduleTaskType::PluginTask, {
                 <>
                     {config_field_child!(translate.t("LABEL.PLUGIN"), "SCHEDULES_CONFIG.PLUGIN", {
-                        html!{ <Select name="schedule_plugin"
+                        html!{ <Select name="schedule_plugin" aria_label={Some(translate.t("LABEL.PLUGIN"))}
                             on_select={on_select_plugin}
                             options={plugin_options}
                         /> }
                     })}
                     {config_field_child!(translate.t("LABEL.PLUGIN_TASK"), "SCHEDULES_CONFIG.PLUGIN_TASK", {
-                        html!{ <Select name="schedule_plugin_task"
+                        html!{ <Select name="schedule_plugin_task" aria_label={Some(translate.t("LABEL.PLUGIN_TASK"))}
                             on_select={on_select_task}
                             options={task_options}
                         /> }

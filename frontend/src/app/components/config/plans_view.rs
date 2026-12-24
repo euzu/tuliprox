@@ -584,7 +584,7 @@ pub fn PlansView() -> Html {
                         { config_field_child!(translate.t("LABEL.PLAYER_API_ENABLED"), "USER_PLAN.PLAYER_API_ENABLED", {
                             html! {
                                 <Select
-                                    name="plan_player_api_enabled"
+                                    name="plan_player_api_enabled" aria_label={Some(translate.t("LABEL.PLAYER_API_ENABLED"))}
                                     multi_select={false}
                                     options={plan_api_enabled_options.clone()}
                                     on_select={handle_api_enabled_select.clone()}
@@ -610,7 +610,7 @@ pub fn PlansView() -> Html {
                         { config_field_child!(translate.t("LABEL.RECORDING"), "USER_PLAN.RECORDING", {
                             html! {
                                 <Select
-                                    name="plan_recording"
+                                    name="plan_recording" aria_label={Some(translate.t("LABEL.RECORDING"))}
                                     multi_select={false}
                                     options={plan_recording_options.clone()}
                                     on_select={handle_plan_recording_select.clone()}

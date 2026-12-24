@@ -102,7 +102,7 @@ pub(super) fn TargetFailoverGroupsView(props: &TargetFailoverGroupsViewProps) ->
                 if readonly {
                     <span class="tp__form-field__value">{ shown }</span>
                 } else {
-                    <Select name={field_id.to_string()} multi_select={false} on_select={on_select} options={Rc::new(options)} />
+                    <Select name={field_id.to_string()} aria_label={Some(translate.t(label))} multi_select={false} on_select={on_select} options={Rc::new(options)} />
                 }
             </div>
         }

@@ -350,10 +350,10 @@ fn FileActionDialog(props: &FileActionDialogProps) -> Html {
             html! {
                 <>
                     { config_field_child!(entry_label, "CONFIG_FILES.ENTRY", "EXPLANATION.CONFIG_FILES.ENTRY", {
-                        html! { <Select name="config_file_entry" options={Rc::new(entry_options)} on_select={on_entry.clone()}/> }
+                        html! { <Select name="config_file_entry" aria_label={Some(entry_label.clone())} options={Rc::new(entry_options)} on_select={on_entry.clone()}/> }
                     }) }
                     { config_field_child!(translate.t("LABEL.CONFIG_FILE_MOVE_TO"), "CONFIG_FILES.TARGET", "EXPLANATION.CONFIG_FILES.TARGET", {
-                        html! { <Select name="config_file_target" options={Rc::new(target_options)} on_select={on_target.clone()}/> }
+                        html! { <Select name="config_file_target" aria_label={Some(translate.t("LABEL.CONFIG_FILE_MOVE_TO"))} options={Rc::new(target_options)} on_select={on_target.clone()}/> }
                     }) }
                     if input.target.is_empty() {
                         { name_input("LABEL.CONFIG_FILE_NAME") }

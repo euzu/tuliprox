@@ -684,7 +684,7 @@ pub fn ProxyConfigView() -> Html {
                             { config_field_child!(translate.t(LABEL_PROVIDERS), "NAMED_PROXY.PROVIDERS", {
                                 html! {
                                     <Select
-                                        name="proxy_providers"
+                                        name="proxy_providers" aria_label={Some(translate.t(LABEL_PROVIDERS))}
                                         multi_select={true}
                                         searchable={true}
                                         options={provider_options}
@@ -698,7 +698,7 @@ pub fn ProxyConfigView() -> Html {
                             { config_field_child!(translate.t(LABEL_INPUTS), "NAMED_PROXY.INPUTS", {
                                 html! {
                                     <Select
-                                        name="proxy_inputs"
+                                        name="proxy_inputs" aria_label={Some(translate.t(LABEL_INPUTS))}
                                         multi_select={true}
                                         searchable={true}
                                         options={input_options}
@@ -712,7 +712,7 @@ pub fn ProxyConfigView() -> Html {
                             { config_field_child!(translate.t(LABEL_ALIASES), "NAMED_PROXY.ALIASES", {
                                 html! {
                                     <Select
-                                        name="proxy_aliases"
+                                        name="proxy_aliases" aria_label={Some(translate.t(LABEL_ALIASES))}
                                         multi_select={true}
                                         searchable={true}
                                         options={alias_options}

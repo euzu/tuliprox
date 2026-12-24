@@ -380,7 +380,7 @@ pub fn TargetRenameEditor(props: &TargetRenameEditorProps) -> Html {
                     { config_field_child!(translate.t("LABEL.FIELD"), "TARGET_FORM.RENAME_SAMPLE_FIELD", "TARGET_FORM.RENAME_FIELD", {
                         html! {
                             <Select
-                                name={"rename_sample_field"}
+                                name={"rename_sample_field"} aria_label={Some(translate.t("LABEL.FIELD"))}
                                 multi_select={false}
                                 options={field_options_for(sample_field)}
                                 on_select={on_sample_field_select}
@@ -409,7 +409,7 @@ pub fn TargetRenameEditor(props: &TargetRenameEditorProps) -> Html {
                                     { config_field_child!(translate.t("LABEL.FIELD"), "TARGET_FORM.RENAME_FIELD", "TARGET_FORM.RENAME_FIELD", {
                                         html! {
                                             <Select
-                                                name={"rename_field"}
+                                                name={"rename_field"} aria_label={Some(translate.t("LABEL.FIELD"))}
                                                 multi_select={false}
                                                 options={field_options_for(*draft_field)}
                                                 on_select={on_draft_field_select}

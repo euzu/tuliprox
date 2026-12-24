@@ -1146,14 +1146,14 @@ pub fn ReverseProxyConfigView() -> Html {
                 <h1>{translate.t(LABEL_HLS_CACHE_PROXY)}</h1>
                 { edit_field_text_option!(hls_cache_state, translate.t(LABEL_CACHE_PATH), cache_path, HlsCacheConfigFormAction::CachePath) }
                 { config_field_child!(translate.t("LABEL.HLS_STARTUP_MODE"), "HLS_CACHE_CONFIG.STARTUP_MODE", {
-                    html! { <Select name="hls_startup_mode" multi_select={false} options={startup_options} on_select={set_startup} /> }
+                    html! { <Select name="hls_startup_mode" aria_label={Some(translate.t("LABEL.HLS_STARTUP_MODE"))} multi_select={false} options={startup_options} on_select={set_startup} /> }
                 }) }
                 <p>{translate.t("HLS_STARTUP_MODE_DESCRIPTION")}</p>
                 {render_hls_startup_limits(&hls_cache_state, &translate, true)}
                 { config_field_child!(translate.t(LABEL_STRIP_MODE), "HLS_CACHE_CONFIG.STRIP_MODE", {
                     html! {
                         <Select
-                            name="hls_strip_mode"
+                            name="hls_strip_mode" aria_label={Some(translate.t(LABEL_STRIP_MODE))}
                             multi_select={false}
                             options={hls_strip_mode_options(selected_strip_mode)}
                             on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
@@ -1198,7 +1198,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 { config_field_child!(translate.t(LABEL_MANIFEST_RECOVERY_BURST), "HLS_CACHE_CONFIG.MANIFEST_RECOVERY_BURST", {
                     html! {
                         <Select
-                            name="hls_manifest_recovery_burst"
+                            name="hls_manifest_recovery_burst" aria_label={Some(translate.t(LABEL_MANIFEST_RECOVERY_BURST))}
                             multi_select={false}
                             options={hls_manifest_recovery_burst_options(selected_manifest_recovery_burst)}
                             on_select={set_manifest_recovery_burst}
@@ -1207,7 +1207,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 }) }
                 { edit_hls_cache_u64_min(translate.t(LABEL_MIN_ORIGIN_TARGET_DURATION_SECS), "min_origin_target_duration_secs", hls_cache_state.form.min_origin_target_duration_secs.get(), 0, |value| HlsCacheConfigFormAction::MinOriginTargetDurationSecs(Secs::new(value))) }
                 { config_field_child!(translate.t(LABEL_ORIGIN_SEGMENT_TIMEOUT_MS), "HLS_CACHE_CONFIG.ORIGIN_SEGMENT_TIMEOUT_MS", {
-                    html! { <Select name="hls_segment_timeout_mode" multi_select={false} options={timeout_options} on_select={set_timeout_mode} /> }
+                    html! { <Select name="hls_segment_timeout_mode" aria_label={Some(translate.t(LABEL_ORIGIN_SEGMENT_TIMEOUT_MS))} multi_select={false} options={timeout_options} on_select={set_timeout_mode} /> }
                 }) }
                 { if let HlsSegmentTimeout::Fixed(value) = hls_cache_state.form.origin_segment_timeout_ms {
                     edit_hls_cache_u64_min(translate.t(LABEL_ORIGIN_SEGMENT_TIMEOUT_MS), "origin_segment_timeout_ms", value.get(), 1, |value| HlsCacheConfigFormAction::OriginSegmentTimeoutMs(HlsSegmentTimeout::Fixed(Millis::new(value))))
@@ -1318,7 +1318,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 { config_field_child!(translate.t(LABEL_SEGMENT_REPAIR), "HLS_CACHE_CONFIG.SEGMENT_REPAIR_MAX_LEVEL", {
                     html! {
                         <Select
-                            name="hls_segment_repair_max_level"
+                            name="hls_segment_repair_max_level" aria_label={Some(translate.t(LABEL_SEGMENT_REPAIR))}
                             multi_select={false}
                             options={hls_segment_repair_max_level_options(selected_segment_repair_max_level)}
                             on_select={set_segment_repair_max_level}
@@ -1359,7 +1359,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 { config_field_child!(translate.t(LABEL_CORRUPT_SEGMENT_WATCHDOG), "HLS_CACHE_CONFIG.CORRUPT_SEGMENT_WATCHDOG", {
                     html! {
                         <Select
-                            name="hls_corrupt_segment_watchdog"
+                            name="hls_corrupt_segment_watchdog" aria_label={Some(translate.t(LABEL_CORRUPT_SEGMENT_WATCHDOG))}
                             multi_select={false}
                             options={hls_corrupt_segment_watchdog_options(selected_watchdog_mode)}
                             on_select={set_watchdog_mode}

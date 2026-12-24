@@ -639,7 +639,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(imdb_state, translate.t(LABEL_IMDB_URL), url, ImdbConfigFormAction::Url) }
                     { edit_field_number_u32!(imdb_state, translate.t(LABEL_IMDB_MIN_VOTES), min_votes, ImdbConfigFormAction::MinVotes) }
                     { config_field_child!(translate.t(LABEL_IMDB_RATING_SOURCE), dto_field_id(&imdb_state.form, "rating_source"), {
-                        html! { <Select name="rating_source" multi_select={false} options={rating_source_options} on_select={set_rating_source} /> }
+                        html! { <Select name="rating_source" aria_label={Some(translate.t(LABEL_IMDB_RATING_SOURCE))} multi_select={false} options={rating_source_options} on_select={set_rating_source} /> }
                     }) }
                     { edit_field_bool!(imdb_state, translate.t(LABEL_IMDB_REPLACE_RATING), replace_rating, ImdbConfigFormAction::ReplaceRating) }
                 </Card>

@@ -299,7 +299,7 @@ pub fn WebUiConfigView() -> Html {
             <Card class="tp__config-view__card">
                 { edit_field_bool!(webui_state, translate.t(LABEL_ENABLED), enabled, WebUiConfigFormAction::Enabled) }
                 { config_field_child!(translate.t(LABEL_LANDING_PAGE), "WEB_UI_CONFIG.LANDING_PAGE", {
-                   html! { <Select name="landing_page"
+                   html! { <Select name="landing_page" aria_label={Some(translate.t(LABEL_LANDING_PAGE))}
                     multi_select={false}
                     on_select={Callback::from(move |(_name, selections):(String, DropDownSelection)| {
                         let landing_page = match selections {
@@ -329,7 +329,7 @@ pub fn WebUiConfigView() -> Html {
                     let webui_state_clone = webui_state.clone();
                     html! {
                         <Select
-                            name="player_api_enabled"
+                            name="player_api_enabled" aria_label={Some(translate.t(LABEL_PLAYER_API_ENABLED))}
                             multi_select={false}
                             on_select={Callback::from(move |(_name, selections): (String, DropDownSelection)| {
                                 let val = parse_tri_state_selection(&selections);

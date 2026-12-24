@@ -137,7 +137,7 @@ pub fn TraktListItemForm(props: &TraktListItemFormProps) -> Html {
                     let form_state_ct = form_state.clone();
                     html! {
                         <Select
-                            name={"trakt_content_type"}
+                            name={"trakt_content_type"} aria_label={Some(translate.t(LABEL_TRAKT_CONTENT_TYPE))}
                             multi_select={false}
                             on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                 if let Some(ct) = selection_parse_first::<TraktContentType>(&selections) {

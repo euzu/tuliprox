@@ -68,6 +68,9 @@ pub struct MetadataQueuePauseDto {
 pub struct MetadataQueueStatsDto {
     pub pending_total: u64,
     pub pending_by_kind: Vec<MetadataQueueKindCountDto>,
+    /// Distinct sorted input names of the pending entries.
+    #[serde(default)]
+    pub pending_inputs: Vec<String>,
     pub processed_total: u64,
     pub failed_total: u64,
     pub rate_per_minute: u64,
@@ -280,6 +283,7 @@ mod tests {
                 MetadataQueueKindCountDto { entry_type: MetadataQueueKindDto::ResolveVod, count: 2 },
                 MetadataQueueKindCountDto { entry_type: MetadataQueueKindDto::ProbeLive, count: 1 },
             ],
+            pending_inputs: vec!["input_a".to_string(), "input_b".to_string()],
             processed_total: 10,
             failed_total: 1,
             rate_per_minute: 4,
@@ -295,6 +299,7 @@ mod tests {
         assert!(json.contains(r#""ratePerMinute":4"#), "wire name: {json}");
         assert!(json.contains(r#""errorsLastHour":2"#), "wire name: {json}");
         assert!(json.contains(r#""globalPaused":true"#), "wire name: {json}");
+        assert!(json.contains(r#""pendingInputs":["input_a","input_b"]"#), "wire name: {json}");
         let decoded: MetadataQueueStatsDto = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, stats);
 
@@ -397,6 +402,7 @@ mod tests {
                     entry_type: MetadataQueueKindDto::ResolveVod,
                     count: 1,
                 }],
+                pending_inputs: vec!["input_a".to_string()],
                 processed_total: 0,
                 failed_total: 0,
                 rate_per_minute: 0,
@@ -411,6 +417,15 @@ mod tests {
         assert!(json.contains(r#""stats":"#), "stats present: {json}");
         let decoded: MetadataQueueListResponseDto = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn metadata_queue_stats_without_pending_inputs_defaults_to_empty() {
+        let decoded: MetadataQueueStatsDto = serde_json::from_str(
+            r#"{"pendingTotal":0,"pendingByKind":[],"processedTotal":0,"failedTotal":0,"ratePerMinute":0,"errorsLastHour":0,"oldestPendingAgeSecs":null,"pause":{"globalPaused":false,"pausedTypes":[],"pausedInputs":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.pending_inputs, Vec::<String>::new());
     }
 
     #[test]
