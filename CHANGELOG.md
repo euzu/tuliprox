@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Messages in the Web UI are a neutral box with a coloured line at the side instead of a fully coloured one, and stay
+  inside the screen on a phone. "Configuration on server changed" stays for 15 seconds, with a line that shows the
+  remaining time, and a repeated message starts its time again instead of showing up twice.
+- **EPG sources are separate from inputs.** Every guide is defined once in `epg_sources` with a name, and an input only
+  links the ones it uses, with priority and logo override. `url: auto` works there too: `input` names the account that
+  delivers the guide, and other inputs can use the same guide. Guides that are defined inside inputs move to
+  `epg_sources` at the first start. Priorities, comments and `${env:...}` references stay, and the old `source.yml` is
+  kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
+  Versions before this one do not know `input`, so restore the backup before going back.
+  In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
 - Fixed: mapping scripts count only the values of a split result toward the 1 MiB text limit, and a limit failure
   inside `for_each` or a block is reported instead of silently dropped.
 - Fixed: saving users keeps `${env:VAR}` references of a changed rule when another rule is added or removed, and

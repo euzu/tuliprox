@@ -496,15 +496,14 @@
       "STRIP": "Terms to ignore during EPG Smart Matching (e.g. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
-      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa girişin önbellek süresi geçerlidir, 0 her güncellemede indirir, ancak aynı kaynağın son iki dakika içinde tamamlanan indirmesi yeniden kullanılır.",
       "LOGO_OVERRIDE": "Replaces playlist/provider logos with icons from this XMLTV EPG source.",
       "PRIORITY": "Determines which EPG source is preferred if multiple sources provide data for the same channel.",
-      "SOURCE": "Tuvaldeki adlandırılmış bir EPG kaynağı veya yalnızca bu giriş için bir URL. Öncelik ve logo değiştirme girişte kalır.",
-      "URL": "The URL of the XMLTV EPG file."
+      "SOURCE": "Bu girişin kullandığı EPG kaynağı. Kaynaklar tuvaldeki bloklardır. Öncelik ve logo değiştirme bu bağlantıya aittir."
     },
     "NAMED_EPG_SOURCE": {
       "NAME": "Bu EPG kaynağının benzersiz adı. Girişler bu ada başvurur ve EPG durumu onu gösterir.",
       "TYPE": "Kanalları ve programları olan rehber için XMLTV, tek kanala dönüşen takvim için ICS.",
+      "INPUT": "Hesabı rehberi sağlayan giriş (`auto`). Adres, girişin URL, kullanıcı adı ve parolasını izler. Diğer rehberler için kendi URL'yi seçin.",
       "URL": "Rehberin URL'si veya yerel yolu. Bağlı tüm girişler tek bir indirmeyi paylaşır, ancak girişler farklı proxy rotaları veya başlıklar kullanıyorsa ayrı indirmeler oluşabilir.",
       "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir.",
       "CHANNEL_ID": "Takvimden oluşturulan kanalın kimliği. Listedeki kanallar EPG kimlikleriyle buna başvurur.",
@@ -561,7 +560,7 @@
       "RADIO_STATION_FORMAT": "Yayının kodlanmış ses biçimi.",
       "RADIO_STATION_BITRATE": "Kodlayıcı bit hızı kbit/s, 64 ile 320 arasında.",
       "RADIO_STATION_IDLE": "Kimse dinlemezken istasyon hattının yaptığı.",
-      "EPG_SOURCES": "Associated EPG (Electronic Program Guide) sources for this input.\n You can use `auto` to create the epg url based on your input settings,\nor you can write the full epg url.",
+      "EPG_SOURCES": "Bu girişin kullandığı EPG kaynakları, öncelik ve logo değiştirme ile. Rehberlerin kendisi tuvalde EPG bloğu olarak tanımlanır.",
       "FETCH_METHOD": "HTTP method used to retrieve the input (e.g., GET, POST).",
       "HEADERS": "Custom HTTP headers sent when retrieving the input playlist.",
       "INPUT_TYPE": "Defines the streaming protocol or source format (e.g. xtream, m3u).",
@@ -1629,7 +1628,7 @@
     "EPG_SOURCE_URL": "EPG Source URL",
     "EPG_SOURCE": "EPG kaynağı",
     "EPG_SOURCE_OWN_URL": "Kendi URL'si",
-    "EPG_SOURCE_SHARE": "Birden çok girişte kullan",
+    "EPG_SOURCE_INPUT": "Adres girişten",
     "EPG_CHANNEL_TITLE": "Kanal başlığı",
     "EPG_MATCH_NAMES": "Diğer adlar",
     "EPG_TIMESHIFT": "Epg Timeshift",
@@ -4034,10 +4033,13 @@
     "TV_CHANNEL_RESTARTED": "TV kanalı yeniden başlatma istendi",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "TV kanalı kaydedildi ancak güncellenen yapılandırma yeniden yüklenemedi. Yeniden düzenlemeden önce en son sürümü yüklemek için tekrar deneyin.",
     "RADIO_STATION_REQUIRED": "Uygulamadan önce en az bir radyo istasyonu ekleyin.",
+    "INPUT_NAME_REQUIRED": "Giriş için bir ad girin.",
     "EPG_SOURCE_NAME_REQUIRED": "EPG kaynağı için bir ad girin.",
     "EPG_SOURCE_NAME_TAKEN": "Bu ad başka bir EPG kaynağı tarafından kullanılıyor.",
     "EPG_SOURCE_URL_REQUIRED": "EPG kaynağının URL'sini girin.",
-    "EPG_SOURCE_AUTO_REFUSED": "`auto` tek bir girişe aittir. O girişin EPG listesinde ayarlayın.",
+    "EPG_SOURCE_INPUT_REQUIRED": "Hesabı rehberi sağlayan girişi seçin.",
+    "EPG_SOURCE_INPUT_IN_USE": "Bu EPG kaynakları adresini bu girişten alıyor. Önce onları değiştirin veya silin:",
+    "EPG_SOURCE_NONE_DEFINED": "Henüz EPG kaynağı yok. Önce tuvale bir EPG bloğu ekleyin.",
     "EPG_SOURCE_CHANNEL_ID_REQUIRED": "Takvim kaynağı için kanal kimliği gerekir."
   },
   "SETUP": {

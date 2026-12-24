@@ -67,8 +67,10 @@ pub enum ToastType {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastCloseMode {
+    /// Goes away after this many milliseconds.
     Auto(u32),
-    Manual,
+    /// The same, for a message that stays longer: it shows its remaining time and has a close button.
+    Countdown(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,10 +91,11 @@ pub struct Toast {
 }
 
 impl Toast {
-    pub fn duration_ms(&self) -> Option<u32> {
+    /// The time to show on a message with a countdown.
+    pub fn countdown_ms(&self) -> Option<u32> {
         match self.close_mode {
-            ToastCloseMode::Auto(ms) => Some(ms),
-            ToastCloseMode::Manual => None,
+            ToastCloseMode::Countdown(ms) => Some(ms),
+            ToastCloseMode::Auto(_) => None,
         }
     }
 }
@@ -105,7 +108,15 @@ pub struct ToastrState {
 impl ToastrState {
     pub fn new() -> Self { Self::default() }
 
-    pub fn add_toast(&mut self, toast: Toast) { self.toasts.push(toast); }
+    /// Shows `toast`. The same message takes the place of the one that is still visible, whose id is returned.
+    pub fn add_toast(&mut self, toast: Toast) -> Option<u32> {
+        let same = |shown: &&mut Toast| shown.message == toast.message && shown.toast_type == toast.toast_type;
+        if let Some(shown) = self.toasts.iter_mut().find(same) {
+            return Some(std::mem::replace(shown, toast).id);
+        }
+        self.toasts.push(toast);
+        None
+    }
 
     pub fn remove_toast(&mut self, id: u32) { self.toasts.retain(|t| t.id != id); }
 }
@@ -149,15 +160,20 @@ impl ToastrService {
             close_mode: options.close_mode,
         };
         let toast_id = toast.id;
-        state.add_toast(toast);
+        // The message that takes the place of a visible one starts with its full time, and stays paused under the
+        // pointer: the browser does not report that it entered the new element.
+        let replaced = state.add_toast(toast).and_then(|id| self.timers.borrow_mut().remove(&id));
+        let is_paused = replaced.is_some_and(|timer| timer.timeout.is_none());
 
         if let Some(subscriber) = self.subscriber.borrow().as_ref() {
             subscriber(state.toasts.clone());
         }
         drop(state);
 
-        if let ToastCloseMode::Auto(duration_ms) = options.close_mode {
-            self.schedule_dismiss(toast_id, duration_ms);
+        let (ToastCloseMode::Auto(duration_ms) | ToastCloseMode::Countdown(duration_ms)) = options.close_mode;
+        self.schedule_dismiss(toast_id, duration_ms);
+        if is_paused {
+            self.pause(toast_id);
         }
     }
 
@@ -272,6 +288,22 @@ impl ToastrService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_message_replaces_the_visible_one() {
+        let toast = |id: u32, message: &str, toast_type: ToastType| Toast {
+            id,
+            message: message.to_string(),
+            toast_type,
+            close_mode: ToastCloseMode::Auto(1),
+        };
+        let mut state = ToastrState::new();
+        assert_eq!(state.add_toast(toast(1, "changed", ToastType::Warning)), None);
+        assert_eq!(state.add_toast(toast(2, "saved", ToastType::Success)), None);
+        assert_eq!(state.add_toast(toast(3, "changed", ToastType::Warning)), Some(1));
+        assert_eq!(state.add_toast(toast(4, "changed", ToastType::Error)), None, "another kind is another message");
+        assert_eq!(state.toasts.iter().map(|toast| toast.id).collect::<Vec<_>>(), [3, 2, 4]);
+    }
 
     #[test]
     fn bucket_allows_the_burst_then_refills_over_time() {

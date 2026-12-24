@@ -2121,6 +2121,7 @@ async fn maintenance_input_skips_epg_download_and_keeps_existing_file() {
     let mut input = (*test_input(&server.base_url, quality_95(), 0, &[])).clone();
     let epg_source = EpgSource {
         name: None,
+        account_input: None,
         source_type: EpgSourceType::Xmltv,
         url: format!("{}/xmltv.php", server.base_url),
         priority: 0,

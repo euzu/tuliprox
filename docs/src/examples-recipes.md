@@ -274,12 +274,20 @@ corresponding `@epg_channel_id` in Tuliprox. For example, `xmltv_id="BBCOne.uk@L
 `@epg_channel_id = "BBCOne.uk@LondonHD"`. If necessary, adjust `xmltv_id` in `channels.xml` or set the corresponding
 `@epg_channel_id` in `mapping.yml`.
 
-Start it: `docker-compose up -d`. Add the generated guide to the corresponding input in your `source.yml`:
+Start it: `docker-compose up -d`. Define the generated guide in your `source.yml` and use it in the
+corresponding input:
 
 ```yaml
-epg:
-  sources:
-    - url: http://iptv-org-epg:3000/guide.xml
+epg_sources:
+  - name: iptv_org
+    url: http://iptv-org-epg:3000/guide.xml
+
+inputs:
+  - name: my_provider
+    # ...
+    epg:
+      sources:
+        - source: iptv_org
 ```
 
 ## 5. Signed Redirects to Your Own Origin

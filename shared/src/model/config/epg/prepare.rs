@@ -5,18 +5,24 @@ use super::{
 use crate::{error::TuliproxError, utils::parse_duration_seconds};
 
 impl NamedEpgSourceDto {
-    /// Checks the settings and trims the name. `auto` needs the account of an input, so it is refused here.
+    /// Checks the settings and trims the names. `auto` and `input` only exist together.
     pub(in crate::model::config) fn prepare(&mut self) -> Result<(), TuliproxError> {
         self.name = self.name.trim().to_string();
         if self.name.is_empty() {
             return Err(TuliproxError::ConfigEpg("An entry in epg_sources has no name".to_string()));
         }
         let refused = |reason: &str| TuliproxError::ConfigEpg(format!("EPG source '{}': {reason}", self.name));
-        if self.url.trim().eq_ignore_ascii_case(AUTO_URL) {
-            return Err(refused("url: auto is only possible in the epg block of an input"));
+        self.input = self.input.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+        match (self.is_auto(), self.input.is_some()) {
+            (true, false) => return Err(refused("url: auto needs the name of an input in 'input'")),
+            (false, true) => return Err(refused("'input' is only possible with url: auto")),
+            _ => {}
         }
         self.settings().prepare().map_err(|err| refused(&err.to_string()))
     }
+
+    /// Whether the address is built from the account of `input`.
+    pub fn is_auto(&self) -> bool { self.url.trim().eq_ignore_ascii_case(AUTO_URL) }
 
     fn settings(&self) -> EpgSourceDto {
         EpgSourceDto {
@@ -28,6 +34,7 @@ impl NamedEpgSourceDto {
             ics: self.ics.clone(),
             cache_duration: self.cache_duration.clone(),
             t_name: Some(self.name.trim().to_string()),
+            t_input: self.input.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_string),
             ..EpgSourceDto::default()
         }
     }
@@ -131,6 +138,11 @@ impl EpgSourceDto {
 
     pub fn is_valid(&self) -> bool { !self.url.is_empty() }
 
+    /// Whether the address is built from the account of an input.
+    pub fn is_auto(&self) -> bool {
+        self.source_type == EpgSourceTypeDto::Xmltv && self.url.trim().eq_ignore_ascii_case(AUTO_URL)
+    }
+
     pub fn source_identity(&self) -> String {
         match self.source_type {
             EpgSourceTypeDto::Xmltv => format!("xmltv|{}", self.url),
@@ -145,7 +157,7 @@ impl EpgConfigDto {
     /// Prepares the EPG configuration by resolving all source URLs into `t_sources`.
     ///
     /// - `named` are the `epg_sources` that a source can link.
-    /// - `create_auto_url` derives an XMLTV URL from the parent input when XMLTV `url` is `auto`.
+    /// - `create_auto_url` derives the XMLTV URL of an `auto` source from its account.
     /// - `include_computed` skips resolution when serialisation round-trips do not need computed URLs.
     pub fn prepare<F>(
         &mut self,
@@ -154,7 +166,7 @@ impl EpgConfigDto {
         include_computed: bool,
     ) -> Result<(), TuliproxError>
     where
-        F: Fn() -> Result<String, String>,
+        F: Fn(&EpgSourceDto) -> Result<String, String>,
     {
         if include_computed {
             self.t_declared = Vec::new();
@@ -173,10 +185,8 @@ impl EpgConfigDto {
                         continue;
                     }
 
-                    if epg_source.source_type == EpgSourceTypeDto::Xmltv
-                        && epg_source.url.eq_ignore_ascii_case(AUTO_URL)
-                    {
-                        match create_auto_url() {
+                    if epg_source.is_auto() {
+                        match create_auto_url(&epg_source) {
                             Ok(provider_url) => {
                                 self.t_sources.push(EpgSourceDto { url: provider_url, ..epg_source });
                             }

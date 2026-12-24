@@ -11,6 +11,7 @@ fn local_epg_config(root: &Path, names: &[&str]) -> EpgConfig {
             std::fs::write(&path, "<tv></tv>").unwrap();
             EpgSource {
                 name: None,
+                account_input: None,
                 source_type: EpgSourceType::Xmltv,
                 url: path.to_string_lossy().into_owned(),
                 priority: 0,
