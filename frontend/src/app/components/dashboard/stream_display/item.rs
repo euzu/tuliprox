@@ -176,6 +176,35 @@ fn epg_fetch_effect_deps(
     (epg_channel_id.clone(), epg_target_id, needs_refetch, epg_reference_ts, hide_properties)
 }
 
+fn clear_epg_display_state(
+    epg_data: &UseStateHandle<Option<Rc<EpgData>>>,
+    current_next: &UseStateHandle<Option<(EpgProgrammeDto, Option<EpgProgrammeDto>)>>,
+    needs_refetch: Option<&UseStateHandle<bool>>,
+) {
+    if epg_data.is_some() {
+        epg_data.set(None);
+    }
+    if current_next.is_some() {
+        current_next.set(None);
+    }
+    if let Some(needs_refetch) = needs_refetch {
+        if **needs_refetch {
+            needs_refetch.set(false);
+        }
+    }
+}
+
+fn visible_epg_programmes<'a>(
+    epg_channel_id: Option<&str>,
+    hide_epg: bool,
+    current_next: Option<&'a (EpgProgrammeDto, Option<EpgProgrammeDto>)>,
+) -> Option<&'a (EpgProgrammeDto, Option<EpgProgrammeDto>)> {
+    if hide_epg || epg_channel_id.is_none() {
+        return None;
+    }
+    current_next.filter(|(current, _)| !current.title.is_empty())
+}
+
 /// Computes current and next programme from a list of programmes.
 fn compute_current_next(
     programmes: &[EpgProgrammeDto],
@@ -264,8 +293,7 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
         let current_next = current_next.clone();
         use_effect_with(hide_properties, move |hide_props| {
             if hide_props.contains(StreamInfoFields::HideEpg) {
-                epg_data.set(None);
-                current_next.set(None);
+                clear_epg_display_state(&epg_data, &current_next, None);
             }
             || ()
         });
@@ -286,6 +314,7 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
             fetch_deps,
             move |(epg_channel_id, effect_target_id, force_refetch, effect_reference_ts, _hide_props)| {
                 let Some(epg_channel_id) = epg_channel_id.clone() else {
+                    clear_epg_display_state(&epg_data, &current_next, (*force_refetch).then_some(&needs_refetch));
                     return;
                 };
                 if hide_properties.contains(StreamInfoFields::HideEpg) {
@@ -304,18 +333,13 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                     let now_secs = current_time_secs();
                     let now_i64 = effect_reference_ts.unwrap_or(now_secs as i64);
                     let reset_state = || {
-                        current_next.set(None);
-                        epg_data.set(None);
-                        if force_refetch {
-                            needs_refetch.set(false);
-                        }
+                        clear_epg_display_state(&epg_data, &current_next, force_refetch.then_some(&needs_refetch));
                     };
 
                     // Check if cache is valid before fetching
                     if let Some(ref data) = *epg_data {
                         if !data.matches_request(&epg_channel_id, effect_target_id, effect_reference_ts) {
-                            current_next.set(None);
-                            epg_data.set(None);
+                            clear_epg_display_state(&epg_data, &current_next, None);
                         } else if !force_refetch && !data.is_stale(now_secs) {
                             return;
                         }
@@ -378,7 +402,10 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
             let effect_target_id = *effect_target_id;
             let effect_reference_ts = *effect_reference_ts;
             epg_channel_id.as_ref().map_or_else(
-                || Box::new(|| ()) as Box<dyn FnOnce()>,
+                || {
+                    clear_epg_display_state(&epg_data, &current_next, Some(&needs_refetch));
+                    Box::new(|| ()) as Box<dyn FnOnce()>
+                },
                 |channel_id| {
                     let epg_data = epg_data.clone();
                     let current_next = current_next.clone();
@@ -471,9 +498,11 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                                     <span class="tp__stream-display__member-value">{format!("{} ({}) • {}", member.title, member.input_name, member.provider)}</span>
                                 </div>
                             }
-                            if !hide_properties.contains(StreamInfoFields::HideEpg) {
-                            if let Some((current, next_opt)) = current_next.as_ref() {
-                                if !current.title.is_empty() {
+                            if let Some((current, next_opt)) = visible_epg_programmes(
+                                epg_channel_id.as_deref(),
+                                hide_properties.contains(StreamInfoFields::HideEpg),
+                                (*current_next).as_ref(),
+                            ) {
                                     <div class="tp__stream-display__epg">
                                         <span class="tp__stream-display__epg-now">
                                             <span class="tp__stream-display__epg-time">{only_time(current.start_timestamp)}</span>
@@ -489,8 +518,6 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                                             </span>
                                         }
                                     </div>
-                                }
-                            }
                             }
                         </div>
                     </div>
@@ -733,5 +760,20 @@ mod tests {
 
         assert_ne!(first_fetch, second_fetch);
         assert_ne!(first_interval, second_interval);
+    }
+
+    #[test]
+    fn test_visible_epg_programmes_clears_when_viewer_has_no_epg_id() {
+        fn titles(res: Option<&(EpgProgrammeDto, Option<EpgProgrammeDto>)>) -> Option<(&str, Option<&str>)> {
+            res.map(|(cur, next)| (cur.title.as_str(), next.as_ref().map(|p| p.title.as_str())))
+        }
+        let stale = (make_programme("Show A", 100, 200), Some(make_programme("Show B", 200, 300)));
+
+        assert_eq!(
+            titles(visible_epg_programmes(Some("channel-1"), false, Some(&stale))),
+            Some(("Show A", Some("Show B")))
+        );
+        assert_eq!(titles(visible_epg_programmes(None, false, Some(&stale))), None);
+        assert_eq!(titles(visible_epg_programmes(Some("channel-1"), true, Some(&stale))), None);
     }
 }

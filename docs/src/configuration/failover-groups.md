@@ -50,7 +50,9 @@ Grouping runs at the end of the target processing, after filters, renames and ma
    playlist but keep their stable virtual ids, so old favourites and direct member requests still play (a request
    for a member id plays the group). When playing via a member id, access control and content filters always evaluate
    the group entry: if the group is filtered or hidden from the user, every member request is rejected with `404`.
-   With [`keep_members`](failover-groups-settings.md#keep_members) the members stay in the playlist as well.
+   With [`keep_members`](failover-groups-settings.md#keep_members) the members stay in the playlist as well. A
+   visible member is an own playlist entry: user filters and bouquets are checked for it on its own, so denying
+   the group does not deny such a member, and denying such a member does not deny the group.
 
 The mapping DSL can steer grouping per channel with the header field `failover_group`: a value forces the channel
 into the group with that key, an empty string (`""`) keeps the channel out of any group.

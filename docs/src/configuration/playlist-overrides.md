@@ -532,7 +532,7 @@ without `items` to clean up entries and files that no longer match the configura
 
 ## 12. The Playlist Explorer
 
-The Explorer is the playlist browser of the Web UI (**Playlist > Explore** in the sidebar). It shows the stored
+The Explorer is the page of the Web UI for inspecting a playlist (**Playlist > Explorer** in the sidebar). It shows the stored
 playlist of the selected target or input, overlaid with the saved overrides, so what it displays is what the
 target publishes — including pending markers.
 

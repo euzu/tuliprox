@@ -17,6 +17,7 @@
 //! | `matchcache:meta:settings` | the settings fingerprint the caches were written under |
 //! | `matchcache:meta:feed-terms` | the feed badge terms fingerprint the caches were written under |
 //! | `matchcache:meta:epoch` | the invalidation epoch, advanced when matches and failures are dropped |
+//! | `matchcache:meta:reset-epoch` | the epoch of the last reset that dropped matches as well |
 //!
 //! A `playlist.loaded` batch loads its input's cache, matches and saves it, so
 //! an invalidation that runs in between would be written over. A loaded cache
@@ -38,6 +39,7 @@ const INPUTS_KEY: &str = "matchcache:meta:inputs";
 const SETTINGS_KEY: &str = "matchcache:meta:settings";
 const FEED_TERMS_KEY: &str = "matchcache:meta:feed-terms";
 const EPOCH_KEY: &str = "matchcache:meta:epoch";
+const RESET_EPOCH_KEY: &str = "matchcache:meta:reset-epoch";
 
 /// The KV key of an input's matcher cache.
 #[must_use]
@@ -56,6 +58,9 @@ fn register(input: &str) -> Result<(), String> {
 }
 
 fn epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(EPOCH_KEY)?.unwrap_or(0)) }
+
+/// The epoch of the last full reset. A cache from before it holds no valid automatic match.
+fn reset_epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(RESET_EPOCH_KEY)?.unwrap_or(0)) }
 
 /// Starts a new epoch: every cache loaded before this call loses its unpinned
 /// entries when it is saved.
@@ -135,8 +140,13 @@ pub fn clear(input: &str) -> Result<(), String> {
 pub fn clear_failed(input: &str) -> Result<usize, String> {
     // Matches survive a failures-only clear, so this reads the stored blob
     // directly and stamps it with the committed epoch instead of loading it.
+    // Matches from before the last full reset drop first: the reset could not
+    // save this cache, and the stamp would count them as valid again.
     let mut cache: StreamMatchCache = chunk::load(&key(input))?.unwrap_or_default();
     let cleared = cache.clear_failed();
+    if cache.epoch() < reset_epoch()? {
+        drop_unpinned(&mut cache);
+    }
     let committed = epoch()?;
     if cleared > 0 || cache.epoch() < committed {
         if cache.epoch() < committed {
@@ -180,6 +190,8 @@ pub fn clear_unpinned(input: &str) -> Result<usize, String> {
 pub fn clear_all_unpinned() -> Result<usize, String> { clear_unpinned_of(&inputs()) }
 
 fn clear_unpinned_of(inputs: &[String]) -> Result<usize, String> {
+    // First the mark, then the epoch: a cache whose save fails below stays recognizable as outdated.
+    chunk::store(RESET_EPOCH_KEY, &epoch()?.saturating_add(1))?;
     advance_epoch()?;
     let mut cleared = 0usize;
     for input in inputs {
@@ -502,5 +514,49 @@ mod tests {
         later.set_match("fp-later", &ev, "nfl", MatchMethod::Fuzzy, 3);
         save("Provider A", &later).expect("the batch saves");
         assert!(load("Provider A").expect("the cache reads").get("fp-later").is_some());
+    }
+
+    #[test]
+    fn a_failed_unpinned_clear_is_not_revived_by_clear_failed() {
+        use tuliprox_plugin_sdk::kv;
+        mock::reset();
+        mock::set_now(9_500);
+        let ev = event();
+        let mut cache = StreamMatchCache::new();
+        cache.set_match("fp-match", &ev, "nfl", MatchMethod::Fuzzy, 1);
+        cache.set_failed("fp-fail", crate::matching::result::FailedReason::NoEventFound, None, 1, "schedule-1");
+        cache.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &cache).expect("the mock store accepts it");
+        save("Provider B", &cache).expect("the mock store accepts it");
+
+        // Leave 600 bytes of quota: the epoch and the mark fit, the blob does not.
+        let used: usize = mock::kv_snapshot().iter().map(|(key, value)| key.len() + value.len()).sum();
+        let target = mock::MAX_TOTAL_BYTES - used - 600;
+        let mut filled = 0usize;
+        let mut index = 0usize;
+        while filled < target {
+            let key = format!("filler-{index}");
+            let size = mock::MAX_VALUE_BYTES.min(target - filled - key.len());
+            kv::set(&key, &vec![7u8; size]).expect("the filler fits");
+            filled += key.len() + size;
+            index += 1;
+        }
+        assert!(clear_all_unpinned().is_err(), "the blob save runs out of quota");
+
+        kv::delete("filler-0").expect("the mock store deletes");
+        assert_eq!(clear_failed("Provider A").expect("the failures clear"), 1);
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1, "only the user pin stays");
+        assert_eq!(loaded.get("fp-match"), None, "the failed reset is not revived by stamping");
+        assert_eq!(loaded.get("fp-fail"), None);
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
+        clear_failed("Provider B").expect("the failures clear");
+        assert_eq!(load("Provider B").expect("the cache reads").len(), 1, "the reset never reached this input");
+
+        let mut later = loaded;
+        later.set_match("fp-later", &ev, "nfl", MatchMethod::Fuzzy, 1);
+        save("Provider A", &later).expect("the batch saves");
+        clear_failed("Provider A").expect("the failures clear");
+        assert_eq!(load("Provider A").expect("the cache reads").len(), 2, "matches from after the reset stay");
     }
 }

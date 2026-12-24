@@ -181,7 +181,7 @@ pub fn PlaylistExplorerView() -> Html {
     html! {
         <ContextProvider<PlaylistExplorerContext> context={context}>
           <div class="tp__playlist-explorer-view tp__list-view">
-            <PageHeader title={translate.t("LABEL.EXPLORER")} />
+            <PageHeader title={translate.t("LABEL.VIEW_TYPE_PLAYLIST_EXPLORER")} />
             <div class="tp__playlist-explorer-view__body tp__list-view__body">
                 <div class={"tp__panel"}>
                     <PlaylistSourceSelector hide_title=true />

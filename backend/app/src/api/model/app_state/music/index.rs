@@ -2,8 +2,9 @@ use crate::{
     api::model::app_state::AppState,
     library::{
         album_lookups, candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
-        resolve_metadata_storage_path, run_musicbrainz_lookups, DeezerClient, DeezerService, MetadataStorage,
-        MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups, MusicOverrideStore, MusicScanDir,
+        plain_album_lookups, resolve_metadata_storage_path, run_musicbrainz_lookups, AlbumLookups, DeezerClient,
+        DeezerService, MetadataStorage, MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups,
+        MusicOverrideStore, MusicScanDir,
     },
 };
 use log::{debug, error, info, warn};
@@ -557,6 +558,49 @@ impl AppState {
         false
     }
 
+    /// The lookup candidates of the catalog without any stored facts.
+    async fn plain_album_lookups(
+        &self,
+        config: &tuliprox_core::model::Config,
+        storage_path: std::path::PathBuf,
+    ) -> Option<AlbumLookups> {
+        let storage = MetadataStorage::new(storage_path.clone());
+        if storage.initialize().await.is_err() {
+            return None;
+        }
+        let (entries, catalog_complete) = match storage.load_all_best_effort_with_completeness().await {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                error!("MusicBrainz lookup cannot list the catalog storage: {err}");
+                return None;
+            }
+        };
+        let overrides_store = MusicOverrideStore::new(storage_path, Arc::clone(&self.music_override_lock));
+        let overrides = match overrides_store.load().await {
+            Ok(overrides) => overrides,
+            Err(err) => {
+                error!("MusicBrainz lookup cannot load the override store: {err}");
+                return None;
+            }
+        };
+        let scan_dirs = enabled_scan_dirs(config);
+        if scan_dirs.is_empty() {
+            return None;
+        }
+        let ignored_articles = config.subsonic.as_ref().map_or_else(
+            || tuliprox_core::model::SubsonicConfig::default().ignored_articles,
+            |subsonic| subsonic.ignored_articles.clone(),
+        );
+        let mut deezer = load_deezer_artwork(&storage.deezer_dir()).await;
+        if !config.metadata_update.as_ref().is_some_and(|update| update.deezer.enabled) {
+            deezer.folders.clear();
+        }
+        let lookups = tokio::task::spawn_blocking(move || {
+            plain_album_lookups(&entries, catalog_complete, &scan_dirs, &ignored_articles, &deezer, &overrides)
+        });
+        lookups.await.ok()
+    }
+
     /// Looks up the albums that still miss a year, a genre or a
     /// cover after the tags and Deezer, and rebuilds the index when
     /// something was found. Like the relations it makes way for a
@@ -570,8 +614,17 @@ impl AppState {
             return;
         }
         let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
-        let dir = MetadataStorage::new(storage_path).musicbrainz_dir();
-        let albums = album_lookups(&self.music_index.load());
+        let dir = MetadataStorage::new(storage_path.clone()).musicbrainz_dir();
+        let facts_dir = dir.clone();
+        let is_damaged =
+            tokio::task::spawn_blocking(move || MusicBrainzFacts::load(&facts_dir).is_err()).await.unwrap_or(false);
+        let albums = if is_damaged {
+            // The kept index still shows what the lost facts filled in, so it has no candidates.
+            let Some(albums) = self.plain_album_lookups(&config, storage_path).await else { return };
+            albums
+        } else {
+            album_lookups(&self.music_index.load())
+        };
         let client = MusicBrainzClient::new(
             self.http_clients.default.load_full().as_ref().clone(),
             self.http_clients.no_redirect.load_full().as_ref().clone(),

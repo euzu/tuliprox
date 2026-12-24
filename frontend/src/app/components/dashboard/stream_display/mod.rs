@@ -35,6 +35,11 @@ use yew::{platform::spawn_local, prelude::*};
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum SharedStreamKey {
     Id(u64),
+    /// Without metrics a failover group is keyed by target and group, not the active member URL.
+    FailoverGroup {
+        target_id: u16,
+        group_virtual_id: u32,
+    },
     /// Without stream metrics every shared stream has the id 0, the address tells them apart.
     Url(Arc<str>),
 }
@@ -45,10 +50,13 @@ impl SharedStreamKey {
         if !channel.shared {
             return None;
         }
-        match channel.shared_stream_id {
-            Some(id) if id != 0 => Some(Self::Id(id)),
-            _ => (!channel.url.is_empty()).then(|| Self::Url(Arc::clone(&channel.url))),
+        if let Some(id) = channel.shared_stream_id.filter(|&id| id != 0) {
+            return Some(Self::Id(id));
         }
+        if let Some(group_virtual_id) = channel.group_virtual_id {
+            return Some(Self::FailoverGroup { target_id: channel.target_id, group_virtual_id });
+        }
+        (!channel.url.is_empty()).then(|| Self::Url(Arc::clone(&channel.url)))
     }
 }
 
@@ -75,6 +83,9 @@ fn stream_group_key(group: &[Rc<StreamInfo>]) -> String {
     let Some(stream) = group.first() else { return String::new() };
     match SharedStreamKey::of(stream) {
         Some(SharedStreamKey::Id(id)) => format!("shared-{id}"),
+        Some(SharedStreamKey::FailoverGroup { target_id, group_virtual_id }) => {
+            format!("shared-group-{target_id}-{group_virtual_id}")
+        }
         Some(SharedStreamKey::Url(url)) => format!("shared-{url}"),
         None => stream_display_key(stream),
     }
@@ -690,5 +701,35 @@ mod tests {
         // Without metrics the id is 0 for every shared stream.
         let streams = [stream(1, Some(0), "a"), stream(2, Some(0), "b"), stream(3, Some(0), "a")];
         assert_eq!(uids(&streams), [vec![1, 3], vec![2]]);
+    }
+
+    #[test]
+    fn failover_groups_with_same_member_stay_separate_rows_without_metrics() {
+        let group_stream = |uid: u32, target_id: u16, group_vid: Option<u32>, url: &str| {
+            let mut stream = test_stream(uid, None, PlaylistItemType::Live);
+            stream.channel.target_id = target_id;
+            stream.channel.group_virtual_id = group_vid;
+            stream.channel.shared = true;
+            stream.channel.shared_stream_id = Some(0);
+            stream.channel.url = url.intern();
+            Rc::new(stream)
+        };
+        let uids = |streams: &[Rc<StreamInfo>]| -> Vec<Vec<u32>> {
+            group_shared_streams(streams).iter().map(|group| group.iter().map(|stream| stream.uid).collect()).collect()
+        };
+
+        let streams = [
+            group_stream(1, 1, Some(100), "http://example.com/member-a.ts"),
+            group_stream(2, 1, Some(101), "http://example.com/member-a.ts"),
+            group_stream(3, 2, Some(100), "http://example.com/member-a.ts"),
+            group_stream(4, 1, None, "http://example.com/member-a.ts"),
+            group_stream(5, 1, Some(100), "http://example.com/member-b.ts"),
+        ];
+
+        assert_eq!(uids(&streams), [vec![1, 5], vec![2], vec![3], vec![4]]);
+        assert_eq!(stream_group_key(&streams[0..1]), stream_group_key(&streams[4..5]));
+        assert_ne!(stream_group_key(&streams[0..1]), stream_group_key(&streams[1..2]));
+        assert_ne!(stream_group_key(&streams[0..1]), stream_group_key(&streams[2..3]));
+        assert_ne!(stream_group_key(&streams[0..1]), stream_group_key(&streams[3..4]));
     }
 }
