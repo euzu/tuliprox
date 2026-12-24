@@ -1,7 +1,7 @@
 use crate::{
     model::{
-        CommonPlaylistItem, ImdbRatingSource, M3uPlaylistItem, PlaylistItem, PlaylistItemType, StreamProperties,
-        XtreamCluster, XtreamPlaylistItem,
+        archive_info, CommonPlaylistItem, ImdbRatingSource, M3uPlaylistItem, PlaylistItem, PlaylistItemType,
+        StreamProperties, XtreamCluster, XtreamPlaylistItem,
     },
     utils::{is_valid_provider_rating, Internable},
 };
@@ -48,6 +48,12 @@ pub struct UiItemExplorerMeta {
     /// Channel number of the item as the playlist stores it (`None` when unset/0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chno: Option<u32>,
+    /// The channel has catch-up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_catchup: bool,
+    /// Days the catch-up reaches back, when the provider states them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_days: Option<u32>,
     /// Internal source id for Xtream items (e.g. `input_stream_id` for M3U origin) used to compute the override key.
     #[serde(skip)]
     pub override_source_id: Option<Arc<str>>,
@@ -415,9 +421,19 @@ fn explorer_meta_for(props: Option<&StreamProperties>, chno: u32) -> UiItemExplo
     UiItemExplorerMeta { added, last_modified, chno: (chno > 0).then_some(chno), ..Default::default() }
 }
 
+impl UiItemExplorerMeta {
+    fn with_catchup(mut self, props: Option<&StreamProperties>, time_shift: &str) -> Self {
+        (self.has_catchup, self.catchup_days) = archive_info(props, time_shift);
+        self
+    }
+}
+
 impl UiPlaylistItem {
     pub fn from_common(item: &CommonPlaylistItem, explorer: bool) -> Self {
-        let explorer_meta = explorer.then(|| explorer_meta_for(item.additional_properties.as_ref(), item.chno));
+        let explorer_meta = explorer.then(|| {
+            let props = item.additional_properties.as_ref();
+            explorer_meta_for(props, item.chno).with_catchup(props, &item.time_shift)
+        });
         let ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating } =
             extract_ratings(item.additional_properties.as_ref());
         Self {
@@ -446,7 +462,8 @@ impl UiPlaylistItem {
 
     pub fn from_xtream(item: XtreamPlaylistItem, explorer: bool) -> Self {
         let explorer_meta = explorer.then(|| {
-            let mut meta = explorer_meta_for(item.additional_properties.as_ref(), item.channel_no);
+            let props = item.additional_properties.as_ref();
+            let mut meta = explorer_meta_for(props, item.channel_no).with_catchup(props, "");
             meta.override_source_id = Some(item.override_source_id());
             meta.override_source_url = (!item.input_url.is_empty()).then(|| Arc::clone(&item.input_url));
             meta
@@ -479,7 +496,8 @@ impl UiPlaylistItem {
 
     pub fn from_m3u(item: M3uPlaylistItem, explorer: bool) -> Self {
         let explorer_meta = explorer.then(|| {
-            let mut meta = explorer_meta_for(None, item.chno);
+            let mut meta =
+                explorer_meta_for(None, item.chno).with_catchup(item.additional_properties.as_ref(), &item.time_shift);
             meta.override_source_id = Some(item.override_source_id());
             meta.override_source_url = (!item.input_url.is_empty()).then(|| Arc::clone(&item.input_url));
             meta
@@ -513,7 +531,10 @@ impl UiPlaylistItem {
 
     pub fn from_playlist_item(item: &PlaylistItem, explorer: bool) -> Self {
         let header = &item.header;
-        let explorer_meta = explorer.then(|| explorer_meta_for(header.additional_properties.as_ref(), header.chno));
+        let explorer_meta = explorer.then(|| {
+            let props = header.additional_properties.as_ref();
+            explorer_meta_for(props, header.chno).with_catchup(props, &header.time_shift)
+        });
         let ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating } =
             extract_ratings(header.additional_properties.as_ref());
         Self {
@@ -596,6 +617,8 @@ mod tests {
             added: Some(1700000000),
             last_modified: Some(1700000100),
             chno: Some(42),
+            has_catchup: true,
+            catchup_days: Some(7),
             ..Default::default()
         };
 
@@ -1232,5 +1255,24 @@ mod tests {
         item.set_provider_rating(Some(0.0), ImdbRatingSource::Provider);
         assert_eq!(item.rating, 0.0);
         assert_eq!(item.effective_rating, None);
+    }
+
+    #[test]
+    fn explorer_items_name_their_catchup() {
+        let live = |time_shift: &str, archive_days: Option<i32>| {
+            let mut header = crate::model::PlaylistItemHeader { time_shift: time_shift.into(), ..Default::default() };
+            header.additional_properties = archive_days.map(|days| {
+                StreamProperties::Live(Box::new(crate::model::LiveStreamProperties {
+                    tv_archive: Some(1),
+                    tv_archive_duration: Some(days),
+                    ..Default::default()
+                }))
+            });
+            let item = UiPlaylistItem::from_playlist_item(&PlaylistItem { header }, true);
+            item.explorer_meta.map(|meta| (meta.has_catchup, meta.catchup_days))
+        };
+        assert_eq!(live("", Some(7)), Some((true, Some(7))));
+        assert_eq!(live("3", None), Some((true, Some(3))));
+        assert_eq!(live("", None), Some((false, None)));
     }
 }

@@ -62,6 +62,7 @@ use yew::{
     Callback, Html, Properties, UseReducerHandle,
 };
 
+const MSG_INPUT_NAME_REQUIRED: &str = "MESSAGES.INPUT_NAME_REQUIRED";
 const LABEL_NAME: &str = "LABEL.NAME";
 const LABEL_DIRECTORIES: &str = "LABEL.DIRECTORIES";
 const LABEL_FETCH_METHOD: &str = "LABEL.METHOD";
@@ -1409,6 +1410,11 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
 
         Callback::from(move |_| {
             let mut input = input_form_state.data().clone();
+            // Targets and EPG sources refer to the input by its name.
+            if input.name.trim().is_empty() {
+                apply_error.set(Some(MSG_INPUT_NAME_REQUIRED));
+                return;
+            }
             apply_root_account_disabled_reason(original_input.as_deref(), &mut input);
 
             let options = input_options_state.data();
@@ -1578,8 +1584,9 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         }
         sections
     };
+    let has_name = !input_form_state.data().name.trim().is_empty();
     let message = radio::visible_apply_error(
-        *apply_error,
+        apply_error.filter(|key| *key != MSG_INPUT_NAME_REQUIRED || !has_name),
         input_form_state.data().radio.as_ref().map_or(&[][..], |radio| radio.stations.as_slice()),
     )
     .map(|error_key| html! { <p class="tp__radio-station-dialog__error">{ translate.t(error_key) }</p> })

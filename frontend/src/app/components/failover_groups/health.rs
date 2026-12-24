@@ -110,6 +110,8 @@ mod tests {
             confidence: None,
             failure_streak: 0,
             resolution: None,
+            picture_size: None,
+            fps: None,
             codec: None,
             bitrate_kbps: None,
             circuit: circuit.to_string(),

@@ -6,7 +6,8 @@
   them to the groups that the target already has. The bouquet editor lists the chosen channels and shows which ones the
   input no longer has. Also available as `/api/v1/target-bouquets/channels`.
 - Messages in the Web UI are a neutral box with a coloured line at the side instead of a fully coloured one, and stay
-  inside the screen on a phone.
+  inside the screen on a phone. "Configuration on server changed" stays for 15 seconds, with a line that shows the
+  remaining time, and a repeated message starts its time again instead of showing up twice.
 - **EPG sources are separate from inputs.** Every guide is defined once in `epg_sources` with a name, and an input only
   links the ones it uses, with priority and logo override. `url: auto` works there too: `input` names the account that
   delivers the guide, and other inputs can use the same guide. Guides that are defined inside inputs move to
@@ -14,6 +15,31 @@
   kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
   Versions before this one do not know `input`, so restore the backup before going back.
   In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
+- Fixed: mapping scripts count only the values of a split result toward the 1 MiB text limit, and a limit failure
+  inside `for_each` or a block is reported instead of silently dropped.
+- Fixed: saving users keeps `${env:VAR}` references of a changed rule when another rule is added or removed, and
+  entries with the same value keep their own spelling and position.
+- Fixed: a policy-only edit (for example `proxy_by_network`) that lands while users move between `api-proxy.yml` and
+  the user database is no longer overwritten with the older state.
+- Fixed: a `proxy_by_network` rule with an IPv4-mapped network such as `::ffff:192.168.0.0/112` now matches IPv4
+  clients.
+- Fixed: when the stored MusicBrainz facts cannot be read, the music index keeps the previous index (with a warning)
+  instead of rebuilding albums without year, genre and cover.
+- Fixed: a match cache saved under old settings no longer brings back automatic matches after a settings, feed-term or
+  alias change cleared them. User corrections stay.
+- Fixed: a Matchday provider failure that answers after the run budget counts as a failure, so a run without a success
+  no longer reports all is fine. A Bell Media budget stop in the team refresh counts as a budget stop.
+
+- **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
+  the members also stay in their own playlist group, beside the group channel.
+- **Viewers of a shared stream are shown together.** The stream list names the channel once and lists everybody who
+  watches it below, each with the own menu.
+- **More details at a glance.** The member table of a failover group shows the frame rate, and the size in pixels as a
+  tooltip on the resolution. Channels with catch-up carry a clock in the Playlist Explorer.
+- Fixed: on a phone the search field of the Playlist Explorer was too narrow to type in, and the log page showed
+  every letter of a message in a line of its own.
+- Fixed: in the settings of HDHomeRun devices the port field lost the focus while typing, and after removing one of
+  several devices with an automatic port the next one showed its values.
 - **New look for selections, tabs and the source editor forms.** Option groups are one connected bar and take the full
   width on a phone. Tabs stay on one line and keep their text on small screens; pages with many tabs show them as a
   list at the side. The forms of the source editor are wider, name what is edited, list their pages with text instead
@@ -22,6 +48,7 @@
   tiles at the side take less room. Every page starts with the same head: the title on one side, its actions on the
   other. A block of several accounts carries a batch badge, outputs are named as such, and the cards of the dashboard
   and the stats page share one even grid. Scrollbars are slim and quiet, and table heads line up with their columns.
+- Fixed on phones: the explanation of a field was cut off on both sides.
 - **Simpler themes.** Every theme sets the same named colours, and the rest of the interface uses them directly instead of
   through several layers of other names. All palettes stay.
   Tints, badges and hover tones are mixed from the base colours of a theme, so a palette is half as long and its
@@ -36,6 +63,13 @@
 - **Proxy mode by client network.** With `proxy_by_network` a user gets another proxy mode depending on where the
   player is: the first rule whose networks contain the client address wins. Players at home can get redirects, while
   players outside get their streams through the server.
+- **Trusted proxies.** The new `reverse_proxy.trusted_proxies` setting lists the networks or addresses of
+  reverse proxies in front of Tuliprox. Only their `X-Forwarded-For` and `X-Real-IP` headers count as the
+  client address for `network_access`, GeoIP country checks, `proxy_by_network` and the sign-in throttle,
+  so a direct client can no longer fake its address with those headers. Without the setting, local
+  addresses count as proxies as before. Users with `network_access` behind a proxy with a public address
+  (for example Cloudflare) must add that proxy's networks to the list, or their clients are denied by the
+  network rules. The same goes for two proxies in a row (for example a Cloudflare tunnel and nginx): list both.
 - **Signed redirects.** An input can sign the redirect URLs it hands to redirect-mode viewers
   (`options.redirect_signing` in source.yml) with an HS256 JWT, the nginx `secure_link` MD5
   scheme, or HMAC-SHA256 over path and expiry, so an operator origin or CDN can verify playback
@@ -48,6 +82,15 @@
   diagnostics, and marks itself outdated once the text changes. Only one run at a time is allowed; the
   server inspects at most 20000 channels or about 5 seconds and never returns stream addresses or resolved
   environment values.
+- Fixed: a mapping test run now finds a mapping whose id is written as `${env:VAR}`, and a stream address a
+  script copies into another field no longer appears in the test result.
+- Fixed: an explicitly empty genre list in a music override stays empty instead of taking the stored genre,
+  and a cover file deleted from disk is fetched again instead of staying announced.
+- Fixed: a signed playlist no longer carries the provider catch-up source when the user name is too long for
+  the catch-up token; the signed-redirect recipes now send viewers to the origin host.
+- Fixed (matchday): games with numeric ids such as `mlbstats-100` no longer share one event, accented feed
+  badge terms match, Bell Media keeps the stored games on an unusable answer and ends at the time budget
+  like the other providers, and waits from optional requests appear in the report.
 - Fixed: the server could stop answering all streams and status requests when a player closed its connection in the
   middle of a request, for example while switching HLS channels. Only a restart helped.
 - **Clearer layout in the source editor.** Targets stand in the middle of their inputs and outputs, EPG sources and staged

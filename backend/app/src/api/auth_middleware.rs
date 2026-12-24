@@ -10,13 +10,21 @@ use crate::{
     auth::{validate_password_version, validate_token_claims, verify_token, AuthBearer, AuthError, Fingerprint},
     model::{ConfigTarget, ProxyUserCredentials},
 };
-use axum::{extract::FromRequestParts, http::request::Parts, response::IntoResponse};
+use axum::{
+    extract::{ConnectInfo, FromRequestParts},
+    http::request::Parts,
+    response::IntoResponse,
+};
 use log::warn;
 use shared::model::{
     permission::{permission_to_name, Permission, PermissionSet},
     AuthAuditEvent, Claims, EventMessage, EventSink,
 };
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+use tuliprox_core::model::fingerprint::trusted_addr_from_headers;
 
 /// The verified claims for the current request, parked in the request
 /// extensions by whichever layer authenticated it.
@@ -424,7 +432,7 @@ pub async fn require_permission<const P: u32>(
         }
         parts.extensions.insert(fingerprint);
     }
-    let client_ip = audit_client_ip(&parts.headers);
+    let client_ip = audit_client_ip(&parts.headers, peer_addr(&parts));
     if let Err(err) = check_permission::<P>(&app_state, &claims, client_ip.as_deref()) {
         return rejection_for(err);
     }
@@ -459,18 +467,16 @@ pub(crate) fn check_permission<const P: u32>(
     Ok(())
 }
 
-/// The client address for an audit record, best-effort.
+fn peer_addr(parts: &Parts) -> Option<IpAddr> {
+    parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip())
+}
+
+/// The trusted client address for an audit record, best-effort.
 ///
-/// The forwarding headers are read directly rather than through the
-/// `Fingerprint` extractor: an audit record is not worth failing a request
-/// over when the peer address is unavailable.
-fn audit_client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get("x-real-ip")
-        .or_else(|| headers.get("x-forwarded-for"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(|value| value.trim().to_string())
+/// The address comes from the shared trusted-proxy computation, never from
+/// a header alone: without a peer address there is no audit address.
+fn audit_client_ip(headers: &axum::http::HeaderMap, peer: Option<IpAddr>) -> Option<String> {
+    peer.map(|peer| trusted_addr_from_headers(headers, peer).to_string())
 }
 
 /// A handler-signature permission requirement.
@@ -527,7 +533,7 @@ impl<const P: u32> FromRequestParts<Arc<AppState>> for AuthorizedClaims<P> {
                 .map_err(AuthorizeRejection::Token)?;
             parts.extensions.insert(fingerprint);
         }
-        let client_ip = audit_client_ip(&parts.headers);
+        let client_ip = audit_client_ip(&parts.headers, peer_addr(parts));
         check_permission::<P>(app_state, &claims, client_ip.as_deref()).map_err(AuthorizeRejection::Token)?;
         Ok(Self(claims))
     }

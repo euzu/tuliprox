@@ -28,6 +28,7 @@ define_table_columns! {
         Input => ("input", "LABEL.FAILOVER_GROUPS_COL_INPUT"),
         Title => ("title", "LABEL.FAILOVER_GROUPS_COL_TITLE") { can_hide: false },
         Resolution => ("resolution", "LABEL.FAILOVER_GROUPS_COL_RESOLUTION"),
+        Fps => ("fps", "LABEL.FAILOVER_GROUPS_COL_FPS"),
         Codec => ("codec", "LABEL.FAILOVER_GROUPS_COL_CODEC"),
         Bitrate => ("bitrate", "LABEL.FAILOVER_GROUPS_COL_BITRATE"),
         Qos => ("qos", "LABEL.FAILOVER_GROUPS_COL_QOS"),
@@ -502,8 +503,14 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                     }
                                 }
                                 Some(MemberColumn::Resolution) => {
-                                    html! { or_dash(health.and_then(|h| h.resolution.as_ref().map(ToString::to_string))) }
+                                    let label =
+                                        or_dash(health.and_then(|h| h.resolution.as_ref().map(ToString::to_string)));
+                                    let size = health
+                                        .and_then(|h| h.picture_size.as_ref())
+                                        .map(|size| size.replace('x', " x "));
+                                    html! { <span title={size}>{ label }</span> }
                                 }
+                                Some(MemberColumn::Fps) => html! { or_dash(health.and_then(|h| h.fps.clone())) },
                                 Some(MemberColumn::Codec) => {
                                     html! { or_dash(health.and_then(|h| h.codec.as_ref().map(ToString::to_string))) }
                                 }

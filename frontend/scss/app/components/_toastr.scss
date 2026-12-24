@@ -18,10 +18,9 @@
   max-width: min(36rem, calc(100vw - 2rem));
   padding-block: var(--padding-default);
   padding-inline: var(--padding-small) var(--padding-default);
-  border: 1px solid var(--border-color);
+  border: 1px solid var(--toastr-border-color);
   border-radius: var(--border-radius);
-  // Surfaces are translucent in dark themes, a message has to cover the page behind it.
-  background: linear-gradient(var(--popup-background-color) 0 100%) var(--background-color);
+  background-color: var(--toastr-background-color);
   color: var(--text-color);
   font-size: var(--font-size-md);
   box-shadow: var(--toastr-shadow);
@@ -62,11 +61,10 @@
     position: absolute;
     left: 0;
     bottom: 0;
-    height: 3px;
+    height: 2px;
     width: 100%;
     transform-origin: left center;
-    background-color: var(--toast-color);
-    opacity: 0.6;
+    background-color: var(--toastr-progress-color);
     animation-name: tp-toast-progress;
     animation-timing-function: linear;
     animation-fill-mode: forwards;

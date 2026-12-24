@@ -16,10 +16,12 @@
 //!   can lock its owner out. So the username block is time-bounded and short,
 //!   and a correct password clears it immediately.
 //!
-//! The address dimension is only as trustworthy as the address, which this
-//! server currently takes from `X-Forwarded-For` without a trusted-proxy
-//! allowlist. Until that is fixed, treat the username dimension as the one
-//! doing the work.
+//! Callers key the address dimension by the trusted client address: the
+//! peer address, or the address a trusted proxy reports. A direct peer
+//! cannot move into another bucket with forwarding headers. Without a
+//! configured `reverse_proxy.trusted_proxies` list, only local peers count
+//! as proxies. The username dimension still does the work against a
+//! distributed attack.
 
 use dashmap::DashMap;
 use std::time::{Duration, Instant};

@@ -1044,22 +1044,9 @@ async fn log_req(req: Request, next: Next) -> impl axum::response::IntoResponse 
     let method = req.method().clone();
     let uri = req.uri().clone();
 
-    let headers = req.headers();
-    let client_ip = headers
-        .get("x-real-ip")
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|v| v.split(',').next().map(str::trim))
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.to_string()));
+    let client_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| {
+        tuliprox_core::model::fingerprint::trusted_addr_from_headers(req.headers(), info.0.ip()).to_string()
+    });
 
     let safe_ip = client_ip.as_deref().map_or_else(|| sanitize_sensitive_info("<unknown>"), sanitize_sensitive_info);
     let uri_string = uri.to_string();

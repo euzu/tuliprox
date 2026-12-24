@@ -120,8 +120,8 @@ fn epg_fetch_input<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Plu
         .ok_or_else(|| TuliproxError::ConfigEpg(format!("Input '{account}' of an EPG source does not exist")))
 }
 
-/// Whether the account that delivers `epg_source` must not be contacted: its input is in maintenance, or it is
-/// another input that is switched off or has no valid account left.
+/// Whether the account that delivers `epg_source` must not be contacted: its input is in maintenance,
+/// switched off or has no valid account left.
 fn is_epg_account_paused<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     epg_source: &EpgSource,
     ctx: &PlaylistProcessingContext<E, M, P>,
@@ -131,10 +131,15 @@ fn is_epg_account_paused<E: EventSink + Clone + 'static, M: MetadataUpdateSink, 
     if ctx.is_input_in_maintenance(account) {
         return true;
     }
-    let Ok(Some(account)) = epg_fetch_input(epg_source, ctx, input) else { return false };
-    let is_usable =
-        account.account_slots().any(|slot| slot.enabled && !tuliprox_core::model::is_input_expired(slot.exp_date));
-    !is_usable
+    let is_unusable = |account: &ConfigInput| {
+        !account.account_slots().any(|slot| slot.enabled && !tuliprox_core::model::is_input_expired(slot.exp_date))
+    };
+    match epg_fetch_input(epg_source, ctx, input) {
+        Ok(Some(account)) => is_unusable(&account),
+        Ok(None) => is_unusable(input),
+        // The download reports the missing input.
+        Err(_) => false,
+    }
 }
 
 async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -944,6 +949,7 @@ mod tests {
                 qos_aggregation: None,
                 hls_cache: None,
                 hls_origin_telemetry: None,
+                trusted_proxies: vec![],
             }),
             ..Config::default()
         };
@@ -1805,8 +1811,10 @@ mod tests {
         };
         for account in &unusable {
             publish(account);
-            let (_, errors) = get_xmltv(&ctx, &linking, None, &storage_dir).await;
-            assert!(errors.is_empty(), "{errors:?}");
+            for reader in [&linking, account] {
+                let (_, errors) = get_xmltv(&ctx, reader, None, &storage_dir).await;
+                assert!(errors.is_empty(), "{errors:?}");
+            }
         }
         assert_eq!(server.request_count(), 0);
 

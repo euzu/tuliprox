@@ -3,7 +3,7 @@ use crate::{
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
-        config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto,
+        config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto, EpgSourceDto,
         HdHomeRunDeviceOverview, InputType, NamedEpgSourceDto, OutputMediaViolation, PatternTemplate,
     },
     utils::{
@@ -191,9 +191,16 @@ impl SourcesConfigDto {
         Ok(())
     }
 
-    /// Builds the address of every `auto` source from the account of its input. The aliases must be loaded.
+    /// Builds the address of every `auto` source that an input uses from the account of its input. The aliases must
+    /// be loaded. A source without a link needs no address, so an account without credentials is no error there.
     pub fn resolve_auto_epg_sources(&mut self) -> Result<(), TuliproxError> {
-        for source in self.epg_sources.iter_mut().flatten().filter(|source| source.is_auto()) {
+        let inputs = self.inputs.iter().filter(|input| !input.input_type.is_library());
+        let linked: HashSet<&str> = inputs
+            .flat_map(|input| input.epg.iter().flat_map(|epg| epg.sources.iter().flatten()))
+            .filter_map(EpgSourceDto::link_name)
+            .collect();
+        let is_used = |source: &NamedEpgSourceDto| source.is_auto() && linked.contains(source.name.trim());
+        for source in self.epg_sources.iter_mut().flatten().filter(|source| is_used(source)) {
             let account = source.input.as_deref().map(str::trim).unwrap_or_default();
             let url = self
                 .inputs
@@ -1000,5 +1007,22 @@ sources: []
             let err = check_epg_sources(&epg_sources, input_source).expect_err(expected).to_string();
             assert!(err.contains(expected), "{expected}: {err}");
         }
+    }
+
+    #[test]
+    fn only_a_linked_auto_source_needs_an_address() {
+        let sources = |link: &str| -> SourcesConfigDto {
+            let yaml = format!(
+                "epg_sources: [{{name: guide, url: auto, input: other}}]\ninputs:\n  - {{name: tv, type: m3u, url: \
+                 'http://tv.invalid/tv.m3u', epg: {{sources: [{link}]}}}}\n  - {{name: other, type: xtream, url: \
+                 'http://b.invalid'}}\nsources: []\n"
+            );
+            crate::utils::yaml_from_str(&yaml).expect("sources")
+        };
+        let mut unused = sources("");
+        unused.resolve_auto_epg_sources().expect("nobody needs the address");
+        assert_eq!(unused.epg_sources.as_ref().expect("entries")[0].t_url, None);
+        let err = sources("{source: guide}").resolve_auto_epg_sources().expect_err("no credentials").to_string();
+        assert!(err.contains("EPG source 'guide'"), "{err}");
     }
 }

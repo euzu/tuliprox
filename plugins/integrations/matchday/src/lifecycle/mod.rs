@@ -880,11 +880,15 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
     // Which event each stream plays for in this run. A previous channel whose
     // stream moved to another channel of the same event was replaced, for
     // example by its home and away feeds, and must not stay next to them.
-    let planned_streams: BTreeSet<(String, String)> = planned
+    // A stream key is unique only within its input, so the input is part of the key.
+    let planned_streams: BTreeSet<(String, String, String)> = planned
         .iter()
         .flat_map(|channel| {
             let event = identity::base_event_id(&channel.event_id).to_string();
-            channel.members.iter().map(move |member| (event.clone(), member.stream_key.clone()))
+            channel
+                .members
+                .iter()
+                .map(move |member| (event.clone(), member.input_name.clone(), member.stream_key.clone()))
         })
         .collect();
     let previous_ids: BTreeSet<&str> = previous.iter().map(|channel| channel.id.as_str()).collect();
@@ -894,7 +898,11 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             continue;
         }
         let base = identity::base_event_id(&channel.event_id).to_string();
-        if channel.members.iter().any(|member| planned_streams.contains(&(base.clone(), member.stream_key.clone()))) {
+        if channel
+            .members
+            .iter()
+            .any(|member| planned_streams.contains(&(base.clone(), member.input.clone(), member.stream_key.clone())))
+        {
             removals.push(RemovedChannel {
                 id: channel.id.clone(),
                 number: channel.number,

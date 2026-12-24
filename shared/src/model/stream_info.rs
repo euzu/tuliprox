@@ -148,7 +148,11 @@ impl M3uPlaylistItem {
     }
 }
 
-fn stream_technical_from_properties(properties: Option<&StreamProperties>, url: &str) -> Option<StreamTechnicalInfo> {
+/// Container, picture and sound of a stream as the probe stored them.
+pub fn stream_technical_from_properties(
+    properties: Option<&StreamProperties>,
+    url: &str,
+) -> Option<StreamTechnicalInfo> {
     let (video_raw, audio_raw, container_raw) = match properties {
         Some(StreamProperties::Live(live)) => (live.video.as_deref(), live.audio.as_deref(), None),
         Some(StreamProperties::Video(video)) => (

@@ -189,8 +189,37 @@ fn fetch_event_card(
 /// One memoized range fetch of a run, keyed by league and season.
 type SeasonMemo = BTreeMap<(String, i32), Option<Vec<Event>>>;
 
-/// One fetched range, with the error split into a wait end and the error.
-type RangeFetch<E> = Result<Vec<Event>, (Option<i64>, E)>;
+/// One fetched range, split into the two step ends and an ordinary failure.
+/// Only the explicit ends stop a step; an ordinary failure stays a failure
+/// even when it answers after the deadline.
+enum RangeFetchError<E> {
+    /// The provider asked for a pause until the named second.
+    Backoff(i64),
+    /// The fetch itself stopped at the run budget before its next request.
+    Deadline,
+    /// Any other failure of the fetch.
+    Other(E),
+}
+
+/// Builds the range error for a provider error with no budget stop of its own.
+fn range_error<E>(err: E, backoff_until: Option<i64>) -> RangeFetchError<E> {
+    match backoff_until {
+        Some(until) => RangeFetchError::Backoff(until),
+        None => RangeFetchError::Other(err),
+    }
+}
+
+/// Builds the range error of a Bell Media failure, keeping its explicit
+/// budget stop distinct from its ordinary failures.
+fn bellmedia_range_error(err: bellmedia::Error) -> RangeFetchError<bellmedia::Error> {
+    if matches!(err, bellmedia::Error::Deadline) {
+        return RangeFetchError::Deadline;
+    }
+    let until = err.backoff_until();
+    range_error(err, until)
+}
+
+type RangeFetch<E> = Result<Vec<Event>, RangeFetchError<E>>;
 
 /// One fetched team list, with the error split the same way.
 type TeamListFetch<E> = Result<Vec<Team>, (Option<i64>, E)>;
@@ -484,7 +513,12 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             days_ahead,
             &tz,
             deadline,
-            &|league| hockeytech.season(league).map_err(|err| (err.backoff_until(), err)),
+            &|league| {
+                hockeytech.season(league).map_err(|err| {
+                    let until = err.backoff_until();
+                    range_error(err, until)
+                })
+            },
             &|league| format!("{league} season"),
             Some(&mut in_run_seasons),
             &mut refreshed,
@@ -521,9 +555,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             &tz,
             deadline,
             &|league| {
-                bellmedia
-                    .events_between(league, bellmedia_from, bellmedia_to, deadline)
-                    .map_err(|err| (err.backoff_until(), err))
+                bellmedia.events_between(league, bellmedia_from, bellmedia_to, deadline).map_err(bellmedia_range_error)
             },
             &|league| format!("{league} {bellmedia_from}..{bellmedia_to}"),
             None,
@@ -755,9 +787,11 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         ("jolpica", jolpica_backoff_until),
         ("thesportsdb", thesportsdb_backoff_until),
         ("mlbstats", mlbstats_backoff_until),
-        ("hockeytech", hockeytech_backoff_until),
+        // An optional request can ask for a wait although the games arrived, and the wait of an earlier run can
+        // still last. Both only go into the report, they do not excuse the failures of this run.
+        ("hockeytech", hockeytech_backoff_until.or_else(|| hockeytech.backoff_until())),
         ("nascar", nascar_backoff_until),
-        ("squiggle", squiggle_backoff_until),
+        ("squiggle", squiggle_backoff_until.or_else(|| squiggle.backoff_until())),
         ("bellmedia", bellmedia_backoff_until),
     ] {
         if let Some(until) = until {
@@ -1154,10 +1188,15 @@ fn refresh_season_teams<E: std::fmt::Display>(
                 Ok(events) => {
                     in_run_seasons.insert(key.clone(), Some(events));
                 }
-                Err((until, err)) => {
-                    if stop_at_backoff(label, until, "the team refresh", &mut backoff) {
-                        return backoff;
-                    }
+                Err(RangeFetchError::Backoff(until)) => {
+                    stop_at_backoff(label, Some(until), "the team refresh", &mut backoff);
+                    return backoff;
+                }
+                Err(RangeFetchError::Deadline) => {
+                    out.stopped = true;
+                    return backoff;
+                }
+                Err(RangeFetchError::Other(err)) => {
                     warn!("could not fetch {} for team `{provider_id}`: {err}", subject(league, season));
                     in_run_seasons.insert(key, None);
                     failures.push(format!("{league} {provider_id}"));
@@ -1200,7 +1239,10 @@ fn refresh_openligadb_teams(
         &|_| season,
         &|league| openligadb.teams(league, season).map_err(|err| (err.backoff_until(), err)),
         &|league, season| {
-            openligadb.season(league, season, clock::now_unix()).map_err(|err| (err.backoff_until(), err))
+            openligadb.season(league, season, clock::now_unix()).map_err(|err| {
+                let until = err.backoff_until();
+                range_error(err, until)
+            })
         },
         &|league, season| format!("`{league}` season {season}"),
     );
@@ -1287,7 +1329,12 @@ fn refresh_hockeytech_teams(
         out,
         &|_| 0,
         &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
-        &|league, _| provider.season(league).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| {
+            provider.season(league).map_err(|err| {
+                let until = err.backoff_until();
+                range_error(err, until)
+            })
+        },
         &|league, _| format!("`{league}` season"),
     );
     if backoff.is_some() {
@@ -1315,7 +1362,12 @@ fn refresh_squiggle_teams(
         out,
         &|_| season,
         &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
-        &|league, season| provider.season(league, season).map_err(|err| (err.backoff_until(), err)),
+        &|league, season| {
+            provider.season(league, season).map_err(|err| {
+                let until = err.backoff_until();
+                range_error(err, until)
+            })
+        },
         &|league, season| format!("`{league}` season {season}"),
     );
     if backoff.is_some() {
@@ -1347,7 +1399,7 @@ fn refresh_bellmedia_teams(
         out,
         &|_| 0,
         &|league| provider.teams(league).map_err(|err| (err.backoff_until(), err)),
-        &|league, _| provider.events_between(league, start, end, deadline).map_err(|err| (err.backoff_until(), err)),
+        &|league, _| provider.events_between(league, start, end, deadline).map_err(bellmedia_range_error),
         &|league, _| format!("`{league}` schedule {start}..{end}"),
     );
     if backoff.is_some() {
@@ -1914,11 +1966,14 @@ fn refresh_range_window_league<E: std::fmt::Display>(
     }
     let events = match fetch(code) {
         Ok(events) => events,
-        Err((Some(until), _)) => {
+        Err(RangeFetchError::Backoff(until)) => {
             info!("{label} asked to slow down; the run fetches nothing before {until}");
             return RangeStep::Backoff(until);
         }
-        Err((None, err)) => {
+        Err(RangeFetchError::Deadline) => {
+            return RangeStep::Deadline;
+        }
+        Err(RangeFetchError::Other(err)) => {
             warn!("could not fetch {}: {err}", subject(code));
             if let Some(seasons) = in_run_seasons.as_mut() {
                 seasons.insert((code.to_string(), 0), None);
@@ -2384,6 +2439,22 @@ mod tests {
         );
         assert_eq!(mock::http_requests().len(), 4, "the 5xx is retried three times, the 429 is asked once");
         assert!(!cache::is_present("nfl", 20261128), "a wait is never cached as an empty day");
+    }
+
+    #[test]
+    fn the_wait_of_an_earlier_run_does_not_excuse_a_failed_run() {
+        mock::reset();
+        mock::set_now(NOW);
+        let until = crate::providers::backoff::Gate::HOCKEYTECH.start(NOW, None);
+        for day in [20261127, 20261128, 20261129] {
+            for _ in 0..3 {
+                mock::http_respond(http::Method::Get, &url(day), 500, "");
+            }
+        }
+
+        let report = refresh(&nfl_settings()).expect_err("every day failed and this run was not asked to wait");
+        let until = time::iso8601(until).expect("the wait renders");
+        assert!(report.ends_with(&format!(", hockeytech backoff until {until}")), "{report}");
     }
 
     #[test]
@@ -2922,6 +2993,107 @@ mod tests {
         let today = time::date_of_key(20261129).expect("the day resolves");
         assert_eq!(Some(days[0]), cache::day_key_offset(today, -2), "the window starts two days before today");
         assert_eq!(Some(days[6]), cache::day_key_offset(today, 4), "and ends one day past the lookahead");
+    }
+
+    #[test]
+    fn an_ordinary_fetch_failure_after_the_deadline_stays_a_failure() {
+        mock::reset();
+        mock::set_now(NOW);
+        let today = time::date_of_key(20261129).expect("the day resolves");
+        let deadline = NOW + 5;
+        let fetch = |_code: &str| -> Result<Vec<crate::model::Event>, RangeFetchError<String>> {
+            mock::set_now(NOW + 10);
+            Err(RangeFetchError::Other("provider answered http 500".to_string()))
+        };
+        let mut refreshed = 0_u32;
+        let mut stored_events = 0_usize;
+        let mut failures: Vec<String> = Vec::new();
+        let mut skipped = 0_u32;
+        let step = refresh_range_window_league(
+            "hockeytech",
+            "echl",
+            today,
+            1,
+            &chrono_tz::Tz::UTC,
+            deadline,
+            &fetch,
+            &|league| format!("{league} season"),
+            None,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+            &mut skipped,
+        );
+        assert!(matches!(step, RangeStep::Next), "an ordinary failure is no budget stop");
+        assert_eq!(failures, ["echl season".to_string()]);
+        assert_eq!(refreshed, 0);
+    }
+
+    #[test]
+    fn a_fetch_that_reports_the_deadline_ends_the_step_without_a_failure() {
+        mock::reset();
+        mock::set_now(NOW);
+        let today = time::date_of_key(20261129).expect("the day resolves");
+        let deadline = NOW + 5;
+        let fetch = |_code: &str| -> Result<Vec<crate::model::Event>, RangeFetchError<String>> {
+            mock::set_now(NOW + 10);
+            Err(RangeFetchError::Deadline)
+        };
+        let mut refreshed = 0_u32;
+        let mut stored_events = 0_usize;
+        let mut failures: Vec<String> = Vec::new();
+        let mut skipped = 0_u32;
+        let step = refresh_range_window_league(
+            "bellmedia",
+            "cfl",
+            today,
+            1,
+            &chrono_tz::Tz::UTC,
+            deadline,
+            &fetch,
+            &|league| format!("{league} range"),
+            None,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+            &mut skipped,
+        );
+        assert!(matches!(step, RangeStep::Deadline), "the budget end is no ordinary failure");
+        assert_eq!(failures, Vec::<String>::new());
+        assert_eq!(refreshed, 0);
+    }
+
+    #[test]
+    fn a_team_range_fetch_that_reports_the_deadline_stops_the_team_refresh() {
+        mock::reset();
+        mock::set_now(NOW);
+        let configs = [crate::team::TeamSettings {
+            league: "cfl".to_string(),
+            team: "123".to_string(),
+            ..crate::team::TeamSettings::default()
+        }];
+        let teams = |_league: &str| -> TeamListFetch<String> { Ok(Vec::new()) };
+        let fetch = |_league: &str, _season: i32| -> RangeFetch<String> { Err(RangeFetchError::Deadline) };
+        let mut in_run_seasons = SeasonMemo::new();
+        let mut failures: Vec<String> = Vec::new();
+        let mut out = TeamRefresh::default();
+        let backoff = refresh_season_teams(
+            ProviderKind::BellMedia,
+            "bellmedia",
+            &configs,
+            NOW + 100,
+            &mut in_run_seasons,
+            &mut failures,
+            &mut out,
+            &|_| 0,
+            &teams,
+            &fetch,
+            &|league, _season| format!("{league} schedule"),
+        );
+        assert_eq!(backoff, None);
+        assert!(out.stopped, "the reported deadline stops the team refresh");
+        assert_eq!(failures, Vec::<String>::new(), "the budget end is no team failure");
+        assert_eq!(out.schedules, 0);
     }
 
     #[test]

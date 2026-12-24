@@ -20,8 +20,8 @@
 //! once per pass, not per call, so the matcher cache ages by passes.
 
 use super::{
-    by_league, cached_pool, settings_fingerprint, window_days, INVENTORY_BUDGET_SECS, MATCH_BUDGET_SECS,
-    MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
+    by_league, cached_pool, feed_terms_fingerprint, settings_fingerprint, window_days, INVENTORY_BUDGET_SECS,
+    MATCH_BUDGET_SECS, MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
 };
 use crate::{
     cache,
@@ -355,6 +355,7 @@ fn match_batch(
     let pool = by_league(&events);
     let aliases = user::matcher_aliases()?;
     match_cache::invalidate_on_settings_change(&settings_fingerprint(settings))?;
+    match_cache::invalidate_on_feed_terms_change(&feed_terms_fingerprint(settings))?;
     let stored_cache = match_cache::load(input)?;
     let keywords = DetectionKeywords::builtin();
     let config = MatcherConfig {

@@ -528,6 +528,13 @@ impl ConfigInputDto {
                     .ok_or_else(|| format!("The EPG address of input '{account}' is not known")),
             };
             epg.prepare(named_sources, auto_url, include_computed)?;
+            // The own guide address belongs to this account, like a linked one belongs to its input.
+            let resolved = epg.t_declared.iter().filter(|declared| declared.is_valid());
+            for (declared, source) in resolved.zip(&mut epg.t_sources) {
+                if declared.is_auto() && source.t_input.is_none() {
+                    source.t_input = Some(self.name.to_string());
+                }
+            }
             epg.t_sources = {
                 let mut seen_sources = HashSet::new();
                 epg.t_sources

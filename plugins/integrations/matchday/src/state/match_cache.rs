@@ -15,12 +15,14 @@
 //! | `matchcache:<input>` | the matcher cache of one input |
 //! | `matchcache:meta:inputs` | the inputs that hold a cache, for a sweep |
 //! | `matchcache:meta:settings` | the settings fingerprint the caches were written under |
+//! | `matchcache:meta:feed-terms` | the feed badge terms fingerprint the caches were written under |
 //! | `matchcache:meta:epoch` | the invalidation epoch, advanced when matches and failures are dropped |
 //!
 //! A `playlist.loaded` batch loads its input's cache, matches and saves it, so
 //! an invalidation that runs in between would be written over. A loaded cache
 //! carries the epoch it was read under; [`save`] drops the unpinned entries of a
-//! cache whose epoch is older than the stored one, and keeps user pins.
+//! cache whose epoch is older than the committed one, and [`load`] drops them
+//! again when a stale save committed after the invalidation. User pins stay.
 //!
 //! The metadata keys live in a namespace of their own: [`key_part`] replaces the
 //! key separator, so no input name — not even `inputs` or `settings` — can reach
@@ -34,6 +36,7 @@ use crate::matching::matcher::StreamMatchCache;
 
 const INPUTS_KEY: &str = "matchcache:meta:inputs";
 const SETTINGS_KEY: &str = "matchcache:meta:settings";
+const FEED_TERMS_KEY: &str = "matchcache:meta:feed-terms";
 const EPOCH_KEY: &str = "matchcache:meta:epoch";
 
 /// The KV key of an input's matcher cache.
@@ -72,11 +75,17 @@ fn drop_unpinned(cache: &mut StreamMatchCache) -> usize {
     doomed.len()
 }
 
-/// The stored matcher cache of `input`, stamped with the current epoch; an
-/// absent entry reads as empty.
+/// The stored matcher cache of `input`; an absent entry reads as empty. A blob
+/// saved under an older epoch than the committed one loses its unpinned
+/// entries here, because its save may have committed after the invalidation
+/// that dropped them.
 pub fn load(input: &str) -> Result<StreamMatchCache, String> {
     let mut cache: StreamMatchCache = chunk::load(&key(input))?.unwrap_or_default();
-    cache.set_epoch(epoch()?);
+    let committed = epoch()?;
+    if cache.epoch() < committed {
+        drop_unpinned(&mut cache);
+        cache.set_epoch(committed);
+    }
     Ok(cache)
 }
 
@@ -124,9 +133,15 @@ pub fn clear(input: &str) -> Result<(), String> {
 
 /// Drops the cached failures of `input`, leaving matches and user pins.
 pub fn clear_failed(input: &str) -> Result<usize, String> {
-    let mut cache = load(input)?;
+    // Matches survive a failures-only clear, so this reads the stored blob
+    // directly and stamps it with the committed epoch instead of loading it.
+    let mut cache: StreamMatchCache = chunk::load(&key(input))?.unwrap_or_default();
     let cleared = cache.clear_failed();
-    if cleared > 0 {
+    let committed = epoch()?;
+    if cleared > 0 || cache.epoch() < committed {
+        if cache.epoch() < committed {
+            cache.set_epoch(committed);
+        }
         save(input, &cache)?;
     }
     Ok(cleared)
@@ -147,8 +162,12 @@ pub fn clear_all_failed() -> Result<usize, String> {
 /// Drops every non-pinned entry (matches and failures) of `input`, leaving user
 /// corrections.
 pub fn clear_unpinned(input: &str) -> Result<usize, String> {
+    // A stale blob already loses its unpinned entries in load; count from the
+    // stored blob so those entries count as dropped here too.
+    let stored_len = chunk::load::<StreamMatchCache>(&key(input))?.unwrap_or_default().len();
     let mut cache = load(input)?;
-    let dropped = drop_unpinned(&mut cache);
+    drop_unpinned(&mut cache);
+    let dropped = stored_len.saturating_sub(cache.len());
     if dropped > 0 {
         save(input, &cache)?;
     }
@@ -158,11 +177,13 @@ pub fn clear_unpinned(input: &str) -> Result<usize, String> {
 /// Drops every non-pinned entry (matches and failures) of every input, leaving
 /// user corrections. A batch that loaded its cache before this call loses its
 /// unpinned entries when it saves.
-pub fn clear_all_unpinned() -> Result<usize, String> {
+pub fn clear_all_unpinned() -> Result<usize, String> { clear_unpinned_of(&inputs()) }
+
+fn clear_unpinned_of(inputs: &[String]) -> Result<usize, String> {
     advance_epoch()?;
     let mut cleared = 0usize;
-    for input in inputs() {
-        cleared += clear_unpinned(&input)?;
+    for input in inputs {
+        cleared += clear_unpinned(input)?;
     }
     Ok(cleared)
 }
@@ -179,6 +200,21 @@ pub fn invalidate_on_settings_change(fingerprint: &str) -> Result<bool, String> 
     }
     clear_all_failed()?;
     chunk::store(SETTINGS_KEY, &fingerprint.to_string())?;
+    Ok(true)
+}
+
+/// Drops every non-pinned entry when `fingerprint` differs from the feed terms
+/// the caches were written under; `Ok(true)` when they were cleared. Successful
+/// matches were scored with the old terms, so they do not survive a terms change.
+pub fn invalidate_on_feed_terms_change(fingerprint: &str) -> Result<bool, String> {
+    let stored = chunk::load::<String>(FEED_TERMS_KEY)?;
+    if stored.as_deref() == Some(fingerprint) {
+        return Ok(false);
+    }
+    // An unreadable list of inputs must not pass for an empty one: their caches would keep the old terms.
+    let inputs = chunk::load::<Vec<String>>(INPUTS_KEY)?.unwrap_or_default();
+    clear_unpinned_of(&inputs)?;
+    chunk::store(FEED_TERMS_KEY, &fingerprint.to_string())?;
     Ok(true)
 }
 
@@ -352,6 +388,35 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_terms_change_clears_successful_matches_and_keeps_user_pins() {
+        mock::reset();
+        mock::set_now(9_000);
+        let ev = event();
+        let mut cache = StreamMatchCache::new();
+        cache.set_match("fp-match", &ev, "nfl", MatchMethod::Fuzzy, 1);
+        cache.set_failed("fp-fail", crate::matching::result::FailedReason::Team1NotFound, None, 1, "schedule-1");
+        cache.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &cache).expect("the mock store accepts it");
+
+        assert!(invalidate_on_feed_terms_change("terms-1").expect("the first terms invalidate"));
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1, "only the user pin survives");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"));
+
+        let mut again = load("Provider A").expect("the cache reads");
+        again.set_match("fp-match", &ev, "nfl", MatchMethod::Fuzzy, 2);
+        save("Provider A", &again).expect("the mock store accepts it");
+        assert!(!invalidate_on_feed_terms_change("terms-1").expect("unchanged terms are quiet"));
+        assert!(load("Provider A").expect("the cache reads").get("fp-match").is_some());
+
+        assert!(invalidate_on_feed_terms_change("terms-2").expect("changed terms invalidate"));
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("fp-match"), None, "the successful match is gone");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"));
+    }
+
+    #[test]
     fn clear_all_unpinned_drops_matches_and_failures_and_keeps_user_pins() {
         mock::reset();
         mock::set_now(7_000);
@@ -368,6 +433,31 @@ mod tests {
         assert_eq!(loaded.get("fp-match"), None);
         assert_eq!(loaded.get("fp-fail"), None);
         assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"));
+    }
+
+    #[test]
+    fn a_stale_blob_committed_after_an_invalidation_loads_without_its_automatic_matches() {
+        mock::reset();
+        mock::set_now(8_500);
+        let ev = event();
+        let mut stored = StreamMatchCache::new();
+        stored.set_match("fp-old", &ev, "nfl", MatchMethod::Alias, 1);
+        stored.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &stored).expect("the mock store accepts it");
+        assert_eq!(clear_all_unpinned().expect("the invalidation runs"), 1);
+
+        // A batch that staged its save before the invalidation commits last and
+        // overwrites the cleaned blob with its stale automatic match.
+        let mut stale = StreamMatchCache::new();
+        stale.set_match("fp-stale", &ev, "nfl", MatchMethod::Fuzzy, 1);
+        stale.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        chunk::store(&key("Provider A"), &stale).expect("the stale blob commits");
+
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.epoch(), 1, "the load carries the committed epoch");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("fp-stale"), None, "the stale automatic match is gone");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
     }
 
     #[test]

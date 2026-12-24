@@ -19,7 +19,7 @@ use crate::library::{album_cache_key, artists_match, normalize_match_text, Music
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
 };
@@ -27,6 +27,7 @@ use tokio::{
     sync::Mutex,
     time::{sleep_until, Duration, Instant},
 };
+use tuliprox_btree::BPlusTreeQuery;
 use tuliprox_core::{model::MusicBrainzConfig, utils::atomic_json_store::write_file_atomic};
 
 /// File name of the records inside the `MusicBrainz` directory.
@@ -54,6 +55,13 @@ impl LookupRecord for AlbumFacts {
 }
 
 impl AlbumFacts {
+    /// Drops the name of a cover file that is no longer in `dir`.
+    fn forget_lost_cover(&mut self, dir: &Path) {
+        if self.cover_file.as_ref().is_some_and(|file| !dir.join(file).exists()) {
+            self.cover_file = None;
+        }
+    }
+
     /// Keeps what an older lookup found and this one did not.
     fn or(self, older: Self) -> Self {
         Self {
@@ -74,10 +82,17 @@ pub struct MusicBrainzFacts {
 }
 
 impl MusicBrainzFacts {
-    /// Blocking.
-    #[must_use]
-    pub fn load(dir: &Path) -> Self {
-        Self { albums: read_all(&dir.join(MUSICBRAINZ_ALBUMS_FILE)).into_iter().collect() }
+    /// Blocking. A missing file reads as no facts; a read error is
+    /// returned so the caller keeps the previous facts or index.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let mut albums: HashMap<String, AlbumFacts> =
+            read_all(&dir.join(MUSICBRAINZ_ALBUMS_FILE))?.into_iter().collect();
+        // A cover file that disappeared must not stay announced; without a file
+        // on disk the album counts as missing its cover and is looked up again.
+        for facts in albums.values_mut() {
+            facts.forget_lost_cover(dir);
+        }
+        Ok(Self { albums })
     }
 
     #[must_use]
@@ -320,6 +335,29 @@ async fn store_facts(
     Ok(())
 }
 
+/// The albums whose stored record names a cover file that is gone from `dir`.
+async fn albums_with_lost_cover(
+    path: PathBuf,
+    dir: PathBuf,
+    albums: Vec<(String, AlbumLookup)>,
+) -> io::Result<Vec<(String, AlbumLookup)>> {
+    blocking(move || {
+        if albums.is_empty() || !path.exists() {
+            return Ok(Vec::new());
+        }
+        // One open file for all albums: most of them never had a cover.
+        let mut query = BPlusTreeQuery::<String, AlbumFacts>::try_new(&path)?;
+        Ok(albums
+            .into_iter()
+            .filter(|(key, _)| {
+                let record = query.query(key).ok().flatten();
+                record.and_then(|record| record.cover_file).is_some_and(|file| !dir.join(&file).exists())
+            })
+            .collect())
+    })
+    .await
+}
+
 async fn look_up_albums(
     client: &MusicBrainzClient,
     dir: &Path,
@@ -332,10 +370,23 @@ async fn look_up_albums(
     tokio::fs::create_dir_all(dir).await?;
     let path = dir.join(MUSICBRAINZ_ALBUMS_FILE);
     let max_age = i64::from(config.cache_days.max(1)) * DAY_SECS;
+    // A fresh record can name a cover file that is gone from disk; the index
+    // then counts the album as coverless, so its lookup runs again below.
+    let cover_missing_lookups: Vec<(String, AlbumLookup)> = albums
+        .by_key
+        .iter()
+        .filter_map(|(key, lookup)| {
+            lookup.as_ref().filter(|lookup| lookup.cover_missing).map(|lookup| (key.clone(), lookup.clone()))
+        })
+        .collect();
     let tree_path = path.clone();
     let StaleRecords { lookups, gone } =
         blocking(move || take_stale::<AlbumFacts, _>(&tree_path, albums.by_key, now_secs, max_age, albums.complete))
             .await?;
+    let mut lookups = lookups;
+    let known: HashSet<String> = lookups.iter().map(|(key, _)| key.clone()).collect();
+    let lost = albums_with_lost_cover(path.clone(), dir.to_path_buf(), cover_missing_lookups).await?;
+    lookups.extend(lost.into_iter().filter(|(key, _)| !known.contains(key)));
     for key in gone {
         for extension in ["jpg", "png"] {
             // Most albums have no cover of ours, so a missing file is normal.
@@ -366,18 +417,36 @@ async fn look_up_albums(
         summary.looked_up += 1;
         if let Some(id) = facts.release_group_id.as_deref().filter(|_| lookup.cover_missing) {
             // An album without a cover is common, and a failed download is
-            // tried again with the next lookup of the album.
-            if let Ok((bytes, extension)) = client.cover(id).await {
-                let file = format!("{}.{extension}", hash16(&key));
-                write_file_atomic(&dir.join(&file), &bytes).await.map_err(io::Error::other)?;
-                facts.cover_file = Some(file);
+            // tried again with the next lookup of the album. A rate limit or
+            // server error stops the run instead: this album keeps no fresh
+            // record, so the next run asks for its cover again.
+            match client.cover(id).await {
+                Ok((bytes, extension)) => {
+                    let file = format!("{}.{extension}", hash16(&key));
+                    write_file_atomic(&dir.join(&file), &bytes).await.map_err(io::Error::other)?;
+                    facts.cover_file = Some(file);
+                }
+                Err(err) if err.stops_run() => {
+                    warn!("MusicBrainz cover download stopped the run: {err}");
+                    summary.stopped = true;
+                    break;
+                }
+                Err(_) => {}
             }
         }
         if facts.release_group_id.is_some() {
             found += 1;
         }
         let (tree_path, tree_key): (PathBuf, String) = (path.clone(), key.clone());
-        if let Some(older) = blocking(move || Ok(read_record::<AlbumFacts>(&tree_path, &tree_key))).await? {
+        let cover_dir = dir.to_path_buf();
+        let older = blocking(move || {
+            // A lost cover must not come back from the old record, or every run looks the album up again.
+            Ok(read_record::<AlbumFacts>(&tree_path, &tree_key).map(|mut older| {
+                older.forget_lost_cover(&cover_dir);
+                older
+            }))
+        });
+        if let Some(older) = older.await? {
             facts = facts.or(older);
         }
         pending.push((key, facts));
@@ -448,6 +517,8 @@ mod tests {
         .await
     }
 
+    fn load_facts(dir: &Path) -> MusicBrainzFacts { MusicBrainzFacts::load(dir).expect("facts load") }
+
     fn track(file: &str, metadata: MusicMetadata) -> MetadataCacheEntry {
         MetadataCacheEntry::new(format!("/lib/{file}"), 1, 1, MediaMetadata::Music(metadata))
     }
@@ -506,7 +577,7 @@ mod tests {
         let bare = index(&entries, &MusicBrainzFacts::default());
 
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (2, 1, false));
-        let filled = index(&entries, &MusicBrainzFacts::load(dir.path()));
+        let filled = index(&entries, &load_facts(dir.path()));
         let (before, after) = (&bare.tracks()[0], &filled.tracks()[0]);
         assert_eq!((&before.id, before.year), (&after.id, None));
         assert_eq!(after.year, Some(1994));
@@ -524,21 +595,58 @@ mod tests {
         assert_eq!(run(&server, dir.path(), &filled, NOW + 1).await, (0, 0, false), "nothing is asked twice");
         let later = NOW + 90 * DAY_SECS;
         assert_eq!(run(&server, dir.path(), &filled, later).await, (1, 0, false), "only the miss is tried again");
-        assert_eq!(
-            MusicBrainzFacts::load(dir.path()).album("Artist", "Album").and_then(|facts| facts.year),
-            Some(1994)
-        );
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album").and_then(|facts| facts.year), Some(1994));
 
         let mut removed = index(&entries[1..], &MusicBrainzFacts::default());
         removed.set_partial(true);
         run(&server, dir.path(), &removed, later).await;
-        assert!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album").is_some(), "it may only be unreadable");
+        assert!(load_facts(dir.path()).album("Artist", "Album").is_some(), "it may only be unreadable");
         assert!(dir.path().join(file.as_ref()).exists());
 
         removed.set_partial(false);
         run(&server, dir.path(), &removed, later).await;
-        assert_eq!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album"), None);
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None);
         assert!(!dir.path().join(file.as_ref()).exists(), "the cover goes with its album");
+        server.stop();
+    }
+
+    #[test]
+    fn a_missing_facts_file_is_no_error_but_a_damaged_one_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = MusicBrainzFacts::load(dir.path()).expect("a missing file is no error");
+        assert_eq!(missing.album("Artist", "Album"), None);
+
+        std::fs::write(dir.path().join(MUSICBRAINZ_ALBUMS_FILE), b"garbage bytes that are not a database".repeat(64))
+            .expect("write a damaged file");
+        assert!(MusicBrainzFacts::load(dir.path()).is_err(), "a damaged file must not read as empty facts");
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_damaged_part_starts_over() {
+        let server = start_mock(|path: &str, _: &str| {
+            if path.starts_with("/release-group?") || path == "/release-group" {
+                (200, "application/json", br#"{"release-groups":[]}"#.to_vec())
+            } else {
+                (404, "text/plain", Vec::new())
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = [track("a/1.mp3", song("Artist", "Album"))];
+        let index = index(&entries, &MusicBrainzFacts::default());
+        run(&server, dir.path(), &index, NOW).await;
+        assert_eq!(run(&server, dir.path(), &index, NOW + 1).await.0, 0, "the record is fresh");
+
+        let file = dir.path().join(MUSICBRAINZ_ALBUMS_FILE);
+        let mut bytes = std::fs::read(&file).expect("read the file");
+        // Only the header page stays intact, so opening works and reading fails.
+        let half = 4096.min(bytes.len() / 2);
+        bytes[half..].fill(0xff);
+        std::fs::write(&file, bytes).expect("damage the file");
+        assert!(MusicBrainzFacts::load(dir.path()).is_err());
+
+        assert_eq!(run(&server, dir.path(), &index, NOW + 2).await.0, 1, "the album is looked up again");
+        assert!(MusicBrainzFacts::load(dir.path()).is_ok());
         server.stop();
     }
 
@@ -570,7 +678,7 @@ mod tests {
         let index = index(&entries, &MusicBrainzFacts::default());
         assert_eq!(run(&server, dir.path(), &index, NOW).await, (0, 0, true));
         assert_eq!(server.count("/release-group"), 1);
-        assert_eq!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album"), None);
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None);
         server.stop();
     }
 
@@ -582,6 +690,92 @@ mod tests {
         let merged = new.or(old);
         assert_eq!((merged.updated_at, merged.year, merged.genre.as_deref()), (2, Some(1994), Some("Pop")));
         assert_eq!(merged.cover_file.as_deref(), Some("a.jpg"));
+    }
+
+    #[tokio::test]
+    async fn a_cover_file_that_disappeared_is_not_announced_and_is_looked_up_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = server().await;
+        let entries = [track("a/1.mp3", song("Artist", "Album"))];
+        let bare = index(&entries, &MusicBrainzFacts::default());
+        assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 1, false));
+
+        let filled = index(&entries, &load_facts(dir.path()));
+        let album = &filled.albums()[0];
+        let Some(MusicCover::MusicBrainz(file)) = &album.cover else { panic!("cover: {:?}", album.cover) };
+        let cover_file = file.to_string();
+        std::fs::remove_file(dir.path().join(&cover_file)).expect("remove the cover file");
+
+        let facts = load_facts(dir.path());
+        let stored = facts.album("Artist", "Album").expect("the record stays");
+        assert_eq!(stored.cover_file, None, "the missing file is no longer announced");
+        assert_eq!(stored.year, Some(1994));
+
+        let rebuilt = index(&entries, &facts);
+        assert_eq!(rebuilt.albums()[0].cover, None);
+        let lookups = album_lookups(&rebuilt);
+        let summary =
+            run_musicbrainz_lookups(&client(&server.base), dir.path(), &CONFIG, lookups, NOW + 1, &|| false).await;
+        assert_eq!((summary.looked_up, summary.found, summary.stopped), (1, 1, false), "the cover is fetched again");
+        assert!(dir.path().join(&cover_file).exists(), "the cover file is back on disk");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_lost_cover_the_archive_no_longer_has_is_looked_up_only_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = server().await;
+        let entries = [track("a/1.mp3", song("Artist", "Album"))];
+        assert_eq!(run(&first, dir.path(), &index(&entries, &MusicBrainzFacts::default()), NOW).await, (1, 1, false));
+        first.stop();
+        let file = load_facts(dir.path()).album("Artist", "Album").and_then(|facts| facts.cover_file.clone());
+        std::fs::remove_file(dir.path().join(file.expect("a stored cover"))).expect("remove the cover file");
+
+        let second = start_mock(|path: &str, _: &str| {
+            if path.starts_with("/release-group?") {
+                let body = r#"{"release-groups":[{"id":"rg-1","title":"ALBUM","artist-credit":[{"name":"Artist","artist":{"id":"ar-mb","name":"Artist"}}]}]}"#;
+                return (200, "application/json", body.as_bytes().to_vec());
+            }
+            (404, "text/plain", Vec::new())
+        })
+        .await;
+        let looked_up = |now| {
+            let lookups = album_lookups(&index(&entries, &load_facts(dir.path())));
+            let (client, dir) = (client(&second.base), dir.path());
+            async move { run_musicbrainz_lookups(&client, dir, &CONFIG, lookups, now, &|| false).await.looked_up }
+        };
+        assert_eq!(looked_up(NOW + 1).await, 1);
+        assert_eq!(looked_up(NOW + 2).await, 0, "the fresh record without a cover counts");
+        second.stop();
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_cover_stops_the_run_without_marking_the_album() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock(|path: &str, text: &str| {
+            if path.starts_with("/release-group/rg-1/front-500") {
+                return (429, "text/plain", Vec::new());
+            }
+            if !text.to_ascii_lowercase().contains("user-agent: tuliprox/") {
+                return (403, "text/plain", Vec::new());
+            }
+            if path.starts_with("/release-group?") && path.contains("Album") {
+                let body = r#"{"release-groups":[{"id":"rg-1","title":"ALBUM","first-release-date":"1994-05-01","artist-credit":[{"name":"Artist","artist":{"id":"ar-mb","name":"Artist"}}]}]}"#;
+                return (200, "application/json", body.as_bytes().to_vec());
+            }
+            if path.starts_with("/release-group/rg-1?") {
+                let body = r#"{"genres":[{"name":"pop","count":2}]}"#;
+                return (200, "application/json", body.as_bytes().to_vec());
+            }
+            (404, "text/plain", Vec::new())
+        })
+        .await;
+        let entries = [track("a/1.mp3", song("Artist", "Album")), track("b/1.mp3", song("Artist", "Other"))];
+        let bare = index(&entries, &MusicBrainzFacts::default());
+        assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 0, true));
+        assert_eq!(server.count("/release-group/rg-1/front-500"), 1);
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None, "no record marks the cover missing");
+        server.stop();
     }
 
     #[test]

@@ -86,6 +86,8 @@ struct GroupSlot {
     xtream_cluster: XtreamCluster,
     had_channels: bool,
     channels: Vec<Option<PlaylistItem>>,
+    /// Members that stay visible, by the position they had. They follow what now stands there.
+    kept: HashMap<usize, PlaylistItem>,
 }
 
 /// Whether `id` has the host-minted managed-channel shape: `plugin:` plus 64 lowercase hex chars.
@@ -465,7 +467,13 @@ fn rebuild_playlist_from_slots(
     playlist: &mut Vec<PlaylistGroup>,
 ) {
     for slot in slots {
-        let channels: Vec<PlaylistItem> = slot.channels.into_iter().flatten().collect();
+        let mut kept = slot.kept;
+        let channels: Vec<PlaylistItem> = slot
+            .channels
+            .into_iter()
+            .enumerate()
+            .flat_map(|(position, channel)| channel.into_iter().chain(kept.remove(&position)))
+            .collect();
         if channels.is_empty() && slot.had_channels {
             continue;
         }
@@ -583,6 +591,22 @@ fn apply_group_copies(
     }
 }
 
+/// The uuid of a member that stays visible in the playlist. The member itself keeps its own uuid,
+/// because that one leads to the group.
+pub(in crate::processor) fn visible_member_uuid(member: &UUIDType) -> UUIDType {
+    create_alias_uuid(member, "failover-group|visible-member")
+}
+
+fn visible_member(member: &PlaylistItem, is_representative: bool) -> PlaylistItem {
+    let mut visible = member.clone();
+    visible.header.uuid = visible_member_uuid(&resolve_item_uuid(member).unwrap_or(member.header.uuid));
+    // The number of the representative goes to the group channel.
+    if is_representative {
+        visible.header.chno = 0;
+    }
+    visible
+}
+
 fn materialize_groups(
     candidates: &[GroupCandidate],
     config: &FailoverGroupsConfig,
@@ -627,6 +651,11 @@ fn materialize_groups(
         let mut members = Vec::with_capacity(candidate.positions.len());
         for (&catalog_index, &pos) in candidate.resolved.entries.iter().zip(&candidate.positions) {
             if let Some(mut item) = snapshot.take_or_clone(pos) {
+                if config.keep_members && !used_positions.contains(&pos) {
+                    if let Some(slot) = slots.get_mut(pos.0) {
+                        slot.kept.insert(pos.1, visible_member(&item, pos == rep_pos));
+                    }
+                }
                 // Only the first group keeps the original member uuid; later shared groups alias it
                 // so every persisted member virtual id maps to a single group.
                 if !used_positions.insert(pos) {
@@ -677,6 +706,15 @@ fn materialize_groups(
         }
     }
 
+    // A forced group takes the number of any of its members, and a shared member can stand in
+    // several groups, so the numbers are compared once all groups are known.
+    let group_chnos: HashSet<u32> = group_headers.iter().map(|header| header.chno).filter(|chno| *chno != 0).collect();
+    for member in slots.iter_mut().flat_map(|slot| slot.kept.values_mut()) {
+        if group_chnos.contains(&member.header.chno) {
+            member.header.chno = 0;
+        }
+    }
+
     apply_group_copies(copies, &member_to_group, &group_headers, &mut placed_in_groups, &mut slots);
 
     rebuild_playlist_from_slots(slots, deferred_placements, playlist);
@@ -707,6 +745,7 @@ pub(in crate::processor) fn group_playlist(
             xtream_cluster: g.xtream_cluster,
             had_channels: !g.channels.is_empty(),
             channels: g.channels.into_iter().map(Some).collect(),
+            kept: HashMap::new(),
         })
         .collect();
 

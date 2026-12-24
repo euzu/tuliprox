@@ -386,6 +386,7 @@ async fn main() {
 
     crate::config_loader::epg_source_move::move_epg_sources_at_start(
         &config_paths.config_file_path,
+        &config_paths.home_path,
         &config_paths.sources_file_path,
     )
     .await;

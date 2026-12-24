@@ -299,7 +299,8 @@ impl Config {
         cache.directory = normalized.clean().to_string_lossy().to_string();
     }
 
-    fn prepare_directories(&mut self, home_path: &str) {
+    /// Resolves the directories of the config against the storage directory and the home path.
+    pub fn prepare_directories(&mut self, home_path: &str) {
         let raw_storage_dir = self.storage_dir.trim().to_string();
         let storage_dir = resolve_storage_directory(&raw_storage_dir, home_path);
         self.storage_dir = utils::resolve_directory_path(&storage_dir);
@@ -339,6 +340,11 @@ impl Config {
 
     pub fn update_runtime(&self) {
         set_sanitize_sensitive_info(self.log.as_ref().is_none_or(|l| l.sanitize_sensitive_info));
+        let trusted_proxies =
+            self.reverse_proxy.as_ref().map_or_else(crate::model::TrustedProxyList::default, |proxy| {
+                crate::model::TrustedProxyList::from_networks(proxy.trusted_proxies.clone())
+            });
+        crate::model::fingerprint::publish_trusted_proxies(trusted_proxies);
         let temp_path = PathBuf::from(&self.storage_dir).join(DEFAULT_STORAGE_TEMP_DIR);
         create_directories(self, &temp_path);
         // The override is process-global. Test runners disable it explicitly because

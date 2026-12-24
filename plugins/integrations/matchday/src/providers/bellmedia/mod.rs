@@ -101,7 +101,7 @@ impl Provider {
         let (season, groupings) = parse::calendar_groups(&calendar, start, end);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        let mut all_empty = true;
+        let mut any_valid_group = false;
         for grouping in &groupings {
             if clock::now_unix() >= deadline {
                 return Err(Error::Deadline);
@@ -110,17 +110,18 @@ impl Provider {
             if !payload.is_object() {
                 return Err(client::Error::Decode("the schedule groups are missing".to_string()).into());
             }
+            // A valid answer carries its rows as arrays under the group labels.
+            // An object without any array holds no usable schedule groups.
+            any_valid_group |= payload.as_object().is_some_and(|groups| groups.values().any(Value::is_array));
             for event in parse::events(&payload, code, sport, provider_league_id, &teams_by_id) {
                 if seen.insert(event.id.clone()) {
                     out.push(event);
                 }
             }
-            all_empty &= payload.as_object().is_some_and(serde_json::Map::is_empty);
         }
-        // A later week can be named before its games are published. When every named
-        // grouping is empty, the answer must not replace the stored games.
-        if all_empty && !groupings.is_empty() {
-            return Err(client::Error::Decode("every schedule group is empty".to_string()).into());
+        // Without one valid group the answer must not replace the stored games with nothing.
+        if !groupings.is_empty() && !any_valid_group {
+            return Err(client::Error::Decode("the schedule groups are missing".to_string()).into());
         }
         Ok(out)
     }
@@ -241,6 +242,29 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_without_schedule_groups_is_an_error_and_valid_empty_groups_pass() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
+        mock::http_respond(http::Method::Get, &calendar_url(), 200, CALENDAR);
+        mock::http_respond(http::Method::Get, &schedule_url("11"), 200, r#"{"11":{"unexpected":true}}"#);
+        assert!(
+            provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX).is_err(),
+            "an answer without valid schedule groups must not replace the stored games"
+        );
+
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
+        mock::http_respond(http::Method::Get, &calendar_url(), 200, CALENDAR);
+        mock::http_respond(http::Method::Get, &schedule_url("11"), 200, r#"{"11":[]}"#);
+        let events = provider
+            .events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), i64::MAX)
+            .expect("valid empty groups parse");
+        assert_eq!(events, Vec::<Event>::new());
+    }
+
+    #[test]
     fn no_grouping_is_requested_after_the_deadline() {
         mock::reset();
         let provider = Provider::new(BASE);
@@ -249,6 +273,21 @@ mod tests {
         mock::http_respond(http::Method::Get, &schedule_url("11"), 200, SCHEDULE);
         assert_eq!(provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), 0), Err(Error::Deadline));
         assert_eq!(mock::http_requests().len(), 2, "only the competitors and the calendar");
+    }
+
+    #[test]
+    fn an_ordinary_failure_after_the_deadline_is_not_the_deadline() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        mock::http_respond(http::Method::Get, &competitors_url(), 200, COMPETITORS);
+        for _ in 0..3 {
+            mock::http_respond(http::Method::Get, &calendar_url(), 500, "");
+        }
+        assert_eq!(
+            provider.events_between("cfl", day(2026, 8, 13), day(2026, 8, 15), 0),
+            Err(Error::Http(client::Error::Status(500))),
+            "a failed calendar request stays a failure"
+        );
     }
 
     #[test]

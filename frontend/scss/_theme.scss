@@ -596,6 +596,10 @@ body {
   --metadata-queue-oldest-color: var(--theme-warning);
   --metadata-queue-pause-color: var(--theme-info);
 
+  // Mixed with the text colour, so a message stands out from the page in dark and bright themes.
+  --toastr-background-color: color-mix(in srgb, var(--theme-text) 12%, var(--theme-page));
+  --toastr-border-color: color-mix(in srgb, var(--theme-text) 28%, var(--theme-page));
+  --toastr-progress-color: color-mix(in srgb, var(--theme-text) 35%, transparent);
   --toastr-success-color: var(--theme-success);
   --toastr-error-color: var(--theme-danger-strong);
   --toastr-info-color: var(--theme-primary-border);

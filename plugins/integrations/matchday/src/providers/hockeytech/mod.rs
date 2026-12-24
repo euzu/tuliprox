@@ -67,6 +67,12 @@ impl Provider {
     #[must_use]
     pub fn new(base_url: &str) -> Self { Self { client: Client::new(base_url) } }
 
+    /// The instant the active HockeyTech wait ends, when one is running. A
+    /// failed optional view (`seasons`) still parses the schedule, so the
+    /// caller reads the wait here for its report instead of an error.
+    #[must_use]
+    pub fn backoff_until(&self) -> Option<i64> { providers::backoff::Gate::HOCKEYTECH.active(clock::now_unix()) }
+
     /// Every game of the current season schedule of `league`. Season types
     /// come from the `seasons` view; when it cannot be read, games parse
     /// without one, so a metadata failure never drops the schedule.
@@ -163,6 +169,12 @@ mod tests {
         mock::http_respond(http::Method::Get, &url("schedule"), 200, SCHEDULE);
         mock::http_respond(http::Method::Get, &url("seasons"), 429, "");
         assert_eq!(provider.season("echl").expect("the schedule is kept").len(), 3);
+        assert_eq!(
+            provider.backoff_until(),
+            providers::backoff::Gate::HOCKEYTECH.active(clock::now_unix()),
+            "the active wait stays readable for the task report"
+        );
+        assert!(provider.backoff_until().is_some());
     }
 
     #[test]

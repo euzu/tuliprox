@@ -589,6 +589,7 @@ async fn manual_redirect_provider_failover_restarts_from_provider_entry() {
         qos_aggregation: None,
         hls_cache: None,
         hls_origin_telemetry: None,
+        trusted_proxies: vec![],
     });
     let app_config = make_test_app_config(cfg);
     let client = reqwest::Client::builder()

@@ -845,7 +845,9 @@ Tuliprox moves them at the first start: every guide becomes an entry in `epg_sou
 one entry, and each `auto` becomes an entry with its former input. Priorities, order, comments and `${env:...}`
 references stay, and the old `source.yml` is kept in the backup directory. If the file has a layout that cannot be
 changed in place, it is written new without its comments. A file with `${env:...}` in a number or a switch, for example
-`max_connections: ${env:MAX}`, can not be moved. The start logs a warning, and the old form keeps working.
+`max_connections: ${env:MAX}`, can not be moved. The start logs a warning, and the old form keeps working. A
+guide whose whole address is one variable, for example `url: ${env:GUIDE}`, also stays in its input, because the
+variable can mean `auto` or a real address.
 
 With `auto_write_config_files: false` the file is not touched. The old form keeps working, and the Source Editor converts
 it when you save there.
@@ -919,6 +921,13 @@ epg_sources:
         days_future: 30
         block_hours: 4
         min_gap_minutes: 1
+
+inputs:
+  - name: my_provider
+    # ...
+    epg:
+      sources:
+        - source: formula_1
 ```
 
 A playlist channel can then be linked explicitly by using the generated EPG channel ID:
@@ -1212,6 +1221,13 @@ epg_sources:
     match_names:
       - "F1"
       - "Formel 1"
+
+inputs:
+  - name: my_provider
+    # ...
+    epg:
+      sources:
+        - source: formula_1
 ```
 
 can match playlist channel names such as:

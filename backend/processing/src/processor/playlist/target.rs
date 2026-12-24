@@ -1575,6 +1575,13 @@ pub(crate) fn lock_group_representatives(
                 }
             }
         }
+        // Members that stay visible have an own uuid. The lock of the representative, with its number,
+        // belongs to the group channel alone.
+        for uuid in group.members.iter().skip(1).filter_map(resolve_item_uuid) {
+            if let Some(item_override) = locked.get(&uuid).map(Arc::clone) {
+                locked.insert(crate::processor::failover_group::visible_member_uuid(&uuid), item_override);
+            }
+        }
         let Some(representative) = group.members.first() else {
             continue;
         };

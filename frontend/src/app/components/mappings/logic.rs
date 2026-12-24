@@ -2,7 +2,7 @@
 //! error points, and when saving is allowed. Keeping them here lets the tests pin the behavior
 //! without a browser.
 
-use crate::services::ConfigFilesKind;
+use crate::services::{ConfigFileSaveOutcome, ConfigFilesKind};
 use shared::model::{ConfigFileDto, ConfigFileErrorDto, ConfigType, MappingTestResultDto};
 
 /// What differs between the pages: the event and the wording.
@@ -291,10 +291,53 @@ pub fn text_for_disk(editor_text: &str, crlf: bool) -> String {
     }
 }
 
+/// Whether a reload replaces the shown draft with another file (or none):
+/// the test run panel belongs to the file it ran on, so a replacement clears it.
+pub fn draft_replaced_on_load(current_name: Option<&str>, next_name: Option<&str>) -> bool { current_name != next_name }
+
+/// Whether the file list refreshes after a settled save. Every outcome counts,
+/// the failed request included: a refusal must not leave the pre-save list standing.
+pub fn should_refresh_after_save<E>(outcome: &Result<ConfigFileSaveOutcome, E>) -> bool {
+    matches!(
+        outcome,
+        Ok(ConfigFileSaveOutcome::Saved(_) | ConfigFileSaveOutcome::Invalid(_) | ConfigFileSaveOutcome::Conflict(_))
+            | Err(_)
+    )
+}
+
 /// The mapping ids the edited text defines, in text order and without
-/// duplicates. The scan reads the `id:` key of each list entry; quoted
-/// values keep their content without the quotes.
+/// duplicates. The YAML parser reads them, so flow style (`mapping: [{id: x}]`)
+/// counts too. Text that does not parse falls back to the line scan, which
+/// still finds the plain `id:` lines of a broken edit.
 pub fn mapping_ids_in_text(text: &str) -> Vec<String> {
+    // Read as text like on the server, so `id: on` or `id: 0x2A` keep their spelling.
+    #[derive(serde::Deserialize)]
+    struct File {
+        mappings: Option<Mappings>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Mappings {
+        mapping: Option<Vec<Entry>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        id: Option<String>,
+    }
+    let Ok(file) = shared::utils::yaml_from_str::<File>(text) else {
+        return mapping_ids_by_lines(text);
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for id in file.mappings.and_then(|mappings| mappings.mapping).into_iter().flatten().filter_map(|entry| entry.id) {
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// The line scan behind [`mapping_ids_in_text`] for text that does not parse:
+/// the `id:` key of each list entry; quoted values keep their content without the quotes.
+fn mapping_ids_by_lines(text: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -629,6 +672,57 @@ mod tests {
         );
         assert_eq!(mapping_ids_in_text("mappings:\n  mapping: []\n"), Vec::<String>::new());
         assert_eq!(mapping_ids_in_text(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mapping_ids_come_from_flow_style_and_broken_text_still_scans_lines() {
+        use super::mapping_ids_in_text;
+        assert_eq!(mapping_ids_in_text("mappings:\n  mapping: [{id: sports}]\n"), vec!["sports".to_string()]);
+        assert_eq!(
+            mapping_ids_in_text("mappings: {mapping: [{id: sports}, {id: news}, {id: sports}]}\n"),
+            vec!["sports".to_string(), "news".to_string()]
+        );
+        assert_eq!(
+            mapping_ids_in_text("mappings:\n  mapping:\n    - id: on\n    - id: 0x2A\n    - id: 007\n"),
+            vec!["on".to_string(), "0x2A".to_string(), "007".to_string()]
+        );
+        assert_eq!(
+            mapping_ids_in_text("mappings:\n  mapping: [sports\n    - id: broken\n"),
+            vec!["broken".to_string()],
+            "text that does not parse keeps the line scan result"
+        );
+    }
+
+    #[test]
+    fn every_settled_save_refreshes_the_file_list() {
+        use super::should_refresh_after_save;
+        use crate::services::ConfigFileSaveOutcome;
+        use shared::model::{ConfigFileErrorDto, ConfigFileSavedDto};
+        let error = ConfigFileErrorDto {
+            error: "broken".to_string(),
+            file: Some("a.yml".to_string()),
+            line: None,
+            column: None,
+            in_script: false,
+            hash: None,
+        };
+        assert!(should_refresh_after_save(&Ok::<_, String>(ConfigFileSaveOutcome::Saved(ConfigFileSavedDto {
+            name: "a.yml".to_string(),
+            hash: "h1".to_string(),
+        }))));
+        assert!(should_refresh_after_save(&Ok::<_, String>(ConfigFileSaveOutcome::Invalid(error.clone()))));
+        assert!(should_refresh_after_save(&Ok::<_, String>(ConfigFileSaveOutcome::Conflict(error))));
+        assert!(should_refresh_after_save(&Err::<ConfigFileSaveOutcome, _>("request failed".to_string())));
+    }
+
+    #[test]
+    fn a_load_replaces_the_draft_only_when_the_file_changes() {
+        use super::draft_replaced_on_load;
+        assert!(draft_replaced_on_load(Some("a.yml"), Some("b.yml")));
+        assert!(draft_replaced_on_load(Some("a.yml"), None));
+        assert!(draft_replaced_on_load(None, Some("a.yml")));
+        assert!(!draft_replaced_on_load(Some("a.yml"), Some("a.yml")));
+        assert!(!draft_replaced_on_load(None, None));
     }
 
     #[test]
