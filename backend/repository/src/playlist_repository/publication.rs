@@ -4,7 +4,7 @@ use shared::{
     error::TuliproxError,
     model::{ClusterFlags, InputPersistence, PlaylistGroup, XtreamCluster},
 };
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 use tuliprox_core::model::{apply_filter_to_playlist, AppConfig, ConfigTarget, TargetOutput};
 
 pub(super) fn playlist_has_items(playlist: &[PlaylistGroup]) -> bool {
@@ -196,6 +196,9 @@ pub struct TargetPlaylistPersistOptions {
     /// same protected publication, or removes it fail-closed when the
     /// write fails after the outputs went out.
     pub music_track_ids: Option<Vec<String>>,
+    /// Set once an output committed a lineup. An output whose filter admits
+    /// nothing keeps its old playlist, so a run can succeed without it.
+    pub lineup_written: Arc<AtomicBool>,
 }
 
 impl Default for TargetPlaylistPersistOptions {
@@ -210,6 +213,7 @@ impl Default for TargetPlaylistPersistOptions {
             hidden_emptied_output_clusters: Vec::new(),
             publication_plan: PlaylistPublicationPlan::Ordinary,
             music_track_ids: None,
+            lineup_written: Arc::default(),
         }
     }
 }

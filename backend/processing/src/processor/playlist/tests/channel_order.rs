@@ -272,6 +272,31 @@ filter:
 }
 
 #[test]
+fn a_persist_filter_on_the_channel_number_counts_both_twins() {
+    // At sort time the channels still carry the numbers from before the numbering,
+    // so a persist filter on Chno counts nobody and both twins would take the rank.
+    let target = target_from_yaml(
+        "\
+name: Numbered
+output:
+  - type: m3u
+    filename: numbered.m3u
+filter:
+  persist: 'Chno > 0'
+",
+    );
+    let mut playlist = vec![group(
+        "News",
+        vec![channel("u", "u", "News", 1), channel("d1", "dup", "News", 2), channel("d2", "dup", "News", 3)],
+    )];
+    let set = saved_set("News", &["dup", "u"]);
+
+    assert!(sort_playlist(&target, &mut playlist, None, Some(&set)));
+
+    assert_eq!(flat_names(&playlist), ["u", "d1", "d2"]);
+}
+
+#[test]
 fn a_key_shared_by_two_channels_gets_no_rank() {
     let mut playlist = vec![group(
         "News",

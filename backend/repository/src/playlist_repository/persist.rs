@@ -31,7 +31,7 @@ use shared::{
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
 };
 use tuliprox_core::{
     model::{AppConfig, Config, ConfigTarget, Epg, M3uTargetOutput, TargetOutput},
@@ -756,6 +756,8 @@ async fn persist_locked_playlist_views(
             Err(err) => errors.push(err),
         }
     }
+
+    options.lineup_written.fetch_or(playlist_written, Ordering::Relaxed);
 
     // No writer committed a lineup, so a marker this attempt
     // created must not claim a publication that never happened.

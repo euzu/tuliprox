@@ -2,7 +2,8 @@ use crate::processor::playlist::overrides::ChannelOrderSet;
 use shared::{
     foundation::ValueProvider,
     model::{
-        OverrideItemKind, PlaylistGroup, PlaylistItemHeader, PlaylistItemType, PluginSortKeys, SortOrder, SortTarget,
+        ItemField, OverrideItemKind, PlaylistGroup, PlaylistItemHeader, PlaylistItemType, PluginSortKeys, SortOrder,
+        SortTarget,
     },
     utils::natural_cmp,
 };
@@ -450,7 +451,9 @@ fn apply_channel_order(
         let mut counts: HashMap<&(&str, OverrideKey), usize> = HashMap::new();
         for (key, item) in keys.iter().zip(&group.channels) {
             if let Some(key) = key {
-                let kept = persist_filter.is_none_or(|filter| is_valid(item, filter, false));
+                // A filter on the channel number sees the numbers from before the numbering, so it counts every channel.
+                let kept = persist_filter
+                    .is_none_or(|filter| filter.reads_field(ItemField::Chno) || is_valid(item, filter, false));
                 *counts.entry(key).or_insert(0) += usize::from(kept && !follows_show(&item.header));
             }
         }
