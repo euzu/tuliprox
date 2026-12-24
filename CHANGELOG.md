@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
+  browser has not shown yet.
 - New dark theme Graphite: neutral dark grey without a blue tint.
 - Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).
 - Artist biographies and similar artists from Last.fm for `getArtistInfo` and `getArtistInfo2` (`metadata_update.lastfm`, uses the scrobbling API key).

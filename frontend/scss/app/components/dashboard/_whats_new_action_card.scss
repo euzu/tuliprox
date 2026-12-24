@@ -1,0 +1,40 @@
+.tp__custom-dialog.tp__content-dialog:has(.tp__whats-new) {
+  min-width: 0;
+  max-width: min(44rem, 90vw);
+  box-sizing: border-box;
+}
+
+.tp__whats-new {
+  min-height: 0;
+  overflow-y: auto;
+
+  &__list {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    text-align: start;
+
+    li {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: var(--gap-default);
+      overflow-wrap: anywhere;
+    }
+  }
+
+  &__badge {
+    flex: 0 0 auto;
+    color: var(--theme-accent);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+  }
+}
+
+.tp__whats-new-card .tp__whats-new__list {
+  align-self: stretch;
+  font-size: var(--font-size-sm);
+}

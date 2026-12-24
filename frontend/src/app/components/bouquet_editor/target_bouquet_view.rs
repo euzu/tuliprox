@@ -116,6 +116,13 @@ fn removal_enabled(can_write: bool, channels_failed: bool) -> bool { can_write &
 /// Without any channel and group the server reads the empty lists as everything, so the editor loads them again.
 fn groups_reload_needed(channels: &[ChosenChannelDto], has_groups: bool) -> bool { channels.len() == 1 && !has_groups }
 
+/// A full reload drops the pending group choice, so it runs only without unsaved edits.
+/// The loaded bouquet stays the base of the next save then, so the server still refuses it when somebody else
+/// changed the groups meanwhile.
+fn full_reload_needed(channels: &[ChosenChannelDto], has_groups: bool, has_unsaved_changes: bool) -> bool {
+    groups_reload_needed(channels, has_groups) && !has_unsaved_changes
+}
+
 fn has_groups(bouquet: &TargetBouquetDto) -> bool {
     let groups = &bouquet.groups;
     [&groups.live, &groups.vod, &groups.series].into_iter().flatten().any(|names| !names.is_empty())
@@ -487,11 +494,12 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                                 on_changed={{
                                     let nonce = channels_nonce.clone();
                                     let reload = reload_nonce.clone();
+                                    let unsaved = *has_unsaved_changes;
                                     let shown = (*channels).clone();
                                     let has_groups = loaded_bouquet.as_ref().is_some_and(has_groups);
                                     move |()| {
                                         nonce.set(nonce.wrapping_add(1));
-                                        if groups_reload_needed(&shown, has_groups) {
+                                        if full_reload_needed(&shown, has_groups, unsaved) {
                                             reload.set(reload.wrapping_add(1));
                                         }
                                     }
@@ -581,6 +589,28 @@ mod tests {
                 groups_reload_needed(&[], false),
             ),
             (true, false, false, false)
+        );
+    }
+
+    #[test]
+    fn unsaved_edits_keep_the_editor_from_a_full_reload() {
+        use shared::model::{OverrideEntryState, OverrideItemKind};
+
+        let channel = |id: &str| ChosenChannelDto {
+            input: "provider".to_string(),
+            kind: OverrideItemKind::Live,
+            id: id.to_string(),
+            name: String::new(),
+            state: OverrideEntryState::Active,
+        };
+        assert_eq!(
+            (
+                full_reload_needed(&[channel("7")], false, true),
+                full_reload_needed(&[channel("7")], false, false),
+                full_reload_needed(&[channel("7")], true, false),
+                full_reload_needed(&[channel("7"), channel("8")], false, false),
+            ),
+            (false, true, false, false)
         );
     }
 }

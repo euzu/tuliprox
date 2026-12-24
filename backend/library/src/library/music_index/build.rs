@@ -822,6 +822,10 @@ fn finalize_artists(
                     keep_best_cover(&mut cover, album_cover);
                 }
             }
+            let mb_artist_id = build.mb_artist_id.clone().or_else(|| {
+                let mut names = album_ids.iter().map(|index| albums[*index].name.as_ref());
+                names.find_map(|album| lookups.facts.album(&build.name, album)?.artist_id.as_deref()).map(Arc::from)
+            });
             let cover = cover.or_else(|| {
                 (!build.name.eq_ignore_ascii_case(UNKNOWN_ARTIST))
                     .then(|| {
@@ -832,7 +836,7 @@ fn finalize_artists(
                             .or_else(|| {
                                 lookups
                                     .artist_images
-                                    .artist_cover(build.name.as_ref())
+                                    .artist_cover(build.name.as_ref(), mb_artist_id.as_deref())
                                     .map(|file| MusicCover::ArtistImage(Arc::from(file)))
                             })
                     })
@@ -846,10 +850,7 @@ fn finalize_artists(
                 album_count: album_ids.len(),
                 album_ids,
                 cover,
-                mb_artist_id: build.mb_artist_id.clone().or_else(|| {
-                    let mut names = build.album_builds.iter().map(|index| albums[*index].name.as_ref());
-                    names.find_map(|album| lookups.facts.album(&build.name, album)?.artist_id.as_deref()).map(Arc::from)
-                }),
+                mb_artist_id,
                 sort_name,
             }
         })

@@ -1,4 +1,7 @@
 mod action_card;
+// Shared with the build script, which is the only caller outside of tests.
+#[cfg(test)]
+mod changelog_headlines;
 mod credits_action_card;
 mod dashboard_view;
 mod discord_action_card;
@@ -18,6 +21,7 @@ mod stats_view;
 mod status_card;
 mod user_action_card;
 mod version_action_card;
+mod whats_new_action_card;
 
 mod stream_display;
 mod stream_history_view;
@@ -28,5 +32,5 @@ pub use self::{
     github_action_card::*, ipinfo_action_card::*, log_console::*, logs_view::*, maintenance_action_card::*,
     metrics_history::*, playlist_progress_status_card::*, plugin_metrics::*, sparkline::*, stats_view::*,
     status_card::*, stream_display::*, stream_history_view::*, streams_view::*, user_action_card::*,
-    version_action_card::*,
+    version_action_card::*, whats_new_action_card::*,
 };

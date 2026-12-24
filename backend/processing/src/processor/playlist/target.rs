@@ -1805,6 +1805,12 @@ pub(super) fn merged_catchup_members(groups: &[tuliprox_repository::PendingFailo
     members.len().saturating_sub(published)
 }
 
+/// Whether a successful run counts as a new publication. STRM and plugin outputs do not report what they wrote, so a
+/// target with one of them always counts.
+fn publishes(target: &ConfigTarget, lineup_written: bool) -> bool {
+    lineup_written || target.has_output(TargetType::Strm) || target.has_output(TargetType::Plugin)
+}
+
 #[allow(clippy::too_many_lines)]
 async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: Arc<PlaylistProcessingContext<E, M, P>>,
@@ -2165,6 +2171,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let intentional_empty = (prepared.intentional_empty
         && (target.filter.persist.is_none() || !persist_admitted_hidden.is_empty()))
         || (finalized_empty && target.filter.persist.is_some() && !persist_admitted_hidden.is_empty());
+    let lineup_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let options = TargetPlaylistPersistOptions {
         // Empty-publication authority for hidden items is
         // per-output (hidden_emptied_outputs /
@@ -2183,6 +2190,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         // below, never after it: cancellation cannot publish the
         // outputs without it, and a failed publication keeps the old one.
         music_track_ids: Some(collect_music_track_ids(&finalized_base)),
+        lineup_written: Arc::clone(&lineup_written),
     };
     let result = if let Some(deadline) = ctx.publication_deadline.as_ref().filter(|_| !ctx.replace_target_contents) {
         let (plugins, app_config, plugin_target) = (ctx.plugins.clone(), ctx.config.clone(), target.clone());
@@ -2230,7 +2238,13 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 .await
         }
     };
-    let outcome = if result.is_ok() { TargetAnalyticsOutcome::Published } else { TargetAnalyticsOutcome::Failed };
+    let published =
+        ctx.replace_target_contents || publishes(target, lineup_written.load(std::sync::atomic::Ordering::Relaxed));
+    let outcome = match result {
+        Ok(()) if published => TargetAnalyticsOutcome::Published,
+        Ok(()) => TargetAnalyticsOutcome::Unchanged,
+        Err(_) => TargetAnalyticsOutcome::Failed,
+    };
     persist_target_analytics(
         &config,
         &target.name,
