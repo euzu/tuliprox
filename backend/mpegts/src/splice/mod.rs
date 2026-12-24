@@ -7,11 +7,13 @@ mod program_map;
 mod random_access;
 mod rap_detector;
 mod realtime;
+mod segmenter;
 
 pub use aligner::{SpliceOutput, TsSpliceAligner};
 pub use live_edge::{TrimOutput, TsLiveEdgeTrim};
 pub use random_access::TsRandomAccessScanner;
 pub use realtime::RealtimeMeter;
+pub use segmenter::{TsSegment, TsSegmenter};
 
 #[cfg(test)]
 mod live_edge_tests;
@@ -19,6 +21,8 @@ mod live_edge_tests;
 mod random_access_tests;
 #[cfg(test)]
 mod realtime_tests;
+#[cfg(test)]
+mod segmenter_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

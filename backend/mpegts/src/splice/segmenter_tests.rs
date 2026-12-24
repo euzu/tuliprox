@@ -1,0 +1,103 @@
+use super::{
+    segmenter::{TsSegment, TsSegmenter},
+    test_support::{h264, join, packets, pat, pes_with_pcr, pid_of, radio_pmt, video_pmt, VIDEO_PID},
+};
+use crate::packet::TS_PACKET_SIZE;
+use std::time::Duration;
+
+/// 40 ms of the 27 MHz clock.
+const FRAME: u64 = 27_000 * 40;
+const FRAMES_PER_GOP: u64 = 25;
+
+/// One second of video from `clock` on: PAT, PMT, keyframe and 24 other frames.
+fn second(clock: u64) -> Vec<Vec<u8>> {
+    let mut packets = vec![pat(0), video_pmt(0)];
+    packets.extend((0..FRAMES_PER_GOP).map(|frame| {
+        let nal = if frame == 0 { h264(5) } else { h264(1) };
+        pes_with_pcr(VIDEO_PID, frame == 0, clock + frame * FRAME, &[&nal])
+    }));
+    packets
+}
+
+fn seconds(count: u64, clock: u64) -> Vec<u8> {
+    (0..count).flat_map(|index| second(clock + index * FRAMES_PER_GOP * FRAME)).collect::<Vec<_>>().concat()
+}
+
+fn segmenter() -> TsSegmenter { TsSegmenter::new(Duration::from_secs(2), Duration::from_secs(10), 1 << 20) }
+
+fn run(segmenter: &mut TsSegmenter, bytes: &[u8]) -> Vec<TsSegment> {
+    let mut segments = segmenter.push(bytes);
+    segments.extend(segmenter.finish());
+    segments
+}
+
+fn starts_with_pat(segment: &TsSegment) -> bool { pid_of(packets(&segment.data)[0]) == 0 }
+
+fn close_to(duration: Duration, millis: u64) -> bool {
+    duration.abs_diff(Duration::from_millis(millis)) <= Duration::from_millis(80)
+}
+
+#[test]
+fn segments_start_at_keyframes_and_lose_nothing() {
+    let stream = seconds(7, 0);
+    let segments = run(&mut segmenter(), &stream);
+    assert_eq!(segments.len(), 4);
+    assert!(segments.iter().all(starts_with_pat));
+    assert!(segments.iter().all(|segment| !segment.discontinuity));
+    assert!(segments[..3].iter().all(|segment| close_to(segment.duration, 2000)), "{:?}", segments[0].duration);
+    let joined: Vec<u8> = segments.iter().flat_map(|segment| segment.data.to_vec()).collect();
+    assert_eq!(joined, stream);
+}
+
+#[test]
+fn chunk_borders_and_broken_bytes_do_not_matter() {
+    let stream = seconds(7, 0);
+    let whole = run(&mut segmenter(), &stream);
+    let mut dirty = vec![0x12; 77];
+    dirty.extend_from_slice(&stream);
+    let mut pieces = segmenter();
+    let mut segments: Vec<TsSegment> = dirty.chunks(1000).flat_map(|chunk| pieces.push(chunk)).collect();
+    segments.extend(pieces.finish());
+    assert_eq!(segments, whole);
+}
+
+#[test]
+fn the_part_before_the_first_keyframe_is_dropped() {
+    let mut stream = second(0)[5..].concat();
+    stream.extend(seconds(4, FRAMES_PER_GOP * FRAME));
+    let segments = run(&mut segmenter(), &stream);
+    assert!(starts_with_pat(&segments[0]));
+    let length: usize = segments.iter().map(|segment| segment.data.len()).sum();
+    assert_eq!(length, 4 * second(0).len() * TS_PACKET_SIZE);
+}
+
+#[test]
+fn a_jump_of_the_clock_starts_a_marked_segment_at_once() {
+    let mut stream = seconds(3, 0);
+    stream.extend(seconds(4, 9_000 * FRAME));
+    let segments = run(&mut segmenter(), &stream);
+    let marks: Vec<bool> = segments.iter().map(|segment| segment.discontinuity).collect();
+    assert_eq!(marks, [false, false, true, false]);
+    assert!(close_to(segments[1].duration, 1000), "{:?}", segments[1].duration);
+    assert!(close_to(segments[2].duration, 2000), "{:?}", segments[2].duration);
+    assert_eq!(segments[2].data, join(&[second(9_000 * FRAME), second((9_000 + FRAMES_PER_GOP) * FRAME)].concat()));
+}
+
+#[test]
+fn a_stream_without_keyframes_is_cut_by_time() {
+    let mut stream = [pat(0), radio_pmt()].concat();
+    stream.extend((0..600).flat_map(|frame| pes_with_pcr(VIDEO_PID, false, frame * FRAME, &[&h264(1)])));
+    let segments = run(&mut segmenter(), &stream);
+    assert_eq!(segments.len(), 3);
+    assert!(close_to(segments[0].duration, 10_000), "{:?}", segments[0].duration);
+    assert!(starts_with_pat(&segments[0]));
+}
+
+#[test]
+fn a_segment_never_grows_past_the_byte_limit() {
+    let limit = 10 * TS_PACKET_SIZE;
+    let mut small = TsSegmenter::new(Duration::from_secs(2), Duration::from_secs(10), limit);
+    let segments = run(&mut small, &seconds(3, 0));
+    assert!(segments.len() > 5);
+    assert!(segments.iter().all(|segment| segment.data.len() <= limit));
+}
