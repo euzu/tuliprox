@@ -2097,6 +2097,78 @@ async fn xtream_player_api_timeshift_query_stream(
     .into_response()
 }
 
+/// Fetches stream info from the provider and answers it like the stream-info response.
+/// `None` means no provider fetch applies (no provider id, no or maintained input, no info
+/// URL, or a failed fetch); the caller then answers from the stored item. Visibility is
+/// checked by the caller before this is called.
+pub(in crate::api) async fn load_stream_info_from_provider(
+    app_state: &AppState,
+    user: &ProxyUserCredentials,
+    target: &Arc<ConfigTarget>,
+    pli: &XtreamPlaylistItem,
+    cluster: XtreamCluster,
+    client_ip: &str,
+) -> Option<axum::response::Response> {
+    if pli.provider_id == 0 {
+        return None;
+    }
+    if cluster == XtreamCluster::Video
+        && app_state.app_config.vod_catalogue_sources(&target.name).owner_of(&pli.input_name).is_none()
+    {
+        return None;
+    }
+    let input = app_state.app_config.get_input_by_name(&pli.input_name)?;
+    if app_state.maintenance.is_in_maintenance(&input.name) {
+        return None;
+    }
+    let info_url = xtream::get_xtream_player_api_info_url(&input, cluster, pli.provider_id)?;
+    // redirect is only possible for live streams
+    if user.proxy == ProxyType::Redirect && cluster == XtreamCluster::Live {
+        return Some(match api_utils::resolve_redirect_location(Some(&input), &info_url) {
+            Ok(redirect_url) => {
+                let item = RedirectSigningItem {
+                    input_name: &pli.input_name,
+                    provider_id: pli.get_provider_id(),
+                    virtual_id: pli.virtual_id.get(),
+                    username: &user.username,
+                    client_ip,
+                };
+                match item.sign_without_template(&input, redirect_url.as_ref()) {
+                    Ok(signed_url) => redirect(signed_url.as_str()).into_response(),
+                    Err(status) => status.into_response(),
+                }
+            }
+            Err(err) => {
+                error!("Failed to resolve redirect url: {}", sanitize_sensitive_info(&err.to_string()));
+                axum::http::StatusCode::BAD_REQUEST.into_response()
+            }
+        });
+    }
+    // fetch info from the upstream provider
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let Ok(route) = snapshot.route_for_account(&input, None) else {
+        return Some(axum::http::StatusCode::BAD_GATEWAY.into_response());
+    };
+    let content = xtream::get_xtream_stream_info(
+        route.client(),
+        Some(&snapshot),
+        &app_state.app_config,
+        &app_state.playlists,
+        user,
+        &input,
+        target,
+        pli,
+        info_url.as_str(),
+        cluster,
+    )
+    .await
+    .ok()?;
+    Some(try_unwrap_body!(axum::response::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.as_ref())
+        .body(axum::body::Body::from(content))))
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn xtream_get_stream_info_response(
     app_state: &Arc<AppState>,
@@ -2197,58 +2269,8 @@ pub async fn xtream_get_stream_info_response(
     }
 
     // handle upstream provider; an input in maintenance answers from the fallback below
-    if pli.provider_id > 0 {
-        if let Some(input) = input.filter(|input| !app_state.maintenance.is_in_maintenance(&input.name)) {
-            if let Some(info_url) = xtream::get_xtream_player_api_info_url(&input, cluster, pli.provider_id) {
-                // redirect is only possible for live streams
-                if user.proxy == ProxyType::Redirect && cluster == XtreamCluster::Live {
-                    return match api_utils::resolve_redirect_location(Some(&input), &info_url) {
-                        Ok(redirect_url) => {
-                            let item = RedirectSigningItem {
-                                input_name: &pli.input_name,
-                                provider_id: pli.get_provider_id(),
-                                virtual_id: pli.virtual_id.get(),
-                                username: &user.username,
-                                client_ip,
-                            };
-                            match item.sign_without_template(&input, redirect_url.as_ref()) {
-                                Ok(signed_url) => redirect(signed_url.as_str()).into_response(),
-                                Err(status) => status.into_response(),
-                            }
-                        }
-                        Err(err) => {
-                            error!("Failed to resolve redirect url: {}", sanitize_sensitive_info(&err.to_string()));
-                            axum::http::StatusCode::BAD_REQUEST.into_response()
-                        }
-                    };
-                }
-
-                // fetch info from the upstream provider
-                let snapshot = app_state.http_clients.proxy_manager.snapshot();
-                let Ok(route) = snapshot.route_for_account(&input, None) else {
-                    return axum::http::StatusCode::BAD_GATEWAY.into_response();
-                };
-                if let Ok(content) = xtream::get_xtream_stream_info(
-                    route.client(),
-                    Some(&snapshot),
-                    &app_state.app_config,
-                    &app_state.playlists,
-                    user,
-                    &input,
-                    target,
-                    &pli,
-                    info_url.as_str(),
-                    cluster,
-                )
-                .await
-                {
-                    return try_unwrap_body!(axum::response::Response::builder()
-                        .status(axum::http::StatusCode::OK)
-                        .header(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.as_ref())
-                        .body(axum::body::Body::from(content)));
-                }
-            }
-        }
+    if let Some(response) = load_stream_info_from_provider(app_state, user, target, &pli, cluster, client_ip).await {
+        return response;
     }
 
     // fallback with basic info

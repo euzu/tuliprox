@@ -934,11 +934,13 @@ window must be non-empty and at most 48 hours. `start`/`stop` are formatted with
 
 #### Movie and series catalog
 
-The catalog routes answer from the stored playlist of the caller's target only. No provider is contacted, also when
-no details are stored for a title. They require the `player_features.web_player` right. Only titles pass that the
-caller's cluster rights and content filter allow, in playlist order. A hidden title counts nowhere and answers like an
-absent one. Pictures use the same rewriting as the Xtream API for this user; a target without Xtream output publishes
-no pictures. All routes are `GET` (and `HEAD`) and change no state.
+The catalog routes answer from the stored playlist of the caller's target. Only a detail route with `load=true`
+contacts the provider (see below); every other request is answered from stored data only. They require the
+`player_features.web_player` right. Only titles pass that the caller's cluster rights and content filter allow, in
+playlist order. A hidden title counts nowhere and answers like an absent one. Pictures are relative sealed web UI
+resource addresses without user credentials, for Xtream and M3U targets alike. All routes are `GET` (and `HEAD`);
+`HEAD` never loads details. A `load=true` request stores the fetched details like the Xtream info actions do, so
+later requests answer from storage.
 
 ```bash
 curl -s "$BASE_URL/api/v1/me/catalog/movies/groups" -H "Authorization: Bearer $TOKEN" | jq .
@@ -949,6 +951,7 @@ curl -s -G "$BASE_URL/api/v1/me/catalog/movies" \
     --data-urlencode "offset=0" \
     --data-urlencode "limit=60" | jq .
 curl -s "$BASE_URL/api/v1/me/catalog/series/301" -H "Authorization: Bearer $TOKEN" | jq .
+curl -s "$BASE_URL/api/v1/me/catalog/series/301?load=true" -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
 ```json
@@ -964,7 +967,7 @@ curl -s "$BASE_URL/api/v1/me/catalog/series/301" -H "Authorization: Bearer $TOKE
       "virtual_id": 201,
       "title": "Space Movie",
       "group": "Movies",
-      "poster": "http://localhost:8080/resource/movie/alice/pass/201/logo",
+      "poster": "/api/v1/playlist/resource/<sealed-token>",
       "rating": 8.5,
       "year": 2024,
       "added": "1700000000"
@@ -1002,8 +1005,8 @@ The detail routes answer the stored details of one visible title. Fields that ar
   "plot": "A plot",
   "director": "A Director",
   "cast": "Actor One",
-  "poster": "http://localhost:8080/resource/movie/alice/pass/201/logo",
-  "backdrops": ["http://localhost:8080/resource/movie/alice/pass/201/nfo_backdrop_path_0"],
+  "poster": "/api/v1/playlist/resource/<sealed-token>",
+  "backdrops": ["/api/v1/playlist/resource/<sealed-token>"],
   "container_extension": "mkv",
   "video_codec": "h264",
   "audio_codec": "aac"
@@ -1015,6 +1018,15 @@ the same fields plus `episodes_loaded` and `seasons`. Each season holds its epis
 carries `virtual_id`, `season`, `episode`, `title`, and the stored `plot`, `duration`, `still`, and
 `container_extension` when present. When the episodes of a series are not stored yet, the answer carries
 `episodes_loaded: false` and an empty `seasons` list.
+
+The detail routes accept `load=true` (default false; any other value is a parameter error). Without it, or on
+`HEAD`, no provider is contacted. With `load=true`, a title whose details are not stored yet (for a series: whose
+episodes are not stored) is fetched once from the provider through the same path as the Xtream `get_vod_info` and
+`get_series_info` actions, stored like those actions store it, and answered from storage; episode `virtual_id`
+values are the playable ids of the caller's target. When the details are already stored, `load=true` contacts
+nobody. If the provider answer fails, the route still answers `200` with the stored part (for a series with
+`episodes_loaded: false`). Visibility (web player right, cluster rights, content filter) is checked before the
+provider is asked; a hidden title answers `404` as usual and no provider request is made.
 
 | Status | Body                         | Meaning                                                      |
 |:-------|:-----------------------------|:-------------------------------------------------------------|
