@@ -4,6 +4,7 @@ use crate::{
         FILE_FAILOVER_GROUPS, FILE_FAILOVER_GROUPS_ALIAS, FILE_FAILOVER_GROUPS_CATALOG, FILE_FAILOVER_GROUPS_MEMBER,
         FILE_FAILOVER_GROUPS_META,
     },
+    target_stream_item::ResolvedStreamTarget,
 };
 pub use shared::model::FailoverGroupOrigin;
 use shared::{
@@ -577,6 +578,25 @@ pub struct FailoverGroupTargetData {
 }
 
 impl FailoverGroupTargetData {
+    /// What `vid` stands for: a group (also by a former id), a member of one, or a plain item.
+    #[must_use]
+    pub fn classify(&self, vid: VirtualId) -> ResolvedStreamTarget {
+        if let Some(group) = self.groups.get(&vid) {
+            return ResolvedStreamTarget::Group(Arc::clone(group));
+        }
+        if let Some(group_vid) = self.aliases.get(&vid) {
+            if let Some(group) = self.groups.get(group_vid) {
+                return ResolvedStreamTarget::Group(Arc::clone(group));
+            }
+        }
+        if let Some((group_vid, index)) = self.members.get(&vid) {
+            if let Some(group) = self.groups.get(group_vid) {
+                return ResolvedStreamTarget::Member { group: Arc::clone(group), index: *index };
+            }
+        }
+        ResolvedStreamTarget::Item
+    }
+
     /// `(input_name, input_stream_id)` of every member of every group.
     pub fn member_keys(&self) -> impl Iterator<Item = (Arc<str>, Arc<str>)> + '_ {
         self.groups.values().flat_map(|group| {

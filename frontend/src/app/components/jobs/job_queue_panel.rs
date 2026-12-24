@@ -249,7 +249,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                 id={key.clone()}
                 checked={props.selected_jobs.contains(&key)}
                 disabled={props.bulk_busy || busy_job.is_some()}
-                aria_label={Some(translate.t("JOBS.SELECTION.SELECT_JOB"))}
+                aria_label={Some(format!("{}: {}", translate.t("JOBS.SELECTION.SELECT_JOB"), job.summary))}
                 on_toggle={props.on_toggle_job.clone()}
             />
         }

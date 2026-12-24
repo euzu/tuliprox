@@ -10,7 +10,7 @@ use crate::{
     repository::{get_api_user_db_path, load_api_user},
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -685,7 +685,13 @@ fn build_file_list_entry(
     })
 }
 
-async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>) -> Response {
+#[derive(serde::Deserialize)]
+pub(crate) struct ConfigFileListQuery {
+    /// Read only this one file, by the name a full list returned.
+    name: Option<String>,
+}
+
+async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>, only_name: Option<&str>) -> Response {
     let ctx = config_files_context(app_state);
     let entries = match list_entries(kind, kind.path(&ctx)).await {
         Ok(entries) => entries,
@@ -694,7 +700,8 @@ async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>) -> Response
     let mut files = Vec::with_capacity(entries.len());
     let root = containment_root(kind.path(&ctx));
     // A link that leaves the directory is loaded by the config, but its content is not served.
-    for entry in entries.iter().filter(|entry| resolves_inside(&entry.path, &root)) {
+    let wanted = |entry: &&ConfigFileEntry| only_name.is_none_or(|name| entry.name == name);
+    for entry in entries.iter().filter(wanted).filter(|entry| resolves_inside(&entry.path, &root)) {
         let bytes = match tokio::fs::read(&entry.path).await {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -710,6 +717,10 @@ async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>) -> Response
             continue;
         };
         files.push(build_file_list_entry(kind, &entry.name, text, &hash, false));
+    }
+    if let Some(name) = only_name.filter(|_| files.is_empty()) {
+        return file_error(StatusCode::NOT_FOUND, format!("unknown {} file '{name}'", kind.label()), name)
+            .into_response();
     }
     Json(files).into_response()
 }
@@ -1766,7 +1777,9 @@ pub(crate) fn register_config_files(kind: ConfigFileKind, router: Router<Arc<App
     let mut router = router
         .route(
             prefix,
-            get(move |State(app_state): State<Arc<AppState>>| async move { list_files(kind, &app_state).await }),
+            get(move |State(app_state): State<Arc<AppState>>, Query(query): Query<ConfigFileListQuery>| async move {
+                list_files(kind, &app_state, query.name.as_deref()).await
+            }),
         )
         .route(
             format!("{prefix}/check").as_str(),
@@ -1803,7 +1816,12 @@ pub(crate) fn register_config_files_with_permissions(
 ) -> Router<Arc<AppState>> {
     let prefix = kind.route_prefix();
     let read = Router::new()
-        .route(prefix, get(move |State(state): State<Arc<AppState>>| async move { list_files(kind, &state).await }))
+        .route(
+            prefix,
+            get(move |State(state): State<Arc<AppState>>, Query(query): Query<ConfigFileListQuery>| async move {
+                list_files(kind, &state, query.name.as_deref()).await
+            }),
+        )
         .layer(permission_layer!(app_state, Permission::ConfigRead));
     let mut write = Router::new().route(
         format!("{prefix}/check").as_str(),

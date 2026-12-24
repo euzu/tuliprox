@@ -1013,7 +1013,7 @@
       "ENABLED": "Albümlerin eksik yıl, tür ve kapaklarını MusicBrainz ve Cover Art Archive'dan tamamlar.\n\nEtiketler ve mevcut kapaklar asla değiştirilmez. Yalnızca sanatçı ve albüm adları gönderilir, anahtar gerekmez.",
       "CACHE_DAYS": "Hâlâ eksiği olan bir albümün yeniden aranmasına kadar geçen gün sayısı."
     },
-    "LASTFM_CONFIG": {
+    "LAST_FM_INFO_CONFIG": {
       "ENABLED": "Last.fm'de ayrıca sanatçı biyografileri ve benzer sanatçılar arar.\n\nOynatıcılar biyografiyi, Last.fm bağlantısını ve benzer sanatçıları gösterir. Yalnızca sanatçı adları gönderilir.",
       "CACHE_DAYS": "Bir Last.fm sorgusunun tekrarlanmadan önce saklandığı günler.\n\nYalnızca sanatçı adları gönderilir; API anahtarı müzik API ayarlarında kalır.",
       "LANGUAGE": "Biyografinin iki harfli dili, örneğin en veya de.\n\nLast.fm varsa bu dilde yanıt verir."
