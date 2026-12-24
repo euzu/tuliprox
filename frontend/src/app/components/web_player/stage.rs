@@ -220,7 +220,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     };
     html! {
         <div class="tp__web-player-stage">
-            <LoadingIndicator loading={matches!(*shown, Shown::Loading)} />
             {
                 match &*shown {
                     Shown::Playing(session) => html! {
@@ -236,7 +235,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                             onaction={problem.can_retry().then_some(retry)}
                         />
                     },
-                    Shown::Idle | Shown::Loading => Html::default(),
+                    Shown::Loading => html! { <LoadingIndicator loading={true} /> },
+                    Shown::Idle => Html::default(),
                 }
             }
         </div>
