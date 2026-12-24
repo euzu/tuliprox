@@ -568,8 +568,8 @@ impl AppState {
         if storage.initialize().await.is_err() {
             return None;
         }
-        let entries = match storage.load_all_best_effort().await {
-            Ok(entries) => entries,
+        let (entries, catalog_complete) = match storage.load_all_best_effort_with_completeness().await {
+            Ok(loaded) => loaded,
             Err(err) => {
                 error!("MusicBrainz lookup cannot list the catalog storage: {err}");
                 return None;
@@ -596,7 +596,7 @@ impl AppState {
             deezer.folders.clear();
         }
         let lookups = tokio::task::spawn_blocking(move || {
-            plain_album_lookups(&entries, &scan_dirs, &ignored_articles, &deezer, &overrides)
+            plain_album_lookups(&entries, catalog_complete, &scan_dirs, &ignored_articles, &deezer, &overrides)
         });
         lookups.await.ok()
     }

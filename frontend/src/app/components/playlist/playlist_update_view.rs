@@ -19,9 +19,9 @@ use gloo_timers::callback::Interval;
 use log::warn;
 use shared::{
     model::{
-        permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto, LibraryScanProgressEvent,
-        LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId, PlaylistUpdateStatusDto,
-        PlaylistUpdateViewSnapshotDto,
+        permission::Permission, ConfigType, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto,
+        LibraryScanProgressEvent, LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId,
+        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto,
     },
     utils::current_time_secs,
 };
@@ -145,7 +145,14 @@ fn published_target_figures(entries: &[Rc<UiTargetAnalyticsEntry>]) -> Vec<Publi
         .collect()
 }
 
-fn published_figures_reload_event(message: &EventMessage) -> bool { matches!(message, EventMessage::PlaylistUpdate(_)) }
+fn published_figures_reload_event(message: &EventMessage) -> bool {
+    matches!(
+        message,
+        EventMessage::PlaylistUpdate(_)
+            | EventMessage::WebSocketStatus(true)
+            | EventMessage::ConfigChange(ConfigType::Sources)
+    )
+}
 
 fn visible_library_progress(progress: Option<&LibraryScanProgressEvent>) -> Option<(&str, bool)> {
     progress.and_then(|progress| {
@@ -1373,15 +1380,17 @@ mod tests {
     }
 
     #[test]
-    fn published_figures_reload_only_when_an_update_finished() {
-        use super::published_figures_reload_event;
-        use shared::model::{ConfigType, PlaylistUpdateRunStateEvent, PlaylistUpdateState};
+    fn published_figures_reload_when_they_can_have_changed() {
+        use super::{published_figures_reload_event, ConfigType};
+        use shared::model::{PlaylistUpdateRunStateEvent, PlaylistUpdateState};
 
         assert!(published_figures_reload_event(&EventMessage::PlaylistUpdate(
             PlaylistUpdateRunStateEvent::correlated("r1".into(), 42.into(), PlaylistUpdateState::Success)
         )));
-        assert!(!published_figures_reload_event(&EventMessage::WebSocketStatus(true)));
-        assert!(!published_figures_reload_event(&EventMessage::ConfigChange(ConfigType::Sources)));
+        assert!(published_figures_reload_event(&EventMessage::WebSocketStatus(true)));
+        assert!(published_figures_reload_event(&EventMessage::ConfigChange(ConfigType::Sources)));
+        assert!(!published_figures_reload_event(&EventMessage::WebSocketStatus(false)));
+        assert!(!published_figures_reload_event(&EventMessage::ConfigChange(ConfigType::ApiProxy)));
         assert!(!published_figures_reload_event(&EventMessage::LibraryScanProgress(LibraryScanProgressEvent {
             summary: LibraryScanSummary {
                 status: LibraryScanSummaryStatus::Success,

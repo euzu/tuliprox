@@ -159,9 +159,11 @@ pub fn album_lookups(index: &MusicIndex) -> AlbumLookups {
 /// Candidates of the plain catalog, built without `MusicBrainz` facts.
 /// An enriched index hides albums the facts completed, so a damaged
 /// facts file would leave them without a candidate.
+/// With an incomplete catalog no stored album counts as removed.
 #[must_use]
 pub fn plain_album_lookups(
     entries: &[MetadataCacheEntry],
+    catalog_complete: bool,
     scan_dirs: &[MusicScanDir],
     ignored_articles: &str,
     deezer: &DeezerArtwork,
@@ -169,7 +171,8 @@ pub fn plain_album_lookups(
 ) -> AlbumLookups {
     let facts = MusicBrainzFacts::default();
     let lookups = MusicLookups { deezer, facts: &facts };
-    let index = MusicIndex::build_with_lookups(entries, scan_dirs, ignored_articles, lookups, overrides);
+    let mut index = MusicIndex::build_with_lookups(entries, scan_dirs, ignored_articles, lookups, overrides);
+    index.set_partial(!catalog_complete);
     album_lookups(&index)
 }
 
@@ -650,7 +653,13 @@ mod tests {
             recursive: true,
             name_pattern: String::new(),
         };
-        let plain = plain_album_lookups(&entries, &[scan_dir], "", &DeezerArtwork::default(), &BTreeMap::new());
+        let lookups = |complete: bool| {
+            let dirs = std::slice::from_ref(&scan_dir);
+            plain_album_lookups(&entries, complete, dirs, "", &DeezerArtwork::default(), &BTreeMap::new())
+        };
+        assert!(!lookups(false).complete, "a skipped catalog row is not a removed album");
+        let plain = lookups(true);
+        assert!(plain.complete);
         let candidates: Vec<Option<AlbumLookup>> = plain.by_key.into_values().collect();
         assert_eq!(
             candidates,
