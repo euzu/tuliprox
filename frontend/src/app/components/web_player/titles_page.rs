@@ -14,18 +14,28 @@ pub struct WebPlayerTitlesProps {
 #[component]
 pub fn WebPlayerTitles(props: &WebPlayerTitlesProps) -> Html {
     let playing = use_state(|| None::<PlayRequest>);
+    let progress_refresh_tick = use_state(|| 0u64);
     let on_play = {
         let playing = playing.setter();
         use_callback((), move |request, ()| playing.set(Some(request)))
     };
     let on_back = {
-        let playing = playing.setter();
-        Callback::from(move |()| playing.set(None))
+        let (playing, refresh_tick) = (playing.setter(), progress_refresh_tick.clone());
+        Callback::from(move |()| {
+            playing.set(None);
+            refresh_tick.set((*refresh_tick).wrapping_add(1));
+        })
     };
     html! {
         <div class="tp__web-player-page">
             <div class="tp__web-player-page__catalog" hidden={playing.is_some()}>
-                <TitlesView kind={props.kind} {on_play} open_virtual_id={props.open_virtual_id} />
+                <TitlesView
+                    kind={props.kind}
+                    {on_play}
+                    open_virtual_id={props.open_virtual_id}
+                    progress_refresh_tick={*progress_refresh_tick}
+                    covered={playing.is_some()}
+                />
             </div>
             if let Some(request) = &*playing {
                 <WebPlayerWatching request={request.clone()} {on_back} />

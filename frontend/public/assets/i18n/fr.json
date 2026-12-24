@@ -3588,6 +3588,8 @@
     "WEB_PLAYER_MOVIES": "Films",
     "WEB_PLAYER_SERIES": "Séries",
     "WEB_PLAYER_PLAY": "Lire",
+    "WEB_PLAYER_RESUME_FROM": "Reprendre à {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Lire depuis le début",
     "WEB_PLAYER_NO_TITLES": "Aucun titre trouvé",
     "WEB_PLAYER_LOAD_FAILED": "Échec du chargement du catalogue",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Titre introuvable",

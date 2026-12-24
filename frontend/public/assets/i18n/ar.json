@@ -3580,6 +3580,8 @@
     "WEB_PLAYER_MOVIES": "أفلام",
     "WEB_PLAYER_SERIES": "مسلسلات",
     "WEB_PLAYER_PLAY": "تشغيل",
+    "WEB_PLAYER_RESUME_FROM": "استئناف من {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "التشغيل من البداية",
     "WEB_PLAYER_NO_TITLES": "لم يتم العثور على عناوين",
     "WEB_PLAYER_LOAD_FAILED": "فشل تحميل الكتالوج",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "العنوان غير موجود",

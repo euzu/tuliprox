@@ -25,6 +25,11 @@ pub struct TitlesViewProps {
     /// Title whose details open first, by virtual id alone. The details load it without a list entry.
     #[prop_or_default]
     pub open_virtual_id: Option<u32>,
+    #[prop_or_default]
+    pub progress_refresh_tick: u64,
+    /// A playing title lies over this page.
+    #[prop_or_default]
+    pub covered: bool,
 }
 
 /// Placeholder list entry carrying only the id, until the details answer.
@@ -826,6 +831,8 @@ struct TitlesViewRender {
     active_group_heading: String,
     search_query: Option<String>,
     selected_detail: Option<Rc<CatalogTitleDto>>,
+    progress_refresh_tick: u64,
+    covered: bool,
     paging: Rc<RefCell<CatalogPagingState>>,
     grid_scroll_ref: NodeRef,
     grid_ref: NodeRef,
@@ -863,6 +870,8 @@ fn render_titles_view(v: TitlesViewRender) -> Html {
                     kind={v.kind}
                     virtual_id={detail_title.virtual_id}
                     initial_title={Some((**detail_title).clone())}
+                    progress_refresh_tick={v.progress_refresh_tick}
+                    covered={v.covered}
                     on_back={v.detail_cb.back}
                     on_play={v.on_play}
                     on_backdrop={Some(v.detail_cb.backdrop)}
@@ -983,6 +992,8 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
         active_group_heading,
         search_query: (*search_query).clone(),
         selected_detail: (*selected_detail).clone(),
+        progress_refresh_tick: props.progress_refresh_tick,
+        covered: props.covered,
         paging,
         grid_scroll_ref,
         grid_ref,

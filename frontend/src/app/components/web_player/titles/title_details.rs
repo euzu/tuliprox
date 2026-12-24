@@ -1,7 +1,15 @@
 use super::{
+    super::{
+        home::is_forbidden_error,
+        progress::{
+            episode_progress_percent, format_playback_time, resume_position_secs, PlayProgressTarget,
+            PROGRESS_LIST_LIMIT,
+        },
+        WebProgressGate,
+    },
     backdrop::BackdropStage,
     model::{
-        choose_backdrop, episode_play_title, first_playable_episode, format_rating, BackdropImage, CachedTitleDetails,
+        choose_backdrop, episode_play_title, format_rating, series_hero_episode, BackdropImage, CachedTitleDetails,
         PlayRequest, RequestGuard,
     },
 };
@@ -10,12 +18,13 @@ use crate::{
     error::Error,
     hooks::use_key_down,
     i18n::{use_translation, YewI18n},
-    services::{TitleKind, WebCatalogService},
+    services::{TitleKind, WebCatalogService, WebProgressService},
 };
 use shared::model::{
     CatalogDetailsDto, CatalogEpisodeDto, CatalogSeriesDetailsDto, CatalogTitleDto, PlayerFavouriteKind,
+    WatchProgressDto, WatchProgressKind,
 };
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +42,11 @@ pub struct TitleDetailsProps {
     pub virtual_id: u32,
     #[prop_or_default]
     pub initial_title: Option<CatalogTitleDto>,
+    #[prop_or_default]
+    pub progress_refresh_tick: u64,
+    /// A playing title lies over the page, which then leaves the keys alone.
+    #[prop_or_default]
+    pub covered: bool,
     pub on_back: Callback<()>,
     pub on_play: Callback<PlayRequest>,
     #[prop_or_default]
@@ -43,8 +57,11 @@ pub struct TitleDetailsProps {
 
 #[derive(Properties, Clone, PartialEq)]
 struct EpisodeCardProps {
+    series_virtual_id: u32,
     series_title: String,
     episode: CatalogEpisodeDto,
+    progress_percent: Option<u32>,
+    start_secs: Option<u32>,
     on_play: Callback<PlayRequest>,
 }
 
@@ -69,8 +86,19 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
     let onclick = {
         let on_play = props.on_play.clone();
         let virtual_id = episode.virtual_id;
+        let series_id = props.series_virtual_id;
+        let start_secs = props.start_secs;
         Callback::from(move |_: MouseEvent| {
-            on_play.emit(PlayRequest { virtual_id, title: play_title.clone() });
+            on_play.emit(PlayRequest {
+                virtual_id,
+                title: play_title.clone(),
+                progress: Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Episode,
+                    item_id: virtual_id,
+                    series_id: Some(series_id),
+                    start_secs,
+                }),
+            });
         })
     };
     let onerror = {
@@ -92,6 +120,11 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
                 <span class="tp__web-titles-details__episode-play-badge" aria-hidden="true">
                     <AppIcon name="Play" />
                 </span>
+                if let Some(percent) = props.progress_percent {
+                    <div class="tp__web-titles-details__episode-progress" aria-hidden="true">
+                        <div class="tp__web-titles-details__episode-progress-fill" style={format!("width:{percent}%")} />
+                    </div>
+                }
             </div>
             <div class="tp__web-titles-details__episode-body">
                 <div class="tp__web-titles-details__episode-head">
@@ -107,6 +140,51 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
                 }
             </div>
         </button>
+    }
+}
+
+struct HeroPlayAction {
+    primary_label: String,
+    on_primary: Callback<String>,
+    beginning_label: Option<String>,
+    on_beginning: Option<Callback<String>>,
+}
+
+fn build_hero_play_action(
+    translate: &YewI18n,
+    on_play: &Callback<PlayRequest>,
+    virtual_id: u32,
+    title: String,
+    target_kind: WatchProgressKind,
+    series_id: Option<u32>,
+    resume_secs: Option<u32>,
+) -> HeroPlayAction {
+    let make_cb = |start_secs: Option<u32>| {
+        let on_play = on_play.clone();
+        let title = title.clone();
+        Callback::from(move |_: String| {
+            on_play.emit(PlayRequest {
+                virtual_id,
+                title: title.clone(),
+                progress: Some(PlayProgressTarget { kind: target_kind, item_id: virtual_id, series_id, start_secs }),
+            });
+        })
+    };
+    if let Some(pos) = resume_secs.filter(|&pos| pos > 0) {
+        let primary_label = translate.t("LABEL.WEB_PLAYER_RESUME_FROM").replace("{time}", &format_playback_time(pos));
+        HeroPlayAction {
+            primary_label,
+            on_primary: make_cb(Some(pos)),
+            beginning_label: Some(translate.t("LABEL.WEB_PLAYER_PLAY_FROM_BEGINNING")),
+            on_beginning: Some(make_cb(Some(0))),
+        }
+    } else {
+        HeroPlayAction {
+            primary_label: translate.t("LABEL.WEB_PLAYER_PLAY"),
+            on_primary: make_cb(resume_secs),
+            beginning_label: None,
+            on_beginning: None,
+        }
     }
 }
 
@@ -149,7 +227,7 @@ fn render_details_hero(
     details: &CatalogDetailsDto,
     poster_broken: bool,
     on_poster_error: Callback<Event>,
-    play_action: Option<(String, Callback<String>)>,
+    play_action: Option<HeroPlayAction>,
 ) -> Html {
     let facts = collect_detail_facts(details);
     let rating = format_rating(details.rating);
@@ -176,14 +254,23 @@ fn render_details_hero(
                     <p class="tp__web-titles-details__plot">{ plot }</p>
                 }
                 <div class="tp__web-titles-details__actions">
-                    if let Some((label, onclick)) = play_action {
+                    if let Some(action) = play_action {
                         <TextButton
                             class="primary tp__web-titles-details__play"
                             name="play-title"
                             icon="Play"
-                            title={label}
-                            onclick={onclick}
+                            title={action.primary_label}
+                            onclick={action.on_primary}
                         />
+                        if let (Some(label), Some(onclick)) = (action.beginning_label, action.on_beginning) {
+                            <TextButton
+                                class="secondary tp__web-titles-details__play-beginning"
+                                name="play-title-beginning"
+                                icon="Refresh"
+                                title={label}
+                                onclick={onclick}
+                            />
+                        }
                     }
                     <FavouriteButton {kind} virtual_id={details.virtual_id} />
                 </div>
@@ -212,6 +299,8 @@ fn render_series_seasons(
     translate: &YewI18n,
     series: &CatalogSeriesDetailsDto,
     active_season: &UseStateHandle<Option<String>>,
+    episode_progress: &HashMap<u32, WatchProgressDto>,
+    progress_loaded: bool,
     on_play: &Callback<PlayRequest>,
 ) -> Html {
     if series.seasons.is_empty() {
@@ -224,6 +313,7 @@ fn render_series_seasons(
         };
     }
 
+    let series_id = series.details.virtual_id;
     let tabs: Vec<TabItem> = series
         .seasons
         .iter()
@@ -233,13 +323,24 @@ fn render_series_seasons(
             let series_title = series.details.title.clone();
             let children = html! {
                 <div class="tp__web-titles-details__episodes">
-                    { for season.episodes.iter().map(|ep| html! {
-                        <EpisodeCard
-                            key={ep.virtual_id}
-                            series_title={series_title.clone()}
-                            episode={ep.clone()}
-                            on_play={on_play.clone()}
-                        />
+                    { for season.episodes.iter().map(|ep| {
+                        let entry = episode_progress.get(&ep.virtual_id);
+                        let progress_percent = entry.and_then(episode_progress_percent);
+                        let start_secs = entry.map_or_else(
+                            || progress_loaded.then_some(0),
+                            |dto| Some(resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched)),
+                        );
+                        html! {
+                            <EpisodeCard
+                                key={ep.virtual_id}
+                                series_virtual_id={series_id}
+                                series_title={series_title.clone()}
+                                episode={ep.clone()}
+                                {progress_percent}
+                                {start_secs}
+                                on_play={on_play.clone()}
+                            />
+                        }
                     }) }
                 </div>
             };
@@ -272,16 +373,22 @@ fn render_series_seasons(
     }
 }
 
-fn render_detail_body(
-    translate: &YewI18n,
+struct DetailBodyArgs<'a> {
+    translate: &'a YewI18n,
     kind: TitleKind,
-    state: &DetailLoadState,
+    state: &'a DetailLoadState,
     poster_broken: bool,
-    active_season: &UseStateHandle<Option<String>>,
-    callbacks: (Callback<Event>, &Callback<PlayRequest>, Callback<()>),
-) -> Html {
-    let (on_poster_error, on_play, on_retry) = callbacks;
-    match state {
+    active_season: &'a UseStateHandle<Option<String>>,
+    movie_progress: Option<&'a WatchProgressDto>,
+    episode_progress: &'a HashMap<u32, WatchProgressDto>,
+    progress_loaded: bool,
+    on_poster_error: Callback<Event>,
+    on_play: &'a Callback<PlayRequest>,
+    on_retry: Callback<()>,
+}
+
+fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
+    match args.state {
         DetailLoadState::Loading => html! {
             <div class="tp__web-titles-details__status">
                 <LoadingIndicator loading={true} />
@@ -290,8 +397,8 @@ fn render_detail_body(
         DetailLoadState::NotFound => html! {
             <div class="tp__web-titles-details__status">
                 <NoContent
-                    icon={if kind == TitleKind::Movies { "Movie" } else { "Series" }}
-                    text={translate.t("LABEL.WEB_PLAYER_DETAIL_NOT_FOUND")}
+                    icon={if args.kind == TitleKind::Movies { "Movie" } else { "Series" }}
+                    text={args.translate.t("LABEL.WEB_PLAYER_DETAIL_NOT_FOUND")}
                 />
             </div>
         },
@@ -299,54 +406,72 @@ fn render_detail_body(
             <div class="tp__web-titles-details__status">
                 <NoContent
                     icon="Error"
-                    text={translate.t("LABEL.WEB_PLAYER_DETAIL_LOAD_FAILED")}
-                    action_label={translate.t("LABEL.RETRY")}
+                    text={args.translate.t("LABEL.WEB_PLAYER_DETAIL_LOAD_FAILED")}
+                    action_label={args.translate.t("LABEL.RETRY")}
                     action_icon="Refresh"
-                    onaction={on_retry}
+                    onaction={args.on_retry}
                 />
             </div>
         },
         DetailLoadState::Movie(details) => {
-            let play_cb = {
-                let on_play = on_play.clone();
-                let req = PlayRequest { virtual_id: details.virtual_id, title: details.title.clone() };
-                Callback::from(move |_: String| on_play.emit(req.clone()))
-            };
-            let play_action = Some((translate.t("LABEL.WEB_PLAYER_PLAY"), play_cb));
+            let resume_secs = args
+                .movie_progress
+                .map(|dto| resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched))
+                .or_else(|| args.progress_loaded.then_some(0));
+            let play_action = Some(build_hero_play_action(
+                args.translate,
+                args.on_play,
+                details.virtual_id,
+                details.title.clone(),
+                WatchProgressKind::Movie,
+                None,
+                resume_secs,
+            ));
             render_details_hero(
-                translate,
+                args.translate,
                 PlayerFavouriteKind::Movie,
                 details,
-                poster_broken,
-                on_poster_error,
+                args.poster_broken,
+                args.on_poster_error,
                 play_action,
             )
         }
         DetailLoadState::Series(series) => {
-            let active_season_num = (**active_season)
+            let active_season_num = (**args.active_season)
                 .as_deref()
                 .and_then(|id| id.strip_prefix("season-"))
                 .and_then(|num| num.parse::<u32>().ok());
-            let play_action = first_playable_episode(&series.seasons, active_season_num).map(|episode| {
-                let on_play = on_play.clone();
-                let req = PlayRequest {
-                    virtual_id: episode.virtual_id,
-                    title: episode_play_title(&series.details.title, episode),
-                };
-                let cb = Callback::from(move |_: String| on_play.emit(req.clone()));
-                (translate.t("LABEL.WEB_PLAYER_PLAY"), cb)
-            });
+            let play_action =
+                series_hero_episode(&series.seasons, active_season_num, args.episode_progress).map(|(ep, pos)| {
+                    let resume_secs = if pos > 0 { Some(pos) } else { args.progress_loaded.then_some(0) };
+                    build_hero_play_action(
+                        args.translate,
+                        args.on_play,
+                        ep.virtual_id,
+                        episode_play_title(&series.details.title, ep),
+                        WatchProgressKind::Episode,
+                        Some(series.details.virtual_id),
+                        resume_secs,
+                    )
+                });
             html! {
                 <>
                     { render_details_hero(
-                        translate,
+                        args.translate,
                         PlayerFavouriteKind::Series,
                         &series.details,
-                        poster_broken,
-                        on_poster_error,
+                        args.poster_broken,
+                        args.on_poster_error,
                         play_action,
                     ) }
-                    { render_series_seasons(translate, series, active_season, on_play) }
+                    { render_series_seasons(
+                        args.translate,
+                        series,
+                        args.active_season,
+                        args.episode_progress,
+                        args.progress_loaded,
+                        args.on_play,
+                    ) }
                 </>
             }
         }
@@ -400,6 +525,7 @@ fn use_title_detail_loader(
             standalone_handle.set(initial_bg);
         }
 
+        let closing = request_guard.clone();
         spawn_local(async move {
             let result = load_title_details(service, kind, virtual_id).await;
             if !request_guard.borrow().is_current(gen) {
@@ -425,10 +551,86 @@ fn use_title_detail_loader(
                 Err(_) => state_handle.set(DetailLoadState::Error),
             }
         });
-        || ()
+        // A closed page takes no late answer.
+        move || {
+            closing.borrow_mut().begin();
+        }
     });
 
     (state, standalone_backdrop)
+}
+
+struct ProgressLoaderOut {
+    movie: Option<WatchProgressDto>,
+    episodes: Rc<HashMap<u32, WatchProgressDto>>,
+    loaded: bool,
+}
+
+#[hook]
+fn use_title_progress_loader(
+    kind: TitleKind,
+    virtual_id: u32,
+    refresh_key: (u64, u64),
+    service: Rc<WebProgressService>,
+    gate: WebProgressGate,
+) -> ProgressLoaderOut {
+    let movie = use_state(|| None::<WatchProgressDto>);
+    let episodes = use_state(|| Rc::new(HashMap::<u32, WatchProgressDto>::new()));
+    let loaded = use_state(|| false);
+    let guard = use_mut_ref(RequestGuard::new);
+
+    let (movie_h, episodes_h, loaded_h) = (movie.clone(), episodes.clone(), loaded.clone());
+    use_effect_with((kind, virtual_id, refresh_key.0, refresh_key.1), move |(kind, virtual_id, _, _)| {
+        let (kind, virtual_id) = (*kind, *virtual_id);
+        let gen = guard.borrow_mut().begin();
+        movie_h.set(None);
+        episodes_h.set(Rc::default());
+        if gate.is_forbidden() {
+            loaded_h.set(true);
+        } else {
+            loaded_h.set(false);
+            let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
+            let (movie_h, episodes_h, loaded_h) = (movie_h.clone(), episodes_h.clone(), loaded_h.clone());
+            spawn_local(async move {
+                gate.saves_done().await;
+                match kind {
+                    TitleKind::Movies => {
+                        let res = service.get_one(WatchProgressKind::Movie, virtual_id).await;
+                        if !guard.borrow().is_current(gen) {
+                            return;
+                        }
+                        match res {
+                            Ok(dto) => movie_h.set(dto),
+                            Err(err) if is_forbidden_error(&err) => gate.mark_forbidden(),
+                            Err(_) => {}
+                        }
+                    }
+                    TitleKind::Series => {
+                        let res = service.list(Some(WatchProgressKind::Episode), PROGRESS_LIST_LIMIT).await;
+                        if !guard.borrow().is_current(gen) {
+                            return;
+                        }
+                        match res {
+                            Ok(items) => {
+                                let map = items
+                                    .into_iter()
+                                    .filter(|item| item.series_id.is_none_or(|sid| sid == virtual_id))
+                                    .map(|item| (item.item_id, item))
+                                    .collect::<HashMap<u32, WatchProgressDto>>();
+                                episodes_h.set(Rc::new(map));
+                            }
+                            Err(err) if is_forbidden_error(&err) => gate.mark_forbidden(),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                loaded_h.set(true);
+            });
+        }
+        || ()
+    });
+
+    ProgressLoaderOut { movie: (*movie).clone(), episodes: Rc::clone(&episodes), loaded: *loaded }
 }
 
 /// Full details view for one movie or series, requesting missing provider details with `load=true`.
@@ -436,16 +638,26 @@ fn use_title_detail_loader(
 pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
     let translate = use_translation();
     let service = use_memo((), |()| Rc::new(WebCatalogService::new()));
+    let progress_service = use_memo((), |()| Rc::new(WebProgressService::new()));
+    let fallback_gate = use_memo((), |()| WebProgressGate::default());
+    let progress_gate = use_context::<WebProgressGate>().unwrap_or_else(|| (*fallback_gate).clone());
     let retry_tick = use_state(|| 0u64);
     let active_season = use_state(|| None::<String>);
     let poster_broken = use_state(|| false);
     let (state, standalone_backdrop) =
         use_title_detail_loader(props, Rc::clone(&service), *retry_tick, active_season.clone(), poster_broken.clone());
+    let progress = use_title_progress_loader(
+        props.kind,
+        props.virtual_id,
+        (*retry_tick, props.progress_refresh_tick),
+        Rc::clone(&progress_service),
+        progress_gate,
+    );
 
     {
-        let on_back = props.on_back.clone();
-        use_key_down((), move |event: &KeyboardEvent| {
-            if event.key() == "Escape" && !event.default_prevented() {
+        let (on_back, covered) = (props.on_back.clone(), props.covered);
+        use_key_down(props.covered, move |event: &KeyboardEvent| {
+            if !covered && event.key() == "Escape" && !event.default_prevented() {
                 event.prevent_default();
                 on_back.emit(());
             }
@@ -465,14 +677,19 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
         Callback::from(move |_: Event| poster_broken.set(true))
     };
 
-    let body = render_detail_body(
-        &translate,
-        props.kind,
-        &state,
-        *poster_broken,
-        &active_season,
-        (handle_poster_error, &props.on_play, handle_retry),
-    );
+    let body = render_detail_body(DetailBodyArgs {
+        translate: &translate,
+        kind: props.kind,
+        state: &state,
+        poster_broken: *poster_broken,
+        active_season: &active_season,
+        movie_progress: progress.movie.as_ref(),
+        episode_progress: &progress.episodes,
+        progress_loaded: progress.loaded,
+        on_poster_error: handle_poster_error,
+        on_play: &props.on_play,
+        on_retry: handle_retry,
+    });
 
     let content = html! {
         <div class="tp__web-titles-details">

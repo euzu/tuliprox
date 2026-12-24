@@ -1,9 +1,13 @@
+use super::super::progress::{resume_position_secs, PlayProgressTarget};
 use crate::services::TitleKind;
 use shared::model::{
     CatalogDetailsDto, CatalogEpisodeDto, CatalogGroupDto, CatalogSeasonDto, CatalogTitleDto, CatalogTitlePageDto,
-    SearchRequest,
+    SearchRequest, WatchProgressDto,
 };
-use std::{collections::VecDeque, rc::Rc};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 pub const CATALOG_PAGE_LIMIT: usize = 60;
 pub const BACKDROP_CACHE_LIMIT: usize = 30;
@@ -14,6 +18,7 @@ pub const HOVER_BACKDROP_DELAY_MS: u32 = 250;
 pub struct PlayRequest {
     pub virtual_id: u32,
     pub title: String,
+    pub progress: Option<PlayProgressTarget>,
 }
 
 /// Simple generation counter to ignore stale async responses.
@@ -458,6 +463,26 @@ pub fn first_playable_episode(seasons: &[CatalogSeasonDto], active_season: Optio
     seasons.iter().find_map(|season| season.episodes.first())
 }
 
+/// Picks the hero episode and its resumable position (or `0` when none can resume).
+pub fn series_hero_episode<'a>(
+    seasons: &'a [CatalogSeasonDto],
+    active_season: Option<u32>,
+    progress_by_episode: &HashMap<u32, WatchProgressDto>,
+) -> Option<(&'a CatalogEpisodeDto, u32)> {
+    let best = seasons
+        .iter()
+        .filter(|season| active_season.is_none_or(|selected| season.season == selected))
+        .flat_map(|season| season.episodes.iter())
+        .filter_map(|episode| {
+            let dto = progress_by_episode.get(&episode.virtual_id)?;
+            let pos = resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched);
+            (pos > 0).then_some((dto.updated_at, episode, pos))
+        })
+        .max_by_key(|(updated_at, _, _)| *updated_at)
+        .map(|(_, episode, pos)| (episode, pos));
+    best.or_else(|| first_playable_episode(seasons, active_season).map(|ep| (ep, 0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +693,53 @@ mod tests {
         assert_eq!(row_move_index(0, 5, GridNavKey::Left, true), Some(1));
         assert_eq!(row_move_index(1, 5, GridNavKey::Right, true), Some(0));
         assert_eq!(row_move_index(0, 5, GridNavKey::Right, true), None);
+    }
+
+    #[test]
+    fn series_hero_episode_prefers_newest_resumable_in_scope_and_falls_back_to_first() {
+        use shared::model::WatchProgressKind;
+        let ep = |virtual_id, season, episode| CatalogEpisodeDto {
+            virtual_id,
+            season,
+            episode,
+            title: format!("Ep {virtual_id}"),
+            plot: None,
+            duration: None,
+            still: None,
+            container_extension: None,
+        };
+        let seasons = vec![
+            CatalogSeasonDto { season: 1, episodes: vec![ep(101, 1, 1), ep(102, 1, 2)] },
+            CatalogSeasonDto { season: 2, episodes: vec![ep(201, 2, 1)] },
+        ];
+        let mut map = HashMap::new();
+        assert_eq!(series_hero_episode(&seasons, None, &map).map(|(e, p)| (e.virtual_id, p)), Some((101, 0)));
+
+        map.insert(
+            102,
+            WatchProgressDto {
+                kind: WatchProgressKind::Episode,
+                item_id: 102,
+                position_secs: 180,
+                duration_secs: Some(1200),
+                watched: false,
+                series_id: Some(10),
+                updated_at: 50,
+            },
+        );
+        map.insert(
+            201,
+            WatchProgressDto {
+                kind: WatchProgressKind::Episode,
+                item_id: 201,
+                position_secs: 240,
+                duration_secs: Some(1200),
+                watched: false,
+                series_id: Some(10),
+                updated_at: 90,
+            },
+        );
+        assert_eq!(series_hero_episode(&seasons, None, &map).map(|(e, p)| (e.virtual_id, p)), Some((201, 240)));
+        assert_eq!(series_hero_episode(&seasons, Some(1), &map).map(|(e, p)| (e.virtual_id, p)), Some((102, 180)));
     }
 }

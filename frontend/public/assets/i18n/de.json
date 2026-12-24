@@ -3588,6 +3588,8 @@
     "WEB_PLAYER_MOVIES": "Filme",
     "WEB_PLAYER_SERIES": "Serien",
     "WEB_PLAYER_PLAY": "Abspielen",
+    "WEB_PLAYER_RESUME_FROM": "Ab {time} fortsetzen",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Von vorne abspielen",
     "WEB_PLAYER_NO_TITLES": "Keine Titel gefunden",
     "WEB_PLAYER_LOAD_FAILED": "Katalog konnte nicht geladen werden",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Titel nicht gefunden",
