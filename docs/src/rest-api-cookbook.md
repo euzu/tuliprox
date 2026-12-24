@@ -1246,6 +1246,8 @@ form's scheduled interval, never as a hard block.
 | `GET`    | `/api/v1/jobs`                                            | Job queues you may read: waiting and running jobs, history and metrics (permission per lane, below)                     |
 | `DELETE` | `/api/v1/jobs/{lane}/{id}`                                | Cancel a waiting job, or stop a running playlist update or plugin task (permission per lane)                            |
 | `POST`   | `/api/v1/jobs/{lane}/{id}/promote`                        | Move a waiting job to the front (permission per lane)                                                                   |
+| `POST`   | `/api/v1/jobs/{lane}/pause`                               | Hold a job queue, also across a restart; running jobs finish (permission per lane)                                      |
+| `POST`   | `/api/v1/jobs/{lane}/resume`                              | Start the waiting jobs of a paused queue again (permission per lane)                                                    |
 | `POST`   | `/api/v1/playlist/epg`                                    | Query EPG data for the Web UI                                                                                           |
 | `GET`    | `/api/v1/playlist/sources`                                | Targets and inputs whose stored playlists can be inspected, with EPG availability (`playlist.read`)                     |
 | `GET`    | `/api/v1/playlist/items`                                  | Paged, filtered stored records of one target or input (`playlist.read`)                                                 |
@@ -1259,7 +1261,7 @@ form's scheduled interval, never as a hard block.
 | `GET`    | `/api/v1/playlist/resource/{resource}`                    | Public resource access for playlist-related assets                                                                      |
 
 Job routes check the permission of the lane they touch: `playlist_update` needs `playlist.read` to read and
-`playlist.write` to cancel or move a job, `library_scan` `library.read` / `library.write`, and `geoip_update`,
+also `playlist.write` to cancel or move a job or to pause the lane, `library_scan` `library.read` / `library.write`, and `geoip_update`,
 `imdb_ratings_update` and `plugin_task` `system.read` / `system.write`. `GET /api/v1/jobs` lists only the lanes you
 may read, and with web auth on every job route needs a login. A running library scan, GeoIP or IMDb download cannot
 be stopped; cancelling one answers `409`. See [Background Job Queue](configuration/jobs.md#rest-api).

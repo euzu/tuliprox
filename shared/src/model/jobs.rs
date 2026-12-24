@@ -296,6 +296,9 @@ pub struct JobLaneMetricsDto {
 pub struct JobLaneDto {
     pub lane: String,
     pub settings: JobLaneConfigDto,
+    /// An operator holds the lane: jobs queue up but none starts.
+    #[serde(default)]
+    pub paused: bool,
     /// In the order they will start.
     pub queued: Vec<JobDto>,
     pub running: Vec<JobDto>,
@@ -428,6 +431,8 @@ pub enum JobRejectReason {
     SourceLimit,
     /// The lane is shutting down.
     Closed,
+    /// The lane is paused and the caller would wait for the job to finish.
+    Paused,
 }
 
 /// The body of a refused request.

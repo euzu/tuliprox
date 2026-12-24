@@ -22,9 +22,7 @@ use crate::{
         identity::base_event_id, plan_channels, KeywordSet, LifecycleInput, LifecyclePlan, MatchedStream,
         PlannedChannel, PreviousChannel, StreamMatchType,
     },
-    logos,
-    matching::result::MatchMethod,
-    numbering,
+    logos, numbering,
     settings::FallbackStreams,
     state::{
         fingerprint,
@@ -291,11 +289,9 @@ fn linear_streams(
             match corrections.get(input, &stream.stream_key) {
                 None => channels.push(LinearChannel { stream, leagues: leagues.clone() }),
                 // A user's choice replaces the guide. An ignored channel names no event.
-                Some(event_id) => pinned.extend(
-                    events
-                        .get(event_id)
-                        .map(|event| stream_of_event(&keywords, stream, event, MatchMethod::UserCorrected, None)),
-                ),
+                Some(event_id) => {
+                    pinned.extend(events.get(event_id).map(|event| stream_of_event(&keywords, stream, event, None)))
+                }
             }
         }
     }

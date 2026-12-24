@@ -1,4 +1,4 @@
-//! The queue of one job lane: running jobs, waiting jobs and recent history, with cancel,
+//! The queue of one job lane: running jobs, waiting jobs and recent history, with pause, cancel,
 //! move-to-front, retry and clear-history for callers who may change the lane. Any lane: the
 //! title, the cancel rules and the result line follow the lane and the jobs the server reports.
 //!
@@ -218,6 +218,40 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
         })
     };
 
+    let toggle_pause = {
+        let services = services.clone();
+        let translate = translate.clone();
+        let busy_job = busy_job.clone();
+        let on_changed = props.on_changed.clone();
+        let lane_name = lane_name.clone();
+        let pause = !lane.paused;
+        Callback::from(move |_: String| {
+            if busy_job.is_some() {
+                return;
+            }
+            let services = services.clone();
+            let translate = translate.clone();
+            let busy_job = busy_job.clone();
+            let on_changed = on_changed.clone();
+            let lane_name = lane_name.clone();
+            spawn_local(async move {
+                busy_job.set(Some(lane_name.clone()));
+                match JobService::set_paused(&lane_name, pause).await {
+                    Ok(()) => services.toastr.success(translate.t(if pause {
+                        "JOBS.QUEUE.PAUSE_DONE"
+                    } else {
+                        "JOBS.QUEUE.RESUME_DONE"
+                    })),
+                    Err(err) => services
+                        .toastr
+                        .error(translate.t("JOBS.QUEUE.ACTION_FAILED").replace("{error}", &err.to_string())),
+                }
+                busy_job.set(None);
+                on_changed.emit(());
+            });
+        })
+    };
+
     let action_button = |job: &Rc<JobDto>, action: JobAction| {
         let (name, icon, title) = match action {
             JobAction::Promote => (format!("promote_{}", job.id), "ArrowUp", translate.t("JOBS.QUEUE.MOVE_TO_FRONT")),
@@ -415,6 +449,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
     let history_empty_key = if props.failed_only { "JOBS.QUEUE.NO_FAILED" } else { "JOBS.QUEUE.EMPTY_HISTORY" };
     let title = job_lane_title(|key| translate.t(key), &lane_name);
     let status = if active { lane_status(&translate, lane) } else { translate.t("JOBS.QUEUE.IDLE") };
+    let pause_title = translate.t(if lane.paused { "JOBS.QUEUE.RESUME" } else { "JOBS.QUEUE.PAUSE" });
     let metrics = Rc::new(lane.metrics.clone());
     // A lane that never took a request has no numbers worth a section.
     let has_stats = lane.metrics.accepted > 0 || lane.metrics.restored > 0;
@@ -422,8 +457,23 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
     html! {
         <section class={classes!("tp__job-queue", if active { "tp__job-queue--busy" } else { "tp__job-queue--idle" })}>
             <div class="tp__job-queue__header">
-                <h2>{title}</h2>
-                <span class="tp__job-queue__status" role="status">{status}</span>
+                <h2>{title.clone()}</h2>
+                <span class="tp__job-queue__status" role="status">
+                    { html_if!(lane.paused, {
+                        <span class="tp__task-status tp__task-status--waiting">{translate.t("JOBS.QUEUE.PAUSED")}</span>
+                    }) }
+                    { html_if!(active || !lane.paused, { <span>{status}</span> }) }
+                </span>
+                { html_if!(can_write, {
+                    <TextButton
+                        name={format!("pause_{lane_name}")}
+                        icon={if lane.paused { "Play" } else { "Pause" }}
+                        title={pause_title.clone()}
+                        aria_label={Some(format!("{pause_title}: {title}"))}
+                        disabled={busy_job.is_some()}
+                        onclick={toggle_pause}
+                    />
+                }) }
             </div>
             <JobLaneDigest metrics={Rc::clone(&metrics)} />
             // An idle queue is just its header and the history: empty "nothing running" and

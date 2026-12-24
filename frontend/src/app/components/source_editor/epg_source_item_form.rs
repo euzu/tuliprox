@@ -96,7 +96,7 @@ pub fn EpgSourceItemForm(props: &EpgSourceItemFormProps) -> Html {
                     <p>{translate.t(HINT_NO_SOURCES)}</p>
                 } else {
                     { config_field_child!(translate.t(LABEL_EPG_SOURCE), "EPG_SOURCE.SOURCE", {
-                        html! { <Select name="epg_source" multi_select={false} on_select={on_source} options={options.clone()} /> }
+                        html! { <Select name="epg_source" aria_label={Some(translate.t(LABEL_EPG_SOURCE))} multi_select={false} on_select={on_source} options={options.clone()} /> }
                     })}
                 }
                 { edit_field_number_i16!(form_state, translate.t(LABEL_EPG_PRIORITY), priority, EpgSourceFormAction::Priority) }

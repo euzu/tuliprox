@@ -85,7 +85,7 @@ pub(super) fn render_directories_field(
         html! {
             { config_field_child!(translate.t(LABEL_DIRECTORIES), "INPUT_FORM.DIRECTORIES", {
                 let on_select = on_select.clone();
-                html! { <Select name="input_directories" multi_select={true} {options} on_select={on_select} /> }
+                html! { <Select name="input_directories" aria_label={Some(translate.t(LABEL_DIRECTORIES))} multi_select={true} {options} on_select={on_select} /> }
             }) }
         }
     } else {

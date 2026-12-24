@@ -306,7 +306,7 @@ pub fn LogConfigView() -> Html {
                                 { config_field_child!(translate.t(LABEL_SYSLOG_FACILITY), dto_field_id(&syslog_state.form, "facility"), "LOG_CONFIG.SYSLOG_FACILITY", {
                                     html! {
                                         <Select
-                                            name="facility"
+                                            name="facility" aria_label={Some(translate.t(LABEL_SYSLOG_FACILITY))}
                                             multi_select={false}
                                             required={true}
                                             options={syslog_facility_options.clone()}

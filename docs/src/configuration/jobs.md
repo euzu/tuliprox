@@ -190,6 +190,20 @@ with `max_parallel: 2` and watch provider limits before going higher.
   in memory, so a job loaded from disk after a restart cannot be retried. **Clear history** forgets a lane's
   finished jobs, on disk too.
 
+### Pausing a lane
+
+**Pause** on the Jobs page, `POST /jobs/{lane}/pause` or the MCP tool `pause_job_lane` hold a lane: running jobs
+finish, waiting and new ones stay in the queue until the lane is resumed. Every lane is paused on its own.
+
+* A pause survives a restart, and so do the jobs waiting behind it, also without `persist_pending`. The mark is the
+  empty file `<storage_dir>/jobs/<lane>.paused`.
+* Scheduled runs that fall into a pause are made up once: repeated runs of the same work fold into one waiting job,
+  which starts when the lane is resumed.
+* Waiting jobs do not expire and raise no waiting alert during a pause. Their time goes on where it stopped.
+* A request that is only answered when its job is done (a GeoIP or IMDb download, a manual plugin task run) is refused
+  with `409` and the reason `paused`.
+* `queue_size` still applies, so different jobs can fill the queue of a lane that stays paused for long.
+
 ### Persisting waiting jobs
 
 A persisted job keeps the target and input ids it was resolved to and the
@@ -242,6 +256,8 @@ and is left out of `GET /jobs`.
 | `POST`   | `/jobs/{lane}/{id}/promote` | Move a waiting job to the front. `409` if it is not waiting.                                                                                                                                                         |
 | `POST`   | `/jobs/{lane}/{id}/retry`   | Queue a finished job again as a new job: `202` with its id. `409` if the job did not fail, was not partial, expired or cancelled, or if the server restarted since; `409`, `429` or `503` when the queue refuses it. |
 | `DELETE` | `/jobs/{lane}/history`      | Forget the lane's finished jobs. Answers `{ "cleared": n }`.                                                                                                                                                         |
+| `POST`   | `/jobs/{lane}/pause`        | Start no further job of the lane until it is resumed. Answers `{ "lane": ..., "paused": true }`.                                                                                                                     |
+| `POST`   | `/jobs/{lane}/resume`       | Start the waiting jobs again. Answers `{ "lane": ..., "paused": false }`.                                                                                                                                            |
 
 `POST /api/v1/playlist/update` answers `202` with the run id, which is also the
 job id. When the queue refuses a request, the body is:
@@ -257,8 +273,8 @@ job id. When the queue refuses a request, the body is:
 }
 ```
 
-with status `409` for `queue_full`, `429` for `source_limit`, and a
-`Retry-After` header. The retry hint is the lane's recent mean run time divided
+with status `409` for `queue_full` and `paused`, and `429` for `source_limit`. A
+`Retry-After` header comes with all of them except `paused`. The retry hint is the lane's recent mean run time divided
 by `max_parallel`, or 30 seconds before the first job has finished.
 
 ### Metrics

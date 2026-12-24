@@ -1190,7 +1190,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             { config_field_child!(translate.t("LABEL.ORDER"), "TV_CHANNEL.SCHEDULE_ORDER", {
                                 html! {
                                     <Select
-                                        name={format!("order_{row_id}")}
+                                        name={format!("order_{row_id}")} aria_label={Some(translate.t("LABEL.ORDER"))}
                                         options={order_options}
                                         readonly={saving}
                                         on_select={on_order_select}
@@ -1201,7 +1201,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 html! {
                                     <div class="tp__tv-schedule-row__compound">
                                         <Select
-                                            name={format!("mode_{row_id}")}
+                                            name={format!("mode_{row_id}")} aria_label={Some(translate.t("LABEL.TV_CHANNEL_SCHEDULE_MODE"))}
                                             options={mode_options}
                                             readonly={saving}
                                             on_select={on_mode_select}
@@ -1214,7 +1214,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                                 html! {
                                     <div class="tp__tv-schedule-row__compound">
                                         <Select
-                                            name={format!("start_{row_id}")}
+                                            name={format!("start_{row_id}")} aria_label={Some(translate.t("LABEL.TV_CHANNEL_SCHEDULE_START"))}
                                             options={start_options}
                                             readonly={saving}
                                             on_select={on_start_select}
@@ -1336,7 +1336,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             let channel_draft = channel_draft.clone();
                             html! {
                                 <Select
-                                    name="tv_channel_idle"
+                                    name="tv_channel_idle" aria_label={Some(translate.t("LABEL.TV_CHANNEL_IDLE_POLICY"))}
                                     options={idle_options}
                                     readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
@@ -1364,7 +1364,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             let channel_draft = channel_draft.clone();
                             html! {
                                 <Select
-                                    name="tv_channel_resolution"
+                                    name="tv_channel_resolution" aria_label={Some(translate.t("LABEL.TV_CHANNEL_RESOLUTION"))}
                                     options={resolution_options}
                                     readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
@@ -1426,7 +1426,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             let channel_draft = channel_draft.clone();
                             html! {
                                 <Select
-                                    name="tv_channel_hwaccel"
+                                    name="tv_channel_hwaccel" aria_label={Some(translate.t("LABEL.TV_CHANNEL_HWACCEL"))}
                                     options={hwaccel_options}
                                     readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
@@ -1515,7 +1515,7 @@ pub(crate) fn TvChannelDialog(props: &TvChannelDialogProps) -> Html {
                             let channel_draft = channel_draft.clone();
                             html! {
                                 <Select
-                                    name="tv_channel_slate"
+                                    name="tv_channel_slate" aria_label={Some(translate.t("LABEL.TV_CHANNEL_FILLER_SLATE"))}
                                     options={slate_options}
                                     readonly={saving}
                                     on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {

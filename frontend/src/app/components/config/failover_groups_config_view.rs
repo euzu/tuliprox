@@ -142,22 +142,25 @@ pub fn FailoverGroupsConfigView() -> Html {
         }
     };
 
-    let select =
-        |label: &str, field_id: &str, options: Rc<Vec<DropDownOption>>, shown: String, apply: Callback<String>| {
-            let body = if edit_mode {
-                html! {
-                    <Select name={field_id.to_string()} multi_select={false} options={options}
-                        on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
-                            if let Some(id) = selection_first(&selection) {
-                                apply.emit(id.to_string());
-                            }
-                        })} />
-                }
-            } else {
-                html! { <span class="tp__form-field__value">{ shown }</span> }
-            };
-            field(label, field_id, body)
+    let select = |label: &str,
+                  field_id: &str,
+                  options: Rc<Vec<DropDownOption>>,
+                  shown: String,
+                  apply: Callback<String>| {
+        let body = if edit_mode {
+            html! {
+                <Select name={field_id.to_string()} aria_label={Some(translate.t(label))} multi_select={false} options={options}
+                    on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                        if let Some(id) = selection_first(&selection) {
+                            apply.emit(id.to_string());
+                        }
+                    })} />
+            }
+        } else {
+            html! { <span class="tp__form-field__value">{ shown }</span> }
         };
+        field(label, field_id, body)
+    };
 
     macro_rules! enum_select {
         ($label:expr, $field_id:expr, $ty:ty, $value:expr, $edit:expr) => {{

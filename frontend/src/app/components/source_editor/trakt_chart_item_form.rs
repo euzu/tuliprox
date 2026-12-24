@@ -131,7 +131,7 @@ pub fn TraktChartItemForm(props: &TraktChartItemFormProps) -> Html {
                     let form_state_kind = form_state.clone();
                     html! {
                         <Select
-                            name={"trakt_chart_kind"}
+                            name={"trakt_chart_kind"} aria_label={Some(translate.t(LABEL_TRAKT_CHART_KIND))}
                             multi_select={false}
                             on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                 if let Some(kind) = selection_parse_first::<TraktChartKind>(&selections) {
@@ -146,7 +146,7 @@ pub fn TraktChartItemForm(props: &TraktChartItemFormProps) -> Html {
                     let form_state_chart = form_state.clone();
                     html! {
                         <Select
-                            name={"trakt_chart_type"}
+                            name={"trakt_chart_type"} aria_label={Some(translate.t(LABEL_TRAKT_CHART_TYPE))}
                             multi_select={false}
                             on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                 if let Some(chart) = selection_parse_first::<TraktChartType>(&selections) {

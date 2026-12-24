@@ -1702,6 +1702,17 @@ fn queue_stats_count_sampling_inputs_without_pending_tasks() {
     assert_eq!(stats.pending_by_kind, vec![(QueueTaskKind::Sampling, 1)]);
 }
 
+#[test]
+fn queue_stats_lists_distinct_pending_inputs_sorted() {
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    insert_pending(&manager, "input_b", vod_task(2, ResolveReason::Info.into()), 1);
+    insert_pending(&manager, "input_a", vod_task(1, ResolveReason::Info.into()), 1);
+    insert_pending(&manager, "input_a", vod_task(3, ResolveReason::Info.into()), 1);
+    manager.sampling_inputs.insert(Arc::from("input_sampling"), ());
+    let stats = manager.queue_stats();
+    assert_eq!(stats.pending_inputs, vec!["input_a".to_string(), "input_b".to_string(), "input_sampling".to_string()]);
+}
+
 #[tokio::test]
 async fn list_queue_keeps_insertion_order_for_equal_enqueue_times() {
     let manager = MetadataUpdateManager::new(CancellationToken::new());

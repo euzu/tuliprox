@@ -101,6 +101,7 @@ fn stats_dto(view: &QueueStatsView) -> MetadataQueueStatsDto {
     MetadataQueueStatsDto {
         pending_total: u64::try_from(view.pending_total).unwrap_or(u64::MAX),
         pending_by_kind: kind_counts(&view.pending_by_kind),
+        pending_inputs: view.pending_inputs.clone(),
         processed_total: view.processed_total,
         failed_total: view.failed_total,
         rate_per_minute: view.rate_per_minute,

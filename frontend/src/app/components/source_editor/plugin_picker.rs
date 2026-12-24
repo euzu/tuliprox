@@ -64,7 +64,7 @@ fn plugin_options(plugins: &[PluginSummaryDto], hook: &str, selected: Option<&st
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct PluginPickerProps {
-    /// `name` and `aria-label` of the select.
+    /// `name` of the select. The label is its accessible name.
     pub name: String,
     pub label: String,
     /// Field id the help dialog resolves the explanation from.
@@ -121,7 +121,7 @@ pub fn PluginPicker(props: &PluginPickerProps) -> Html {
         let on_select = props.on_select.clone();
         let error = selected.is_none().then(|| props.required_error.clone()).flatten();
         html! {
-            <Select name={props.name.clone()} multi_select={false} required={true} {options} {error}
+            <Select name={props.name.clone()} aria_label={Some(props.label.clone())} multi_select={false} required={true} {options} {error}
                 on_select={Callback::from(move |(_, selection): (String, DropDownSelection)| {
                     let id = match selection {
                         DropDownSelection::Single(id) => Some(id).filter(|id| !id.is_empty()),

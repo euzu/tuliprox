@@ -229,13 +229,27 @@ pub(crate) fn guide_programmes(
         if !host.guide.iter().any(|(name, ..)| name == target) {
             return Err("unavailable".to_string());
         }
+        // The exact channel id wins; without one, the first id in key order
+        // that differs only in ASCII case (as in the real host).
+        let mut keys: Vec<&str> = Vec::new();
+        for (name, channel, _) in &host.guide {
+            if name == target && !keys.contains(&channel.as_str()) {
+                keys.push(channel);
+            }
+        }
+        keys.sort_unstable();
         let mut found = Vec::new();
         for (position, id) in (0u32..).zip(channel_ids) {
+            let chosen = if keys.contains(&id.as_str()) {
+                Some(id.as_str())
+            } else {
+                keys.iter().copied().find(|key| key.eq_ignore_ascii_case(id))
+            };
             let mut rows: Vec<_> = host
                 .guide
                 .iter()
                 .filter(|(name, channel, row)| {
-                    name == target && channel.eq_ignore_ascii_case(id) && row.stop > from && row.start < to
+                    name == target && Some(channel.as_str()) == chosen && row.stop > from && row.start < to
                 })
                 .map(|(_, _, row)| crate::guide::GuideProgramme { channel: position, ..row.clone() })
                 .collect();

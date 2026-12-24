@@ -132,6 +132,7 @@ impl JobRejection {
                 "This source already has its share of the job queue waiting; retry this request later".to_string()
             }
             JobRejectReason::Closed => "The job queue is shutting down".to_string(),
+            JobRejectReason::Paused => "The job queue is paused; resume it to run this request".to_string(),
         }
     }
 

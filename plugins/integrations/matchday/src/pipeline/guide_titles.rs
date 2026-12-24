@@ -111,12 +111,12 @@ fn read_programmes(
     Ok(found)
 }
 
-/// A linear channel as one stream of `event`.
+/// A linear channel as one stream of `event`. A pinned one counts as a guide match too, so it keeps its place behind
+/// the streams that name the game.
 pub fn stream_of_event(
     keywords: &KeywordSet,
     stream: &InventoryStream,
     event: &Event,
-    method: MatchMethod,
     title: Option<&str>,
 ) -> MatchedStream {
     let keyword = keywords.match_stream(
@@ -139,7 +139,7 @@ pub fn stream_of_event(
         feed_team_id: None,
         keyword: keyword.map(|keyword| keyword.label),
         match_type: StreamMatchType::Event,
-        match_method: Some(method.as_str().to_string()),
+        match_method: Some(MatchMethod::Epg.as_str().to_string()),
         program_title: title.map(str::to_string),
     }
 }
@@ -233,7 +233,7 @@ pub fn match_titles(input: &TitleMatchInput<'_>, channels: &[LinearChannel<'_>])
                 continue;
             }
             debug!("`{target}`: `{}` shows event `{}` as `{}`", stream.name, event.id, programme.title);
-            streams.push(stream_of_event(&keyword_set, stream, &event, MatchMethod::Epg, Some(&programme.title)));
+            streams.push(stream_of_event(&keyword_set, stream, &event, Some(&programme.title)));
         }
     }
     streams

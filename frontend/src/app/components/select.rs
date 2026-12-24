@@ -39,6 +39,9 @@ pub struct SelectProps {
     pub error: Option<String>,
     #[prop_or_default]
     pub aria_describedby: Option<String>,
+    /// Accessible name. Without it the technical `name` is used.
+    #[prop_or_default]
+    pub aria_label: Option<String>,
     #[prop_or_default]
     pub readonly: bool,
     #[prop_or_default]
@@ -52,6 +55,7 @@ pub fn Select(props: &SelectProps) -> Html {
     let button_ref = use_node_ref();
     let field_ref = use_node_ref();
     let error_id = props.error.as_ref().map(|_| format!("{}-select-error", props.name));
+    let aria_label = props.aria_label.clone().unwrap_or_else(|| props.name.clone());
     let aria_describedby = match (&props.aria_describedby, &error_id) {
         (Some(description), Some(error)) => Some(format!("{description} {error}")),
         (Some(description), None) => Some(description.clone()),
@@ -91,7 +95,7 @@ pub fn Select(props: &SelectProps) -> Html {
             props.class.clone())}>
             <div class="tp__select-wrapper" ref={field_ref.clone()}
                 role={props.readonly.then_some("group")}
-                aria-label={props.readonly.then(|| props.name.clone())}
+                aria-label={props.readonly.then(|| aria_label.clone())}
                 aria-describedby={props.readonly.then(|| aria_describedby.clone()).flatten()}
                 onclick={(!props.readonly).then_some(handle_click_button)}>
                 <div class="tp__select__selected">
@@ -112,7 +116,7 @@ pub fn Select(props: &SelectProps) -> Html {
                      options={props.options.clone()}
                      name={props.name.clone()}
                      icon={icon}
-                     aria_label={props.name.clone()}
+                     aria_label={aria_label}
                      aria_required={props.required.then_some(true)}
                      aria_invalid={props.error.as_ref().map(|_| true)}
                      aria_describedby={aria_describedby}
@@ -150,6 +154,27 @@ mod tests {
         assert!(dropdown.contains("width={props.popup_width}"));
         assert!(dropdown.contains("placement={props.popup_placement}"));
         assert!(dropdown.contains("width_anchor_ref={props.width_anchor_ref.clone()}"));
+    }
+
+    #[test]
+    fn select_accessible_name_uses_aria_label_and_falls_back_to_name() {
+        let props = yew::props!(SelectProps {
+            name: "metadata_queue_input_filter",
+            options: Rc::new(Vec::new()),
+            on_select: Callback::noop(),
+        });
+        assert_eq!(props.aria_label, None);
+        let labelled = yew::props!(SelectProps {
+            name: "metadata_queue_input_filter",
+            aria_label: Some("Input".to_string()),
+            options: Rc::new(Vec::new()),
+            on_select: Callback::noop(),
+        });
+        assert_eq!(labelled.aria_label.as_deref(), Some("Input"));
+        let source = include_str!("select.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("props.aria_label.clone().unwrap_or_else(|| props.name.clone())"));
+        assert!(source.contains("aria-label={props.readonly.then(|| aria_label.clone())}"));
+        assert!(source.contains("aria_label={aria_label}"));
     }
 
     #[test]

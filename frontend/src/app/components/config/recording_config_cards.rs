@@ -449,7 +449,7 @@ pub fn RecordingConfigCards(props: &RecordingConfigCardsProps) -> Html {
                     })
                     .collect(),
                 );
-                html! { <><FieldLabel label={label} field_id={field_help_id(field.id)} /><Select name={field.id} options={options} on_select={Callback::from(move |(_, selection)| { if let DropDownSelection::Single(id) = selection { if let Some(container) = recording_container_from_id(&id) { state.dispatch(RecordingConfigFormAction::ContainerFormat(container)); } } })} /></> }
+                html! { <><FieldLabel label={label.clone()} field_id={field_help_id(field.id)} /><Select name={field.id} aria_label={Some(label.clone())} options={options} on_select={Callback::from(move |(_, selection)| { if let DropDownSelection::Single(id) = selection { if let Some(container) = recording_container_from_id(&id) { state.dispatch(RecordingConfigFormAction::ContainerFormat(container)); } } })} /></> }
             }
             "directory" | "timezone" | "filename_template" | "episode_pattern" => {
                 let state = direct_state.clone();

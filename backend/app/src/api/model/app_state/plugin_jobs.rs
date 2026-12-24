@@ -33,7 +33,7 @@ fn rejection(rejection: &JobRejection) -> PluginJobError {
     match rejection.reason {
         JobRejectReason::QueueFull => PluginJobError::QueueFull,
         JobRejectReason::SourceLimit => PluginJobError::SourceLimit,
-        JobRejectReason::Closed => PluginJobError::Unavailable,
+        JobRejectReason::Closed | JobRejectReason::Paused => PluginJobError::Unavailable,
     }
 }
 

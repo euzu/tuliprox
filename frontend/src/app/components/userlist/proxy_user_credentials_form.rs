@@ -175,6 +175,7 @@ fn render_player_feature_field(
                     <div>
                         <Select
                             name={name}
+                            aria_label={Some(label.clone())}
                             multi_select={false}
                             on_select={on_select}
                             options={options}
@@ -1059,7 +1060,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                html! {
                     <div class="tp__proxy-user-credentials-form__playlist-row">
                         <div class="tp__proxy-user-credentials-form__playlist-target">
-                                <Select name="target"
+                                <Select name="target" aria_label={Some(translate.t("LABEL.PLAYLIST"))}
                                 multi_select={false}
                                 required={true}
                                 error={field_errors.target.clone()}
@@ -1092,7 +1093,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 }
             }) }
             { config_field_child!(translate.t("LABEL.STATUS"), "PROXY_USER_CREDENTIALS.STATUS", {
-               html! { <Select name="status"
+               html! { <Select name="status" aria_label={Some(translate.t("LABEL.STATUS"))}
                     multi_select={false}
                     on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                         let status = selection_parse_first::<ProxyUserStatus>(&selections);
@@ -1226,7 +1227,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
             })}
             { config_field_child!(translate.t("LABEL.SERVER"), "PROXY_USER_CREDENTIALS.SERVER", {
                html! {
-                <Select name="server"
+                <Select name="server" aria_label={Some(translate.t("LABEL.SERVER"))}
                     multi_select={false}
                     on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                         let server = selection_first_owned(selections);
@@ -1237,7 +1238,7 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
             }})}
             { config_field_child!(translate.t("LABEL.PLAN"), "PROXY_USER_CREDENTIALS.PLAN", {
                html! {
-                <Select name="plan"
+                <Select name="plan" aria_label={Some(translate.t("LABEL.PLAN"))}
                     multi_select={false}
                     on_select={Callback::from(move |(_, selections): (String, DropDownSelection)| {
                         let plan = selection_first_owned(selections).filter(|value| !value.is_empty());

@@ -406,7 +406,7 @@ pub fn ProviderItemForm(props: &ProviderItemFormProps) -> Html {
                 { config_field_child!(translate.t(LABEL_PROVIDER_URL_SELECTION_POLICY), "PROVIDER_FORM.URL_SELECTION_POLICY", {
                     html! {
                         <Select
-                            name={"provider_url_selection_policy"}
+                            name={"provider_url_selection_policy"} aria_label={Some(translate.t(LABEL_PROVIDER_URL_SELECTION_POLICY))}
                             multi_select={false}
                             on_select={handle_provider_policy_select}
                             options={provider_url_selection_policy_options}
@@ -483,7 +483,7 @@ pub fn ProviderItemForm(props: &ProviderItemFormProps) -> Html {
                     { config_field_child!(translate.t(LABEL_DNS_PREFER), "PROVIDER_FORM.DNS.PREFER", {
                         html! {
                             <Select
-                                name={"provider_dns_prefer"}
+                                name={"provider_dns_prefer"} aria_label={Some(translate.t(LABEL_DNS_PREFER))}
                                 multi_select={false}
                                 on_select={handle_dns_prefer_select}
                                 options={dns_prefer_options}
@@ -493,7 +493,7 @@ pub fn ProviderItemForm(props: &ProviderItemFormProps) -> Html {
                     { config_field_child!(translate.t(LABEL_DNS_SCHEMES), "PROVIDER_FORM.DNS.SCHEMES", {
                         html! {
                             <Select
-                                name={"provider_dns_schemes"}
+                                name={"provider_dns_schemes"} aria_label={Some(translate.t(LABEL_DNS_SCHEMES))}
                                 multi_select={true}
                                 on_select={handle_dns_schemes_select}
                                 options={dns_scheme_options}
@@ -504,7 +504,7 @@ pub fn ProviderItemForm(props: &ProviderItemFormProps) -> Html {
                     { config_field_child!(translate.t(LABEL_DNS_ON_RESOLVE_ERROR), "PROVIDER_FORM.DNS.ON_RESOLVE_ERROR", {
                         html! {
                             <Select
-                                name={"provider_dns_on_resolve_error"}
+                                name={"provider_dns_on_resolve_error"} aria_label={Some(translate.t(LABEL_DNS_ON_RESOLVE_ERROR))}
                                 multi_select={false}
                                 on_select={handle_dns_on_resolve_error_select}
                                 options={dns_on_resolve_error_options}
@@ -514,7 +514,7 @@ pub fn ProviderItemForm(props: &ProviderItemFormProps) -> Html {
                     { config_field_child!(translate.t(LABEL_DNS_ON_CONNECT_ERROR), "PROVIDER_FORM.DNS.ON_CONNECT_ERROR", {
                         html! {
                             <Select
-                                name={"provider_dns_on_connect_error"}
+                                name={"provider_dns_on_connect_error"} aria_label={Some(translate.t(LABEL_DNS_ON_CONNECT_ERROR))}
                                 multi_select={false}
                                 on_select={handle_dns_on_connect_error_select}
                                 options={dns_on_connect_error_options}

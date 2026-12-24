@@ -195,11 +195,11 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
             <Card class="tp__config-view__card">
                 { edit_field_text!(form_state, translate.t(LABEL_NAME), name, NamedEpgSourceFormAction::Name) }
                 { config_field_child!(translate.t(LABEL_TYPE), "NAMED_EPG_SOURCE.TYPE", {
-                    html! { <Select name="epg_source_type" multi_select={false} on_select={on_type} options={types} /> }
+                    html! { <Select name="epg_source_type" aria_label={Some(translate.t(LABEL_TYPE))} multi_select={false} on_select={on_type} options={types} /> }
                 })}
                 if !is_ics {
                     { config_field_child!(translate.t(LABEL_ACCOUNT), "NAMED_EPG_SOURCE.INPUT", {
-                        html! { <Select name="epg_source_input" multi_select={false} on_select={on_account} options={accounts} /> }
+                        html! { <Select name="epg_source_input" aria_label={Some(translate.t(LABEL_ACCOUNT))} multi_select={false} on_select={on_account} options={accounts} /> }
                     })}
                 }
                 if account.is_none() {

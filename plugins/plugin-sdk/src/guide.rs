@@ -34,4 +34,18 @@ mod tests {
         assert_eq!(rows, [(0, "First"), (1, "Second")]);
         assert_eq!(programmes("Other", &["one"], 0, 300).map(|rows| rows.len()), Err("unavailable".to_string()));
     }
+
+    #[test]
+    fn programmes_prefer_the_exact_channel_id_and_otherwise_the_first_case_variant_in_key_order() {
+        mock::reset();
+        mock::add_guide_programme("TV", "cnn.us", 100, 200, "Exact");
+        mock::add_guide_programme("TV", "CNN.us", 100, 200, "Upper");
+        let exact = programmes("TV", &["cnn.us"], 0, 300).expect("guide");
+        let exact_rows: Vec<&str> = exact.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(exact_rows, ["Exact"]);
+
+        let folded = programmes("TV", &["CNN.US"], 0, 300).expect("guide");
+        let folded_rows: Vec<&str> = folded.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(folded_rows, ["Upper"]);
+    }
 }

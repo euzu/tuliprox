@@ -608,7 +608,7 @@ pub fn TargetSortEditor(props: &TargetSortEditorProps) -> Html {
                                     { config_field_child!(translate.t("LABEL.SORT_TARGET"), "TARGET_FORM.SORT_RULE_TARGET", "TARGET_FORM.SORT_RULE_TARGET", {
                                         html! {
                                             <Select
-                                                name={"sort_target"}
+                                                name={"sort_target"} aria_label={Some(translate.t("LABEL.SORT_TARGET"))}
                                                 multi_select={false}
                                                 options={target_options}
                                                 on_select={on_target_select}
@@ -618,7 +618,7 @@ pub fn TargetSortEditor(props: &TargetSortEditorProps) -> Html {
                                     { config_field_child!(translate.t("LABEL.FIELD"), "TARGET_FORM.SORT_RULE_FIELD", "TARGET_FORM.SORT_RULE_FIELD", {
                                         html! {
                                             <Select
-                                                name={"sort_field"}
+                                                name={"sort_field"} aria_label={Some(translate.t("LABEL.FIELD"))}
                                                 multi_select={false}
                                                 options={field_options}
                                                 on_select={on_field_select}
@@ -629,7 +629,7 @@ pub fn TargetSortEditor(props: &TargetSortEditorProps) -> Html {
                                     { config_field_child!(translate.t("LABEL.ORDER"), "TARGET_FORM.SORT_RULE_ORDER", "TARGET_FORM.SORT_RULE_ORDER", {
                                         html! {
                                             <Select
-                                                name={"sort_order"}
+                                                name={"sort_order"} aria_label={Some(translate.t("LABEL.ORDER"))}
                                                 multi_select={false}
                                                 options={order_options}
                                                 on_select={on_order_select}

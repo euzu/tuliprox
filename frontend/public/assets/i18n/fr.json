@@ -4349,6 +4349,11 @@
       "WAIT": "Attente",
       "RUN": "Exécution",
       "LOAD_FAILED": "La file des tâches n'a pas pu être chargée.",
+      "PAUSE": "Mettre en pause",
+      "RESUME": "Reprendre",
+      "PAUSED": "En pause",
+      "PAUSE_DONE": "File en pause. Les tâches en cours se terminent, celles en attente restent.",
+      "RESUME_DONE": "File reprise.",
       "CANCEL_RUNNING_CONFIRM": "Arrêter la tâche en cours « {summary} » ?",
       "CANCEL_REQUESTED": "Arrêt demandé. La tâche va s'arrêter sous peu.",
       "CANCELLED": "Tâche annulée.",
@@ -4415,6 +4420,7 @@
     },
     "REJECTED": {
       "QUEUE_FULL": "File pleine ({queued}/{queue_size}).",
+      "PAUSED": "La file de tâches est en pause. Reprenez-la sur la page Tâches pour lancer ceci.",
       "SOURCE_LIMIT": "Cette source a déjà atteint son maximum de tâches en attente ({queued}/{queue_size} en file).",
       "CLOSED": "La file des tâches est en cours d'arrêt.",
       "RETRY_IN": "Réessayez dans ~{secs} s."

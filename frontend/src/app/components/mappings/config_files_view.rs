@@ -1008,10 +1008,10 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                 </div>
                 <div class="tp__mappings__test-controls">
                     { config_field_child!(translate.t("LABEL.MAPPINGS_TEST_MAPPING"), "MAPPING_TEST.MAPPING_ID", "EXPLANATION.MAPPINGS_TEST.MAPPING", {
-                        html! { <Select name="mapping_test_mapping" options={test_mapping_options.clone()} on_select={on_test_mapping_select.clone()}/> }
+                        html! { <Select name="mapping_test_mapping" aria_label={Some(translate.t("LABEL.MAPPINGS_TEST_MAPPING"))} options={test_mapping_options.clone()} on_select={on_test_mapping_select.clone()}/> }
                     }) }
                     { config_field_child!(translate.t("LABEL.MAPPINGS_TEST_INPUT"), "MAPPING_TEST.INPUT_NAME", "EXPLANATION.MAPPINGS_TEST.INPUT", {
-                        html! { <Select name="mapping_test_input" options={test_input_options.clone()} on_select={on_test_input_select.clone()}/> }
+                        html! { <Select name="mapping_test_input" aria_label={Some(translate.t("LABEL.MAPPINGS_TEST_INPUT"))} options={test_input_options.clone()} on_select={on_test_input_select.clone()}/> }
                     }) }
                     <Input name="mapping_test_search" field_id={Some("MAPPING_TEST.SEARCH".to_string())}
                         label={Some(translate.t("LABEL.MAPPINGS_TEST_SEARCH"))}

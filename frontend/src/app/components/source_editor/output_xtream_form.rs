@@ -489,7 +489,7 @@ pub fn XtreamTargetOutputView(props: &XtreamTargetOutputViewProps) -> Html {
                                 let selection_form = trakt_form.clone();
                                 html! {
                                     <Select
-                                        name={"trakt_catalog_selection"}
+                                        name={"trakt_catalog_selection"} aria_label={Some(translate.t(LABEL_TRAKT_CATALOG_SELECTION))}
                                         multi_select={false}
                                         on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                             if let Some(selection) = selection_parse_first::<TraktCatalogSelection>(&selections) {

@@ -1,6 +1,6 @@
 //! Typed client of the background job queue routes (`/api/v1/jobs`).
 //!
-//! Reads need the lane's read permission, cancel, promote, retry and clearing the
+//! Reads need the lane's read permission, cancel, promote, retry, pausing and clearing the
 //! history its write permission; see `shared::model::job_lane_read_permission`. Errors keep the
 //! usual mapping: `Error::NotFound` for an unknown job, `Error::Conflict` for a
 //! job that already finished (cancel) or no longer waits (promote).
@@ -69,6 +69,15 @@ impl JobService {
         request_post::<_, serde_json::Value>(&Self::url(&[lane, id, "retry"]), (), None, Some(Encoding::Json))
             .await?
             .map(|accepted| accepted.get("merged").and_then(serde_json::Value::as_bool).unwrap_or(false))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Pauses a lane, or starts its waiting jobs again.
+    pub async fn set_paused(lane: &str, paused: bool) -> Result<(), Error> {
+        let action = if paused { "pause" } else { "resume" };
+        request_post::<_, serde_json::Value>(&Self::url(&[lane, action]), (), None, Some(Encoding::Json))
+            .await?
+            .map(drop)
             .ok_or(Error::NotFound)
     }
 
