@@ -40,6 +40,9 @@ pub struct SearchProps {
     pub on_fields_change: Option<Callback<Option<Rc<Vec<String>>>>>,
     #[prop_or(3)]
     pub min_length: usize,
+    /// Offers the regular expression mode; off where the server only matches plain text.
+    #[prop_or(true)]
+    pub regex: bool,
     /// Text put into the field, with the regular expression mode off, whenever this prop changes (for
     /// example by a deep link). Typing is not affected by it.
     #[prop_or_default]
@@ -204,6 +207,7 @@ pub fn Search(props: &SearchProps) -> Html {
                     aria-invalid={(*invalid_search || matches!(*regex_active, RegexState::Invalid)).to_string()}
                     onkeydown={handle_key_down}
                     />
+                if props.regex {
                 <IconButton class={match *regex_active {
                     RegexState::Active => "option-active",
                     RegexState::Invalid => "option-invalid",
@@ -212,6 +216,7 @@ pub fn Search(props: &SearchProps) -> Html {
                  hint={translate.t("LABEL.REGEXP")}
                  aria_label={translate.t("LABEL.REGEXP")}
                  onclick={handle_regex_click} />
+                }
                 {
                   html_if!(
                     props.options.is_some(),

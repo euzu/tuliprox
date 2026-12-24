@@ -74,13 +74,8 @@ impl WebHomeService {
         request_get(&url, None, None).await.inspect_err(|err| error!("{err}"))
     }
 
-    pub async fn newest_movies(&self, limit: usize) -> Result<Option<Vec<CatalogTitleDto>>, Error> {
-        let url = newest_path(&self.base_href, TitleKind::Movies, limit);
-        request_get(&url, None, None).await.inspect_err(|err| error!("{err}"))
-    }
-
-    pub async fn newest_series(&self, limit: usize) -> Result<Option<Vec<CatalogTitleDto>>, Error> {
-        let url = newest_path(&self.base_href, TitleKind::Series, limit);
+    pub async fn newest(&self, kind: TitleKind, limit: usize) -> Result<Option<Vec<CatalogTitleDto>>, Error> {
+        let url = newest_path(&self.base_href, kind, limit);
         request_get(&url, None, None).await.inspect_err(|err| error!("{err}"))
     }
 

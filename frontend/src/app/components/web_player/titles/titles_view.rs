@@ -488,6 +488,7 @@ fn TitlesMainBody(props: &TitlesMainBodyProps) -> Html {
                     <Search
                         key={format!("search-{:?}", props.kind)}
                         min_length={1}
+                        regex={false}
                         onsearch={Some(props.on_search.clone())}
                     />
                 </div>

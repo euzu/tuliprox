@@ -46,13 +46,17 @@ pub fn ApiUserView() -> Html {
     let home_open_series = use_state(|| None::<u32>);
 
     {
-        let (music_available, player_available) = (music_available.clone(), player_available.clone());
+        let (music_available, player_available, active_tab) =
+            (music_available.clone(), player_available.clone(), active_tab.setter());
         let music = Rc::clone(&services.music);
         use_effect_with((), move |()| {
             spawn_local(async move {
                 if let Ok(Some(capabilities)) = music.get_capabilities().await {
                     music_available.set(capabilities.music);
-                    player_available.set(capabilities.web_player);
+                    if capabilities.web_player {
+                        active_tab.set(TAB_HOME.to_string());
+                        player_available.set(true);
+                    }
                 }
             });
         });
@@ -91,7 +95,7 @@ pub fn ApiUserView() -> Html {
         })
     };
 
-    let mut tabs = vec![tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> })];
+    let mut tabs = Vec::new();
     if *player_available {
         // Hidden tabs stay mounted; leaving one of these has to end the stream.
         let while_open = |id: &str, page: Html| if *active_tab == id { page } else { Html::default() };
@@ -113,6 +117,7 @@ pub fn ApiUserView() -> Html {
         tabs.push(tab(TAB_MOVIES, translate.t("LABEL.WEB_PLAYER_MOVIES"), "Movie", movies));
         tabs.push(tab(TAB_SERIES, translate.t("LABEL.SERIES"), "Series", series));
     }
+    tabs.push(tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> }));
     if *music_available {
         tabs.push(tab(TAB_MUSIC, translate.t("LABEL.MUSIC"), "Music", html! { <MusicTab /> }));
     }

@@ -41,24 +41,43 @@ pub enum RowStatus {
     Hidden,
 }
 
-/// One loaded shelf: its status and the cards it holds.
+/// One shelf: its heading, its status and the cards it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShelfRow {
+    pub title_key: &'static str,
     pub status: RowStatus,
     pub items: Rc<Vec<Rc<HomeCardEntry>>>,
 }
 
-impl Default for ShelfRow {
-    fn default() -> Self { Self { status: RowStatus::Loading, items: Rc::new(Vec::new()) } }
+impl ShelfRow {
+    pub fn loaded(title_key: &'static str, items: Rc<Vec<Rc<HomeCardEntry>>>) -> Self {
+        Self { title_key, status: RowStatus::Loaded(items.len()), items }
+    }
+
+    pub fn empty(kind: HomeRowKind, status: RowStatus) -> Self {
+        Self { title_key: kind.title_key(), status, items: Rc::default() }
+    }
 }
 
 /// The four home shelves, each loaded on its own.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HomePageState {
     pub continue_watching: ShelfRow,
     pub favourites: ShelfRow,
     pub newest_movies: ShelfRow,
     pub newest_series: ShelfRow,
+}
+
+impl Default for HomePageState {
+    fn default() -> Self {
+        let loading = |kind| ShelfRow::empty(kind, RowStatus::Loading);
+        Self {
+            continue_watching: loading(HomeRowKind::ContinueWatching),
+            favourites: loading(HomeRowKind::Favourites),
+            newest_movies: loading(HomeRowKind::NewestMovies),
+            newest_series: loading(HomeRowKind::NewestSeries),
+        }
+    }
 }
 
 impl HomePageState {
@@ -105,18 +124,14 @@ pub fn is_forbidden_error(error: &Error) -> bool { matches!(error, Error::Forbid
 
 /// What activating a home card does.
 /// The new state of one row. The rows load at the same time, so each change applies to the newest page state.
-pub struct RowUpdate {
-    pub kind: HomeRowKind,
-    pub status: RowStatus,
-    pub items: Rc<Vec<Rc<HomeCardEntry>>>,
-}
+pub struct RowUpdate(pub HomeRowKind, pub ShelfRow);
 
 impl Reducible for HomePageState {
     type Action = RowUpdate;
 
-    fn reduce(self: Rc<Self>, update: RowUpdate) -> Rc<Self> {
+    fn reduce(self: Rc<Self>, RowUpdate(kind, row): RowUpdate) -> Rc<Self> {
         let mut next = (*self).clone();
-        *next.row_mut(update.kind) = ShelfRow { status: update.status, items: update.items };
+        *next.row_mut(kind) = row;
         Rc::new(next)
     }
 }
@@ -366,7 +381,7 @@ mod tests {
     use super::{
         action_for_catalog, action_for_continue, action_for_favourite, action_for_search_channel, active_search_query,
         continue_entry, favourite_entry, is_forbidden_error, progress_percent, search_has_results, search_result_cards,
-        search_sections, HomeAction, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate,
+        search_sections, HomeAction, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate, ShelfRow,
     };
     use crate::{error::Error, services::TitleKind};
     use shared::model::{
@@ -378,10 +393,9 @@ mod tests {
 
     #[test]
     fn rows_that_load_at_the_same_time_keep_each_other() {
-        let update = |kind| RowUpdate { kind, status: RowStatus::Loaded(0), items: Rc::default() };
         let page = HomeRowKind::ORDER.into_iter().fold(Rc::new(HomePageState::default()), |page, kind| {
             assert!(!page.shows_empty_state());
-            page.reduce(update(kind))
+            page.reduce(RowUpdate(kind, ShelfRow::loaded(kind.title_key(), Rc::default())))
         });
         assert!(page.shows_empty_state());
     }

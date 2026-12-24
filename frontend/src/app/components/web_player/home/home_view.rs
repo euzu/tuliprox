@@ -6,7 +6,7 @@ use super::{
     model::{
         active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error, search_has_results,
         search_result_cards, search_sections, HomeAction, HomeCardEntry, HomePageState, HomeRowKind, HomeSearchState,
-        RowStatus, RowUpdate, SearchResultCards, SearchSectionKind,
+        RowStatus, RowUpdate, SearchResultCards, SearchSectionKind, ShelfRow,
     },
     row::HomeRow,
 };
@@ -14,7 +14,7 @@ use crate::{
     app::components::{LoadingIndicator, NoContent, Search},
     error::Error,
     i18n::{use_active_locale, use_translation, YewI18n},
-    services::{TitleKind, WebHomeService, HOME_ROW_LIMIT, HOME_SEARCH_LIMIT},
+    services::{TitleKind, WebCatalogService, WebHomeService, HOME_ROW_LIMIT, HOME_SEARCH_LIMIT},
 };
 use shared::model::{CatalogTitleDto, ContinueWatchingItemDto, PlayerFavouritesPageDto, SearchRequest};
 use std::{cell::RefCell, rc::Rc};
@@ -114,7 +114,7 @@ fn render_rows_content(v: RowsRender) -> Html {
                 html! {
                     <HomeRow
                         key={kind.title_key()}
-                        heading={v.translate.t(kind.title_key())}
+                        heading={v.translate.t(row.title_key)}
                         status={row.status}
                         items={Rc::clone(&row.items)}
                         is_rtl={v.is_rtl}
@@ -128,23 +128,34 @@ fn render_rows_content(v: RowsRender) -> Html {
     }
 }
 
-type RowItems = Rc<Vec<Rc<HomeCardEntry>>>;
+/// Newest titles, or the first ones of the playlist when the source tells no dates.
+async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<ShelfRow, Error> {
+    let (dated, plain) = match kind {
+        TitleKind::Movies => (HomeRowKind::NewestMovies.title_key(), "LABEL.WEB_PLAYER_MOVIES"),
+        TitleKind::Series => (HomeRowKind::NewestSeries.title_key(), "LABEL.SERIES"),
+    };
+    let newest = service.newest(kind, HOME_ROW_LIMIT).await?.unwrap_or_default();
+    if !newest.is_empty() {
+        return Ok(ShelfRow::loaded(dated, catalog_entries(kind, &newest)));
+    }
+    let page = WebCatalogService::new().get_titles_page(kind, None, None, 0, HOME_ROW_LIMIT).await?;
+    Ok(ShelfRow::loaded(plain, page.map(|page| catalog_entries(kind, &page.items)).unwrap_or_default()))
+}
 
-/// Items of one row; `Ok(None)` when the user may not see it.
-async fn fetch_row(service: &WebHomeService, kind: HomeRowKind) -> Result<Option<RowItems>, Error> {
-    Ok(match kind {
+async fn fetch_row(service: &WebHomeService, kind: HomeRowKind) -> Result<ShelfRow, Error> {
+    let items = match kind {
         HomeRowKind::ContinueWatching => match service.continue_watching(HOME_ROW_LIMIT).await {
-            Err(err) if is_forbidden_error(&err) => None,
-            items => Some(continue_entries(&items?.unwrap_or_default())),
+            Err(err) if is_forbidden_error(&err) => return Ok(ShelfRow::empty(kind, RowStatus::Hidden)),
+            items => continue_entries(&items?.unwrap_or_default()),
         },
-        HomeRowKind::Favourites => service.favourites(None, 0, HOME_ROW_LIMIT).await?.as_ref().map(favourite_entries),
-        HomeRowKind::NewestMovies => {
-            Some(catalog_entries(TitleKind::Movies, &service.newest_movies(HOME_ROW_LIMIT).await?.unwrap_or_default()))
+        HomeRowKind::Favourites => {
+            let page = service.favourites(None, 0, HOME_ROW_LIMIT).await?;
+            page.as_ref().map(favourite_entries).unwrap_or_default()
         }
-        HomeRowKind::NewestSeries => {
-            Some(catalog_entries(TitleKind::Series, &service.newest_series(HOME_ROW_LIMIT).await?.unwrap_or_default()))
-        }
-    })
+        HomeRowKind::NewestMovies => return fetch_titles(service, TitleKind::Movies).await,
+        HomeRowKind::NewestSeries => return fetch_titles(service, TitleKind::Series).await,
+    };
+    Ok(ShelfRow::loaded(kind.title_key(), items))
 }
 
 #[hook]
@@ -241,14 +252,10 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
         let (service, page) = (Rc::clone(&service), page.dispatcher());
         use_callback((), move |kind: HomeRowKind, ()| {
             let (service, page) = (Rc::clone(&service), page.clone());
-            page.dispatch(RowUpdate { kind, status: RowStatus::Loading, items: Rc::default() });
+            page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
-                let (status, items) = match fetch_row(&service, kind).await {
-                    Ok(Some(items)) => (RowStatus::Loaded(items.len()), items),
-                    Ok(None) => (RowStatus::Hidden, Rc::default()),
-                    Err(_) => (RowStatus::Failed, Rc::default()),
-                };
-                page.dispatch(RowUpdate { kind, status, items });
+                let row = fetch_row(&service, kind).await;
+                page.dispatch(RowUpdate(kind, row.unwrap_or_else(|_| ShelfRow::empty(kind, RowStatus::Failed))));
             });
         })
     };
@@ -306,7 +313,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             <div class="tp__web-player-page__catalog" hidden={playing.is_some()}>
                 <div class="tp__web-player-home">
                     <div class="tp__web-player-home__search">
-                        <Search min_length={1} onsearch={Some(on_search.clone())} />
+                        <Search min_length={1} regex={false} onsearch={Some(on_search.clone())} />
                     </div>
                     <div class="tp__web-player-home__scroll">
                         { content }
