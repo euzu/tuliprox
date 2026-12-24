@@ -473,6 +473,109 @@ async fn favourite_copy_receives_the_locked_representative_chno() {
     );
 }
 
+#[tokio::test]
+async fn kept_representative_keeps_its_locked_epg_and_name_but_not_its_number() {
+    let target = target_with_options(r#"{"failover_groups":{"enabled":true,"keep_members":true}}"#);
+    let representative = live_with_chno("solis", "1", "ZDF HD", 11);
+    let representative_uuid = representative.header.uuid;
+    let playlist = vec![group("News", vec![representative, live_with_chno("korath", "7", "ZDF FHD", 12)])];
+
+    let mut locked = HashMap::new();
+    locked.insert(
+        representative_uuid,
+        Arc::new(ItemOverride {
+            chno: FieldDelta::Set(77),
+            epg_channel_id: FieldDelta::Set("fixed.zdf".to_string()),
+            name: FieldDelta::Set("Locked ZDF".to_string()),
+            ..Default::default()
+        }),
+    );
+
+    let (finalized, pending) = run_finalize_until_persist_with_locked(&target, playlist, locked).await;
+    assert_eq!(pending.len(), 1);
+    let group_uuid = pending[0].group_uuid;
+    let channels: Vec<_> = finalized.iter().flat_map(|group| &group.channels).collect();
+    let group_channel = channels.iter().find(|channel| channel.header.uuid == group_uuid).expect("group channel");
+    assert_eq!(group_channel.header.chno, 77);
+    assert_eq!(group_channel.header.epg_channel_id.as_deref(), Some("fixed.zdf"));
+    assert_eq!(group_channel.header.name.as_ref(), "Locked ZDF");
+
+    let visible_representative = channels
+        .iter()
+        .find(|channel| channel.header.input_name.as_ref() == "solis" && channel.header.uuid != group_uuid)
+        .expect("visible representative");
+    assert_eq!(visible_representative.header.epg_channel_id.as_deref(), Some("fixed.zdf"));
+    assert_eq!(visible_representative.header.name.as_ref(), "Locked ZDF");
+    assert_eq!(visible_representative.header.chno, 1);
+
+    let visible_member =
+        channels.iter().find(|channel| channel.header.input_name.as_ref() == "korath").expect("visible member");
+    assert_eq!(visible_member.header.chno, 12);
+    assert_eq!(visible_member.header.epg_channel_id.as_deref(), None);
+}
+
+#[tokio::test]
+async fn kept_member_number_colliding_with_the_group_number_is_reassigned() {
+    let target = target_with_options(r#"{"failover_groups":{"enabled":true,"keep_members":true}}"#);
+    let representative = live_with_chno("solis", "1", "ZDF HD", 11);
+    let member = live_with_chno("korath", "7", "ZDF FHD", 12);
+    let third = live_with_chno("veyra", "3", "ZDF", 13);
+    let (representative_uuid, member_uuid, third_uuid) =
+        (representative.header.uuid, member.header.uuid, third.header.uuid);
+    let playlist = vec![group("News", vec![representative, member, third])];
+
+    let mut locked = HashMap::new();
+    locked.insert(
+        representative_uuid,
+        Arc::new(ItemOverride {
+            chno: FieldDelta::Set(77),
+            name: FieldDelta::Set("Group ZDF".to_string()),
+            ..Default::default()
+        }),
+    );
+    locked.insert(
+        member_uuid,
+        Arc::new(ItemOverride {
+            chno: FieldDelta::Set(77),
+            name: FieldDelta::Set("Member ZDF".to_string()),
+            ..Default::default()
+        }),
+    );
+    locked.insert(
+        third_uuid,
+        Arc::new(ItemOverride {
+            chno: FieldDelta::Set(55),
+            name: FieldDelta::Set("Third ZDF".to_string()),
+            ..Default::default()
+        }),
+    );
+
+    let (finalized, pending) = run_finalize_until_persist_with_locked(&target, playlist, locked).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].members.len(), 3);
+    let group_uuid = pending[0].group_uuid;
+    let channels: Vec<_> = finalized.iter().flat_map(|group| &group.channels).collect();
+    let group_channel = channels.iter().find(|channel| channel.header.uuid == group_uuid).expect("group channel");
+    assert_eq!(group_channel.header.chno, 77);
+    assert_eq!(group_channel.header.name.as_ref(), "Group ZDF");
+
+    let visible_representative = channels
+        .iter()
+        .find(|channel| channel.header.input_name.as_ref() == "solis" && channel.header.uuid != group_uuid)
+        .expect("visible representative");
+    assert_eq!(visible_representative.header.chno, 1);
+
+    let visible_member =
+        channels.iter().find(|channel| channel.header.input_name.as_ref() == "korath").expect("visible member");
+    assert_eq!(visible_member.header.name.as_ref(), "Member ZDF");
+    assert_eq!(visible_member.header.chno, 2);
+
+    let visible_third =
+        channels.iter().find(|channel| channel.header.input_name.as_ref() == "veyra").expect("visible third member");
+    assert_eq!(visible_third.header.name.as_ref(), "Third ZDF");
+    assert_eq!(visible_third.header.chno, 55);
+}
+
 #[test]
 fn duplicate_chno_warning_ignores_group_copies() {
     use crate::processor::playlist::target::check_duplicate_manual_chno;

@@ -75,7 +75,8 @@ use shared::{
         archive_info, create_stream_channel_with_type,
         xtream_const::{RECORDINGS_VOD_CATEGORY_ID, RECORDING_VOD_ID_BASE},
         ClusterFlags, ConnectFailureReason, PlaylistEntry, PlaylistItemType, ProxyType, ShortEpgResultDto,
-        StreamProperties, TargetType, UserConnectionPermission, VirtualId, XtreamCluster, XtreamPlaylistItem,
+        StreamProperties, TargetType, UiPlaylistItem, UserConnectionPermission, VirtualId, XtreamCluster,
+        XtreamPlaylistItem,
     },
     utils::{
         deserialize_as_string, extract_extension_from_url, generate_provider_playlist_uuid, sanitize_sensitive_info,
@@ -1278,21 +1279,26 @@ fn resolve_m3u_xtream_timeshift(
 }
 
 // Advertise M3U archives only when the timeshift bridge supports their template.
-fn single_item_supports_archive(app_state: &Arc<AppState>, pli: &XtreamPlaylistItem) -> bool {
-    let Some(StreamProperties::Live(live)) = pli.additional_properties.as_ref() else {
+pub(crate) fn props_support_archive(
+    app_state: &Arc<AppState>,
+    input_name: &Arc<str>,
+    url: &str,
+    props: Option<&StreamProperties>,
+) -> bool {
+    let Some(StreamProperties::Live(live)) = props else {
         return false;
     };
     if live.tv_archive.unwrap_or(0) <= 0 && live.catchup.is_none() {
         return false;
     }
-    let Some(input) = app_state.app_config.get_input_by_name(&pli.input_name) else {
+    let Some(input) = app_state.app_config.get_input_by_name(input_name) else {
         return false;
     };
     if input.input_type.is_m3u() {
         let Some(catchup) = live.catchup.as_ref() else {
             return false;
         };
-        match input.resolve_url(&pli.url) {
+        match input.resolve_url(url) {
             Ok(resolved) => is_xtream_m3u_catchup_supported(resolved.as_ref(), catchup),
             Err(_) => false,
         }
@@ -1301,27 +1307,30 @@ fn single_item_supports_archive(app_state: &Arc<AppState>, pli: &XtreamPlaylistI
     }
 }
 
+fn single_item_supports_archive(app_state: &Arc<AppState>, pli: &XtreamPlaylistItem) -> bool {
+    props_support_archive(app_state, &pli.input_name, &pli.url, pli.additional_properties.as_ref())
+}
+
 fn member_supports_archive(app_state: &Arc<AppState>, member: &GroupMember) -> bool {
-    let Some(StreamProperties::Live(live)) = member.additional_properties.as_ref() else {
-        return false;
-    };
-    if live.tv_archive.unwrap_or(0) <= 0 && live.catchup.is_none() {
-        return false;
+    props_support_archive(app_state, &member.input_name, &member.url, member.additional_properties.as_ref())
+}
+
+pub(crate) fn clear_explorer_catchup(item: &mut UiPlaylistItem) {
+    if let Some(meta) = item.explorer_meta.as_mut() {
+        meta.has_catchup = false;
+        meta.catchup_days = None;
     }
-    let Some(input) = app_state.app_config.get_input_by_name(&member.input_name) else {
-        return false;
-    };
-    if input.input_type.is_m3u() {
-        let Some(catchup) = live.catchup.as_ref() else {
-            return false;
-        };
-        match input.resolve_url(&member.url) {
-            Ok(resolved) => is_xtream_m3u_catchup_supported(resolved.as_ref(), catchup),
-            Err(_) => false,
-        }
-    } else {
-        true
+}
+
+/// Explorer row of the Xtream target listing. Catch-up shows only when the Xtream output
+/// can serve the archive, like in the catch-up table.
+pub(crate) fn target_explorer_item(app_state: &Arc<AppState>, item: XtreamPlaylistItem) -> UiPlaylistItem {
+    let supported = single_item_supports_archive(app_state, &item);
+    let mut ui_item = UiPlaylistItem::from_xtream(item, true);
+    if !supported {
+        clear_explorer_catchup(&mut ui_item);
     }
+    ui_item
 }
 
 /// Archive window, in days, that the catch-up table advertises for a channel

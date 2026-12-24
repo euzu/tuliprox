@@ -207,6 +207,7 @@ pub struct FailoverGroupsConfig {
     pub epg_conflict: EpgConflictMode,
     pub name_strip_quality: bool,
     /// Members stay in their own playlist group beside the group channel.
+    #[serde(skip_serializing_if = "crate::defaults::is_false")]
     pub keep_members: bool,
     pub policy: FailoverGroupPolicy,
     #[serde(default = "default_true")]
@@ -521,5 +522,24 @@ mod tests {
     fn target_serializes_only_overrides() {
         let target = FailoverGroupsTargetConfig { enabled: true, failover: Some(false), ..Default::default() };
         assert_eq!(serde_json::to_string(&target).expect("serializes"), r#"{"enabled":true,"failover":false}"#);
+    }
+
+    #[test]
+    fn keep_members_default_is_not_serialized_but_an_explicit_target_false_stays() {
+        let global_json = serde_json::to_string(&FailoverGroupsConfig::default()).expect("serializes");
+        assert!(!global_json.contains("keep_members"), "{global_json}");
+        let enabled = FailoverGroupsConfig { keep_members: true, ..FailoverGroupsConfig::default() };
+        assert!(serde_json::to_string(&enabled).expect("serializes").contains(r#""keep_members":true"#));
+
+        let unset = FailoverGroupsTargetConfig { enabled: true, ..FailoverGroupsTargetConfig::default() };
+        assert_eq!(serde_json::to_string(&unset).expect("serializes"), r#"{"enabled":true}"#);
+        let explicit_false =
+            FailoverGroupsTargetConfig { enabled: true, keep_members: Some(false), ..Default::default() };
+        assert_eq!(
+            serde_json::to_string(&explicit_false).expect("serializes"),
+            r#"{"enabled":true,"keep_members":false}"#
+        );
+        assert!(!enabled.for_target(&explicit_false).keep_members);
+        assert!(enabled.for_target(&unset).keep_members);
     }
 }

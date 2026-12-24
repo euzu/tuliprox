@@ -1153,6 +1153,38 @@ async fn m3u_timeshift_supports_archive_accepts_mapped_explicit_and_unmapped_ite
     }
 }
 
+#[tokio::test]
+async fn target_explorer_hides_catchup_the_xtream_output_cannot_serve() {
+    let dir = tempdir().expect("temp dir");
+    let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+    let app_state = create_test_app_state(config);
+    let (input, _, _) = setup_flussonic_archive_timeshift_fixture();
+    let target = Arc::new(short_epg_target());
+    let sources = SourcesConfig {
+        inputs: vec![Arc::new(input)],
+        sources: vec![crate::model::ConfigSource { inputs: vec!["m3u-flussonic".intern()], targets: vec![target] }],
+        ..SourcesConfig::default()
+    };
+    app_state.app_config.sources.store(Arc::new(sources));
+
+    let supported = bounded_flussonic_timeshift_item(
+        "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+        Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
+        Some(1800),
+    );
+    let shown = super::target_explorer_item(&app_state, supported);
+    assert_eq!(shown.explorer_meta.as_ref().map(|meta| (meta.has_catchup, meta.catchup_days)), Some((true, Some(7))));
+
+    let unsupported = bounded_flussonic_timeshift_item(
+        "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+        Some("https://b.example.com/media/Channel_A/${timestamp}.m3u8?sig=%2B%2F%3D"),
+        Some(1800),
+    );
+    assert!(!super::single_item_supports_archive(&app_state, &unsupported));
+    let shown = super::target_explorer_item(&app_state, unsupported);
+    assert_eq!(shown.explorer_meta.as_ref().map(|meta| (meta.has_catchup, meta.catchup_days)), Some((false, None)));
+}
+
 const M3U_TIMESHIFT_START: i64 = 1_704_067_200;
 const M3U_TIMESHIFT_DURATION: u32 = 1800;
 const M3U_TIMESHIFT_QUERY: &str = "sig=%2B%2F%3D";
