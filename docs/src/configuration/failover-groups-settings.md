@@ -216,7 +216,12 @@ Leaves the channels of a group ("members") in their own playlist group, beside t
 - The channel is then listed more than once: once as the group and once per member.
 - A visible member is an ordinary channel with an id of its own. It plays exactly this source and does not switch to
   another member. Only the group channel does.
-- A member that is the first of its group gets a new channel number, because its number goes to the group channel.
+- Channel numbers: an automatic or manual group does not take the number of its first member. The group channel
+  and a visible first member both get a new number from the target numbering, in the sorted order. A group forced
+  through the mapping DSL takes the first non-zero member number instead, and a visible member that carried that
+  number starts without one. A locked channel number of the first member stays on the group channel.
+- User filters and bouquets are checked for a visible member on its own entry. Denying the group channel does not
+  deny a visible member, and denying a visible member does not deny the group channel.
 - Target `sort`, `favourites` and output filters see the visible members like any other channel.
 
 ### `policy`

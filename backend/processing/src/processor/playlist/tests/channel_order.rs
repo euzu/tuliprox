@@ -269,7 +269,7 @@ async fn finalize_news(
     let mut step = StepMeasure::new("test", |_, _| {});
     let mut chnos = None;
     let mut report = PluginRunReport::default();
-    finalize_playlist_view(&NoPlugins, &target, playlist, &mut step, view, &mut chnos, &mut report, locked, set)
+    finalize_playlist_view(&NoPlugins, &target, playlist, &mut step, view, &mut chnos, &mut report, locked, set, &[])
         .await
         .expect("finalization succeeds")
 }
