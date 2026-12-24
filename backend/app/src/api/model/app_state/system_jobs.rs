@@ -25,7 +25,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use tuliprox_jobs::{
     JobAccepted, JobContext, JobExecutor, JobLane, JobOutcome, JobRegistry, JobRejection, JobRequest, JobResources,
-    JobSubmitOutcome, LaneHandle,
+    JobSubmitOutcome,
 };
 
 /// The server state a job runs against, handed over once it exists.

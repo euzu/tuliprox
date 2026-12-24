@@ -122,6 +122,8 @@
   }
 
   &__status {
+    // Stands beside the title; what follows moves to the right edge.
+    margin-inline-end: auto;
     padding: var(--padding-micro) var(--padding-mini);
     border-radius: var(--tag-border-radius);
     color: var(--modest-text-color);
