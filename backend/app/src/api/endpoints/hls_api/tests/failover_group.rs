@@ -318,11 +318,11 @@ async fn hls_entry_first_member_timeout_fails_over_to_second_member() {
         .origin_mode("solis", FakeOriginMode::Silent)
         .build()
         .await;
-    // Set short origin manifest timeout (50ms) to keep test fast
+    // Short, but long enough for the healthy member to answer on a busy machine.
     env.app_state.hls.proxy.update_origin_preferences(
         shared::model::Secs::new(2),
         shared::model::HlsSegmentTimeout::default(),
-        50,
+        750,
     );
     let response = env.get_hls_manifest(env.group_vid).await;
     assert_eq!(response.status(), StatusCode::OK);

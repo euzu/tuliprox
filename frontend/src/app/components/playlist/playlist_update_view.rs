@@ -8,19 +8,20 @@ use crate::{
     html_if,
     i18n::use_translation,
     model::{
-        build_input_update_card_models, build_input_update_run_views, playlist_update_bulk_scope,
-        playlist_update_sources, EventMessage, PlaylistUpdateAcceptedScope, PlaylistUpdateCardStatusAction,
-        PlaylistUpdateCardStatuses,
+        build_input_update_card_models, build_input_update_run_views, format_relative_time, playlist_update_bulk_scope,
+        playlist_update_sources, relative_time, EventMessage, PlaylistUpdateAcceptedScope,
+        PlaylistUpdateCardStatusAction, PlaylistUpdateCardStatuses, UiTargetAnalyticsEntry, ViewType,
     },
     services::WebSocketConnectionContext,
+    utils::set_location_hash,
 };
 use gloo_timers::callback::Interval;
 use log::warn;
 use shared::{
     model::{
-        permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto, LibraryScanProgressEvent,
-        LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId, PlaylistUpdateStatusDto,
-        PlaylistUpdateViewSnapshotDto,
+        permission::Permission, ConfigType, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto,
+        LibraryScanProgressEvent, LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId,
+        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto,
     },
     utils::current_time_secs,
 };
@@ -117,6 +118,42 @@ fn current_status_response(
     requested_connection == current_connection && requested_revision == current_revision
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PublishedTargetFigures {
+    target_id: u16,
+    name: String,
+    live: usize,
+    movies: usize,
+    series: usize,
+    updated_at: u64,
+}
+
+fn published_target_figures(entries: &[Rc<UiTargetAnalyticsEntry>]) -> Vec<PublishedTargetFigures> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let analytics = entry.analytics.as_ref()?;
+            Some(PublishedTargetFigures {
+                target_id: entry.target_id,
+                name: entry.name.clone(),
+                live: analytics.live.count,
+                movies: analytics.vod.count,
+                series: analytics.series.count,
+                updated_at: analytics.updated_at,
+            })
+        })
+        .collect()
+}
+
+fn published_figures_reload_event(message: &EventMessage) -> bool {
+    matches!(
+        message,
+        EventMessage::PlaylistUpdate(_)
+            | EventMessage::WebSocketStatus(true)
+            | EventMessage::ConfigChange(ConfigType::Sources)
+    )
+}
+
 fn visible_library_progress(progress: Option<&LibraryScanProgressEvent>) -> Option<(&str, bool)> {
     progress.and_then(|progress| {
         let message = progress.summary.message.trim();
@@ -158,6 +195,50 @@ pub fn PlaylistUpdateView() -> Html {
     let status_request_revision = use_mut_ref(|| 0_u64);
     let library_catalog = use_state(|| None::<LibraryStatus>);
     let now = use_state(current_time_secs);
+    let can_read_playlist = services_ctx.auth.has_permission(Permission::PlaylistRead);
+    let published_targets = use_state(|| Rc::new(Vec::<Rc<UiTargetAnalyticsEntry>>::new()));
+    let published_generation = use_mut_ref(|| 0_u64);
+
+    let reload_published_targets = {
+        let services = services_ctx.clone();
+        let published_targets = published_targets.clone();
+        let published_generation = published_generation.clone();
+        Callback::from(move |(): ()| {
+            let generation = {
+                let mut current = published_generation.borrow_mut();
+                *current += 1;
+                *current
+            };
+            if !services.auth.has_permission(Permission::PlaylistRead) {
+                published_targets.set(Rc::new(Vec::new()));
+                return;
+            }
+            let services = services.clone();
+            let published_targets = published_targets.clone();
+            let published_generation = published_generation.clone();
+            spawn_local(async move {
+                let result = services.playlist.get_target_analytics().await;
+                if generation != *published_generation.borrow() {
+                    return;
+                }
+                match result {
+                    Ok(resp) => {
+                        let items: Vec<Rc<UiTargetAnalyticsEntry>> = resp
+                            .body
+                            .map(|body| {
+                                body.targets.into_iter().map(UiTargetAnalyticsEntry::from).map(Rc::new).collect()
+                            })
+                            .unwrap_or_default();
+                        published_targets.set(Rc::new(items));
+                    }
+                    Err(err) => {
+                        published_targets.set(Rc::new(Vec::new()));
+                        warn!("Failed to load published target figures: {err}");
+                    }
+                }
+            });
+        })
+    };
 
     let reload_update_status = {
         let services = services_ctx.clone();
@@ -253,6 +334,7 @@ pub fn PlaylistUpdateView() -> Html {
         let card_statuses = card_statuses.clone();
         let library_progress = library_progress.clone();
         let reload_update_status = reload_update_status.clone();
+        let reload_published_targets = reload_published_targets.clone();
         let services = services_ctx.clone();
         let connection_context = connection_context.clone();
         let bulk_submission = bulk_submission.clone();
@@ -266,6 +348,9 @@ pub fn PlaylistUpdateView() -> Html {
                 let current_connection_context = services_for_events.websocket.connection_context();
                 if let Some(action) = playlist_update_card_status_action(&msg, current_connection_context) {
                     card_statuses.dispatch(action);
+                }
+                if published_figures_reload_event(&msg) {
+                    reload_published_targets.emit(());
                 }
                 match msg {
                     EventMessage::WebSocketStatus(_) => {
@@ -296,8 +381,10 @@ pub fn PlaylistUpdateView() -> Html {
     // Subscribe before loading a snapshot so completion during the request wins.
     {
         let reload_update_status = reload_update_status.clone();
+        let reload_published_targets = reload_published_targets.clone();
         use_effect_with((), move |()| {
             reload_update_status.emit(());
+            reload_published_targets.emit(());
             || ()
         });
     }
@@ -461,6 +548,8 @@ pub fn PlaylistUpdateView() -> Html {
     };
 
     let library_progress_view = visible_library_progress(library_progress.as_ref());
+    let published_figures = published_target_figures(&published_targets);
+    let open_target_stats = Callback::from(move |_: String| set_location_hash(ViewType::PlaylistStats.as_str()));
 
     let cards_grid = use_node_ref();
     update_card_layout::use_update_card_layout(
@@ -510,7 +599,37 @@ pub fn PlaylistUpdateView() -> Html {
          } else {
              Html::default()
          }}
-         <div class="tp__playlist-update-view__cards">
+         {html_if!(!published_figures.is_empty(), {
+             <section class="tp__playlist-update-view__published" aria-label={translate.t("MESSAGES.PLAYLIST_UPDATE.PUBLISHED_PER_TARGET")}>
+                 <header class="tp__playlist-update-view__published-head">
+                     <h3>{translate.t("MESSAGES.PLAYLIST_UPDATE.PUBLISHED_PER_TARGET")}</h3>
+                     {html_if!(can_read_playlist, {
+                         <TextButton name="playlist_update_target_stats"
+                             title={translate.t("LABEL.PLAYLIST_STATS")}
+                             onclick={open_target_stats.clone()} />
+                     })}
+                 </header>
+                 <ul class="tp__playlist-update-view__published-list">
+                     {for published_figures.iter().map(|figure| html! {
+                         <li key={figure.target_id} class="tp__playlist-update-view__published-row">
+                             <span class="tp__playlist-update-view__published-name">{figure.name.clone()}</span>
+                             <span class="tp__playlist-update-view__published-counts">
+                                 {translate.t("MESSAGES.PLAYLIST_UPDATE.CONTENT_LIVE")}{" "}
+                                 <bdi dir="ltr">{figure.live}</bdi>{" · "}
+                                 {translate.t("MESSAGES.PLAYLIST_UPDATE.CONTENT_MOVIES")}{" "}
+                                 <bdi dir="ltr">{figure.movies}</bdi>{" · "}
+                                 {translate.t("MESSAGES.PLAYLIST_UPDATE.CONTENT_SERIES")}{" "}
+                                 <bdi dir="ltr">{figure.series}</bdi>
+                             </span>
+                             <time class="tp__playlist-update-view__published-time">
+                                 {format_relative_time(relative_time(figure.updated_at, *now), &translate)}
+                             </time>
+                         </li>
+                     })}
+                 </ul>
+             </section>
+         })}
+        <div class="tp__playlist-update-view__cards">
          <div ref={cards_grid} class="tp__playlist-update-view__cards-grid">
             {for input_update_run_views.into_iter().map(|view| view.with_library_catalog(library_catalog.as_ref())).filter_map(|view| {
                 let input_id = view.input_id;
@@ -1192,6 +1311,98 @@ mod tests {
         assert!(!source.contains("tp__playlist-update-view__input-details"));
         assert!(!styles.contains("&__input-details"));
         assert!(!styles.contains("font-family: ui-monospace"));
+    }
+
+    #[test]
+    fn published_target_figures_keep_exact_last_published_counts_and_times() {
+        use super::published_target_figures;
+        use crate::model::UiTargetAnalyticsEntry;
+        use shared::model::{ClusterAnalytics, TargetAnalyticsDto, TargetAnalyticsEntryDto, TARGET_ANALYTICS_VERSION};
+        use std::rc::Rc;
+
+        let analytics = |live: usize, movies: usize, series: usize, updated_at: u64| TargetAnalyticsDto {
+            version: TARGET_ANALYTICS_VERSION,
+            success: true,
+            updated_at,
+            took_secs: 15,
+            inputs: vec!["p1".into()],
+            live: ClusterAnalytics { count: live, groups: 10, input_count: 120 },
+            vod: ClusterAnalytics { count: movies, groups: 5, input_count: 60 },
+            series: ClusterAnalytics { count: series, groups: 2, input_count: 25 },
+            episodes: Some(400),
+            episodes_complete: true,
+            catchup_channels: 10,
+            catchup_max_days: Some(7),
+            catchup: None,
+            top_live_groups: Vec::new(),
+            epg: None,
+        };
+        let entries = vec![
+            Rc::new(UiTargetAnalyticsEntry::from(TargetAnalyticsEntryDto {
+                target_id: 7,
+                name: "alpha".into(),
+                outputs: Vec::new(),
+                next_scheduled: None,
+                analytics: Some(analytics(100, 50, 20, 1_700_000_000)),
+            })),
+            Rc::new(UiTargetAnalyticsEntry::from(TargetAnalyticsEntryDto {
+                target_id: 9,
+                name: "beta".into(),
+                outputs: Vec::new(),
+                next_scheduled: None,
+                analytics: None,
+            })),
+            Rc::new(UiTargetAnalyticsEntry::from(TargetAnalyticsEntryDto {
+                target_id: 3,
+                name: "gamma".into(),
+                outputs: Vec::new(),
+                next_scheduled: None,
+                analytics: Some(analytics(0, 1, 2, 1_700_003_600)),
+            })),
+        ];
+
+        let figures = published_target_figures(&entries);
+
+        assert_eq!(figures.len(), 2, "a target without figures shows nothing");
+        assert_eq!(figures[0].target_id, 7);
+        assert_eq!(figures[0].name, "alpha");
+        assert_eq!(figures[0].live, 100);
+        assert_eq!(figures[0].movies, 50);
+        assert_eq!(figures[0].series, 20);
+        assert_eq!(figures[0].updated_at, 1_700_000_000);
+        assert_eq!(figures[1].target_id, 3);
+        assert_eq!(figures[1].name, "gamma");
+        assert_eq!(figures[1].live, 0);
+        assert_eq!(figures[1].movies, 1);
+        assert_eq!(figures[1].series, 2);
+        assert_eq!(figures[1].updated_at, 1_700_003_600);
+        assert_eq!(published_target_figures(&[]).len(), 0);
+    }
+
+    #[test]
+    fn published_figures_reload_when_they_can_have_changed() {
+        use super::{published_figures_reload_event, ConfigType};
+        use shared::model::{PlaylistUpdateRunStateEvent, PlaylistUpdateState};
+
+        assert!(published_figures_reload_event(&EventMessage::PlaylistUpdate(
+            PlaylistUpdateRunStateEvent::correlated("r1".into(), 42.into(), PlaylistUpdateState::Success)
+        )));
+        assert!(published_figures_reload_event(&EventMessage::WebSocketStatus(true)));
+        assert!(published_figures_reload_event(&EventMessage::ConfigChange(ConfigType::Sources)));
+        assert!(!published_figures_reload_event(&EventMessage::WebSocketStatus(false)));
+        assert!(!published_figures_reload_event(&EventMessage::ConfigChange(ConfigType::ApiProxy)));
+        assert!(!published_figures_reload_event(&EventMessage::LibraryScanProgress(LibraryScanProgressEvent {
+            summary: LibraryScanSummary {
+                status: LibraryScanSummaryStatus::Success,
+                message: "done".to_string(),
+                result: None,
+            },
+        })));
+
+        let source = include_str!("playlist_update_view.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("services.playlist.get_target_analytics().await"));
+        assert!(source.contains("Permission::PlaylistRead"));
+        assert!(source.contains("set_location_hash(ViewType::PlaylistStats.as_str())"));
     }
 
     #[test]

@@ -15,7 +15,10 @@ use super::{
         WRITE_INTERVAL,
     },
 };
-use crate::library::{album_cache_key, artists_match, normalize_match_text, MusicIndex};
+use crate::library::{
+    album_cache_key, artists_match, normalize_match_text, DeezerArtwork, MetadataCacheEntry, MusicIndex, MusicLookups,
+    MusicScanDir, TrackMetadataOverride,
+};
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -151,6 +154,26 @@ pub fn album_lookups(index: &MusicIndex) -> AlbumLookups {
         }
     }
     AlbumLookups { by_key: lookups, complete: !index.is_partial() }
+}
+
+/// Candidates of the plain catalog, built without `MusicBrainz` facts.
+/// An enriched index hides albums the facts completed, so a damaged
+/// facts file would leave them without a candidate.
+/// With an incomplete catalog no stored album counts as removed.
+#[must_use]
+pub fn plain_album_lookups(
+    entries: &[MetadataCacheEntry],
+    catalog_complete: bool,
+    scan_dirs: &[MusicScanDir],
+    ignored_articles: &str,
+    deezer: &DeezerArtwork,
+    overrides: &BTreeMap<String, TrackMetadataOverride>,
+) -> AlbumLookups {
+    let facts = MusicBrainzFacts::default();
+    let lookups = MusicLookups { deezer, facts: &facts };
+    let mut index = MusicIndex::build_with_lookups(entries, scan_dirs, ignored_articles, lookups, overrides);
+    index.set_partial(!catalog_complete);
+    album_lookups(&index)
 }
 
 /// The first four digits of an ISO date, when they name a year.
@@ -461,8 +484,9 @@ async fn look_up_albums(
 mod tests {
     use super::{
         super::deezer::tests::{start_mock, MockServer, REAL_JPEG},
-        album_lookups, genre_title, is_archive_host, run_musicbrainz_lookups, store_facts, year_of, AlbumFacts,
-        MusicBrainzClient, MusicBrainzFacts, MusicBrainzRunSummary, DAY_SECS, MUSICBRAINZ_ALBUMS_FILE,
+        album_lookups, genre_title, is_archive_host, plain_album_lookups, run_musicbrainz_lookups, store_facts,
+        year_of, AlbumFacts, AlbumLookup, MusicBrainzClient, MusicBrainzFacts, MusicBrainzRunSummary, DAY_SECS,
+        MUSICBRAINZ_ALBUMS_FILE,
     };
     use crate::library::{
         music_index::MusicCover, DeezerArtwork, MediaMetadata, MetadataCacheEntry, MusicIndex, MusicLookups,
@@ -607,6 +631,46 @@ mod tests {
         run(&server, dir.path(), &removed, later).await;
         assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None);
         assert!(!dir.path().join(file.as_ref()).exists(), "the cover goes with its album");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn plain_catalog_candidates_stay_after_the_facts_are_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = server().await;
+        let entries = [track("a/1.mp3", song("Artist", "Album"))];
+        let bare = index(&entries, &MusicBrainzFacts::default());
+        assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 1, false));
+
+        let filled = index(&entries, &load_facts(dir.path()));
+        let enriched: Vec<Option<AlbumLookup>> = album_lookups(&filled).by_key.into_values().collect();
+        assert_eq!(enriched, vec![None], "the enriched album needs no lookup");
+
+        let scan_dir = MusicScanDir {
+            path: "/lib".to_string(),
+            name: String::new(),
+            content_type: LibraryContentType::Music,
+            recursive: true,
+            name_pattern: String::new(),
+        };
+        let lookups = |complete: bool| {
+            let dirs = std::slice::from_ref(&scan_dir);
+            plain_album_lookups(&entries, complete, dirs, "", &DeezerArtwork::default(), &BTreeMap::new())
+        };
+        assert!(!lookups(false).complete, "a skipped catalog row is not a removed album");
+        let plain = lookups(true);
+        assert!(plain.complete);
+        let candidates: Vec<Option<AlbumLookup>> = plain.by_key.into_values().collect();
+        assert_eq!(
+            candidates,
+            vec![Some(AlbumLookup {
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                genre_missing: true,
+                cover_missing: true,
+            })],
+            "the plain catalog album is a candidate again"
+        );
         server.stop();
     }
 

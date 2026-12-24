@@ -9,9 +9,10 @@ These metrics are stored locally in the target storage directory and visualized 
 
 The **Stats** page is located in the sidebar under the **Playlist** section, directly below **Update**:
 
-- **Update**: Manual playlist refreshes and execution details.
+- **Update**: Manual playlist refreshes and execution details. It also shows, per target, how many live channels,
+  movies and series the last update published and when that update ran; the figures link to this Stats page.
 - **Stats**: Content KPIs, input-to-output ratios, EPG source health, and unmapped channel export.
-- **Playlist viewer**: Catalog inspection for live channels, VOD, and series.
+- **Explorer**: Catalog inspection for live channels, VOD, and series.
 - **EPG**: Timeline program guide and channel mapping status.
 - **Playlist settings**: Target-level playlist configuration and tuning.
 

@@ -501,6 +501,12 @@ Each value is a minimum percentage of similarity between the previous and candid
 * `90` accepts counts from 90% through 110% of the previous count, including both boundaries.
 * `100` accepts only an identical item count.
 
+On the **Playlist > Update** page, the input card shows the counts behind this guard as *Loaded from provider
+before*, *Loaded from provider now* and *In use*. These are the entries of the input as the provider delivers them;
+the filters, bouquets and mappings of a target do not change them, so excluding many groups of a target leaves these
+figures unchanged. What a target published after its own processing is listed on the same page and detailed on the
+Stats page.
+
 With no previous cluster, the first non-empty candidate is accepted as the baseline; an empty candidate is not. A
 rejected Xtream cluster retains its active cluster database and associated categories. A rejected Stalker cluster keeps
 its previous active manifest entry and generation. Accepted clusters from the same update continue to publication, so

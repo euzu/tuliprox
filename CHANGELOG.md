@@ -6,6 +6,11 @@
   and move a single mapping or template into another or a new file, with a preview of the merge order. The same over the
   API: `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes`, and the MCP tools
   `change_mapping_files` and `change_template_files`. All changes of a request are applied together or not at all.
+- The figures on the input cards of the update page now say that they count the entries loaded from the provider,
+  before any filter of a target, and a question mark explains them.
+- The update page shows for each target how many live channels, movies and series the last update published, with
+  the time of that update.
+- The playlist page has one name everywhere: Playlist Explorer as the page title, Explorer in the menu below Playlist.
 - **Publish single channels in a target.** Select channels in the Explorer and publish only these in a target, or add
   them to the groups that the target already has. The bouquet editor lists the chosen channels and shows which ones the
   input no longer has. Also available as `/api/v1/target-bouquets/channels`.
@@ -33,6 +38,14 @@
   alias change cleared them. User corrections stay.
 - Fixed: a Matchday provider failure that answers after the run budget counts as a failure, so a run without a success
   no longer reports all is fine. A Bell Media budget stop in the team refresh counts as a budget stop.
+- Fixed: a new `proxy_by_network` rule no longer takes over the `${env:VAR}` reference of a changed rule for the same
+  network.
+- Fixed: users still move to the user database when an `${env:VAR}` reference in `api-proxy.yml` expands to text
+  with a `#`, for example in a comment.
+- Fixed: after a damaged MusicBrainz facts file all albums that need year, genre or cover are looked up again.
+- Fixed: a Matchday cache reset that could not be saved is no longer undone when only the failures are cleared
+  afterwards.
+
 - **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
   the members also stay in their own playlist group, beside the group channel.
 - **Viewers of a shared stream are shown together.** The stream list names the channel once and lists everybody who

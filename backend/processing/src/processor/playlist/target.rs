@@ -8,7 +8,7 @@ use super::{
 };
 use crate::parser::xmltv::PreserveProgrammeRows;
 use shared::{
-    model::{ItemOverride, TargetType},
+    model::{FieldDelta, ItemOverride, TargetType},
     utils::sanitize_sensitive_info,
 };
 use tuliprox_core::model::MovieGuideChannels;
@@ -1420,6 +1420,7 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
     report: &mut PluginRunReport,
     locked: Option<&HashMap<UUIDType, Arc<ItemOverride>>>,
     channel_order: Option<&ChannelOrderSet>,
+    failover_groups: &[tuliprox_repository::PendingFailoverGroup],
 ) -> Result<Vec<PlaylistGroup>, PluginAbort> {
     let view = view_kind.label();
     let mut playlist = flatten_groups(playlist);
@@ -1476,6 +1477,7 @@ pub(super) async fn finalize_playlist_view<P: PluginHost>(
                 if let Some(locked) = locked.filter(|l| !l.is_empty()) {
                     reapply_to_groups(&mut playlist, locked);
                 }
+                clear_colliding_visible_member_chnos(&mut playlist, failover_groups);
                 assign_channel_no_playlist(&mut playlist);
                 if view_kind.warns_duplicates() {
                     if let Some(locked) = locked.filter(|l| !l.is_empty()) {
@@ -1551,6 +1553,9 @@ pub(crate) async fn finalize_prepared_target<E: EventSink + Clone + 'static, M: 
 /// locked on the representative is unreachable under the group uuid. Register the same override
 /// for the group uuid; copies of the group channel resolve it through their `failover_group_uuid`
 /// in the re-apply path, so they need no lock entry of their own.
+///
+/// A member that stays visible has an own uuid and gets its override under that uuid. For the
+/// representative the channel number is excluded, because it belongs to the group channel.
 pub(crate) fn lock_group_representatives(
     pending: &[tuliprox_repository::PendingFailoverGroup],
     locked: &mut HashMap<UUIDType, Arc<ItemOverride>>,
@@ -1558,9 +1563,34 @@ pub(crate) fn lock_group_representatives(
     if locked.is_empty() {
         return;
     }
-    // The first group in resolution order keeps each member's original uuid, while later shared
-    // groups replace it with a per-group alias uuid. Record each member's original uuid on first
-    // sight so a later group whose representative was aliased still resolves its lock.
+    let original_uuids = original_member_uuids(pending);
+    for group in pending {
+        for (index, member) in group.members.iter().enumerate() {
+            let Some(uuid) = original_member_uuid(member, &original_uuids) else {
+                continue;
+            };
+            let Some(item_override) = locked.get(&uuid).map(Arc::clone) else {
+                continue;
+            };
+            let visible_override = if index == 0 { without_chno(item_override) } else { item_override };
+            locked.entry(crate::processor::failover_group::visible_member_uuid(&uuid)).or_insert(visible_override);
+        }
+        let Some(representative) = group.members.first() else {
+            continue;
+        };
+        let Some(representative_uuid) = original_member_uuid(representative, &original_uuids) else {
+            continue;
+        };
+        if let Some(item_override) = locked.get(&representative_uuid).map(Arc::clone) {
+            locked.insert(group.group_uuid, item_override);
+        }
+    }
+}
+
+/// The first group in resolution order keeps each member's original uuid, while later shared
+/// groups replace it with a per-group alias uuid. Record each member's original uuid on first
+/// sight so a later group whose member was aliased still resolves its lock.
+fn original_member_uuids(pending: &[tuliprox_repository::PendingFailoverGroup]) -> HashMap<(&str, &str), UUIDType> {
     let mut original_uuids: HashMap<(&str, &str), UUIDType> = HashMap::new();
     for group in pending {
         for member in &group.members {
@@ -1575,30 +1605,71 @@ pub(crate) fn lock_group_representatives(
                 }
             }
         }
-        // Members that stay visible have an own uuid. The lock of the representative, with its number,
-        // belongs to the group channel alone.
-        for uuid in group.members.iter().skip(1).filter_map(resolve_item_uuid) {
-            if let Some(item_override) = locked.get(&uuid).map(Arc::clone) {
-                locked.insert(crate::processor::failover_group::visible_member_uuid(&uuid), item_override);
+    }
+    original_uuids
+}
+
+fn original_member_uuid(member: &PlaylistItem, original_uuids: &HashMap<(&str, &str), UUIDType>) -> Option<UUIDType> {
+    let stream_id = member.header.input_stream_id.as_ref();
+    if stream_id.is_empty() {
+        resolve_item_uuid(member)
+    } else {
+        original_uuids
+            .get(&(member.header.input_name.as_ref(), stream_id))
+            .copied()
+            .or_else(|| resolve_item_uuid(member))
+    }
+}
+
+fn without_chno(item_override: Arc<ItemOverride>) -> Arc<ItemOverride> {
+    if item_override.chno.is_keep() {
+        item_override
+    } else {
+        let mut stripped = (*item_override).clone();
+        stripped.chno = FieldDelta::Keep;
+        Arc::new(stripped)
+    }
+}
+
+/// A visible member can carry the group channel number after the last override re-apply.
+/// Clearing only the colliding number lets the assignment give it a fresh one; every
+/// other number stays.
+fn clear_colliding_visible_member_chnos(
+    playlist: &mut [PlaylistGroup],
+    groups: &[tuliprox_repository::PendingFailoverGroup],
+) {
+    if groups.is_empty() {
+        return;
+    }
+    let mut group_chnos: HashMap<UUIDType, u32> = HashMap::new();
+    for channel in playlist.iter().flat_map(|group| &group.channels) {
+        if channel.header.failover_group_uuid == Some(channel.header.uuid) && channel.header.chno != 0 {
+            group_chnos.insert(channel.header.uuid, channel.header.chno);
+        }
+    }
+    if group_chnos.is_empty() {
+        return;
+    }
+    let original_uuids = original_member_uuids(groups);
+    let mut visible_groups: HashMap<UUIDType, UUIDType> = HashMap::new();
+    for group in groups {
+        for member in &group.members {
+            if let Some(uuid) = original_member_uuid(member, &original_uuids) {
+                visible_groups
+                    .entry(crate::processor::failover_group::visible_member_uuid(&uuid))
+                    .or_insert(group.group_uuid);
             }
         }
-        let Some(representative) = group.members.first() else {
+    }
+    for channel in playlist.iter_mut().flat_map(|group| &mut group.channels) {
+        let Some(uuid) = resolve_item_uuid(channel) else {
             continue;
         };
-        let rep_stream_id = representative.header.input_stream_id.as_ref();
-        let representative_uuid = if rep_stream_id.is_empty() {
-            resolve_item_uuid(representative)
-        } else {
-            original_uuids
-                .get(&(representative.header.input_name.as_ref(), rep_stream_id))
-                .copied()
-                .or_else(|| resolve_item_uuid(representative))
-        };
-        let Some(representative_uuid) = representative_uuid else {
+        let Some(group_uuid) = visible_groups.get(&uuid) else {
             continue;
         };
-        if let Some(item_override) = locked.get(&representative_uuid).map(Arc::clone) {
-            locked.insert(group.group_uuid, item_override);
+        if channel.header.chno != 0 && group_chnos.get(group_uuid) == Some(&channel.header.chno) {
+            channel.header.chno = 0;
         }
     }
 }
@@ -1845,6 +1916,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         report,
         locked,
         channel_order.as_deref(),
+        &views.failover_groups.groups,
     )
     .await;
     let mut finalized_base = match finalized {
@@ -1866,6 +1938,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
                 report,
                 locked,
                 channel_order.as_deref(),
+                &views.failover_groups.groups,
             )
             .await
             {
@@ -2831,6 +2904,7 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
         &mut report,
         Some(&locked),
         None,
+        &pending,
     )
     .await
     .expect("no plugin to abort");

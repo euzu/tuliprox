@@ -599,11 +599,9 @@ async fn health_response(state: &AppState, query: &HealthQuery) -> ApiResult<Fai
             continue;
         };
         let member_health = health.health(&target_name, member, now);
-        let stored_probe = stored_probe_part(member);
-        let stored_resolution = stored_probe.as_ref().map(|probe| probe.resolution.clone());
-        let probe = member_health.probe.clone().or(stored_probe);
-        // Stored pixel size and frame rate are outdated once a newer probe names another resolution.
-        let stored_video_is_current = probe.as_ref().map(|probe| probe.resolution.clone()) == stored_resolution;
+        let probe = member_health.probe.clone().or_else(|| stored_probe_part(member));
+        // Stored pixel size and frame rate belong to the stored video data only.
+        let stored_video_is_source = probe.as_ref().is_some_and(|probe| probe.stored_video);
         let technical =
             stream_technical_from_properties(member.additional_properties.as_ref(), &member.url).unwrap_or_default();
         let (circuit, circuit_remaining_secs) = circuit_label(member_health.circuit);
@@ -631,9 +629,9 @@ async fn health_response(state: &AppState, query: &HealthQuery) -> ApiResult<Fai
             resolution: probe
                 .as_ref()
                 .and_then(|probe| (probe.resolution != VideoResolution::Unknown).then(|| probe.resolution.clone())),
-            picture_size: (stored_video_is_current && technical.resolution.contains('x'))
+            picture_size: (stored_video_is_source && technical.resolution.contains('x'))
                 .then_some(technical.resolution),
-            fps: (stored_video_is_current && !technical.fps.is_empty()).then_some(technical.fps),
+            fps: (stored_video_is_source && !technical.fps.is_empty()).then_some(technical.fps),
             codec: probe.as_ref().and_then(|probe| (probe.codec != VideoCodec::Other).then(|| probe.codec.clone())),
             bitrate_kbps: probe.as_ref().and_then(|probe| (probe.bitrate_kbps != 0).then_some(probe.bitrate_kbps)),
             circuit: circuit.to_string(),
