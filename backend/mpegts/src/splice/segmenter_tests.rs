@@ -1,6 +1,6 @@
 use super::{
     segmenter::{TsSegment, TsSegmenter},
-    test_support::{h264, join, packets, pat, pes_with_pcr, pid_of, radio_pmt, video_pmt, VIDEO_PID},
+    test_support::{h264, join, packets, pat, pcr_packet, pes, pes_with_pcr, pid_of, radio_pmt, video_pmt, VIDEO_PID},
 };
 use crate::packet::TS_PACKET_SIZE;
 use std::time::Duration;
@@ -142,4 +142,19 @@ fn a_segment_lasts_until_its_last_keyframe() {
     let segments = run(&mut segmenter(), &stream);
     let millis: Vec<u128> = segments.iter().map(|segment| segment.duration.as_millis()).collect();
     assert_eq!(millis, [1480, 1480, 1480, 1480, 1480, 1440]);
+}
+
+#[test]
+fn a_clock_in_its_own_packet_after_the_keyframe_times_it() {
+    let clock = |half_seconds: u64| pcr_packet(VIDEO_PID, half_seconds * 13_500_000);
+    let stream: Vec<u8> = (0..8)
+        .flat_map(|second| {
+            let keyframe = pes(VIDEO_PID, true, true, &[&h264(5)]);
+            [pat(0), video_pmt(0), keyframe, clock(second * 2), clock(second * 2 + 1)]
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let segments = run(&mut segmenter(), &stream);
+    assert_eq!(segments.len(), 4);
+    assert!(segments[..3].iter().all(|segment| segment.duration == Duration::from_secs(2)), "{segments:?}");
 }

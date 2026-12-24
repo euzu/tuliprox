@@ -123,6 +123,12 @@ impl TsSegmenter {
                     self.after_jump += delta;
                 } else {
                     self.elapsed += delta;
+                    // The clock may come in a packet of its own after the keyframe.
+                    if let Some(start) = &mut self.newest_start {
+                        if start.position > self.last_clock_position {
+                            start.elapsed = self.elapsed;
+                        }
+                    }
                     self.last_clock_position = position;
                 }
             }
