@@ -1172,7 +1172,7 @@ async fn target_explorer_hides_catchup_the_xtream_output_cannot_serve() {
         Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
         Some(1800),
     );
-    let shown = super::target_explorer_item(&app_state, supported);
+    let shown = super::target_explorer_item(&app_state, &super::ResolvedStreamTarget::Item, supported);
     assert_eq!(shown.explorer_meta.as_ref().map(|meta| (meta.has_catchup, meta.catchup_days)), Some((true, Some(7))));
 
     let unsupported = bounded_flussonic_timeshift_item(
@@ -1181,7 +1181,74 @@ async fn target_explorer_hides_catchup_the_xtream_output_cannot_serve() {
         Some(1800),
     );
     assert!(!super::single_item_supports_archive(&app_state, &unsupported));
-    let shown = super::target_explorer_item(&app_state, unsupported);
+    let shown = super::target_explorer_item(&app_state, &super::ResolvedStreamTarget::Item, unsupported);
+    assert_eq!(shown.explorer_meta.as_ref().map(|meta| (meta.has_catchup, meta.catchup_days)), Some((false, None)));
+}
+
+#[tokio::test]
+async fn target_explorer_group_row_agrees_with_catchup_table() {
+    use crate::repository::{FailoverGroupRecord, GroupMember, MemberArchive};
+
+    let dir = tempdir().expect("temp dir");
+    let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+    let app_state = create_test_app_state(config);
+    let (input, _, _) = setup_flussonic_archive_timeshift_fixture();
+    let target = Arc::new(short_epg_target());
+    let sources = SourcesConfig {
+        inputs: vec![Arc::new(input)],
+        sources: vec![crate::model::ConfigSource { inputs: vec!["m3u-flussonic".intern()], targets: vec![target] }],
+        ..SourcesConfig::default()
+    };
+    app_state.app_config.sources.store(Arc::new(sources));
+
+    let make_member = |item: &XtreamPlaylistItem, archive_days: u32| GroupMember {
+        member_vid: item.virtual_id,
+        provider_id: item.provider_id,
+        input_name: item.input_name.clone(),
+        url: item.url.clone(),
+        cluster: item.xtream_cluster,
+        item_type: item.item_type,
+        title: item.name.clone(),
+        input_stream_id: item.input_stream_id.clone(),
+        additional_properties: item.additional_properties.clone(),
+        archive: Some(MemberArchive { duration_days: archive_days }),
+        epg_channel_id: item.epg_channel_id.clone(),
+        input_url: item.input_url.clone(),
+        upstream_user_agent: None,
+    };
+    let make_group = |members: Vec<GroupMember>| {
+        Arc::new(FailoverGroupRecord {
+            group_vid: VirtualId::new(900),
+            key: "group".intern(),
+            origin: shared::model::FailoverGroupOrigin::Manual,
+            policy: shared::model::FailoverGroupPolicy::Priority,
+            members,
+            orphaned: vec![],
+        })
+    };
+
+    // Representative cannot serve the archive, a member can with 3 days.
+    let unsupported = bounded_flussonic_timeshift_item(
+        "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+        Some("https://b.example.com/media/Channel_A/${timestamp}.m3u8?sig=%2B%2F%3D"),
+        Some(1800),
+    );
+    assert!(!super::single_item_supports_archive(&app_state, &unsupported));
+    let supported = bounded_flussonic_timeshift_item(
+        "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+        Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
+        Some(1800),
+    );
+    let classified =
+        super::ResolvedStreamTarget::Group(make_group(vec![make_member(&unsupported, 9), make_member(&supported, 3)]));
+    assert_eq!(super::catchup_archive_days(&app_state, &classified, &unsupported), Some(3));
+    let shown = super::target_explorer_item(&app_state, &classified, unsupported.clone());
+    assert_eq!(shown.explorer_meta.as_ref().map(|meta| (meta.has_catchup, meta.catchup_days)), Some((true, Some(3))));
+
+    // No playable member: both views hide the archive.
+    let classified = super::ResolvedStreamTarget::Group(make_group(vec![make_member(&unsupported, 5)]));
+    assert_eq!(super::catchup_archive_days(&app_state, &classified, &unsupported), None);
+    let shown = super::target_explorer_item(&app_state, &classified, unsupported);
     assert_eq!(shown.explorer_meta.as_ref().map(|meta| (meta.has_catchup, meta.catchup_days)), Some((false, None)));
 }
 

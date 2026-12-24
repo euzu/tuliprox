@@ -59,6 +59,9 @@ fn register(input: &str) -> Result<(), String> {
 
 fn epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(EPOCH_KEY)?.unwrap_or(0)) }
 
+/// The committed epoch. The reset mark counts even when the epoch write after it failed.
+fn committed_epoch() -> Result<u64, String> { Ok(epoch()?.max(reset_epoch()?)) }
+
 /// The epoch of the last full reset. A cache from before it holds no valid automatic match.
 fn reset_epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(RESET_EPOCH_KEY)?.unwrap_or(0)) }
 
@@ -86,7 +89,7 @@ fn drop_unpinned(cache: &mut StreamMatchCache) -> usize {
 /// that dropped them.
 pub fn load(input: &str) -> Result<StreamMatchCache, String> {
     let mut cache: StreamMatchCache = chunk::load(&key(input))?.unwrap_or_default();
-    let committed = epoch()?;
+    let committed = committed_epoch()?;
     if cache.epoch() < committed {
         drop_unpinned(&mut cache);
         cache.set_epoch(committed);
@@ -98,7 +101,7 @@ pub fn load(input: &str) -> Result<StreamMatchCache, String> {
 /// epoch than the stored one was invalidated while it was in use: its unpinned
 /// entries are dropped and only the user pins are written.
 pub fn save(input: &str, cache: &StreamMatchCache) -> Result<(), String> {
-    let current = epoch()?;
+    let current = committed_epoch()?;
     if cache.epoch() < current {
         let mut kept = cache.clone();
         drop_unpinned(&mut kept);
@@ -469,6 +472,37 @@ mod tests {
         assert_eq!(loaded.epoch(), 1, "the load carries the committed epoch");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("fp-stale"), None, "the stale automatic match is gone");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
+    }
+
+    #[test]
+    fn a_committed_reset_mark_without_the_epoch_write_still_drops_automatic_matches() {
+        mock::reset();
+        mock::set_now(8_600);
+        let ev = event();
+        let mut stored = StreamMatchCache::new();
+        stored.set_match("fp-old", &ev, "nfl", MatchMethod::Alias, 1);
+        stored.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &stored).expect("the mock store accepts it");
+
+        // The reset stored its mark, then the epoch write failed (quota).
+        chunk::store(RESET_EPOCH_KEY, &1u64).expect("the reset mark commits");
+        assert_eq!(epoch().expect("the epoch reads"), 0, "the epoch write never landed");
+
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.epoch(), 1, "the load carries the committed mark");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("fp-old"), None, "the automatic match before the reset is gone");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
+
+        // A stale save under the old epoch drops its automatic entries too.
+        let mut stale = StreamMatchCache::new();
+        stale.set_match("fp-stale", &ev, "nfl", MatchMethod::Fuzzy, 1);
+        stale.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &stale).expect("the stale save commits its pins");
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("fp-stale"), None, "the stale automatic match stays gone");
         assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
     }
 

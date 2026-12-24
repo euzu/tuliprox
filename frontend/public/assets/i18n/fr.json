@@ -506,7 +506,7 @@
       "TYPE": "XMLTV pour un guide avec chaînes et programmes, ICS pour un calendrier qui devient une chaîne.",
       "INPUT": "L'entrée dont le compte fournit le guide (`auto`). L'adresse suit son URL, son nom d'utilisateur et son mot de passe. Choisissez une URL propre pour tout autre guide.",
       "URL": "URL ou chemin local du guide. Toutes les entrées reliées partagent un seul téléchargement, sauf si les entrées utilisent des routes proxy ou des en-têtes différents, ce qui peut provoquer des téléchargements séparés.",
-      "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : durée de cache de l'entrée qui le lit.",
+      "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : durée de cache de l'entrée qui le lit. 0 télécharge à chaque mise à jour ; seule une copie de la même source datant de moins de deux minutes est réutilisée.",
       "CHANNEL_ID": "ID de la chaîne créée à partir du calendrier. Les chaînes de la playlist y font référence par leur ID EPG.",
       "CHANNEL_TITLE": "Nom affiché de la chaîne du calendrier. Vide : l'ID de chaîne.",
       "MATCH_NAMES": "Autres noms sous lesquels la correspondance intelligente trouve la chaîne du calendrier.",

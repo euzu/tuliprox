@@ -953,7 +953,7 @@ fn population_labels_name_the_provider_counts_in_every_locale() {
             Some("Kullanımda"),
             Some("Şimdi sağlayıcıdan yüklenen eksi önce sağlayıcıdan yüklenen: {difference}"),
             Some(
-                "Bu girdinin sağlayıcının teslim ettiği girdileri. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
+                "Sağlayıcının teslim ettiği şekliyle bu girdinin kayıtları. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
             ),
         ),
     ];
