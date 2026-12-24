@@ -19,21 +19,30 @@ use axum::{
 use log::error;
 use shared::{
     model::{
-        permission::Permission, ConfigFileCheckDto, ConfigFileCheckResultDto, ConfigFileErrorDto, ConfigFileSaveDto,
-        ConfigFileSavedDto, ConfigType, HdHomeRunDeviceOverview, SourcesConfigDto,
+        permission::Permission, ConfigFileChangeDto, ConfigFileChangesDto, ConfigFileCheckDto,
+        ConfigFileCheckResultDto, ConfigFileErrorDto, ConfigFileSaveDto, ConfigFileSavedDto, ConfigType,
+        HdHomeRunDeviceOverview, SourcesConfigDto,
     },
     utils::CONSTANTS,
 };
 use std::{
+    collections::{HashMap, HashSet},
     path::{Component, PathBuf},
     sync::Arc,
 };
+use tuliprox_core::utils::{exchange_files, move_file_to_free_name, rename_to_free_name};
 
 /// Largest accepted config file text, in bytes.
 pub(crate) const MAX_CONFIG_FILE_TEXT_BYTES: usize = 1024 * 1024;
 /// Largest accepted request body, in bytes. The JSON body carries the text
 /// escaped, so it may exceed the text limit itself.
 pub(crate) const MAX_CONFIG_FILE_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Longest accepted relative file name, in bytes.
+pub(crate) const MAX_CONFIG_FILE_NAME_BYTES: usize = 200;
+/// Longest accepted name without its directories. A backup adds 107 bytes, and most file systems stop at 255.
+const MAX_CONFIG_FILE_BASE_NAME_BYTES: usize = 140;
+/// Largest number of operations in one batch change request.
+pub(crate) const MAX_CONFIG_FILE_CHANGES: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigFileKind {
@@ -156,13 +165,44 @@ fn conflict_response(kind: ConfigFileKind, name: &str, current_hash: &str) -> Re
     )
 }
 
-/// A client supplied name is only usable when it cannot leave the config
-/// directory by construction: no absolute prefix, no parent or current
-/// directory segment and no backslash separator.
+/// A client supplied name is relative, uses `/` as separator and never leaves the directory. The name of an existing
+/// file has no further rule, because a single configured file can have any extension.
 fn is_well_formed_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains('\\')
+        && !name.contains('\0')
         && std::path::Path::new(name).components().all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// The name of a new file also has to be one that the directory listing finds again.
+fn is_well_formed_new_name(name: &str) -> bool {
+    let path = std::path::Path::new(name);
+    is_well_formed_name(name)
+        && name.len() <= MAX_CONFIG_FILE_NAME_BYTES
+        && path.extension().is_some_and(|ext| ext == "yml" || ext == "yaml")
+        && path.file_name().is_some_and(|base| base.len() <= MAX_CONFIG_FILE_BASE_NAME_BYTES)
+        && name
+            .split('/')
+            .all(|segment| !segment.is_empty() && !tuliprox_core::utils::is_ignored_config_entry_name(segment))
+}
+
+fn join_relative_path(root: &std::path::Path, name: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for segment in name.split('/') {
+        path.push(segment);
+    }
+    path
+}
+
+fn is_symlink(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn has_case_insensitive_entry(dir: &std::path::Path, target_file_name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| entry.file_name().to_string_lossy().eq_ignore_ascii_case(target_file_name))
 }
 
 /// The directory a file must stay inside: the configured directory,
@@ -462,36 +502,48 @@ async fn stored_users(app_state: &AppState) -> Result<Vec<TargetUser>, Box<Respo
     })
 }
 
-async fn run_validation(
+struct ValidationRequest<'a> {
     kind: ConfigFileKind,
-    ctx: &ConfigFilesContext,
-    texts: ReadTexts,
-    replaced_name: &str,
+    ctx: &'a ConfigFilesContext,
+    files: Vec<(String, PathBuf, String)>,
+    replaced_names: Vec<String>,
+    replaced_previous_texts: Vec<Option<String>>,
     hdhr: Option<HdHomeRunDeviceOverview>,
     live_ids: Vec<String>,
     stored_users: Vec<TargetUser>,
-) -> Result<(), Box<Response>> {
-    let previous_text = String::from_utf8(texts.target_bytes).ok();
-    let files = texts.files;
+}
+
+fn collect_redaction_texts(kind: ConfigFileKind, ctx: &ConfigFilesContext, extra: &[String]) -> Vec<String> {
+    let mut texts = related_texts(&ctx.sources_path, &ctx.template_path);
+    if kind == ConfigFileKind::Template {
+        texts.extend(file_texts_at(&ctx.mapping_path));
+        texts.extend(std::fs::read_to_string(&ctx.api_proxy_path));
+    }
+    texts.extend(extra.iter().cloned());
+    texts
+}
+
+async fn run_validation(req: ValidationRequest<'_>) -> Result<(), Box<Response>> {
+    let ValidationRequest { kind, ctx, files, replaced_names, replaced_previous_texts, hdhr, live_ids, stored_users } =
+        req;
     let sources_path = ctx.sources_path.clone();
     let template_path = ctx.template_path.clone();
     let mapping_path = ctx.mapping_path.clone();
     let api_proxy_path = ctx.api_proxy_path.clone();
-    let replaced_name = replaced_name.to_string();
     let validation = tokio::task::spawn_blocking(move || {
         let mut redaction_texts = related_texts(&sources_path, &template_path);
         if kind == ConfigFileKind::Template {
             redaction_texts.extend(file_texts_at(&mapping_path));
             redaction_texts.extend(std::fs::read_to_string(&api_proxy_path));
         }
-        redaction_texts.extend(previous_text.clone());
+        redaction_texts.extend(replaced_previous_texts.iter().flatten().cloned());
         redaction_texts.extend(files.iter().map(|(_, _, text)| text.clone()));
         let result = match kind {
             ConfigFileKind::Mapping => super::v1_api_mapping_files::validate_mapping_set(
                 &super::v1_api_mapping_files::MappingValidationInput {
                     files,
-                    replaced_name,
-                    replaced_previous_text: previous_text,
+                    replaced_names,
+                    replaced_previous_texts,
                     live_mapping_ids: live_ids,
                     template_path,
                     sources_path,
@@ -501,7 +553,7 @@ async fn run_validation(
             ConfigFileKind::Template => super::v1_api_template_files::validate_template_set(
                 &super::v1_api_template_files::TemplateValidationInput {
                     files,
-                    replaced_name,
+                    replaced_names,
                     sources_path,
                     mapping_path,
                     api_proxy_path,
@@ -550,14 +602,18 @@ pub(crate) fn check_text_size(kind: ConfigFileKind, text: &str) -> Result<(), Bo
     }
 }
 
-/// Writes the previous file content back after a failed reload. The atomic
-/// write replaces the file, so its former mode is restored on Unix.
-async fn restore_previous_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    let former_mode = {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
-    };
+#[cfg(unix)]
+fn file_mode(path: &std::path::Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).ok().map(|metadata| metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_path: &std::path::Path) -> Option<u32> { None }
+
+/// Writes the previous file content back after a failed change or reload.
+/// The atomic write replaces the file, so its former mode is restored on Unix.
+async fn restore_previous_file(path: &std::path::Path, bytes: &[u8], former_mode: Option<u32>) -> std::io::Result<()> {
     // Private until the former mode is back, the file can hold secrets.
     tuliprox_core::utils::write_file_atomic_owner_only(path, bytes).await?;
     #[cfg(unix)]
@@ -565,18 +621,9 @@ async fn restore_previous_file(path: &std::path::Path, bytes: &[u8]) -> std::io:
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(not(unix))]
+    let _ = former_mode;
     Ok(())
-}
-
-struct ReloadRollback<'a> {
-    kind: ConfigFileKind,
-    app_state: &'a Arc<AppState>,
-    ctx: &'a ConfigFilesContext,
-    entry: &'a ConfigFileEntry,
-    name: &'a str,
-    new_text: &'a str,
-    current_bytes: &'a [u8],
-    all_texts: Vec<String>,
 }
 
 async fn load_kind(
@@ -602,61 +649,6 @@ async fn load_kind(
     }
 }
 
-/// Reloads after a save. A template save marks the written bytes as an
-/// internal write, so the file watcher does not reload the same content a
-/// second time; an external edit still differs and reloads.
-async fn reload_or_rollback(input: ReloadRollback<'_>) -> Result<(), String> {
-    let ReloadRollback { kind, app_state, ctx, entry, name, new_text, current_bytes, all_texts } = input;
-    match load_kind(kind, app_state, true).await {
-        Ok(()) => {
-            if kind == ConfigFileKind::Template {
-                app_state.app_config.file_locks.mark_internal_write_content(&entry.path, new_text.as_bytes()).await;
-            }
-            Ok(())
-        }
-        Err(err) => {
-            let mut texts = all_texts;
-            texts.extend(related_texts(&ctx.sources_path, &ctx.template_path));
-            if kind == ConfigFileKind::Template {
-                texts.extend(file_texts_at(&ctx.mapping_path));
-                texts.extend(std::fs::read_to_string(&ctx.api_proxy_path));
-            }
-            texts.extend(String::from_utf8(current_bytes.to_vec()));
-            let message = redact_env_values(&err.to_string(), &texts);
-            let reloads = match kind {
-                ConfigFileKind::Mapping => "mappings",
-                ConfigFileKind::Template => "templates",
-            };
-            error!("Failed to reload {reloads} after saving '{name}': {message}");
-            if let Err(restore_err) = restore_previous_file(&entry.path, current_bytes).await {
-                error!("Failed to restore {} file '{name}': {restore_err}", kind.label());
-                Err(format!(
-                    "{} file '{name}' could not be loaded and the previous file could not be written back",
-                    kind.title()
-                ))
-            } else {
-                if kind == ConfigFileKind::Template {
-                    app_state.app_config.file_locks.mark_internal_write_content(&entry.path, current_bytes).await;
-                }
-                match load_kind(kind, app_state, false).await {
-                    Err(reload_err) => {
-                        let message = redact_env_values(&reload_err.to_string(), &texts);
-                        error!("Failed to reload restored {} file '{name}': {message}", kind.label());
-                        Err(format!(
-                            "{} file '{name}' could not be loaded; the previous file was written back, but reloading it failed",
-                            kind.title()
-                        ))
-                    }
-                    Ok(()) => Err(format!(
-                        "{} file '{name}' could not be loaded, the previous file was restored",
-                        kind.title()
-                    )),
-                }
-            }
-        }
-    }
-}
-
 fn names_json_field(kind: ConfigFileKind) -> &'static str {
     match kind {
         ConfigFileKind::Mapping => "mapping_ids",
@@ -675,13 +667,30 @@ fn file_names(kind: ConfigFileKind, text: &str) -> Vec<String> {
     }
 }
 
+fn build_file_list_entry(
+    kind: ConfigFileKind,
+    name: &str,
+    text: String,
+    hash: &str,
+    unreadable: bool,
+) -> serde_json::Value {
+    let names_field = names_json_field(kind);
+    let names = if unreadable { Vec::new() } else { file_names(kind, &text) };
+    serde_json::json!({
+        "name": name,
+        "text": if unreadable { String::new() } else { text },
+        "hash": hash,
+        (names_field): names,
+        "unreadable": unreadable,
+    })
+}
+
 async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>) -> Response {
     let ctx = config_files_context(app_state);
     let entries = match list_entries(kind, kind.path(&ctx)).await {
         Ok(entries) => entries,
         Err(response) => return *response,
     };
-    let names_field = names_json_field(kind);
     let mut files = Vec::with_capacity(entries.len());
     let root = containment_root(kind.path(&ctx));
     // A link that leaves the directory is loaded by the config, but its content is not served.
@@ -690,49 +699,942 @@ async fn list_files(kind: ConfigFileKind, app_state: &Arc<AppState>) -> Response
             Ok(bytes) => bytes,
             Err(err) => {
                 error!("Failed to read {} file '{}': {err}", kind.label(), entry.name);
-                files.push(serde_json::json!({
-                    "name": entry.name, "text": "", "hash": "", (names_field): [], "unreadable": true
-                }));
+                files.push(build_file_list_entry(kind, &entry.name, String::new(), "", true));
                 continue;
             }
         };
         let hash = hash_of(&bytes);
         // One file that is not valid UTF-8 marks only itself unreadable; the others stay usable.
         let Ok(text) = String::from_utf8(bytes) else {
-            files.push(serde_json::json!({
-                "name": entry.name, "text": "", "hash": hash, (names_field): [], "unreadable": true
-            }));
+            files.push(build_file_list_entry(kind, &entry.name, String::new(), &hash, true));
             continue;
         };
-        let names = file_names(kind, &text);
-        files.push(serde_json::json!({
-            "name": entry.name, "text": text, "hash": hash, (names_field): names, "unreadable": false
-        }));
+        files.push(build_file_list_entry(kind, &entry.name, text, &hash, false));
     }
     Json(files).into_response()
 }
 
-async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, text: &str, hash: &str) -> Response {
-    if let Err(response) = check_text_size(kind, text) {
+fn validate_change_requests(kind: ConfigFileKind, changes: &[ConfigFileChangeDto]) -> Result<(), Box<Response>> {
+    if changes.is_empty() {
+        return Err(Box::new(plain_error(StatusCode::BAD_REQUEST, "no changes provided".to_string())));
+    }
+    if changes.len() > MAX_CONFIG_FILE_CHANGES {
+        return Err(Box::new(plain_error(
+            StatusCode::BAD_REQUEST,
+            format!("too many changes: {}, at most {MAX_CONFIG_FILE_CHANGES} are allowed", changes.len()),
+        )));
+    }
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    let mut seen_targets_ci: HashSet<String> = HashSet::new();
+    let check_name = |name: &str, is_well_formed: fn(&str) -> bool| {
+        if !is_well_formed(name) {
+            return Err(Box::new(file_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid {} file name '{name}'", kind.label()),
+                name,
+            )));
+        }
+        Ok(())
+    };
+    for change in changes {
+        match change {
+            ConfigFileChangeDto::Create { name, text } => {
+                check_name(name, is_well_formed_new_name)?;
+                check_text_size(kind, text)?;
+                if !seen_names.insert(name.as_str()) || !seen_targets_ci.insert(name.to_ascii_lowercase()) {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{name}' appears more than once in one request", kind.label()),
+                        name,
+                    )));
+                }
+            }
+            ConfigFileChangeDto::Save { name, text, .. } => {
+                check_name(name, is_well_formed_name)?;
+                check_text_size(kind, text)?;
+                if !seen_names.insert(name.as_str()) {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{name}' appears more than once in one request", kind.label()),
+                        name,
+                    )));
+                }
+            }
+            ConfigFileChangeDto::Rename { name, to, .. } => {
+                check_name(name, is_well_formed_name)?;
+                check_name(to, is_well_formed_new_name)?;
+                if !seen_names.insert(name.as_str())
+                    || !seen_names.insert(to.as_str())
+                    || !seen_targets_ci.insert(to.to_ascii_lowercase())
+                {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{to}' appears more than once in one request", kind.label()),
+                        to,
+                    )));
+                }
+            }
+            ConfigFileChangeDto::Delete { name, .. } => {
+                check_name(name, is_well_formed_name)?;
+                if !seen_names.insert(name.as_str()) {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{name}' appears more than once in one request", kind.label()),
+                        name,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum PlannedOp {
+    Create { name: String, logical_path: PathBuf, text: String },
+    Save { name: String, write_path: PathBuf, text: String, hash: String },
+    Rename { name: String, from_path: PathBuf, to: String, to_path: PathBuf, hash: String },
+    Delete { name: String, path: PathBuf, hash: String },
+}
+
+fn check_new_target_path(
+    kind: ConfigFileKind,
+    root: &std::path::Path,
+    entries: &[ConfigFileEntry],
+    target_name: &str,
+) -> Result<PathBuf, Box<Response>> {
+    let target_path = join_relative_path(root, target_name);
+    let Some(parent) = target_path.parent() else {
+        return Err(Box::new(file_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid {} file name '{target_name}'", kind.label()),
+            target_name,
+        )));
+    };
+    if !std::fs::metadata(parent).is_ok_and(|meta| meta.is_dir()) {
+        return Err(Box::new(file_error(
+            StatusCode::BAD_REQUEST,
+            format!("parent directory for {} file '{target_name}' does not exist", kind.label()),
+            target_name,
+        )));
+    }
+    // The loader does not follow links to directories.
+    if parent.ancestors().take_while(|dir| *dir != root).any(is_symlink) {
+        return Err(Box::new(file_error(
+            StatusCode::BAD_REQUEST,
+            format!("the directory of {} file '{target_name}' is a symlink", kind.label()),
+            target_name,
+        )));
+    }
+    if !resolves_inside(parent, root) {
+        return Err(Box::new(file_error(
+            StatusCode::BAD_REQUEST,
+            format!("{} file '{target_name}' resolves outside the {} directory", kind.label(), kind.label()),
+            target_name,
+        )));
+    }
+    let file_name = target_path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
+    if entries.iter().any(|entry| entry.name.eq_ignore_ascii_case(target_name))
+        || std::fs::symlink_metadata(&target_path).is_ok()
+        || has_case_insensitive_entry(parent, file_name)
+    {
+        return Err(Box::new(file_error(
+            StatusCode::CONFLICT,
+            format!("{} file '{target_name}' already exists", kind.label()),
+            target_name,
+        )));
+    }
+    Ok(target_path)
+}
+
+fn check_existing_entry(
+    kind: ConfigFileKind,
+    root: &std::path::Path,
+    entries: &[ConfigFileEntry],
+    name: &str,
+    symlink_action: Option<&str>,
+) -> Result<ConfigFileEntry, Box<Response>> {
+    let Some(entry) = entries.iter().find(|candidate| candidate.name == name).cloned() else {
+        return Err(Box::new(file_error(
+            StatusCode::NOT_FOUND,
+            format!("unknown {} file '{name}'", kind.label()),
+            name,
+        )));
+    };
+    if let Some(action) = symlink_action {
+        if is_symlink(&entry.path) {
+            return Err(Box::new(file_error(
+                StatusCode::BAD_REQUEST,
+                format!("{} file '{name}' is a symlink and cannot be {action}", kind.label()),
+                name,
+            )));
+        }
+    }
+    if !resolves_inside(&entry.path, root) {
+        return Err(Box::new(file_error(
+            StatusCode::BAD_REQUEST,
+            format!("{} file '{name}' resolves outside the {} directory", kind.label(), kind.label()),
+            name,
+        )));
+    }
+    Ok(entry)
+}
+
+async fn resolve_change_plan(
+    kind: ConfigFileKind,
+    ctx: &ConfigFilesContext,
+    changes: &[ConfigFileChangeDto],
+) -> Result<(Vec<ConfigFileEntry>, Vec<PlannedOp>, PathBuf), Box<Response>> {
+    let configured_path = kind.path(ctx);
+    let has_dir_only_op = changes.iter().any(|change| !matches!(change, ConfigFileChangeDto::Save { .. }));
+    if has_dir_only_op && !std::path::Path::new(configured_path).is_dir() {
+        return Err(Box::new(plain_error(
+            StatusCode::BAD_REQUEST,
+            format!("{} configuration must be a directory to create, rename, or delete files", kind.label()),
+        )));
+    }
+    let entries = list_entries(kind, configured_path).await?;
+    let root = containment_root(configured_path);
+    let mut ops = Vec::with_capacity(changes.len());
+    let mut touched_canonical: HashSet<PathBuf> = HashSet::new();
+    let mut deleted_names: HashSet<String> = HashSet::new();
+    let mut created_count = 0usize;
+    for change in changes {
+        match change {
+            ConfigFileChangeDto::Create { name, text } => {
+                let logical_path = check_new_target_path(kind, &root, &entries, name)?;
+                created_count += 1;
+                ops.push(PlannedOp::Create { name: name.clone(), logical_path, text: text.clone() });
+            }
+            ConfigFileChangeDto::Save { name, text, hash } => {
+                let entry = check_existing_entry(kind, &root, &entries, name, None)?;
+                let write_path = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                if !touched_canonical.insert(write_path.clone()) {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{name}' is changed more than once in one request", kind.label()),
+                        name,
+                    )));
+                }
+                ops.push(PlannedOp::Save { name: name.clone(), write_path, text: text.clone(), hash: hash.clone() });
+            }
+            ConfigFileChangeDto::Rename { name, to, hash } => {
+                let entry = check_existing_entry(kind, &root, &entries, name, Some("renamed"))?;
+                let canonical = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                if !touched_canonical.insert(canonical) {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{name}' is changed more than once in one request", kind.label()),
+                        name,
+                    )));
+                }
+                let to_path = check_new_target_path(kind, &root, &entries, to)?;
+                ops.push(PlannedOp::Rename {
+                    name: name.clone(),
+                    from_path: entry.path,
+                    to: to.clone(),
+                    to_path,
+                    hash: hash.clone(),
+                });
+            }
+            ConfigFileChangeDto::Delete { name, hash } => {
+                let entry = check_existing_entry(kind, &root, &entries, name, Some("deleted"))?;
+                let canonical = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+                if !touched_canonical.insert(canonical) {
+                    return Err(Box::new(file_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{} file '{name}' is changed more than once in one request", kind.label()),
+                        name,
+                    )));
+                }
+                deleted_names.insert(name.clone());
+                ops.push(PlannedOp::Delete { name: name.clone(), path: entry.path, hash: hash.clone() });
+            }
+        }
+    }
+    if !deleted_names.is_empty() {
+        let surviving = entries
+            .iter()
+            .filter(|entry| resolves_inside(&entry.path, &root) && !deleted_names.contains(&entry.name))
+            .count();
+        if surviving + created_count == 0 {
+            return Err(Box::new(plain_error(
+                StatusCode::BAD_REQUEST,
+                format!("cannot delete the last remaining {} file", kind.label()),
+            )));
+        }
+    }
+    Ok((entries, ops, root))
+}
+
+fn lock_sort_key(path: &std::path::Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+async fn acquire_write_locks(app_state: &AppState, ops: &[PlannedOp]) -> Vec<tuliprox_core::utils::FileWriteGuard> {
+    let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for op in ops {
+        match op {
+            PlannedOp::Create { logical_path, .. } => paths.push((lock_sort_key(logical_path), logical_path.clone())),
+            PlannedOp::Save { write_path, .. } => paths.push((lock_sort_key(write_path), write_path.clone())),
+            PlannedOp::Rename { from_path, to_path, .. } => {
+                paths.push((lock_sort_key(from_path), from_path.clone()));
+                paths.push((lock_sort_key(to_path), to_path.clone()));
+            }
+            PlannedOp::Delete { path, .. } => paths.push((lock_sort_key(path), path.clone())),
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    paths.dedup_by(|a, b| a.0 == b.0);
+    let mut guards = Vec::with_capacity(paths.len());
+    for (_, path) in paths {
+        guards.push(app_state.app_config.file_locks.write_lock(&path).await);
+    }
+    guards
+}
+
+enum FileMutation {
+    Create { path: PathBuf, text: String },
+    Save { write_path: PathBuf, text: String, previous_bytes: Vec<u8>, previous_mode: Option<u32> },
+    Rename { from_path: PathBuf, to_path: PathBuf, bytes: Vec<u8> },
+    Delete { path: PathBuf, previous_bytes: Vec<u8>, previous_mode: Option<u32> },
+}
+
+struct PreparedChanges {
+    validation_files: Vec<(String, PathBuf, String)>,
+    response_items: Vec<serde_json::Value>,
+    replaced_names: Vec<String>,
+    replaced_previous_texts: Vec<Option<String>>,
+    mutations: Vec<FileMutation>,
+    all_texts: Vec<String>,
+}
+
+async fn read_entry_bytes(kind: ConfigFileKind, entries: &[ConfigFileEntry]) -> Result<Vec<Vec<u8>>, Box<Response>> {
+    let mut all_bytes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match tokio::fs::read(&entry.path).await {
+            Ok(bytes) => all_bytes.push(bytes),
+            Err(err) => {
+                error!("Failed to read {} file '{}': {err}", kind.label(), entry.name);
+                return Err(Box::new(internal_server_error!()));
+            }
+        }
+    }
+    Ok(all_bytes)
+}
+
+fn verify_change_hashes(
+    kind: ConfigFileKind,
+    entries: &[ConfigFileEntry],
+    entry_bytes: &[Vec<u8>],
+    ops: &[PlannedOp],
+) -> Result<(), Box<Response>> {
+    let bytes_by_name: HashMap<&str, &[u8]> =
+        entries.iter().zip(entry_bytes.iter()).map(|(entry, bytes)| (entry.name.as_str(), bytes.as_slice())).collect();
+    for op in ops {
+        let (name, expected_hash) = match op {
+            PlannedOp::Create { .. } => continue,
+            PlannedOp::Save { name, hash, .. }
+            | PlannedOp::Rename { name, hash, .. }
+            | PlannedOp::Delete { name, hash, .. } => (name.as_str(), hash.as_str()),
+        };
+        let bytes = bytes_by_name.get(name).copied().unwrap_or_default();
+        let current_hash = hash_of(bytes);
+        if current_hash != expected_hash {
+            return Err(Box::new(conflict_response(kind, name, &current_hash)));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_changes(
+    kind: ConfigFileKind,
+    entries: &[ConfigFileEntry],
+    entry_bytes: Vec<Vec<u8>>,
+    root: &std::path::Path,
+    ops: &[PlannedOp],
+) -> Result<PreparedChanges, Box<Response>> {
+    verify_change_hashes(kind, entries, &entry_bytes, ops)?;
+
+    let mut save_by_name: HashMap<&str, &PlannedOp> = HashMap::new();
+    let mut save_by_canonical: HashMap<PathBuf, &str> = HashMap::new();
+    let mut rename_by_name: HashMap<&str, &PlannedOp> = HashMap::new();
+    let mut delete_by_name: HashMap<&str, &PlannedOp> = HashMap::new();
+    for op in ops {
+        match op {
+            PlannedOp::Create { .. } => {}
+            PlannedOp::Save { name, write_path, text, .. } => {
+                save_by_name.insert(name.as_str(), op);
+                save_by_canonical.insert(write_path.clone(), text.as_str());
+            }
+            PlannedOp::Rename { name, .. } => {
+                rename_by_name.insert(name.as_str(), op);
+            }
+            PlannedOp::Delete { name, .. } => {
+                delete_by_name.insert(name.as_str(), op);
+            }
+        }
+    }
+
+    // A link to a removed file would be listed here, but the loader could not open it.
+    let removed_targets: HashSet<PathBuf> = entries
+        .iter()
+        .filter(|entry| {
+            rename_by_name.contains_key(entry.name.as_str()) || delete_by_name.contains_key(entry.name.as_str())
+        })
+        .filter_map(|entry| std::fs::canonicalize(&entry.path).ok())
+        .collect();
+
+    let decode_utf8 = |name: &str, bytes: Vec<u8>| -> Result<String, Box<Response>> {
+        String::from_utf8(bytes).map_err(|_| {
+            Box::new(file_error(
+                StatusCode::BAD_REQUEST,
+                format!("{} file '{name}' is not valid UTF-8", kind.label()),
+                name,
+            ))
+        })
+    };
+
+    let mut new_entries: Vec<(String, PathBuf, String, bool)> = Vec::with_capacity(entries.len() + ops.len());
+    let mut replaced_names = Vec::new();
+    let mut replaced_previous_texts = Vec::new();
+    let mut mutations = Vec::new();
+
+    for (entry, bytes) in entries.iter().zip(entry_bytes) {
+        let inside_root = resolves_inside(&entry.path, root);
+        if let Some(PlannedOp::Save { write_path, text, .. }) = save_by_name.get(entry.name.as_str()) {
+            let previous_mode = file_mode(write_path);
+            replaced_names.push(entry.name.clone());
+            replaced_previous_texts.push(String::from_utf8(bytes.clone()).ok());
+            mutations.push(FileMutation::Save {
+                write_path: write_path.clone(),
+                text: text.clone(),
+                previous_bytes: bytes,
+                previous_mode,
+            });
+            new_entries.push((entry.name.clone(), entry.path.clone(), text.clone(), inside_root));
+        } else if let Some(PlannedOp::Rename { to, to_path, .. }) = rename_by_name.get(entry.name.as_str()) {
+            let text = decode_utf8(&entry.name, bytes.clone())?;
+            replaced_names.push(to.clone());
+            mutations.push(FileMutation::Rename { from_path: entry.path.clone(), to_path: to_path.clone(), bytes });
+            new_entries.push((to.clone(), to_path.clone(), text, true));
+        } else if let Some(PlannedOp::Delete { path, .. }) = delete_by_name.get(entry.name.as_str()) {
+            let previous_mode = file_mode(path);
+            replaced_previous_texts.push(String::from_utf8(bytes.clone()).ok());
+            mutations.push(FileMutation::Delete { path: path.clone(), previous_bytes: bytes, previous_mode });
+        } else if let Some(alias_text) =
+            std::fs::canonicalize(&entry.path).ok().and_then(|canonical| save_by_canonical.get(&canonical).copied())
+        {
+            replaced_names.push(entry.name.clone());
+            new_entries.push((entry.name.clone(), entry.path.clone(), alias_text.to_string(), inside_root));
+        } else if is_symlink(&entry.path)
+            && std::fs::canonicalize(&entry.path).is_ok_and(|target| removed_targets.contains(&target))
+        {
+            return Err(Box::new(file_error(
+                StatusCode::BAD_REQUEST,
+                format!("{} file '{}' is a link to a file that this change removes", kind.label(), entry.name),
+                &entry.name,
+            )));
+        } else {
+            let text = decode_utf8(&entry.name, bytes)?;
+            new_entries.push((entry.name.clone(), entry.path.clone(), text, inside_root));
+        }
+    }
+
+    for op in ops {
+        if let PlannedOp::Create { name, logical_path, text } = op {
+            replaced_names.push(name.clone());
+            mutations.push(FileMutation::Create { path: logical_path.clone(), text: text.clone() });
+            new_entries.push((name.clone(), logical_path.clone(), text.clone(), true));
+        }
+    }
+
+    Ok(build_prepared_changes(kind, new_entries, replaced_names, replaced_previous_texts, mutations))
+}
+
+fn build_prepared_changes(
+    kind: ConfigFileKind,
+    mut new_entries: Vec<(String, PathBuf, String, bool)>,
+    replaced_names: Vec<String>,
+    replaced_previous_texts: Vec<Option<String>>,
+    mutations: Vec<FileMutation>,
+) -> PreparedChanges {
+    new_entries.sort_by(|a, b| tuliprox_core::utils::cmp_config_yaml_paths(&a.1, &b.1));
+    let mut validation_files = Vec::with_capacity(new_entries.len());
+    let mut response_items = Vec::with_capacity(new_entries.len());
+    let mut all_texts = Vec::with_capacity(new_entries.len());
+    for (name, path, text, inside_root) in new_entries {
+        if inside_root {
+            let hash = hash_of(text.as_bytes());
+            response_items.push(build_file_list_entry(kind, &name, text.clone(), &hash, false));
+        }
+        all_texts.push(text.clone());
+        validation_files.push((name, path, text));
+    }
+    PreparedChanges { validation_files, response_items, replaced_names, replaced_previous_texts, mutations, all_texts }
+}
+
+async fn backup_mutations(ctx: &ConfigFilesContext, mutations: &[FileMutation]) -> Result<(), String> {
+    for mutation in mutations {
+        let path = match mutation {
+            FileMutation::Create { .. } => continue,
+            FileMutation::Save { write_path, text, previous_bytes, .. } => {
+                if text.as_bytes() == previous_bytes.as_slice() {
+                    continue;
+                }
+                write_path
+            }
+            FileMutation::Rename { from_path, .. } => from_path,
+            FileMutation::Delete { path, .. } => path,
+        };
+        crate::config_loader::backup_config_text_file(path, &ctx.backup_dir).await.map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+/// Why a change stopped. An editor on the server does not know the file locks, so a file can change until the end.
+#[derive(Debug)]
+enum ApplyError {
+    ChangedElsewhere(String),
+    Failed(String),
+    /// A file could not get its name back, the message says where its content is.
+    NotRestored(String),
+}
+
+impl ApplyError {
+    fn message(&self) -> &str {
+        match self {
+            Self::ChangedElsewhere(message) | Self::Failed(message) | Self::NotRestored(message) => message,
+        }
+    }
+}
+
+impl From<std::io::Error> for ApplyError {
+    fn from(err: std::io::Error) -> Self { Self::Failed(err.to_string()) }
+}
+
+/// A checked file that is gone was removed by someone else.
+fn access_error(err: std::io::Error, path: &std::path::Path) -> ApplyError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        changed_elsewhere(path)
+    } else {
+        err.into()
+    }
+}
+
+fn changed_elsewhere(path: &std::path::Path) -> ApplyError {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ApplyError::ChangedElsewhere(format!("file '{name}' was changed by someone else in the meantime"))
+}
+
+/// A name in the same directory that the configuration loader ignores.
+fn hidden_sibling(path: &std::path::Path) -> PathBuf { path.with_file_name(format!(".{:016x}.tmp", fastrand::u64(..))) }
+
+async fn blocking_io<T: Send + 'static>(
+    task: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(task).await.unwrap_or_else(|err| Err(std::io::Error::other(err)))
+}
+
+/// Gives a file its new name, but never replaces another file. `from` is one of the hidden names, or both names were
+/// already renamed in one step.
+async fn move_to_free_name(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
+    let paths = (from.to_path_buf(), to.to_path_buf());
+    match blocking_io(move || move_file_to_free_name(&paths.0, &paths.1)).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(changed_elsewhere(to)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(changed_elsewhere(from)),
+        // Some file systems can neither refuse a taken name nor link, an empty file reserves the name there.
+        Err(_) => reserve_and_rename(from, to).await,
+    }
+}
+
+async fn exchange(first: &std::path::Path, second: &std::path::Path) -> std::io::Result<bool> {
+    let paths = (first.to_path_buf(), second.to_path_buf());
+    blocking_io(move || exchange_files(&paths.0, &paths.1)).await
+}
+
+async fn reserve_and_rename(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
+    match tokio::fs::OpenOptions::new().write(true).create_new(true).open(to).await {
+        Ok(placeholder) => drop(placeholder.into_std().await),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(changed_elsewhere(to)),
+        Err(err) => return Err(err.into()),
+    }
+    if let Err(err) = tokio::fs::rename(from, to).await {
+        let _ = tokio::fs::remove_file(to).await;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Takes a file out of the configuration, but only with the content that was checked.
+async fn set_aside(path: &std::path::Path, checked: &[u8]) -> Result<PathBuf, ApplyError> {
+    let aside = hidden_sibling(path);
+    tokio::fs::rename(path, &aside).await.map_err(|err| access_error(err, path))?;
+    let err = match tokio::fs::read(&aside).await {
+        Ok(bytes) if bytes == checked => return Ok(aside),
+        Ok(_) => changed_elsewhere(path),
+        Err(err) => err.into(),
+    };
+    Err(put_back(&aside, path, err).await)
+}
+
+/// Returns `reason`, or that the file could not get its name back.
+async fn put_back(aside: &std::path::Path, path: &std::path::Path, reason: ApplyError) -> ApplyError {
+    match move_to_free_name(aside, path).await {
+        Ok(()) => reason,
+        Err(err) => not_restored(aside, path, err.message()),
+    }
+}
+
+fn not_restored(aside: &std::path::Path, path: &std::path::Path, reason: &str) -> ApplyError {
+    error!("Failed to put '{}' back, its content is in '{}': {reason}", path.display(), aside.display());
+    let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    ApplyError::NotRestored(format!("file '{}' could not be put back, its content is in '{}'", name(path), name(aside)))
+}
+
+async fn write_text(path: &std::path::Path, text: &str) -> Result<(), ApplyError> {
+    let default_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("config.yml");
+    crate::config_loader::write_config_text_file_without_backup(&path.to_string_lossy(), text, default_name)
+        .await
+        .map(|_| ())
+        .map_err(|err| ApplyError::Failed(err.to_string()))
+}
+
+/// `false` when there was nothing to do.
+async fn apply_mutation(mutation: &FileMutation) -> Result<bool, ApplyError> {
+    match mutation {
+        FileMutation::Create { path, text } => {
+            let draft = hidden_sibling(path);
+            write_text(&draft, text).await?;
+            if let Err(err) = move_to_free_name(&draft, path).await {
+                let _ = tokio::fs::remove_file(&draft).await;
+                return Err(err);
+            }
+        }
+        FileMutation::Save { write_path, text, previous_bytes, .. } => {
+            if text.as_bytes() == previous_bytes.as_slice() {
+                let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
+                return if current == *previous_bytes { Ok(false) } else { Err(changed_elsewhere(write_path)) };
+            }
+            replace_checked(write_path, previous_bytes, text.as_bytes(), file_mode(write_path)).await?;
+        }
+        FileMutation::Rename { from_path, to_path, bytes } => move_checked(from_path, to_path, bytes).await?,
+        FileMutation::Delete { path, previous_bytes, .. } => remove_checked(path, previous_bytes).await?,
+    }
+    Ok(true)
+}
+
+/// Like the change itself, the way back leaves a file alone that someone else edited meanwhile.
+async fn undo_mutation(mutation: &FileMutation) -> Result<(), ApplyError> {
+    match mutation {
+        FileMutation::Create { path, text } => remove_checked(path, text.as_bytes()).await,
+        FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
+            replace_checked(write_path, text.as_bytes(), previous_bytes, *previous_mode).await
+        }
+        FileMutation::Rename { from_path, to_path, bytes } => move_checked(to_path, from_path, bytes).await,
+        FileMutation::Delete { path, previous_bytes, previous_mode } => {
+            restore_to_free_name(path, previous_bytes, *previous_mode).await
+        }
+    }
+}
+
+/// The file has one of the two names all the time where the file system can rename in one step.
+async fn move_checked(from: &std::path::Path, to: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let paths = (from.to_path_buf(), to.to_path_buf());
+    match blocking_io(move || rename_to_free_name(&paths.0, &paths.1)).await {
+        Ok(true) => {}
+        Ok(false) => return move_by_hidden_name(from, to, checked).await,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(changed_elsewhere(to)),
+        Err(err) => return Err(access_error(err, from)),
+    }
+    let err = match tokio::fs::read(to).await {
+        Ok(bytes) if bytes == checked => return Ok(()),
+        Ok(_) => changed_elsewhere(from),
+        Err(err) => err.into(),
+    };
+    Err(put_back(to, from, err).await)
+}
+
+/// For file systems that cannot refuse a taken name: only a hidden name is ever removed.
+async fn move_by_hidden_name(from: &std::path::Path, to: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(from, checked).await?;
+    match move_to_free_name(&aside, to).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(put_back(&aside, from, err).await),
+    }
+}
+
+async fn remove_checked(path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(path, checked).await?;
+    match tokio::fs::remove_file(&aside).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(put_back(&aside, path, err.into()).await),
+    }
+}
+
+/// The new text gets the name of the old one in one step, then the old one is checked.
+async fn replace_checked(
+    path: &std::path::Path,
+    checked: &[u8],
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), ApplyError> {
+    let draft = hidden_sibling(path);
+    let replaced = match restore_previous_file(&draft, bytes, mode).await {
+        Ok(()) => match exchange(&draft, path).await {
+            Ok(true) => return settle_exchange(&draft, path, checked, bytes).await,
+            Ok(false) => swap_in(&draft, path, checked).await,
+            Err(err) => Err(access_error(err, path)),
+        },
+        Err(err) => Err(err.into()),
+    };
+    if replaced.is_err() {
+        let _ = tokio::fs::remove_file(&draft).await;
+    }
+    replaced
+}
+
+/// `displaced` holds what had the name before. An edit in there gets the name back.
+async fn settle_exchange(
+    displaced: &std::path::Path,
+    path: &std::path::Path,
+    checked: &[u8],
+    bytes: &[u8],
+) -> Result<(), ApplyError> {
+    let result = match tokio::fs::read(displaced).await {
+        Ok(found) if found == checked => Ok(()),
+        found => {
+            match exchange(displaced, path).await {
+                Ok(true) => {}
+                Ok(false) => return Err(not_restored(displaced, path, "names cannot be swapped")),
+                Err(err) => return Err(not_restored(displaced, path, &err.to_string())),
+            }
+            // Only the own text may go, a second edit can have replaced it.
+            if !tokio::fs::read(displaced).await.is_ok_and(|own| own == bytes) {
+                return Err(not_restored(displaced, path, "it was changed again"));
+            }
+            Err(found.map_or_else(ApplyError::from, |_| changed_elsewhere(path)))
+        }
+    };
+    if let Err(err) = tokio::fs::remove_file(displaced).await {
+        error!("Failed to remove '{}': {err}", displaced.display());
+    }
+    result
+}
+
+/// For file systems that cannot swap two names: the name is free for a moment.
+async fn swap_in(draft: &std::path::Path, path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(path, checked).await?;
+    if let Err(err) = move_to_free_name(draft, path).await {
+        return Err(put_back(&aside, path, err).await);
+    }
+    if let Err(err) = tokio::fs::remove_file(&aside).await {
+        error!("Failed to remove '{}': {err}", aside.display());
+    }
+    Ok(())
+}
+
+async fn restore_to_free_name(path: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> Result<(), ApplyError> {
+    let draft = hidden_sibling(path);
+    let restored = match restore_previous_file(&draft, bytes, mode).await {
+        Ok(()) => move_to_free_name(&draft, path).await,
+        Err(err) => Err(err.into()),
+    };
+    if restored.is_err() {
+        let _ = tokio::fs::remove_file(&draft).await;
+    }
+    restored
+}
+
+/// New files first and deletions last, so an interruption keeps as much as possible. Returns what was applied.
+async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<&FileMutation>, Result<(), ApplyError>) {
+    let order = |mutation: &&FileMutation| match mutation {
+        FileMutation::Create { .. } => 0,
+        FileMutation::Save { .. } => 1,
+        FileMutation::Rename { .. } => 2,
+        FileMutation::Delete { .. } => 3,
+    };
+    let mut ordered: Vec<&FileMutation> = mutations.iter().collect();
+    ordered.sort_by_key(order);
+    let mut applied = Vec::new();
+    for mutation in ordered {
+        match apply_mutation(mutation).await {
+            Ok(true) => applied.push(mutation),
+            Ok(false) => {}
+            Err(err) => return (applied, Err(err)),
+        }
+    }
+    (applied, Ok(()))
+}
+
+/// Removed files are not recorded: the watcher then reloads once more, which also covers a file that came back meanwhile.
+async fn mark_template_writes(app_state: &AppState, mutations: &[FileMutation]) {
+    for mutation in mutations {
+        match mutation {
+            FileMutation::Create { path, text } => {
+                app_state.app_config.file_locks.mark_internal_write_content(path, text.as_bytes()).await;
+            }
+            FileMutation::Save { write_path, text, .. } => {
+                app_state.app_config.file_locks.mark_internal_write_content(write_path, text.as_bytes()).await;
+            }
+            FileMutation::Rename { to_path, bytes, .. } => {
+                app_state.app_config.file_locks.mark_internal_write_content(to_path, bytes).await;
+            }
+            FileMutation::Delete { .. } => {}
+        }
+    }
+}
+
+async fn undo_mutations(kind: ConfigFileKind, app_state: &AppState, applied: &[&FileMutation]) -> bool {
+    let mut undo_ok = true;
+    for mutation in applied.iter().rev() {
+        let path = match mutation {
+            FileMutation::Create { path, .. } | FileMutation::Delete { path, .. } => path,
+            FileMutation::Save { write_path, .. } => write_path,
+            FileMutation::Rename { from_path, .. } => from_path,
+        };
+        if let Err(err) = undo_mutation(mutation).await {
+            error!("Failed to undo the change of {} file '{}': {}", kind.label(), path.display(), err.message());
+            undo_ok = false;
+            continue;
+        }
+        let restored = match mutation {
+            FileMutation::Create { .. } => continue,
+            FileMutation::Save { previous_bytes, .. } | FileMutation::Delete { previous_bytes, .. } => previous_bytes,
+            FileMutation::Rename { bytes, .. } => bytes,
+        };
+        if kind == ConfigFileKind::Template {
+            app_state.app_config.file_locks.mark_internal_write_content(path, restored).await;
+        }
+    }
+    undo_ok
+}
+
+/// Whether the files are as they were before, and the text of the answer.
+async fn undo_and_reload(
+    kind: ConfigFileKind,
+    app_state: &Arc<AppState>,
+    applied: &[&FileMutation],
+    redaction_texts: &[String],
+    single_save_name: Option<&str>,
+) -> (bool, String) {
+    if applied.is_empty() {
+        let answer = match single_save_name {
+            Some(name) => format!("{} file '{name}' could not be saved; no files were modified", kind.title()),
+            None => format!("{} changes failed; no files were modified", kind.title()),
+        };
+        return (true, answer);
+    }
+    if !undo_mutations(kind, app_state, applied).await {
+        let answer = match single_save_name {
+            Some(name) => format!(
+                "{} file '{name}' could not be loaded and the previous file could not be written back",
+                kind.title()
+            ),
+            None => format!("{} changes failed and rolling back the files failed", kind.title()),
+        };
+        return (false, answer);
+    }
+    let answer = match load_kind(kind, app_state, false).await {
+        Err(reload_err) => {
+            let message = redact_env_values(&reload_err.to_string(), redaction_texts);
+            error!("Failed to reload restored {} files: {message}", kind.label());
+            match single_save_name {
+                Some(name) => format!(
+                    "{} file '{name}' could not be loaded; the previous file was written back, but reloading it failed",
+                    kind.title()
+                ),
+                None => format!(
+                    "{} changes failed; the previous files were restored, but reloading them failed",
+                    kind.title()
+                ),
+            }
+        }
+        Ok(()) => match single_save_name {
+            Some(name) => format!("{} file '{name}' could not be loaded, the previous file was restored", kind.title()),
+            None => format!("{} changes failed, the previous files were restored", kind.title()),
+        },
+    };
+    (true, answer)
+}
+
+async fn apply_error_response(
+    kind: ConfigFileKind,
+    app_state: &Arc<AppState>,
+    err: &ApplyError,
+    applied: &[&FileMutation],
+    redaction_texts: &[String],
+    single_save_name: Option<&str>,
+) -> Response {
+    let message = redact_env_values(err.message(), redaction_texts);
+    error!("Failed to apply {} file changes: {message}", kind.label());
+    let (restored, answer) = undo_and_reload(kind, app_state, applied, redaction_texts, single_save_name).await;
+    match err {
+        ApplyError::ChangedElsewhere(_) if restored => {
+            plain_error(StatusCode::CONFLICT, format!("{answer}: {message}"))
+        }
+        // The other answer would say that nothing changed.
+        ApplyError::NotRestored(_) if restored => plain_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        ApplyError::NotRestored(_) => plain_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{answer}: {message}")),
+        _ => plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer),
+    }
+}
+
+/// Runs detached from the request: a client that disconnects must not stop the change between two files.
+async fn execute_changes(
+    kind: ConfigFileKind,
+    app_state: &Arc<AppState>,
+    changes: Vec<ConfigFileChangeDto>,
+    dry_run: bool,
+    single_save_name: Option<String>,
+) -> Response {
+    let app_state = Arc::clone(app_state);
+    let task =
+        tokio::spawn(
+            async move { run_changes(kind, &app_state, &changes, dry_run, single_save_name.as_deref()).await },
+        );
+    match task.await {
+        Ok(response) => response,
+        Err(err) => {
+            error!("The change of {} files ended unexpectedly: {err}", kind.label());
+            internal_server_error!()
+        }
+    }
+}
+
+async fn run_changes(
+    kind: ConfigFileKind,
+    app_state: &Arc<AppState>,
+    changes: &[ConfigFileChangeDto],
+    dry_run: bool,
+    single_save_name: Option<&str>,
+) -> Response {
+    if let Err(response) = validate_change_requests(kind, changes) {
         return *response;
     }
     let _save_lock = app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await;
     let ctx = config_files_context(app_state);
-    let (entry, entries) = match resolve_entry(kind, &ctx, name).await {
-        Ok(resolved) => resolved,
+    let (entries, ops, root) = match resolve_change_plan(kind, &ctx, changes).await {
+        Ok(plan) => plan,
         Err(response) => return *response,
     };
-    let _file_lock = app_state.app_config.file_locks.write_lock(&entry.path).await;
-    let texts = match read_texts(kind, &entries, &entry, text).await {
-        Ok(texts) => texts,
+    let _file_locks = acquire_write_locks(app_state, &ops).await;
+    let entry_bytes = match read_entry_bytes(kind, &entries).await {
+        Ok(bytes) => bytes,
         Err(response) => return *response,
     };
-    let current_hash = hash_of(&texts.target_bytes);
-    if current_hash != hash {
-        return conflict_response(kind, name, &current_hash);
-    }
-    let current_bytes = texts.target_bytes.clone();
-    let all_texts: Vec<String> = texts.files.iter().map(|(_, _, text)| text.clone()).collect();
+    let prepared = match prepare_changes(kind, &entries, entry_bytes, &root, &ops) {
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
+    };
     let hdhr = app_state.app_config.config.load().get_hdhr_device_overview();
     let live_ids = match kind {
         ConfigFileKind::Mapping => live_mapping_ids(app_state),
@@ -742,35 +1644,68 @@ async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, 
         Ok(users) => users,
         Err(response) => return *response,
     };
-    if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
+    if let Err(response) = run_validation(ValidationRequest {
+        kind,
+        ctx: &ctx,
+        files: prepared.validation_files,
+        replaced_names: prepared.replaced_names,
+        replaced_previous_texts: prepared.replaced_previous_texts.clone(),
+        hdhr,
+        live_ids,
+        stored_users,
+    })
+    .await
+    {
         return *response;
     }
+    if dry_run {
+        return Json(prepared.response_items).into_response();
+    }
 
-    let path_str = entry.path.to_string_lossy().into_owned();
-    let default_name =
-        entry.path.file_name().map_or_else(|| name.to_string(), |value| value.to_string_lossy().into_owned());
-    if let Err(err) =
-        crate::config_loader::write_config_text_file(&path_str, &ctx.backup_dir, text, &default_name, None).await
-    {
-        let message = redact_env_values(&err.to_string(), &all_texts);
-        error!("Failed to save {} file '{name}': {message}", kind.label());
+    let mut redaction_extra = prepared.all_texts;
+    redaction_extra.extend(prepared.replaced_previous_texts.into_iter().flatten());
+    let redaction_texts = collect_redaction_texts(kind, &ctx, &redaction_extra);
+
+    if let Err(err) = backup_mutations(&ctx, &prepared.mutations).await {
+        let message = redact_env_values(&err, &redaction_texts);
+        error!("Failed to back up {} files before changes: {message}", kind.label());
         return plain_error(StatusCode::INTERNAL_SERVER_ERROR, message);
     }
-
-    let rollback = ReloadRollback {
-        kind,
-        app_state,
-        ctx: &ctx,
-        entry: &entry,
-        name,
-        new_text: text,
-        current_bytes: &current_bytes,
-        all_texts,
-    };
-    if let Err(answer) = reload_or_rollback(rollback).await {
+    let (applied, write_res) = apply_mutations(&prepared.mutations).await;
+    if let Err(err) = write_res {
+        return apply_error_response(kind, app_state, &err, &applied, &redaction_texts, single_save_name).await;
+    }
+    if let Err(err) = load_kind(kind, app_state, true).await {
+        let message = redact_env_values(&err.to_string(), &redaction_texts);
+        let reloads = match kind {
+            ConfigFileKind::Mapping => "mappings",
+            ConfigFileKind::Template => "templates",
+        };
+        error!("Failed to reload {reloads} after changes: {message}");
+        let (_, answer) = undo_and_reload(kind, app_state, &applied, &redaction_texts, single_save_name).await;
         return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
     }
-    Json(ConfigFileSavedDto { name: name.to_string(), hash: hash_of(text.as_bytes()) }).into_response()
+    if kind == ConfigFileKind::Template {
+        mark_template_writes(app_state, &prepared.mutations).await;
+    }
+    if let Some(name) = single_save_name {
+        let hash = match changes.first() {
+            Some(ConfigFileChangeDto::Save { text, .. }) => hash_of(text.as_bytes()),
+            _ => String::new(),
+        };
+        return Json(ConfigFileSavedDto { name: name.to_string(), hash }).into_response();
+    }
+    Json(prepared.response_items).into_response()
+}
+
+async fn apply_changes(kind: ConfigFileKind, app_state: &Arc<AppState>, dto: ConfigFileChangesDto) -> Response {
+    execute_changes(kind, app_state, dto.changes, dto.dry_run, None).await
+}
+
+async fn save_file(kind: ConfigFileKind, app_state: &Arc<AppState>, name: &str, text: &str, hash: &str) -> Response {
+    let changes =
+        vec![ConfigFileChangeDto::Save { name: name.to_string(), text: text.to_string(), hash: hash.to_string() }];
+    execute_changes(kind, app_state, changes, false, Some(name.to_string())).await
 }
 
 async fn check_file(
@@ -808,7 +1743,19 @@ async fn check_file(
         Ok(users) => users,
         Err(response) => return *response,
     };
-    if let Err(response) = run_validation(kind, &ctx, texts, name, hdhr, live_ids, stored_users).await {
+    let previous_text = String::from_utf8(texts.target_bytes).ok();
+    if let Err(response) = run_validation(ValidationRequest {
+        kind,
+        ctx: &ctx,
+        files: texts.files,
+        replaced_names: vec![name.to_string()],
+        replaced_previous_texts: vec![previous_text],
+        hdhr,
+        live_ids,
+        stored_users,
+    })
+    .await
+    {
         return *response;
     }
     Json(ConfigFileCheckResultDto { valid: true }).into_response()
@@ -825,6 +1772,12 @@ pub(crate) fn register_config_files(kind: ConfigFileKind, router: Router<Arc<App
             format!("{prefix}/check").as_str(),
             post(move |State(app_state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
                 check_file(kind, &app_state, &dto.name, &dto.text, dto.hash.as_deref()).await
+            }),
+        )
+        .route(
+            format!("{prefix}/changes").as_str(),
+            post(move |State(app_state): State<Arc<AppState>>, Json(dto): Json<ConfigFileChangesDto>| async move {
+                apply_changes(kind, &app_state, dto).await
             }),
         );
     if kind == ConfigFileKind::Mapping {
@@ -858,6 +1811,17 @@ pub(crate) fn register_config_files_with_permissions(
             check_file(kind, &state, &dto.name, &dto.text, dto.hash.as_deref()).await
         }),
     );
+    // The answer holds the text of every file, so it also needs the read permission.
+    let change = Router::new()
+        .route(
+            format!("{prefix}/changes").as_str(),
+            post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileChangesDto>| async move {
+                apply_changes(kind, &state, dto).await
+            }),
+        )
+        .layer(permission_layer!(app_state, Permission::ConfigRead))
+        .layer(permission_layer!(app_state, Permission::ConfigWrite))
+        .layer(DefaultBodyLimit::max(MAX_CONFIG_FILE_BODY_BYTES));
     if kind == ConfigFileKind::Mapping {
         write = write.route(format!("{prefix}/test").as_str(), post(super::v1_api_mapping_files::mapping_test_run));
     }
@@ -874,5 +1838,275 @@ pub(crate) fn register_config_files_with_permissions(
         )
         .layer(permission_layer!(app_state, Permission::ConfigWrite))
         .layer(DefaultBodyLimit::max(MAX_CONFIG_FILE_BODY_BYTES));
-    Router::new().merge(read).merge(write)
+    Router::new().merge(read).merge(change).merge(write)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conflict<T>(result: &Result<T, ApplyError>) -> bool { matches!(result, Err(ApplyError::ChangedElsewhere(_))) }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn an_edit_on_the_server_stops_every_kind_of_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a.yml"), dir.path().join("b.yml"));
+        std::fs::write(&a, "edited").expect("write");
+        std::fs::write(&b, "other").expect("write");
+        let checked = b"checked".to_vec();
+        let free = dir.path().join("free.yml");
+        let changes = [
+            FileMutation::Create { path: b.clone(), text: "new".to_string() },
+            FileMutation::Save {
+                write_path: a.clone(),
+                text: "new".to_string(),
+                previous_bytes: checked.clone(),
+                previous_mode: None,
+            },
+            FileMutation::Save {
+                write_path: a.clone(),
+                text: "checked".to_string(),
+                previous_bytes: checked.clone(),
+                previous_mode: None,
+            },
+            FileMutation::Rename { from_path: a.clone(), to_path: free, bytes: checked.clone() },
+            FileMutation::Rename { from_path: a.clone(), to_path: b.clone(), bytes: b"edited".to_vec() },
+            FileMutation::Delete { path: a.clone(), previous_bytes: checked, previous_mode: None },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            assert!(conflict(&apply_mutation(change).await), "change {index}");
+            assert_eq!(names_in(dir.path()), ["a.yml", "b.yml"], "change {index}");
+            assert_eq!(std::fs::read(&a).expect("read"), b"edited", "change {index}");
+            assert_eq!(std::fs::read(&b).expect("read"), b"other", "change {index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_gone_counts_as_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gone.yml");
+        let save = FileMutation::Save {
+            write_path: path.clone(),
+            text: "new".to_string(),
+            previous_bytes: b"checked".to_vec(),
+            previous_mode: None,
+        };
+        let delete = FileMutation::Delete { path, previous_bytes: b"checked".to_vec(), previous_mode: None };
+        assert!(conflict(&apply_mutation(&save).await));
+        assert!(conflict(&apply_mutation(&delete).await));
+        assert_eq!(names_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_can_not_go_back_is_reported_with_its_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (aside, path) = (dir.path().join(".x.tmp"), dir.path().join("a.yml"));
+        std::fs::write(&aside, "a").expect("write");
+        std::fs::write(&path, "new").expect("write");
+        let err = put_back(&aside, &path, changed_elsewhere(&path)).await;
+        assert!(matches!(err, ApplyError::NotRestored(_)));
+        assert!(err.message().contains("a.yml") && err.message().contains(".x.tmp"), "{}", err.message());
+        assert_eq!(names_in(dir.path()), [".x.tmp", "a.yml"]);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_undoes_the_changes_before_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = crate::api::model::create_test_app_state(tuliprox_core::model::Config::default());
+        let (a, b) = (dir.path().join("a.yml"), dir.path().join("b.yml"));
+        std::fs::write(&a, "a").expect("write");
+        std::fs::write(&b, "edited").expect("write");
+        let mutations = [
+            FileMutation::Delete { path: b.clone(), previous_bytes: b"b".to_vec(), previous_mode: None },
+            FileMutation::Rename { from_path: a.clone(), to_path: dir.path().join("c.yml"), bytes: b"a".to_vec() },
+            FileMutation::Create { path: dir.path().join("d.yml"), text: "d".to_string() },
+        ];
+        let (applied, result) = apply_mutations(&mutations).await;
+        assert!(conflict(&result));
+        assert_eq!(applied.len(), 2);
+        let err = result.expect_err("conflict");
+        let response = apply_error_response(ConfigFileKind::Mapping, &app_state, &err, &applied, &[], None).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(names_in(dir.path()), ["a.yml", "b.yml"]);
+        assert_eq!(std::fs::read(&b).expect("read"), b"edited");
+    }
+
+    #[tokio::test]
+    async fn the_way_back_restores_every_kind_of_change_or_leaves_a_new_edit_alone() {
+        for edited in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = |name: &str| dir.path().join(name);
+            for name in ["save", "from", "delete"] {
+                std::fs::write(path(name), "old").expect("write");
+            }
+            let old = b"old".to_vec();
+            let changes = [
+                FileMutation::Create { path: path("create"), text: "new".to_string() },
+                FileMutation::Save {
+                    write_path: path("save"),
+                    text: "new".to_string(),
+                    previous_bytes: old.clone(),
+                    previous_mode: None,
+                },
+                FileMutation::Rename { from_path: path("from"), to_path: path("to"), bytes: old.clone() },
+                FileMutation::Delete { path: path("delete"), previous_bytes: old, previous_mode: None },
+            ];
+            let (applied, result) = apply_mutations(&changes).await;
+            assert!(result.is_ok());
+            assert_eq!(names_in(dir.path()), ["create", "save", "to"]);
+            if edited {
+                for name in ["create", "save", "to", "delete"] {
+                    std::fs::write(path(name), "edited").expect("write");
+                }
+            }
+            for change in applied {
+                assert_eq!(conflict(&undo_mutation(change).await), edited);
+            }
+            let (names, text): (&[&str], &[u8]) = if edited {
+                (&["create", "delete", "save", "to"], b"edited")
+            } else {
+                (&["delete", "from", "save"], b"old")
+            };
+            assert_eq!(names_in(dir.path()), names);
+            for name in names {
+                assert_eq!(std::fs::read(path(name)).expect("read"), text, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_was_swapped_out_gets_its_name_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, displaced) = (dir.path().join("a.yml"), dir.path().join("displaced"));
+        let read = |path: &std::path::Path| std::fs::read(path).ok();
+        let set = |own: &str| {
+            std::fs::write(&path, own).expect("write");
+            std::fs::write(&displaced, "edited").expect("write");
+        };
+        set("new");
+        if !exchange(&path, &displaced).await.expect("exchange") {
+            return;
+        }
+        set("new");
+        assert!(conflict(&settle_exchange(&displaced, &path, b"old", b"new").await));
+        assert_eq!((read(&path), read(&displaced)), (Some(b"edited".to_vec()), None));
+        set("edited again");
+        let result = settle_exchange(&displaced, &path, b"old", b"new").await;
+        assert!(matches!(result, Err(ApplyError::NotRestored(_))));
+        assert_eq!((read(&path), read(&displaced)), (Some(b"edited".to_vec()), Some(b"edited again".to_vec())));
+    }
+
+    #[tokio::test]
+    async fn saving_works_without_swapping_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, draft) = (dir.path().join("a.yml"), dir.path().join("draft"));
+        std::fs::write(&path, "old").expect("write");
+        std::fs::write(&draft, "new").expect("write");
+        assert!(conflict(&swap_in(&draft, &path, b"other").await));
+        assert_eq!(std::fs::read(&path).expect("read"), b"old");
+        assert!(swap_in(&draft, &path, b"old").await.is_ok());
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn renaming_works_without_a_rename_that_refuses_taken_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("dir");
+        let (from, taken, free) = (dir.path().join("a.yml"), sub.join("b.yml"), sub.join("c.yml"));
+        std::fs::write(&from, "a").expect("write");
+        std::fs::write(&taken, "b").expect("write");
+        assert!(conflict(&move_by_hidden_name(&from, &free, b"other").await));
+        assert!(conflict(&move_by_hidden_name(&from, &taken, b"a").await));
+        assert_eq!(names_in(dir.path()), ["a.yml", "sub"]);
+        assert_eq!(names_in(&sub), ["b.yml"]);
+        assert_eq!(std::fs::read(&from).expect("read"), b"a");
+        assert_eq!(std::fs::read(&taken).expect("read"), b"b");
+        assert!(move_by_hidden_name(&from, &free, b"a").await.is_ok());
+        assert_eq!(names_in(dir.path()), ["sub"]);
+        assert_eq!(names_in(&sub), ["b.yml", "c.yml"]);
+        assert_eq!(std::fs::read(&free).expect("read"), b"a");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_while_saving_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.yml");
+        std::fs::write(&path, "old").expect("write");
+        let aside = set_aside(&path, b"old").await.expect("aside");
+        std::fs::write(&path, "edited").expect("write");
+        let draft = dir.path().join("draft");
+        std::fs::write(&draft, "new").expect("write");
+        assert!(conflict(&move_to_free_name(&draft, &path).await));
+        let kept = put_back(&aside, &path, changed_elsewhere(&path)).await;
+        assert!(matches!(kept, ApplyError::NotRestored(_)));
+        assert_eq!(std::fs::read(&path).expect("read"), b"edited");
+        assert_eq!(std::fs::read(&aside).expect("read"), b"old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_keeps_the_mode_and_leaves_no_other_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.yml");
+        std::fs::write(&path, "old").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        let save = |checked: &[u8]| FileMutation::Save {
+            write_path: path.clone(),
+            text: "new".to_string(),
+            previous_bytes: checked.to_vec(),
+            previous_mode: file_mode(&path),
+        };
+        assert!(conflict(&apply_mutation(&save(b"other")).await));
+        assert_eq!(std::fs::read(&path).expect("read"), b"old");
+        assert!(matches!(apply_mutation(&save(b"old")).await, Ok(true)));
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert_eq!(std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_name_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, taken, free) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        std::fs::write(&from, "a").expect("write");
+        std::fs::write(&taken, "b").expect("write");
+        assert!(conflict(&reserve_and_rename(&from, &taken).await));
+        assert_eq!(std::fs::read(&taken).expect("read"), b"b");
+        assert!(reserve_and_rename(&from, &free).await.is_ok());
+        assert_eq!(names_in(dir.path()), ["b", "c"]);
+        assert_eq!(std::fs::read(&free).expect("read"), b"a");
+    }
+
+    #[test]
+    fn new_names_are_ones_that_the_loader_finds_and_a_backup_can_hold() {
+        assert!(is_well_formed_new_name("sub/a.yml"));
+        for name in ["archive~/a.yml", "archive.swp/a.yml", "archive.SWP/a.yml", ".git/a.yml", "a.txt"] {
+            assert!(!is_well_formed_new_name(name), "{name}");
+        }
+        let longest = "a".repeat(MAX_CONFIG_FILE_BASE_NAME_BYTES - 4);
+        assert!(is_well_formed_new_name(&format!("sub/{longest}.yml")));
+        assert!(!is_well_formed_new_name(&format!("sub/{longest}a.yml")));
+    }
+
+    #[tokio::test]
+    async fn the_longest_new_name_can_be_backed_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(format!("{}.yml", "a".repeat(MAX_CONFIG_FILE_BASE_NAME_BYTES - 4)));
+        std::fs::write(&file, "a").expect("write");
+        let backup =
+            crate::config_loader::backup_config_text_file(&file, &dir.path().join("backup").to_string_lossy()).await;
+        assert!(backup.is_ok(), "{:?}", backup.err());
+    }
 }

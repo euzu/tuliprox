@@ -8,7 +8,8 @@ their file name, with ties (the same file name in different subdirectories) brok
 files in that order: mapper and counter lists are appended, the first file's stage and `match_as_ascii` win, and
 a different stage for the same id is an error. The file list shows each file in merge order with the
 mapping ids it defines; a dot marks the file with unsaved changes. On narrow screens the list sits above the
-text. Creating, renaming, deleting, or splitting files is not part of this page - manage the file set on disk.
+text. Creating, renaming, deleting and splitting files is described in
+[Managing the file set](#managing-the-file-set).
 
 ```yaml
 # config.yml
@@ -87,6 +88,51 @@ file.
 
 Windows line ends of a file are kept.
 A file that is not valid UTF-8 text is listed, but can only be corrected on disk.
+
+## Managing the file set
+
+The buttons above the editor work on the file set when `mapping_path` points to a directory. They are locked while a
+file has unsaved changes:
+
+- **New file** creates an empty mapping file. A subdirectory in the name (`sports/20_teams.yml`) must exist already.
+- **Rename file** changes the name and with it the place in the merge order. File names are compared as text, so
+  `10_a.yml` comes before `2_b.yml`.
+- **Move mapping** takes one mapping with its comments out of the open file and puts it into another file, or into a new
+  one. This is how a large file is split. A mapping in a form that can not be cut out line by line, for example a
+  one-line `mapping: [{...}]`, has to be moved by hand.
+- **Delete file** removes the file after a confirmation.
+
+Each dialog asks the server for a preview while you type: it shows the new merge order, or the reason why the change is
+refused. Nothing is written before you confirm.
+
+Over the API, `POST /api/v1/config/mapping-files/changes` (and the
+`change_mapping_files` MCP tool) applies a list of `create`, `save`, `rename`, and `delete` operations in one
+request. It needs `config.write` and `config.read`, because the answer holds the text of every file. The hashes and
+texts come from `GET /api/v1/config/mapping-files` (`list_mapping_files` over MCP).
+
+- Every `save`, `rename`, and `delete` carries the current `hash` (`409` on conflict). Moving a mapping id between
+  files is a `save` of both files (or `create` plus `save`) in one request; deleting the last definition of a used
+  mapping id is refused.
+- Names of new files are relative with `/` separators, without a backslash or `..`, and end in `.yml` or `.yaml`. No
+  component is empty, starts with `.`, or ends in `~` or `.swp`. The whole name has at most 200 bytes, the part after
+  the last `/` at most 140. Parent directories must already exist inside
+  `mapping_path`, and a directory below it must not be a symlink.
+- Symlinks and files with a symlink to them cannot be renamed or deleted, the last remaining file cannot be deleted, and `create`/`rename`/`delete`
+  are refused when `mapping_path` is a single file.
+- With `"dry_run": true`, all checks and full validation run without writing or reloading, returning the projected file
+  list in merge order.
+- On a real write, saved, renamed and deleted files are backed up first, and everything is reloaded once. When a step
+  fails, the files changed before are restored in reverse order. The answer says so when that also failed. The files
+  are written one after the other: if the server itself stops in between, compare them with the backups.
+- Every file is compared again at the moment it is changed. When someone else edited, created or removed it in the
+  meantime, the request answers `409` and the earlier changes of the request are undone. A file that disappears earlier,
+  while the request is prepared, gives `400`, `404` or `500`; nothing was changed then, so load the file list again.
+- Undoing leaves a file alone when it was edited again; the answer is then `500`. The backups are
+  copied before the first change, an edit made after that is not in them. New files have no backup.
+- Saves and renames happen in one step on Linux. On other systems, and on file systems that cannot do that (some
+  network mounts), the name is free or the file is empty for a moment. If the server stops right then, look for hidden
+  files that end in `.tmp` in the same directory. One can hold the new text of the save, another one the file from
+  before it. Compare them with the backup before you decide which one to put back.
 
 When the mapping files change elsewhere (another tab, a save through the API, a hand edit), the page reloads
 the list if nothing is unsaved. With unsaved text it only shows a hint; the reload button there discards the

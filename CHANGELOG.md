@@ -11,6 +11,10 @@
 - Fixed: a Matchday cache reset whose epoch write failed still drops the automatic matches at the next read.
 - Fixed: a Matchday run whose enrichments failed before the budget ended no longer reports all is fine.
 - Fixed: a user database in the old storage format with short user rows now gets the merge guard after migration.
+- **Manage mapping and template files in the Web UI.** The Mappings and Templates pages create, rename and delete files
+  and move a single mapping or template into another or a new file, with a preview of the merge order. The same over the
+  API: `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes`, and the MCP tools
+  `change_mapping_files` and `change_template_files`. All changes of a request are applied together or not at all.
 - The figures on the input cards of the update page now say that they count the entries loaded from the provider,
   before any filter of a target, and a question mark explains them.
 - The update page shows for each target how many live channels, movies and series the last update published, with

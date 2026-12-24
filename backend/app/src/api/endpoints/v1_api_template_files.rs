@@ -21,9 +21,9 @@ use tuliprox_core::model::CompiledMappings;
 const MAX_TEMPLATE_FILE_TEXT_BYTES: usize = super::v1_api_config_files::MAX_CONFIG_FILE_TEXT_BYTES;
 
 pub(crate) struct TemplateValidationInput {
-    /// Name, path and text (with the replacement applied) of every file.
+    /// Name, path and text (with the changes applied) of every file.
     pub(crate) files: Vec<(String, PathBuf, String)>,
-    pub(crate) replaced_name: String,
+    pub(crate) replaced_names: Vec<String>,
     pub(crate) sources_path: String,
     pub(crate) mapping_path: String,
     pub(crate) api_proxy_path: String,
@@ -41,7 +41,7 @@ fn parse_template_files(
             Err(err) => {
                 let (line, column) = yaml_error_position::<TemplateDefinitionDto>(text);
                 // The parser quotes the text around an error. Only the edited text may come back.
-                let message = if name == &input.replaced_name {
+                let message = if input.replaced_names.iter().any(|replaced| replaced == name) {
                     err.to_string()
                 } else {
                     format!("Template file '{name}' can't be read, correct it first")
@@ -838,5 +838,144 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert!(body.contains("too large"), "unexpected body: {body}");
         assert_eq!(setup.read("templates.d/a.yml"), KEEP_GROUP.as_bytes());
+    }
+
+    async fn call_changes(setup: &Setup, body: serde_json::Value) -> (StatusCode, String) {
+        call(setup.router.clone(), Method::POST, "/config/template-files/changes", Some(body)).await
+    }
+
+    #[tokio::test]
+    async fn changes_create_rename_delete_and_move_template_between_files() {
+        let extra = "templates:\n  - name: EXTRA\n    value: 'Extra'\n";
+        let setup = setup(&[("a.yml", KEEP_GROUP), ("b.yml", extra)], SOURCES_USING_KEEP, EMPTY_MAPPING, None, false);
+        let group_only = "templates:\n  - name: GROUP\n    value: '\"Sports\"'\n";
+        let moved_keep = "templates:\n  - name: KEEP\n    value: 'Moved'\n";
+        let mut events = setup.app_state.event_manager.get_event_channel();
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "save", "name": "a.yml", "text": group_only, "hash": hash_of_text(KEEP_GROUP) },
+                    { "op": "create", "name": "01_keep.yml", "text": moved_keep },
+                    { "op": "rename", "name": "b.yml", "to": "02_extra.yml", "hash": hash_of_text(extra) }
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(
+            files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["01_keep.yml", "02_extra.yml", "a.yml"]
+        );
+        assert_eq!(files[0].names, vec!["KEEP".to_string()]);
+        assert_eq!(setup.read("templates.d/01_keep.yml"), moved_keep.as_bytes());
+        assert_eq!(setup.read("templates.d/02_extra.yml"), extra.as_bytes());
+        assert_eq!(setup.read("templates.d/a.yml"), group_only.as_bytes());
+        assert!(
+            setup
+                .app_state
+                .app_config
+                .file_locks
+                .is_internal_write_revision(&setup.file("templates.d/01_keep.yml"))
+                .await
+        );
+        assert!(
+            setup
+                .app_state
+                .app_config
+                .file_locks
+                .is_internal_write_revision(&setup.file("templates.d/02_extra.yml"))
+                .await
+        );
+        assert!(
+            setup.app_state.app_config.file_locks.is_internal_write_revision(&setup.file("templates.d/a.yml")).await
+        );
+
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, crate::api::model::EventMessage::ConfigChange(_)) {
+                received.push(event);
+            }
+        }
+        assert_eq!(received.len(), 1, "expected 1 config change event, got {received:?}");
+        assert!(matches!(
+            received[0],
+            crate::api::model::EventMessage::ConfigChange(shared::model::ConfigType::Template)
+        ));
+    }
+
+    #[tokio::test]
+    async fn changes_deleting_a_used_template_is_refused() {
+        let extra = "templates:\n  - name: EXTRA\n    value: 'Extra'\n";
+        let setup = setup(&[("a.yml", KEEP_GROUP), ("b.yml", extra)], SOURCES_USING_KEEP, EMPTY_MAPPING, None, false);
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "delete", "name": "a.yml", "hash": hash_of_text(KEEP_GROUP) }]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("!KEEP!"), "body: {body}");
+        assert!(setup.file("templates.d/a.yml").exists());
+    }
+
+    #[tokio::test]
+    async fn changes_dry_run_and_single_file_and_rollback_work_for_templates() {
+        use tuliprox_core::model::NamedProxyConfig;
+        let extra = "templates:\n  - name: EXTRA\n    value: 'Extra'\n";
+        let setup_dir = setup(&[("a.yml", KEEP_GROUP), ("b.yml", extra)], EMPTY_SOURCES, EMPTY_MAPPING, None, false);
+
+        let (status, body) = call_changes(
+            &setup_dir,
+            serde_json::json!({
+                "changes": [{ "op": "delete", "name": "b.yml", "hash": hash_of_text(extra) }],
+                "dry_run": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["a.yml"]);
+        assert!(setup_dir.file("templates.d/b.yml").exists(), "dry run must not delete");
+
+        let setup_single = setup(&[("template.yml", KEEP_GROUP)], EMPTY_SOURCES, EMPTY_MAPPING, None, true);
+        let (status, body) = call_changes(
+            &setup_single,
+            serde_json::json!({ "changes": [{ "op": "delete", "name": "template.yml", "hash": hash_of_text(KEEP_GROUP) }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("directory"), "body: {body}");
+
+        let dup = || NamedProxyConfig {
+            name: "dup".into(),
+            direct: true,
+            proxy: None,
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let mut config = (*setup_dir.app_state.app_config.config.load_full()).clone();
+        config.proxies = vec![dup(), dup()];
+        setup_dir.app_state.app_config.config.store(Arc::new(config));
+        let (status, body) = call_changes(
+            &setup_dir,
+            serde_json::json!({
+                "changes": [
+                    { "op": "create", "name": "c.yml", "text": "templates:\n  - name: NEW_T\n    value: 'x'\n" },
+                    { "op": "delete", "name": "b.yml", "hash": hash_of_text(extra) }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+        assert!(!setup_dir.file("templates.d/c.yml").exists());
+        assert_eq!(setup_dir.read("templates.d/b.yml"), extra.as_bytes());
     }
 }

@@ -335,6 +335,26 @@ pub fn mapping_ids_in_text(text: &str) -> Vec<String> {
     ids
 }
 
+/// The names of the entries that can move to another file, in text order.
+pub fn file_entry_names(kind: ConfigFilesKind, text: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        templates: Option<Vec<Entry>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+    }
+    match kind {
+        ConfigFilesKind::Mapping => mapping_ids_in_text(text),
+        ConfigFilesKind::Template => shared::utils::yaml_from_str::<File>(text)
+            .ok()
+            .and_then(|file| file.templates)
+            .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
+            .unwrap_or_default(),
+    }
+}
+
 /// The line scan behind [`mapping_ids_in_text`] for text that does not parse:
 /// the `id:` key of each list entry; quoted values keep their content without the quotes.
 fn mapping_ids_by_lines(text: &str) -> Vec<String> {
