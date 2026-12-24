@@ -30,6 +30,7 @@ use std::{
     path::{Component, PathBuf},
     sync::Arc,
 };
+use tuliprox_core::utils::{exchange_files, move_file_to_free_name};
 
 /// Largest accepted config file text, in bytes.
 pub(crate) const MAX_CONFIG_FILE_TEXT_BYTES: usize = 1024 * 1024;
@@ -1236,20 +1237,27 @@ fn changed_elsewhere(path: &std::path::Path) -> ApplyError {
 /// A name in the same directory that the configuration loader ignores.
 fn hidden_sibling(path: &std::path::Path) -> PathBuf { path.with_file_name(format!(".{:016x}.tmp", fastrand::u64(..))) }
 
+async fn blocking_io<T: Send + 'static>(
+    task: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(task).await.unwrap_or_else(|err| Err(std::io::Error::other(err)))
+}
+
 /// Gives a file its new name, but never replaces another file.
 async fn move_to_free_name(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
-    match tokio::fs::hard_link(from, to).await {
-        Ok(()) => {
-            if let Err(err) = tokio::fs::remove_file(from).await {
-                let _ = tokio::fs::remove_file(to).await;
-                return Err(err.into());
-            }
-            Ok(())
-        }
+    let paths = (from.to_path_buf(), to.to_path_buf());
+    match blocking_io(move || move_file_to_free_name(&paths.0, &paths.1)).await {
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(changed_elsewhere(to)),
-        // Not every file system has hard links, an empty file reserves the name there.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(changed_elsewhere(from)),
+        // Some file systems can neither refuse a taken name nor link, an empty file reserves the name there.
         Err(_) => reserve_and_rename(from, to).await,
     }
+}
+
+async fn exchange(first: &std::path::Path, second: &std::path::Path) -> std::io::Result<bool> {
+    let paths = (first.to_path_buf(), second.to_path_buf());
+    blocking_io(move || exchange_files(&paths.0, &paths.1)).await
 }
 
 async fn reserve_and_rename(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
@@ -1279,8 +1287,14 @@ async fn set_aside(path: &std::path::Path, checked: &[u8]) -> Result<PathBuf, Ap
 
 /// Returns `reason`, or that the file could not get its name back.
 async fn put_back(aside: &std::path::Path, path: &std::path::Path, reason: ApplyError) -> ApplyError {
-    let Err(err) = move_to_free_name(aside, path).await else { return reason };
-    error!("Failed to put '{}' back, its content is in '{}': {}", path.display(), aside.display(), err.message());
+    match move_to_free_name(aside, path).await {
+        Ok(()) => reason,
+        Err(err) => not_restored(aside, path, err.message()),
+    }
+}
+
+fn not_restored(aside: &std::path::Path, path: &std::path::Path, reason: &str) -> ApplyError {
+    error!("Failed to put '{}' back, its content is in '{}': {reason}", path.display(), aside.display());
     let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     ApplyError::NotRestored(format!("file '{}' could not be put back, its content is in '{}'", name(path), name(aside)))
 }
@@ -1304,12 +1318,12 @@ async fn apply_mutation(mutation: &FileMutation) -> Result<bool, ApplyError> {
                 return Err(err);
             }
         }
-        FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
+        FileMutation::Save { write_path, text, previous_bytes, .. } => {
             if text.as_bytes() == previous_bytes.as_slice() {
                 let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
                 return if current == *previous_bytes { Ok(false) } else { Err(changed_elsewhere(write_path)) };
             }
-            replace_checked(write_path, previous_bytes, text.as_bytes(), *previous_mode).await?;
+            replace_checked(write_path, previous_bytes, text.as_bytes(), file_mode(write_path)).await?;
         }
         FileMutation::Rename { from_path, to_path, bytes } => move_checked(from_path, to_path, bytes).await?,
         FileMutation::Delete { path, previous_bytes, .. } => remove_checked(path, previous_bytes).await?,
@@ -1331,12 +1345,15 @@ async fn undo_mutation(mutation: &FileMutation) -> Result<(), ApplyError> {
     }
 }
 
+/// The file has one of the two names all the time.
 async fn move_checked(from: &std::path::Path, to: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
-    let aside = set_aside(from, checked).await?;
-    match move_to_free_name(&aside, to).await {
-        Ok(()) => Ok(()),
-        Err(err) => Err(put_back(&aside, from, err).await),
-    }
+    move_to_free_name(from, to).await?;
+    let err = match tokio::fs::read(to).await {
+        Ok(bytes) if bytes == checked => return Ok(()),
+        Ok(_) => changed_elsewhere(from),
+        Err(err) => err.into(),
+    };
+    Err(put_back(to, from, err).await)
 }
 
 async fn remove_checked(path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
@@ -1347,7 +1364,7 @@ async fn remove_checked(path: &std::path::Path, checked: &[u8]) -> Result<(), Ap
     }
 }
 
-/// The new text is ready before the old one leaves its name, so the name is free only for a moment.
+/// The new text gets the name of the old one in one step, then the old one is checked.
 async fn replace_checked(
     path: &std::path::Path,
     checked: &[u8],
@@ -1356,7 +1373,11 @@ async fn replace_checked(
 ) -> Result<(), ApplyError> {
     let draft = hidden_sibling(path);
     let replaced = match restore_previous_file(&draft, bytes, mode).await {
-        Ok(()) => swap_in(&draft, path, checked).await,
+        Ok(()) => match exchange(&draft, path).await {
+            Ok(true) => return settle_exchange(&draft, path, checked, bytes).await,
+            Ok(false) => swap_in(&draft, path, checked).await,
+            Err(err) => Err(access_error(err, path)),
+        },
         Err(err) => Err(err.into()),
     };
     if replaced.is_err() {
@@ -1365,6 +1386,35 @@ async fn replace_checked(
     replaced
 }
 
+/// `displaced` holds what had the name before. An edit in there gets the name back.
+async fn settle_exchange(
+    displaced: &std::path::Path,
+    path: &std::path::Path,
+    checked: &[u8],
+    bytes: &[u8],
+) -> Result<(), ApplyError> {
+    let result = match tokio::fs::read(displaced).await {
+        Ok(found) if found == checked => Ok(()),
+        found => {
+            match exchange(displaced, path).await {
+                Ok(true) => {}
+                Ok(false) => return Err(not_restored(displaced, path, "names cannot be swapped")),
+                Err(err) => return Err(not_restored(displaced, path, &err.to_string())),
+            }
+            // Only the own text may go, a second edit can have replaced it.
+            if !tokio::fs::read(displaced).await.is_ok_and(|own| own == bytes) {
+                return Err(not_restored(displaced, path, "it was changed again"));
+            }
+            Err(found.map_or_else(ApplyError::from, |_| changed_elsewhere(path)))
+        }
+    };
+    if let Err(err) = tokio::fs::remove_file(displaced).await {
+        error!("Failed to remove '{}': {err}", displaced.display());
+    }
+    result
+}
+
+/// For file systems that cannot swap two names: the name is free for a moment.
 async fn swap_in(draft: &std::path::Path, path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
     let aside = set_aside(path, checked).await?;
     if let Err(err) = move_to_free_name(draft, path).await {
@@ -1917,6 +1967,41 @@ mod tests {
                 assert_eq!(std::fs::read(path(name)).expect("read"), text, "{name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_was_swapped_out_gets_its_name_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, displaced) = (dir.path().join("a.yml"), dir.path().join("displaced"));
+        let read = |path: &std::path::Path| std::fs::read(path).ok();
+        let set = |own: &str| {
+            std::fs::write(&path, own).expect("write");
+            std::fs::write(&displaced, "edited").expect("write");
+        };
+        set("new");
+        if !exchange(&path, &displaced).await.expect("exchange") {
+            return;
+        }
+        set("new");
+        assert!(conflict(&settle_exchange(&displaced, &path, b"old", b"new").await));
+        assert_eq!((read(&path), read(&displaced)), (Some(b"edited".to_vec()), None));
+        set("edited again");
+        let result = settle_exchange(&displaced, &path, b"old", b"new").await;
+        assert!(matches!(result, Err(ApplyError::NotRestored(_))));
+        assert_eq!((read(&path), read(&displaced)), (Some(b"edited".to_vec()), Some(b"edited again".to_vec())));
+    }
+
+    #[tokio::test]
+    async fn saving_works_without_swapping_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, draft) = (dir.path().join("a.yml"), dir.path().join("draft"));
+        std::fs::write(&path, "old").expect("write");
+        std::fs::write(&draft, "new").expect("write");
+        assert!(conflict(&swap_in(&draft, &path, b"other").await));
+        assert_eq!(std::fs::read(&path).expect("read"), b"old");
+        assert!(swap_in(&draft, &path, b"old").await.is_ok());
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
     }
 
     #[tokio::test]

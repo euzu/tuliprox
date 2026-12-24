@@ -463,6 +463,26 @@ pub fn move_file_platform(source: &Path, destination: &Path, replace_existing: b
     move_file_platform_inner(source, destination, replace_existing)
 }
 
+/// Gives a file a new name on the same file system, also in another
+/// directory. An occupied name answers `AlreadyExists`.
+pub fn move_file_to_free_name(source: &Path, destination: &Path) -> std::io::Result<()> {
+    move_file_platform_inner(source, destination, false)
+}
+
+/// Swaps the names of two files in one step, so both names exist all the
+/// time. `false` when the system or the file system cannot do that.
+#[cfg(target_os = "linux")]
+pub fn exchange_files(first: &Path, second: &Path) -> std::io::Result<bool> {
+    match renameat2(first, second, libc::RENAME_EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn exchange_files(_first: &Path, _second: &Path) -> std::io::Result<bool> { Ok(false) }
+
 #[cfg(target_os = "linux")]
 fn move_file_platform_inner(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
     if replace_existing {
@@ -502,6 +522,19 @@ fn hard_link_move_with(
 
 #[cfg(target_os = "linux")]
 fn move_file_no_replace_linux(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match renameat2(source, destination, libc::RENAME_NOREPLACE) {
+        // A kernel or filesystem without renameat2 support answers
+        // ENOSYS or EINVAL; an occupied destination answers EEXIST and
+        // never reaches this fallback.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) => {
+            hard_link_move(source, destination)
+        }
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn renameat2(source: &Path, destination: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     let to_c_string = |path: &Path| {
@@ -527,20 +560,13 @@ fn move_file_no_replace_linux(source: &Path, destination: &Path) -> std::io::Res
             source_encoded.as_ptr(),
             libc::AT_FDCWD,
             destination_encoded.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if result == 0 {
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    // A kernel or filesystem without renameat2 support answers
-    // ENOSYS or EINVAL; an occupied destination answers EEXIST and
-    // never reaches this fallback.
-    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-        return hard_link_move(source, destination);
-    }
-    Err(error)
+    Err(std::io::Error::last_os_error())
 }
 
 #[cfg(windows)]
@@ -799,6 +825,28 @@ pub fn get_file_extension(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn files_change_names_without_replacing_another_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name);
+        let text = |name: &str| std::fs::read_to_string(path(name)).ok();
+        std::fs::create_dir(path("sub")).expect("dir");
+        std::fs::write(path("a"), "a").expect("write");
+        std::fs::write(path("b"), "b").expect("write");
+        let taken = super::move_file_to_free_name(&path("a"), &path("b")).expect_err("taken");
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        super::move_file_to_free_name(&path("a"), &path("sub/a")).expect("free");
+        assert_eq!((text("a"), text("sub/a"), text("b")), (None, Some("a".to_string()), Some("b".to_string())));
+        if super::exchange_files(&path("sub/a"), &path("b")).expect("exchange") {
+            assert_eq!((text("sub/a"), text("b")), (Some("b".to_string()), Some("a".to_string())));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let missing = super::exchange_files(&path("b"), &path("gone")).expect_err("missing");
+            assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
     #[cfg(unix)]
     use super::hard_link_move_with;
     use super::{
