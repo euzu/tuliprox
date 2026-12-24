@@ -117,12 +117,7 @@ pub fn resolve_streams(
     // status alone says nothing about the others: read stdout first and fail only when nothing resolved.
     let first_error = || {
         let stderr_str = String::from_utf8_lossy(&output.stderr);
-        let line = stderr_str.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("yt-dlp process failed");
-        // yt-dlp may name the cookies file in its error; the path must not reach a log line.
-        match cookies {
-            Some(path) => line.replace(path, "<cookies file>"),
-            None => line.to_string(),
-        }
+        failure_text(&stderr_str, cookies)
     };
     let resolved_before = results.len();
 
@@ -163,6 +158,21 @@ pub fn resolve_streams(
         warn!("yt-dlp resolved only part of the batch: {}", first_error());
     }
     Ok(results)
+}
+
+/// The line of `stderr` that explains a failed run.
+///
+/// yt-dlp prints unreadable lines of a cookies file with their values. With a cookies file only the errors about a
+/// video (`ERROR: [youtube] ...`) are passed on, everything else becomes a fixed text.
+fn failure_text(stderr: &str, cookies_file: Option<&str>) -> String {
+    let mut lines = stderr.lines().map(str::trim).filter(|line| !line.is_empty());
+    match cookies_file {
+        Some(path) => lines.find(|line| line.starts_with("ERROR: [")).map_or_else(
+            || "yt-dlp failed with the cookies file: check that it exists and is a valid cookies.txt".to_string(),
+            |line| line.replace(path, "<cookies file>"),
+        ),
+        None => lines.next().unwrap_or("yt-dlp process failed").to_string(),
+    }
 }
 
 /// Adds a cookies hint to the bot-check error, keeping the original message verbatim.
@@ -411,13 +421,24 @@ incomplete\tonly_two_parts\n\
     }
 
     #[test]
-    fn an_error_line_naming_the_cookies_path_is_scrubbed() {
-        mock::reset();
-        mock::set_now(1_000);
-        mock::process_respond("yt-dlp", err_process(1, "ERROR: unable to load cookies from /config/cookies.txt\n"));
-
-        let err = resolve_streams("yt-dlp", Some("/config/cookies.txt"), &["vid1"], 120, 1_030).expect_err("fails");
-        assert_eq!(err, "ERROR: unable to load cookies from <cookies file>");
+    fn cookie_values_and_the_path_stay_out_of_the_error() {
+        let fixed = "yt-dlp failed with the cookies file: check that it exists and is a valid cookies.txt";
+        let path = Some("/config/cookies.txt");
+        let skipped = "WARNING: skipping cookie file entry due to invalid length 3: 'SID secret-value'";
+        for stderr in [
+            skipped.to_string(),
+            "ERROR: invalid Netscape format cookies file '/config/cookies.txt': 'SID secret-value'".to_string(),
+            "http.cookiejar.LoadError: 'SID secret-value'".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(failure_text(&stderr, path), fixed, "{stderr}");
+        }
+        assert_eq!(
+            failure_text(&format!("{skipped}\nERROR: [youtube] vid1: Video unavailable\n"), path),
+            "ERROR: [youtube] vid1: Video unavailable"
+        );
+        assert_eq!(failure_text("ERROR: [youtube] /config/cookies.txt\n", path), "ERROR: [youtube] <cookies file>");
+        assert_eq!(failure_text("\nWARNING: first\nERROR: second\n", None), "WARNING: first");
     }
 
     #[test]
