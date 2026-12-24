@@ -3704,7 +3704,6 @@
       "SELECT_AN_EPG_HINT": "Choisissez une source EPG ci-dessus pour prévisualiser son guide des programmes.",
       "NO_GROUPS_WITH_EPG": "Aucun groupe de la playlist ne contient de chaînes avec des données EPG.",
       "UPDATE_TARGET_FOR_GROUPS": "Mettez à jour la cible une fois pour utiliser la vue par groupe.",
-      "GROUP_TRUNCATED": "Ce groupe contient plus de chaînes qu'il n'est possible d'en afficher ; seules les 1000 premières sont listées.",
       "NO_SEARCH_MATCHES": "Aucune chaîne ne correspond à la recherche."
     },
     "RECORDING": {

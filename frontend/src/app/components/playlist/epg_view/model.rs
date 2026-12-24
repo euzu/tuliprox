@@ -81,6 +81,35 @@ impl RequestSeq {
     pub fn is_current(&self, token: u32) -> bool { self.0 == token }
 }
 
+/// Paging of one group load: the offset of the next page, one page in flight at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GridPaging {
+    next_offset: Option<usize>,
+    loading: bool,
+}
+
+impl GridPaging {
+    pub fn new(next_offset: Option<usize>) -> Self { Self { next_offset, loading: false } }
+
+    /// Offset of the next page when one may start now. A failed page may start again at the
+    /// same offset: the grid reports the end only on scroll transitions, so this cannot loop.
+    pub fn begin_next(&mut self) -> Option<usize> {
+        if self.loading {
+            return None;
+        }
+        let offset = self.next_offset?;
+        self.loading = true;
+        Some(offset)
+    }
+
+    pub fn finish(&mut self, next_offset: Option<usize>) {
+        self.loading = false;
+        self.next_offset = next_offset;
+    }
+
+    pub fn fail(&mut self) { self.loading = false; }
+}
+
 /// Completes one load: applies `result` only if `token` is still current, and always hides
 /// the busy indicator (it is a counter, so every Show needs exactly one Hide).
 pub(super) fn finish_load<T>(seq: &RequestSeq, token: u32, result: T, apply: impl FnOnce(T), hide_busy: impl FnOnce()) {
@@ -140,6 +169,18 @@ where
     }
 }
 
+/// Earliest start and latest stop over the programmes of `rows`; `(0, 0)` without programmes.
+fn grid_rows_bounds(rows: &[EpgGridRow]) -> (i64, i64) {
+    rows.iter()
+        .flat_map(|row| row.programmes.iter())
+        .fold(None, |bounds: Option<(i64, i64)>, programme| {
+            Some(bounds.map_or((programme.start, programme.stop), |(start, stop)| {
+                (start.min(programme.start), stop.max(programme.stop))
+            }))
+        })
+        .unwrap_or((0, 0))
+}
+
 fn window_layout(start: i64, stop: i64) -> (i64, i64) {
     let block_secs = TIME_BLOCK_MINS * 60;
     let start_window_min = ((start / block_secs) * block_secs / 60).max(0);
@@ -177,15 +218,7 @@ impl EpgGridModel {
 impl EpgGridModel {
     /// Model of one playlist group: rows carry the playlist channel (`virtual_id`, name, logo).
     pub fn from_grid_rows(rows: &[EpgGridRow], mut offset_secs: impl FnMut(i64) -> i32) -> Self {
-        let (start, stop) = rows
-            .iter()
-            .flat_map(|row| row.programmes.iter())
-            .fold(None, |bounds: Option<(i64, i64)>, programme| {
-                Some(bounds.map_or((programme.start, programme.stop), |(start, stop)| {
-                    (start.min(programme.start), stop.max(programme.stop))
-                }))
-            })
-            .unwrap_or((0, 0));
+        let (start, stop) = grid_rows_bounds(rows);
         let (start_window_min, num_blocks) = window_layout(start, stop);
         let channels = rows
             .iter()
@@ -249,13 +282,50 @@ impl EpgGridModel {
         }
     }
 
+    /// The same window with one more page of grid rows, programmes clamped to it as in
+    /// [`Self::with_page`]. A model whose first page had no programmes has no window yet
+    /// and adopts the window of this page.
+    pub fn with_grid_page(&self, page: &[EpgGridRow], mut offset_secs: impl FnMut(i64) -> i32) -> Self {
+        let (start, stop, start_window_min, num_blocks) = if self.num_blocks == 0 {
+            let (page_start, page_stop) = grid_rows_bounds(page);
+            let (page_start_min, page_blocks) = window_layout(page_start, page_stop);
+            (page_start, page_stop, page_start_min, page_blocks)
+        } else {
+            (self.start, self.stop, self.start_window_min, self.num_blocks)
+        };
+        let last_min = num_blocks * TIME_BLOCK_MINS;
+        let mut channels = self.channels.clone();
+        channels.extend(page.iter().enumerate().map(|(index, row)| {
+            let mut channel = build_channel(
+                ChannelSource {
+                    key: self.channels.len() + index,
+                    epg_id: Arc::clone(&row.epg_channel_id),
+                    virtual_id: Some(row.virtual_id),
+                    title: &row.name,
+                    icon: (!row.logo.is_empty()).then(|| Arc::clone(&row.logo)),
+                    programmes: row.programmes.iter().map(|p| (p.start, p.stop, p.title.as_deref())),
+                },
+                start_window_min,
+                &mut offset_secs,
+            );
+            for programme in &mut channel.programmes {
+                programme.left_min = programme.left_min.clamp(0, last_min);
+                programme.right_min = programme.right_min.clamp(0, last_min);
+            }
+            Rc::new(channel)
+        }));
+        Self { start, stop, start_window_min, num_blocks, channels }
+    }
+
     /// Whether this model only adds channels to `previous`.
     pub(super) fn continues(&self, previous: &Self) -> bool {
         let same = |index: usize| {
             self.channels.get(index).zip(previous.channels.get(index)).is_some_and(|(a, b)| Rc::ptr_eq(a, b))
         };
-        (self.start, self.stop) == (previous.start, previous.stop)
-            && previous.channels.len().checked_sub(1).is_some_and(|last| same(0) && same(last))
+        // An empty previous window held no programme positions, so adopting one still continues.
+        let same_window =
+            (self.start, self.stop) == (previous.start, previous.stop) || (previous.start, previous.stop) == (0, 0);
+        same_window && previous.channels.len().checked_sub(1).is_some_and(|last| same(0) && same(last))
     }
 }
 
@@ -510,6 +580,62 @@ mod tests {
         let model = EpgGridModel::from_grid_rows(&[grid_row(1, "x", vec![])], |_| 0);
         assert_eq!((model.start, model.stop, model.num_blocks), (0, 0, 0));
         assert!(model.channels[0].programmes.is_empty());
+    }
+
+    fn grid_programme(start: i64, stop: i64) -> EpgGridProgrammeDto {
+        EpgGridProgrammeDto { start, stop, title: Some("P".intern()) }
+    }
+
+    #[test]
+    fn grid_page_keeps_the_window_of_the_first_page_and_clamps_programmes() {
+        let first = EpgGridModel::from_grid_rows(&[grid_row(1, "a", vec![grid_programme(36_000, 39_600)])], |_| 0);
+        let second = first.with_grid_page(&[grid_row(2, "b", vec![grid_programme(32_400, 45_000)])], |_| 0);
+        assert_eq!((second.start, second.stop, second.start_window_min, second.num_blocks), (36_000, 39_600, 600, 2));
+        assert_eq!(
+            second.channels.iter().map(|c| (c.key, c.virtual_id)).collect::<Vec<_>>(),
+            vec![(0, Some(1)), (1, Some(2))]
+        );
+        let minutes: Vec<_> = second.channels[1].programmes.iter().map(|p| (p.left_min, p.right_min)).collect();
+        assert_eq!(minutes, vec![(0, 60)]);
+        assert!(second.continues(&first));
+    }
+
+    #[test]
+    fn grid_page_adopts_a_window_when_the_first_page_had_no_programmes() {
+        let first = EpgGridModel::from_grid_rows(&[grid_row(1, "a", vec![])], |_| 0);
+        let second = first.with_grid_page(&[grid_row(2, "b", vec![grid_programme(36_000, 39_600)])], |_| 0);
+        assert_eq!((second.start, second.stop, second.start_window_min, second.num_blocks), (36_000, 39_600, 600, 2));
+        let minutes: Vec<_> = second.channels[1].programmes.iter().map(|p| (p.left_min, p.right_min)).collect();
+        assert_eq!(minutes, vec![(0, 60)]);
+        assert!(second.continues(&first));
+    }
+
+    #[test]
+    fn grid_paging_loads_one_page_at_a_time_and_retries_a_failed_page() {
+        let mut paging = GridPaging::new(Some(2));
+        assert_eq!(paging.begin_next(), Some(2));
+        assert_eq!(paging.begin_next(), None);
+        paging.fail();
+        assert_eq!(paging.begin_next(), Some(2));
+        paging.finish(None);
+        assert_eq!(paging.begin_next(), None);
+    }
+
+    #[test]
+    fn late_page_after_a_new_load_is_dropped() {
+        let mut seq = RequestSeq::default();
+        let mut paging = GridPaging::new(Some(2));
+        let late = seq.begin();
+        assert_eq!(paging.begin_next(), Some(2));
+
+        // A new group load starts: its token and paging replace the ones above.
+        paging = GridPaging::new(Some(5));
+        let _current = seq.begin();
+
+        let mut applied = None;
+        finish_load(&seq, late, Some("page"), |r| applied = r, || {});
+        assert_eq!(applied, None);
+        assert_eq!(paging, GridPaging::new(Some(5)));
     }
 
     #[test]

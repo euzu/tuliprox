@@ -18,7 +18,7 @@ use crate::{
 use serde_json::{json, Value};
 use shared::model::{
     AppConfigDto, EpgChannelFilter, EpgGroupInfo, Permission, PlaylistEpgRequest, PluginChannelContextDto,
-    PluginProgrammeContextDto, PluginSlotDto, SearchRequest, XtreamCluster, MAX_EPG_GRID_ROWS,
+    PluginProgrammeContextDto, PluginSlotDto, SearchRequest, XtreamCluster,
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use web_sys::MouseEvent;
@@ -35,15 +35,28 @@ mod row;
 
 pub use grid::EpgGrid;
 use group_list::EpgGroupList;
-use model::{cached_offsets, filter_channel_indices, finish_load, EpgGridChannel, RequestSeq};
+use model::{cached_offsets, filter_channel_indices, finish_load, EpgGridChannel, GridPaging, RequestSeq};
 pub use model::{local_offset_secs, EpgGridModel, ModelRef};
+
+/// Channels asked for per grid page; further pages follow on scroll.
+const GRID_PAGE_ROWS: usize = 300;
 
 /// One group load of a target.
 struct GridLoad {
     target_id: u16,
     group: Arc<str>,
-    channel_count: u32,
     filter: Option<EpgChannelFilter>,
+}
+
+/// The group load the next page belongs to, refreshed on every render for the stable callback.
+#[derive(Clone)]
+struct GridPageContext {
+    target_id: u16,
+    group: Arc<str>,
+    filter: Option<EpgChannelFilter>,
+    revision: Option<String>,
+    /// The channels shown so far; a state handle in the callback would keep the ones of its first render.
+    model: Option<ModelRef>,
 }
 
 /// Server-side form of the search; `None` when nothing is filtered.
@@ -103,6 +116,8 @@ pub fn EpgView() -> Html {
     let translate = use_translation();
     let grid_model = use_state(|| None::<ModelRef>);
     let epg_request_seq = use_mut_ref(RequestSeq::default);
+    let grid_paging = use_mut_ref(GridPaging::default);
+    let grid_page_ctx = use_mut_ref(|| None::<GridPageContext>);
     let selected_epg_source = use_state(|| None::<PlaylistEpgRequest>);
     let hosted_target_name = use_state(|| None::<String>);
     let search_filter = use_state::<SearchRequest, _>(|| SearchRequest::Clear);
@@ -130,34 +145,54 @@ pub fn EpgView() -> Html {
         _ => false,
     };
 
+    // The next-page load reads its group, filter and revision from here, so its callback can
+    // stay stable while these change with source, group, search and playlist revision.
+    *grid_page_ctx.borrow_mut() = match (&*selected_epg_source, &*selected_group) {
+        (Some(PlaylistEpgRequest::Target(_)), Some((target_id, group))) if !stale_target => Some(GridPageContext {
+            target_id: *target_id,
+            group: Arc::clone(group),
+            filter: epg_channel_filter(&search_filter),
+            revision: playlist_revision.clone(),
+            model: (*grid_model).clone(),
+        }),
+        _ => None,
+    };
+
     let filtered = use_memo(((*grid_model).clone(), (*search_filter).clone()), |(model, filter)| {
         Rc::new(model.as_ref().map_or_else(Vec::new, |m| filter_channel_indices(&m.0, filter)))
     });
 
-    // Loads one group of a target with the current search applied on the server.
+    // Loads the first page of one group of a target with the current search applied on the server.
     let load_grid = {
         let service_ctx = services.clone();
         let translate = translate.clone();
         let grid_model = grid_model.clone();
+        let grid_paging = grid_paging.clone();
         let epg_request_seq = epg_request_seq.clone();
         let playlist_revision = playlist_revision.clone();
         Callback::from(move |request: GridLoad| {
             let Some(revision) = playlist_revision.clone() else { return };
             // Clearing the model makes the grid clear its scroll and viewport.
             grid_model.set(None);
+            *grid_paging.borrow_mut() = GridPaging::default();
             let token = epg_request_seq.borrow_mut().begin();
-            if request.channel_count as usize > MAX_EPG_GRID_ROWS {
-                service_ctx.toastr.warning(translate.t("MESSAGES.EPG.GROUP_TRUNCATED"));
-            }
             let service_ctx = service_ctx.clone();
             let translate = translate.clone();
             let grid_model = grid_model.clone();
+            let grid_paging = grid_paging.clone();
             let epg_request_seq = epg_request_seq.clone();
             service_ctx.event.broadcast(EventMessage::Busy(BusyStatus::Show));
             spawn_local(async move {
-                let rows = service_ctx
+                let page = service_ctx
                     .playlist
-                    .get_epg_grid(request.target_id, request.group.to_string(), request.filter, &revision)
+                    .get_epg_grid(
+                        request.target_id,
+                        request.group.to_string(),
+                        request.filter,
+                        &revision,
+                        0,
+                        GRID_PAGE_ROWS,
+                    )
                     .await;
                 // The timeout lets the busy indicator paint before the model build blocks the thread.
                 set_timeout(
@@ -165,10 +200,11 @@ pub fn EpgView() -> Html {
                         finish_load(
                             &epg_request_seq.borrow(),
                             token,
-                            rows,
-                            |rows| match rows {
-                                Ok(rows) => {
-                                    grid_model.set(rows.map(|rows| {
+                            page,
+                            |page| match page {
+                                Ok(page) => {
+                                    *grid_paging.borrow_mut() = GridPaging::new(page.next_offset);
+                                    grid_model.set(page.rows.map(|rows| {
                                         ModelRef(Rc::new(EpgGridModel::from_grid_rows(
                                             &rows,
                                             cached_offsets(local_offset_secs),
@@ -177,6 +213,66 @@ pub fn EpgView() -> Html {
                                 }
                                 Err(err) => {
                                     grid_model.set(None);
+                                    service_ctx.toastr.error(format!("{}: {err}", translate.t("LABEL.EPG")));
+                                }
+                            },
+                            || service_ctx.event.broadcast(EventMessage::Busy(BusyStatus::Hide)),
+                        );
+                    },
+                    16,
+                );
+            });
+        })
+    };
+
+    // Loads the next page of the shown group when the grid reaches its end. One page at a
+    // time; a page of a superseded group, source, filter or revision is dropped by the
+    // request sequence. A failed page keeps its offset and is tried again on the next
+    // scroll to the end, which the grid reports only on scroll transitions.
+    let load_more = {
+        let service_ctx = services.clone();
+        let grid_model = grid_model.setter();
+        let grid_paging = grid_paging.clone();
+        let grid_page_ctx = grid_page_ctx.clone();
+        let epg_request_seq = epg_request_seq.clone();
+        let translate = translate.clone();
+        use_callback((), move |(), ()| {
+            let Some(ctx) = grid_page_ctx.borrow().clone() else { return };
+            let Some(revision) = ctx.revision.clone() else { return };
+            let Some(offset) = grid_paging.borrow_mut().begin_next() else { return };
+            let token = epg_request_seq.borrow_mut().begin();
+            let service_ctx = service_ctx.clone();
+            let translate = translate.clone();
+            let grid_model = grid_model.clone();
+            let grid_paging = grid_paging.clone();
+            let epg_request_seq = epg_request_seq.clone();
+            let grid_page_ctx = grid_page_ctx.clone();
+            service_ctx.event.broadcast(EventMessage::Busy(BusyStatus::Show));
+            spawn_local(async move {
+                let page = service_ctx
+                    .playlist
+                    .get_epg_grid(ctx.target_id, ctx.group.to_string(), ctx.filter, &revision, offset, GRID_PAGE_ROWS)
+                    .await;
+                // The timeout lets the busy indicator paint before the model build blocks the thread.
+                set_timeout(
+                    move || {
+                        finish_load(
+                            &epg_request_seq.borrow(),
+                            token,
+                            page,
+                            |page| match page {
+                                Ok(page) => {
+                                    grid_paging.borrow_mut().finish(page.next_offset);
+                                    if let Some(rows) = page.rows {
+                                        let shown = grid_page_ctx.borrow().as_ref().and_then(|ctx| ctx.model.clone());
+                                        if let Some(model) = shown {
+                                            let next = model.0.with_grid_page(&rows, cached_offsets(local_offset_secs));
+                                            grid_model.set(Some(ModelRef(Rc::new(next))));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    grid_paging.borrow_mut().fail();
                                     service_ctx.toastr.error(format!("{}: {err}", translate.t("LABEL.EPG")));
                                 }
                             },
@@ -235,7 +331,6 @@ pub fn EpgView() -> Html {
                             next_grid = chosen.map(|group| GridLoad {
                                 target_id,
                                 group: Arc::clone(&group.name),
-                                channel_count: group.channel_count,
                                 filter: filter.clone(),
                             });
                             selected_group.set(next_grid.as_ref().map(|load| (target_id, Arc::clone(&load.group))));
@@ -302,6 +397,7 @@ pub fn EpgView() -> Html {
         let config = config_ctx.config.clone();
         let set_generation = source_generation.setter();
         let generation = *source_generation;
+        let grid_paging = grid_paging.clone();
         Callback::from(move |req: PlaylistEpgRequest| {
             hosted_target_name.set(match &req {
                 PlaylistEpgRequest::Target(id) => {
@@ -321,6 +417,7 @@ pub fn EpgView() -> Html {
             // The new key remounts the grid, which clears its scroll and zoom.
             set_generation.set(generation + 1);
             grid_model.set(None);
+            *grid_paging.borrow_mut() = GridPaging::default();
 
             if let PlaylistEpgRequest::Target(target_id) = req {
                 load_groups.emit((target_id, None, None));
@@ -356,7 +453,6 @@ pub fn EpgView() -> Html {
     };
 
     let handle_select_group = {
-        let groups = groups.clone();
         let selected_group = selected_group.clone();
         let groups_ready = groups_ready.clone();
         let last_group = last_group.clone();
@@ -371,10 +467,9 @@ pub fn EpgView() -> Html {
             if current == group {
                 return;
             }
-            let channel_count = groups.iter().find(|g| g.name == group).map_or(0, |g| g.channel_count);
             selected_group.set(Some((target_id, Arc::clone(&group))));
             *last_group.borrow_mut() = Some(Arc::clone(&group));
-            load_grid.emit(GridLoad { target_id, group, channel_count, filter: filter.clone() });
+            load_grid.emit(GridLoad { target_id, group, filter: filter.clone() });
         })
     };
 
@@ -574,6 +669,7 @@ pub fn EpgView() -> Html {
                                 can_record={can_write_recordings && is_hosted_epg}
                                 on_record={handle_record.clone()}
                                 on_focus={on_focus.clone()}
+                                on_end={Some(load_more.clone())}
                                 resize_tick={*resize_tick}
                             >{ empty_body }</EpgGrid>
                         }}
