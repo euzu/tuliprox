@@ -12,9 +12,10 @@ use super::{
         job_state_modifier, lane_is_active, span_ms,
     },
     job_lane_stats::{JobLaneDetails, JobLaneDigest},
+    job_selection::{job_key, section_all_selected, JobKey},
 };
 use crate::{
-    app::components::{CollapsePanel, TextButton},
+    app::components::{CollapsePanel, SelectionPageCheckbox, SelectionRowCheckbox, TextButton},
     error::Error,
     hooks::use_service_context,
     html_if,
@@ -23,7 +24,7 @@ use crate::{
     services::{DialogService, JobService},
 };
 use shared::model::{job_lane_write_permission, JobDto, JobLaneDto, JobPriority, JobState};
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
 
 /// `1 running · 2 waiting`, for a lane with work.
@@ -119,6 +120,15 @@ pub struct JobQueuePanelProps {
     /// Show only what failed: the failures in the history and the jobs waiting for a retry.
     #[prop_or_default]
     pub failed_only: bool,
+    /// The selected jobs of the Jobs page, as lane and id keys.
+    pub selected_jobs: Rc<HashSet<JobKey>>,
+    /// Toggles one job in the selection.
+    pub on_toggle_job: Callback<JobKey>,
+    /// Selects or deselects one shown section of jobs.
+    pub on_toggle_jobs: Callback<(Vec<JobKey>, bool)>,
+    /// A bulk cancel of the Jobs page is running; checkboxes stay disabled then.
+    #[prop_or_default]
+    pub bulk_busy: bool,
 }
 
 #[component]
@@ -229,6 +239,42 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
         }
     };
 
+    // A job is selectable exactly when its row offers the single Cancel action.
+    let selectable = |job: &JobDto| can_write && job_offers_cancel(job);
+
+    let row_checkbox = |job: &Rc<JobDto>| {
+        let key = job_key(job);
+        html! {
+            <SelectionRowCheckbox<JobKey>
+                id={key.clone()}
+                checked={props.selected_jobs.contains(&key)}
+                disabled={props.bulk_busy || busy_job.is_some()}
+                aria_label={Some(translate.t("JOBS.SELECTION.SELECT_JOB"))}
+                on_toggle={props.on_toggle_job.clone()}
+            />
+        }
+    };
+
+    let section_checkbox = |jobs: &[&JobDto]| {
+        let keys: Vec<JobKey> = jobs.iter().filter(|job| selectable(job)).map(|job| job_key(job)).collect();
+        if keys.is_empty() {
+            return Html::default();
+        }
+        let all_selected = section_all_selected(&props.selected_jobs, &keys);
+        let on_toggle_jobs = props.on_toggle_jobs.clone();
+        let on_select_page = Callback::from(move |want_selected: bool| {
+            on_toggle_jobs.emit((keys.clone(), want_selected));
+        });
+        html! {
+            <SelectionPageCheckbox
+                checked={all_selected}
+                disabled={props.bulk_busy || busy_job.is_some()}
+                aria_label={Some(translate.t("JOBS.SELECTION.SELECT_ALL_SHOWN"))}
+                on_select_page={on_select_page}
+            />
+        }
+    };
+
     let render_running = |job: &Rc<JobDto>| {
         let started = job.started_at.unwrap_or(job.queued_at);
         html! {
@@ -262,6 +308,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                 } else {
                     Html::default()
                 } }
+                { if selectable(job) { row_checkbox(job) } else { Html::default() } }
             </li>
         }
     };
@@ -308,6 +355,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                         { html_if!(job_offers_cancel(job), { action_button(job, JobAction::Cancel) }) }
                     </div>
                 }) }
+                { if selectable(job) { row_checkbox(job) } else { Html::default() } }
             </li>
         }
     };
@@ -382,13 +430,19 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
             // "nothing waiting" lines would only repeat what the header says.
             { html_if!(active && !props.failed_only, {
                 <section class="tp__job-queue__section" aria-label={translate.t("JOBS.QUEUE.RUNNING")}>
-                    <h3>{translate.t("JOBS.QUEUE.RUNNING")}</h3>
+                    <div class="tp__job-queue__section-header">
+                        <h3>{translate.t("JOBS.QUEUE.RUNNING")}</h3>
+                        { section_checkbox(&running) }
+                    </div>
                     { render_list(&running, "JOBS.QUEUE.EMPTY_RUNNING", &render_running) }
                 </section>
             }) }
             { html_if!(active && (!props.failed_only || !queued.is_empty()), {
                 <section class="tp__job-queue__section" aria-label={translate.t("JOBS.QUEUE.QUEUED")}>
-                    <h3>{translate.t("JOBS.QUEUE.QUEUED")}</h3>
+                    <div class="tp__job-queue__section-header">
+                        <h3>{translate.t("JOBS.QUEUE.QUEUED")}</h3>
+                        { section_checkbox(&queued) }
+                    </div>
                     { render_list(&queued, "JOBS.QUEUE.EMPTY_QUEUED", &render_queued) }
                 </section>
             }) }

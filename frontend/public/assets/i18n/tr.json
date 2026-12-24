@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "Tüm kuyruklar",
       "FAILED_ONLY": "Yalnızca başarısızlar",
       "NO_MATCH": "Hiçbir kuyruk bu filtreye uymuyor."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} seçili",
+      "CANCEL_CONFIRM": "Seçilen görevler iptal edilsin mi ({count})?",
+      "CANCEL_RESULT_ALL": "İptal edilen görevler: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "İptal edilen görevler: {cancelled} / {total}. İptal edilemeyen: {failed}.",
+      "CANCEL_RESULT_NONE": "Seçilen görevlerin hiçbiri iptal edilemedi ({total}).",
+      "TARGET_TITLE": "Başlık",
+      "TARGET_SOURCE": "Kaynak",
+      "TARGET_LANE": "Kuyruk",
+      "REGEX_PLACEHOLDER": "Eşleşen görevleri seç",
+      "SELECT_JOB": "Görevi seç",
+      "SELECT_ALL_SHOWN": "Gösterilen tüm görevleri seç"
     }
   }
 }

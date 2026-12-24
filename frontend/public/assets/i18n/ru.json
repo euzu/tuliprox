@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "Все очереди",
       "FAILED_ONLY": "Только сбои",
       "NO_MATCH": "Ни одна очередь не подходит под фильтр."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "Выбрано задач: {count}",
+      "CANCEL_CONFIRM": "Отменить выбранные задачи ({count})?",
+      "CANCEL_RESULT_ALL": "Отменено задач: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Отменено задач: {cancelled} из {total}. Не удалось: {failed}.",
+      "CANCEL_RESULT_NONE": "Не удалось отменить выбранные задачи ({total}).",
+      "TARGET_TITLE": "Название",
+      "TARGET_SOURCE": "Источник",
+      "TARGET_LANE": "Очередь",
+      "REGEX_PLACEHOLDER": "Выбрать подходящие задачи",
+      "SELECT_JOB": "Выбрать задачу",
+      "SELECT_ALL_SHOWN": "Выбрать все показанные задачи"
     }
   }
 }

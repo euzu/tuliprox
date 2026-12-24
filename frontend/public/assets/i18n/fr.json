@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "Toutes les files",
       "FAILED_ONLY": "Échecs seulement",
       "NO_MATCH": "Aucune file ne correspond à ce filtre."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} sélectionnés",
+      "CANCEL_CONFIRM": "Annuler les tâches sélectionnées ({count}) ?",
+      "CANCEL_RESULT_ALL": "Tâches annulées : {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Tâches annulées : {cancelled} sur {total}. Impossible pour {failed}.",
+      "CANCEL_RESULT_NONE": "Aucune des tâches sélectionnées n'a pu être annulée ({total}).",
+      "TARGET_TITLE": "Titre",
+      "TARGET_SOURCE": "Source",
+      "TARGET_LANE": "File d'attente",
+      "REGEX_PLACEHOLDER": "Sélectionner les tâches correspondantes",
+      "SELECT_JOB": "Sélectionner la tâche",
+      "SELECT_ALL_SHOWN": "Sélectionner toutes les tâches affichées"
     }
   }
 }

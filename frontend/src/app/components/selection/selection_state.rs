@@ -150,6 +150,17 @@ where
         true
     }
 
+    /// Keeps only ids still present in `still_present`. Ids mode only;
+    /// filter mode keeps its exclusions until `retain_exclusions` prunes
+    /// them. Pruning is maintenance and leaves the revision untouched, so
+    /// a completed action can still clear the selection.
+    pub fn retain_ids(&mut self, still_present: &[I]) -> bool {
+        let SelectionMode::Ids(ids) = &mut self.mode else { return false };
+        let before = ids.len();
+        ids.retain(|id| still_present.contains(id));
+        ids.len() != before
+    }
+
     /// Keeps only exclusions still present in `still_present`, matched
     /// by stable key. Callers pass the full match set when one page
     /// holds every match, so rows that left the queue stop counting.
@@ -373,6 +384,31 @@ mod tests {
         assert!(selection.is_selected(&"b".to_string()));
         assert!(selection.clear_if_revision(selection.revision()));
         assert_eq!(selection.selected_ids().len(), 0);
+    }
+
+    #[test]
+    fn selection_retain_ids_drops_only_departed_ids() {
+        let mut selection = text_selection();
+        selection.toggle("a".to_string());
+        selection.toggle("b".to_string());
+        selection.toggle("c".to_string());
+        let submitted = selection.revision();
+        assert!(selection.retain_ids(&["b".to_string(), "c".to_string()]));
+        let mut kept = selection.selected_ids();
+        kept.sort();
+        assert_eq!(kept, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(selection.revision(), submitted, "pruning is maintenance, not a user edit");
+        assert!(!selection.retain_ids(&["b".to_string(), "c".to_string()]), "nothing left to drop");
+        assert!(selection.clear_if_revision(submitted), "the completed action still clears");
+    }
+
+    #[test]
+    fn selection_retain_ids_leaves_filter_mode_alone() {
+        let mut selection = text_selection();
+        selection.select_all_matches("input:input_a".to_string());
+        selection.toggle("b".to_string());
+        assert!(!selection.retain_ids(&["a".to_string()]));
+        assert!(!selection.is_selected(&"b".to_string()), "the exclusion still counts in filter mode");
     }
 
     #[test]

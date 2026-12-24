@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "Todas las colas",
       "FAILED_ONLY": "Solo fallidas",
       "NO_MATCH": "Ninguna cola coincide con este filtro."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} seleccionados",
+      "CANCEL_CONFIRM": "¿Cancelar los trabajos seleccionados ({count})?",
+      "CANCEL_RESULT_ALL": "Trabajos cancelados: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Trabajos cancelados: {cancelled} de {total}. No fue posible en {failed}.",
+      "CANCEL_RESULT_NONE": "No se pudo cancelar ninguno de los trabajos seleccionados ({total}).",
+      "TARGET_TITLE": "Título",
+      "TARGET_SOURCE": "Fuente",
+      "TARGET_LANE": "Cola",
+      "REGEX_PLACEHOLDER": "Seleccionar trabajos coincidentes",
+      "SELECT_JOB": "Seleccionar trabajo",
+      "SELECT_ALL_SHOWN": "Seleccionar todos los trabajos mostrados"
     }
   }
 }

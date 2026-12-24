@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "All queues",
       "FAILED_ONLY": "Failed only",
       "NO_MATCH": "No queue matches this filter."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} selected",
+      "CANCEL_CONFIRM": "Cancel the selected jobs ({count})?",
+      "CANCEL_RESULT_ALL": "Jobs cancelled: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Jobs cancelled: {cancelled} of {total}. Not possible for {failed}.",
+      "CANCEL_RESULT_NONE": "None of the selected jobs could be cancelled ({total}).",
+      "TARGET_TITLE": "Title",
+      "TARGET_SOURCE": "Source",
+      "TARGET_LANE": "Lane",
+      "REGEX_PLACEHOLDER": "Select matching jobs",
+      "SELECT_JOB": "Select job",
+      "SELECT_ALL_SHOWN": "Select all shown jobs"
     }
   }
 }

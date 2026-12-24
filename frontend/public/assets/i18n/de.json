@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "Alle Warteschlangen",
       "FAILED_ONLY": "Nur fehlgeschlagene",
       "NO_MATCH": "Keine Warteschlange entspricht diesem Filter."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} ausgewählt",
+      "CANCEL_CONFIRM": "Ausgewählte Jobs abbrechen ({count})?",
+      "CANCEL_RESULT_ALL": "Abgebrochene Jobs: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Abgebrochene Jobs: {cancelled} von {total}. Nicht möglich bei {failed}.",
+      "CANCEL_RESULT_NONE": "Keiner der ausgewählten Jobs konnte abgebrochen werden ({total}).",
+      "TARGET_TITLE": "Titel",
+      "TARGET_SOURCE": "Quelle",
+      "TARGET_LANE": "Warteschlange",
+      "REGEX_PLACEHOLDER": "Passende Jobs auswählen",
+      "SELECT_JOB": "Job auswählen",
+      "SELECT_ALL_SHOWN": "Alle angezeigten Jobs auswählen"
     }
   }
 }

@@ -217,6 +217,14 @@ replacement or a scope. It never updates whatever now owns its old ids.
 * **Shutdown:** the queue stops starting jobs. Waiting jobs are saved if
   `persist_pending` is on.
 
+In the Web UI, waiting and running jobs can be selected - by their checkboxes,
+by select-all for the jobs shown in a section, or by a regex over the job
+title, source or lane - and cancelled together after one confirmation. The
+page cancels them one after another and reports how many were cancelled and
+how many could not be; a job that finished in the meantime counts as could not
+be cancelled and does not fail the rest. Selecting needs the lane's write
+permission, like the single **Cancel** action.
+
 ## REST API
 
 All paths are under `{web_ui_path}/api/v1`. The routes need a login; reading a

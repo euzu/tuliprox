@@ -4379,6 +4379,19 @@
       "FILTER_ALL": "كل الطوابير",
       "FAILED_ONLY": "الفاشلة فقط",
       "NO_MATCH": "لا يوجد طابور يطابق هذا المرشح."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "تم تحديد {count}",
+      "CANCEL_CONFIRM": "إلغاء المهام المحددة ({count})؟",
+      "CANCEL_RESULT_ALL": "المهام الملغاة: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "المهام الملغاة: {cancelled} من {total}. تعذر الإلغاء: {failed}.",
+      "CANCEL_RESULT_NONE": "تعذر إلغاء أي من المهام المحددة ({total}).",
+      "TARGET_TITLE": "العنوان",
+      "TARGET_SOURCE": "المصدر",
+      "TARGET_LANE": "قائمة الانتظار",
+      "REGEX_PLACEHOLDER": "تحديد المهام المطابقة",
+      "SELECT_JOB": "تحديد المهمة",
+      "SELECT_ALL_SHOWN": "تحديد جميع المهام المعروضة"
     }
   }
 }
