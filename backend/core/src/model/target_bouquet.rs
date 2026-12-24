@@ -35,18 +35,6 @@ impl TargetBouquetFilter {
         if bouquet.is_unrestricted() {
             return None;
         }
-        // A kind with single channels publishes nothing else, unless groups are chosen too.
-        for chosen in bouquet.channels.values() {
-            for (ids, groups) in [
-                (&chosen.live, &mut bouquet.groups.live),
-                (&chosen.vod, &mut bouquet.groups.vod),
-                (&chosen.series, &mut bouquet.groups.series),
-            ] {
-                if !ids.is_empty() {
-                    groups.get_or_insert_default();
-                }
-            }
-        }
         let channels = bouquet.channels.iter().map(|(input, chosen)| (input.clone(), chosen_keys(chosen))).collect();
         let live = bouquet.groups.live.map(|v| v.into_iter().collect::<HashSet<String>>());
         let vod = bouquet.groups.vod.map(|v| v.into_iter().collect::<HashSet<String>>());
@@ -207,8 +195,10 @@ mod tests {
         }
     }
 
+    /// The channel next to the live groups of the bouquet, or alone when it names none.
     fn with_live_channel(mut bouquet: TargetBouquetDto, input: &str, id: &str) -> TargetBouquetDto {
-        bouquet.channels.entry(input.to_string()).or_default().live.insert(id.to_string());
+        bouquet.groups.live.get_or_insert_default();
+        bouquet.channels.entry(input.to_string()).or_default().live.insert(id.to_string(), String::new());
         bouquet
     }
 
@@ -221,6 +211,16 @@ mod tests {
         assert!(!filter.allows_item(&item("other", "7", PlaylistItemType::Live, "News")), "another provider");
         assert!(filter.allows_item(&item("first", "7", PlaylistItemType::Video, "Movies")), "movies are unrestricted");
         assert_eq!(filter.channel_count(), 1);
+    }
+
+    #[test]
+    fn all_groups_stay_published_next_to_a_single_channel() {
+        let mut bouquet = with_live_channel(TargetBouquetDto::default(), "first", "7");
+        bouquet.groups.live = None;
+        bouquet.groups.vod = Some(vec!["Movies".to_string()]);
+        let filter = compiled(bouquet).expect("filter");
+        assert!(filter.allows_item(&item("first", "8", PlaylistItemType::Live, "A group that is new")));
+        assert!(!filter.allows_item(&item("first", "8", PlaylistItemType::Video, "Series")));
     }
 
     #[test]

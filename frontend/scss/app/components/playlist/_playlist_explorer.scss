@@ -1397,7 +1397,7 @@
     padding: var(--padding-default);
     display: flex;
     flex-direction: column;
-    height: 100%;
+    flex: 0 0 auto;
     box-sizing: border-box;
     gap: var(--gap-default);
     overflow: hidden;

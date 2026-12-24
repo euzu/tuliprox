@@ -2177,7 +2177,8 @@ they return when the provider brings them back.
 A channel is stored with its input and the ID that also identifies its overrides, not with its name. Renaming it or
 moving it to another group does not matter. When several entries of an input share one ID, all of them are published.
 The target `filter` still applies before the bouquet, so a channel that the filter removes is not published. The file
-is `bouquets/<target>.yml` in the configuration directory:
+is in the directory `bouquets` of the configuration directory. Its name is the target name with a checksum, for example
+`living_room--0123456789ab.yml`, so let Tuliprox create it:
 
 ```yaml
 version: 2
@@ -2194,8 +2195,8 @@ channels:
       "1234": Example HD
 ```
 
-The name next to the ID is only for reading. For video and series, `null` without channels means that everything is
-published, an empty list means nothing.
+The name next to the ID is only for reading. In `groups`, `null` publishes every group of the kind, also those that the
+provider adds later. An empty list publishes no group, only the single channels.
 
 Bouquet files are associated with the unique target name rather than the transient numeric target ID used by the Web
 UI. Renaming a target through the Source Editor removes the bouquet stored under the old name; no bouquet is created or

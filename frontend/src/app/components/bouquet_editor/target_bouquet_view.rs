@@ -8,12 +8,12 @@ use crate::{
     services::TargetBouquetService,
 };
 use shared::model::{
-    permission::Permission, ChosenChannelDto, OverrideItemKind, PlaylistClusterBouquetDto,
-    PlaylistClusterCategoriesDto, TargetBouquetDto, TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
+    permission::Permission, ChosenChannelDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto,
+    TargetBouquetDto, TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
 };
 use wasm_bindgen_futures::spawn_local;
@@ -79,20 +79,21 @@ fn unavailable_groups(
     unavailable
 }
 
-/// Selecting all groups means "no restriction", which single channels of the same kind would turn into "only these
-/// channels". Such a kind is saved with its groups by name.
-fn keep_groups_next_to_channels(
+/// The editor knows nothing about a kind whose groups are not loaded. It keeps what is stored, or a target with only
+/// single channels would publish everything of this kind.
+fn keep_kinds_without_groups(
     mut groups: PlaylistClusterBouquetDto,
     categories: &PlaylistClusterCategoriesDto,
-    channels: &[ChosenChannelDto],
+    stored: Option<&PlaylistClusterBouquetDto>,
 ) -> PlaylistClusterBouquetDto {
-    for (kind, chosen, available) in [
-        (OverrideItemKind::Live, &mut groups.live, &categories.live),
-        (OverrideItemKind::Vod, &mut groups.vod, &categories.vod),
-        (OverrideItemKind::Series, &mut groups.series, &categories.series),
+    let Some(stored) = stored else { return groups };
+    for (chosen, available, stored) in [
+        (&mut groups.live, &categories.live, &stored.live),
+        (&mut groups.vod, &categories.vod, &stored.vod),
+        (&mut groups.series, &categories.series, &stored.series),
     ] {
-        if chosen.is_none() && channels.iter().any(|channel| channel.kind == kind) {
-            chosen.clone_from(available);
+        if chosen.is_none() && available.is_none() {
+            chosen.clone_from(stored);
         }
     }
     groups
@@ -289,16 +290,16 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
         let reload_nonce = reload_nonce.clone();
         let services = services.clone();
         let translate = translate.clone();
-        let channels = channels.clone();
 
         Callback::from(move |_: String| {
             let groups = if *selection_has_changed {
                 let groups = pending_selection.borrow().to_target_dto(&categories, *bouquet_mode);
-                keep_groups_next_to_channels(groups, &categories, &channels)
+                keep_kinds_without_groups(groups, &categories, active_bouquet.as_ref().map(|value| &value.groups))
             } else {
                 active_bouquet.as_ref().map_or_else(PlaylistClusterBouquetDto::default, |value| value.groups.clone())
             };
-            let bouquet = TargetBouquetDto::new(*bouquet_mode, groups);
+            // Whether an empty choice means everything depends on the single channels, so the server decides.
+            let bouquet = TargetBouquetDto { mode: *bouquet_mode, groups, channels: BTreeMap::new() };
             let services_state = services.clone();
             let translate_state = translate.clone();
             let reload_nonce_state = reload_nonce.clone();
@@ -467,21 +468,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_groups_next_to_a_channel_are_saved_by_name() {
-        let categories = PlaylistClusterCategoriesDto {
-            live: Some(vec!["Kids".to_string(), "News".to_string()]),
-            vod: Some(vec!["Action".to_string()]),
-            series: None,
-        };
-        let channel = ChosenChannelDto {
-            input: "a".to_string(),
-            kind: OverrideItemKind::Live,
-            id: "1".to_string(),
-            name: "One".to_string(),
-            state: shared::model::OverrideEntryState::Active,
-        };
-        let groups = keep_groups_next_to_channels(PlaylistClusterBouquetDto::default(), &categories, &[channel]);
-        assert_eq!((groups.live, groups.vod), (categories.live, None));
+    fn a_kind_without_loaded_groups_keeps_its_stored_choice() {
+        let categories = PlaylistClusterCategoriesDto { live: Some(vec!["News".to_string()]), vod: None, series: None };
+        let stored = PlaylistClusterBouquetDto { live: Some(Vec::new()), vod: Some(Vec::new()), series: None };
+        let groups = keep_kinds_without_groups(PlaylistClusterBouquetDto::default(), &categories, Some(&stored));
+        assert_eq!((groups.live, groups.vod, groups.series), (None, Some(Vec::new()), None));
     }
 
     #[test]

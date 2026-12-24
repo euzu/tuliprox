@@ -12,7 +12,8 @@ use crate::{
     services::{DialogService, TargetBouquetService},
 };
 use shared::model::{
-    ChangeBouquetChannelsDto, ChosenChannelsDto, OverrideItemKind, Permission, SourcesConfigDto, UiPlaylistItem,
+    ChangeBouquetChannelsDto, ChosenChannelDto, ChosenChannelsDto, OverrideItemKind, Permission, SourcesConfigDto,
+    UiPlaylistItem,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -41,6 +42,23 @@ fn chosen_channels(items: &[Rc<UiPlaylistItem>]) -> BTreeMap<String, ChosenChann
         }
     }
     chosen
+}
+
+/// Whether `removed` names every single channel left. An alias account has another input name, the id decides.
+fn removes_all(chosen: &[ChosenChannelDto], removed: &BTreeMap<String, ChosenChannelsDto>) -> bool {
+    !chosen.is_empty()
+        && chosen
+            .iter()
+            .all(|channel| removed.values().any(|removed| removed.of_kind(channel.kind).contains_key(&channel.id)))
+}
+
+/// Without any group or channel the target would publish everything. An unreadable answer is left to the server.
+async fn leaves_nothing_chosen(target: &str, removed: &BTreeMap<String, ChosenChannelsDto>) -> bool {
+    match (TargetBouquetService::fetch_target_status(target).await, TargetBouquetService::fetch_channels(target).await)
+    {
+        (Ok(status), Ok(chosen)) => status.group_count == 0 && removes_all(&chosen, removed),
+        _ => false,
+    }
 }
 
 /// The targets that get their channels from every input of the selection.
@@ -105,15 +123,30 @@ pub fn ChannelChoice(props: &ChannelChoiceProps) -> Html {
                             .t("MESSAGES.TARGET_BOUQUET.CONFIRM_ONLY")
                             .replace("{count}", &items.len().to_string())
                             .replace("{target}", &target);
-                        let Some(dialog) = dialog else { return };
+                        let Some(dialog) = dialog.as_ref() else { return };
                         if dialog.confirm(&question).await != DialogResult::Ok {
                             return;
                         }
                     }
                     is_saving.set(true);
                     let channels = chosen_channels(&items);
+                    let mut allow_everything = false;
+                    if choice == Choice::Remove && leaves_nothing_chosen(&target, &channels).await {
+                        let question = translate.t("MESSAGES.TARGET_BOUQUET.CONFIRM_LAST_CHANNEL");
+                        let confirmed = match dialog.as_ref() {
+                            Some(dialog) => dialog.confirm(&question).await == DialogResult::Ok,
+                            None => false,
+                        };
+                        if !confirmed {
+                            is_saving.set(false);
+                            return;
+                        }
+                        allow_everything = true;
+                    }
                     let change = match choice {
-                        Choice::Remove => ChangeBouquetChannelsDto { remove: channels, ..Default::default() },
+                        Choice::Remove => {
+                            ChangeBouquetChannelsDto { allow_everything, remove: channels, ..Default::default() }
+                        }
                         Choice::Only | Choice::Add => ChangeBouquetChannelsDto {
                             replace: choice == Choice::Only,
                             add: channels,
@@ -202,6 +235,21 @@ mod tests {
         let names =
             |input: &str| chosen[input].live.iter().map(|(id, name)| format!("{id}={name}")).collect::<Vec<_>>();
         assert_eq!((names("a"), names("b")), (vec!["1=One".into(), "2=name".into()], vec!["1=Other".to_string()]));
+    }
+
+    #[test]
+    fn removing_the_last_channels_is_noticed() {
+        let stored = |id: &str| ChosenChannelDto {
+            input: "a".to_string(),
+            kind: OverrideItemKind::Live,
+            id: id.to_string(),
+            name: String::new(),
+            state: shared::model::OverrideEntryState::Active,
+        };
+        let removed = chosen_channels(&[item("a2", "1", "One")]);
+        assert!(removes_all(&[stored("1")], &removed));
+        assert!(!removes_all(&[stored("1"), stored("2")], &removed));
+        assert!(!removes_all(&[], &removed));
     }
 
     #[test]

@@ -274,12 +274,20 @@ async fn get_target_bouquet_groups(
 async fn save_target_bouquet_handler(
     State(app_state): State<Arc<AppState>>,
     Query(query): Query<TargetBouquetQuery>,
-    Json(bouquet): Json<SaveTargetBouquetDto>,
+    Json(mut bouquet): Json<SaveTargetBouquetDto>,
 ) -> Response {
     let sources = app_state.app_config.sources.load();
-    let Some(target) = sources.get_target_by_name(&query.target) else {
+    let Some((target, inputs)) = resolve_target_with_inputs(&sources, &query.target) else {
         return target_not_found(&query.target);
     };
+    let aliases = InputAliasMap::from_inputs(&sources.inputs);
+    drop(sources);
+    if let Some(channels) = bouquet.channels.take() {
+        match channels_by_parent(channels, &inputs, &aliases) {
+            Ok(channels) => bouquet.channels = Some(channels),
+            Err(input) => return unknown_input(&target.name, &input),
+        }
+    }
 
     let saved = tuliprox_repository::update_target_bouquet(&app_state.app_config, &target.name, |stored| {
         let SaveTargetBouquetDto { mode, groups, channels } = bouquet;
@@ -344,6 +352,11 @@ fn channels_by_parent(
     Ok(by_parent)
 }
 
+fn unknown_input(target: &str, input: &str) -> Response {
+    let message = format!("Target '{target}' has no input '{input}'");
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
 async fn change_target_bouquet_channels(
     State(app_state): State<Arc<AppState>>,
     Query(query): Query<TargetBouquetQuery>,
@@ -358,10 +371,7 @@ async fn change_target_bouquet_channels(
 
     match channels_by_parent(change.add, &inputs, &aliases) {
         Ok(add) => change.add = add,
-        Err(input) => {
-            let message = format!("Target '{}' has no input '{input}'", target.name);
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": message }))).into_response();
-        }
+        Err(input) => return unknown_input(&target.name, &input),
     }
     // Channels of an input that the target lost can still be removed, by the name they are stored under.
     change.remove = change
@@ -642,6 +652,10 @@ mod tests {
 
         let stored = tuliprox_repository::load_target_bouquet(&app_state.app_config, "living_room").await.unwrap();
         assert_eq!(stored.unwrap().bouquet.groups.live, Some(vec!["News".to_string()]));
+
+        let mut unknown = groups.clone();
+        unknown["channels"] = json!({ "unconnected": { "live": { "7": "One" } } });
+        assert_eq!(call(&router, "PUT", "selection", Some(unknown)).await.0, StatusCode::BAD_REQUEST);
 
         let remove = json!({ "remove": live(json!({ "7": "", "8": "", "9": "" })) });
         assert_eq!(

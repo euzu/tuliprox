@@ -828,6 +828,7 @@ async fn a_chosen_channel_is_published_without_its_group_and_new_channels_stay_o
     let input = ConfigInput { name: "input-bq".intern(), ..ConfigInput::default() };
     let aliases = Arc::new(InputAliasMap::from_inputs(&[Arc::new(input.clone())]));
     let mut bouquet = TargetBouquetDto::default();
+    bouquet.groups.live = Some(Vec::new());
     bouquet.channels.entry("input-bq".to_string()).or_default().live.insert("2".to_string(), String::new());
     let filter = TargetBouquetFilter::from_dto(bouquet, aliases).expect("bouquet filter");
 

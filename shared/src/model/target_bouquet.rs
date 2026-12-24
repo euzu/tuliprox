@@ -50,7 +50,8 @@ impl ChosenChannelsDto {
 pub struct TargetBouquetDto {
     pub mode: TargetBouquetMode,
     pub groups: PlaylistClusterBouquetDto,
-    /// Single channels next to the groups, by parent input name. Only a whitelist has them.
+    /// Single channels next to the groups, by parent input name. Only a whitelist has them. They do not narrow the
+    /// groups: `null` still means all groups of the kind, an empty list none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub channels: BTreeMap<String, ChosenChannelsDto>,
 }
@@ -84,10 +85,6 @@ impl TargetBouquetDto {
         }
     }
 
-    fn has_channels_of(&self, kind: OverrideItemKind) -> bool {
-        self.channels.values().any(|chosen| !chosen.of_kind(kind).is_empty())
-    }
-
     /// Adds and removes single channels. `Err` tells why the change is refused, the bouquet is not usable then.
     pub fn change_channels(&mut self, change: ChangeBouquetChannelsDto) -> Result<(), &'static str> {
         self.canonicalize();
@@ -104,7 +101,7 @@ impl TargetBouquetDto {
             if change.replace {
                 self.channels.values_mut().for_each(|chosen| chosen.of_kind_mut(kind).clear());
                 *self.groups_of_mut(kind) = None;
-            } else if self.groups_of_mut(kind).is_none() && !self.has_channels_of(kind) {
+            } else if self.groups_of_mut(kind).is_none() {
                 return Err("The target publishes everything of this kind already. Use 'replace' to publish only the \
                             chosen channels");
             }
