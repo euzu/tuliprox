@@ -19,6 +19,7 @@ use crate::{
     model::{ConfigTarget, ProxyUserCredentials, WebPlayerConfig},
 };
 use axum::{
+    body::Body,
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -39,7 +40,7 @@ use std::{sync::Arc, time::Duration};
 use tuliprox_repository::{load_target_playlist_item, target_stream_item::classify_virtual_id};
 
 const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
-/// How long the page waits for the first segment. Sources with rare keyframes need most of it.
+/// How long a player waits for the first segment. Sources with rare keyframes need most of it.
 const FIRST_SEGMENT_PATIENCE: Duration = Duration::from_secs(25);
 const RETRY_AFTER_SECS: HeaderValue = HeaderValue::from_static("30");
 
@@ -247,16 +248,11 @@ async fn start_session(
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
         close_streams(&app_state, &user.username, previous).await;
     }
-    // Also ends the session of a browser that gave up waiting for the first segment.
-    watch_session(&app_state, session_id.clone());
+    watch_session(&app_state, user.username.clone(), session_id.clone());
     if way == Way::Segments {
-        let started = start_segments(&app_state, &session_id, &session, &fingerprint, &headers, request.client).await;
-        if let Err(refusal) = started {
-            if app_state.player_sessions.stop(&session_id, &user.username).is_some() {
-                close_streams(&app_state, &user.username, &session_id).await;
-            }
-            return refuse(refusal);
-        }
+        let source = open_stream(Arc::clone(&app_state), session_id.clone(), session, fingerprint, headers);
+        let segments = PlayerSegments::start(source, request.client, FIRST_SEGMENT_PATIENCE);
+        app_state.player_sessions.attach(&session_id, segments);
     }
 
     let config = app_state.app_config.config.load();
@@ -274,39 +270,37 @@ async fn start_session(
     response
 }
 
-/// Opens the live stream of the title and cuts it into segments.
-async fn start_segments(
-    app_state: &Arc<AppState>,
-    session_id: &str,
-    session: &PlayerSession,
-    fingerprint: &Fingerprint,
-    headers: &HeaderMap,
-    client: WebPlayerClientDto,
-) -> Result<(), WebPlayerRefusalDto> {
-    let response = open_title(app_state, session_id, session, fingerprint.clone(), headers, false)
+/// Opens the live stream of the title for the cutter.
+async fn open_stream(
+    app_state: Arc<AppState>,
+    session_id: String,
+    session: PlayerSession,
+    fingerprint: Fingerprint,
+    headers: HeaderMap,
+) -> Result<(Body, SoundConversion), WebPlayerRefusalDto> {
+    let response = open_title(&app_state, &session_id, &session, fingerprint, &headers, false)
         .await
         .map_err(|_| WebPlayerRefusalDto::SourceFailed)?;
     if !response.status().is_success() {
         debug!("Web player got status {} for {}", response.status(), session.virtual_id);
         return Err(WebPlayerRefusalDto::SourceFailed);
     }
-    let allowed = web_player_config(app_state).max_conversions;
+    let allowed = web_player_config(&app_state).max_conversions;
     let max = if allowed > 0 && app_state.app_config.is_ffmpeg_available().await { usize::from(allowed) } else { 0 };
-    let sound = SoundConversion { gate: Arc::clone(&app_state.player_sessions.conversions), max };
-    let segments = PlayerSegments::start(response.into_body(), client, sound, FIRST_SEGMENT_PATIENCE).await?;
-    // A stop that arrived meanwhile has removed the session.
-    app_state.player_sessions.attach(session_id, segments).then_some(()).ok_or(WebPlayerRefusalDto::SourceFailed)
+    let gate = Arc::clone(&app_state.player_sessions.conversions);
+    Ok((response.into_body(), SoundConversion { gate, max }))
 }
 
-/// Frees the place and the provider connection of a page that vanished without a stop.
-fn watch_session(app_state: &Arc<AppState>, session_id: String) {
+/// Frees the place and the provider connection of a page that vanished without a stop. After a stop it closes what a
+/// request that was still opening left behind.
+fn watch_session(app_state: &Arc<AppState>, username: String, session_id: String) {
     let app_state = Arc::clone(app_state);
     tokio::spawn(async move {
         let sessions = Arc::clone(&app_state.player_sessions);
-        if let Some(session) = sessions.wait_until_abandoned(session_id.clone()).await {
-            debug!("Web player of {} stopped reporting, its stream ends", session.username);
-            close_streams(&app_state, &session.username, &session_id).await;
+        if sessions.wait_until_abandoned(session_id.clone()).await.is_some() {
+            debug!("Web player of {username} stopped reporting, its stream ends");
         }
+        close_streams(&app_state, &username, &session_id).await;
     });
 }
 
@@ -328,11 +322,23 @@ async fn keep_session(
     api_user: ApiUserContext,
     Path(id): Path<String>,
 ) -> StatusCode {
-    if app_state.player_sessions.touch(&id, &api_user.user.username) {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+    let user = &api_user.user;
+    if !app_state.player_sessions.touch(&id, &user.username) {
+        return StatusCode::NOT_FOUND;
     }
+    let Some(session) = app_state.player_sessions.get(&id) else {
+        return StatusCode::NOT_FOUND;
+    };
+    // The rights of the user or the playlist may have changed since the start.
+    if session_owner(&app_state, &session).is_some()
+        && visible_title(&app_state, user, &api_user.target, session.virtual_id).await.is_some()
+    {
+        return StatusCode::NO_CONTENT;
+    }
+    if app_state.player_sessions.stop(&id, &user.username).is_some() {
+        close_streams(&app_state, &user.username, &id).await;
+    }
+    StatusCode::NOT_FOUND
 }
 
 async fn stop_session(
@@ -353,7 +359,10 @@ fn session_owner(
     session: &PlayerSession,
 ) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {
     let (user, target) = app_state.app_config.get_target_for_username(&session.username)?;
-    if target.id != session.target_id || !user.player_features.web_player {
+    if target.id != session.target_id
+        || !user.player_features.web_player
+        || user.permission_denied(&app_state.app_config)
+    {
         return None;
     }
     // The browser cannot follow a redirect to the provider, whatever the playlist address of the user does.
@@ -364,10 +373,10 @@ fn session_owner(
 }
 
 fn stream_context(item_type: PlaylistItemType) -> ApiStreamContext {
-    match XtreamCluster::try_from(item_type) {
-        Ok(XtreamCluster::Video) => ApiStreamContext::Movie,
-        Ok(XtreamCluster::Series) => ApiStreamContext::Series,
-        _ => ApiStreamContext::Live,
+    match XtreamCluster::from(item_type) {
+        XtreamCluster::Video => ApiStreamContext::Movie,
+        XtreamCluster::Series => ApiStreamContext::Series,
+        XtreamCluster::Live => ApiStreamContext::Live,
     }
 }
 
@@ -402,9 +411,13 @@ async fn open_title(
     })
 }
 
-fn segment_response(segments: &PlayerSegments, file: &str) -> Response {
+/// The first playlist waits for a segment. Its error is that of a refused start.
+async fn segment_response(segments: &PlayerSegments, file: &str) -> Response {
     let private = (header::CACHE_CONTROL, "private, no-store");
     if file.ends_with(HLS_EXT) {
+        if let Err(refusal) = segments.ready().await {
+            return refuse(refusal);
+        }
         return ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), private], segments.playlist())
             .into_response();
     }
@@ -430,9 +443,15 @@ async fn play(
         if !allowed {
             return StatusCode::FORBIDDEN.into_response();
         }
-        segment_response(&segments, &file)
+        segment_response(&segments, &file).await
     } else {
         match open_title(&app_state, &id, &session, fingerprint, &headers, method == Method::HEAD).await {
+            // A stop that came while the source was opened found nothing to close.
+            Ok(response) if app_state.player_sessions.get(&id).is_none() => {
+                drop(response);
+                close_streams(&app_state, &session.username, &id).await;
+                StatusCode::NOT_FOUND.into_response()
+            }
             Ok(response) => response,
             Err(status) => status.into_response(),
         }

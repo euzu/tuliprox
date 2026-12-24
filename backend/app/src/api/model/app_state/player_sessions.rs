@@ -28,7 +28,14 @@ struct Entry {
     session: PlayerSession,
     last_seen: Instant,
     /// Set when this server makes the HLS of the title. Goes with the session.
-    segments: Option<Arc<PlayerSegments>>,
+    segments: Option<EndsWithSession>,
+}
+
+/// Ends the reader with the session, whoever still holds the segments.
+struct EndsWithSession(Arc<PlayerSegments>);
+
+impl Drop for EndsWithSession {
+    fn drop(&mut self) { self.0.end(); }
 }
 
 /// Every place is taken.
@@ -57,13 +64,13 @@ impl PlayerSessions {
     ) -> Result<String, PlayerPlacesTaken> {
         let now = Instant::now();
         let mut entries = self.lock();
-        let replaced = replaces.filter(|id| entries.get(*id).is_some_and(|e| e.session.username == session.username));
+        let previous = replaces.filter(|id| entries.get(*id).is_some_and(|e| e.session.username == session.username));
         let running =
-            entries.iter().filter(|(id, entry)| Some(id.as_str()) != replaced && !entry.is_stale(now)).count();
+            entries.iter().filter(|(id, entry)| Some(id.as_str()) != previous && !entry.is_stale(now)).count();
         if running >= max {
             return Err(PlayerPlacesTaken);
         }
-        if let Some(id) = replaced {
+        if let Some(id) = previous {
             entries.remove(id);
         }
         let id = tuliprox_core::model::generate_random_id();
@@ -90,11 +97,15 @@ impl PlayerSessions {
     }
 
     /// Hands the HLS of a started title over. It ends here when the session is already gone.
-    pub fn attach(&self, id: &str, segments: PlayerSegments) -> bool {
-        self.lock().get_mut(id).map(|entry| entry.segments = Some(Arc::new(segments))).is_some()
+    pub fn attach(&self, id: &str, segments: PlayerSegments) {
+        if let Some(entry) = self.lock().get_mut(id) {
+            entry.segments = Some(EndsWithSession(Arc::new(segments)));
+        }
     }
 
-    pub fn segments(&self, id: &str) -> Option<Arc<PlayerSegments>> { self.lock().get(id)?.segments.clone() }
+    pub fn segments(&self, id: &str) -> Option<Arc<PlayerSegments>> {
+        self.lock().get(id)?.segments.as_ref().map(|segments| Arc::clone(&segments.0))
+    }
 
     /// Ends a session of `username` and returns it.
     pub fn stop(&self, id: &str, username: &str) -> Option<PlayerSession> {

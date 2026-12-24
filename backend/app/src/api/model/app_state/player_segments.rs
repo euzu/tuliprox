@@ -10,6 +10,7 @@ use shared::model::{WebPlayerClientDto, WebPlayerRefusalDto};
 use std::{
     collections::VecDeque,
     fmt::Write,
+    future::Future,
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -17,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::oneshot,
+    sync::watch,
 };
 use tokio_util::sync::CancellationToken;
 use tuliprox_mpegts::{
@@ -36,6 +37,8 @@ const SPARE_SEGMENTS: usize = 2;
 const MAX_WINDOW_BYTES: usize = 48 * 1024 * 1024;
 const FEWEST_SEGMENTS: usize = 3;
 const READ_BYTES: usize = 64 * 1024;
+/// A converter that is silent this long hangs or gets nothing from the source.
+const CONVERTER_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Window {
@@ -93,19 +96,28 @@ impl Window {
     }
 }
 
-/// The running HLS version of one live stream. Dropping it ends the reader and the connection to the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Waiting,
+    /// The first segment is there.
+    Running,
+    Refused(WebPlayerRefusalDto),
+}
+
+/// The HLS version of one live stream. Dropping it ends the reader and the connection to the source.
 pub struct PlayerSegments {
     window: Arc<Mutex<Window>>,
+    progress: watch::Receiver<Progress>,
     stop: CancellationToken,
 }
 
 impl Drop for PlayerSegments {
-    fn drop(&mut self) { self.stop.cancel(); }
+    fn drop(&mut self) { self.end(); }
 }
 
 fn lock(window: &Mutex<Window>) -> MutexGuard<'_, Window> { window.lock().unwrap_or_else(PoisonError::into_inner) }
 
-/// What decides whether the browser gets the sound as it is.
+/// What decides whether the sound can be converted.
 pub struct SoundConversion {
     pub gate: Arc<TranscodeGate>,
     /// Conversions the server allows at once; 0 without ffmpeg.
@@ -113,29 +125,46 @@ pub struct SoundConversion {
 }
 
 impl PlayerSegments {
-    /// Reads `body` until the first segment is there, or says why the browser cannot play the stream.
-    pub async fn start(
-        body: Body,
-        client: WebPlayerClientDto,
-        sound: SoundConversion,
-        patience: Duration,
-    ) -> Result<Self, WebPlayerRefusalDto> {
-        let segments = Self { window: Arc::default(), stop: CancellationToken::new() };
-        let (ready, started) = oneshot::channel();
-        let output = Output { window: Arc::clone(&segments.window), ready: Some(ready) };
+    /// Reads the stream that `source` opens. Gives up when no segment is there after `patience`.
+    pub fn start<S>(source: S, client: WebPlayerClientDto, patience: Duration) -> Self
+    where
+        S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>> + Send + 'static,
+    {
+        let (sender, progress) = watch::channel(Progress::Waiting);
+        let segments = Self { window: Arc::default(), progress, stop: CancellationToken::new() };
+        let output = Output { window: Arc::clone(&segments.window), progress: sender };
+        let mut started = segments.progress.clone();
         let stop = segments.stop.clone();
         tokio::spawn(async move {
+            let too_late = async {
+                tokio::time::sleep(patience).await;
+                // Pends for good once the stream runs, so only the reader ends the task then.
+                if started.wait_for(|progress| *progress != Progress::Running).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 () = stop.cancelled() => {}
-                () = read(body.into_data_stream(), &client, &sound, output) => {}
+                () = too_late => {}
+                () = read(source, client, output) => {}
             }
         });
-        match tokio::time::timeout(patience, started).await {
-            Ok(Ok(result)) => result.map(|()| segments),
-            // No segment in time, or the stream ended before one.
-            Ok(Err(_)) | Err(_) => Err(WebPlayerRefusalDto::SourceFailed),
+        segments
+    }
+
+    /// Waits for the first segment or the reason why there is none.
+    pub async fn ready(&self) -> Result<(), WebPlayerRefusalDto> {
+        let mut progress = self.progress.clone();
+        let state = progress.wait_for(|progress| *progress != Progress::Waiting).await.map(|state| *state);
+        match state {
+            Ok(Progress::Running) => Ok(()),
+            Ok(Progress::Refused(refusal)) => Err(refusal),
+            Ok(Progress::Waiting) | Err(_) => Err(WebPlayerRefusalDto::SourceFailed),
         }
     }
+
+    /// Ends the reader, also while somebody still waits for a segment.
+    pub fn end(&self) { self.stop.cancel(); }
 
     pub fn playlist(&self) -> String { lock(&self.window).playlist() }
 
@@ -149,28 +178,36 @@ impl PlayerSegments {
 /// The writing side of a window. Dropping it marks the end of the stream.
 struct Output {
     window: Arc<Mutex<Window>>,
-    ready: Option<oneshot::Sender<Result<(), WebPlayerRefusalDto>>>,
+    progress: watch::Sender<Progress>,
 }
 
 impl Output {
-    fn push(&mut self, segments: impl IntoIterator<Item = TsSegment>) {
+    fn push(&self, segments: impl IntoIterator<Item = TsSegment>) {
         for segment in segments {
             lock(&self.window).push(segment);
-            if let Some(ready) = self.ready.take() {
-                let _ = ready.send(Ok(()));
-            }
+            self.settle(Progress::Running);
         }
     }
 
-    fn refuse(&mut self, refusal: WebPlayerRefusalDto) {
-        if let Some(ready) = self.ready.take() {
-            let _ = ready.send(Err(refusal));
-        }
+    fn refuse(&self, refusal: WebPlayerRefusalDto) { self.settle(Progress::Refused(refusal)); }
+
+    /// The first outcome counts.
+    fn settle(&self, outcome: Progress) {
+        self.progress.send_if_modified(|progress| {
+            let waiting = *progress == Progress::Waiting;
+            if waiting {
+                *progress = outcome;
+            }
+            waiting
+        });
     }
 }
 
 impl Drop for Output {
-    fn drop(&mut self) { lock(&self.window).ended = true; }
+    fn drop(&mut self) {
+        lock(&self.window).ended = true;
+        self.refuse(WebPlayerRefusalDto::SourceFailed);
+    }
 }
 
 fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGMENT, MAX_SEGMENT_BYTES) }
@@ -186,7 +223,17 @@ fn sound_fits(audio: &[&str], client: &WebPlayerClientDto) -> bool {
     }
 }
 
-async fn read(mut body: BodyDataStream, client: &WebPlayerClientDto, sound: &SoundConversion, mut output: Output) {
+async fn read<S>(source: S, client: WebPlayerClientDto, output: Output)
+where
+    S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>>,
+{
+    let (mut body, sound) = match source.await {
+        Ok((body, sound)) => (body.into_data_stream(), sound),
+        Err(refusal) => {
+            output.refuse(refusal);
+            return;
+        }
+    };
     let mut cutter = segmenter();
     let mut checked = false;
     while let Some(Ok(bytes)) = body.next().await {
@@ -194,7 +241,7 @@ async fn read(mut body: BodyDataStream, client: &WebPlayerClientDto, sound: &Sou
         if let Some(first) = segments.first().filter(|_| !checked) {
             checked = true;
             let codecs = ts_codecs(&first.data).unwrap_or_default();
-            match plan(&codecs, client, sound).await {
+            match plan(&codecs, &client, &sound).await {
                 Ok(None) => {}
                 Ok(Some(permit)) => {
                     let mut start: Vec<u8> = segments.iter().flat_map(|segment| segment.data.iter().copied()).collect();
@@ -246,7 +293,7 @@ fn spawn_converter() -> std::io::Result<Child> {
         .spawn()
 }
 
-async fn convert(start: Vec<u8>, mut body: BodyDataStream, mut output: Output, _permit: TranscodePermit) {
+async fn convert(start: Vec<u8>, mut body: BodyDataStream, output: Output, _permit: TranscodePermit) {
     let mut child = match spawn_converter() {
         Ok(child) => child,
         Err(err) => {
@@ -270,7 +317,7 @@ async fn convert(start: Vec<u8>, mut body: BodyDataStream, mut output: Output, _
     let collect = async {
         let mut cutter = segmenter();
         let mut buffer = vec![0; READ_BYTES];
-        while let Ok(length @ 1..) = stdout.read(&mut buffer).await {
+        while let Ok(Ok(length @ 1..)) = tokio::time::timeout(CONVERTER_PATIENCE, stdout.read(&mut buffer)).await {
             output.push(cutter.push(&buffer[..length]));
         }
         output.push(cutter.finish());
@@ -353,8 +400,43 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_without_transport_stream_is_a_failed_source() {
-        let start = |body: Body| PlayerSegments::start(body, client(), sound(0), Duration::from_secs(5));
-        assert!(matches!(start(Body::from("<html></html>")).await, Err(WebPlayerRefusalDto::SourceFailed)));
-        assert!(matches!(start(Body::empty()).await, Err(WebPlayerRefusalDto::SourceFailed)));
+        for body in [Body::from("<html></html>"), Body::empty()] {
+            let segments = start(async { Ok((body, sound(0))) });
+            assert_eq!(segments.ready().await, Err(WebPlayerRefusalDto::SourceFailed));
+        }
+    }
+
+    fn start<S>(source: S) -> PlayerSegments
+    where
+        S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>> + Send + 'static,
+    {
+        PlayerSegments::start(source, client(), Duration::from_secs(5))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_longer_than_the_patience_or_the_session() {
+        let segments = start(std::future::pending());
+        assert_eq!(segments.ready().await, Err(WebPlayerRefusalDto::SourceFailed));
+
+        let segments = Arc::new(start(std::future::pending()));
+        let waiting = tokio::spawn({
+            let segments = Arc::clone(&segments);
+            async move { segments.ready().await }
+        });
+        tokio::task::yield_now().await;
+        let begin = tokio::time::Instant::now();
+        segments.end();
+        assert_eq!(waiting.await.expect("task"), Err(WebPlayerRefusalDto::SourceFailed));
+        assert_eq!(begin.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_stream_outlives_the_patience() {
+        let segments = start(std::future::pending());
+        let (sender, progress) = watch::channel(Progress::Waiting);
+        let output = Output { window: Arc::clone(&segments.window), progress: sender };
+        output.push([segment(2000, 188, false)]);
+        output.refuse(WebPlayerRefusalDto::UnsupportedAudio);
+        assert_eq!(*progress.borrow(), Progress::Running, "the first outcome counts");
     }
 }

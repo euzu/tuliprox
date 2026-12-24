@@ -159,8 +159,10 @@ impl TsSegmenter {
         let data = Bytes::from(self.drain_to(position));
         // A start point before the jump leaves the jump to the next cut.
         let crosses = self.jump.is_some_and(|jump| position > jump);
-        let duration = if crosses { std::mem::take(&mut self.after_jump) } else { Duration::ZERO };
-        let duration = std::mem::replace(&mut self.elapsed, duration);
+        let mut duration = std::mem::take(&mut self.elapsed);
+        if crosses {
+            duration += std::mem::take(&mut self.after_jump);
+        }
         let discontinuity = std::mem::replace(&mut self.next_is_discontinuous, crosses);
         if crosses {
             self.jump = None;

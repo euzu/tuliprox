@@ -100,12 +100,11 @@ impl Player {
                 let wish = self.wish.borrow();
                 (wish.title, wish.problem, wish.number, wish.session.clone())
             };
-            let shown = match title {
-                Some(virtual_id) => self.start(virtual_id, previous).await,
-                None => {
-                    self.stop(previous).await;
-                    nothing(problem)
-                }
+            let shown = if let Some(virtual_id) = title {
+                self.start(virtual_id, previous).await
+            } else {
+                self.stop(previous).await;
+                nothing(problem)
             };
             let mut wish = self.wish.borrow_mut();
             if wish.number == number {
@@ -140,9 +139,9 @@ impl Player {
         }
     }
 
-    fn fail(self: &Rc<Self>, session: &str) {
+    fn fail(self: &Rc<Self>, session: &str, problem: Problem) {
         if self.wish.borrow().session.as_deref() == Some(session) {
-            self.change(None, Some(Problem::Playback));
+            self.change(None, Some(problem));
         }
     }
 
@@ -201,7 +200,11 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     &session.url,
                     session.mode == WebPlayerModeDto::Hls,
                     player.service.library_path(),
-                    move || failing.0.fail(&failing.1),
+                    move |answer| {
+                        failing
+                            .0
+                            .fail(&failing.1, answer.map_or(Problem::Playback, |body| Problem::Refused(body.error)));
+                    },
                 );
                 let (player, id) = (Rc::clone(&player), session.session_id.clone());
                 let heartbeat = Interval::new(session.heartbeat_secs.max(1) * 1000, move || {
@@ -209,7 +212,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     spawn_local(async move {
                         // A failed request is tried again with the next beat.
                         if matches!(player.service.heartbeat(&id).await, Ok(false)) {
-                            player.fail(&id);
+                            player.fail(&id, Problem::Playback);
                         }
                     });
                 });

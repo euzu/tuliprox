@@ -35,12 +35,15 @@ export function capabilities() {
   });
 }
 
-// onFailure is called at most once, after hls.js gave up recovering.
+// The first playlist of a channel can take as long as the server waits for the source.
+const MANIFEST_WAIT = 30000;
+
+// onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one.
 export function attach(video, url, isHls, librarySrc, onFailure) {
   let hls;
   let closed = false;
   let recoveries = [];
-  const fail = () => { if (!closed) { detach(); onFailure(); } };
+  const fail = answer => { if (!closed) { detach(); onFailure(answer); } };
   const play = () => { video.play().catch(() => {}); };
   const native = () => { video.src = url; play(); };
   const onError = () => { if (!hls) fail(); };
@@ -63,18 +66,25 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
     loadLibrary(librarySrc).then(Hls => {
       if (closed) return;
       if (!Hls?.isSupported()) { native(); return; }
-      hls = new Hls({ backBufferLength: 30, maxBufferLength: 30 });
+      const policy = Hls.DefaultConfig.manifestLoadPolicy.default;
+      hls = new Hls({
+        backBufferLength: 30,
+        maxBufferLength: 30,
+        manifestLoadPolicy: {
+          default: { ...policy, maxTimeToFirstByteMs: MANIFEST_WAIT, maxLoadTimeMs: MANIFEST_WAIT },
+        },
+      });
       hls.on(Hls.Events.MANIFEST_PARSED, play);
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal) return;
         const now = Date.now();
         recoveries = [...recoveries.filter(at => now - at < 30000), now];
         if (recoveries.length <= 3 && data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-        else fail();
+        else fail(data.networkDetails?.responseType === '' ? data.networkDetails.responseText : undefined);
       });
       hls.loadSource(url);
       hls.attachMedia(video);
-    }, fail);
+    }, () => fail());
   }
   return { detach };
 }

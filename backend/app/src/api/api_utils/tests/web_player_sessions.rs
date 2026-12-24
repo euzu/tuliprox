@@ -187,6 +187,8 @@ async fn a_session_of_a_user_who_lost_the_right_stops_serving() {
     player.env.app_state.app_config.set_api_proxy(api_proxy).expect("api proxy");
     assert_eq!(player.env.get(&session.url).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(player.env.origin_hits("solis"), 0);
+    assert_eq!(player.beat(&session).await, StatusCode::NOT_FOUND);
+    assert_eq!(player.env.get(&session.url).await.status(), StatusCode::NOT_FOUND, "the page's next report ends it");
 }
 
 /// `seconds` of video with a keyframe and two clock values each second.
@@ -194,7 +196,9 @@ fn clocked_ts(seconds: u64) -> Vec<u8> {
     let clock = |half_seconds: u64| {
         let base = half_seconds * 45_000;
         let mut packet = vec![0x47, 0x01, 0x00, 0x20, 183, 0x10];
-        packet.extend([(base >> 25) as u8, (base >> 17) as u8, (base >> 9) as u8, (base >> 1) as u8, 0x7E, 0]);
+        // The 33 bits of the clock start at the top; the last one is always zero here.
+        packet.extend_from_slice(&u32::try_from(base >> 1).expect("short stream").to_be_bytes());
+        packet.extend([0x7E, 0]);
         packet.resize(188, 0xFF);
         packet
     };
@@ -211,7 +215,6 @@ async fn a_transport_stream_is_cut_into_segments_for_its_session() {
 
     let session = player.started(player.env.group_vid, None).await;
     assert_eq!(session.mode, WebPlayerModeDto::Hls);
-    assert_eq!(player.env.origin_hits("solis"), 1);
 
     let playlist = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
     assert!(playlist.starts_with("#EXTM3U"), "{playlist}");
@@ -235,8 +238,28 @@ async fn a_source_without_a_stream_gives_the_place_back() {
     let env = GroupPlaybackEnv::builder(&["solis"]).origin_mode("solis", FakeOriginMode::EmptyBody);
     let player = PlayerEnv::new(env.build().await, 1, true);
     for _ in 0..2 {
-        let refused = refusal(player.start(player.env.group_vid, None).await).await;
+        let session = player.started(player.env.group_vid, None).await;
+        let refused = refusal(player.env.get(&session.url).await).await;
         assert_eq!(refused, (StatusCode::BAD_GATEWAY, WebPlayerRefusalDto::SourceFailed));
+        player.wait_for_free_slots().await;
+        assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
     }
+}
+
+#[tokio::test]
+async fn the_next_channel_does_not_wait_for_a_silent_one() {
+    let env = GroupPlaybackEnv::builder(&["solis"]).origin_mode("solis", FakeOriginMode::Silent);
+    let player = PlayerEnv::new(env.build().await, 1, true);
+    let silent = player.started(player.env.group_vid, None).await;
+    let waiting = player.env.get(&silent.url);
+    let next = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        player.started(player.env.group_vid, Some(&silent.session_id)).await
+    };
+    let (ended, next) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(waiting, next) })
+        .await
+        .expect("nobody waits for the silent channel");
+    assert_eq!(ended.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(player.stop(&next).await, StatusCode::NO_CONTENT);
     player.wait_for_free_slots().await;
 }

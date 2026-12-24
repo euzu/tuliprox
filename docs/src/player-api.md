@@ -1089,7 +1089,8 @@ token, because a video element cannot send one, so treat the session id like a p
 
 A live channel whose source delivers a plain transport stream is cut into HLS segments on the server. The picture is
 never converted. Sound that the browser cannot play becomes AAC with ffmpeg, up to `web_player.max_conversions` streams
-at a time. For such a channel the answer arrives with the first segment, which can take several seconds.
+at a time. For such a channel the first request of the playlist waits until a segment is there, up to 25 seconds. When the channel
+cannot be played after all, the playlist request answers with the errors of this table.
 
 ##### `POST /api/v1/me/player/sessions/{id}/heartbeat`
 

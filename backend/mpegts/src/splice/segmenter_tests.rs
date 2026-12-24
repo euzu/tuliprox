@@ -101,3 +101,15 @@ fn a_segment_never_grows_past_the_byte_limit() {
     assert!(segments.len() > 5);
     assert!(segments.iter().all(|segment| segment.data.len() <= limit));
 }
+
+#[test]
+fn what_follows_a_jump_before_the_next_keyframe_counts_for_the_segment_it_is_in() {
+    let mut stream = seconds(3, 0);
+    // The source jumps in the middle of its picture group.
+    stream.extend(second(9_000 * FRAME)[3..].concat());
+    stream.extend(seconds(3, (9_000 + FRAMES_PER_GOP) * FRAME));
+    let segments = run(&mut segmenter(), &stream);
+    assert!(close_to(segments[1].duration, 1960), "{:?}", segments[1].duration);
+    assert!(!segments[1].discontinuity && segments[2].discontinuity);
+    assert!(close_to(segments[2].duration, 2000), "{:?}", segments[2].duration);
+}
