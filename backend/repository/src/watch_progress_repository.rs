@@ -88,33 +88,163 @@ fn sort_newest_first(entries: &mut [WatchProgressEntry]) {
     });
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UserJsonStoreError<E> {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unsafe path")]
+    UnsafeFile,
+    #[error("user not found")]
+    UserNotFound,
+    #[error("task join: {0}")]
+    Task(#[from] tokio::task::JoinError),
+    #[error("serialization: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error(transparent)]
+    Domain(E),
+}
+
+impl From<UserJsonStoreError<std::convert::Infallible>> for WatchProgressError {
+    fn from(err: UserJsonStoreError<std::convert::Infallible>) -> Self {
+        match err {
+            UserJsonStoreError::Io(e) => Self::Io(e),
+            UserJsonStoreError::UnsafeFile => Self::UnsafeFile,
+            UserJsonStoreError::UserNotFound => Self::UserNotFound,
+            UserJsonStoreError::Task(e) => Self::Task(e),
+            UserJsonStoreError::Serialization(e) => Self::Serialization(e),
+            UserJsonStoreError::Domain(infallible) => match infallible {},
+        }
+    }
+}
+
+pub(crate) fn user_api_json_filename(username: &str) -> Option<String> {
+    crate::user_settings_repository::encode_settings_stem(username).ok().map(|stem| format!("{stem}.json"))
+}
+
+pub(crate) fn user_api_json_path(config_path: &Path, subdir: &str, username: &str) -> Option<PathBuf> {
+    Some(config_path.join("user_settings").join(subdir).join(user_api_json_filename(username)?))
+}
+
 /// Computes the portable progress filename for an API username.
 pub fn watch_progress_filename(username: &str) -> Result<String, WatchProgressError> {
-    let stem = crate::user_settings_repository::encode_settings_stem(username)
-        .map_err(|_| WatchProgressError::InvalidUsername)?;
-    Ok(format!("{stem}.json"))
+    user_api_json_filename(username).ok_or(WatchProgressError::InvalidUsername)
 }
 
 /// Computes the filesystem path for an API user's watch progress storage file.
 pub fn watch_progress_path(config_path: &Path, username: &str) -> Result<PathBuf, WatchProgressError> {
-    Ok(config_path.join("user_settings").join("api").join(watch_progress_filename(username)?))
+    user_api_json_path(config_path, "api", username).ok_or(WatchProgressError::InvalidUsername)
 }
 
-fn load_entries_sync(path: &Path) -> Result<Vec<WatchProgressEntry>, WatchProgressError> {
+fn load_user_json_entries_sync<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<Vec<T>, std::io::Error> {
     let content = match std::fs::read(path) {
         Ok(c) => c,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(WatchProgressError::Io(err)),
+        Err(err) => return Err(err),
     };
     if content.is_empty() {
         return Ok(Vec::new());
     }
-    match serde_json::from_slice::<Vec<WatchProgressEntry>>(&content) {
+    match serde_json::from_slice::<Vec<T>>(&content) {
         Ok(entries) => Ok(entries),
         Err(err) => {
-            log::warn!("Corrupt watch progress file {}: {err}. Treating as empty.", path.display());
+            log::warn!("Corrupt {label} file {}: {err}. Treating as empty.", path.display());
             Ok(Vec::new())
         }
+    }
+}
+
+pub(crate) async fn read_user_json_entries<T, R, F>(
+    path: &Path,
+    locks: &FileLockManager,
+    label: &'static str,
+    f: F,
+) -> Result<R, UserJsonStoreError<std::convert::Infallible>>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+    R: Send + 'static,
+    F: FnOnce(Vec<T>) -> R + Send + 'static,
+{
+    crate::user_settings_repository::safe_path(path).await.map_err(|_| UserJsonStoreError::UnsafeFile)?;
+    let guard = locks.read_lock(path).await;
+    let path_buf = path.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let entries = load_user_json_entries_sync::<T>(&path_buf, label)?;
+        Ok::<R, UserJsonStoreError<std::convert::Infallible>>(f(entries))
+    })
+    .await
+    .map_err(UserJsonStoreError::Task)??;
+
+    Ok(result)
+}
+
+pub(crate) async fn mutate_user_json_entries<T, E, C, F>(
+    path: &Path,
+    locks: &FileLockManager,
+    label: &'static str,
+    check: C,
+    mutate: F,
+) -> Result<(), UserJsonStoreError<E>>
+where
+    T: serde::de::DeserializeOwned + Serialize + Send + 'static,
+    E: Send + 'static,
+    C: FnOnce() -> bool + Send + 'static,
+    F: FnOnce(&mut Vec<T>) -> Result<bool, E> + Send + 'static,
+{
+    crate::user_settings_repository::safe_path(path).await.map_err(|_| UserJsonStoreError::UnsafeFile)?;
+    let guard = locks.write_lock(path).await;
+    if !check() {
+        return Err(UserJsonStoreError::UserNotFound);
+    }
+    let path_buf = path.to_path_buf();
+    let (should_write, content) = tokio::task::spawn_blocking(move || {
+        let mut entries = load_user_json_entries_sync::<T>(&path_buf, label)?;
+        let should_write = mutate(&mut entries).map_err(UserJsonStoreError::Domain)?;
+        if !should_write {
+            return Ok::<_, UserJsonStoreError<E>>((false, Vec::new()));
+        }
+        let content = serde_json::to_vec(&entries).map_err(UserJsonStoreError::Serialization)?;
+        Ok((true, content))
+    })
+    .await
+    .map_err(UserJsonStoreError::Task)??;
+
+    if should_write {
+        write_file_atomic(path, &content).await.map_err(UserJsonStoreError::Io)?;
+        locks.mark_internal_write_content(path, &content).await;
+    }
+    drop(guard);
+    Ok(())
+}
+
+pub(crate) async fn delete_user_json_file(
+    path: &Path,
+    locks: &FileLockManager,
+) -> Result<(), UserJsonStoreError<std::convert::Infallible>> {
+    crate::user_settings_repository::safe_path(path).await.map_err(|_| UserJsonStoreError::UnsafeFile)?;
+    let guard = locks.write_lock(path).await;
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(UserJsonStoreError::Io(err)),
+    }
+
+    locks.mark_internal_write_content(path, &[]).await;
+    drop(guard);
+    Ok(())
+}
+
+pub(crate) async fn remove_user_json_file_unlocked(
+    path: &Path,
+) -> Result<(), UserJsonStoreError<std::convert::Infallible>> {
+    crate::user_settings_repository::safe_path(path).await.map_err(|_| UserJsonStoreError::UnsafeFile)?;
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(UserJsonStoreError::Io(err)),
     }
 }
 
@@ -123,18 +253,7 @@ where
     T: Send + 'static,
     F: FnOnce(Vec<WatchProgressEntry>) -> T + Send + 'static,
 {
-    crate::user_settings_repository::safe_path(path).await.map_err(|_| WatchProgressError::UnsafeFile)?;
-    let guard = locks.read_lock(path).await;
-    let path_buf = path.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        let entries = load_entries_sync(&path_buf)?;
-        Ok::<T, WatchProgressError>(f(entries))
-    })
-    .await
-    .map_err(WatchProgressError::Task)??;
-
-    Ok(result)
+    Ok(read_user_json_entries(path, locks, "watch progress", f).await?)
 }
 
 async fn mutate_progress<F, C>(
@@ -147,30 +266,11 @@ where
     C: FnOnce() -> bool + Send + 'static,
     F: FnOnce(&mut Vec<WatchProgressEntry>) -> bool + Send + 'static,
 {
-    crate::user_settings_repository::safe_path(path).await.map_err(|_| WatchProgressError::UnsafeFile)?;
-    let guard = locks.write_lock(path).await;
-    if !check() {
-        return Err(WatchProgressError::UserNotFound);
-    }
-    let path_buf = path.to_path_buf();
-    let (should_write, content) = tokio::task::spawn_blocking(move || {
-        let mut entries = load_entries_sync(&path_buf)?;
-        let should_write = mutate(&mut entries);
-        if !should_write {
-            return Ok::<_, WatchProgressError>((false, Vec::new()));
-        }
-        let content = serde_json::to_vec(&entries).map_err(WatchProgressError::Serialization)?;
-        Ok((true, content))
+    mutate_user_json_entries(path, locks, "watch progress", check, move |entries| {
+        Ok::<bool, std::convert::Infallible>(mutate(entries))
     })
     .await
-    .map_err(WatchProgressError::Task)??;
-
-    if should_write {
-        write_file_atomic(path, &content).await.map_err(WatchProgressError::Io)?;
-        locks.mark_internal_write_content(path, &content).await;
-    }
-    drop(guard);
-    Ok(())
+    .map_err(WatchProgressError::from)
 }
 
 /// Inserts or updates a watch progress entry under the write lock.
@@ -272,27 +372,12 @@ pub async fn delete_progress_one(
 
 /// Deletes all watch progress entries for a user under the write lock by removing the file.
 pub async fn delete_all_progress(path: &Path, locks: &FileLockManager) -> Result<(), WatchProgressError> {
-    crate::user_settings_repository::safe_path(path).await.map_err(|_| WatchProgressError::UnsafeFile)?;
-    let guard = locks.write_lock(path).await;
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(WatchProgressError::Io(err)),
-    }
-
-    locks.mark_internal_write_content(path, &[]).await;
-    drop(guard);
-    Ok(())
+    Ok(delete_user_json_file(path, locks).await?)
 }
 
 /// Removes the progress file without acquiring locks, used during user deletion.
 pub async fn remove_progress_unlocked(path: &Path) -> Result<(), WatchProgressError> {
-    crate::user_settings_repository::safe_path(path).await.map_err(|_| WatchProgressError::UnsafeFile)?;
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(WatchProgressError::Io(err)),
-    }
+    Ok(remove_user_json_file_unlocked(path).await?)
 }
 
 #[cfg(test)]
