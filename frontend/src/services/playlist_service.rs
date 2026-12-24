@@ -21,7 +21,7 @@ use shared::{
         TargetGroupOrderSaveResponse, UiPlaylistCategories, UiPlaylistGroup, UiPlaylistItem, XtreamCluster,
         XtreamSeriesInfoDoc,
     },
-    utils::{concat_path_leading_slash, HEADER_IF_MATCH, HEADER_PLAYLIST_SCOPE_REVISION},
+    utils::{concat_path_leading_slash, HEADER_EPG_GRID_NEXT_OFFSET, HEADER_IF_MATCH, HEADER_PLAYLIST_SCOPE_REVISION},
 };
 use std::rc::Rc;
 
@@ -115,6 +115,13 @@ where
     request_post_meta(path, body, None, encoding, headers.as_ref().map(<[_; 1]>::as_slice), &[])
         .await
         .map(|response| response.body)
+}
+
+/// One page of an EPG group; `next_offset` is set while more channels follow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpgGridPage {
+    pub rows: Option<Vec<EpgGridRow>>,
+    pub next_offset: Option<usize>,
 }
 
 pub struct PlaylistService {
@@ -488,22 +495,29 @@ impl PlaylistService {
         .await
     }
 
-    /// Channels of one playlist group with their programmes (time and title only).
-    /// `Ok(None)`: the server has no content for the group.
+    /// One page of channels of a playlist group with their programmes (time and title only).
+    /// `rows` is `None` when the server has no content for the group.
     pub async fn get_epg_grid(
         &self,
         target_id: u16,
         group: String,
         filter: Option<EpgChannelFilter>,
         revision: &str,
-    ) -> Result<Option<Vec<EpgGridRow>>, Error> {
-        post_scoped(
+        offset: usize,
+        limit: usize,
+    ) -> Result<EpgGridPage, Error> {
+        let headers = [(HEADER_IF_MATCH.to_string(), revision.to_string())];
+        let meta = request_post_meta(
             &self.epg_grid_path,
-            &EpgGridRequest { target_id, group, filter },
-            Some(revision),
+            &EpgGridRequest { target_id, group, filter, offset, limit: Some(limit) },
+            None,
             Some(Encoding::Cbor),
+            Some(&headers),
+            &[HEADER_EPG_GRID_NEXT_OFFSET],
         )
-        .await
+        .await?;
+        let next_offset = meta.headers.get(HEADER_EPG_GRID_NEXT_OFFSET).and_then(|value| value.parse().ok());
+        Ok(EpgGridPage { rows: meta.body, next_offset })
     }
 
     /// Fetches per-stream EPG data for the UI "now playing" / "up next" display.

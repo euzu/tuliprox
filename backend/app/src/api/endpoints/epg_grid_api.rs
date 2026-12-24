@@ -23,12 +23,16 @@ use log::error;
 use serde::Serialize;
 use shared::{
     model::{
-        EpgChannel, EpgChannelFilter, EpgGridProgrammeDto, EpgGridRequest, EpgGridRow, EpgGroupInfo, EpgGroupsRequest,
-        TargetType, MAX_EPG_GRID_ROWS,
+        epg_grid_limit, EpgChannel, EpgChannelFilter, EpgGridProgrammeDto, EpgGridRequest, EpgGridRow, EpgGroupInfo,
+        EpgGroupsRequest, TargetType,
     },
-    utils::{concat_path_leading_slash, sanitize_sensitive_info},
+    utils::{concat_path_leading_slash, sanitize_sensitive_info, HEADER_EPG_GRID_NEXT_OFFSET},
 };
-use std::{ops::Bound, path::PathBuf, sync::Arc};
+use std::{
+    ops::Bound,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{sync::mpsc, task};
 
 /// Output whose playlist and EPG back the grid: Xtream if present, else M3U, matching the
@@ -50,6 +54,7 @@ pub(in crate::api) fn to_grid_programmes(channel: EpgChannel) -> Vec<EpgGridProg
 const MAX_SEARCH_REGEX_SIZE: usize = 1 << 20;
 
 /// Channel name matcher of the grid search.
+#[derive(Clone)]
 pub(in crate::api) enum ChannelMatcher {
     All,
     /// Lowercased pattern, matched as substring of the lowercased name.
@@ -150,6 +155,32 @@ fn count_group_matches(
     Ok(count)
 }
 
+/// Offset of the page after this one, from the channel index alone (no programmes read).
+/// `Some(offset + limit)` when a matching channel follows the page, else `None`.
+fn epg_grid_next_offset(
+    channels_path: &Path,
+    group: &str,
+    matcher: &ChannelMatcher,
+    offset: usize,
+    limit: usize,
+) -> std::io::Result<Option<usize>> {
+    let mut index = BPlusTreeQuery::<EpgGroupChannelKey, EpgGroupChannel>::try_new(channels_path)?;
+    let (start, end) = group_channel_range(group);
+    let Some(want) = offset.checked_add(limit) else { return Ok(None) };
+    let mut seen = 0usize;
+    for entry in index.range_iter(Bound::Included(&start), Bound::Included(&end)) {
+        let (_, channel) = entry?;
+        if !matcher.matches(&channel.name) {
+            continue;
+        }
+        if seen == want {
+            return Ok(Some(want));
+        }
+        seen += 1;
+    }
+    Ok(None)
+}
+
 pub(in crate::api) async fn playlist_epg_groups(
     ExtractAcceptHeader(accept): ExtractAcceptHeader,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -232,8 +263,23 @@ pub(in crate::api) async fn playlist_epg_grid(
     let resource_url = concat_path_leading_slash(web_ui_path, "api/v1/playlist/resource");
     let encrypt_secret = app_state.get_encrypt_secret();
     let group = request.group;
+    let offset = request.offset;
+    let limit = epg_grid_limit(request.limit);
+    // The streamed answer cannot carry a header decided while producing it, so the next
+    // offset is peeked from the index first; the lock guard travels with the peek.
+    let peek_path = channels_path.clone();
+    let peek_group = group.clone();
+    let peek_matcher = matcher.clone();
+    let peeked = task::spawn_blocking(move || {
+        (epg_grid_next_offset(&peek_path, &peek_group, &peek_matcher, offset, limit), channels_lock)
+    })
+    .await;
+    let (next_offset, channels_lock) = match peeked {
+        Ok((result, lock)) => (result.ok().flatten(), lock),
+        Err(_) => (None, app_state.app_config.file_locks.read_lock(&channels_path).await),
+    };
 
-    stream_from_blocking(accept.as_deref(), "EPG grid", move |send| {
+    let mut response = stream_from_blocking(accept.as_deref(), "EPG grid", move |send| {
         let _guards = (channels_lock, epg_lock);
         let mut index = match BPlusTreeQuery::<EpgGroupChannelKey, EpgGroupChannel>::try_new(&channels_path) {
             Ok(index) => index,
@@ -244,17 +290,24 @@ pub(in crate::api) async fn playlist_epg_grid(
             Err(err) => return send_error(send, format!("Failed to open {}: {err}", epg_path.display())),
         };
         let (start, end) = group_channel_range(&group);
+        let mut seen = 0usize;
         let mut sent = 0usize;
         for entry in index.range_iter(Bound::Included(&start), Bound::Included(&end)) {
             let channel = match entry {
                 Ok((_, channel)) => channel,
                 Err(err) => return send_error(send, format!("Failed to read {}: {err}", channels_path.display())),
             };
-            // The search filters before the row limit, so matches past the limit are not lost.
+            // The search filters before offset and limit, so matches past the page are not lost.
             if !matcher.matches(&channel.name) {
                 continue;
             }
-            if sent == MAX_EPG_GRID_ROWS {
+            // Skipped channels stay in the index only: their programmes are not read.
+            if seen < offset {
+                seen += 1;
+                continue;
+            }
+            seen += 1;
+            if sent == limit {
                 return;
             }
             // Channels sharing an EPG key query it again; nothing is cached, to keep memory flat.
@@ -276,7 +329,13 @@ pub(in crate::api) async fn playlist_epg_grid(
             }
             sent += 1;
         }
-    })
+    });
+    if let Some(next) = next_offset {
+        if let Ok(value) = axum::http::HeaderValue::try_from(next.to_string()) {
+            response.headers_mut().insert(HEADER_EPG_GRID_NEXT_OFFSET, value);
+        }
+    }
+    response
 }
 
 #[cfg(test)]
@@ -343,6 +402,14 @@ mod tests {
             to_grid_programmes(channel),
             vec![EpgGridProgrammeDto { start: 0, stop: 60, title: Some("T".intern()) }]
         );
+    }
+
+    #[test]
+    fn epg_grid_limit_defaults_and_clamps() {
+        assert_eq!(epg_grid_limit(None), 1000);
+        assert_eq!(epg_grid_limit(Some(0)), 1);
+        assert_eq!(epg_grid_limit(Some(300)), 300);
+        assert_eq!(epg_grid_limit(Some(5000)), 1000);
     }
 
     #[test]
@@ -507,13 +574,13 @@ mod tests {
             v1_api_playlist::v1_api_playlist_register_protected(Router::new()).with_state(app_state)
         }
 
-        async fn post(
+        async fn post_full(
             router: Router,
             uri: &str,
             body: &str,
             accept: Option<&str>,
             token: Option<&str>,
-        ) -> (StatusCode, Vec<u8>) {
+        ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
             let mut request = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
             if let Some(accept) = accept {
                 request = request.header("accept", accept);
@@ -524,8 +591,40 @@ mod tests {
             let response =
                 router.oneshot(request.body(Body::from(body.to_owned())).expect("request")).await.expect("response");
             let status = response.status();
+            let headers = response.headers().clone();
             let body = to_bytes(response.into_body(), usize::MAX).await.expect("body").to_vec();
+            (status, headers, body)
+        }
+
+        async fn post(
+            router: Router,
+            uri: &str,
+            body: &str,
+            accept: Option<&str>,
+            token: Option<&str>,
+        ) -> (StatusCode, Vec<u8>) {
+            let (status, _, body) = post_full(router, uri, body, accept, token).await;
             (status, body)
+        }
+
+        fn next_offset(headers: &axum::http::HeaderMap) -> Option<usize> {
+            headers
+                .get(shared::utils::HEADER_EPG_GRID_NEXT_OFFSET)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+        }
+
+        fn grid_page_body(group: &str, offset: usize, limit: Option<usize>, filter: Option<&str>) -> String {
+            use std::fmt::Write as _;
+            let mut body = format!(r#"{{"target_id":{TARGET_ID},"group":"{group}","offset":{offset}"#);
+            if let Some(limit) = limit {
+                let _ = write!(body, r#","limit":{limit}"#);
+            }
+            if let Some(filter) = filter {
+                let _ = write!(body, r#","filter":{filter}"#);
+            }
+            body.push('}');
+            body
         }
 
         fn grid_body(group: &str) -> String { format!(r#"{{"target_id":{TARGET_ID},"group":"{group}"}}"#) }
@@ -763,6 +862,83 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn grid_pages_to_the_end_without_gaps_or_doubles() {
+            let tmp = TempDir::new().expect("temp dir");
+            let channels: Vec<(u32, &str)> = (1..=7).map(|id| (id, "a")).collect();
+            let playlist = vec![live_group("Big", &channels)];
+            let app_state = app_with_target(&tmp, vec![xtream()], |_| epg(&[("a", "A show")]), Some(&playlist)).await;
+
+            let mut collected = Vec::new();
+            let mut offset = Some(0usize);
+            let mut nexts = Vec::new();
+            while let Some(page_offset) = offset {
+                let body = grid_page_body("Big", page_offset, Some(3), None);
+                let (status, headers, body) =
+                    post_full(protected_router(app_state.clone()), "/playlist/epg/grid", &body, None, None).await;
+                assert_eq!(status, StatusCode::OK);
+                collected.extend(rows(&body).into_iter().map(|(id, _)| id));
+                offset = next_offset(&headers);
+                nexts.push(offset);
+            }
+            assert_eq!(collected, vec![1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(nexts, vec![Some(3), Some(6), None]);
+        }
+
+        #[tokio::test]
+        async fn grid_paging_counts_only_filtered_matches() {
+            let tmp = TempDir::new().expect("temp dir");
+            let channels: Vec<(u32, &str)> = (1..=9).map(|id| (id, "a")).collect();
+            let playlist = vec![live_group("Big", &channels)];
+            let app_state = app_with_target(&tmp, vec![xtream()], |_| epg(&[("a", "A show")]), Some(&playlist)).await;
+            let filter = r#"{"Regexp":"^ch[2345678]$"}"#;
+
+            let mut collected = Vec::new();
+            let mut offset = Some(0usize);
+            let mut nexts = Vec::new();
+            while let Some(page_offset) = offset {
+                let body = grid_page_body("Big", page_offset, Some(3), Some(filter));
+                let (status, headers, body) =
+                    post_full(protected_router(app_state.clone()), "/playlist/epg/grid", &body, None, None).await;
+                assert_eq!(status, StatusCode::OK);
+                collected.extend(rows(&body).into_iter().map(|(id, _)| id));
+                offset = next_offset(&headers);
+                nexts.push(offset);
+            }
+            assert_eq!(collected, vec![2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(nexts, vec![Some(3), Some(6), None]);
+        }
+
+        #[tokio::test]
+        async fn grid_offset_past_the_end_is_empty_without_next() {
+            let tmp = TempDir::new().expect("temp dir");
+            let playlist = sport_and_news();
+            let app_state =
+                app_with_target(&tmp, vec![xtream()], |_| epg(&[("a", "A show"), ("b", "B show")]), Some(&playlist))
+                    .await;
+            let body = grid_page_body("Sport", 999, Some(10), None);
+            let (status, headers, body) =
+                post_full(protected_router(app_state), "/playlist/epg/grid", &body, None, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(rows(&body), vec![]);
+            assert_eq!(next_offset(&headers), None);
+        }
+
+        #[tokio::test]
+        async fn grid_limit_is_clamped_to_max_rows() {
+            let tmp = TempDir::new().expect("temp dir");
+            let channels: Vec<(u32, &str)> =
+                (1..=u32::try_from(MAX_EPG_GRID_ROWS + 5).expect("fits")).map(|id| (id, "a")).collect();
+            let playlist = vec![live_group("Big", &channels)];
+            let app_state = app_with_target(&tmp, vec![xtream()], |_| epg(&[("a", "A show")]), Some(&playlist)).await;
+            let body = grid_page_body("Big", 0, Some(5000), None);
+            let (status, headers, body) =
+                post_full(protected_router(app_state), "/playlist/epg/grid", &body, None, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(rows(&body).len(), MAX_EPG_GRID_ROWS);
+            assert_eq!(next_offset(&headers), Some(MAX_EPG_GRID_ROWS));
         }
 
         #[tokio::test]
