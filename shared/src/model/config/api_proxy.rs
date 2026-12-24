@@ -111,6 +111,10 @@ pub struct PlayerFeaturesDto {
     /// off only when neither sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music: Option<bool>,
+    /// Whether the user may use the web player page. Unset on the user inherits the plan value;
+    /// off when neither sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_player: Option<bool>,
 }
 
 impl PlayerFeaturesDto {
@@ -729,6 +733,7 @@ mod tests {
             api_enabled: Some(true),
             private_recordings: Some(false),
             music: Some(true),
+            web_player: Some(true),
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"recording\":\"private\""));
@@ -736,6 +741,7 @@ mod tests {
         assert!(json.contains("\"sync\":true"));
         assert!(json.contains("\"private_recordings\":false"));
         assert!(json.contains("\"music\":true"));
+        assert!(json.contains("\"web_player\":true"));
         let deserialized: PlayerFeaturesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
 

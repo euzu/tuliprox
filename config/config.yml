@@ -257,3 +257,8 @@ library:
 #    theaudiodb_api_key: "${env:THEAUDIODB_API_KEY}"
 #    fanart_api_key: "${env:FANART_API_KEY}"
 #    cache_days: 30                            # days a stored miss stays fresh, at least 1
+
+# Web player stream and conversion limits.
+#web_player:
+#  max_streams: 10                # concurrent web player streams in total, at least 1
+#  max_conversions: 2             # concurrent ffmpeg conversions (0 disables conversion)

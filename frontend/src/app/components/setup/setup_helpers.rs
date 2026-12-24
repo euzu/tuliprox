@@ -1,6 +1,6 @@
 use crate::app::{
     components::{
-        config::{update_jobs_field, update_mcp_field, update_subsonic_field, ConfigForm},
+        config::{update_jobs_field, update_mcp_field, update_subsonic_field, update_web_player_field, ConfigForm},
         SetupConfigFormState, SetupContext, SetupStep,
     },
     ConfigContext,
@@ -201,6 +201,7 @@ fn apply_setup_config_forms(config: &mut shared::model::ConfigDto, forms: Vec<Co
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
             ConfigForm::Jobs(_, jobs_cfg) => update_jobs_field(config, jobs_cfg),
             ConfigForm::Subsonic(_, subsonic_cfg) => update_subsonic_field(config, subsonic_cfg),
+            ConfigForm::WebPlayer(_, web_player_cfg) => update_web_player_field(config, web_player_cfg),
             ConfigForm::Library(_, library_cfg) => apply_setup_library_form(config, library_cfg),
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);

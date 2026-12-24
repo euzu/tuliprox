@@ -1028,6 +1028,12 @@ async fn save_config_main(
                     .into_response();
             }
         }
+        if let Some(web_player) = next_config.web_player.as_ref() {
+            if let Err(err) = web_player.prepare() {
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
+        }
         let sources = app_state.app_config.sources.load();
         if let Err(err) = crate::model::ProxyAssignments::from_config(&next_config, &sources, true) {
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
@@ -2261,6 +2267,78 @@ mod tests {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("max_transcodes"), "{}", String::from_utf8_lossy(&bytes));
         assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "the invalid config must not be written");
+    }
+
+    #[tokio::test]
+    async fn save_config_main_rejects_web_player_zero_max_streams_and_drops_empty_section() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let mut dto = ConfigDto::default();
+        dto.api.host = "127.0.0.1".to_string();
+        dto.api.port = 18943;
+        dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+        dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto).unwrap()).await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+
+        let mut body = serde_json::to_value(&dto).unwrap();
+        body["web_player"] = serde_json::json!({ "max_streams": 0, "max_conversions": 2 });
+        let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "max_streams 0 must answer 400");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("max_streams"), "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "invalid config must not be written");
+
+        let mut default_body = serde_json::to_value(&dto).unwrap();
+        default_body["web_player"] = serde_json::json!({ "max_streams": 10, "max_conversions": 2 });
+        let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+        let ok_response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&default_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_response.status(), StatusCode::OK);
+        let written = tokio::fs::read_to_string(&file).await.unwrap();
+        assert!(!written.contains("web_player"), "default web_player section must not be written: {written}");
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use crate::{
                 ApiConfigView, FailoverGroupsConfigView, HdHomerunConfigView, IpCheckConfigView, JobsConfigView,
                 LibraryConfigView, LogConfigView, MainConfigView, McpConfigView, MessagingConfigView,
                 MetadataUpdateConfigView, PanelConfigView, ProxyConfigView, RecordingConfigView,
-                ReverseProxyConfigView, SchedulesConfigView, SubsonicConfigView, WebUiConfigView,
+                ReverseProxyConfigView, SchedulesConfigView, SubsonicConfigView, WebPlayerConfigView, WebUiConfigView,
             },
             input::Input,
             plugin_available, plugin_id_of_tab, use_plugin_ui, validate_credentials, Card, NoSubmitForm, PageHeader,
@@ -72,6 +72,7 @@ fn builtin_config_page_view(page: ConfigPage) -> Html {
         ConfigPage::MetadataUpdate => html! { <MetadataUpdateConfigView/> },
         ConfigPage::Library => html! { <LibraryConfigView/> },
         ConfigPage::Subsonic => html! { <SubsonicConfigView/> },
+        ConfigPage::WebPlayer => html! { <WebPlayerConfigView/> },
         ConfigPage::FailoverGroups => html! { <FailoverGroupsConfigView/> },
         ConfigPage::Jobs => html! { <JobsConfigView/> },
     }

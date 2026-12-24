@@ -130,6 +130,7 @@ async fn get_me_capabilities(
         private_recordings: features.private_recordings,
         plugin_rpc,
         music,
+        web_player: features.web_player,
     };
     Json(dto)
 }
@@ -1594,6 +1595,48 @@ mod tests {
         let body = to_bytes(res.into_body(), 4096).await.unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(raw["private_recordings"], false);
+    }
+
+    #[tokio::test]
+    async fn test_me_capabilities_web_player_flag() {
+        let env = setup_test_env();
+        let request = || {
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/me/capabilities")
+                .header("Authorization", format!("Bearer {}", env.alice_token))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let router = || me_player_api_register("").with_state(Arc::clone(&env.app_state));
+
+        let res = router().oneshot(request()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 4096).await.unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(raw["web_player"], false);
+
+        let api_proxy = env.app_state.app_config.api_proxy.load_full().expect("api proxy configured");
+        let mut proxy = ApiProxyConfig::clone(&api_proxy);
+        for target_user in &mut proxy.user {
+            for credential in &mut target_user.credentials {
+                if credential.username == "alice" {
+                    let updated = Arc::make_mut(credential);
+                    updated.raw_player_features = Some(PlayerFeaturesDto {
+                        web_player: Some(true),
+                        ..updated.raw_player_features.clone().unwrap_or_default()
+                    });
+                    updated.resolve_plan(&std::collections::HashMap::new());
+                }
+            }
+        }
+        env.app_state.app_config.api_proxy.store(Some(Arc::new(proxy)));
+
+        let res = router().oneshot(request()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 4096).await.unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(raw["web_player"], true);
     }
 
     #[tokio::test]

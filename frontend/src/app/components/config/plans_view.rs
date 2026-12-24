@@ -364,6 +364,8 @@ pub fn PlansView() -> Html {
 
     let handle_music_change = make_feature_toggle_handler(&dialog_form, |f, val| f.music = val);
 
+    let handle_web_player_change = make_feature_toggle_handler(&dialog_form, |f, val| f.web_player = val);
+
     let handle_private_recordings_change =
         make_feature_toggle_handler_with_default(&dialog_form, true, |f, val| f.private_recordings = val);
 
@@ -701,6 +703,14 @@ pub fn PlansView() -> Html {
                                 />
                             }
                         }) }
+                        { config_field_child!(translate.t("LABEL.WEB_PLAYER"), "USER_PLAN.WEB_PLAYER", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.web_player).unwrap_or(false)}
+                                    on_change={handle_web_player_change.clone()}
+                                />
+                            }
+                        }) }
                     </div>
                     {
                         if let Some(error) = (*dialog_error).as_ref() {
@@ -866,6 +876,17 @@ mod tests {
         };
         assert!(plan.prepare().is_ok());
         assert_eq!(plan.player_features.unwrap().private_recordings, Some(false));
+    }
+
+    #[test]
+    fn plan_player_features_web_player_retained() {
+        let mut plan = UserPlanDto {
+            name: "plan_web_player".to_string(),
+            player_features: Some(PlayerFeaturesDto { web_player: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(plan.prepare().is_ok());
+        assert_eq!(plan.player_features.unwrap().web_player, Some(true));
     }
 
     #[test]

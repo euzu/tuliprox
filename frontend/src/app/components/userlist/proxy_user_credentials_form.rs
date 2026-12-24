@@ -958,6 +958,14 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         });
     });
 
+    let form_state_web_player = form_state.clone();
+    let on_select_web_player = Callback::from(move |(_, selections): (String, DropDownSelection)| {
+        let val = parse_tri_state_selection(&selections);
+        update_user_player_features(&form_state_web_player, move |f| {
+            f.web_player = val;
+        });
+    });
+
     let form_state_private_recordings = form_state.clone();
     let on_select_private_recordings = Callback::from(move |(_, selections): (String, DropDownSelection)| {
         let val = parse_tri_state_selection(&selections);
@@ -1015,6 +1023,11 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         use_memo((form_state.data().player_features.as_ref().and_then(|f| f.music), translate.clone()), |(val, t)| {
             build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED"))
         });
+
+    let web_player_options = use_memo(
+        (form_state.data().player_features.as_ref().and_then(|f| f.web_player), translate.clone()),
+        |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
+    );
 
     let user_recording_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.recording), translate.clone()),
@@ -1583,6 +1596,21 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 },
                 &|k| translate.t(k),
             ) }
+            { render_player_feature_field(
+                translate.t("LABEL.WEB_PLAYER"),
+                plan_feature_hint(
+                    plan_features.and_then(|f| f.web_player),
+                    user_features.and_then(|f| f.web_player),
+                    |v| translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" }),
+                ),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_WEB_PLAYER",
+                    name: "player_web_player",
+                    options: web_player_options.clone(),
+                    on_select: on_select_web_player.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
           </div>
           <div class="tp__proxy-user-credentials-form__toolbar tp__form-page__toolbar">
              <TextButton class="secondary" name="cancel_user"
@@ -1916,5 +1944,26 @@ mod tests {
             Some(("enabled".to_string(), false))
         );
         assert_eq!(plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.music), to_label), None);
+    }
+
+    #[test]
+    fn user_player_features_web_player_retained_and_plan_hint() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "testuser".to_string(),
+            password: "testpass".to_string(),
+            player_features: Some(PlayerFeaturesDto { web_player: Some(true), ..Default::default() }),
+            ..ProxyUserCredentialsDto::default()
+        };
+        assert!(user.prepare().is_ok());
+        assert_eq!(user.player_features.as_ref().and_then(|f| f.web_player), Some(true));
+
+        let to_label = |v: bool| String::from(if v { "enabled" } else { "disabled" });
+        let plan_feat = PlayerFeaturesDto { web_player: Some(true), ..Default::default() };
+        assert_eq!(plan_feature_hint(plan_feat.web_player, None, to_label), Some(("enabled".to_string(), true)));
+        assert_eq!(
+            plan_feature_hint(plan_feat.web_player, user.player_features.as_ref().and_then(|f| f.web_player), to_label),
+            Some(("enabled".to_string(), false))
+        );
+        assert_eq!(plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.web_player), to_label), None);
     }
 }

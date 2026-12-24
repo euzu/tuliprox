@@ -4,7 +4,7 @@ use shared::{
         ApiProxyConfigDto, ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, JobsConfigDto,
         LibraryConfigDto, LogConfigDto, MainConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto,
         NamedProxyConfigDto, ProxyConfigDto, ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto,
-        SubsonicConfigDto, VideoConfigDto, WebUiConfigDto,
+        SubsonicConfigDto, VideoConfigDto, WebPlayerConfigDto, WebUiConfigDto,
     },
 };
 use std::{fmt, str::FromStr};
@@ -27,6 +27,7 @@ const LIBRARY_PAGE: &str = "library";
 const FAILOVER_GROUPS_PAGE: &str = "failover_groups";
 const JOBS_PAGE: &str = "jobs";
 const SUBSONIC_PAGE: &str = "subsonic";
+const WEB_PLAYER_PAGE: &str = "web_player";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum ConfigPage {
@@ -46,13 +47,14 @@ pub enum ConfigPage {
     Panel,
     Library,
     Subsonic,
+    WebPlayer,
     FailoverGroups,
     Jobs,
 }
 
 impl ConfigPage {
     /// All pages in tab order.
-    pub const ALL: [ConfigPage; 18] = [
+    pub const ALL: [ConfigPage; 19] = [
         ConfigPage::Main,
         ConfigPage::Api,
         ConfigPage::Log,
@@ -69,6 +71,7 @@ impl ConfigPage {
         ConfigPage::MetadataUpdate,
         ConfigPage::Library,
         ConfigPage::Subsonic,
+        ConfigPage::WebPlayer,
         ConfigPage::FailoverGroups,
         ConfigPage::Jobs,
     ];
@@ -91,6 +94,7 @@ impl ConfigPage {
             ConfigPage::Panel => "LABEL.PANEL_CONFIG",
             ConfigPage::Library => "LABEL.LIBRARY_CONFIG",
             ConfigPage::Subsonic => "LABEL.SUBSONIC_CONFIG",
+            ConfigPage::WebPlayer => "LABEL.WEB_PLAYER_CONFIG",
             ConfigPage::FailoverGroups => "LABEL.FAILOVER_GROUPS_CONFIG",
             ConfigPage::Jobs => "LABEL.JOBS_CONFIG",
         }
@@ -114,6 +118,7 @@ impl ConfigPage {
             ConfigPage::Panel => "Settings",
             ConfigPage::Library => "VideoLibrary",
             ConfigPage::Subsonic => "Headphones",
+            ConfigPage::WebPlayer => "PlayCircle",
             ConfigPage::FailoverGroups => "Failover",
             ConfigPage::Jobs => "Hourglass",
         }
@@ -141,6 +146,7 @@ impl FromStr for ConfigPage {
             PANEL_PAGE => Ok(ConfigPage::Panel),
             LIBRARY_PAGE => Ok(ConfigPage::Library),
             SUBSONIC_PAGE => Ok(ConfigPage::Subsonic),
+            WEB_PLAYER_PAGE => Ok(ConfigPage::WebPlayer),
             FAILOVER_GROUPS_PAGE => Ok(ConfigPage::FailoverGroups),
             JOBS_PAGE => Ok(ConfigPage::Jobs),
             _ => Err(TuliproxError::Config(format!("Unknown config page: {s}"))),
@@ -167,6 +173,7 @@ impl fmt::Display for ConfigPage {
             ConfigPage::Panel => PANEL_PAGE,
             ConfigPage::Library => LIBRARY_PAGE,
             ConfigPage::Subsonic => SUBSONIC_PAGE,
+            ConfigPage::WebPlayer => WEB_PLAYER_PAGE,
             ConfigPage::FailoverGroups => FAILOVER_GROUPS_PAGE,
             ConfigPage::Jobs => JOBS_PAGE,
         };
@@ -199,6 +206,7 @@ pub enum ConfigForm {
     Panel(bool, SourcesConfigDto, Option<String>),
     Library(bool, LibraryConfigDto),
     Subsonic(bool, SubsonicConfigDto),
+    WebPlayer(bool, WebPlayerConfigDto),
     FailoverGroups(bool, FailoverGroupsConfig),
     Jobs(bool, JobsConfigDto),
 }
@@ -223,6 +231,7 @@ impl ConfigForm {
             ConfigForm::Panel(..) => ConfigPage::Panel,
             ConfigForm::Library(..) => ConfigPage::Library,
             ConfigForm::Subsonic(..) => ConfigPage::Subsonic,
+            ConfigForm::WebPlayer(..) => ConfigPage::WebPlayer,
             ConfigForm::FailoverGroups(..) => ConfigPage::FailoverGroups,
             ConfigForm::Jobs(..) => ConfigPage::Jobs,
         }
@@ -249,6 +258,7 @@ impl ConfigForm {
                 | ConfigForm::Panel(true, ..)
                 | ConfigForm::Library(true, _)
                 | ConfigForm::Subsonic(true, _)
+                | ConfigForm::WebPlayer(true, _)
                 | ConfigForm::FailoverGroups(true, _)
                 | ConfigForm::Jobs(true, _)
         )
@@ -275,6 +285,7 @@ pub struct ConfigFormSlots {
     pub panel: Option<ConfigForm>,
     pub library: Option<ConfigForm>,
     pub subsonic: Option<ConfigForm>,
+    pub web_player: Option<ConfigForm>,
     pub failover_groups: Option<ConfigForm>,
     pub jobs: Option<ConfigForm>,
 }
@@ -302,12 +313,13 @@ impl ConfigFormSlots {
             ConfigForm::Panel(..) => Self::set_form_slot(&mut self.panel, form),
             ConfigForm::Library(_, _) => Self::set_form_slot(&mut self.library, form),
             ConfigForm::Subsonic(_, _) => Self::set_form_slot(&mut self.subsonic, form),
+            ConfigForm::WebPlayer(_, _) => Self::set_form_slot(&mut self.web_player, form),
             ConfigForm::FailoverGroups(_, _) => Self::set_form_slot(&mut self.failover_groups, form),
             ConfigForm::Jobs(_, _) => Self::set_form_slot(&mut self.jobs, form),
         }
     }
 
-    pub fn all_slots(&self) -> [&Option<ConfigForm>; 20] {
+    pub fn all_slots(&self) -> [&Option<ConfigForm>; 21] {
         [
             &self.main,
             &self.api,
@@ -327,6 +339,7 @@ impl ConfigFormSlots {
             &self.panel,
             &self.library,
             &self.subsonic,
+            &self.web_player,
             &self.failover_groups,
             &self.jobs,
         ]

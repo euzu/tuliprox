@@ -40,6 +40,7 @@ mod subsonic;
 mod target;
 mod trakt;
 mod web_auth;
+mod web_player;
 mod web_ui;
 
 pub use api::*;
@@ -82,4 +83,5 @@ pub use subsonic::*;
 pub use target::*;
 pub use trakt::*;
 pub use web_auth::*;
+pub use web_player::*;
 pub use web_ui::*;

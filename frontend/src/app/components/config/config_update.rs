@@ -5,7 +5,7 @@ use shared::{
     model::{
         default_listenbrainz_api_url, ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto,
         LibraryMetadataConfigDto, LibraryPlaylistConfigDto, McpConfigDto, SubsonicConfigDto, ThumbnailConfigDto,
-        WebUiConfigDto,
+        WebPlayerConfigDto, WebUiConfigDto,
     },
 };
 
@@ -66,6 +66,12 @@ pub(crate) fn update_subsonic_field(config: &mut ConfigDto, mut subsonic_cfg: Su
         }
     }
     config.subsonic = if subsonic_cfg.is_empty() { None } else { Some(subsonic_cfg) };
+}
+
+/// Stores the web player settings; a form left on every default is stored as absent.
+pub(crate) fn update_web_player_field(config: &mut ConfigDto, mut web_player_cfg: WebPlayerConfigDto) {
+    web_player_cfg.clean();
+    config.web_player = if web_player_cfg.is_empty() { None } else { Some(web_player_cfg) };
 }
 
 /// Stores the job queue settings; a form left on every default is stored as absent.
@@ -187,6 +193,7 @@ pub fn update_config(config: &mut ConfigDto, forms: Vec<ConfigForm>) {
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
             ConfigForm::Library(_, library_cfg) => update_library_field(config, library_cfg),
             ConfigForm::Subsonic(_, subsonic_cfg) => update_subsonic_field(config, subsonic_cfg),
+            ConfigForm::WebPlayer(_, web_player_cfg) => update_web_player_field(config, web_player_cfg),
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);
             }
@@ -211,7 +218,7 @@ mod tests {
         HdHomeRunDeviceConfigDto, JobLaneConfigDto, JobsConfigDto, LibraryConfigDto, LibraryScanDirectoryDto,
         McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto,
         RecordingDiskConfigDto, RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto,
-        StreamInfoConfigDto, SubsonicConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
+        StreamInfoConfigDto, SubsonicConfigDto, VideoConfigDto, WebAuthConfigDto, WebPlayerConfigDto, WebUiConfigDto,
     };
 
     #[test]
@@ -390,6 +397,33 @@ mod tests {
         update_config(&mut config, vec![ConfigForm::Subsonic(true, subsonic.clone())]);
 
         assert_eq!(config.subsonic, Some(subsonic));
+    }
+
+    #[test]
+    fn update_config_web_player_default_form_clears_block() {
+        let mut config = ConfigDto {
+            web_player: Some(WebPlayerConfigDto { max_streams: 20, max_conversions: 0 }),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::WebPlayer(true, WebPlayerConfigDto::default())]);
+
+        assert!(config.web_player.is_none(), "a form left on the defaults must be stored as absent");
+    }
+
+    #[test]
+    fn update_config_web_player_changed_and_validated() {
+        let web_player = WebPlayerConfigDto { max_streams: 12, max_conversions: 0 };
+        let mut config = ConfigDto::default();
+        config.api.host = "127.0.0.1".to_string();
+
+        assert!(apply_and_prepare_config(&mut config, vec![ConfigForm::WebPlayer(true, web_player.clone())]).is_ok());
+        assert_eq!(config.web_player, Some(web_player));
+
+        let invalid = WebPlayerConfigDto { max_streams: 0, max_conversions: 2 };
+        let err = apply_and_prepare_config(&mut config, vec![ConfigForm::WebPlayer(true, invalid)])
+            .expect_err("zero max_streams must be refused");
+        assert!(err.to_string().contains("max_streams"), "{err}");
     }
 
     #[test]

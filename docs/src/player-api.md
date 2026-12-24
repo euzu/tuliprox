@@ -483,7 +483,8 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
   "source_switch_protocols": ["ts", "hls"],
   "recording_enabled": true,
   "private_recordings": true,
-  "plugin_rpc": [{ "plugin": "matchday", "method": "get-player-events" }]
+  "plugin_rpc": [{ "plugin": "matchday", "method": "get-player-events" }],
+  "web_player": false
 }
 ```
 
@@ -512,6 +513,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `recording_enabled`         | bool                             | The DVR is enabled globally (`video.recording.enabled`)                                       |
 | `private_recordings`        | bool                             | Private recordings and private rules allowed (default `true`)                                 |
 | `plugin_rpc`                | array of `{plugin, method}`      | Callable player plugin functions; empty when `plugin_rpc` is off or Live is denied            |
+| `web_player`                | bool                             | Web player page access allowed (`player_features.web_player`, default `false`)                |
 
 Branch on the values rather than on assumptions:
 

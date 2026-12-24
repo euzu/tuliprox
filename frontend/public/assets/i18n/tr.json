@@ -835,7 +835,8 @@
       "PLAYER_SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "SUBSONIC_PASSWORD": "Yalnızca müzik API'si için isteğe bağlı ayrı parola. Ayarlandığında müzik API'si bu kullanıcı için yalnızca bu parolayı kabul eder; normal parola orada başarısız olur. Asla IPTV erişimi vermez. Boşken normal parola müzik için çalışır.",
-      "PLAYER_MUSIC": "Bu kullanıcının müzik API'sinde oturum açmasına izin verir. Ayarlanmamışsa plan değerini devralır."
+      "PLAYER_MUSIC": "Bu kullanıcının müzik API'sinde oturum açmasına izin verir. Ayarlanmamışsa plan değerini devralır.",
+      "PLAYER_WEB_PLAYER": "Bu kullanıcının web oynatıcı sayfasını kullanmasına izin verir. Ayarlanmamışsa plan değerini devralır."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -859,7 +860,8 @@
       "PLUGIN_RPC": "Oynatıcının bu plandaki oynatıcılara sunulan eklenti işlevlerini çağırmasına izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
-      "MUSIC": "Plan üyelerinin müzik API'sinde oturum açmasına izin verir."
+      "MUSIC": "Plan üyelerinin müzik API'sinde oturum açmasına izin verir.",
+      "WEB_PLAYER": "Plan üyelerinin web oynatıcı sayfasını kullanmasına izin verir."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1321,6 +1323,10 @@
       "IGNORED_ARTICLES": "Dizin harfi hesaplanırken sıralama adının başından çıkarılan, boşlukla ayrılmış tanımlar, örneğin `The`. Çıkarmayı devre dışı bırakmak için boş bırakın.",
       "TRANSCODING": "Bir istemci başka bir biçim veya daha düşük bit hızı istediğinde akışları ffmpeg ile kod dönüştürür. Kapalıyken her akış depolanan dosyayı olduğu gibi sunar.",
       "MAX_TRANSCODES": "Aynı anda kaç ffmpeg kod dönüştürmesinin çalışabileceği. En az 1 olmalıdır."
+    },
+    "WEB_PLAYER_CONFIG": {
+      "MAX_STREAMS": "Toplamda aynı anda kaç web oynatıcı akışının çalışabileceği. En az 1 olmalıdır.",
+      "MAX_CONVERSIONS": "Aynı anda kaç web oynatıcı akışının ffmpeg dönüştürmesi kullanabileceği. 0 dönüştürmeyi devre dışı bırakır."
     },
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Çalışları her kullanıcının kendi jetonuyla ListenBrainz'e iletir.",
@@ -1920,6 +1926,7 @@
     "MOVIE_CATEGORY": "Movie Category",
     "MUSIC_CATEGORY": "Müzik kategorisi",
     "MUSIC": "Müzik",
+    "WEB_PLAYER": "Web oynatıcı",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permission Denied",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Authentication Failed",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentication Succeeded",
@@ -3235,6 +3242,9 @@
     "IGNORED_ARTICLES": "Yoksayılan tanımlar",
     "TRANSCODING": "Kod dönüştürme",
     "MAX_TRANSCODES": "Maks. kod dönüştürme",
+    "WEB_PLAYER_CONFIG": "Web oynatıcı",
+    "MAX_STREAMS": "Maks. akış",
+    "MAX_CONVERSIONS": "Maks. dönüştürme",
     "LISTENBRAINZ": "ListenBrainz",
     "LISTENBRAINZ_API_URL": "ListenBrainz API URL'si",
     "LISTENBRAINZ_TOKEN": "ListenBrainz jetonu",

@@ -115,6 +115,12 @@ impl ConfigDto {
         if let Some(failover_groups) = &mut self.failover_groups {
             failover_groups.prepare()?;
         }
+        if let Some(web_player) = self.web_player.as_mut() {
+            web_player.prepare()?;
+        }
+        if self.web_player.as_ref().is_some_and(crate::model::WebPlayerConfigDto::is_empty) {
+            self.web_player = None;
+        }
 
         Ok(())
     }

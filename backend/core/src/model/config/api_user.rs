@@ -177,6 +177,8 @@ pub struct PlayerFeatures {
     pub private_recordings: bool,
     /// Whether the user may use the music API.
     pub music: bool,
+    /// Whether the user may use the web player page.
+    pub web_player: bool,
 }
 
 impl Default for PlayerFeatures {
@@ -197,6 +199,7 @@ impl Default for PlayerFeatures {
             api_enabled: None,
             private_recordings: true,
             music: false,
+            web_player: false,
         }
     }
 }
@@ -485,6 +488,7 @@ fn resolve_player_features(
     let api_enabled = pick!(api_enabled);
     let private_recordings = pick!(private_recordings).unwrap_or(default.private_recordings);
     let music = pick!(music).unwrap_or(default.music);
+    let web_player = pick!(web_player).unwrap_or(default.web_player);
 
     PlayerFeatures {
         source_switch,
@@ -502,6 +506,7 @@ fn resolve_player_features(
         api_enabled,
         private_recordings,
         music,
+        web_player,
     }
 }
 
@@ -960,6 +965,7 @@ mod tests {
                 api_enabled: None,
                 private_recordings: Some(true),
                 music: None,
+                web_player: None,
             }),
             ..Default::default()
         };
@@ -986,6 +992,7 @@ mod tests {
                 api_enabled: None,
                 private_recordings: Some(true),
                 music: None,
+                web_player: None,
             }),
             ..Default::default()
         };
@@ -1009,6 +1016,7 @@ mod tests {
                 api_enabled: None,
                 private_recordings: true,
                 music: false,
+                web_player: false,
             }
         );
     }
@@ -1033,6 +1041,7 @@ mod tests {
                 api_enabled: None,
                 private_recordings: Some(true),
                 music: None,
+                web_player: None,
             }),
             ..Default::default()
         };
@@ -1066,6 +1075,7 @@ mod tests {
                 api_enabled: None,
                 private_recordings: true,
                 music: false,
+                web_player: false,
             }
         );
     }
@@ -1103,6 +1113,7 @@ mod tests {
                 api_enabled: None,
                 private_recordings: true,
                 music: false,
+                web_player: false,
             }
         );
         assert_eq!(user.player_features, PlayerFeatures::default());
@@ -1421,6 +1432,55 @@ mod tests {
         });
         plain.resolve_plan(&HashMap::new());
         assert!(!plain.player_features.music);
+    }
+
+    #[test]
+    fn player_features_web_player_precedence() {
+        assert!(!PlayerFeatures::default().web_player);
+
+        let plan_dto = UserPlanDto {
+            name: "plan_web_player".to_string(),
+            player_features: Some(PlayerFeaturesDto { web_player: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut plans = HashMap::new();
+        plans.insert("plan_web_player".to_string(), Arc::new(UserPlan::from(&plan_dto)));
+
+        let mut inheriting = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_wp_plan_only".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_web_player".to_string()),
+            ..Default::default()
+        });
+        inheriting.resolve_plan(&plans);
+        assert!(inheriting.player_features.web_player);
+
+        let mut overriding_off = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_wp_override_off".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_web_player".to_string()),
+            player_features: Some(PlayerFeaturesDto { web_player: Some(false), ..Default::default() }),
+            ..Default::default()
+        });
+        overriding_off.resolve_plan(&plans);
+        assert!(!overriding_off.player_features.web_player);
+
+        let mut user_on = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_wp_on".to_string(),
+            password: "p".to_string(),
+            player_features: Some(PlayerFeaturesDto { web_player: Some(true), ..Default::default() }),
+            ..Default::default()
+        });
+        user_on.resolve_plan(&HashMap::new());
+        assert!(user_on.player_features.web_player);
+
+        let mut neither = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_wp_neither".to_string(),
+            password: "p".to_string(),
+            ..Default::default()
+        });
+        neither.resolve_plan(&HashMap::new());
+        assert!(!neither.player_features.web_player);
     }
 
     #[test]

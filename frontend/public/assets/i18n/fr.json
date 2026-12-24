@@ -842,7 +842,8 @@
       "PLAYER_SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation chiffrées de bout en bout entre les appareils.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
       "PLAYER_PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
       "SUBSONIC_PASSWORD": "Mot de passe séparé optionnel pour l'API musicale uniquement. Quand il est défini, l'API musicale n'accepte que ce mot de passe pour cet utilisateur ; le mot de passe normal y échouera. Il ne donne jamais accès à l'IPTV. Quand il est vide, le mot de passe normal fonctionne pour la musique.",
-      "PLAYER_MUSIC": "Permet à cet utilisateur de se connecter à l'API musicale. Non défini hérite de la valeur du plan."
+      "PLAYER_MUSIC": "Permet à cet utilisateur de se connecter à l'API musicale. Non défini hérite de la valeur du plan.",
+      "PLAYER_WEB_PLAYER": "Permet à cet utilisateur d'utiliser la page du lecteur web. Non défini hérite de la valeur du plan."
     },
     "USER_PLAN": {
       "NAME": "Nom unique du forfait. Les utilisateurs y font référence via leur champ Forfait pour hériter de ces paramètres.",
@@ -866,7 +867,8 @@
       "PLUGIN_RPC": "Permet au lecteur d'appeler les fonctions de plugin proposées aux lecteurs de ce forfait.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
       "SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation chiffrées de bout en bout entre les appareils.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
       "PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
-      "MUSIC": "Permet aux membres du plan de se connecter à l'API musicale."
+      "MUSIC": "Permet aux membres du plan de se connecter à l'API musicale.",
+      "WEB_PLAYER": "Permet aux membres du plan d'utiliser la page du lecteur web."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Définit le nombre initial de connexions disponibles avant que la limitation ne s'applique (par ex. 10).",
@@ -1321,6 +1323,10 @@
       "IGNORED_ARTICLES": "Articles séparés par des espaces retirés du début des noms de tri lors du calcul de la lettre d'index, par exemple `The`. Laissez vide pour désactiver le retrait.",
       "TRANSCODING": "Transcode les flux avec ffmpeg quand un client demande un autre format ou un débit inférieur. Désactivé signifie que chaque flux sert le fichier stocké tel quel.",
       "MAX_TRANSCODES": "Nombre de transcodages ffmpeg pouvant tourner simultanément. Au moins 1."
+    },
+    "WEB_PLAYER_CONFIG": {
+      "MAX_STREAMS": "Nombre total de flux du lecteur web pouvant tourner simultanément. Au moins 1.",
+      "MAX_CONVERSIONS": "Nombre de flux du lecteur web pouvant utiliser la conversion ffmpeg simultanément. 0 désactive la conversion."
     },
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Renvoie les lectures à ListenBrainz avec le jeton propre de chaque utilisateur.",
@@ -1925,6 +1931,7 @@
     "MOVIE_CATEGORY": "Catégorie de films",
     "MUSIC_CATEGORY": "Catégorie de musique",
     "MUSIC": "Musique",
+    "WEB_PLAYER": "Lecteur web",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Autorisation refusée",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Échec de l'authentification",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentification réussie",
@@ -3235,6 +3242,9 @@
     "IGNORED_ARTICLES": "Articles ignorés",
     "TRANSCODING": "Transcodage",
     "MAX_TRANSCODES": "Transcodages max.",
+    "WEB_PLAYER_CONFIG": "Lecteur web",
+    "MAX_STREAMS": "Flux max.",
+    "MAX_CONVERSIONS": "Conversions max.",
     "LISTENBRAINZ": "ListenBrainz",
     "LISTENBRAINZ_API_URL": "URL de l'API ListenBrainz",
     "LISTENBRAINZ_TOKEN": "Jeton ListenBrainz",

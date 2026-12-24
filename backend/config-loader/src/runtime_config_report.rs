@@ -112,6 +112,7 @@ fn runtime_config_to_dto(config: &Config) -> ConfigDto {
         plugins: config.plugins.as_ref().map(shared::model::PluginsConfigDto::from),
         jobs: (!config.jobs.is_default()).then(|| config.jobs.clone()),
         subsonic: config.subsonic.as_ref().map(shared::model::SubsonicConfigDto::from),
+        web_player: config.web_player.as_ref().map(shared::model::WebPlayerConfigDto::from),
     }
 }
 

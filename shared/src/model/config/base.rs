@@ -12,7 +12,8 @@ use crate::{
     model::{
         ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, LibraryConfigDto, LogConfigDto,
         McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, NamedProxyConfigDto, PluginsConfigDto,
-        ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, SubsonicConfigDto, VideoConfigDto, WebUiConfigDto,
+        ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, SubsonicConfigDto, VideoConfigDto,
+        WebPlayerConfigDto, WebUiConfigDto,
     },
     utils::is_blank_optional_string,
 };
@@ -125,6 +126,9 @@ pub struct ConfigDto {
     /// Subsonic-compatible music API; absent means disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsonic: Option<SubsonicConfigDto>,
+    /// Web player stream and conversion limits; absent means defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_player: Option<WebPlayerConfigDto>,
 }
 
 impl Default for ConfigDto {
@@ -171,6 +175,7 @@ impl Default for ConfigDto {
             plugins: None,
             jobs: None,
             subsonic: None,
+            web_player: None,
         }
     }
 }
@@ -263,6 +268,8 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             jobs: Option<crate::model::JobsConfigDto>,
             #[serde(default)]
             subsonic: Option<SubsonicConfigDto>,
+            #[serde(default)]
+            web_player: Option<WebPlayerConfigDto>,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -309,6 +316,7 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             plugins: raw.plugins,
             jobs: raw.jobs,
             subsonic: raw.subsonic,
+            web_player: raw.web_player,
         })
     }
 }

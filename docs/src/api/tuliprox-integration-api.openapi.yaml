@@ -3637,6 +3637,10 @@ components:
               method:
                 type: string
                 example: get-player-events
+        web_player:
+          type: boolean
+          description: Whether web player page access is allowed (`player_features.web_player`, default `false`).
+          example: false
 
     SplitStreamResponse:
       type: object
