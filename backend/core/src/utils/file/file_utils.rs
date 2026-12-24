@@ -661,12 +661,17 @@ fn collect_config_yaml_files_into(path: &Path, files: &mut Vec<PathBuf>) -> std:
     Ok(())
 }
 
+/// Merge order comparator for config YAML paths: file name first, then full path.
+pub fn cmp_config_yaml_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
+    a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b))
+}
+
 /// Collects all `.yml`/`.yaml` files below `path` (recursive), ignoring hidden entries and editor temp files.
 /// The result is sorted by file name, ties are broken by the full path.
 pub fn collect_config_yaml_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = vec![];
     collect_config_yaml_files_into(path, &mut files)?;
-    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+    files.sort_by(|a, b| cmp_config_yaml_paths(a, b));
     Ok(files)
 }
 

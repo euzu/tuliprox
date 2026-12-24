@@ -92,6 +92,24 @@ macro_rules! override_field_property {
     };
 }
 
+/// Shared schema for batch file changes (`create`, `save`, `rename`, `delete`).
+macro_rules! config_file_changes_schema {
+    () => {
+        concat!(
+            r#"{"type":"object","properties":{"#,
+            r#""changes":{"type":"array","minItems":1,"maxItems":50,"description":"Ordered file operations (1 to 50). A file may appear at most once per request. Moving an id or template between files is a save of both files (or create plus save) in one call.","items":{"type":"object","properties":{"#,
+            r#""op":{"description":"Operation: create (new file, requires text), save (update existing file, requires text and hash), rename (rename existing file, requires to and hash), delete (remove existing file, requires hash).","type":"string","enum":["create","save","rename","delete"]},"#,
+            r#""name":{"description":"Relative path using `/` separators, ending in .yml or .yaml, at most 200 bytes, no `.`-prefixed segment, no `..`, no backslash.","type":"string"},"#,
+            r#""text":{"description":"Full raw YAML file content (with op create or save).","type":"string"},"#,
+            r#""hash":{"description":"Current blake3 hex hash of the file (with op save, rename, or delete). 409 is returned when the file changed.","type":"string"},"#,
+            r#""to":{"description":"Target relative path using `/` separators (with op rename).","type":"string"}"#,
+            r#"},"required":["op","name"],"additionalProperties":false}},"#,
+            r#""dry_run":{"type":"boolean","description":"When true, validate the resulting set and check hashes without writing, backing up, or reloading; returns the projected file list in merge order. Default: false."}"#,
+            r#"},"required":["changes"],"additionalProperties":false}"#,
+        )
+    };
+}
+
 const NO_ARGUMENTS: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
 pub(super) static MCP_TOOLS: &[McpTool] = &[
@@ -559,6 +577,32 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
         ),
         method: McpToolMethod::Post,
         path: "/playlist/overrides/discard",
+        kind: McpToolKind::Write,
+        redact_secrets: false,
+        destructive: true,
+        audience: McpAudience::Admin,
+        feature: None,
+        is_internal: false,
+    },
+    McpTool {
+        name: "change_mapping_files",
+        description: "Create, save, rename, or delete mapping files behind mapping_path in one atomic transaction (up to 50 changes). Validates the complete resulting mapping set before touching disk, checks hashes on save/rename/delete (409 on conflict), backs up modified/renamed/deleted files, and reloads mappings once. Moving a mapping id between files is a save of both files (or create plus save) in one call. Create, rename, and delete require mapping_path to be a directory and cannot delete the last remaining file or a symlink. With dry_run true, validates without writing and returns the projected file list in merge order.",
+        input_schema: config_file_changes_schema!(),
+        method: McpToolMethod::Post,
+        path: "/config/mapping-files/changes",
+        kind: McpToolKind::Write,
+        redact_secrets: false,
+        destructive: true,
+        audience: McpAudience::Admin,
+        feature: None,
+        is_internal: false,
+    },
+    McpTool {
+        name: "change_template_files",
+        description: "Create, save, rename, or delete template files behind template_path in one atomic transaction (up to 50 changes). Validates the complete resulting template set (plus source.yml, mappings, and api-proxy user filters) before touching disk, checks hashes on save/rename/delete (409 on conflict), backs up modified/renamed/deleted files, and reloads once. Moving a template between files is a save of both files (or create plus save) in one call. Create, rename, and delete require template_path to be a directory and cannot delete the last remaining file or a symlink. With dry_run true, validates without writing and returns the projected file list in merge order.",
+        input_schema: config_file_changes_schema!(),
+        method: McpToolMethod::Post,
+        path: "/config/template-files/changes",
         kind: McpToolKind::Write,
         redact_secrets: false,
         destructive: true,

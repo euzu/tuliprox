@@ -39,11 +39,11 @@ use tuliprox_repository::{load_input_playlist_as, PlaylistSource};
 const MAX_MAPPING_FILE_TEXT_BYTES: usize = super::v1_api_config_files::MAX_CONFIG_FILE_TEXT_BYTES;
 
 pub(crate) struct MappingValidationInput {
-    /// Name, path and text (with the replacement applied) of every file.
+    /// Name, path and text (with the changes applied) of every file.
     pub(crate) files: Vec<(String, PathBuf, String)>,
-    pub(crate) replaced_name: String,
-    pub(crate) replaced_previous_text: Option<String>,
-    /// Ids of the mappings compiled into the live targets. Used when the
+    pub(crate) replaced_names: Vec<String>,
+    pub(crate) replaced_previous_texts: Vec<Option<String>>,
+    /// Ids of the mappings compiled into the live targets. Used when a
     /// previous file cannot be parsed and its ids are otherwise unknown.
     pub(crate) live_mapping_ids: Vec<String>,
     pub(crate) template_path: String,
@@ -132,7 +132,7 @@ pub(crate) fn validate_and_compile_mapping_set(
             Err(err) => {
                 let (line, column) = yaml_error_position::<MappingsDto>(text);
                 // The parser quotes the text around an error. Only the edited text may come back.
-                let message = if name == &input.replaced_name {
+                let message = if input.replaced_names.iter().any(|replaced| replaced == name) {
                     err.to_string()
                 } else {
                     format!("Mapping file '{name}' can't be read, correct it first")
@@ -212,7 +212,7 @@ fn target_mapping_usage(sources_dto: Option<&SourcesConfigDto>) -> HashMap<Strin
     usage
 }
 
-/// Refuses a replacement that drops a mapping id a target still uses.
+/// Refuses changes that drop a mapping id a target still uses.
 fn check_removed_ids(
     input: &MappingValidationInput,
     parsed: &[(String, PathBuf, MappingsDto)],
@@ -222,28 +222,32 @@ fn check_removed_ids(
     let new_ids: HashSet<&str> = merged.mappings.mapping.iter().map(|mapping| mapping.id.as_str()).collect();
     let mut old_ids: HashSet<String> = HashSet::new();
     for (name, _, dto) in parsed {
-        if name == &input.replaced_name {
+        if input.replaced_names.iter().any(|replaced| replaced == name) {
             continue;
         }
         old_ids.extend(dto.mappings.mapping.iter().map(|mapping| mapping.id.clone()));
     }
-    match input
-        .replaced_previous_text
-        .as_deref()
-        .and_then(|previous| tuliprox_core::utils::parse_mappings_text(previous, true).ok())
-    {
-        Some(dto) => old_ids.extend(dto.mappings.mapping.iter().map(|mapping| mapping.id.clone())),
-        // The previous file cannot be parsed, so its ids are known only from the live mappings.
-        // Without them a repair could drop a mapping that a target still uses.
-        None => old_ids.extend(input.live_mapping_ids.iter().cloned()),
+    let mut used_live_fallback = false;
+    for previous in &input.replaced_previous_texts {
+        match previous.as_deref().and_then(|text| tuliprox_core::utils::parse_mappings_text(text, true).ok()) {
+            Some(dto) => old_ids.extend(dto.mappings.mapping.iter().map(|mapping| mapping.id.clone())),
+            // The previous file cannot be parsed, so its ids are known only from the live mappings.
+            // Without them a repair could drop a mapping that a target still uses.
+            None if !used_live_fallback => {
+                old_ids.extend(input.live_mapping_ids.iter().cloned());
+                used_live_fallback = true;
+            }
+            None => {}
+        }
     }
     let mut removed: Vec<&String> = old_ids.iter().filter(|id| !new_ids.contains(id.as_str())).collect();
     removed.sort();
+    let file = (input.replaced_names.len() == 1).then(|| input.replaced_names[0].clone());
     for id in removed {
         if let Some(targets) = target_usage.get(id) {
             return Err(validation_error(
                 format!("mapping '{id}' is used by target(s) {} and was removed", targets.join(", ")),
-                Some(input.replaced_name.clone()),
+                file,
             ));
         }
     }
@@ -397,8 +401,8 @@ async fn compile_edited_mapping(
         redaction_texts.extend(files.iter().map(|(_, _, text)| text.clone()));
         let result = validate_and_compile_mapping_set(&MappingValidationInput {
             files,
-            replaced_name,
-            replaced_previous_text: previous_text,
+            replaced_names: vec![replaced_name],
+            replaced_previous_texts: vec![previous_text],
             live_mapping_ids: live_ids,
             template_path,
             sources_path,
@@ -623,7 +627,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         std::fs::write(root.join("source.yml"), sources).expect("write source.yml");
         let mapping_path = if single_file {
-            let path = root.join("mapping.yml");
+            let path = root.join(files[0].0);
             std::fs::write(&path, files[0].1).expect("write mapping file");
             path
         } else {
@@ -972,25 +976,32 @@ mod tests {
 
     #[tokio::test]
     async fn single_file_configuration_lists_and_saves() {
-        let setup = setup(&[("mapping.yml", SPORTS)], EMPTY_SOURCES, true);
+        // The configured file can have any extension.
+        for name in ["mapping.yml", "mapping.conf"] {
+            single_file_is_listed_and_saved(name).await;
+        }
+    }
+
+    async fn single_file_is_listed_and_saved(name: &str) {
+        let setup = setup(&[(name, SPORTS)], EMPTY_SOURCES, true);
 
         let (status, body) = call(setup.router.clone(), Method::GET, "/config/mapping-files", None).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
         let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "mapping.yml");
+        assert_eq!(files[0].name, name);
         assert_eq!(files[0].names, vec!["sports".to_string()]);
 
         let updated = SPORTS.replace("\"Sports\"", "\"News\"");
         let (status, body) = call(
             setup.router.clone(),
             Method::PUT,
-            "/config/mapping-files/mapping.yml",
+            &format!("/config/mapping-files/{name}"),
             Some(save_body(&updated, &hash_of_text(SPORTS))),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
-        assert_eq!(setup.read("mapping.yml"), updated.as_bytes());
+        assert_eq!(setup.read(name), updated.as_bytes());
     }
 
     #[tokio::test]
@@ -1721,5 +1732,463 @@ mod tests {
         // The writer thread stays parked on the fifo; the test process ends it.
         drop(writer);
         drop(stop_tx);
+    }
+
+    async fn call_changes(setup: &Setup, body: serde_json::Value) -> (StatusCode, String) {
+        call(setup.router.clone(), Method::POST, "/config/mapping-files/changes", Some(body)).await
+    }
+
+    #[tokio::test]
+    async fn changes_create_adds_file_in_existing_subdir_and_reloads() {
+        let sources = "inputs:\n  - name: demo\n    type: m3u\n    url: http://provider.example/test.m3u\nsources:\n  - inputs: [demo]\n    targets:\n      - name: Main\n        output:\n          - type: m3u\n        mapping:\n          - sports\n          - news\n";
+        let setup = setup(&[("a.yml", SPORTS)], sources, false);
+        ConfigFile::load_sources(&setup.app_state).await.expect("load sources");
+        std::fs::create_dir_all(setup.file("mappings.d/sub")).expect("create subdir");
+        let news = "mappings:\n  mapping:\n    - id: news\n";
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "create", "name": "sub/20_news.yml", "text": news }
+                ],
+                "dry_run": false
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "sub/20_news.yml");
+        assert_eq!(files[0].text, news);
+        assert_eq!(files[0].hash, hash_of_text(news));
+        assert_eq!(files[0].names, vec!["news".to_string()]);
+        assert_eq!(files[1].name, "a.yml");
+        assert_eq!(setup.read("mappings.d/sub/20_news.yml"), news.as_bytes());
+        let live_sources = setup.app_state.app_config.sources.load();
+        let target_mapping = live_sources.sources[0].targets[0].mapping.load();
+        assert!(target_mapping.as_ref().is_some_and(|m| m.all.iter().any(|mapping| mapping.id == "news")));
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "create", "name": "missing/30_other.yml", "text": news }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(!setup.file("mappings.d/missing").exists(), "subdirs must not be created");
+    }
+
+    #[tokio::test]
+    async fn changes_rename_updates_merge_order_and_backs_up() {
+        let beta = "mappings:\n  mapping:\n    - id: beta\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", beta)], EMPTY_SOURCES, false);
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "rename", "name": "b.yml", "to": "05_b.yml", "hash": hash_of_text(beta) }]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["05_b.yml", "a.yml"]);
+        assert!(!setup.file("mappings.d/b.yml").exists());
+        assert_eq!(setup.read("mappings.d/05_b.yml"), beta.as_bytes());
+        let backups: Vec<_> = std::fs::read_dir(setup.file("backup")).expect("backup dir").collect();
+        assert_eq!(backups.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn changes_delete_removes_file_and_last_file_is_refused() {
+        let beta = "mappings:\n  mapping:\n    - id: beta\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", beta)], EMPTY_SOURCES, false);
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "delete", "name": "a.yml", "hash": hash_of_text(SPORTS) },
+                    { "op": "delete", "name": "b.yml", "hash": hash_of_text(beta) }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("last remaining"), "body: {body}");
+        assert!(setup.file("mappings.d/a.yml").exists() && setup.file("mappings.d/b.yml").exists());
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "delete", "name": "b.yml", "hash": hash_of_text(beta) }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["a.yml"]);
+        assert!(!setup.file("mappings.d/b.yml").exists());
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "delete", "name": "a.yml", "hash": hash_of_text(SPORTS) }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(setup.file("mappings.d/a.yml").exists());
+    }
+
+    #[tokio::test]
+    async fn changes_move_id_between_two_files_is_allowed() {
+        let other = "mappings:\n  mapping:\n    - id: news\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", other)], SOURCES_USING_SPORTS, false);
+        let a_without_sports = "mappings:\n  mapping: []\n";
+        let b_with_sports = "mappings:\n  mapping:\n    - id: news\n    - id: sports\n";
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "save", "name": "a.yml", "text": a_without_sports, "hash": hash_of_text(SPORTS) },
+                    { "op": "save", "name": "b.yml", "text": b_with_sports, "hash": hash_of_text(other) }
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(setup.read("mappings.d/a.yml"), a_without_sports.as_bytes());
+        assert_eq!(setup.read("mappings.d/b.yml"), b_with_sports.as_bytes());
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "create", "name": "c.yml", "text": SPORTS },
+                    { "op": "delete", "name": "b.yml", "hash": hash_of_text(b_with_sports) }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(setup.read("mappings.d/c.yml"), SPORTS.as_bytes());
+        assert!(!setup.file("mappings.d/b.yml").exists());
+    }
+
+    #[tokio::test]
+    async fn changes_deleting_a_used_id_is_refused() {
+        let other = "mappings:\n  mapping:\n    - id: news\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", other)], SOURCES_USING_SPORTS, false);
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "delete", "name": "a.yml", "hash": hash_of_text(SPORTS) }]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert!(error.error.contains("sports"), "body: {body}");
+        assert!(error.error.contains("Main"), "body: {body}");
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn changes_invalid_names_limits_and_duplicates_are_refused() {
+        let other = "mappings:\n  mapping:\n    - id: news\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", other)], EMPTY_SOURCES, false);
+        let too_long = format!("{}.yml", "x".repeat(197));
+        let invalid_names = [
+            "",
+            "/a.yml",
+            "a.yml/",
+            "sub//c.yml",
+            ".hidden.yml",
+            "sub/.hidden.yml",
+            "./c.yml",
+            "../c.yml",
+            "sub/../c.yml",
+            "a\\b.yml",
+            "c.txt",
+            "c.YML",
+            too_long.as_str(),
+        ];
+        for bad in invalid_names {
+            let (status, body) = call_changes(
+                &setup,
+                serde_json::json!({ "changes": [{ "op": "create", "name": bad, "text": other }] }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "bad name '{bad}': {body}");
+        }
+
+        let max_len = format!("{}.yml", "x".repeat(196));
+        assert_eq!(max_len.chars().count(), 200);
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({ "changes": [{ "op": "create", "name": max_len, "text": other }], "dry_run": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "200-char name should pass: {body}");
+
+        for bad_body in [
+            serde_json::json!({ "changes": [] }),
+            serde_json::json!({ "changes": (0..51).map(|i| serde_json::json!({ "op": "create", "name": format!("f{i}.yml"), "text": other })).collect::<Vec<_>>() }),
+            serde_json::json!({ "changes": [
+                { "op": "save", "name": "a.yml", "text": SPORTS, "hash": hash_of_text(SPORTS) },
+                { "op": "save", "name": "a.yml", "text": other, "hash": hash_of_text(SPORTS) }
+            ] }),
+            serde_json::json!({ "changes": [
+                { "op": "save", "name": "a.yml", "text": SPORTS, "hash": hash_of_text(SPORTS) },
+                { "op": "delete", "name": "a.yml", "hash": hash_of_text(SPORTS) }
+            ] }),
+            serde_json::json!({ "changes": [
+                { "op": "rename", "name": "a.yml", "to": "a.yml", "hash": hash_of_text(SPORTS) }
+            ] }),
+            serde_json::json!({ "changes": [
+                { "op": "create", "name": "c.yml", "text": other },
+                { "op": "create", "name": "C.yml", "text": other }
+            ] }),
+        ] {
+            let (status, resp) = call_changes(&setup, bad_body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "request {bad_body}: {resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_case_only_collision_conflicts_and_leaves_files_untouched() {
+        let other = "mappings:\n  mapping:\n    - id: news\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", other)], EMPTY_SOURCES, false);
+
+        for req in [
+            serde_json::json!({ "changes": [{ "op": "create", "name": "A.yml", "text": other }] }),
+            serde_json::json!({ "changes": [{ "op": "rename", "name": "b.yml", "to": "A.yml", "hash": hash_of_text(other) }] }),
+            serde_json::json!({ "changes": [{ "op": "rename", "name": "a.yml", "to": "A.yml", "hash": hash_of_text(SPORTS) }] }),
+        ] {
+            let (status, body) = call_changes(&setup, req.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "req {req}: {body}");
+        }
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+        assert_eq!(setup.read("mappings.d/b.yml"), other.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn changes_hash_conflict_of_second_file_leaves_first_untouched() {
+        let other = "mappings:\n  mapping:\n    - id: news\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", other)], EMPTY_SOURCES, false);
+        let updated_a = SPORTS.replace("\"Sports\"", "\"Updated\"");
+        let updated_b = other.replace("news", "movies");
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "save", "name": "a.yml", "text": updated_a, "hash": hash_of_text(SPORTS) },
+                    { "op": "save", "name": "b.yml", "text": updated_b, "hash": hash_of_text("stale") }
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        let error: ConfigFileErrorDto = serde_json::from_str(&body).expect("error body");
+        assert_eq!(error.file.as_deref(), Some("b.yml"));
+        assert_eq!(error.hash.as_deref(), Some(hash_of_text(other).as_str()));
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+        assert_eq!(setup.read("mappings.d/b.yml"), other.as_bytes());
+        assert!(!setup.file("backup").exists());
+    }
+
+    #[tokio::test]
+    async fn changes_failing_reload_restores_all_files_including_deleted() {
+        use tuliprox_core::model::NamedProxyConfig;
+        let b_text = "mappings:\n  mapping:\n    - id: beta\n";
+        let d_text = "mappings:\n  mapping:\n    - id: delta\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", b_text), ("d.yml", d_text)], EMPTY_SOURCES, false);
+        let dup = || NamedProxyConfig {
+            name: "dup".into(),
+            direct: true,
+            proxy: None,
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let mut config = (*setup.app_state.app_config.config.load_full()).clone();
+        config.proxies = vec![dup(), dup()];
+        setup.app_state.app_config.config.store(Arc::new(config));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(setup.file("mappings.d/a.yml"), std::fs::Permissions::from_mode(0o640))
+                .expect("set mode a");
+            std::fs::set_permissions(setup.file("mappings.d/d.yml"), std::fs::Permissions::from_mode(0o640))
+                .expect("set mode d");
+        }
+
+        let new_c = "mappings:\n  mapping:\n    - id: gamma\n";
+        let updated_a = "mappings:\n  templates:\n    - name: sports_group\n      value: Sports\n  mapping:\n    - id: sports\n      mapper:\n        - filter: 'Name ~ \".*\"'\n          script: |\n            @Group = \"News\"\n";
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "create", "name": "c.yml", "text": new_c },
+                    { "op": "save", "name": "a.yml", "text": updated_a, "hash": hash_of_text(SPORTS) },
+                    { "op": "rename", "name": "b.yml", "to": "05_b.yml", "hash": hash_of_text(b_text) },
+                    { "op": "delete", "name": "d.yml", "hash": hash_of_text(d_text) }
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+        assert!(body.contains("restored"), "body: {body}");
+        assert!(!setup.file("mappings.d/c.yml").exists(), "created file must be removed");
+        assert!(!setup.file("mappings.d/05_b.yml").exists(), "renamed file must be moved back");
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+        assert_eq!(setup.read("mappings.d/b.yml"), b_text.as_bytes());
+        assert_eq!(setup.read("mappings.d/d.yml"), d_text.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(setup.file("mappings.d/a.yml")).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(std::fs::metadata(setup.file("mappings.d/d.yml")).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_dry_run_validates_and_returns_projected_list_without_writing() {
+        let b_text = "mappings:\n  mapping:\n    - id: beta\n";
+        let d_text = "mappings:\n  mapping:\n    - id: delta\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", b_text), ("d.yml", d_text)], EMPTY_SOURCES, false);
+        let updated_a = SPORTS.replace("\"Sports\"", "\"News\"");
+        let new_c = "mappings:\n  mapping:\n    - id: gamma\n";
+        let mut events = setup.app_state.event_manager.get_event_channel();
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "create", "name": "c.yml", "text": new_c },
+                    { "op": "save", "name": "a.yml", "text": updated_a, "hash": hash_of_text(SPORTS) },
+                    { "op": "rename", "name": "b.yml", "to": "05_b.yml", "hash": hash_of_text(b_text) },
+                    { "op": "delete", "name": "d.yml", "hash": hash_of_text(d_text) }
+                ],
+                "dry_run": true
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let files: Vec<ConfigFileDto> = serde_json::from_str(&body).expect("list body");
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["05_b.yml", "a.yml", "c.yml"]);
+        assert_eq!(files[1].text, updated_a);
+        assert_eq!(files[1].hash, hash_of_text(&updated_a));
+        assert!(!setup.file("mappings.d/c.yml").exists());
+        assert!(!setup.file("mappings.d/05_b.yml").exists());
+        assert_eq!(setup.read("mappings.d/a.yml"), SPORTS.as_bytes());
+        assert_eq!(setup.read("mappings.d/b.yml"), b_text.as_bytes());
+        assert_eq!(setup.read("mappings.d/d.yml"), d_text.as_bytes());
+        assert!(!setup.file("backup").exists());
+        assert!(events.try_recv().is_err(), "dry run must not emit events");
+    }
+
+    #[tokio::test]
+    async fn changes_single_file_path_refuses_create_rename_delete_but_allows_save() {
+        let setup = setup(&[("mapping.yml", SPORTS)], EMPTY_SOURCES, true);
+        let extra = "mappings:\n  mapping:\n    - id: news\n";
+
+        for req in [
+            serde_json::json!({ "changes": [{ "op": "create", "name": "other.yml", "text": extra }] }),
+            serde_json::json!({ "changes": [{ "op": "rename", "name": "mapping.yml", "to": "other.yml", "hash": hash_of_text(SPORTS) }] }),
+            serde_json::json!({ "changes": [{ "op": "delete", "name": "mapping.yml", "hash": hash_of_text(SPORTS) }] }),
+        ] {
+            let (status, body) = call_changes(&setup, req.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "req {req}: {body}");
+            assert!(body.contains("directory"), "body: {body}");
+        }
+
+        let updated = SPORTS.replace("\"Sports\"", "\"News\"");
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "save", "name": "mapping.yml", "text": updated, "hash": hash_of_text(SPORTS) }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(setup.read("mapping.yml"), updated.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changes_symlinks_cannot_be_renamed_or_deleted() {
+        let other = "mappings:\n  mapping:\n    - id: news\n";
+        let setup = setup(&[("a.yml", SPORTS)], EMPTY_SOURCES, false);
+        std::fs::create_dir(setup.file("mappings.d/.data")).expect("create data dir");
+        std::fs::write(setup.file("mappings.d/.data/target.yml"), other).expect("write target");
+        std::os::unix::fs::symlink(".data/target.yml", setup.file("mappings.d/link.yml")).expect("create symlink");
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "rename", "name": "link.yml", "to": "moved.yml", "hash": hash_of_text(other) }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("symlink"), "body: {body}");
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [{ "op": "delete", "name": "link.yml", "hash": hash_of_text(other) }]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert!(body.contains("symlink"), "body: {body}");
+        assert!(setup.file("mappings.d/link.yml").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn changes_emits_only_one_reload_event() {
+        let b_text = "mappings:\n  mapping:\n    - id: beta\n";
+        let d_text = "mappings:\n  mapping:\n    - id: delta\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", b_text), ("d.yml", d_text)], EMPTY_SOURCES, false);
+        let mut events = setup.app_state.event_manager.get_event_channel();
+
+        let (status, body) = call_changes(
+            &setup,
+            serde_json::json!({
+                "changes": [
+                    { "op": "create", "name": "c.yml", "text": "mappings:\n  mapping:\n    - id: gamma\n" },
+                    { "op": "save", "name": "a.yml", "text": SPORTS.replace("\"Sports\"", "\"News\""), "hash": hash_of_text(SPORTS) },
+                    { "op": "rename", "name": "b.yml", "to": "05_b.yml", "hash": hash_of_text(b_text) },
+                    { "op": "delete", "name": "d.yml", "hash": hash_of_text(d_text) }
+                ]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        let mut received = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            received.push(event);
+        }
+        assert_eq!(received.len(), 1, "expected exactly 1 reload event, got {received:?}");
+        assert!(matches!(
+            received[0],
+            crate::api::model::EventMessage::ConfigChange(shared::model::ConfigType::Mapping)
+        ));
     }
 }

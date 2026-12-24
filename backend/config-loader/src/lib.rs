@@ -1182,6 +1182,46 @@ fn config_to_yaml<T: ?Sized + Serialize>(config: &T) -> Result<String, TuliproxE
     Ok(serialized)
 }
 
+/// Creates a timestamped backup of `file_path` in `backup_dir` and prunes old snapshots.
+pub async fn backup_config_text_file(file_path: &Path, backup_dir: &str) -> Result<(), TuliproxError> {
+    fs::create_dir_all(backup_dir)
+        .await
+        .map_err(|err| TuliproxError::Config(format!("Could not create backup directory {backup_dir}: {err}")))?;
+    tuliprox_core::utils::backup_config_file(file_path, Path::new(backup_dir))
+        .await
+        .map_err(|err| TuliproxError::Config(format!("Could not back up {}: {err}", file_path.display())))?;
+    if let Err(err) = tuliprox_core::utils::prune_config_backups(file_path, Path::new(backup_dir)).await {
+        warn!("Could not prune configuration backups: {err}");
+    }
+    Ok(())
+}
+
+/// Atomically writes raw text content to a config file without creating a backup.
+pub async fn write_config_text_file_without_backup(
+    file_path: &str,
+    content: &str,
+    default_name: &str,
+) -> Result<bool, TuliproxError> {
+    let path = PathBuf::from(file_path);
+    let parent_dir = path.parent().ok_or_else(|| {
+        TuliproxError::Config(format!(
+            "Could not write file {}: missing parent directory",
+            path.to_str().unwrap_or("?")
+        ))
+    })?;
+
+    let dest_file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or(default_name);
+
+    let mut tmp_path = parent_dir.to_path_buf();
+    tmp_path.push(format!(
+        ".{dest_file_name}.tmp-{}-{}",
+        std::process::id(),
+        Local::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+
+    replace_with_temp_file(&path, &tmp_path, content).await
+}
+
 /// Atomically writes raw text content to a config file with backup.
 ///
 /// Returns `Ok(true)` when the file was written, `Ok(false)` when the content was
@@ -1230,38 +1270,11 @@ pub async fn write_config_text_file(
     };
 
     if destination_exists {
-        fs::create_dir_all(backup_dir)
-            .await
-            .map_err(|err| TuliproxError::Config(format!("Could not create backup directory {backup_dir}: {err}")))?;
-        tuliprox_core::utils::backup_config_file(&path, Path::new(backup_dir))
-            .await
-            .map_err(|err| TuliproxError::Config(format!("Could not back up {}: {err}", path.display())))?;
+        backup_config_text_file(&path, backup_dir).await?;
         info!("Saving file to {}", path.to_str().unwrap_or("?"));
     }
 
-    let parent_dir = path.parent().ok_or_else(|| {
-        TuliproxError::Config(format!(
-            "Could not write file {}: missing parent directory",
-            path.to_str().unwrap_or("?")
-        ))
-    })?;
-
-    let dest_file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or(default_name);
-
-    let mut tmp_path = parent_dir.to_path_buf();
-    tmp_path.push(format!(
-        ".{dest_file_name}.tmp-{}-{}",
-        std::process::id(),
-        Local::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-
-    let result = replace_with_temp_file(&path, &tmp_path, content).await;
-    if destination_exists {
-        if let Err(err) = tuliprox_core::utils::prune_config_backups(&path, Path::new(backup_dir)).await {
-            warn!("Could not prune configuration backups: {err}");
-        }
-    }
-    result
+    write_config_text_file_without_backup(file_path, content, default_name).await
 }
 
 /// Writes `content` to a fresh temp file. On unix the temp file

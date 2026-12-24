@@ -1270,21 +1270,23 @@ answers `504`. The routes never return tokens, passwords or URLs.
 
 ### Configuration
 
-| Method | Path                                     | Purpose                                  |
-|--------|------------------------------------------|------------------------------------------|
-| `GET`  | `/api/v1/config`                         | Read effective configuration             |
-| `GET`  | `/api/v1/config/batchContent/{input_id}` | Inspect batch input content              |
-| `POST` | `/api/v1/config/xtream/login-info`       | Test or inspect Xtream login information |
-| `POST` | `/api/v1/config/main`                    | Save `config.yml`                        |
-| `POST` | `/api/v1/config/sources`                 | Save `source.yml`                        |
-| `GET`  | `/api/v1/config/apiproxy`                | Read `api-proxy.yml`                     |
-| `PUT`  | `/api/v1/config/apiproxy`                | Save `api-proxy.yml`                     |
-| `GET`  | `/api/v1/config/mapping-files`           | List mapping files (raw text and hash)   |
-| `PUT`  | `/api/v1/config/mapping-files/{name}`    | Save one mapping file (hash-checked)     |
-| `POST` | `/api/v1/config/mapping-files/check`     | Validate a mapping file without saving   |
-| `GET`  | `/api/v1/config/template-files`          | List template files (raw text and hash)  |
-| `PUT`  | `/api/v1/config/template-files/{name}`   | Save one template file (hash-checked)    |
-| `POST` | `/api/v1/config/template-files/check`    | Validate a template file without saving  |
+| Method | Path                                     | Purpose                                        |
+|--------|------------------------------------------|------------------------------------------------|
+| `GET`  | `/api/v1/config`                         | Read effective configuration                   |
+| `GET`  | `/api/v1/config/batchContent/{input_id}` | Inspect batch input content                    |
+| `POST` | `/api/v1/config/xtream/login-info`       | Test or inspect Xtream login information       |
+| `POST` | `/api/v1/config/main`                    | Save `config.yml`                              |
+| `POST` | `/api/v1/config/sources`                 | Save `source.yml`                              |
+| `GET`  | `/api/v1/config/apiproxy`                | Read `api-proxy.yml`                           |
+| `PUT`  | `/api/v1/config/apiproxy`                | Save `api-proxy.yml`                           |
+| `GET`  | `/api/v1/config/mapping-files`           | List mapping files (raw text and hash)         |
+| `PUT`  | `/api/v1/config/mapping-files/{name}`    | Save one mapping file (hash-checked)           |
+| `POST` | `/api/v1/config/mapping-files/check`     | Validate a mapping file without saving         |
+| `POST` | `/api/v1/config/mapping-files/changes`   | Create, save, rename, or delete mapping files  |
+| `GET`  | `/api/v1/config/template-files`          | List template files (raw text and hash)        |
+| `PUT`  | `/api/v1/config/template-files/{name}`   | Save one template file (hash-checked)          |
+| `POST` | `/api/v1/config/template-files/check`    | Validate a template file without saving        |
+| `POST` | `/api/v1/config/template-files/changes`  | Create, save, rename, or delete template files |
 
 The mapping-file routes serve the files behind `mapping_path` (one file or a directory) in merge order.
 Each entry carries `name`, the raw `text` exactly as written (`${env:VAR}` references are never resolved),
@@ -1300,6 +1302,28 @@ The template-file routes serve the files behind `template_path` the same way: ea
 `text`, the `hash` and the `template_names` the file defines. `POST /api/v1/config/template-files/check` and the
 save validate the complete set including target filters, mappings and user filters, so removing a template that
 is still used is refused with `400`.
+
+Both `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes` (`config.write`)
+apply 1 to 50 operations (`create`, `save`, `rename`, `delete`) in one hash-checked transaction and return the
+resulting file list in merge order. With `"dry_run": true`, all checks and full validation run without writing or
+reloading. Moving an id or template between files is a `save` of both files (or `create` plus `save`) in one request.
+`create`, `rename`, and `delete` require a directory configuration, refuse symlinks, refuse deleting the last
+remaining file, do not create missing subdirectories, and return `409` on hash mismatch or existing targets
+(including case-only collisions). On write or reload failure, changes are rolled back in reverse order and reloaded once
+more.
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/config/mapping-files/changes" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-raw '{
+      "changes": [
+        {"op": "create", "name": "sub/20_news.yml", "text": "mappings:\n  mapping:\n    - id: news\n"},
+        {"op": "rename", "name": "a.yml", "to": "05_a.yml", "hash": "<hash>"}
+      ],
+      "dry_run": false
+    }' | jq .
+```
 
 ### Personal settings (`me`)
 

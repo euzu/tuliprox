@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Manage mapping and template files in the Web UI.** The Mappings and Templates pages create, rename and delete files
+  and move a single mapping or template into another or a new file, with a preview of the merge order. The same over the
+  API: `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes`, and the MCP tools
+  `change_mapping_files` and `change_template_files`. All changes of a request are applied together or not at all.
+
 - **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
   the members also stay in their own playlist group, beside the group channel.
 - **Viewers of a shared stream are shown together.** The stream list names the channel once and lists everybody who
