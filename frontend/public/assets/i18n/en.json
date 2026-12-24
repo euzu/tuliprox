@@ -1020,7 +1020,7 @@
       "ENABLED": "Fills missing years, genres and covers of albums from MusicBrainz and the Cover Art Archive.\n\nTags and existing covers are never replaced. Only artist and album names are sent; no key is needed.",
       "CACHE_DAYS": "Days until an album that still misses something is looked up again."
     },
-    "LASTFM_CONFIG": {
+    "LAST_FM_INFO_CONFIG": {
       "ENABLED": "Also looks up artist biographies and similar artists at Last.fm.\n\nPlayers show the biography, the Last.fm link and the similar artists. Only artist names are sent.",
       "CACHE_DAYS": "Days a Last.fm lookup stays stored before it is asked again.\n\nOnly artist names are sent; the API key stays in the music API settings.",
       "LANGUAGE": "Two-letter language of the biography, for example en or de.\n\nLast.fm answers in this language when it has one."

@@ -1013,7 +1013,7 @@
       "ENABLED": "Ergänzt fehlende Jahre, Genres und Cover von Alben aus MusicBrainz und dem Cover Art Archive.\n\nTags und vorhandene Cover werden nie ersetzt. Es werden nur Künstler- und Albumnamen gesendet, ein Schlüssel ist nicht nötig.",
       "CACHE_DAYS": "Tage, bis ein Album, dem noch etwas fehlt, erneut nachgeschlagen wird."
     },
-    "LASTFM_CONFIG": {
+    "LAST_FM_INFO_CONFIG": {
       "ENABLED": "Sucht zusätzlich Künstlerbiografien und ähnliche Künstler bei Last.fm.\n\nPlayer zeigen Biografie, Last.fm-Link und ähnliche Künstler. Es werden nur Künstlernamen gesendet.",
       "CACHE_DAYS": "Tage, für die eine Last.fm-Anfrage gespeichert bleibt, bevor sie wiederholt wird.\n\nEs werden nur Künstlernamen gesendet; der API-Schlüssel bleibt in den Musik-API-Einstellungen.",
       "LANGUAGE": "Zweistellige Sprache der Biografie, zum Beispiel en oder de.\n\nLast.fm antwortet in dieser Sprache, wenn verfügbar."

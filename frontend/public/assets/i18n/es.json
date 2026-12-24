@@ -1012,7 +1012,7 @@
       "ENABLED": "Completa los años, géneros y portadas que faltan en los álbumes desde MusicBrainz y Cover Art Archive.\n\nLas etiquetas y las portadas existentes nunca se reemplazan. Solo se envían nombres de artistas y álbumes; no se necesita clave.",
       "CACHE_DAYS": "Días hasta que se vuelve a consultar un álbum al que aún le falta algo."
     },
-    "LASTFM_CONFIG": {
+    "LAST_FM_INFO_CONFIG": {
       "ENABLED": "Busca además biografías de artistas y artistas similares en Last.fm.\n\nLos reproductores muestran la biografía, el enlace de Last.fm y los artistas similares. Solo se envían nombres de artista.",
       "CACHE_DAYS": "Días que una consulta a Last.fm permanece guardada antes de repetirse.\n\nSolo se envían nombres de artista; la clave API permanece en los ajustes de la API de música.",
       "LANGUAGE": "Idioma de dos letras de la biografía, por ejemplo en o de.\n\nLast.fm responde en este idioma cuando lo tiene."

@@ -296,6 +296,8 @@ fn strip_tags(input: &str) -> String {
     out
 }
 
+const MAX_ENTITY_LEN: usize = 10;
+
 /// Decodes the basic HTML entities; unknown ones stay as written.
 fn decode_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -303,20 +305,14 @@ fn decode_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        match after.find(';') {
-            Some(semi) if semi <= 10 => {
-                if let Some(ch) = decode_entity(&after[..semi]) {
-                    out.push(ch);
-                    rest = &after[semi + 1..];
-                } else {
-                    out.push('&');
-                    rest = after;
-                }
-            }
-            _ => {
-                out.push('&');
-                rest = after;
-            }
+        // Entities are short, so the search never runs to the end of the text.
+        let semi = after.bytes().take(MAX_ENTITY_LEN + 1).position(|byte| byte == b';');
+        if let Some((semi, ch)) = semi.and_then(|semi| Some((semi, decode_entity(&after[..semi])?))) {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
         }
     }
     out.push_str(rest);
@@ -472,8 +468,8 @@ impl LastfmJob<'_> {
 mod tests {
     use super::{
         super::deezer::tests::{start_mock, MockServer},
-        biography_of, clean_biography, lastfm_file, lastfm_url, merged_similar_names, read_artist_info,
-        run_lastfm_lookups, ArtistInfoRecord, LastFmInfoConfig, LastfmClient, DAY_SECS,
+        biography_of, clean_biography, decode_entities, lastfm_file, lastfm_url, merged_similar_names,
+        read_artist_info, run_lastfm_lookups, ArtistInfoRecord, LastFmInfoConfig, LastfmClient, DAY_SECS,
     };
 
     const NOW: i64 = 1_700_000_000;
@@ -631,6 +627,17 @@ mod tests {
         assert!(!text.contains("SECRET-KEY-123"), "key in error text: {text}");
         assert!(!text.contains("api_key"), "parameter name in error text: {text}");
         assert!(!text.contains("127.0.0.1"), "address in error text: {text}");
+    }
+
+    #[test]
+    fn entities_are_decoded_and_long_ones_stay_as_written() {
+        assert_eq!(decode_entities("Tom &amp; Jerry &#39;n&#39; Co"), "Tom & Jerry 'n' Co");
+        assert_eq!(decode_entities("a &unknown; b & c;"), "a &unknown; b & c;");
+        assert_eq!(
+            decode_entities("&averyverylongname; \u{e4}&\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}"),
+            "&averyverylongname; \u{e4}&\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}\u{e4}"
+        );
+        assert_eq!(decode_entities(&"&".repeat(300_000)).len(), 300_000);
     }
 
     #[test]
