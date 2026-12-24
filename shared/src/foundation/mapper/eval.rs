@@ -213,9 +213,7 @@ fn text_too_long() -> EvalResult { Failure(format!("The text is longer than {MAX
 fn limit_text(result: EvalResult) -> EvalResult {
     match result {
         Value(text) if text.len() > MAX_TEXT_LEN => text_too_long(),
-        Named(values) if values.iter().map(|(key, value)| key.len() + value.len()).sum::<usize>() > MAX_TEXT_LEN => {
-            text_too_long()
-        }
+        Named(values) if values.iter().map(|(_, value)| value.len()).sum::<usize>() > MAX_TEXT_LEN => text_too_long(),
         result => result,
     }
 }
@@ -808,6 +806,7 @@ impl Expression {
                 let previous_key_var = expr.key_var.as_ref().and_then(|key_var| ctx.variables.get(key_var).cloned());
                 let previous_value_var =
                     expr.value_var.as_ref().and_then(|value_var| ctx.variables.get(value_var).cloned());
+                let mut failure = None;
                 for (k, val) in values {
                     if let Some(key_var) = &expr.key_var {
                         ctx.set_var(key_var, EvalResult::Value(k));
@@ -815,7 +814,10 @@ impl Expression {
                     if let Some(value_var) = &expr.value_var {
                         ctx.set_var(value_var, EvalResult::Value(val));
                     }
-                    expr.expression.eval(ctx, accessor);
+                    let result = expr.expression.eval(ctx, accessor);
+                    if result.is_error() {
+                        failure.get_or_insert(result);
+                    }
                 }
                 if let Some(key_var) = &expr.key_var {
                     if let Some(previous) = previous_key_var {
@@ -831,14 +833,19 @@ impl Expression {
                         ctx.variables.remove(value_var);
                     }
                 }
-                Undefined
+                failure.unwrap_or(Undefined)
             }
             Expression::Block(expressions) => {
+                // Like at the top level, a failed statement does not stop the ones after it.
                 let mut result = Undefined;
+                let mut failure = None;
                 for expr in expressions {
                     result = expr.eval(ctx, accessor);
+                    if result.is_error() {
+                        failure.get_or_insert_with(|| result.clone());
+                    }
                 }
-                result
+                failure.unwrap_or(result)
             }
         }
     }

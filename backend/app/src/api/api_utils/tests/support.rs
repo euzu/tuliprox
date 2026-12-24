@@ -622,6 +622,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_with_stream_config
             qos_aggregation: None,
             hls_cache: None,
             hls_origin_telemetry: None,
+            trusted_proxies: vec![],
         }),
         user_access_control: true,
         ..Config::default()

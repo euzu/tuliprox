@@ -82,17 +82,17 @@ pub struct MusicBrainzFacts {
 }
 
 impl MusicBrainzFacts {
-    /// Blocking.
-    #[must_use]
-    pub fn load(dir: &Path) -> Self {
+    /// Blocking. A missing file reads as no facts; a read error is
+    /// returned so the caller keeps the previous facts or index.
+    pub fn load(dir: &Path) -> io::Result<Self> {
         let mut albums: HashMap<String, AlbumFacts> =
-            read_all(&dir.join(MUSICBRAINZ_ALBUMS_FILE)).into_iter().collect();
+            read_all(&dir.join(MUSICBRAINZ_ALBUMS_FILE))?.into_iter().collect();
         // A cover file that disappeared must not stay announced; without a file
         // on disk the album counts as missing its cover and is looked up again.
         for facts in albums.values_mut() {
             facts.forget_lost_cover(dir);
         }
-        Self { albums }
+        Ok(Self { albums })
     }
 
     #[must_use]
@@ -517,6 +517,8 @@ mod tests {
         .await
     }
 
+    fn load_facts(dir: &Path) -> MusicBrainzFacts { MusicBrainzFacts::load(dir).expect("facts load") }
+
     fn track(file: &str, metadata: MusicMetadata) -> MetadataCacheEntry {
         MetadataCacheEntry::new(format!("/lib/{file}"), 1, 1, MediaMetadata::Music(metadata))
     }
@@ -575,7 +577,7 @@ mod tests {
         let bare = index(&entries, &MusicBrainzFacts::default());
 
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (2, 1, false));
-        let filled = index(&entries, &MusicBrainzFacts::load(dir.path()));
+        let filled = index(&entries, &load_facts(dir.path()));
         let (before, after) = (&bare.tracks()[0], &filled.tracks()[0]);
         assert_eq!((&before.id, before.year), (&after.id, None));
         assert_eq!(after.year, Some(1994));
@@ -593,21 +595,58 @@ mod tests {
         assert_eq!(run(&server, dir.path(), &filled, NOW + 1).await, (0, 0, false), "nothing is asked twice");
         let later = NOW + 90 * DAY_SECS;
         assert_eq!(run(&server, dir.path(), &filled, later).await, (1, 0, false), "only the miss is tried again");
-        assert_eq!(
-            MusicBrainzFacts::load(dir.path()).album("Artist", "Album").and_then(|facts| facts.year),
-            Some(1994)
-        );
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album").and_then(|facts| facts.year), Some(1994));
 
         let mut removed = index(&entries[1..], &MusicBrainzFacts::default());
         removed.set_partial(true);
         run(&server, dir.path(), &removed, later).await;
-        assert!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album").is_some(), "it may only be unreadable");
+        assert!(load_facts(dir.path()).album("Artist", "Album").is_some(), "it may only be unreadable");
         assert!(dir.path().join(file.as_ref()).exists());
 
         removed.set_partial(false);
         run(&server, dir.path(), &removed, later).await;
-        assert_eq!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album"), None);
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None);
         assert!(!dir.path().join(file.as_ref()).exists(), "the cover goes with its album");
+        server.stop();
+    }
+
+    #[test]
+    fn a_missing_facts_file_is_no_error_but_a_damaged_one_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = MusicBrainzFacts::load(dir.path()).expect("a missing file is no error");
+        assert_eq!(missing.album("Artist", "Album"), None);
+
+        std::fs::write(dir.path().join(MUSICBRAINZ_ALBUMS_FILE), b"garbage bytes that are not a database".repeat(64))
+            .expect("write a damaged file");
+        assert!(MusicBrainzFacts::load(dir.path()).is_err(), "a damaged file must not read as empty facts");
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_damaged_part_starts_over() {
+        let server = start_mock(|path: &str, _: &str| {
+            if path.starts_with("/release-group?") || path == "/release-group" {
+                (200, "application/json", br#"{"release-groups":[]}"#.to_vec())
+            } else {
+                (404, "text/plain", Vec::new())
+            }
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let entries = [track("a/1.mp3", song("Artist", "Album"))];
+        let index = index(&entries, &MusicBrainzFacts::default());
+        run(&server, dir.path(), &index, NOW).await;
+        assert_eq!(run(&server, dir.path(), &index, NOW + 1).await.0, 0, "the record is fresh");
+
+        let file = dir.path().join(MUSICBRAINZ_ALBUMS_FILE);
+        let mut bytes = std::fs::read(&file).expect("read the file");
+        // Only the header page stays intact, so opening works and reading fails.
+        let half = 4096.min(bytes.len() / 2);
+        bytes[half..].fill(0xff);
+        std::fs::write(&file, bytes).expect("damage the file");
+        assert!(MusicBrainzFacts::load(dir.path()).is_err());
+
+        assert_eq!(run(&server, dir.path(), &index, NOW + 2).await.0, 1, "the album is looked up again");
+        assert!(MusicBrainzFacts::load(dir.path()).is_ok());
         server.stop();
     }
 
@@ -639,7 +678,7 @@ mod tests {
         let index = index(&entries, &MusicBrainzFacts::default());
         assert_eq!(run(&server, dir.path(), &index, NOW).await, (0, 0, true));
         assert_eq!(server.count("/release-group"), 1);
-        assert_eq!(MusicBrainzFacts::load(dir.path()).album("Artist", "Album"), None);
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None);
         server.stop();
     }
 
@@ -661,13 +700,13 @@ mod tests {
         let bare = index(&entries, &MusicBrainzFacts::default());
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 1, false));
 
-        let filled = index(&entries, &MusicBrainzFacts::load(dir.path()));
+        let filled = index(&entries, &load_facts(dir.path()));
         let album = &filled.albums()[0];
         let Some(MusicCover::MusicBrainz(file)) = &album.cover else { panic!("cover: {:?}", album.cover) };
         let cover_file = file.to_string();
         std::fs::remove_file(dir.path().join(&cover_file)).expect("remove the cover file");
 
-        let facts = MusicBrainzFacts::load(dir.path());
+        let facts = load_facts(dir.path());
         let stored = facts.album("Artist", "Album").expect("the record stays");
         assert_eq!(stored.cover_file, None, "the missing file is no longer announced");
         assert_eq!(stored.year, Some(1994));
@@ -689,8 +728,7 @@ mod tests {
         let entries = [track("a/1.mp3", song("Artist", "Album"))];
         assert_eq!(run(&first, dir.path(), &index(&entries, &MusicBrainzFacts::default()), NOW).await, (1, 1, false));
         first.stop();
-        let file =
-            MusicBrainzFacts::load(dir.path()).album("Artist", "Album").and_then(|facts| facts.cover_file.clone());
+        let file = load_facts(dir.path()).album("Artist", "Album").and_then(|facts| facts.cover_file.clone());
         std::fs::remove_file(dir.path().join(file.expect("a stored cover"))).expect("remove the cover file");
 
         let second = start_mock(|path: &str, _: &str| {
@@ -702,7 +740,7 @@ mod tests {
         })
         .await;
         let looked_up = |now| {
-            let lookups = album_lookups(&index(&entries, &MusicBrainzFacts::load(dir.path())));
+            let lookups = album_lookups(&index(&entries, &load_facts(dir.path())));
             let (client, dir) = (client(&second.base), dir.path());
             async move { run_musicbrainz_lookups(&client, dir, &CONFIG, lookups, now, &|| false).await.looked_up }
         };
@@ -736,11 +774,7 @@ mod tests {
         let bare = index(&entries, &MusicBrainzFacts::default());
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 0, true));
         assert_eq!(server.count("/release-group/rg-1/front-500"), 1);
-        assert_eq!(
-            MusicBrainzFacts::load(dir.path()).album("Artist", "Album"),
-            None,
-            "no record marks the cover missing"
-        );
+        assert_eq!(load_facts(dir.path()).album("Artist", "Album"), None, "no record marks the cover missing");
         server.stop();
     }
 

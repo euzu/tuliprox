@@ -885,6 +885,7 @@
     "REVERSE_PROXY_CONFIG": {
       "ADMISSION_STRATEGIES": "Define lo que Tuliprox todavía puede intentar después de que la admisión normal del usuario ya se haya agotado.\n\nÚselo para controlar una gracia de transición corta durante el cambio, o para desalojar un stream de usuario existente, ya sea solo desde la misma IP o en toda la cuenta de usuario, en lugar de rechazar inmediatamente la nueva solicitud.\n\nLas estrategias se evalúan de arriba a abajo.\n\nLas estrategias de gracia solo funcionan cuando `grace_period_millis` es mayor que 0. Solo una estrategia de gracia puede estar activa a la vez.",
       "FAILOVER_REDIRECT_PATTERNS": "Patrones de expresión regular que determinan qué respuestas de error HTTP activan una rotación automática de conmutación por error.",
+      "TRUSTED_PROXIES": "Redes o direcciones de los proxies inversos delante de Tuliprox. Solo cuentan las cabeceras de reenvío de estos peers y nombran la dirección del cliente. Una dirección simple confía en ese único host. Sin este ajuste, las direcciones locales cuentan como proxies.",
       "RESOURCE_REWRITE_DISABLED": "Si está habilitado, se deshabilita la reescritura de URL para logotipos y EPG (también deshabilita la caché).",
       "REWRITE_SECRET": "Secreto persistente para URL de recursos estables entre reinicios. \nEjemplo:\n```\nreverse_proxy:\n  rewrite_secret: A1B2C3D4E5F60718293A4B5C6D7E8F90\n```",
       "STREAM_HISTORY": "Almacena la telemetría del ciclo de vida del stream en archivos binarios diarios. Esta es la fuente de datos en bruto para la depuración, el análisis de QoS y el futuro ajuste de la conmutación por error.",
@@ -1550,6 +1551,8 @@
     "CUSTOM": "Personalizado",
     "CUSTOM_ATTRIBUTES": "Atributos personalizados",
     "CUSTOM_HEADERS": "Cabeceras personalizadas",
+    "TRUSTED_PROXIES": "Proxies de confianza",
+    "ADD_TRUSTED_PROXY": "Añadir proxy",
     "CUSTOM_STREAM_RESPONSE_PATH": "Directorio de respuesta de stream personalizada",
     "CUSTOM_STREAM_RESPONSE_TIMEOUT_SECS": "Tiempo de espera de respuesta de stream personalizada (segs)",
     "CUSTOM_STREAM_RESPONSE_ENABLED": "Respuesta de stream personalizada habilitada",
