@@ -14,6 +14,9 @@ const RECORD_BUTTON_RIGHT_INSET: i64 = 24;
 /// never starts before the programme it records.
 const RECORD_BUTTON_LEFT_INSET: i64 = 4;
 
+/// Element id of the channel cell of a row. The channels stand in a column of their own, so the row points at it.
+pub(super) fn channel_cell_id(row: usize) -> String { format!("epg-channel-{row}") }
+
 #[derive(Properties)]
 pub(super) struct EpgRowProps {
     pub channel: Rc<EpgGridChannel>,
@@ -28,6 +31,12 @@ pub(super) struct EpgRowProps {
     pub on_record: Callback<(usize, usize)>,
     /// `(channel key, Some(programme index))`: the programme the user clicked.
     pub on_focus: Callback<(usize, Option<usize>)>,
+    /// Position of this row in the visible list, for the grid keyboard data.
+    pub row_index: usize,
+    /// Programme holding the roving tabindex 0 of this row, if any.
+    pub tabbable_programme: Option<usize>,
+    /// `(channel key, Some(programme index))`: the cell the focus follows.
+    pub on_cell_pressed: Callback<(usize, Option<usize>)>,
 }
 
 impl PartialEq for EpgRowProps {
@@ -41,6 +50,9 @@ impl PartialEq for EpgRowProps {
             && self.can_record == other.can_record
             && self.on_record == other.on_record
             && self.on_focus == other.on_focus
+            && self.row_index == other.row_index
+            && self.tabbable_programme == other.tabbable_programme
+            && self.on_cell_pressed == other.on_cell_pressed
     }
 }
 
@@ -78,12 +90,22 @@ pub(super) fn EpgRow(props: &EpgRowProps) -> Html {
                 html! {}
             };
             let on_focus = props.on_focus.clone();
+            let on_cell_pressed = props.on_cell_pressed.clone();
             let focus_key = channel.key;
+            let tabindex = if props.tabbable_programme == Some(idx) { 0 } else { -1 };
+            let accessible_name = format!("{}, {}", programme.title, programme.time_label);
+            let row_index = props.row_index;
             html! {
                 <>
                 <div class={classes!("tp__epg__program", is_active.then_some("tp__epg__program-active"))}
                      style={format!("left:{left}px;width:{width}px")} title={programme.title.to_string()}
-                     onclick={Callback::from(move |_: MouseEvent| on_focus.emit((focus_key, Some(idx))))}>
+                     tabindex={tabindex.to_string()} role="gridcell" aria-label={accessible_name}
+                     aria-rowindex={(row_index + 1).to_string()} aria-colindex={(idx + 2).to_string()}
+                     data-epg-row={row_index.to_string()} data-epg-prog={idx.to_string()}
+                     onclick={Callback::from(move |_: MouseEvent| {
+                         on_cell_pressed.emit((focus_key, Some(idx)));
+                         on_focus.emit((focus_key, Some(idx)));
+                     })}>
                     <div class="tp__epg__program-time">{ &*programme.time_label }</div>
                     <div class="tp__epg__program-title">{ &*programme.title }</div>
                 </div>
@@ -92,6 +114,7 @@ pub(super) fn EpgRow(props: &EpgRowProps) -> Html {
             }
         });
     html! {
-        <div class="tp__epg__channel-programs" style={props.row_style.clone()}>{ for programmes }</div>
+        <div class="tp__epg__channel-programs" style={props.row_style.clone()} role="row"
+             aria-rowindex={(props.row_index + 1).to_string()} aria-owns={channel_cell_id(props.row_index)}>{ for programmes }</div>
     }
 }

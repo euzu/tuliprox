@@ -1825,6 +1825,9 @@ series was opened from its details page, not from *Continue watching*.
 | `Page Up`, `Page Down`   | Previous or next channel of the list      |
 | `Esc`                    | Leave full screen, then go back           |
 
+In the programme guide the arrow keys move from programme to programme and from channel to channel, `Home` and `End` go
+to the first and last programme of a channel, and `Enter` or `Space` opens the selected one.
+
 ```yaml
 web_player:
   max_streams: 10

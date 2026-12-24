@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton},
-    hooks::{is_interactive_target, use_key_down},
+    hooks::use_key_down,
     i18n::{use_translation, YewI18n},
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
@@ -453,6 +453,7 @@ fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
             <TextButton
                 name="shortcuts-help"
                 icon="Help"
+                class="tp__web-player-stage__shortcuts"
                 title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
                 onclick={on_help}
             />
@@ -579,40 +580,34 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             let Some(video) = video_ref.cast::<Element>() else {
                 return;
             };
-            let guard = KeyGuard {
-                ctrl: event.ctrl_key(),
-                alt: event.alt_key(),
-                meta: event.meta_key(),
-                default_prevented: event.default_prevented(),
-                target_blocked: is_interactive_target(event),
-                is_live,
-                pip_enabled: pip,
-            };
+            let guard = KeyGuard::of(event, is_live, pip);
             let Some(action) = action_for_key(&event.key(), guard) else {
                 return;
             };
             // Claimed keys are kept from the native controls, so they never act twice.
+            if matches!(action, PlayerAction::ChannelUp | PlayerAction::ChannelDown) {
+                return;
+            }
+            event.prevent_default();
+            if event.repeat() && !action.repeats() {
+                return;
+            }
             match action {
                 PlayerAction::TogglePlay => {
-                    event.prevent_default();
                     media::toggle_play(&video);
                 }
                 PlayerAction::ToggleMute => {
-                    event.prevent_default();
                     media::toggle_mute(&video);
                 }
                 PlayerAction::SeekBy(delta) => {
-                    event.prevent_default();
                     media::seek_by(&video, f64::from(delta));
                 }
                 PlayerAction::ToggleFullscreen => {
-                    event.prevent_default();
                     if let Some(stage) = stage_ref.cast::<Element>() {
                         media::toggle_fullscreen(&stage);
                     }
                 }
                 PlayerAction::TogglePictureInPicture => {
-                    event.prevent_default();
                     media::toggle_picture_in_picture(&video);
                 }
                 PlayerAction::ChannelUp | PlayerAction::ChannelDown => {}

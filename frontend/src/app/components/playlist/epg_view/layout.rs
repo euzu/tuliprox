@@ -111,6 +111,26 @@ pub(super) struct ScrollState {
     pub client_width: f64,
 }
 
+/// Least scroll that shows the cell in `row` clear of the sticky header and channel column, as
+/// `(scroll_left, scroll_top)`. `span` holds the pixels of a programme from the start of the timeline;
+/// a wide one that shows a quarter of the view stays where it is. A channel cell never moves the time.
+pub(super) fn reveal_cell(s: &ScrollState, g: &Geometry, row: usize, span: Option<(f64, f64)>) -> (f64, f64) {
+    let row_top = row as f64 * g.row_height;
+    let lowest_top = row_top + g.header_height + g.row_height - s.client_height;
+    let top = s.scroll_top.max(lowest_top).min(row_top);
+    let Some((start, end)) = span else { return (s.scroll_left, top) };
+    let view = (s.client_width - g.channels_width).max(0.0);
+    let shown = end.min(s.scroll_left + view) - start.max(s.scroll_left);
+    let left = if shown >= (end - start).min(view / 4.0) {
+        s.scroll_left
+    } else if start < s.scroll_left {
+        start
+    } else {
+        (end - view).min(start)
+    };
+    (left.max(0.0), top)
+}
+
 pub(super) fn compute_viewport(s: &ScrollState, g: &Geometry) -> Viewport {
     let row_height = g.row_height.max(1.0);
     let content_top = (s.scroll_top - g.header_height).max(0.0);
@@ -129,12 +149,137 @@ pub(super) fn compute_viewport(s: &ScrollState, g: &Geometry) -> Viewport {
     Viewport { row_start, row_end, from_min: from_min.max(0), to_min }
 }
 
+/// One key that moves the focus inside the grid. Page keys stay with the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GridKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+impl GridKey {
+    pub(super) fn from_key_name(key: &str) -> Option<Self> {
+        Some(match key {
+            "ArrowLeft" => Self::Left,
+            "ArrowRight" => Self::Right,
+            "ArrowUp" => Self::Up,
+            "ArrowDown" => Self::Down,
+            "Home" => Self::Home,
+            "End" => Self::End,
+            _ => return None,
+        })
+    }
+}
+
+/// Focused cell: a programme by its index in the row, or the channel cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GridPos {
+    pub row: usize,
+    pub programme: Option<usize>,
+}
+
+/// Programme of `times` closest to `current`: the largest overlap wins, then the
+/// smallest gap, then a programme that starts near `current`.
+fn nearest_programme(times: &[(i64, i64)], current: (i64, i64)) -> usize {
+    let overlap = |prog: &(i64, i64)| (prog.1.min(current.1) - prog.0.max(current.0)).max(0);
+    let distance = |prog: &(i64, i64)| {
+        if prog.1 <= current.0 {
+            current.0 - prog.1
+        } else if prog.0 >= current.1 {
+            prog.0 - current.1
+        } else {
+            0
+        }
+    };
+    let mut best = 0;
+    for candidate in 1..times.len() {
+        let (cand, held) = (&times[candidate], &times[best]);
+        let better = overlap(cand) > overlap(held)
+            || (overlap(cand) == overlap(held)
+                && (distance(cand) < distance(held)
+                    || (distance(cand) == distance(held) && cand.0 >= current.0 && held.0 < current.0)));
+        if better {
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Where `key` moves the focus in a grid of `rows` rows. `times` gives the `(start, stop)` minutes of
+/// one row; only the rows the key touches are asked for. From
+/// the channel cell the focus enters the row at `from_min`, the first minute in view. Out-of-range positions clamp to the nearest cell.
+pub(super) fn move_focus(
+    rows: usize,
+    times: impl Fn(usize) -> Vec<(i64, i64)>,
+    pos: GridPos,
+    key: GridKey,
+    rtl: bool,
+    from_min: i64,
+) -> GridPos {
+    if rows == 0 {
+        return pos;
+    }
+    let row = pos.row.min(rows - 1);
+    let programmes = times(row);
+    let programme = pos.programme.filter(|&index| index < programmes.len());
+    let here = GridPos { row, programme };
+    let key = if rtl {
+        match key {
+            GridKey::Left => GridKey::Right,
+            GridKey::Right => GridKey::Left,
+            other => other,
+        }
+    } else {
+        key
+    };
+    match key {
+        GridKey::Right => match programme {
+            None if !programmes.is_empty() => {
+                let in_view = programmes.iter().position(|programme| programme.1 > from_min);
+                GridPos { row, programme: in_view.or(Some(programmes.len() - 1)) }
+            }
+            Some(index) if index + 1 < programmes.len() => GridPos { row, programme: Some(index + 1) },
+            _ => here,
+        },
+        GridKey::Left => match programme {
+            Some(0) => GridPos { row, programme: None },
+            Some(index) => GridPos { row, programme: Some(index - 1) },
+            None => here,
+        },
+        GridKey::Home => GridPos { row, programme: (!programmes.is_empty()).then_some(0) },
+        GridKey::End => GridPos { row, programme: programmes.len().checked_sub(1) },
+        GridKey::Up | GridKey::Down => {
+            let target = if key == GridKey::Up { row.saturating_sub(1) } else { (row + 1).min(rows - 1) };
+            if target == row {
+                return here;
+            }
+            match programme {
+                None => GridPos { row: target, programme: None },
+                Some(index) => {
+                    let target_programmes = times(target);
+                    if target_programmes.is_empty() {
+                        GridPos { row: target, programme: None }
+                    } else {
+                        GridPos {
+                            row: target,
+                            programme: Some(nearest_programme(&target_programmes, programmes[index])),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, shift_anchor,
-        wheel_zoom_factor, Geometry, ScrollState, TimelineZoom, Viewport, ZoomAnchor, MINUTE_QUANTUM,
-        MIN_PIXELS_PER_MIN, ROW_OVERSCAN,
+        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, reveal_cell,
+        shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor,
+        MINUTE_QUANTUM, MIN_PIXELS_PER_MIN, ROW_OVERSCAN,
     };
 
     #[test]
@@ -283,5 +428,118 @@ mod tests {
         // 1920 x 1080: 23 rows x 57 programmes = 1311
         let full_hd = ScrollState { client_height: 1080.0, client_width: 1920.0, ..mid };
         assert!(max_programmes(&compute_viewport(&full_hd, &min_zoom), 30) <= 1500);
+    }
+
+    #[test]
+    fn a_focused_cell_is_revealed_with_the_least_scroll() {
+        let grid = Geometry {
+            row_height: 50.0,
+            header_height: 40.0,
+            channels_width: 100.0,
+            pixels_per_min: 2.0,
+            total_rows: 100,
+        };
+        // 200 px of rows and 400 px of time in view.
+        let at = |scroll_left, scroll_top| ScrollState {
+            scroll_top,
+            scroll_left,
+            client_height: 240.0,
+            client_width: 500.0,
+        };
+        assert_eq!(reveal_cell(&at(300.0, 100.0), &grid, 3, None), (300.0, 100.0), "in view");
+        assert_eq!(reveal_cell(&at(300.0, 100.0), &grid, 1, None), (300.0, 50.0), "above, behind the header");
+        assert_eq!(reveal_cell(&at(300.0, 100.0), &grid, 6, None), (300.0, 150.0), "below");
+        let left = |scroll_left, span| reveal_cell(&at(scroll_left, 0.0), &grid, 0, Some(span)).0;
+        assert!((left(300.0, (320.0, 380.0)) - 300.0).abs() < 0.01, "in view");
+        assert!((left(300.0, (200.0, 260.0)) - 200.0).abs() < 0.01, "before the view");
+        assert!((left(300.0, (800.0, 860.0)) - 460.0).abs() < 0.01, "after the view, its end is shown");
+        assert!((left(300.0, (0.0, 450.0)) - 300.0).abs() < 0.01, "a running programme shows enough");
+        assert!((left(300.0, (690.0, 2000.0)) - 690.0).abs() < 0.01, "wider than the view, its start is shown");
+    }
+
+    fn pos(row: usize, programme: Option<usize>) -> GridPos { GridPos { row, programme } }
+
+    fn moved(rows: &[Vec<(i64, i64)>], pos: GridPos, key: GridKey, rtl: bool) -> GridPos {
+        move_focus(rows.len(), |row| rows[row].clone(), pos, key, rtl, 0)
+    }
+
+    #[test]
+    fn focus_moves_across_programmes_and_the_channel_cell() {
+        let rows = vec![vec![(0, 30), (30, 60), (90, 120)]];
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Right, false), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right, false), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left, false), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Left, false), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Left, false), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Home, false), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::End, false), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::End, false), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Right, false), pos(0, Some(2)));
+    }
+
+    #[test]
+    fn focus_enters_a_row_at_the_first_programme_in_view() {
+        let rows = [vec![(0, 30), (30, 60), (90, 120)]];
+        let enter = |from_min| {
+            move_focus(rows.len(), |row| rows[row].clone(), pos(0, None), GridKey::Right, false, from_min).programme
+        };
+        assert_eq!(enter(0), Some(0));
+        assert_eq!(enter(30), Some(1), "a programme that ends at the edge is out of view");
+        assert_eq!(enter(70), Some(2), "a gap leads to the next programme");
+        assert_eq!(enter(500), Some(2), "after the last programme the last one is taken");
+    }
+
+    #[test]
+    fn focus_stays_at_first_and_last_row() {
+        let rows = vec![vec![(0, 30)], vec![(0, 30)]];
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Up, false), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Up, false), pos(0, None));
+        assert_eq!(moved(&rows, pos(1, Some(0)), GridKey::Down, false), pos(1, Some(0)));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Down, false), pos(1, None));
+        assert_eq!(moved(&rows, pos(9, None), GridKey::Down, false), pos(1, None));
+    }
+
+    #[test]
+    fn focus_handles_rows_without_programmes() {
+        let rows = vec![vec![(0, 30), (30, 60)], vec![], vec![(10, 40)]];
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Down, false), pos(1, None));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Down, false), pos(2, None));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Right, false), pos(1, None));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Home, false), pos(1, None));
+        assert_eq!(moved(&rows, pos(2, None), GridKey::Right, false), pos(2, Some(0)));
+        assert_eq!(moved(&rows, pos(2, Some(0)), GridKey::Up, false), pos(1, None));
+        assert_eq!(moved(&[], pos(5, Some(2)), GridKey::Down, false), pos(5, Some(2)));
+    }
+
+    #[test]
+    fn focus_matches_programmes_with_differing_times_and_gaps() {
+        // Overlap wins: (150, 250) overlaps (100, 200) by 50, (0, 90) by none.
+        let rows = vec![vec![(100, 200)], vec![(0, 90), (150, 250)]];
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(1)));
+        // Largest overlap: 50 against 20.
+        let rows = vec![vec![(100, 200)], vec![(0, 150), (180, 300)]];
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(0)));
+        // Gap before: (0, 50) is 50 away, (200, 300) is 80 away.
+        let rows = vec![vec![(100, 120)], vec![(0, 50), (200, 300)]];
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(0)));
+        // Gap after: (130, 300) starts 10 past the end.
+        let rows = vec![vec![(100, 120)], vec![(0, 50), (130, 300)]];
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(1)));
+    }
+
+    #[test]
+    fn focus_swaps_left_and_right_in_rtl() {
+        let rows = vec![vec![(0, 30), (30, 60)]];
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Left, true), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right, true), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Right, true), pos(0, Some(0)));
+    }
+
+    #[test]
+    fn grid_key_names_map_only_navigation_keys() {
+        assert_eq!(GridKey::from_key_name("ArrowDown"), Some(GridKey::Down));
+        assert_eq!(GridKey::from_key_name("Home"), Some(GridKey::Home));
+        assert_eq!(GridKey::from_key_name("PageDown"), None);
+        assert_eq!(GridKey::from_key_name(" "), None);
     }
 }
