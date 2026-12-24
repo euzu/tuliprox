@@ -667,6 +667,11 @@ async fn setup_complete_inner(
             return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
         }
     }
+    if let Some(web_player) = req.app_config.config.web_player.as_ref() {
+        if let Err(err) = crate::model::WebPlayerConfig::from(web_player).prepare() {
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
+        }
+    }
     if let Err(err) = validate_library_paths_from_dto(&req.app_config.config) {
         return (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": err.to_string() }))).into_response();
     }

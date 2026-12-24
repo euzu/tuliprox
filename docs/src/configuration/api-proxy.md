@@ -794,6 +794,7 @@ api_proxy:
 | `event_stream`              | Bool     | `false` | When `true`, enables the personal JSON event WebSocket at `GET /api/v1/me/events` (stream, failover, and recording events; at most four sockets per user).                                                        |
 | `plugin_rpc`                | Bool     | `false` | When `true`, enables `POST /api/v1/me/plugins/{id}/rpc/{method}` for `audience: player` plugin methods (listed under `plugin_rpc` in `/api/v1/me/capabilities`); needs the Live cluster.                          |
 | `music`                     | Bool     | `false` | When `true`, the user may use the Subsonic/OpenSubsonic music API under `/rest` (see [Music API](./music-api.md)). Unset on the user inherits the plan value; off only when neither the user nor the plan sets it.|
+| `web_player`                | Bool     | `false` | When `true`, the user may use the web player page. Unset on the user inherits the plan value; off when neither the user nor the plan sets it.                                                                     |
 
 Permissions for API users (`api:<username>`) are computed dynamically from `player_features` on every request. Updating `player_features`
 in the configuration takes effect immediately upon hot reload without reissuing JWT tokens.

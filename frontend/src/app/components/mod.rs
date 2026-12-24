@@ -74,6 +74,7 @@ mod toastr;
 mod toggle_switch;
 pub mod tv_channels;
 mod userlist;
+mod web_player;
 mod websocket_status;
 
 mod cluster_flags_input;

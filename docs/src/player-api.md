@@ -208,6 +208,9 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `GET`    | `/api/v1/me/capabilities`                    | Feature discovery  |
 | `GET`    | `/api/v1/me/channels`                        | Channels           |
 | `GET`    | `/api/v1/me/epg`                             | EPG                |
+| `GET`    | `/api/v1/me/live/groups`                     | Web player live    |
+| `GET`    | `/api/v1/me/live/channels`                   | Web player live    |
+| `GET`    | `/api/v1/me/live/guide`                      | Web player live    |
 | `GET`    | `/api/v1/me/streams`                         | Own streams        |
 | `GET`    | `/api/v1/me/streams/joinable`                | Shared streams     |
 | `DELETE` | `/api/v1/me/streams/{uid}`                   | Own streams        |
@@ -483,7 +486,8 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
   "source_switch_protocols": ["ts", "hls"],
   "recording_enabled": true,
   "private_recordings": true,
-  "plugin_rpc": [{ "plugin": "matchday", "method": "get-player-events" }]
+  "plugin_rpc": [{ "plugin": "matchday", "method": "get-player-events" }],
+  "web_player": false
 }
 ```
 
@@ -512,6 +516,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `recording_enabled`         | bool                             | The DVR is enabled globally (`video.recording.enabled`)                                       |
 | `private_recordings`        | bool                             | Private recordings and private rules allowed (default `true`)                                 |
 | `plugin_rpc`                | array of `{plugin, method}`      | Callable player plugin functions; empty when `plugin_rpc` is off or Live is denied            |
+| `web_player`                | bool                             | Web player page access allowed (`player_features.web_player`, default `false`)                |
 
 Branch on the values rather than on assumptions:
 
@@ -923,6 +928,178 @@ window must be non-empty and at most 48 hours. `start`/`stop` are formatted with
 | `400`  | `window_exceeds_48_hours`                       | Window is longer than 48 hours                  |
 | `404`  | `channel_not_found`                             | Channel is absent, filtered, or no live cluster |
 | `500`  | `failed_reading_channel` / `failed_reading_epg` | Server-side read failure                        |
+
+#### Web player live groups
+
+Requires `player_features.web_player: true`; otherwise returns `403 {"error":"feature_disabled"}`. Returns visible live
+groups of the caller's target in playlist order with visible channel counts; groups with zero visible channels are omitted.
+Callers without live cluster access receive `200 []`.
+
+```bash
+curl -s "$BASE_URL/api/v1/me/live/groups" \
+    -H "Authorization: Bearer $TOKEN" | jq .
+```
+
+```json
+[
+  {
+    "name": "Sports",
+    "channel_count": 12
+  }
+]
+```
+
+#### Web player live channels
+
+Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order.
+Logo URLs are rewritten to `{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without
+exposing upstream URLs. `next_offset` is `null` at the end of the group.
+
+```bash
+curl -s -G "$BASE_URL/api/v1/me/live/channels" \
+    -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "group=Sports" \
+    --data-urlencode "offset=0" \
+    --data-urlencode "limit=100" | jq .
+```
+
+```json
+{
+  "items": [
+    {
+      "virtual_id": 1042,
+      "name": "Sports 1 HD",
+      "channel_no": 10,
+      "logo": "/api/v1/playlist/resource/...",
+      "group": "Sports",
+      "epg_channel_id": "sports1.example.com",
+      "has_catchup": true
+    }
+  ],
+  "next_offset": null
+}
+```
+
+| Parameter | Type    | Default | Notes                                       |
+|:----------|:--------|:--------|:--------------------------------------------|
+| `group`   | string  | none    | Required, non-blank exact group name        |
+| `offset`  | integer | `0`     | Zero-based item offset                      |
+| `limit`   | integer | `100`   | Positive integer, clamped to `1..500`       |
+
+#### Web player live guide
+
+Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order,
+each with programmes overlapping `[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a
+guide return an empty `programmes` list.
+
+```bash
+curl -s -G "$BASE_URL/api/v1/me/live/guide" \
+    -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "group=Sports" \
+    --data-urlencode "from=1763679600" \
+    --data-urlencode "to=1763730000" \
+    --data-urlencode "offset=0" \
+    --data-urlencode "limit=50" | jq .
+```
+
+```json
+{
+  "items": [
+    {
+      "virtual_id": 1042,
+      "name": "Sports 1 HD",
+      "channel_no": 10,
+      "logo": "/api/v1/playlist/resource/...",
+      "group": "Sports",
+      "epg_channel_id": "sports1.example.com",
+      "has_catchup": true,
+      "programmes": [
+        {
+          "start": "2026-11-20T21:00:00+01:00",
+          "start_ts": 1763679600,
+          "stop": "2026-11-20T22:00:00+01:00",
+          "stop_ts": 1763683200,
+          "title": "Morning Match"
+        }
+      ]
+    }
+  ],
+  "next_offset": null
+}
+```
+
+| Parameter | Type    | Default      | Notes                                                   |
+|:----------|:--------|:-------------|:--------------------------------------------------------|
+| `group`   | string  | none         | Required, non-blank exact group name                    |
+| `from`    | integer | `now - 2h`   | Window start in Unix timestamp seconds                  |
+| `to`      | integer | `from + 14h` | Window end in Unix seconds (`to > from`, max 48h span)  |
+| `offset`  | integer | `0`          | Zero-based item offset                                  |
+| `limit`   | integer | `50`         | Positive integer, clamped to `1..200`                   |
+
+Error responses on `/api/v1/me/live/*` return JSON `{"error":"<code>"}`: `403 feature_disabled`, `400 invalid_group`,
+`400 invalid_offset`, `400 invalid_limit`, `400 invalid_from`, `400 invalid_to`, `400 to_must_be_after_from`,
+`400 window_exceeds_48_hours`, `500 failed_reading_channels`, `500 failed_reading_epg`. Hidden groups and missing live
+cluster access answer `200` with empty results so hidden items cannot be inferred.
+
+#### Web player sessions
+
+The web player plays a title through a session. The server picks a way the browser can play,
+and the session takes one of the places of `web_player.max_streams` until it ends. These routes need
+`player_features.web_player: true`.
+
+##### `POST /api/v1/me/player/sessions`
+
+```json
+{
+  "virtual_id": 1234,
+  "client": {
+    "hls": true,
+    "containers": ["mp4", "webm"],
+    "video": ["h264", "hevc"],
+    "audio": ["aac", "ac3"]
+  },
+  "replaces": "id-of-the-session-before"
+}
+```
+
+`client` says what the browser can play, codecs carry their ffprobe names. `replaces` is optional: that session ends and
+the new one takes over its place. Send it when the user switches titles.
+
+```json
+{
+  "session_id": "5f0c...",
+  "mode": "hls",
+  "url": "/api/v1/player/stream/5f0c.../1234.m3u8",
+  "title": "Channel 1",
+  "is_live": true,
+  "heartbeat_secs": 20
+}
+```
+
+`mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
+token, because a video element cannot send one, so treat the session id like a password.
+
+| Status | `error`                                                              | Meaning                                         |
+|:-------|:---------------------------------------------------------------------|:------------------------------------------------|
+| `403`  | `feature_disabled`                                                   | The user may not use the web player             |
+| `404`  | `not_found`                                                          | Unknown title or hidden for this user           |
+| `422`  | `unsupported_container`, `unsupported_video` or `unsupported_audio`  | The browser cannot play the title               |
+| `502`  | `source_failed`                                                      | The source delivered no stream in time          |
+| `503`  | `places_taken`                                                       | All places are in use, `Retry-After` is set     |
+
+A live channel whose source delivers a plain transport stream is cut into HLS segments on the server. The picture is
+never converted. Sound that the browser cannot play becomes AAC with ffmpeg, up to `web_player.max_conversions` streams
+at a time. For such a channel the first request of the playlist waits until a segment is there, up to 25 seconds. When the channel
+cannot be played after all, the playlist request answers with the errors of this table.
+
+##### `POST /api/v1/me/player/sessions/{id}/heartbeat`
+
+Send it every `heartbeat_secs` while the title is open. A session without heartbeats ends on its own. `404` means that
+the session has ended.
+
+##### `DELETE /api/v1/me/player/sessions/{id}`
+
+Ends the session and its streams and gives the place back.
 
 ### 4.5 Bouquet and categories
 

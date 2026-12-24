@@ -1,0 +1,137 @@
+@use '../../size';
+
+.tp__web-live {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+
+  &__watching {
+    flex: 1 1 auto;
+  }
+
+  &__menu .tp__menu-item {
+    flex: 0 0 auto;
+    width: 100%;
+
+    label {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: inherit;
+    }
+
+    &.active {
+      background-color: var(--epg-program-active-background-color);
+      color: var(--epg-program-active-color);
+    }
+
+    &:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: -2px;
+    }
+  }
+
+  &__count,
+  &__number {
+    flex: 0 0 auto;
+    font-size: var(--font-size-sm);
+    opacity: 0.7;
+  }
+
+  &__number {
+    min-width: 2.5rem;
+    text-align: end;
+  }
+
+  // Rows outside the view cost no layout; groups can have thousands of channels.
+  &__channel {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto var(--segment-height);
+  }
+
+  &__logo {
+    flex: 0 0 3rem;
+    height: 1.8rem;
+
+    img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+
+  &__picture {
+    gap: var(--gap-default);
+    padding-inline-start: var(--padding-small);
+  }
+
+  &__title {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: baseline;
+    gap: var(--gap-default);
+
+    h2 {
+      margin: 0;
+    }
+
+    span {
+      color: var(--modest-text-color);
+    }
+  }
+}
+
+.tp__web-player-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 1 auto;
+  width: 100%;
+  min-height: 0;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: var(--border-radius);
+  background-color: var(--card-background-color);
+
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+}
+
+// On a phone the picture stays on top, below it the groups in one line and the channels as a list.
+@media (max-width: size.$mobile-breakpoint) {
+  .tp__web-live.tp__split-pane {
+    > .tp__split-pane__pane--other,
+    .tp__web-live__watching {
+      display: contents;
+    }
+
+    .tp__web-live__picture {
+      order: -1;
+      flex: 0 0 auto;
+      gap: var(--gap-small);
+      padding-inline-start: 0;
+    }
+
+    > .tp__web-live__menu {
+      flex: 0 0 auto;
+      flex-flow: row nowrap;
+      gap: var(--gap-small);
+      padding-block: var(--padding-small);
+
+      .tp__menu-item {
+        width: auto;
+      }
+    }
+
+    .tp__web-live__watching > .tp__web-live__menu {
+      flex: 1 1 0;
+    }
+  }
+}

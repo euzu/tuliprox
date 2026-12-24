@@ -69,7 +69,7 @@ fn encode_path_segment(value: &str) -> String {
 }
 
 /// Percent-encodes one query value.
-fn encode_query_value(value: &str) -> String {
+pub(super) fn encode_query_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {

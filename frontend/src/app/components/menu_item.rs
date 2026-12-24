@@ -10,6 +10,12 @@ pub struct MenuItemProps {
     pub icon: String,
     #[prop_or_default]
     pub class: String,
+    /// Shown before the label.
+    #[prop_or_default]
+    pub leading: Html,
+    /// Shown at the end of the item, for example a count.
+    #[prop_or_default]
+    pub trailing: Html,
     #[prop_or_default]
     pub onclick: Callback<(String, MouseEvent)>,
 }
@@ -38,7 +44,9 @@ pub fn MenuItem(props: &MenuItemProps) -> Html {
             {html_if!(!props.icon.is_empty(),
                 {<AppIcon name={props.icon.clone()}></AppIcon> }
             )}
+            { props.leading.clone() }
             <label>{props.label.clone()}</label>
+            { props.trailing.clone() }
         </button>
     }
 }

@@ -309,7 +309,9 @@ pub fn v1_api_register(
     }
 
     let config = app_state.app_config.config.load();
-    let mut base_router = axum::routing::Router::new().merge(me_player_api_register(web_ui_path));
+    let mut base_router = axum::routing::Router::new()
+        .merge(me_player_api_register(web_ui_path))
+        .merge(super::me_playback_api::player_stream_api_register(web_ui_path));
 
     if config.web_ui.as_ref().is_none_or(|c| c.user_ui_enabled) {
         base_router = base_router.merge(user_api_register(app_state, web_ui_path));

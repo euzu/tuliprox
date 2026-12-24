@@ -139,6 +139,7 @@ instead of your mount point.
 | `hdhomerun`       | Virtual DVB-C/T network tuner emulation.                                          | [See section](#9-hdhomerun-emulation-hdhomerun)      |
 | `library`         | Local Media Library integration.                                                  | [See Local Library](./local-library.md)              |
 | `subsonic`        | Subsonic/OpenSubsonic music API over the local library.                           | [See Music API](./music-api.md)                      |
+| `web_player`      | Web player concurrent stream and ffmpeg conversion limits.                        | [See section](#12-web-player-web_player)             |
 | `reverse_proxy`   | Streaming buffers, rate limits, caching.                                          | [See Reverse Proxy](./reverse-proxy.md)              |
 | `metadata_update` | TMDB matching, FFprobe processing, Job Queues.                                    | [See Metadata Update](./metadata-update.md)          |
 | `failover_groups` | Matching, source selection and failover of failover groups.                       | [See Failover Groups](./failover-groups-settings.md) |
@@ -1795,6 +1796,24 @@ subsonic:
 | `scrobbling.lastfm.enabled`       | Bool   | `false`                                | Forward scrobble submissions to Last.fm.                                                                                                  |
 | `scrobbling.lastfm.api_key`       | String | unset                                  | Last.fm API key of this deployment. Reference it from the environment (`${env:...}`) instead of writing it into the file.                 |
 | `scrobbling.lastfm.api_secret`    | String | unset                                  | Last.fm API secret of this deployment. Reference it from the environment (`${env:...}`) instead of writing it into the file.              |
+
+---
+
+## 12. Web Player (`web_player`)
+
+Configures concurrency limits for the web player page. When the section is omitted, the defaults apply. Users also need
+`player_features.web_player: true` (see [api-proxy](./api-proxy.md)).
+
+```yaml
+web_player:
+  max_streams: 10
+  max_conversions: 2
+```
+
+| Parameter         | Type | Default | Technical Impact                                                                          |
+|:------------------|:-----|:--------|:------------------------------------------------------------------------------------------|
+| `max_streams`     | Int  | `10`    | Maximum concurrent web player streams in total. Must be at least 1 (`0` is rejected).     |
+| `max_conversions` | Int  | `2`     | Maximum concurrent web player streams using ffmpeg conversion. `0` disables conversion.   |
 
 ---
 

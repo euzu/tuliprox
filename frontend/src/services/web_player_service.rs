@@ -1,0 +1,68 @@
+use crate::{
+    error::Error,
+    services::{get_base_href, request_delete_raw, request_post_raw, request_post_with_error_body, WriteFailure},
+};
+use shared::{
+    model::{WebPlayerErrorDto, WebPlayerSessionDto, WebPlayerStartDto},
+    utils::concat_path_leading_slash,
+};
+
+/// Starts, keeps and ends the playback sessions of the web player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebPlayerService {
+    sessions_path: String,
+    /// The HLS library, delivered with the web UI and loaded with the first title that needs it.
+    library_path: String,
+}
+
+impl Default for WebPlayerService {
+    fn default() -> Self { Self::new() }
+}
+
+impl WebPlayerService {
+    pub fn new() -> Self { Self::with_base(&get_base_href()) }
+
+    fn with_base(base_href: &str) -> Self {
+        Self {
+            sessions_path: concat_path_leading_slash(base_href, "api/v1/me/player/sessions"),
+            library_path: concat_path_leading_slash(base_href, "assets/vendor/hls.min.js"),
+        }
+    }
+
+    pub fn library_path(&self) -> &str { &self.library_path }
+
+    /// Path of one session, for a stop that is sent while the page closes.
+    pub fn session_path(&self, session_id: &str) -> String { format!("{}/{session_id}", self.sessions_path) }
+
+    fn heartbeat_path(&self, session_id: &str) -> String { format!("{}/heartbeat", self.session_path(session_id)) }
+
+    pub async fn start(
+        &self,
+        start: &WebPlayerStartDto,
+    ) -> Result<Option<WebPlayerSessionDto>, WriteFailure<WebPlayerErrorDto>> {
+        request_post_with_error_body(&self.sessions_path, start).await
+    }
+
+    /// `false` when the server no longer knows the session.
+    pub async fn heartbeat(&self, session_id: &str) -> Result<bool, Error> {
+        request_post_raw(&self.heartbeat_path(session_id), ()).await.map(|response| response.status != 404)
+    }
+
+    pub async fn stop(&self, session_id: &str) -> Result<(), Error> {
+        request_delete_raw(&self.session_path(session_id)).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_paths_keep_the_web_ui_prefix() {
+        let service = WebPlayerService::with_base("/tp");
+        assert_eq!(service.sessions_path, "/tp/api/v1/me/player/sessions");
+        assert_eq!(service.heartbeat_path("a1"), "/tp/api/v1/me/player/sessions/a1/heartbeat");
+        assert_eq!(service.library_path(), "/tp/assets/vendor/hls.min.js");
+        assert_eq!(WebPlayerService::with_base("").session_path("a1"), "/api/v1/me/player/sessions/a1");
+    }
+}

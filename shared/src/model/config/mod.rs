@@ -50,6 +50,7 @@ mod tmdb_curation;
 mod trakt;
 mod watch;
 mod web_auth;
+mod web_player;
 mod web_ui;
 
 mod disk_alert;
@@ -119,4 +120,5 @@ pub use tmdb_curation::*;
 pub use trakt::*;
 pub use watch::*;
 pub use web_auth::*;
+pub use web_player::*;
 pub use web_ui::*;

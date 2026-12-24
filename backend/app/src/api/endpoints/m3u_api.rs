@@ -1261,7 +1261,7 @@ fn archive_member_item(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn m3u_api_stream(
+pub(in crate::api) async fn m3u_api_stream(
     user: Arc<ProxyUserCredentials>,
     target: Arc<ConfigTarget>,
     fingerprint: &Fingerprint,

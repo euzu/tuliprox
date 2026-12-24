@@ -10,6 +10,7 @@
 //! layers parse live ones. Nothing here may name `api`, `AppState` or a
 //! repository.
 
+pub mod codecs;
 pub mod packet;
 pub mod splice;
 pub mod transport_stream_buffer;

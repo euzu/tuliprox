@@ -51,6 +51,9 @@ pub struct PlayerCapabilitiesDto {
     /// user's target has a visible music catalog.
     #[serde(default)]
     pub music: bool,
+    /// Whether the user may access the web player page.
+    #[serde(default)]
+    pub web_player: bool,
 }
 
 #[cfg(test)]
@@ -87,6 +90,7 @@ mod tests {
                 method: "get-player-events".to_string(),
             }],
             music: true,
+            web_player: true,
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"stream_split\":true"));
@@ -98,6 +102,7 @@ mod tests {
         assert!(json.contains("\"sync_path\":\"/api/v1/me/sync\""));
         assert!(json.contains("\"private_recordings\":false"));
         assert!(json.contains("\"music\":true"));
+        assert!(json.contains("\"web_player\":true"));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
 
@@ -135,6 +140,7 @@ mod tests {
         assert_eq!(dto.sync_path, None);
         assert!(dto.private_recordings, "missing private_recordings defaults to true");
         assert!(!dto.music, "missing music defaults to false");
+        assert!(!dto.web_player, "missing web_player defaults to false");
     }
 
     #[test]

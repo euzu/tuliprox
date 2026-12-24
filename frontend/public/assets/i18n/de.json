@@ -835,7 +835,8 @@
       "PLAYER_SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_PRIVATE_RECORDINGS": "Erlaubt dem Player, private Aufnahmen und private wiederkehrende Regeln anzulegen (Standard: aktiviert). Bei `false` und Aufnahmestufe `shared` können nur geteilte Aufnahmen erstellt werden; bestehende private Aufnahmen bleiben lesbar, abbrechbar und löschbar.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "SUBSONIC_PASSWORD": "Optionales separates Passwort nur für die Musik-API. Wenn gesetzt, akzeptiert die Musik-API für diesen Benutzer nur dieses Passwort; das normale Passwort schlägt dort dann fehl. Es gewährt niemals IPTV-Zugriff. Wenn leer, funktioniert das normale Passwort für Musik.",
-      "PLAYER_MUSIC": "Erlaubt diesem Benutzer die Anmeldung bei der Musik-API. Nicht gesetzt erbt den Planwert."
+      "PLAYER_MUSIC": "Erlaubt diesem Benutzer die Anmeldung bei der Musik-API. Nicht gesetzt erbt den Planwert.",
+      "PLAYER_WEB_PLAYER": "Erlaubt diesem Benutzer die Nutzung der Web-Player-Seite. Nicht gesetzt erbt den Planwert."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -859,7 +860,8 @@
       "PLUGIN_RPC": "Erlaubt dem Player, Plugin-Funktionen aufzurufen, die Playern dieses Plans angeboten werden.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "PRIVATE_RECORDINGS": "Erlaubt dem Player, private Aufnahmen und private wiederkehrende Regeln anzulegen (Standard: aktiviert). Bei `false` und Aufnahmestufe `shared` können nur geteilte Aufnahmen erstellt werden; bestehende private Aufnahmen bleiben lesbar, abbrechbar und löschbar.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
-      "MUSIC": "Erlaubt Planmitgliedern die Anmeldung bei der Musik-API."
+      "MUSIC": "Erlaubt Planmitgliedern die Anmeldung bei der Musik-API.",
+      "WEB_PLAYER": "Erlaubt Planmitgliedern die Nutzung der Web-Player-Seite."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1321,6 +1323,10 @@
       "IGNORED_ARTICLES": "Leerzeichengetrennte Artikel, die vor dem Sortiernamen entfernt werden, wenn der Indexbuchstabe berechnet wird, zum Beispiel `The`. Leer lassen, um das Entfernen zu deaktivieren.",
       "TRANSCODING": "Transkodiert Streams mit ffmpeg, wenn ein Client ein anderes Format oder eine niedrigere Bitrate anfordert. Aus bedeutet, dass jeder Stream die gespeicherte Datei unverändert ausliefert.",
       "MAX_TRANSCODES": "Wie viele ffmpeg-Transkodierungen gleichzeitig laufen dürfen. Muss mindestens 1 sein."
+    },
+    "WEB_PLAYER_CONFIG": {
+      "MAX_STREAMS": "Wie viele Web-Player-Streams insgesamt gleichzeitig laufen dürfen. Muss mindestens 1 sein.",
+      "MAX_CONVERSIONS": "Wie viele laufende Web-Player-Streams gleichzeitig ffmpeg zur Konvertierung nutzen dürfen. 0 deaktiviert die Konvertierung."
     },
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Leitet Wiedergaben mit dem eigenen Token jedes Benutzers an ListenBrainz weiter.",
@@ -1823,6 +1829,7 @@
     "LIST": "List",
     "LIVE": "Live",
     "LIVE_SHORT": "L",
+    "LIVE_TV": "Live-TV",
     "LIVE_STREAMS": "Live streams",
     "LIVE_STREAM_USE_PREFIX": "Use prefix",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Without ext.",
@@ -1920,6 +1927,7 @@
     "MOVIE_CATEGORY": "Movie Category",
     "MUSIC_CATEGORY": "Musikkategorie",
     "MUSIC": "Musik",
+    "WEB_PLAYER": "Web-Player",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permission Denied",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Authentication Failed",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentication Succeeded",
@@ -3235,6 +3243,9 @@
     "IGNORED_ARTICLES": "Ignorierte Artikel",
     "TRANSCODING": "Transkodierung",
     "MAX_TRANSCODES": "Max. Transkodierungen",
+    "WEB_PLAYER_CONFIG": "Web-Player",
+    "MAX_STREAMS": "Max. Streams",
+    "MAX_CONVERSIONS": "Max. Konvertierungen",
     "LISTENBRAINZ": "ListenBrainz",
     "LISTENBRAINZ_API_URL": "ListenBrainz-API-URL",
     "LISTENBRAINZ_TOKEN": "ListenBrainz-Token",
@@ -3576,6 +3587,18 @@
     "TV_CHANNEL_SCHEDULE_START": "Startzeit"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "NO_CHANNELS": "Für dich sind keine Sender verfügbar.",
+      "CHOOSE_CHANNEL": "Wähle einen Sender.",
+      "FEATURE_DISABLED": "Dein Konto darf den Web-Player nicht nutzen.",
+      "NOT_FOUND": "Dieser Titel ist nicht verfügbar.",
+      "PLACES_TAKEN": "Alle Plätze des Web-Players sind belegt. Versuche es gleich noch einmal.",
+      "UNSUPPORTED_CONTAINER": "Browser können das Format dieses Titels nicht abspielen.",
+      "UNSUPPORTED_VIDEO": "Dein Browser kann das Videoformat dieses Titels nicht abspielen.",
+      "UNSUPPORTED_AUDIO": "Dein Browser kann das Tonformat dieses Titels nicht abspielen.",
+      "SERVER": "Der Server hat nicht geantwortet. Versuche es noch einmal.",
+      "PLAYBACK": "Die Wiedergabe wurde beendet. Vielleicht ist die Quelle offline."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",
     "CONFIG_CHANGED": "Configuration on server changed.",

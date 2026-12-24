@@ -96,6 +96,7 @@ mod uuidtype;
 pub mod view_type;
 mod watch_health;
 mod watch_progress;
+mod web_player;
 pub mod web_socket;
 mod xtream;
 pub mod xtream_const;
@@ -116,7 +117,7 @@ pub use self::{
     stream_probe_failure::*, stream_properties::*, strm_export_style::*, system_info::*, target_analytics::*,
     target_bouquet::*, target_type::*, transfer::*, tv_channels::*, ui_playlist_item::*, user_command::*,
     user_failover::*, user_id::*, user_lifecycle::*, user_stream::*, uuidtype::*, watch_health::*, watch_progress::*,
-    web_socket::*, xtream::*,
+    web_player::*, web_socket::*, xtream::*,
 };
 pub use ids::*;
 pub use prepare::*;

@@ -317,7 +317,7 @@ async fn lookup_catchup_parent_virtual_id(
     .ok()?
 }
 
-async fn xtream_player_api_stream(
+pub(in crate::api) async fn xtream_player_api_stream(
     fingerprint: &Fingerprint,
     req_headers: &HeaderMap,
     app_state: &Arc<AppState>,

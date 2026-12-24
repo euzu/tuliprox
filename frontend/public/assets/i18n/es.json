@@ -834,7 +834,8 @@
       "PLAYER_SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización cifrados de extremo a extremo.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "SUBSONIC_PASSWORD": "Contraseña separada opcional solo para la API de música. Cuando está establecida, la API de música solo acepta esta contraseña para este usuario; la contraseña normal fallará allí. Nunca concede acceso a IPTV. Cuando está vacía, la contraseña normal funciona para música.",
-      "PLAYER_MUSIC": "Permite que este usuario inicie sesión en la API de música. Sin establecer hereda el valor del plan."
+      "PLAYER_MUSIC": "Permite que este usuario inicie sesión en la API de música. Sin establecer hereda el valor del plan.",
+      "PLAYER_WEB_PLAYER": "Permite que este usuario use la página del reproductor web. Sin establecer hereda el valor del plan."
     },
     "USER_PLAN": {
       "NAME": "Nombre de plan único. Los usuarios lo referencian mediante su campo Plan para heredar esta configuración.",
@@ -858,7 +859,8 @@
       "PLUGIN_RPC": "Permite al reproductor llamar a funciones de plugins ofrecidas a los reproductores de este plan.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización cifrados de extremo a extremo.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
-      "MUSIC": "Permite que los miembros del plan inicien sesión en la API de música."
+      "MUSIC": "Permite que los miembros del plan inicien sesión en la API de música.",
+      "WEB_PLAYER": "Permite que los miembros del plan usen la página del reproductor web."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Define el número inicial de conexiones disponibles antes de que se aplique la limitación (p. ej. 10).",
@@ -1313,6 +1315,10 @@
       "IGNORED_ARTICLES": "Artículos separados por espacios que se quitan del principio del nombre de ordenación al calcular la letra del índice, por ejemplo `The`. Déjalo vacío para desactivar la eliminación.",
       "TRANSCODING": "Transcodifica flujos con ffmpeg cuando un cliente pide otro formato o una velocidad de bits menor. Desactivado significa que cada flujo sirve el archivo almacenado tal cual.",
       "MAX_TRANSCODES": "Cuántas transcodificaciones de ffmpeg pueden ejecutarse a la vez. Debe ser al menos 1."
+    },
+    "WEB_PLAYER_CONFIG": {
+      "MAX_STREAMS": "Cuántas transmisiones del reproductor web pueden ejecutarse a la vez en total. Debe ser al menos 1.",
+      "MAX_CONVERSIONS": "Cuántas transmisiones activas del reproductor web pueden usar conversión con ffmpeg a la vez. 0 desactiva la conversión."
     },
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Reenvía las reproducciones a ListenBrainz con el token propio de cada usuario.",
@@ -1817,6 +1823,7 @@
     "LIST": "Lista",
     "LIVE": "En directo",
     "LIVE_SHORT": "D",
+    "LIVE_TV": "TV en directo",
     "LIVE_STREAMS": "Streams en directo",
     "LIVE_STREAM_USE_PREFIX": "Usar prefijo",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Sin extensión",
@@ -1914,6 +1921,7 @@
     "MOVIE_CATEGORY": "Categoría de películas",
     "MUSIC_CATEGORY": "Categoría de música",
     "MUSIC": "Música",
+    "WEB_PLAYER": "Reproductor web",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permiso denegado",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Autenticación fallida",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Autenticación correcta",
@@ -3227,6 +3235,9 @@
     "IGNORED_ARTICLES": "Artículos ignorados",
     "TRANSCODING": "Transcodificación",
     "MAX_TRANSCODES": "Transcodificaciones máx.",
+    "WEB_PLAYER_CONFIG": "Reproductor web",
+    "MAX_STREAMS": "Transmisiones máx.",
+    "MAX_CONVERSIONS": "Conversiones máx.",
     "LISTENBRAINZ": "ListenBrainz",
     "LISTENBRAINZ_API_URL": "URL de la API de ListenBrainz",
     "LISTENBRAINZ_TOKEN": "Token de ListenBrainz",
@@ -3568,6 +3579,18 @@
     "TV_CHANNEL_SCHEDULE_START": "Hora de inicio"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "NO_CHANNELS": "No hay canales disponibles para ti.",
+      "CHOOSE_CHANNEL": "Elige un canal.",
+      "FEATURE_DISABLED": "Tu cuenta no puede usar el reproductor web.",
+      "NOT_FOUND": "Este título no está disponible.",
+      "PLACES_TAKEN": "Todas las plazas del reproductor web están ocupadas. Inténtalo de nuevo en un momento.",
+      "UNSUPPORTED_CONTAINER": "Los navegadores no pueden reproducir el formato de este título.",
+      "UNSUPPORTED_VIDEO": "Tu navegador no puede reproducir el formato de vídeo de este título.",
+      "UNSUPPORTED_AUDIO": "Tu navegador no puede reproducir el formato de audio de este título.",
+      "SERVER": "El servidor no respondió. Inténtalo de nuevo.",
+      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
     "COPIED_TO_CLIPBOARD": "Copiado al portapapeles.",
     "CONFIG_CHANGED": "La configuración en el servidor ha cambiado.",

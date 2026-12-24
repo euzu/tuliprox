@@ -842,7 +842,8 @@
       "PLAYER_SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "SUBSONIC_PASSWORD": "Optional separate password for the music API only. When set, the music API accepts only this password for this user; the normal password then fails there. It never grants IPTV access. When empty, the normal password works for music.",
-      "PLAYER_MUSIC": "Lets this user sign in to the music API. Unset inherits the plan value."
+      "PLAYER_MUSIC": "Lets this user sign in to the music API. Unset inherits the plan value.",
+      "PLAYER_WEB_PLAYER": "Lets this user use the web player page. Unset inherits the plan value."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -866,7 +867,8 @@
       "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting.",
       "SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
       "PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nUsers of this plan without an own value inherit this setting.",
-      "MUSIC": "Lets plan members sign in to the music API."
+      "MUSIC": "Lets plan members sign in to the music API.",
+      "WEB_PLAYER": "Lets plan members use the web player page."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1321,6 +1323,10 @@
       "IGNORED_ARTICLES": "Space-separated articles stripped from the front of sort names when the index letter is computed, for example `The`. Leave empty to disable stripping.",
       "TRANSCODING": "Transcodes streams with ffmpeg when a client asks for another format or a lower bit rate. Off means every stream serves the stored file as is.",
       "MAX_TRANSCODES": "How many ffmpeg transcodes may run at the same time. Must be at least 1."
+    },
+    "WEB_PLAYER_CONFIG": {
+      "MAX_STREAMS": "How many web player streams may run at the same time in total. Must be at least 1.",
+      "MAX_CONVERSIONS": "How many running web player streams may use ffmpeg conversion at the same time. 0 disables conversion."
     },
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Forwards plays to ListenBrainz with each user's own token.",
@@ -1828,6 +1834,7 @@
     "LIST": "List",
     "LIVE": "Live",
     "LIVE_SHORT": "L",
+    "LIVE_TV": "Live TV",
     "LIVE_STREAMS": "Live streams",
     "LIVE_STREAM_USE_PREFIX": "Use prefix",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Without ext.",
@@ -1925,6 +1932,7 @@
     "MOVIE_CATEGORY": "Movie Category",
     "MUSIC_CATEGORY": "Music Category",
     "MUSIC": "Music",
+    "WEB_PLAYER": "Web player",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permission Denied",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Authentication Failed",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentication Succeeded",
@@ -3235,6 +3243,9 @@
     "IGNORED_ARTICLES": "Ignored articles",
     "TRANSCODING": "Transcoding",
     "MAX_TRANSCODES": "Max. transcodes",
+    "WEB_PLAYER_CONFIG": "Web player",
+    "MAX_STREAMS": "Max. streams",
+    "MAX_CONVERSIONS": "Max. conversions",
     "LISTENBRAINZ": "ListenBrainz",
     "LISTENBRAINZ_API_URL": "ListenBrainz API URL",
     "LISTENBRAINZ_TOKEN": "ListenBrainz token",
@@ -3576,6 +3587,18 @@
     "TV_CHANNEL_SCHEDULE_START": "Start time"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "NO_CHANNELS": "No channels are available to you.",
+      "CHOOSE_CHANNEL": "Choose a channel.",
+      "FEATURE_DISABLED": "Your account cannot use the web player.",
+      "NOT_FOUND": "This title is not available.",
+      "PLACES_TAKEN": "All places of the web player are taken. Try again in a moment.",
+      "UNSUPPORTED_CONTAINER": "Browsers cannot play the format of this title.",
+      "UNSUPPORTED_VIDEO": "Your browser cannot play the video format of this title.",
+      "UNSUPPORTED_AUDIO": "Your browser cannot play the audio format of this title.",
+      "SERVER": "The server did not answer. Try again.",
+      "PLAYBACK": "Playback stopped. The source may be offline."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",
     "CONFIG_CHANGED": "Configuration on server changed.",

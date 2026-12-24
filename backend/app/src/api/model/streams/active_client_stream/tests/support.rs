@@ -134,6 +134,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
         music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
         music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        player_sessions: Arc::default(),
         radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
         tv: Arc::new(crate::api::model::TvRegistry::new(4)),
         subsonic_users: crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None),

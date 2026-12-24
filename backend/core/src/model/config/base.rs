@@ -3,7 +3,7 @@ use crate::{
         macros, ConfigApi, ConfigInput, HdHomeRunConfig, HdHomeRunFlags, IpCheckConfig, LibraryConfig, LogConfig,
         McpConfig, MessagingConfig, MetadataUpdateConfig, NamedProxyConfig, PluginsConfig, ProxyAssignments,
         ProxyConfig, ProxySelection, RecordingConfig, ReverseProxyConfig, ReverseProxyDisabledHeaderConfig,
-        ScheduleConfig, SourcesConfig, SubsonicConfig, VideoConfig, WebUiConfig,
+        ScheduleConfig, SourcesConfig, SubsonicConfig, VideoConfig, WebPlayerConfig, WebUiConfig,
     },
     utils,
     utils::get_default_path_for_home,
@@ -127,6 +127,7 @@ pub struct Config {
     /// limit, and the queue itself converts it into its settings.
     pub jobs: shared::model::JobsConfigDto,
     pub subsonic: Option<SubsonicConfig>,
+    pub web_player: Option<WebPlayerConfig>,
 }
 
 /// Resolve a configured recording directory the way `Config::prepare` does:
@@ -222,6 +223,9 @@ impl Config {
     pub fn prepare(&mut self, config_path: &str, home_path: &str) -> Result<(), TuliproxError> {
         if let Some(subsonic) = self.subsonic.as_ref() {
             subsonic.prepare()?;
+        }
+        if let Some(web_player) = self.web_player.as_ref() {
+            web_player.prepare()?;
         }
         self.prepare_directories(home_path);
         if let Some(ref mut webui) = &mut self.web_ui {
@@ -497,6 +501,7 @@ impl From<&ConfigDto> for Config {
             plugins: dto.plugins.as_ref().map(Into::into),
             jobs: dto.jobs.clone().unwrap_or_default(),
             subsonic: dto.subsonic.as_ref().map(Into::into),
+            web_player: dto.web_player.as_ref().map(Into::into),
         }
     }
 }

@@ -493,6 +493,268 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
 
+  /api/v1/me/player/sessions:
+    post:
+      tags:
+        - Player API
+      operationId: startWebPlayerSession
+      summary: Start a title in the web player
+      description: |
+        Picks a way the browser can play and takes one of the places of `web_player.max_streams`.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebPlayerStartDto'
+      responses:
+        '200':
+          description: The started session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerSessionDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '404':
+          description: Unknown or hidden title.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '422':
+          description: The browser cannot play the title.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '502':
+          description: The source delivered no stream in time.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '503':
+          description: All places are in use; `Retry-After` is set.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+
+  /api/v1/me/player/sessions/{id}:
+    delete:
+      tags:
+        - Player API
+      operationId: stopWebPlayerSession
+      summary: End a web player session
+      description: |
+        Ends the session and its streams. Also succeeds when the session has already ended.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The session is over.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /api/v1/me/player/sessions/{id}/heartbeat:
+    post:
+      tags:
+        - Player API
+      operationId: keepWebPlayerSession
+      summary: Keep a web player session
+      description: |
+        Reports that the title is still open. Send it every `heartbeat_secs`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The session goes on.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          description: The session has ended.
+
+  /api/v1/me/live/groups:
+    get:
+      tags:
+        - Player API
+      operationId: getMeLiveGroups
+      summary: List visible live TV groups for web player
+      description: |
+        Lists live TV groups of the caller's target in playlist order with the number of visible channels per group.
+        Groups with zero visible channels are omitted. Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Visible live groups in playlist order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserLiveGroupDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
+  /api/v1/me/live/channels:
+    get:
+      tags:
+        - Player API
+      operationId: getMeLiveChannels
+      summary: List paged live TV channels of a group for web player
+      description: |
+        Lists visible live TV channels of the requested group in playlist order with rewritten public resource logos.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group
+          in: query
+          required: true
+          description: Exact non-blank group name.
+          schema:
+            type: string
+          example: Sports
+        - name: offset
+          in: query
+          required: false
+          description: Zero-based channel offset (default 0).
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of channels per page (default 100, clamped to 1..500).
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 500
+      responses:
+        '200':
+          description: Paged visible live channels.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveChannelPageDto'
+        '400':
+          description: Invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
+  /api/v1/me/live/guide:
+    get:
+      tags:
+        - Player API
+      operationId: getMeLiveGuide
+      summary: List paged live TV channels of a group with EPG programmes
+      description: |
+        Lists the same visible live TV channels of the requested group in playlist order, each with overlapping EPG
+        programmes formatted with the caller's `epg_timeshift`. Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group
+          in: query
+          required: true
+          description: Exact non-blank group name.
+          schema:
+            type: string
+          example: Sports
+        - name: from
+          in: query
+          required: false
+          description: Window start in Unix timestamp seconds (defaults to now - 2 hours).
+          schema:
+            type: integer
+            format: int64
+        - name: to
+          in: query
+          required: false
+          description: Window end in Unix timestamp seconds (defaults to from + 14 hours; max 48 hours after from).
+          schema:
+            type: integer
+            format: int64
+        - name: offset
+          in: query
+          required: false
+          description: Zero-based channel offset (default 0).
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of channels per page (default 50, clamped to 1..200).
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 200
+      responses:
+        '200':
+          description: Paged visible live channels with programmes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveGuidePageDto'
+        '400':
+          description: Invalid query parameter or window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserLiveErrorDto'
+
   /api/v1/me/streams:
     get:
       tags:
@@ -3637,6 +3899,10 @@ components:
               method:
                 type: string
                 example: get-player-events
+        web_player:
+          type: boolean
+          description: Whether web player page access is allowed (`player_features.web_player`, default `false`).
+          example: false
 
     SplitStreamResponse:
       type: object
@@ -3950,6 +4216,237 @@ components:
           type: boolean
           description: Whether the broadcast is a new premiere episode.
           example: true
+
+    UserLiveErrorDto:
+      type: object
+      description: Error payload returned by `/api/v1/me/live/*` routes.
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          example: feature_disabled
+
+    WebPlayerStartDto:
+      type: object
+      required:
+        - virtual_id
+      properties:
+        virtual_id:
+          type: integer
+          minimum: 1
+        client:
+          type: object
+          description: What the browser can play. Codecs carry their ffprobe names.
+          properties:
+            hls:
+              type: boolean
+              default: false
+            containers:
+              type: array
+              items:
+                type: string
+              example: [mp4, webm]
+            video:
+              type: array
+              items:
+                type: string
+              example: [h264, hevc]
+            audio:
+              type: array
+              items:
+                type: string
+              example: [aac, ac3]
+        replaces:
+          type: string
+          description: Session that ends with this start and hands over its place.
+
+    WebPlayerSessionDto:
+      type: object
+      required:
+        - session_id
+        - mode
+        - url
+        - title
+        - is_live
+        - heartbeat_secs
+      properties:
+        session_id:
+          type: string
+        mode:
+          type: string
+          enum: [direct, hls]
+        url:
+          type: string
+          description: Path on this server. Works without the sign-in token.
+        title:
+          type: string
+        is_live:
+          type: boolean
+        heartbeat_secs:
+          type: integer
+
+    WebPlayerErrorDto:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          enum:
+            - feature_disabled
+            - not_found
+            - places_taken
+            - unsupported_container
+            - unsupported_video
+            - unsupported_audio
+            - source_failed
+
+    UserLiveGroupDto:
+      type: object
+      description: Visible live TV group with channel count.
+      required:
+        - name
+        - channel_count
+      properties:
+        name:
+          type: string
+          example: Sports
+        channel_count:
+          type: integer
+          example: 12
+
+    UserLiveChannelDto:
+      type: object
+      description: Live TV channel entry for the web player.
+      required:
+        - virtual_id
+        - name
+        - channel_no
+        - logo
+        - group
+        - has_catchup
+      properties:
+        virtual_id:
+          type: integer
+          example: 1042
+        name:
+          type: string
+          example: Sports 1 HD
+        channel_no:
+          type: integer
+          example: 10
+        logo:
+          type: string
+          description: Rewritten public playlist resource URL or empty string.
+          example: /api/v1/playlist/resource/sealed
+        group:
+          type: string
+          example: Sports
+        epg_channel_id:
+          type: string
+          example: sports1.example.com
+        has_catchup:
+          type: boolean
+          example: true
+
+    UserLiveGuideProgrammeDto:
+      type: object
+      description: Lean EPG programme entry with user timeshift applied.
+      required:
+        - start
+        - start_ts
+        - stop
+        - stop_ts
+        - title
+      properties:
+        start:
+          type: string
+          example: "2026-11-20T21:00:00+01:00"
+        start_ts:
+          type: integer
+          format: int64
+          example: 1763679600
+        stop:
+          type: string
+          example: "2026-11-20T22:00:00+01:00"
+        stop_ts:
+          type: integer
+          format: int64
+          example: 1763683200
+        title:
+          type: string
+          example: Morning Match
+
+    UserLiveGuideChannelDto:
+      type: object
+      description: Live TV channel with its overlapping EPG programmes.
+      required:
+        - virtual_id
+        - name
+        - channel_no
+        - logo
+        - group
+        - has_catchup
+        - programmes
+      properties:
+        virtual_id:
+          type: integer
+          example: 1042
+        name:
+          type: string
+          example: Sports 1 HD
+        channel_no:
+          type: integer
+          example: 10
+        logo:
+          type: string
+          example: /api/v1/playlist/resource/sealed
+        group:
+          type: string
+          example: Sports
+        epg_channel_id:
+          type: string
+          example: sports1.example.com
+        has_catchup:
+          type: boolean
+          example: true
+        programmes:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserLiveGuideProgrammeDto'
+
+    UserLiveChannelPageDto:
+      type: object
+      description: Paged response of live TV channels.
+      required:
+        - items
+        - next_offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserLiveChannelDto'
+        next_offset:
+          type: integer
+          nullable: true
+          example: null
+
+    UserLiveGuidePageDto:
+      type: object
+      description: Paged response of live TV channels with EPG programmes.
+      required:
+        - items
+        - next_offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserLiveGuideChannelDto'
+        next_offset:
+          type: integer
+          nullable: true
+          example: null
 
     PlaylistItemType:
       type: string
