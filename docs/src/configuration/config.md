@@ -175,6 +175,9 @@ api:
 Tuliprox ships with a comprehensive Web Dashboard containing a Web Player, Playlist Editor, User Management, and Live
 Logs.
 
+The **What's new** card of the dashboard lists the headlines of the newest changelog entries. An entry is marked as new
+until this browser has opened the full list.
+
 ```yaml
 web_ui:
   enabled: true
