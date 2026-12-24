@@ -998,7 +998,8 @@ pub(crate) fn migrate_user_db_schema(db_path: &Path, merge_guard_path: &Path) ->
     users.set_metadata(source.get_metadata().clone());
     let mut schema_changed = false;
     for (key, value) in &source {
-        schema_changed |= value.as_array().is_none_or(|fields| fields.len() != 23);
+        // The current layout has 26 fields; shorter rows are older layouts.
+        schema_changed |= value.as_array().is_none_or(|fields| fields.len() != 26);
         let user = decode_user_record(value.clone()).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -1922,6 +1923,77 @@ mod tests {
         assert_eq!(user.filter.as_deref(), Some(r#"Group ~ "^DE.*""#));
         assert_eq!(user.player_features, None);
 
+        Ok(())
+    }
+
+    #[test]
+    fn user_db_in_storage_v2_with_23_field_rows_creates_merge_guard() -> io::Result<()> {
+        let temp = tempdir()?;
+        let db_path = temp.path().join(storage_const::API_USER_DB_FILE);
+        let merge_guard_path = user_db_merge_guard_path(temp.path());
+
+        // A full V8 record in storage v2, cut to the older 23-field layout.
+        let mut v8_tree: crate::bplustree::v2::BPlusTree<String, StoredApiUserV8> =
+            crate::bplustree::v2::BPlusTree::new();
+        v8_tree.insert(
+            "gina".to_string(),
+            StoredApiUserV8 {
+                target: "channels".to_string(),
+                username: "gina".to_string(),
+                password: "secret".to_string(),
+                token: None,
+                proxy: ProxyType::Reverse(None),
+                server: None,
+                epg_timeshift: None,
+                epg_request_timeshift: None,
+                created_at: None,
+                exp_date: None,
+                max_connections: None,
+                status: Some(ProxyUserStatus::Active),
+                output_clusters: ClusterFlags::all(),
+                ui_enabled: true,
+                comment: None,
+                priority: None,
+                soft_connections: None,
+                soft_priority: None,
+                network_access: None,
+                plan: Some("basic".to_string()),
+                filter: None,
+                player_features: None,
+                subsonic_password: None,
+                music_id: None,
+                exp_date_from_inputs: false,
+                proxy_by_network: None,
+            },
+        );
+        let _ = v8_tree.store(&db_path)?;
+        let source = typed_migration::load_legacy_typed::<String, Value>(&db_path)?;
+        let mut fields = source
+            .query(&"gina".to_string())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "gina missing"))?
+            .as_array()
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "user row is not an array"))?;
+        assert_eq!(fields.len(), 26);
+        fields.truncate(23);
+        let mut legacy_tree: crate::bplustree::v2::BPlusTree<String, Value> = crate::bplustree::v2::BPlusTree::new();
+        legacy_tree.insert("gina".to_string(), Value::Array(fields));
+        let _ = legacy_tree.store(&db_path)?;
+        assert_eq!(typed_migration::storage_version(&db_path)?, Some(2));
+        assert!(!merge_guard_path.exists());
+
+        let migrated = migrate_user_db_schema(&db_path, &merge_guard_path)?;
+        assert!(migrated, "a 23-field row is an older layout");
+        assert!(merge_guard_path.exists());
+
+        let v8_tree = BPlusTree::<String, StoredApiUserV8>::load(&db_path)?;
+        let user = v8_tree
+            .query(&"gina".to_string())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "gina missing after migration"))?;
+        assert_eq!(user.username, "gina");
+        assert_eq!(user.plan.as_deref(), Some("basic"));
+        assert_eq!(user.music_id, None);
+        assert_eq!(user.proxy_by_network, None);
         Ok(())
     }
 

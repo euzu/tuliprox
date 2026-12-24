@@ -170,7 +170,8 @@ pub fn plain_album_lookups(
     overrides: &BTreeMap<String, TrackMetadataOverride>,
 ) -> AlbumLookups {
     let facts = MusicBrainzFacts::default();
-    let lookups = MusicLookups { deezer, facts: &facts };
+    let images = crate::library::ArtistImages::default();
+    let lookups = MusicLookups { deezer, facts: &facts, artist_images: &images };
     let mut index = MusicIndex::build_with_lookups(entries, scan_dirs, ignored_articles, lookups, overrides);
     index.set_partial(!catalog_complete);
     album_lookups(&index)
@@ -564,7 +565,8 @@ mod tests {
             recursive: true,
             name_pattern: String::new(),
         };
-        let lookups = MusicLookups { deezer: &DeezerArtwork::default(), facts };
+        let images = crate::library::ArtistImages::default();
+        let lookups = MusicLookups { deezer: &DeezerArtwork::default(), facts, artist_images: &images };
         MusicIndex::build_with_lookups(entries, &[dir], "", lookups, &BTreeMap::new())
     }
 

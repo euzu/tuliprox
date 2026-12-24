@@ -620,6 +620,18 @@ async fn load_target_bouquet_filter<E: EventSink + Clone + 'static, M: MetadataU
     Ok(bouquet_filter)
 }
 
+/// An empty result keeps the previous playlist. With single channels that is easy to miss, so it is a warning then.
+async fn log_empty_playlist(config: &AppConfig, target_name: &str) {
+    let stored = tuliprox_repository::load_target_bouquet(config, target_name).await.ok().flatten();
+    match stored.map_or(0, |file| file.bouquet.channel_count()) {
+        0 => info!("Playlist is empty: {target_name}"),
+        chosen => warn!(
+            "Target '{target_name}' keeps its previous playlist: nothing is left of its groups and its {chosen} \
+             chosen channels"
+        ),
+    }
+}
+
 /// A target's processing filter may call `plugin.<id>.<fn>(…)`. When the plugin is not installed or not
 /// enabled, nothing can answer that term: the host's default is `false` for every item, so the filter
 /// would drop the whole playlist and still report the target as successful. Fail the target instead —
@@ -1748,7 +1760,7 @@ async fn record_unchanged_target_analytics(
     analytics_input: &TargetAnalyticsInput,
 ) {
     let (empty_analytics, empty_csv, empty_catchup_csv, empty_loss_csv) =
-        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[], None);
+        compute_target_analytics(&config.storage_dir, analytics_input, &[], &[], &[], None);
     persist_target_analytics(
         config,
         target_name,
@@ -1843,7 +1855,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         && !library_empty.replaces_empty_target()
     {
         step.stop("");
-        info!("Playlist is empty: {}", target.name);
+        log_empty_playlist(&ctx.config, &target.name).await;
         record_unchanged_target_analytics(&config, &target.name, &prepared.analytics_input).await;
         return (Ok(()), errors);
     }
@@ -1886,7 +1898,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         && !library_empty.replaces_empty_target()
     {
         step.stop("");
-        info!("Playlist is empty: {}", target.name);
+        log_empty_playlist(&ctx.config, &target.name).await;
         record_unchanged_target_analytics(&config, &target.name, &prepared.analytics_input).await;
         return (Ok(()), errors);
     }
@@ -1990,6 +2002,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let (analytics_dto, unmapped_csv, catchup_without_epg_csv, catchup_loss_csv) = compute_target_analytics(
         &config.storage_dir,
         &prepared.analytics_input,
+        &finalized_base,
         watch_playlist,
         &new_epg,
         Some(&loss_data),

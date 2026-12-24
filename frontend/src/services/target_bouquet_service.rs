@@ -6,7 +6,7 @@ use gloo_net::http::Request;
 use js_sys::{encode_uri_component, Reflect, Uint8Array};
 use shared::{
     model::{
-        ChangeBouquetChannelsDto, ChosenChannelDto, TargetBouquetDto, TargetBouquetStatusDto,
+        ChangeBouquetChannelsDto, ChosenChannelDto, SaveTargetBouquetDto, TargetBouquetStatusDto,
         TargetBouquetStreamEventDto,
     },
     utils::concat_path_leading_slash,
@@ -210,7 +210,7 @@ impl TargetBouquetService {
         decoder.finish(&mut on_event)
     }
 
-    pub async fn save_target_bouquet(target_name: &str, bouquet: &TargetBouquetDto) -> Result<(), Error> {
+    pub async fn save_target_bouquet(target_name: &str, bouquet: &SaveTargetBouquetDto) -> Result<(), Error> {
         let url = Self::target_url(target_name, "selection");
         let _ = request_put::<_, serde_json::Value>(&url, bouquet, Some(Encoding::Json), Some(Encoding::Json)).await?;
         Ok(())

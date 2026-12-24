@@ -715,7 +715,7 @@ pub(super) async fn read_json(request: reqwest::RequestBuilder) -> Result<serde_
     let mut response = timeout_at(deadline, send)
         .await
         .map_err(|_| DeezerError::Timeout)?
-        .map_err(|err| DeezerError::Transport(err.to_string()))?;
+        .map_err(|err| DeezerError::Transport(err.without_url().to_string()))?;
     let status = response.status().as_u16();
     if status == 429 {
         return Err(DeezerError::RateLimited);
@@ -735,7 +735,7 @@ pub(super) async fn read_json(request: reqwest::RequestBuilder) -> Result<serde_
         let chunk = timeout(remaining, response.chunk())
             .await
             .map_err(|_| DeezerError::Timeout)?
-            .map_err(|err| DeezerError::Transport(err.to_string()))?;
+            .map_err(|err| DeezerError::Transport(err.without_url().to_string()))?;
         let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > MAX_JSON_BYTES {
             return Err(DeezerError::Transport(format!("JSON response exceeds {MAX_JSON_BYTES} bytes")));
@@ -1181,6 +1181,19 @@ pub struct FolderRunSummary {
     pub persisted_changed: bool,
 }
 
+/// The inputs of one combined folder and artwork pass. An
+/// incomplete catalog keeps the cache of skipped albums instead
+/// of pruning it as removed.
+pub struct ResolutionPass<'a> {
+    pub config: &'a DeezerConfig,
+    pub entries: &'a [MetadataCacheEntry],
+    pub scan_dirs: &'a [MusicScanDir],
+    pub overrides: &'a BTreeMap<String, crate::library::TrackMetadataOverride>,
+    pub now_secs: i64,
+    pub catalog_complete: bool,
+    pub cancelled: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
 /// Artwork and folder outcomes of one combined job run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolutionRunOutcome {
@@ -1370,6 +1383,23 @@ impl DeezerService {
         now_secs: i64,
         cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> ResolutionRunOutcome {
+        self.run_resolution_pass(ResolutionPass {
+            config,
+            entries,
+            scan_dirs,
+            overrides,
+            now_secs,
+            catalog_complete: true,
+            cancelled,
+        })
+        .await
+    }
+
+    /// Runs one pass from [`ResolutionPass`]. An incomplete catalog
+    /// keeps the cache entries and folder decisions of albums whose
+    /// rows were skipped: their absence is unknown state, not a removal.
+    pub async fn run_resolution_pass(&self, pass: ResolutionPass<'_>) -> ResolutionRunOutcome {
+        let ResolutionPass { config, entries, scan_dirs, overrides, now_secs, catalog_complete, cancelled } = pass;
         let mut outcome = ResolutionRunOutcome::default();
         if !config.enabled {
             return outcome;
@@ -1398,7 +1428,7 @@ impl DeezerService {
             entries.iter().filter(|entry| assign_scan_root(&roots, Path::new(&entry.file_path)).is_some()).collect();
         let clusters = folder_clusters_from_entries(active_entries.iter().copied(), scan_dirs);
         let active_folder_keys: HashSet<&str> = clusters.iter().map(|cluster| cluster.key.as_str()).collect();
-        let mut dirty = cache.prune_absent_folders(&active_folder_keys);
+        let mut dirty = catalog_complete && cache.prune_absent_folders(&active_folder_keys);
         dirty |= cache.prune_expired_misses(now_secs, config.cache_days);
         outcome.folders = self.resolve_folders(config, &clusters, now_secs, cancelled, &mut cache).await;
         let folders_persisted = outcome.folders.cache_persisted;
@@ -1432,7 +1462,7 @@ impl DeezerService {
             .collect();
         let effective_refs: Vec<&MetadataCacheEntry> = effective.iter().map(|entry| &**entry).collect();
         let active_entry_keys = active_cache_keys_from_entries(effective_refs.iter().copied());
-        dirty |= cache.prune_stale_entries(&active_entry_keys);
+        dirty |= catalog_complete && cache.prune_stale_entries(&active_entry_keys);
         let candidates = candidates_from_entries(effective_refs.iter().copied());
         let persisted_artwork =
             self.run_artwork(config, &candidates, now_secs, cancelled, &mut cache, &mut outcome.artwork).await;
@@ -3366,6 +3396,65 @@ pub(super) mod tests {
         assert!(!reloaded.entries.contains_key(&stale_hit_key), "stale hit must be pruned");
         assert!(!deezer_dir.join("stale123.jpg").exists(), "stale image file must be removed");
         assert!(!deezer_dir.join("orphan99.jpg").exists(), "orphan image file must be removed");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn incomplete_catalog_keeps_cache_of_skipped_albums() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deezer_dir = dir.path().join("deezer");
+        tokio::fs::create_dir_all(&deezer_dir).await.expect("create dir");
+        let now = 1_700_000_000_i64;
+        let skipped_folder = folder_cache_key(Path::new("/lib"), Path::new("SkippedFolder"));
+        let skipped_key = album_cache_key("Skipped Artist", "Skipped Album");
+        let seeded = DeezerCache {
+            entries: BTreeMap::from([(
+                skipped_key.clone(),
+                DeezerCacheEntry { file: Some("skipped123.jpg".to_string()), updated_at: now },
+            )]),
+            folders: BTreeMap::from([(
+                skipped_folder.clone(),
+                FolderDecision {
+                    role: FolderRole::Artist,
+                    artist: Some("Skipped".to_string()),
+                    track_albums: BTreeMap::new(),
+                    fingerprint: "fp".to_string(),
+                    updated_at: now,
+                },
+            )]),
+        };
+        seeded.save(&deezer_dir).await.expect("seed cache");
+        tokio::fs::write(deezer_dir.join("skipped123.jpg"), b"skipped").await.expect("seed image");
+
+        let server = start_mock(|_path: &str, _text: &str| (200, "application/json", b"{\"data\":[]}".to_vec())).await;
+        let service = DeezerService::new(test_client(&server.base), deezer_dir.clone());
+        let config = enabled_config();
+        let dirs = scan_dirs();
+        let overrides = BTreeMap::new();
+        let never = || false;
+        let run_pass = |complete: bool| ResolutionPass {
+            config: &config,
+            entries: &[],
+            scan_dirs: &dirs,
+            overrides: &overrides,
+            now_secs: now,
+            catalog_complete: complete,
+            cancelled: &never,
+        };
+        service.run_resolution_pass(run_pass(false)).await;
+
+        let kept = DeezerCache::load(&deezer_dir).await;
+        assert_eq!(kept.folders.len(), 1, "an incomplete catalog keeps the skipped folder decision");
+        assert!(kept.folders.contains_key(&skipped_folder));
+        assert_eq!(kept.entries.len(), 1, "an incomplete catalog keeps the skipped album entry");
+        assert!(kept.entries.contains_key(&skipped_key));
+        assert!(deezer_dir.join("skipped123.jpg").exists(), "the skipped album image stays");
+
+        service.run_resolution_pass(run_pass(true)).await;
+        let pruned = DeezerCache::load(&deezer_dir).await;
+        assert_eq!(pruned.folders.len(), 0, "a complete catalog prunes the absent folder");
+        assert_eq!(pruned.entries.len(), 0, "a complete catalog prunes the absent album");
+        assert!(!deezer_dir.join("skipped123.jpg").exists(), "the pruned album image is removed");
         server.stop();
     }
 

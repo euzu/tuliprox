@@ -1352,7 +1352,7 @@ pub fn EpgView() -> Html {
                 <Search onsearch={handle_search}/>
             </PageHeader>
             <EpgSourceSelector on_select={handle_select_source} hide_title=true
-                selected={(*selected_epg_source).clone()} />
+                selected={(*selected_epg_source).clone().filter(|_| !stale_target)} />
             { if stale_target {
                 html! { <div class="tp__epg__main"><p role="alert">{translate.t("MESSAGES.CONFIG_CHANGED")}</p></div> }
             } else {

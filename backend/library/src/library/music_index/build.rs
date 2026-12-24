@@ -117,7 +117,7 @@ fn cover_rank(cover: &MusicCover) -> u8 {
         MusicCover::Custom(_) => 4,
         MusicCover::Thumbnail(_) => 3,
         MusicCover::Path(_) => 2,
-        MusicCover::Deezer(_) | MusicCover::MusicBrainz(_) => 1,
+        MusicCover::Deezer(_) | MusicCover::MusicBrainz(_) | MusicCover::ArtistImage(_) => 1,
     }
 }
 
@@ -825,7 +825,16 @@ fn finalize_artists(
             let cover = cover.or_else(|| {
                 (!build.name.eq_ignore_ascii_case(UNKNOWN_ARTIST))
                     .then(|| {
-                        lookups.deezer.artist_cover(build.name.as_ref()).map(|file| MusicCover::Deezer(Arc::from(file)))
+                        lookups
+                            .deezer
+                            .artist_cover(build.name.as_ref())
+                            .map(|file| MusicCover::Deezer(Arc::from(file)))
+                            .or_else(|| {
+                                lookups
+                                    .artist_images
+                                    .artist_cover(build.name.as_ref())
+                                    .map(|file| MusicCover::ArtistImage(Arc::from(file)))
+                            })
                     })
                     .flatten()
             });

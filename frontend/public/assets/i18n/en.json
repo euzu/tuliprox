@@ -511,7 +511,7 @@
       "TYPE": "XMLTV for a guide with channels and programmes, ICS for a calendar that becomes one channel.",
       "INPUT": "The input whose account delivers the guide (`auto`). The address follows its URL, user name and password. Choose own URL for any other guide.",
       "URL": "URL or local path of the guide. Every input connected to this source shares one download, unless inputs use different proxy routes or headers, which can cause separate downloads.",
-      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it.",
+      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it. 0 downloads on every update; only a copy of the same source from the last two minutes is still reused.",
       "CHANNEL_ID": "ID of the channel that is created from the calendar. Playlist channels refer to it by their EPG ID.",
       "CHANNEL_TITLE": "Display name of the calendar channel. Empty uses the channel ID.",
       "MATCH_NAMES": "More names under which smart matching finds the calendar channel.",
@@ -1020,6 +1020,11 @@
       "ENABLED": "Fills missing years, genres and covers of albums from MusicBrainz and the Cover Art Archive.\n\nTags and existing covers are never replaced. Only artist and album names are sent; no key is needed.",
       "CACHE_DAYS": "Days until an album that still misses something is looked up again."
     },
+    "LAST_FM_INFO_CONFIG": {
+      "ENABLED": "Also looks up artist biographies and similar artists at Last.fm.\n\nPlayers show the biography, the Last.fm link and the similar artists. Only artist names are sent.",
+      "CACHE_DAYS": "Days a Last.fm lookup stays stored before it is asked again.\n\nOnly artist names are sent; the API key stays in the music API settings.",
+      "LANGUAGE": "Two-letter language of the biography, for example en or de.\n\nLast.fm answers in this language when it has one."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "Enables the IMDb ratings index.\n\nWhen disabled, no dataset is loaded and no memory is used.",
       "URL": "Download source of the IMDb ratings dataset.\n\nAn empty value uses the default URL: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -1320,6 +1325,11 @@
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Forwards plays to ListenBrainz with each user's own token.",
       "API_URL": "Base URL of the ListenBrainz API."
+    },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "Your TheAudioDB API key. With a key, TheAudioDB is asked for images of artists that have none.\n\nOnly the artist name or its MusicBrainz id is sent.",
+      "FANART_API_KEY": "Your fanart.tv API key. With a key, fanart.tv is asked when TheAudioDB has no image or is not used.\n\nOnly artists with a MusicBrainz id can be looked up there.",
+      "CACHE_DAYS": "Days until an artist without a found image is looked up again. At least 1."
     },
     "LAST_FM_CONFIG": {
       "ENABLED": "Forwards plays to Last.fm with each user's own connected account. Requires the API key and secret below.",
@@ -3225,7 +3235,12 @@
     "LISTENBRAINZ_TOKEN": "ListenBrainz token",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Last.fm API key",
+    "LASTFM_API_KEY_HINT": "Uses the Last.fm API key from the music API settings (Subsonic scrobbling). No key is stored here.",
     "LASTFM_API_SECRET": "Last.fm API secret",
+    "ARTIST_IMAGES": "Artist images",
+    "THEAUDIODB_API_KEY": "TheAudioDB API key",
+    "FANART_API_KEY": "fanart.tv API key",
+    "ARTIST_IMAGES_CACHE_DAYS": "Artist image cache days",
     "LASTFM_USERNAME": "Last.fm username",
     "MUSIC_SCROBBLING": "Music scrobbling",
     "CONNECT_LASTFM": "Connect Last.fm",
@@ -4399,6 +4414,19 @@
       "FILTER_ALL": "All queues",
       "FAILED_ONLY": "Failed only",
       "NO_MATCH": "No queue matches this filter."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} selected",
+      "CANCEL_CONFIRM": "Cancel the selected jobs ({count})?",
+      "CANCEL_RESULT_ALL": "Jobs cancelled: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Jobs cancelled: {cancelled} of {total}. Not possible for {failed}.",
+      "CANCEL_RESULT_NONE": "None of the selected jobs could be cancelled ({total}).",
+      "TARGET_TITLE": "Title",
+      "TARGET_SOURCE": "Source",
+      "TARGET_LANE": "Lane",
+      "REGEX_PLACEHOLDER": "Select matching jobs",
+      "SELECT_JOB": "Select job",
+      "SELECT_ALL_SHOWN": "Select all shown jobs"
     }
   }
 }

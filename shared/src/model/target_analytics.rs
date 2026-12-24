@@ -141,6 +141,9 @@ pub struct TargetAnalyticsDto {
     pub version: u8,
     pub success: bool,
     pub updated_at: u64,
+    /// Time of the last published run; `None` when nothing was published yet.
+    #[serde(default)]
+    pub published_at: Option<u64>,
     pub took_secs: u64,
     #[serde(default)]
     pub inputs: Vec<String>,
@@ -194,6 +197,7 @@ mod tests {
             version: TARGET_ANALYTICS_VERSION,
             success: true,
             updated_at: 1_700_000_000,
+            published_at: Some(1_700_000_000),
             took_secs: 5,
             inputs: vec!["provider1".to_string(), "provider2".to_string()],
             live: ClusterAnalytics { count: 120, groups: 12, input_count: 150 },
@@ -311,6 +315,7 @@ mod tests {
         assert!(!decoded.episodes_complete);
         assert_eq!(decoded.catchup_channels, 0);
         assert_eq!(decoded.catchup_max_days, None);
+        assert_eq!(decoded.published_at, None);
         assert_eq!(decoded.catchup, None);
         assert_eq!(decoded.top_live_groups, Vec::<GroupCount>::new());
         assert_eq!(decoded.epg, None);

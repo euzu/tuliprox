@@ -3,8 +3,8 @@ use shared::{
     defaults::default_ignored_articles,
     error::TuliproxError,
     model::{
-        default_listenbrainz_api_url, default_max_transcodes, LastFmConfigDto, ListenBrainzConfigDto,
-        ScrobblingConfigDto, SubsonicConfigDto,
+        default_artist_images_cache_days, default_listenbrainz_api_url, default_max_transcodes, ArtistImagesConfigDto,
+        LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto, SubsonicConfigDto,
     },
 };
 
@@ -82,6 +82,61 @@ impl From<&ScrobblingConfig> for ScrobblingConfigDto {
     }
 }
 
+/// Artist image lookups at `TheAudioDB` and fanart.tv of the running
+/// server. A source is used when its key is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistImagesConfig {
+    pub theaudiodb_api_key: Option<String>,
+    pub fanart_api_key: Option<String>,
+    pub cache_days: u32,
+}
+
+impl Default for ArtistImagesConfig {
+    fn default() -> Self {
+        Self { theaudiodb_api_key: None, fanart_api_key: None, cache_days: default_artist_images_cache_days() }
+    }
+}
+
+impl ArtistImagesConfig {
+    /// True when at least one source key is set and resolved.
+    #[must_use]
+    pub fn has_any_key(&self) -> bool {
+        !secret_missing(self.theaudiodb_api_key.as_deref()) || !secret_missing(self.fanart_api_key.as_deref())
+    }
+}
+
+macros::from_impl!(ArtistImagesConfig);
+
+impl From<&ArtistImagesConfigDto> for ArtistImagesConfig {
+    fn from(dto: &ArtistImagesConfigDto) -> Self {
+        Self {
+            theaudiodb_api_key: dto
+                .theaudiodb_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            fanart_api_key: dto
+                .fanart_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            cache_days: dto.cache_days,
+        }
+    }
+}
+
+impl From<&ArtistImagesConfig> for ArtistImagesConfigDto {
+    fn from(config: &ArtistImagesConfig) -> Self {
+        Self {
+            theaudiodb_api_key: config.theaudiodb_api_key.clone(),
+            fanart_api_key: config.fanart_api_key.clone(),
+            cache_days: config.cache_days,
+        }
+    }
+}
+
 /// A configured secret counts as missing when it is absent, blank, or
 /// still holds the `${env:VAR}` reference the file reader could not
 /// resolve.
@@ -97,6 +152,7 @@ pub struct SubsonicConfig {
     pub transcoding: bool,
     pub max_transcodes: u16,
     pub scrobbling: ScrobblingConfig,
+    pub artist_images: ArtistImagesConfig,
 }
 
 impl Default for SubsonicConfig {
@@ -108,6 +164,7 @@ impl Default for SubsonicConfig {
             transcoding: true,
             max_transcodes: default_max_transcodes(),
             scrobbling: ScrobblingConfig::default(),
+            artist_images: ArtistImagesConfig::default(),
         }
     }
 }
@@ -124,6 +181,9 @@ impl SubsonicConfig {
         }
         if self.max_transcodes == 0 {
             return Err(TuliproxError::ConfigBase("subsonic.max_transcodes must be at least 1".to_string()));
+        }
+        if self.artist_images.cache_days == 0 {
+            return Err(TuliproxError::ConfigBase("subsonic.artist_images.cache_days must be at least 1".to_string()));
         }
         if self.scrobbling.listenbrainz.enabled {
             let api_url = self.scrobbling.listenbrainz.api_url.trim();
@@ -156,6 +216,7 @@ impl From<&SubsonicConfigDto> for SubsonicConfig {
             transcoding: dto.transcoding,
             max_transcodes: dto.max_transcodes,
             scrobbling: ScrobblingConfig::from(&dto.scrobbling),
+            artist_images: ArtistImagesConfig::from(&dto.artist_images),
         }
     }
 }
@@ -169,6 +230,7 @@ impl From<&SubsonicConfig> for SubsonicConfigDto {
             transcoding: config.transcoding,
             max_transcodes: config.max_transcodes,
             scrobbling: ScrobblingConfigDto::from(&config.scrobbling),
+            artist_images: ArtistImagesConfigDto::from(&config.artist_images),
         }
     }
 }
@@ -196,6 +258,11 @@ mod tests {
                     api_secret: Some("secret".to_string()),
                 },
             },
+            artist_images: shared::model::ArtistImagesConfigDto {
+                theaudiodb_api_key: Some("adb-key".to_string()),
+                fanart_api_key: Some("fanart-key".to_string()),
+                cache_days: 45,
+            },
         }
     }
 
@@ -213,6 +280,10 @@ mod tests {
         assert!(config.scrobbling.lastfm.enabled);
         assert_eq!(config.scrobbling.lastfm.api_key.as_deref(), Some("key"));
         assert_eq!(config.scrobbling.lastfm.api_secret.as_deref(), Some("secret"));
+        assert_eq!(config.artist_images.theaudiodb_api_key.as_deref(), Some("adb-key"));
+        assert_eq!(config.artist_images.fanart_api_key.as_deref(), Some("fanart-key"));
+        assert_eq!(config.artist_images.cache_days, 45);
+        assert!(config.artist_images.has_any_key());
         assert_eq!(SubsonicConfig::from(dto), config);
     }
 
@@ -276,6 +347,24 @@ mod tests {
         assert_eq!(config.scrobbling.listenbrainz.api_url, "http://127.0.0.1:9");
         assert_eq!(config.scrobbling.lastfm.api_key.as_deref(), Some("key"));
         assert_eq!(config.scrobbling.lastfm.api_secret.as_deref(), Some("secret456"));
+    }
+
+    #[test]
+    fn prepare_rejects_zero_artist_image_cache_days() {
+        let config = SubsonicConfig {
+            enabled: true,
+            artist_images: super::ArtistImagesConfig { cache_days: 0, ..Default::default() },
+            ..SubsonicConfig::default()
+        };
+        let err = config.prepare().expect_err("zero cache days must be rejected");
+        assert_eq!(err.message(), "subsonic.artist_images.cache_days must be at least 1");
+        assert!(!super::ArtistImagesConfig::default().has_any_key());
+        let unresolved = super::ArtistImagesConfig {
+            theaudiodb_api_key: Some("${env:NC1_ADB_KEY}".to_string()),
+            fanart_api_key: None,
+            cache_days: 30,
+        };
+        assert!(!unresolved.has_any_key(), "an unresolved env reference is no key");
     }
 
     #[test]

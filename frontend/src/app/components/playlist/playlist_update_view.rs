@@ -125,7 +125,7 @@ struct PublishedTargetFigures {
     live: usize,
     movies: usize,
     series: usize,
-    updated_at: u64,
+    published_at: u64,
 }
 
 fn published_target_figures(entries: &[Rc<UiTargetAnalyticsEntry>]) -> Vec<PublishedTargetFigures> {
@@ -133,13 +133,14 @@ fn published_target_figures(entries: &[Rc<UiTargetAnalyticsEntry>]) -> Vec<Publi
         .iter()
         .filter_map(|entry| {
             let analytics = entry.analytics.as_ref()?;
+            let published_at = analytics.published_at?;
             Some(PublishedTargetFigures {
                 target_id: entry.target_id,
                 name: entry.name.clone(),
                 live: analytics.live.count,
                 movies: analytics.vod.count,
                 series: analytics.series.count,
-                updated_at: analytics.updated_at,
+                published_at,
             })
         })
         .collect()
@@ -622,7 +623,7 @@ pub fn PlaylistUpdateView() -> Html {
                                  <bdi dir="ltr">{figure.series}</bdi>
                              </span>
                              <time class="tp__playlist-update-view__published-time">
-                                 {format_relative_time(relative_time(figure.updated_at, *now), &translate)}
+                                 {format_relative_time(relative_time(figure.published_at, *now), &translate)}
                              </time>
                          </li>
                      })}
@@ -1320,22 +1321,26 @@ mod tests {
         use shared::model::{ClusterAnalytics, TargetAnalyticsDto, TargetAnalyticsEntryDto, TARGET_ANALYTICS_VERSION};
         use std::rc::Rc;
 
-        let analytics = |live: usize, movies: usize, series: usize, updated_at: u64| TargetAnalyticsDto {
-            version: TARGET_ANALYTICS_VERSION,
-            success: true,
-            updated_at,
-            took_secs: 15,
-            inputs: vec!["p1".into()],
-            live: ClusterAnalytics { count: live, groups: 10, input_count: 120 },
-            vod: ClusterAnalytics { count: movies, groups: 5, input_count: 60 },
-            series: ClusterAnalytics { count: series, groups: 2, input_count: 25 },
-            episodes: Some(400),
-            episodes_complete: true,
-            catchup_channels: 10,
-            catchup_max_days: Some(7),
-            catchup: None,
-            top_live_groups: Vec::new(),
-            epg: None,
+        let analytics = |live: usize, movies: usize, series: usize, updated_at: u64, published_at: Option<u64>| {
+            TargetAnalyticsDto {
+                version: TARGET_ANALYTICS_VERSION,
+                // The last run failed, an earlier publication still counts.
+                success: false,
+                updated_at,
+                published_at,
+                took_secs: 15,
+                inputs: vec!["p1".into()],
+                live: ClusterAnalytics { count: live, groups: 10, input_count: 120 },
+                vod: ClusterAnalytics { count: movies, groups: 5, input_count: 60 },
+                series: ClusterAnalytics { count: series, groups: 2, input_count: 25 },
+                episodes: Some(400),
+                episodes_complete: true,
+                catchup_channels: 10,
+                catchup_max_days: Some(7),
+                catchup: None,
+                top_live_groups: Vec::new(),
+                epg: None,
+            }
         };
         let entries = vec![
             Rc::new(UiTargetAnalyticsEntry::from(TargetAnalyticsEntryDto {
@@ -1343,7 +1348,7 @@ mod tests {
                 name: "alpha".into(),
                 outputs: Vec::new(),
                 next_scheduled: None,
-                analytics: Some(analytics(100, 50, 20, 1_700_000_000)),
+                analytics: Some(analytics(100, 50, 20, 1_700_000_600, Some(1_700_000_000))),
             })),
             Rc::new(UiTargetAnalyticsEntry::from(TargetAnalyticsEntryDto {
                 target_id: 9,
@@ -1357,25 +1362,32 @@ mod tests {
                 name: "gamma".into(),
                 outputs: Vec::new(),
                 next_scheduled: None,
-                analytics: Some(analytics(0, 1, 2, 1_700_003_600)),
+                analytics: Some(analytics(0, 1, 2, 1_700_003_600, Some(1_700_003_600))),
+            })),
+            Rc::new(UiTargetAnalyticsEntry::from(TargetAnalyticsEntryDto {
+                target_id: 11,
+                name: "delta".into(),
+                outputs: Vec::new(),
+                next_scheduled: None,
+                analytics: Some(analytics(9, 9, 9, 1_700_007_200, None)),
             })),
         ];
 
         let figures = published_target_figures(&entries);
 
-        assert_eq!(figures.len(), 2, "a target without figures shows nothing");
+        assert_eq!(figures.len(), 2, "a target without published figures shows nothing");
         assert_eq!(figures[0].target_id, 7);
         assert_eq!(figures[0].name, "alpha");
         assert_eq!(figures[0].live, 100);
         assert_eq!(figures[0].movies, 50);
         assert_eq!(figures[0].series, 20);
-        assert_eq!(figures[0].updated_at, 1_700_000_000);
+        assert_eq!(figures[0].published_at, 1_700_000_000);
         assert_eq!(figures[1].target_id, 3);
         assert_eq!(figures[1].name, "gamma");
         assert_eq!(figures[1].live, 0);
         assert_eq!(figures[1].movies, 1);
         assert_eq!(figures[1].series, 2);
-        assert_eq!(figures[1].updated_at, 1_700_003_600);
+        assert_eq!(figures[1].published_at, 1_700_003_600);
         assert_eq!(published_target_figures(&[]).len(), 0);
     }
 

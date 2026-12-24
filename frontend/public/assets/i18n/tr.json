@@ -266,12 +266,12 @@
   },
   "UNAUTHORIZED": "Not authorized",
   "EXPLANATION": {
+    "PLAYLIST_UPDATE_POPULATION": "Sağlayıcının teslim ettiği şekliyle bu girdinin kayıtları. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
     "CONFIG_FILES": {
       "NAME": "Dosyalar ad sırasına göre yüklenir, adlar metin olarak karşılaştırılır: 10_sports.yml, 2_news.yml dosyasından önce gelir, bu yüzden 02_news.yml kullanın. Uzantı yoksa .yml eklenir. Alt dizin önceden var olmalıdır.",
       "ENTRY": "Kayıt, hemen üstündeki yorumlarla birlikte taşınır.",
       "TARGET": "Kayıt bu dosyanın sonuna eklenir. İki dosyadan biri kaydedilemezse sunucu ikisini de geri yüklemeyi dener ve sonucu bildirir."
     },
-    "PLAYLIST_UPDATE_POPULATION": "Bu girdinin sağlayıcının teslim ettiği girdileri. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
     "MAPPINGS_TEST": {
       "MAPPING": "Önizlenecek düzenlenen metindeki eşleme. Yalnızca düzenlenen metinde tanımlı kimlikler seçilebilir.",
       "INPUT": "Test çalıştırmasının depolanan çalma listesini okuduğu girdi. Sağlayıcıdan hiçbir şey alınmaz.",
@@ -511,7 +511,7 @@
       "TYPE": "Kanalları ve programları olan rehber için XMLTV, tek kanala dönüşen takvim için ICS.",
       "INPUT": "Hesabı rehberi sağlayan giriş (`auto`). Adres, girişin URL, kullanıcı adı ve parolasını izler. Diğer rehberler için kendi URL'yi seçin.",
       "URL": "Rehberin URL'si veya yerel yolu. Bağlı tüm girişler tek bir indirmeyi paylaşır, ancak girişler farklı proxy rotaları veya başlıklar kullanıyorsa ayrı indirmeler oluşabilir.",
-      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir.",
+      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir. 0 her güncellemede indirir; yalnızca aynı kaynağın son iki dakikada indirilen kopyası yeniden kullanılır.",
       "CHANNEL_ID": "Takvimden oluşturulan kanalın kimliği. Listedeki kanallar EPG kimlikleriyle buna başvurur.",
       "CHANNEL_TITLE": "Takvim kanalının görünen adı. Boşsa kanal kimliği kullanılır.",
       "MATCH_NAMES": "Akıllı eşleştirmenin takvim kanalını bulacağı diğer adlar.",
@@ -1013,6 +1013,11 @@
       "ENABLED": "Albümlerin eksik yıl, tür ve kapaklarını MusicBrainz ve Cover Art Archive'dan tamamlar.\n\nEtiketler ve mevcut kapaklar asla değiştirilmez. Yalnızca sanatçı ve albüm adları gönderilir, anahtar gerekmez.",
       "CACHE_DAYS": "Hâlâ eksiği olan bir albümün yeniden aranmasına kadar geçen gün sayısı."
     },
+    "LAST_FM_INFO_CONFIG": {
+      "ENABLED": "Last.fm'de ayrıca sanatçı biyografileri ve benzer sanatçılar arar.\n\nOynatıcılar biyografiyi, Last.fm bağlantısını ve benzer sanatçıları gösterir. Yalnızca sanatçı adları gönderilir.",
+      "CACHE_DAYS": "Bir Last.fm sorgusunun tekrarlanmadan önce saklandığı günler.\n\nYalnızca sanatçı adları gönderilir; API anahtarı müzik API ayarlarında kalır.",
+      "LANGUAGE": "Biyografinin iki harfli dili, örneğin en veya de.\n\nLast.fm varsa bu dilde yanıt verir."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "IMDb puan dizinini etkinleştirir.\n\nKapalıyken hiçbir veri kümesi yüklenmez ve bellek kullanılmaz.",
       "URL": "IMDb puan veri kümesinin indirme kaynağı.\n\nBoş değer varsayılan URL'yi kullanır: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -1320,6 +1325,11 @@
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Çalışları her kullanıcının kendi jetonuyla ListenBrainz'e iletir.",
       "API_URL": "ListenBrainz API'sinin temel URL'si."
+    },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "TheAudioDB API anahtarınız. Anahtar varsa görseli olmayan sanatçılar için TheAudioDB'ye sorulur.\n\nYalnızca sanatçı adı veya MusicBrainz kimliği gönderilir.",
+      "FANART_API_KEY": "fanart.tv API anahtarınız. Anahtar varsa TheAudioDB'de görsel yoksa veya kullanılmıyorsa fanart.tv'ye sorulur.\n\nOrada yalnızca MusicBrainz kimliği olan sanatçılar bulunabilir.",
+      "CACHE_DAYS": "Görseli bulunamayan bir sanatçının kaç gün sonra yeniden aranacağı. En az 1."
     },
     "LAST_FM_CONFIG": {
       "ENABLED": "Çalışları her kullanıcının bağlı hesabıyla Last.fm'e iletir. Aşağıdaki API anahtarını ve gizli anahtarı gerektirir.",
@@ -3225,7 +3235,12 @@
     "LISTENBRAINZ_TOKEN": "ListenBrainz jetonu",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Last.fm API anahtarı",
+    "LASTFM_API_KEY_HINT": "Müzik API ayarlarındaki Last.fm API anahtarını kullanır (Subsonic scrobbling). Buraya anahtar kaydedilmez.",
     "LASTFM_API_SECRET": "Last.fm API gizli anahtarı",
+    "ARTIST_IMAGES": "Sanatçı görselleri",
+    "THEAUDIODB_API_KEY": "TheAudioDB API anahtarı",
+    "FANART_API_KEY": "fanart.tv API anahtarı",
+    "ARTIST_IMAGES_CACHE_DAYS": "Görsel önbellek günleri",
     "LASTFM_USERNAME": "Last.fm kullanıcı adı",
     "MUSIC_SCROBBLING": "Müzik scrobbling",
     "CONNECT_LASTFM": "Last.fm'i bağla",
@@ -4399,6 +4414,19 @@
       "FILTER_ALL": "Tüm kuyruklar",
       "FAILED_ONLY": "Yalnızca başarısızlar",
       "NO_MATCH": "Hiçbir kuyruk bu filtreye uymuyor."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} seçili",
+      "CANCEL_CONFIRM": "Seçilen görevler iptal edilsin mi ({count})?",
+      "CANCEL_RESULT_ALL": "İptal edilen görevler: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "İptal edilen görevler: {cancelled} / {total}. İptal edilemeyen: {failed}.",
+      "CANCEL_RESULT_NONE": "Seçilen görevlerin hiçbiri iptal edilemedi ({total}).",
+      "TARGET_TITLE": "Başlık",
+      "TARGET_SOURCE": "Kaynak",
+      "TARGET_LANE": "Kuyruk",
+      "REGEX_PLACEHOLDER": "Eşleşen görevleri seç",
+      "SELECT_JOB": "Görevi seç",
+      "SELECT_ALL_SHOWN": "Gösterilen tüm görevleri seç"
     }
   }
 }

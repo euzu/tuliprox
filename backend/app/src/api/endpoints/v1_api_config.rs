@@ -352,6 +352,7 @@ fn filter_app_config_by_permissions(
     // value is masked, an `${env:VAR}` reference stays visible.
     if let Some(subsonic) = app_config.config.subsonic.as_mut() {
         subsonic.scrobbling.lastfm.redact_secrets();
+        subsonic.artist_images.redact_secrets();
     }
     // And the same rule for a redirect signing secret: literals are masked,
     // an `${env:VAR}` reference stays visible. `save_config_sources` puts a
@@ -674,6 +675,8 @@ fn restore_written_scrobbling(incoming: &mut ConfigDto, written: &ConfigDto) {
     for (incoming_value, written_value) in [
         (&mut incoming.scrobbling.lastfm.api_key, &written.scrobbling.lastfm.api_key),
         (&mut incoming.scrobbling.lastfm.api_secret, &written.scrobbling.lastfm.api_secret),
+        (&mut incoming.artist_images.theaudiodb_api_key, &written.artist_images.theaudiodb_api_key),
+        (&mut incoming.artist_images.fanart_api_key, &written.artist_images.fanart_api_key),
     ] {
         if let Some(written_secret) = written_value {
             if is_env_reference(written_secret.trim()) {
@@ -700,6 +703,8 @@ fn restore_subsonic_secrets_from_written(incoming: &mut ConfigDto, written: &Con
     for (incoming_value, written_value) in [
         (&mut incoming.scrobbling.lastfm.api_key, &written.scrobbling.lastfm.api_key),
         (&mut incoming.scrobbling.lastfm.api_secret, &written.scrobbling.lastfm.api_secret),
+        (&mut incoming.artist_images.theaudiodb_api_key, &written.artist_images.theaudiodb_api_key),
+        (&mut incoming.artist_images.fanart_api_key, &written.artist_images.fanart_api_key),
     ] {
         let Some(written_secret) = written_value else {
             continue;
@@ -976,15 +981,19 @@ async fn save_config_main(
     // written over the file as if it were the credential.
     let lastfm_masked_without_stored = cfg.subsonic.as_ref().is_some_and(|subsonic| {
         let lastfm = &subsonic.scrobbling.lastfm;
-        [&lastfm.api_key, &lastfm.api_secret]
+        let images = &subsonic.artist_images;
+        [&lastfm.api_key, &lastfm.api_secret, &images.theaudiodb_api_key, &images.fanart_api_key]
             .iter()
             .any(|value| value.as_deref().is_some_and(|secret| secret.trim() == shared::model::REDACTED_SECRET))
     });
     if lastfm_masked_without_stored {
-        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({
-            "error": "subsonic.scrobbling.lastfm secret was sent redacted without a stored value; please re-enter the secret"
-        })))
-        .into_response();
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": "a subsonic secret was sent redacted without a stored value; please re-enter the secret"
+            })),
+        )
+            .into_response();
     }
 
     if let Err(err) = cfg.prepare(false) {
@@ -1001,7 +1010,12 @@ async fn save_config_main(
         if let Some(subsonic) = validation_cfg.subsonic.as_mut() {
             let api_url = tuliprox_core::utils::resolve_env_var(&subsonic.scrobbling.listenbrainz.api_url);
             subsonic.scrobbling.listenbrainz.api_url = api_url;
-            for secret in [&mut subsonic.scrobbling.lastfm.api_key, &mut subsonic.scrobbling.lastfm.api_secret] {
+            for secret in [
+                &mut subsonic.scrobbling.lastfm.api_key,
+                &mut subsonic.scrobbling.lastfm.api_secret,
+                &mut subsonic.artist_images.theaudiodb_api_key,
+                &mut subsonic.artist_images.fanart_api_key,
+            ] {
                 if let Some(value) = secret.as_mut() {
                     *value = tuliprox_core::utils::resolve_env_var(value);
                 }
@@ -2037,7 +2051,8 @@ mod tests {
 
     use super::{
         build_xtream_login_input_source, filter_api_proxy_by_permissions, filter_app_config_by_permissions,
-        require_matching_revision, restore_signing_secrets, xtream_login_route,
+        require_matching_revision, restore_signing_secrets, restore_subsonic_secrets_from_written,
+        restore_written_scrobbling, xtream_login_route,
     };
     use crate::model::ConfigProvider;
     use axum::{
@@ -3464,6 +3479,51 @@ mod tests {
         assert_eq!(masked_status, StatusCode::OK, "a redacted echo must save: {masked_text}");
         assert!(saved_literal.contains("literal-secret"), "the stored secret is restored: {saved_literal}");
         assert!(!saved_literal.contains(REDACTED_SECRET), "the mask is never written: {saved_literal}");
+    }
+
+    #[test]
+    fn artist_image_keys_are_masked_and_restored_like_the_lastfm_key() {
+        use shared::model::{ArtistImagesConfigDto, SubsonicConfigDto, REDACTED_SECRET};
+
+        std::env::set_var("NC1_FANART_KEY", "fanart-resolved-value");
+        let images = |theaudiodb: &str, fanart: &str| ArtistImagesConfigDto {
+            theaudiodb_api_key: Some(theaudiodb.to_string()),
+            fanart_api_key: Some(fanart.to_string()),
+            cache_days: 30,
+        };
+        let subsonic = |artist_images: ArtistImagesConfigDto| {
+            Some(SubsonicConfigDto { enabled: true, artist_images, ..SubsonicConfigDto::default() })
+        };
+
+        // The read filter masks a literal key and keeps an env reference.
+        let mut shown_config = AppConfigDto::default();
+        shown_config.config.subsonic = subsonic(images("adb-real", "${env:NC1_FANART_KEY}"));
+        filter_app_config_by_permissions(&mut shown_config, None, false, false);
+        let shown = shown_config.config.subsonic.expect("subsonic block");
+        assert_eq!(shown.artist_images.theaudiodb_api_key.as_deref(), Some(REDACTED_SECRET));
+        assert_eq!(shown.artist_images.fanart_api_key.as_deref(), Some("${env:NC1_FANART_KEY}"));
+
+        let written =
+            ConfigDto { subsonic: subsonic(images("adb-real", "${env:NC1_FANART_KEY}")), ..ConfigDto::default() };
+
+        // A masked echo on save restores the stored literal, and an
+        // echoed resolved env value restores the reference.
+        let mut incoming =
+            ConfigDto { subsonic: subsonic(images(REDACTED_SECRET, "fanart-resolved-value")), ..ConfigDto::default() };
+        restore_subsonic_secrets_from_written(&mut incoming, &written);
+        let saved = incoming.subsonic.expect("subsonic block");
+        assert_eq!(saved.artist_images.theaudiodb_api_key.as_deref(), Some("adb-real"));
+        assert_eq!(saved.artist_images.fanart_api_key.as_deref(), Some("${env:NC1_FANART_KEY}"));
+
+        // On read the written env reference wins over the resolved copy.
+        let mut read =
+            ConfigDto { subsonic: subsonic(images("adb-resolved", "fanart-resolved-value")), ..ConfigDto::default() };
+        restore_written_scrobbling(&mut read, &written);
+        let read_back = read.subsonic.expect("subsonic block");
+        assert_eq!(read_back.artist_images.theaudiodb_api_key.as_deref(), Some("adb-resolved"));
+        assert_eq!(read_back.artist_images.fanart_api_key.as_deref(), Some("${env:NC1_FANART_KEY}"));
+
+        std::env::remove_var("NC1_FANART_KEY");
     }
 
     #[tokio::test]

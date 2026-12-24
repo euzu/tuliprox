@@ -1,5 +1,7 @@
+mod artist_images;
 mod classifier;
 mod deezer;
+mod lastfm;
 mod lookup_store;
 mod metadata;
 mod metadata_iterator;
@@ -16,8 +18,10 @@ mod thumbnail;
 mod tmdb;
 mod tmdb_client;
 
+pub use artist_images::*;
 pub use classifier::*;
 pub use deezer::*;
+pub use lastfm::*;
 pub use metadata::*;
 pub use metadata_iterator::*;
 pub use metadata_resolver::*;

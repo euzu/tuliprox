@@ -511,7 +511,7 @@
       "TYPE": "XMLTV für ein Programm mit Sendern und Sendungen, ICS für einen Kalender, aus dem ein Sender wird.",
       "INPUT": "Der Input, dessen Zugang das Programm liefert (`auto`). Die Adresse folgt seiner URL, seinem Benutzernamen und Passwort. Für jedes andere Programm eigene URL wählen.",
       "URL": "URL oder lokaler Pfad des Programms. Alle verbundenen Inputs teilen sich einen Download, es sei denn, die Inputs verwenden unterschiedliche Proxy-Routen oder Header, was getrennte Downloads verursachen kann.",
-      "CACHE_DURATION": "Wie lange das geladene Programm weiterverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, der es liest.",
+      "CACHE_DURATION": "Wie lange das geladene Programm weiterverwendet wird, zum Beispiel 12h oder 2d. Leer gilt die Cache-Dauer des Inputs, der es liest. 0 lädt bei jedem Update neu; nur eine Datei derselben Quelle aus den letzten zwei Minuten wird noch verwendet.",
       "CHANNEL_ID": "ID des Senders, der aus dem Kalender entsteht. Sender der Playlist verweisen über ihre EPG-ID darauf.",
       "CHANNEL_TITLE": "Anzeigename des Kalendersenders. Leer gilt die Sender-ID.",
       "MATCH_NAMES": "Weitere Namen, unter denen Smart Match den Kalendersender findet.",
@@ -1013,6 +1013,11 @@
       "ENABLED": "Ergänzt fehlende Jahre, Genres und Cover von Alben aus MusicBrainz und dem Cover Art Archive.\n\nTags und vorhandene Cover werden nie ersetzt. Es werden nur Künstler- und Albumnamen gesendet, ein Schlüssel ist nicht nötig.",
       "CACHE_DAYS": "Tage, bis ein Album, dem noch etwas fehlt, erneut nachgeschlagen wird."
     },
+    "LAST_FM_INFO_CONFIG": {
+      "ENABLED": "Sucht zusätzlich Künstlerbiografien und ähnliche Künstler bei Last.fm.\n\nPlayer zeigen Biografie, Last.fm-Link und ähnliche Künstler. Es werden nur Künstlernamen gesendet.",
+      "CACHE_DAYS": "Tage, für die eine Last.fm-Anfrage gespeichert bleibt, bevor sie wiederholt wird.\n\nEs werden nur Künstlernamen gesendet; der API-Schlüssel bleibt in den Musik-API-Einstellungen.",
+      "LANGUAGE": "Zweistellige Sprache der Biografie, zum Beispiel en oder de.\n\nLast.fm antwortet in dieser Sprache, wenn verfügbar."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "Aktiviert den IMDb-Bewertungsindex.\n\nWenn deaktiviert, wird kein Datensatz geladen und kein Speicher belegt.",
       "URL": "Downloadquelle für den IMDb-Bewertungsdatensatz.\n\nEin leerer Wert verwendet die Standard-URL: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -1320,6 +1325,11 @@
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Leitet Wiedergaben mit dem eigenen Token jedes Benutzers an ListenBrainz weiter.",
       "API_URL": "Basis-URL der ListenBrainz-API."
+    },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "Dein API-Schlüssel für TheAudioDB. Mit Schlüssel wird TheAudioDB nach Bildern für Künstler ohne Bild gefragt.\n\nGesendet wird nur der Künstlername oder die MusicBrainz-ID.",
+      "FANART_API_KEY": "Dein API-Schlüssel für fanart.tv. Mit Schlüssel wird fanart.tv gefragt, wenn TheAudioDB kein Bild hat oder nicht genutzt wird.\n\nDort lassen sich nur Künstler mit MusicBrainz-ID finden.",
+      "CACHE_DAYS": "Tage, bis ein Künstler ohne gefundenes Bild erneut gesucht wird. Mindestens 1."
     },
     "LAST_FM_CONFIG": {
       "ENABLED": "Leitet Wiedergaben mit dem verbundenen Konto jedes Benutzers an Last.fm weiter. Erfordert den API-Schlüssel und das Geheimnis unten.",
@@ -3225,7 +3235,12 @@
     "LISTENBRAINZ_TOKEN": "ListenBrainz-Token",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Last.fm-API-Schlüssel",
+    "LASTFM_API_KEY_HINT": "Nutzt den Last.fm-API-Schlüssel aus den Musik-API-Einstellungen (Subsonic-Scrobbling). Hier wird kein Schlüssel gespeichert.",
     "LASTFM_API_SECRET": "Last.fm-API-Geheimnis",
+    "ARTIST_IMAGES": "Künstlerbilder",
+    "THEAUDIODB_API_KEY": "TheAudioDB API-Schlüssel",
+    "FANART_API_KEY": "fanart.tv API-Schlüssel",
+    "ARTIST_IMAGES_CACHE_DAYS": "Cache-Tage für Künstlerbilder",
     "LASTFM_USERNAME": "Last.fm-Benutzername",
     "MUSIC_SCROBBLING": "Musik-Scrobbling",
     "CONNECT_LASTFM": "Last.fm verbinden",
@@ -4399,6 +4414,19 @@
       "FILTER_ALL": "Alle Warteschlangen",
       "FAILED_ONLY": "Nur fehlgeschlagene",
       "NO_MATCH": "Keine Warteschlange entspricht diesem Filter."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} ausgewählt",
+      "CANCEL_CONFIRM": "Ausgewählte Jobs abbrechen ({count})?",
+      "CANCEL_RESULT_ALL": "Abgebrochene Jobs: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Abgebrochene Jobs: {cancelled} von {total}. Nicht möglich bei {failed}.",
+      "CANCEL_RESULT_NONE": "Keiner der ausgewählten Jobs konnte abgebrochen werden ({total}).",
+      "TARGET_TITLE": "Titel",
+      "TARGET_SOURCE": "Quelle",
+      "TARGET_LANE": "Warteschlange",
+      "REGEX_PLACEHOLDER": "Passende Jobs auswählen",
+      "SELECT_JOB": "Job auswählen",
+      "SELECT_ALL_SHOWN": "Alle angezeigten Jobs auswählen"
     }
   }
 }

@@ -2079,7 +2079,11 @@ fn refresh_jolpica_league(
                         preserve_cached_jolpica_classifications(code, &mut entry.event, &covered_days);
                         unsettled_days.extend(covered_days.iter().copied());
                     }
-                    Ok(jolpica::EnrichOutcome::StoppedAtBudget) => {
+                    Ok(jolpica::EnrichOutcome::StoppedAtBudget(results_failed)) => {
+                        if results_failed {
+                            warn!("could not enrich {code} {} before the run budget ended", entry.event.id);
+                            failures.push(format!("{code} {}", entry.event.id));
+                        }
                         out.stopped = true;
                         break;
                     }
@@ -2285,6 +2289,43 @@ mod tests {
 
     fn nfl_settings() -> Settings {
         configured(&format!(r#"{{"leagues":["nfl"],"days_ahead":1,"timezone":"UTC","espn_base_url":"{BASE}"}}"#))
+    }
+
+    #[test]
+    fn a_budget_stop_after_a_failed_endpoint_is_recorded_as_a_failure() {
+        use std::{cell::RefCell, rc::Rc};
+
+        const RACES_2026: &str = include_str!("../tests/fixtures/jolpica_races_2026.json");
+        mock::reset();
+        let after_r2 = time::rfc3339_unix("2026-03-16T12:00:00Z").expect("fixture instant");
+        mock::set_now(after_r2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        let provider = jolpica::Provider::new(BASE);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 16).expect("fixture date");
+        let tz = chrono_tz::Tz::UTC;
+        let seen: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let seen_enrich = Rc::clone(&seen);
+        let mut failures: Vec<String> = Vec::new();
+        let out = refresh_jolpica_league(
+            &provider,
+            "f1-jolpica",
+            today,
+            2,
+            &tz,
+            i64::MAX,
+            &mut failures,
+            move |entry: &mut jolpica::RaceEntry, _, _, _| {
+                *seen_enrich.borrow_mut() = Some(entry.event.id.clone());
+                Ok(jolpica::EnrichOutcome::StoppedAtBudget(true))
+            },
+        );
+        let enriched_id = seen.borrow().clone().expect("one race was enriched");
+        assert!(out.stopped);
+        assert_eq!(
+            failures,
+            [format!("f1-jolpica {enriched_id}")],
+            "the provider failure is not excused by the budget stop"
+        );
     }
 
     #[test]

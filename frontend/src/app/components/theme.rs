@@ -28,6 +28,7 @@ const THEME_VINTAGE_NEUTRAL: &str = "vintage-neutral";
 const THEME_DRACULA: &str = "dracula";
 const THEME_NORD: &str = "nord";
 const THEME_GRAPEROOT_DARK: &str = "graperoot-dark";
+const THEME_GRAPHITE: &str = "graphite";
 const THEME_CVD_FRIENDLY_DARK: &str = "cvd-friendly-dark";
 const THEME_CVD_FRIENDLY_BRIGHT: &str = "cvd-friendly-bright";
 const THEME_VIBRANT_ELEGANCE: &str = "vibrant-elegance";
@@ -37,6 +38,7 @@ pub enum Theme {
     Dark,
     RefinedDark,
     GraperootDark,
+    Graphite,
     Nord,
     Dracula,
     Aurora,
@@ -65,6 +67,7 @@ impl Display for Theme {
                 Theme::Dark => THEME_DARK,
                 Theme::RefinedDark => THEME_REFINED_DARK,
                 Theme::GraperootDark => THEME_GRAPEROOT_DARK,
+                Theme::Graphite => THEME_GRAPHITE,
                 Theme::Nord => THEME_NORD,
                 Theme::Dracula => THEME_DRACULA,
                 Theme::Aurora => THEME_AURORA,
@@ -95,6 +98,7 @@ impl FromStr for Theme {
             THEME_DARK => Ok(Theme::Dark),
             THEME_REFINED_DARK => Ok(Theme::RefinedDark),
             THEME_GRAPEROOT_DARK => Ok(Theme::GraperootDark),
+            THEME_GRAPHITE => Ok(Theme::Graphite),
             THEME_NORD => Ok(Theme::Nord),
             THEME_DRACULA => Ok(Theme::Dracula),
             THEME_AURORA => Ok(Theme::Aurora),
@@ -118,9 +122,10 @@ impl FromStr for Theme {
 }
 
 impl Theme {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Theme::Dark,
         Theme::RefinedDark,
+        Theme::Graphite,
         Theme::GraperootDark,
         Theme::Nord,
         Theme::Dracula,
@@ -148,6 +153,7 @@ impl Theme {
             Theme::Dark => "Dark",
             Theme::RefinedDark => "Refined Dark",
             Theme::GraperootDark => "GrapeRoot Dark",
+            Theme::Graphite => "Graphite",
             Theme::Dracula => "Dracula",
             Theme::Nord => "Nord",
             Theme::Monokai => "Monokai",
@@ -202,6 +208,7 @@ impl Theme {
             Theme::Dark => remove_local_storage_item(TP_THEME_KEY),
             Theme::RefinedDark
             | Theme::GraperootDark
+            | Theme::Graphite
             | Theme::Nord
             | Theme::Dracula
             | Theme::Aurora
@@ -254,7 +261,7 @@ impl Theme {
 mod scss_tests {
     use super::Theme;
 
-    const DARK_THEME_STYLES: [(&str, &str); 12] = [
+    const DARK_THEME_STYLES: [(&str, &str); 13] = [
         ("aurora", include_str!("../../../scss/themes/_theme-aurora.scss")),
         ("clubroom-contrast", include_str!("../../../scss/themes/_theme-clubroom-contrast.scss")),
         ("cvd-friendly-dark", include_str!("../../../scss/themes/_theme-cvd-friendly-dark.scss")),
@@ -262,6 +269,7 @@ mod scss_tests {
         ("dopamine", include_str!("../../../scss/themes/_theme-dopamine.scss")),
         ("dracula", include_str!("../../../scss/themes/_theme-dracula.scss")),
         ("graperoot-dark", include_str!("../../../scss/themes/_theme-graperoot-dark.scss")),
+        ("graphite", include_str!("../../../scss/themes/_theme-graphite.scss")),
         ("mermaidcore", include_str!("../../../scss/themes/_theme-mermaidcore.scss")),
         ("monokai", include_str!("../../../scss/themes/_theme-monokai.scss")),
         ("nord", include_str!("../../../scss/themes/_theme-nord.scss")),
@@ -373,7 +381,7 @@ mod scss_tests {
     }
 
     /// Every theme file, by the `data-theme` value it serves.
-    const ALL_THEME_STYLES: [(&str, &str); 20] = [
+    const ALL_THEME_STYLES: [(&str, &str); 21] = [
         ("aurora", include_str!("../../../scss/themes/_theme-aurora.scss")),
         ("banana-yellow", include_str!("../../../scss/themes/_theme-banana-yellow.scss")),
         ("bright", include_str!("../../../scss/themes/_theme-bright.scss")),
@@ -385,6 +393,7 @@ mod scss_tests {
         ("dopamine", include_str!("../../../scss/themes/_theme-dopamine.scss")),
         ("dracula", include_str!("../../../scss/themes/_theme-dracula.scss")),
         ("graperoot-dark", include_str!("../../../scss/themes/_theme-graperoot-dark.scss")),
+        ("graphite", include_str!("../../../scss/themes/_theme-graphite.scss")),
         ("mermaidcore", include_str!("../../../scss/themes/_theme-mermaidcore.scss")),
         ("monokai", include_str!("../../../scss/themes/_theme-monokai.scss")),
         ("nature-pure", include_str!("../../../scss/themes/_theme-nature-pure.scss")),

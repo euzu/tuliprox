@@ -449,6 +449,7 @@ async fn loss_list_is_capped_and_the_csv_says_so() {
         &analytics_input,
         &[],
         &[],
+        &[],
         Some(&CatchupLossData { summary, outputs: vec![] }),
     );
     let lines: Vec<&str> = loss_csv.lines().collect();
@@ -494,6 +495,7 @@ fn output_status_carried_dropped_and_not_supported() {
         "/tmp",
         &analytics_input,
         &watch,
+        &watch,
         &[],
         Some(&CatchupLossData { summary: tracker.summary(), outputs }),
     );
@@ -520,6 +522,53 @@ fn output_status_carried_dropped_and_not_supported() {
                 status: "not_supported".to_string(),
                 carried: 0,
                 dropped: 2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn output_status_uses_the_view_of_its_own_output() {
+    let mut tracker = CatchupLossTracker::new();
+    let mut base_items = vec![catchup_item("A", "G1"), catchup_item("B", "G1")];
+    base_items[0].header.chno = 1;
+    base_items[1].header.chno = 2;
+    for item in &base_items {
+        tracker.note_input_item(item);
+    }
+    // The Xtream view numbers its channels differently and adds a curated channel at Chno 1.
+    let mut xtream_items = vec![catchup_item("A", "G1"), catchup_item("B", "G1"), catchup_item("C", "G1")];
+    xtream_items[0].header.chno = 2;
+    xtream_items[1].header.chno = 3;
+    xtream_items[2].header.chno = 1;
+    let outputs = vec![
+        CatchupOutputSpec {
+            output: TargetType::M3u,
+            filter: Some(get_filter("Chno = 1", None).expect("filter parses")),
+        },
+        CatchupOutputSpec { output: TargetType::Xtream, filter: None },
+    ];
+    let analytics_input = TargetAnalyticsInput::new(Arc::new(SourceAnalyticsInfo::default()));
+    let base = one_group(base_items);
+    let xtream = one_group(xtream_items);
+    let (dto, ..) = compute_target_analytics(
+        "/tmp",
+        &analytics_input,
+        &base,
+        &xtream,
+        &[],
+        Some(&CatchupLossData { summary: tracker.summary(), outputs }),
+    );
+    let catchup = dto.catchup.expect("catchup analytics present");
+    assert_eq!(
+        catchup.outputs,
+        vec![
+            CatchupOutputAnalytics { output: TargetType::M3u, status: "supported".to_string(), carried: 1, dropped: 1 },
+            CatchupOutputAnalytics {
+                output: TargetType::Xtream,
+                status: "supported".to_string(),
+                carried: 3,
+                dropped: 0
             },
         ]
     );

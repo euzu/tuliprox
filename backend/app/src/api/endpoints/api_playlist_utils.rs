@@ -27,7 +27,8 @@ use axum::response::IntoResponse;
 use serde_json::json;
 use shared::{
     model::{
-        ImdbRatingSource, InputPersistence, PlaylistItem, PlaylistItemHeader, TargetType, UiPlaylistItem, XtreamCluster,
+        ImdbRatingSource, InputPersistence, PlaylistItem, PlaylistItemHeader, TargetType, UiPlaylistItem,
+        XtreamCluster, XtreamPlaylistItem,
     },
     utils::{
         concat_path, concat_path_leading_slash, interner_gc, is_valid_provider_rating, seal_web_ui_resource_url,
@@ -37,6 +38,10 @@ use shared::{
 use std::{collections::HashSet, sync::Arc};
 use tokio_stream::StreamExt;
 use tuliprox_core::{model::ImdbConfig, utils::memory::release_free_heap};
+use tuliprox_repository::{
+    failover_group_repository::FailoverGroupTargetData,
+    target_stream_item::{failover_groups_enabled, ResolvedStreamTarget},
+};
 
 pub(in crate::api::endpoints) const STALKER_RESOURCE_SCHEME: &str = "stalker://";
 
@@ -163,6 +168,24 @@ async fn merge_target_hidden_explorer_items(
     apply_overlay_target(items, target, app_state).await;
 }
 
+async fn failover_groups_of(target: &ConfigTarget, app_state: &Arc<AppState>) -> Option<Arc<FailoverGroupTargetData>> {
+    if !failover_groups_enabled(target) {
+        return None;
+    }
+    let playlists = &app_state.playlists;
+    Some(playlists.failover_groups.get_or_load(&app_state.app_config, playlists, target).await)
+}
+
+/// The explorer row of `item`; the row of a failover group carries the archive of its playable members.
+fn classified_explorer_item(
+    app_state: &Arc<AppState>,
+    groups: Option<&FailoverGroupTargetData>,
+    item: XtreamPlaylistItem,
+) -> UiPlaylistItem {
+    let classified = groups.map_or(ResolvedStreamTarget::Item, |groups| groups.classify(item.virtual_id));
+    target_explorer_item(app_state, &classified, item)
+}
+
 pub(in crate::api::endpoints) async fn get_playlist_for_target(
     cfg_target: Option<&ConfigTarget>,
     app_state: &Arc<AppState>,
@@ -176,6 +199,9 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
     let encrypt_secret = app_state.get_encrypt_secret();
     if let Some(target) = cfg_target {
         if target.has_output(TargetType::Xtream) {
+            // Nothing may wait for this while the rows are collected: loading waits for a publication, and a
+            // publication waits for the open iterator.
+            let groups = if explorer { failover_groups_of(target, app_state).await } else { None };
             let Some(channel_iterator) = iter_raw_xtream_target_playlist(&app_state.app_config, target, cluster).await
             else {
                 return empty_json_list_response();
@@ -185,19 +211,16 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
                 let mut items = collect_explorer_items(
                     channel_iterator,
                     |item| {
-                        if visible_in_target_listing(cluster, &item) {
-                            Some(rewrite_resource_url(
-                                &encrypt_secret,
-                                &resource_url,
-                                apply_raw_item_effective_rating(target_explorer_item(app_state, item), imdb_config),
-                            ))
-                        } else {
-                            None
-                        }
+                        visible_in_target_listing(cluster, &item).then(|| {
+                            let ui_item = classified_explorer_item(app_state, groups.as_deref(), item);
+                            let ui_item = apply_raw_item_effective_rating(ui_item, imdb_config);
+                            rewrite_resource_url(&encrypt_secret, &resource_url, ui_item)
+                        })
                     },
                     &target.name,
                 )
                 .await;
+
                 merge_target_hidden_explorer_items(
                     &mut items,
                     target,

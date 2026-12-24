@@ -20,8 +20,8 @@ use crate::{
     use_default_form_reducer,
 };
 use shared::model::{
-    DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, MetadataLogConfigDto, MetadataUpdateConfigDto,
-    MusicBrainzConfigDto, ProbeConfigDto, ResolveConfigDto, TmdbConfigDto,
+    DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, LastFmInfoConfigDto, MetadataLogConfigDto,
+    MetadataUpdateConfigDto, MusicBrainzConfigDto, ProbeConfigDto, ResolveConfigDto, TmdbConfigDto,
 };
 use std::rc::Rc;
 use yew::prelude::*;
@@ -56,6 +56,8 @@ const LABEL_FFPROBE_LIVE_PROBE_SIZE: &str = "LABEL.METADATA_FFPROBE_LIVE_PROBE_S
 const LABEL_TMDB: &str = "LABEL.TMDB";
 const LABEL_DEEZER: &str = "LABEL.DEEZER";
 const LABEL_MUSICBRAINZ: &str = "LABEL.MUSICBRAINZ";
+const LABEL_LASTFM: &str = "LABEL.LASTFM";
+const LABEL_LASTFM_API_KEY_HINT: &str = "LABEL.LASTFM_API_KEY_HINT";
 const LABEL_SIMILAR_ARTISTS: &str = "LABEL.SIMILAR_ARTISTS";
 const LABEL_RATE_LIMIT_PER_SEC: &str = "LABEL.RATE_LIMIT_PER_SEC";
 const LABEL_LOG: &str = "LABEL.LOG";
@@ -206,6 +208,16 @@ generate_form_reducer!(
 );
 
 generate_form_reducer!(
+    state: LastFmInfoConfigFormState { form: LastFmInfoConfigDto },
+    action_name: LastFmInfoConfigFormAction,
+    fields {
+        Enabled => enabled: bool,
+        CacheDays => cache_days: u32,
+        Language => language: String,
+    }
+);
+
+generate_form_reducer!(
     state: ImdbConfigFormState { form: ImdbConfigDto },
     action_name: ImdbConfigFormAction,
     fields {
@@ -240,6 +252,8 @@ pub fn MetadataUpdateConfigView() -> Html {
         use_reducer(|| DeezerConfigFormState { form: DeezerConfigDto::default(), modified: false });
     let musicbrainz_state: UseReducerHandle<MusicBrainzConfigFormState> =
         use_reducer(|| MusicBrainzConfigFormState { form: MusicBrainzConfigDto::default(), modified: false });
+    let lastfm_state: UseReducerHandle<LastFmInfoConfigFormState> =
+        use_reducer(|| LastFmInfoConfigFormState { form: LastFmInfoConfigDto::default(), modified: false });
     let imdb_state: UseReducerHandle<ImdbConfigFormState> =
         use_default_form_reducer!(ImdbConfigFormState { form: ImdbConfigDto::default() });
 
@@ -253,6 +267,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             (tmdb_state.form.clone(), tmdb_state.modified),
             (deezer_state.form.clone(), deezer_state.modified),
             (musicbrainz_state.form.clone(), musicbrainz_state.modified),
+            (lastfm_state.form.clone(), lastfm_state.modified),
             (imdb_state.form.clone(), imdb_state.modified),
         );
         use_emit_mapped(
@@ -267,6 +282,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 (tmdb, tmdb_modified),
                 (deezer, deezer_modified),
                 (musicbrainz, musicbrainz_modified),
+                (lastfm, lastfm_modified),
                 (imdb, imdb_modified),
             )| {
                 let mut merged = form;
@@ -277,6 +293,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                 merged.tmdb = tmdb;
                 merged.deezer = deezer;
                 merged.musicbrainz = musicbrainz;
+                merged.lastfm = lastfm;
                 merged.imdb = imdb;
                 ConfigForm::MetadataUpdate(
                     form_modified
@@ -287,6 +304,7 @@ pub fn MetadataUpdateConfigView() -> Html {
                         || tmdb_modified
                         || deezer_modified
                         || musicbrainz_modified
+                        || lastfm_modified
                         || imdb_modified,
                     merged,
                 )
@@ -303,6 +321,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let tmdb_state = tmdb_state.clone();
         let deezer_state = deezer_state.clone();
         let musicbrainz_state = musicbrainz_state.clone();
+        let lastfm_state = lastfm_state.clone();
         let imdb_state = imdb_state.clone();
 
         let metadata_update_cfg =
@@ -316,6 +335,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             tmdb_state.dispatch(TmdbConfigFormAction::SetAll(cfg.tmdb.clone()));
             deezer_state.dispatch(DeezerConfigFormAction::SetAll(cfg.deezer.clone()));
             musicbrainz_state.dispatch(MusicBrainzConfigFormAction::SetAll(cfg.musicbrainz.clone()));
+            lastfm_state.dispatch(LastFmInfoConfigFormAction::SetAll(cfg.lastfm.clone()));
             imdb_state.dispatch(ImdbConfigFormAction::SetAll(cfg.imdb.clone()));
             || ()
         });
@@ -344,6 +364,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let tmdb = &tmdb_state.form;
         let deezer = &deezer_state.form;
         let musicbrainz = &musicbrainz_state.form;
+        let lastfm = &lastfm_state.form;
         let imdb = &imdb_state.form;
 
         html! {
@@ -395,6 +416,14 @@ pub fn MetadataUpdateConfigView() -> Html {
                     <h1>{translate.t(LABEL_MUSICBRAINZ)}</h1>
                     { config_field_bool!(musicbrainz, translate.t(LABEL_ENABLED), enabled) }
                     { config_field!(musicbrainz, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days) }
+                </Card>
+
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_LASTFM)}</h1>
+                    { config_field_bool!(lastfm, translate.t(LABEL_ENABLED), enabled) }
+                    { config_field!(lastfm, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days) }
+                    { config_field!(lastfm, translate.t(LABEL_LANGUAGE), language) }
+                    <div class="tp__metadata-update-config-view__hint">{translate.t(LABEL_LASTFM_API_KEY_HINT)}</div>
                 </Card>
 
                 <Card class="tp__config-view__card">
@@ -594,6 +623,14 @@ pub fn MetadataUpdateConfigView() -> Html {
                     <h1>{translate.t(LABEL_MUSICBRAINZ)}</h1>
                     { edit_field_bool!(musicbrainz_state, translate.t(LABEL_ENABLED), enabled, MusicBrainzConfigFormAction::Enabled) }
                     { edit_field_number_u32!(musicbrainz_state, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, MusicBrainzConfigFormAction::CacheDays) }
+                </Card>
+
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_LASTFM)}</h1>
+                    { edit_field_bool!(lastfm_state, translate.t(LABEL_ENABLED), enabled, LastFmInfoConfigFormAction::Enabled) }
+                    { edit_field_number_u32!(lastfm_state, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, LastFmInfoConfigFormAction::CacheDays) }
+                    { edit_field_text!(lastfm_state, translate.t(LABEL_LANGUAGE), language, LastFmInfoConfigFormAction::Language) }
+                    <div class="tp__metadata-update-config-view__hint">{translate.t(LABEL_LASTFM_API_KEY_HINT)}</div>
                 </Card>
 
                 <Card class="tp__config-view__card">

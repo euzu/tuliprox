@@ -503,7 +503,7 @@
       "TYPE": "XMLTV para una guía con canales y programas, ICS para un calendario que se convierte en un canal.",
       "INPUT": "La entrada cuya cuenta entrega la guía (`auto`). La dirección sigue su URL, usuario y contraseña. Elija URL propia para cualquier otra guía.",
       "URL": "URL o ruta local de la guía. Todas las entradas conectadas comparten una sola descarga, salvo que las entradas usen rutas de proxy o encabezados diferentes, lo que puede causar descargas separadas.",
-      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee.",
+      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee. 0 descarga en cada actualización; solo se reutiliza una copia de la misma fuente de los últimos dos minutos.",
       "CHANNEL_ID": "ID del canal que se crea a partir del calendario. Los canales de la lista hacen referencia a él con su ID EPG.",
       "CHANNEL_TITLE": "Nombre visible del canal del calendario. Vacío usa el ID de canal.",
       "MATCH_NAMES": "Más nombres con los que la coincidencia inteligente encuentra el canal del calendario.",
@@ -1012,6 +1012,11 @@
       "ENABLED": "Completa los años, géneros y portadas que faltan en los álbumes desde MusicBrainz y Cover Art Archive.\n\nLas etiquetas y las portadas existentes nunca se reemplazan. Solo se envían nombres de artistas y álbumes; no se necesita clave.",
       "CACHE_DAYS": "Días hasta que se vuelve a consultar un álbum al que aún le falta algo."
     },
+    "LAST_FM_INFO_CONFIG": {
+      "ENABLED": "Busca además biografías de artistas y artistas similares en Last.fm.\n\nLos reproductores muestran la biografía, el enlace de Last.fm y los artistas similares. Solo se envían nombres de artista.",
+      "CACHE_DAYS": "Días que una consulta a Last.fm permanece guardada antes de repetirse.\n\nSolo se envían nombres de artista; la clave API permanece en los ajustes de la API de música.",
+      "LANGUAGE": "Idioma de dos letras de la biografía, por ejemplo en o de.\n\nLast.fm responde en este idioma cuando lo tiene."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "Habilita el índice de valoraciones de IMDb.\n\nSi se desactiva, no se carga ningún conjunto de datos ni se usa memoria.",
       "URL": "Origen de descarga del conjunto de datos de valoraciones de IMDb.\n\nUn valor vacío usa la URL predeterminada: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -1312,6 +1317,11 @@
     "LISTEN_BRAINZ_CONFIG": {
       "ENABLED": "Reenvía las reproducciones a ListenBrainz con el token propio de cada usuario.",
       "API_URL": "URL base de la API de ListenBrainz."
+    },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "Tu clave API de TheAudioDB. Con una clave se piden allí imágenes para los artistas que no tienen.\n\nSolo se envía el nombre del artista o su ID de MusicBrainz.",
+      "FANART_API_KEY": "Tu clave API de fanart.tv. Con una clave se consulta fanart.tv cuando TheAudioDB no tiene imagen o no se usa.\n\nAllí solo se encuentran artistas con ID de MusicBrainz.",
+      "CACHE_DAYS": "Días hasta volver a buscar un artista sin imagen encontrada. Mínimo 1."
     },
     "LAST_FM_CONFIG": {
       "ENABLED": "Reenvía las reproducciones a Last.fm con la cuenta conectada de cada usuario. Requiere la clave y el secreto de API siguientes.",
@@ -3217,7 +3227,12 @@
     "LISTENBRAINZ_TOKEN": "Token de ListenBrainz",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Clave de API de Last.fm",
+    "LASTFM_API_KEY_HINT": "Usa la clave API de Last.fm de los ajustes de la API de música (scrobbling de Subsonic). Aquí no se guarda ninguna clave.",
     "LASTFM_API_SECRET": "Secreto de API de Last.fm",
+    "ARTIST_IMAGES": "Imágenes de artistas",
+    "THEAUDIODB_API_KEY": "Clave API de TheAudioDB",
+    "FANART_API_KEY": "Clave API de fanart.tv",
+    "ARTIST_IMAGES_CACHE_DAYS": "Días de caché de imágenes de artistas",
     "LASTFM_USERNAME": "Nombre de usuario de Last.fm",
     "MUSIC_SCROBBLING": "Scrobbling de música",
     "CONNECT_LASTFM": "Conectar Last.fm",
@@ -4399,6 +4414,19 @@
       "FILTER_ALL": "Todas las colas",
       "FAILED_ONLY": "Solo fallidas",
       "NO_MATCH": "Ninguna cola coincide con este filtro."
+    },
+    "SELECTION": {
+      "SELECTED_COUNT": "{count} seleccionados",
+      "CANCEL_CONFIRM": "¿Cancelar los trabajos seleccionados ({count})?",
+      "CANCEL_RESULT_ALL": "Trabajos cancelados: {cancelled}.",
+      "CANCEL_RESULT_PARTIAL": "Trabajos cancelados: {cancelled} de {total}. No fue posible en {failed}.",
+      "CANCEL_RESULT_NONE": "No se pudo cancelar ninguno de los trabajos seleccionados ({total}).",
+      "TARGET_TITLE": "Título",
+      "TARGET_SOURCE": "Fuente",
+      "TARGET_LANE": "Cola",
+      "REGEX_PLACEHOLDER": "Seleccionar trabajos coincidentes",
+      "SELECT_JOB": "Seleccionar trabajo",
+      "SELECT_ALL_SHOWN": "Seleccionar todos los trabajos mostrados"
     }
   }
 }

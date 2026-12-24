@@ -4,6 +4,7 @@
 mod job_format;
 mod job_lane_stats;
 mod job_queue_panel;
+mod job_selection;
 mod jobs_view;
 mod use_job_refresh;
 

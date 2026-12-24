@@ -211,9 +211,22 @@ async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.metadata()).await?
 }
 
-/// On Windows an open handle would make a concurrent replacement of the file fail, so the file is not opened.
+/// On Windows the file is opened with read access under full sharing, so a denied read refuses
+/// the tag while a concurrent replacement of the file still succeeds.
 #[cfg(windows)]
-async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> { tokio::fs::metadata(path).await }
+async fn readable_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)?
+            .metadata()
+    })
+    .await?
+}
 
 /// Feeds the modification time in nanoseconds into the hash. A file changed
 /// less than the recent window ago (or in the future) refuses the tag.

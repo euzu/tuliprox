@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New dark theme Graphite: neutral dark grey without a blue tint.
+- Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).
+- Artist biographies and similar artists from Last.fm for `getArtistInfo` and `getArtistInfo2` (`metadata_update.lastfm`, uses the scrobbling API key).
+- The Jobs page can select waiting and running jobs and cancel them together after one confirmation.
+- Fixed: a failover group whose representative has no catch-up but a member does now shows catch-up in the Playlist Explorer.
+- Fixed: the update page shows a target only after a published update, and a failed run no longer moves its time.
+- Fixed: a Matchday cache reset whose epoch write failed still drops the automatic matches at the next read.
+- Fixed: a Matchday run whose enrichments failed before the budget ended no longer reports all is fine.
+- Fixed: a user database in the old storage format with short user rows now gets the merge guard after migration.
 - **Manage mapping and template files in the Web UI.** The Mappings and Templates pages create, rename and delete files
   and move a single mapping or template into another or a new file, with a preview of the merge order. The same over the
   API: `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes`, and the MCP tools
@@ -14,6 +23,8 @@
 - **Publish single channels in a target.** Select channels in the Explorer and publish only these in a target, or add
   them to the groups that the target already has. The bouquet editor lists the chosen channels and shows which ones the
   input no longer has. Also available as `/api/v1/target-bouquets/channels`.
+- The bouquet editor no longer overwrites a selection that was changed somewhere else in the meantime. It asks to
+  reload before saving.
 - Messages in the Web UI are a neutral box with a coloured line at the side instead of a fully coloured one, and stay
   inside the screen on a phone. "Configuration on server changed" stays for 15 seconds, with a line that shows the
   remaining time, and a repeated message starts its time again instead of showing up twice.
@@ -24,6 +35,11 @@
   kept in the backup directory. With `auto_write_config_files: false` nothing is moved and the old form keeps working.
   Versions before this one do not know `input`, so restore the backup before going back.
   In the Source Editor the EPG block has a selection for the input, and an input form only offers EPG blocks.
+- Fixed: a saved channel order is no longer ignored when the persist filter removes the duplicate of a channel.
+- Fixed: on Windows a playlist file without read permission no longer counts as unchanged.
+- Fixed: the catch-up figures of an M3U output count its own channels and numbers instead of those of the Xtream output.
+- Fixed: switching deduplicate off and on again in the target form keeps all its settings.
+- Fixed: the guide page no longer marks another target after the targets were reordered.
 - Fixed: mapping scripts count only the values of a split result toward the 1 MiB text limit, and a limit failure
   inside `for_each` or a block is reported instead of silently dropped.
 - Fixed: saving users keeps `${env:VAR}` references of a changed rule when another rule is added or removed, and
@@ -45,6 +61,8 @@
 - Fixed: after a damaged MusicBrainz facts file all albums that need year, genre or cover are looked up again.
 - Fixed: a Matchday cache reset that could not be saved is no longer undone when only the failures are cleared
   afterwards.
+- Fixed: after a damaged MusicBrainz facts file the music library is also rebuilt when no album was found again.
+- Fixed: the Deezer artwork run no longer drops the cache of albums whose catalog row could not be read.
 
 - **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
   the members also stay in their own playlist group, beside the group channel.

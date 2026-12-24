@@ -44,19 +44,39 @@ fn chosen_channels(items: &[Rc<UiPlaylistItem>]) -> BTreeMap<String, ChosenChann
     chosen
 }
 
-/// Whether `removed` names every single channel left. An alias account has another input name, the id decides.
+/// Whether `removed` names every single channel left. The input and the id decide.
 fn removes_all(chosen: &[ChosenChannelDto], removed: &BTreeMap<String, ChosenChannelsDto>) -> bool {
     !chosen.is_empty()
-        && chosen
-            .iter()
-            .all(|channel| removed.values().any(|removed| removed.of_kind(channel.kind).contains_key(&channel.id)))
+        && chosen.iter().all(|channel| {
+            removed.get(&channel.input).is_some_and(|removed| removed.of_kind(channel.kind).contains_key(&channel.id))
+        })
+}
+
+/// The parent input of an account name. Stored channels carry the parent name, the Explorer can carry an alias.
+fn parent_input_name(sources: &SourcesConfigDto, name: &str) -> String {
+    let is_alias_of = |input: &&shared::model::ConfigInputDto| {
+        input.aliases.iter().flatten().any(|alias| alias.name.as_ref() == name)
+    };
+    sources.inputs.iter().find(is_alias_of).map_or_else(|| name.to_string(), |input| input.name.as_ref().to_string())
 }
 
 /// Without any group or channel the target would publish everything. An unreadable answer is left to the server.
-async fn leaves_nothing_chosen(target: &str, removed: &BTreeMap<String, ChosenChannelsDto>) -> bool {
+async fn leaves_nothing_chosen(
+    target: &str,
+    removed: &BTreeMap<String, ChosenChannelsDto>,
+    sources: Option<&SourcesConfigDto>,
+) -> bool {
+    let mut by_parent = BTreeMap::<String, ChosenChannelsDto>::new();
+    for (input, chosen) in removed {
+        let parent = sources.map_or_else(|| input.clone(), |sources| parent_input_name(sources, input));
+        let known = by_parent.entry(parent).or_default();
+        for kind in OverrideItemKind::ALL {
+            known.of_kind_mut(kind).extend(chosen.of_kind(kind).clone());
+        }
+    }
     match (TargetBouquetService::fetch_target_status(target).await, TargetBouquetService::fetch_channels(target).await)
     {
-        (Ok(status), Ok(chosen)) => status.group_count == 0 && removes_all(&chosen, removed),
+        (Ok(status), Ok(chosen)) => status.group_count == 0 && removes_all(&chosen, &by_parent),
         _ => false,
     }
 }
@@ -64,19 +84,13 @@ async fn leaves_nothing_chosen(target: &str, removed: &BTreeMap<String, ChosenCh
 /// The targets that get their channels from every input of the selection.
 fn targets_of(sources: &SourcesConfigDto, items: &[Rc<UiPlaylistItem>]) -> Vec<String> {
     let names: HashSet<&str> = items.iter().map(|item| item.input_name.as_ref()).collect();
-    let parents: HashSet<&str> = names
-        .into_iter()
-        .map(|name| {
-            let is_alias_of = |input: &&shared::model::ConfigInputDto| {
-                input.aliases.iter().flatten().any(|alias| alias.name.as_ref() == name)
-            };
-            sources.inputs.iter().find(is_alias_of).map_or(name, |input| input.name.as_ref())
-        })
-        .collect();
+    let parents: HashSet<String> = names.into_iter().map(|name| parent_input_name(sources, name)).collect();
     sources
         .sources
         .iter()
-        .filter(|source| parents.iter().all(|parent| source.inputs.iter().any(|input| input.as_ref() == *parent)))
+        .filter(|source| {
+            parents.iter().all(|parent| source.inputs.iter().any(|input| input.as_ref() == parent.as_str()))
+        })
         .flat_map(|source| source.targets.iter().map(|target| target.name.clone()))
         .collect()
 }
@@ -111,12 +125,15 @@ pub fn ChannelChoice(props: &ChannelChoiceProps) -> Html {
     let on_choice = {
         let (items, target, is_saving) = (props.items.clone(), target.clone(), is_saving.clone());
         let (services, translate, dialog) = (services.clone(), translate.clone(), dialog.clone());
+        let app_config = config_ctx.as_ref().and_then(|ctx| ctx.config.clone());
         move |choice: Choice| {
             let (items, target, is_saving) = (items.clone(), target.clone(), is_saving.clone());
             let (services, translate, dialog) = (services.clone(), translate.clone(), dialog.clone());
+            let app_config = app_config.clone();
             Callback::from(move |_: String| {
                 let (items, target, is_saving) = (items.clone(), target.clone(), is_saving.clone());
                 let (services, translate, dialog) = (services.clone(), translate.clone(), dialog.clone());
+                let app_config = app_config.clone();
                 spawn_local(async move {
                     if choice == Choice::Only {
                         let question = translate
@@ -131,7 +148,8 @@ pub fn ChannelChoice(props: &ChannelChoiceProps) -> Html {
                     is_saving.set(true);
                     let channels = chosen_channels(&items);
                     let mut allow_everything = false;
-                    if choice == Choice::Remove && leaves_nothing_chosen(&target, &channels).await {
+                    let sources = app_config.as_deref().map(|config| &config.sources);
+                    if choice == Choice::Remove && leaves_nothing_chosen(&target, &channels, sources).await {
                         let question = translate.t("MESSAGES.TARGET_BOUQUET.CONFIRM_LAST_CHANNEL");
                         let confirmed = match dialog.as_ref() {
                             Some(dialog) => dialog.confirm(&question).await == DialogResult::Ok,
@@ -246,10 +264,28 @@ mod tests {
             name: String::new(),
             state: shared::model::OverrideEntryState::Active,
         };
-        let removed = chosen_channels(&[item("a2", "1", "One")]);
+        let removed = chosen_channels(&[item("a", "1", "One")]);
         assert!(removes_all(&[stored("1")], &removed));
         assert!(!removes_all(&[stored("1"), stored("2")], &removed));
         assert!(!removes_all(&[], &removed));
+        let other_input = chosen_channels(&[item("b", "1", "One")]);
+        assert!(!removes_all(&[stored("1")], &other_input), "the same id in another input is another channel");
+    }
+
+    #[test]
+    fn an_alias_account_belongs_to_its_parent_input() {
+        let sources: SourcesConfigDto = serde_json::from_value(serde_json::json!({
+            "inputs": [
+                { "name": "a", "type": "m3u", "url": "http://localhost/a", "aliases": [{ "name": "a2", "url": "http://localhost/a2" }] },
+                { "name": "b", "type": "m3u", "url": "http://localhost/b" }
+            ],
+            "sources": []
+        }))
+        .expect("sources");
+        assert_eq!(
+            (parent_input_name(&sources, "a2"), parent_input_name(&sources, "a"), parent_input_name(&sources, "b")),
+            ("a".to_string(), "a".to_string(), "b".to_string())
+        );
     }
 
     #[test]

@@ -2217,8 +2217,9 @@ channels:
       "1234": Example HD
 ```
 
-The name next to the ID is only for reading. In `groups`, `null` publishes every group of the kind, also those that the
-provider adds later. An empty list publishes no group, only the single channels.
+A selection file that holds channels belongs to this version; older versions cannot read it. The name next to the ID
+is only for reading. In `groups`, `null` publishes every group of the kind, also those that the provider adds later.
+An empty list publishes no group, only the single channels.
 
 Bouquet files are associated with the unique target name rather than the transient numeric target ID used by the Web
 UI. Renaming a target through the Source Editor removes the bouquet stored under the old name; no bouquet is created or

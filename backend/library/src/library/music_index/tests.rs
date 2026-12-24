@@ -1621,7 +1621,8 @@ fn an_explicitly_empty_genre_override_stays_empty() {
         crate::library::AlbumFacts { genre: Some("Pop".to_string()), ..Default::default() },
     );
     let deezer = DeezerArtwork::default();
-    let lookups = MusicLookups { deezer: &deezer, facts: &facts };
+    let images = crate::library::ArtistImages::default();
+    let lookups = MusicLookups { deezer: &deezer, facts: &facts, artist_images: &images };
 
     let without_override =
         MusicIndex::build_with_lookups(&entries, &[scan_dir("/lib")], ARTICLES, lookups, &BTreeMap::new());

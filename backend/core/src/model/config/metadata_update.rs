@@ -2,21 +2,22 @@ use crate::model::macros;
 use shared::{
     defaults::{
         default_deezer_cache_days, default_deezer_rate_limit_per_sec, default_imdb_min_votes, default_imdb_url,
-        default_metadata_ffprobe_analyze_duration, default_metadata_ffprobe_live_analyze_duration,
-        default_metadata_ffprobe_live_probe_size, default_metadata_ffprobe_probe_size,
-        default_metadata_max_resolve_retry_backoff, default_metadata_probe_cooldown,
-        default_metadata_probe_retry_backoff_step_1, default_metadata_probe_retry_backoff_step_2,
-        default_metadata_probe_retry_backoff_step_3, default_metadata_probe_retry_load_retry_delay,
-        default_metadata_progress_log_interval, default_metadata_queue_log_interval,
-        default_metadata_resolve_exhaustion_reset_gap, default_metadata_resolve_min_retry_base,
-        default_metadata_retry_delay, default_metadata_tmdb_cooldown, default_metadata_worker_idle_timeout,
-        default_musicbrainz_cache_days, default_tmdb_cache_duration_days, default_tmdb_language,
-        default_tmdb_match_threshold, default_tmdb_rate_limit_ms,
+        default_lastfm_cache_days, default_lastfm_language, default_metadata_ffprobe_analyze_duration,
+        default_metadata_ffprobe_live_analyze_duration, default_metadata_ffprobe_live_probe_size,
+        default_metadata_ffprobe_probe_size, default_metadata_max_resolve_retry_backoff,
+        default_metadata_probe_cooldown, default_metadata_probe_retry_backoff_step_1,
+        default_metadata_probe_retry_backoff_step_2, default_metadata_probe_retry_backoff_step_3,
+        default_metadata_probe_retry_load_retry_delay, default_metadata_progress_log_interval,
+        default_metadata_queue_log_interval, default_metadata_resolve_exhaustion_reset_gap,
+        default_metadata_resolve_min_retry_base, default_metadata_retry_delay, default_metadata_tmdb_cooldown,
+        default_metadata_worker_idle_timeout, default_musicbrainz_cache_days, default_tmdb_cache_duration_days,
+        default_tmdb_language, default_tmdb_match_threshold, default_tmdb_rate_limit_ms,
     },
     error::TuliproxError,
     model::{
-        ByteSize, Bytes, DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, MetadataLogConfigDto,
-        MetadataUpdateConfigDto, MusicBrainzConfigDto, ProbeConfigDto, ResolveConfigDto, Secs, TmdbConfigDto,
+        ByteSize, Bytes, DeezerConfigDto, FfprobeConfigDto, ImdbConfigDto, ImdbRatingSource, LastFmInfoConfigDto,
+        MetadataLogConfigDto, MetadataUpdateConfigDto, MusicBrainzConfigDto, ProbeConfigDto, ResolveConfigDto, Secs,
+        TmdbConfigDto,
     },
     utils::parse_duration_seconds,
 };
@@ -31,6 +32,7 @@ pub struct MetadataUpdateConfig {
     pub tmdb: TmdbConfig,
     pub deezer: DeezerConfig,
     pub musicbrainz: MusicBrainzConfig,
+    pub lastfm: LastFmInfoConfig,
     pub imdb: ImdbConfig,
     pub retry_delay: String,
     pub retry_delay_secs: u64,
@@ -127,6 +129,19 @@ pub struct MusicBrainzConfig {
 
 impl Default for MusicBrainzConfig {
     fn default() -> Self { Self { enabled: false, cache_days: default_musicbrainz_cache_days() } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastFmInfoConfig {
+    pub enabled: bool,
+    pub cache_days: u32,
+    pub language: String,
+}
+
+impl Default for LastFmInfoConfig {
+    fn default() -> Self {
+        Self { enabled: false, cache_days: default_lastfm_cache_days(), language: default_lastfm_language() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +249,7 @@ impl From<&MetadataUpdateConfigDto> for MetadataUpdateConfig {
             tmdb: TmdbConfig::from(&normalized.tmdb),
             deezer: DeezerConfig::from(&normalized.deezer),
             musicbrainz: MusicBrainzConfig::from(&normalized.musicbrainz),
+            lastfm: LastFmInfoConfig::from(&normalized.lastfm),
             imdb: ImdbConfig::from(&normalized.imdb),
             retry_delay_secs: parse_duration_or_default(
                 &normalized.retry_delay,
@@ -265,6 +281,7 @@ impl From<&MetadataUpdateConfig> for MetadataUpdateConfigDto {
             tmdb: TmdbConfigDto::from(&instance.tmdb),
             deezer: DeezerConfigDto::from(&instance.deezer),
             musicbrainz: MusicBrainzConfigDto::from(&instance.musicbrainz),
+            lastfm: LastFmInfoConfigDto::from(&instance.lastfm),
             imdb: ImdbConfigDto::from(&instance.imdb),
             retry_delay: instance.retry_delay.clone(),
             worker_idle_timeout: instance.worker_idle_timeout.clone(),
@@ -467,6 +484,18 @@ impl From<&MusicBrainzConfigDto> for MusicBrainzConfig {
 impl From<&MusicBrainzConfig> for MusicBrainzConfigDto {
     fn from(instance: &MusicBrainzConfig) -> Self {
         Self { enabled: instance.enabled, cache_days: instance.cache_days }
+    }
+}
+
+impl From<&LastFmInfoConfigDto> for LastFmInfoConfig {
+    fn from(dto: &LastFmInfoConfigDto) -> Self {
+        Self { enabled: dto.enabled, cache_days: dto.cache_days, language: dto.language.clone() }
+    }
+}
+
+impl From<&LastFmInfoConfig> for LastFmInfoConfigDto {
+    fn from(instance: &LastFmInfoConfig) -> Self {
+        Self { enabled: instance.enabled, cache_days: instance.cache_days, language: instance.language.clone() }
     }
 }
 

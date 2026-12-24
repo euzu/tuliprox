@@ -1,15 +1,16 @@
 use crate::{
     api::model::app_state::AppState,
     library::{
-        album_lookups, candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
-        plain_album_lookups, resolve_metadata_storage_path, run_musicbrainz_lookups, AlbumLookups, DeezerClient,
-        DeezerService, MetadataStorage, MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups,
-        MusicOverrideStore, MusicScanDir,
+        album_lookups, artist_image_lookups, candidates_from_scan_dirs, folder_clusters_from_entries,
+        load_artwork as load_deezer_artwork, plain_album_lookups, resolve_metadata_storage_path,
+        run_artist_image_lookups, run_lastfm_lookups, run_musicbrainz_lookups, AlbumLookups, ArtistImageClient,
+        ArtistImages, DeezerClient, DeezerService, LastfmClient, MetadataStorage, MusicBrainzClient, MusicBrainzFacts,
+        MusicIndex, MusicLookups, MusicOverrideStore, MusicScanDir, ResolutionPass,
     },
 };
 use log::{debug, error, info, warn};
 use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail, PlaylistUpdateRunId};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +50,46 @@ fn enabled_scan_dirs(config: &tuliprox_core::model::Config) -> Vec<MusicScanDir>
 /// rebuild forever.
 fn deezer_outcome_needs_rebuild(outcome: &crate::library::ResolutionRunOutcome) -> bool {
     outcome.folders.persisted_changed || (outcome.artwork.downloads > 0 && outcome.cache_persisted)
+}
+
+/// A missing file counts as empty, not as damaged.
+async fn has_damaged_facts(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || MusicBrainzFacts::load(&dir).is_err()).await.unwrap_or(false)
+}
+
+/// The facts for one build. An unreadable file fails the build
+/// while an index stands, so the job can replace it.
+fn load_facts_for_build(dir: Option<&Path>, has_index: bool) -> Result<MusicBrainzFacts, std::io::Error> {
+    match dir.map(MusicBrainzFacts::load) {
+        Some(Err(err)) if has_index => Err(err),
+        Some(Err(err)) => {
+            error!("The music index is built without the MusicBrainz facts, they could not be read: {err}");
+            Ok(MusicBrainzFacts::default())
+        }
+        Some(Ok(facts)) => Ok(facts),
+        None => Ok(MusicBrainzFacts::default()),
+    }
+}
+
+/// The stored artist images for one build, with the same policy
+/// as the facts above.
+fn load_images_for_build(dir: Option<&Path>, has_index: bool) -> Result<ArtistImages, std::io::Error> {
+    match dir.map(ArtistImages::load) {
+        Some(Err(err)) if has_index => Err(err),
+        Some(Err(err)) => {
+            error!("The music index is built without the artist images, they could not be read: {err}");
+            Ok(ArtistImages::default())
+        }
+        Some(Ok(images)) => Ok(images),
+        None => Ok(ArtistImages::default()),
+    }
+}
+
+/// A missing file counts as empty, not as damaged.
+async fn has_damaged_images(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || ArtistImages::load(&dir).is_err()).await.unwrap_or(false)
 }
 
 /// Whether applying the overrides can turn any entry into a
@@ -360,18 +401,17 @@ impl AppState {
             .as_ref()
             .is_some_and(|update| update.musicbrainz.enabled)
             .then(|| storage.musicbrainz_dir());
+        // Stored artist images show only while a source key is set.
+        let images_dir = config
+            .subsonic
+            .as_ref()
+            .is_some_and(|subsonic| subsonic.artist_images.has_any_key())
+            .then(|| storage.artist_images_dir());
         let has_index = self.music_index.load().track_count() > 0;
         let built = tokio::task::spawn_blocking(move || -> Result<MusicIndex, std::io::Error> {
-            let facts = match facts_dir.as_deref().map(MusicBrainzFacts::load) {
-                Some(Err(err)) if has_index => return Err(err),
-                Some(Err(err)) => {
-                    error!("The music index is built without the MusicBrainz facts, they could not be read: {err}");
-                    MusicBrainzFacts::default()
-                }
-                Some(Ok(facts)) => facts,
-                None => MusicBrainzFacts::default(),
-            };
-            let lookups = MusicLookups { deezer: &deezer, facts: &facts };
+            let facts = load_facts_for_build(facts_dir.as_deref(), has_index)?;
+            let images = load_images_for_build(images_dir.as_deref(), has_index)?;
+            let lookups = MusicLookups { deezer: &deezer, facts: &facts, artist_images: &images };
             let mut index =
                 MusicIndex::build_with_lookups(&entries, &scan_dirs, &ignored_articles, lookups, &overrides);
             index.set_partial(!catalog_complete);
@@ -383,7 +423,7 @@ impl AppState {
         .await;
         match built {
             Ok(Err(err)) => {
-                warn!("Music index rebuild keeps the previous index, the MusicBrainz facts could not be read: {err}");
+                warn!("Music index rebuild keeps the previous index, the stored lookup facts could not be read: {err}");
                 // The lookup job replaces an unreadable file.
                 self.spawn_deezer_artwork_job();
                 false
@@ -438,7 +478,9 @@ impl AppState {
                 if let Err(err) = tokio::spawn(async move {
                     // A rebuild starts the next job with the new names.
                     if !job_state.run_deezer_artwork_job().await {
+                        job_state.run_lastfm_job().await;
                         job_state.run_musicbrainz_job().await;
+                        job_state.run_artist_images_job().await;
                     }
                 })
                 .await
@@ -474,8 +516,8 @@ impl AppState {
         if storage.initialize().await.is_err() {
             return false;
         }
-        let entries = match storage.load_all_best_effort().await {
-            Ok(entries) => entries,
+        let (entries, catalog_complete) = match storage.load_all_best_effort_with_completeness().await {
+            Ok(loaded) => loaded,
             Err(err) => {
                 error!("Deezer artwork lookup cannot list the catalog storage: {err}");
                 return false;
@@ -530,8 +572,17 @@ impl AppState {
             shutdown_token.is_cancelled()
                 || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.deezer.enabled)
         };
-        let outcome =
-            service.run_with_resolution(&deezer_config, &entries, &scan_dirs, &overrides, now_secs, &cancelled).await;
+        let outcome = service
+            .run_resolution_pass(ResolutionPass {
+                config: &deezer_config,
+                entries: &entries,
+                scan_dirs: &scan_dirs,
+                overrides: &overrides,
+                now_secs,
+                catalog_complete,
+                cancelled: &cancelled,
+            })
+            .await;
         if deezer_outcome_needs_rebuild(&outcome) {
             // The new index starts the next job, which then knows
             // the final artist names.
@@ -556,6 +607,45 @@ impl AppState {
         };
         service.run_relations(&deezer_config, artists, now_secs, drop_gone, &interrupted).await;
         false
+    }
+
+    /// Looks up biographies and similar artists at Last.fm for the
+    /// artists of the published index. The answers read the stored
+    /// records per request, so the index is not rebuilt for this job.
+    /// Without an API key the run does nothing and warns once.
+    async fn run_lastfm_job(self: &Arc<Self>) {
+        let config = self.app_config.config.load_full();
+        let Some(settings) = config.metadata_update.as_ref().map(|update| update.lastfm.clone()) else {
+            return;
+        };
+        if !settings.enabled {
+            return;
+        }
+        // The key belongs to the scrobbling settings and also serves
+        // this lookup while scrobbling itself is off.
+        let api_key = config
+            .subsonic
+            .as_ref()
+            .and_then(|subsonic| subsonic.scrobbling.lastfm.api_key.clone())
+            .filter(|key| !key.trim().is_empty() && !key.contains("${env:"));
+        let http = self.http_clients.default.load_full().as_ref().clone();
+        let client = LastfmClient::new(http, api_key);
+        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        let dir = MetadataStorage::new(storage_path).lastfm_dir();
+        let index = self.music_index.load();
+        let artists: Vec<String> = index.artists().iter().map(|artist| artist.name.to_string()).collect();
+        let drop_gone = !index.is_partial();
+        drop(index);
+        let now_secs = chrono::Utc::now().timestamp();
+        let music_index = Arc::clone(&self.music_index);
+        let shutdown_token = self.cancel_tokens.load_full().subsonic.clone();
+        let app_config = self.app_config.clone();
+        let interrupted = move || {
+            shutdown_token.is_cancelled()
+                || music_index.deezer_job_requested()
+                || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.lastfm.enabled)
+        };
+        run_lastfm_lookups(&client, &dir, &settings, artists, now_secs, drop_gone, &interrupted).await;
     }
 
     /// The lookup candidates of the catalog without any stored facts.
@@ -615,10 +705,8 @@ impl AppState {
         }
         let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
         let dir = MetadataStorage::new(storage_path.clone()).musicbrainz_dir();
-        let facts_dir = dir.clone();
-        let is_damaged =
-            tokio::task::spawn_blocking(move || MusicBrainzFacts::load(&facts_dir).is_err()).await.unwrap_or(false);
-        let albums = if is_damaged {
+        let was_damaged = has_damaged_facts(&dir).await;
+        let albums = if was_damaged {
             // The kept index still shows what the lost facts filled in, so it has no candidates.
             let Some(albums) = self.plain_album_lookups(&config, storage_path).await else { return };
             albums
@@ -639,7 +727,63 @@ impl AppState {
                 || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.musicbrainz.enabled)
         };
         let summary = run_musicbrainz_lookups(&client, &dir, &settings, albums, now_secs, &interrupted).await;
-        if summary.found > 0 {
+        // The kept index still shows the lost facts. A file that is still damaged could not be replaced,
+        // and as each rebuild starts this job again, a rebuild for it would never end.
+        if summary.found > 0 || (was_damaged && !has_damaged_facts(&dir).await) {
+            self.spawn_music_index_rebuild();
+        }
+    }
+
+    /// Looks up artist images at `TheAudioDB` and fanart.tv for the
+    /// artists of the published index that still have none, and
+    /// rebuilds the index when an image was found and stored.
+    /// Like the other lookups it makes way for a waiting job and
+    /// continues where it stopped. A source runs only while its
+    /// key is set.
+    async fn run_artist_images_job(self: &Arc<Self>) {
+        let config = self.app_config.config.load_full();
+        let Some(settings) = config.subsonic.as_ref().map(|subsonic| subsonic.artist_images.clone()) else {
+            return;
+        };
+        if !settings.has_any_key() {
+            return;
+        }
+        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        let dir = MetadataStorage::new(storage_path).artist_images_dir();
+        let was_damaged = has_damaged_images(&dir).await;
+        let client = ArtistImageClient::new(
+            self.http_clients.default.load_full().as_ref().clone(),
+            self.http_clients.no_redirect.load_full().as_ref().clone(),
+            settings.theaudiodb_api_key.clone(),
+            settings.fanart_api_key.clone(),
+        );
+        let now_secs = chrono::Utc::now().timestamp();
+        let music_index = Arc::clone(&self.music_index);
+        let shutdown_token = self.cancel_tokens.load_full().subsonic.clone();
+        let app_config = self.app_config.clone();
+        let interrupted = move || {
+            shutdown_token.is_cancelled()
+                || music_index.deezer_job_requested()
+                || !app_config
+                    .config
+                    .load()
+                    .subsonic
+                    .as_ref()
+                    .is_some_and(|subsonic| subsonic.artist_images.has_any_key())
+        };
+        let summary = run_artist_image_lookups(
+            &client,
+            &dir,
+            &settings,
+            artist_image_lookups(&self.music_index.load()),
+            now_secs,
+            &interrupted,
+        )
+        .await;
+        // Only a stored image rebuilds: it removes the artist
+        // from the candidates, so the follow-up job stays idle
+        // instead of rebuilding on the same finds again and again.
+        if summary.found > 0 || (was_damaged && !has_damaged_images(&dir).await) {
             self.spawn_music_index_rebuild();
         }
     }
@@ -723,7 +867,8 @@ fn library_rescan_action(message: &EventMessage) -> LibraryRescanAction {
 #[cfg(test)]
 mod tests {
     use super::{
-        deezer_outcome_needs_rebuild, library_rescan_action, override_candidates_exist, LibraryRescanAction, StampReset,
+        deezer_outcome_needs_rebuild, has_damaged_facts, library_rescan_action, override_candidates_exist,
+        LibraryRescanAction, StampReset,
     };
     use shared::model::{
         EventMessage, LibraryScanResult, PlaylistUpdateProgressDetail, PlaylistUpdateProgressEvent,
@@ -769,6 +914,14 @@ mod tests {
         outcome.artwork.downloads = 0;
         outcome.cache_persisted = false;
         assert!(!deezer_outcome_needs_rebuild(&outcome), "no committed change needs no rebuild");
+    }
+
+    #[tokio::test]
+    async fn missing_facts_are_not_damaged_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!has_damaged_facts(dir.path()).await);
+        std::fs::write(dir.path().join("albums.db"), b"no database".repeat(64)).expect("write");
+        assert!(has_damaged_facts(dir.path()).await);
     }
 
     #[test]

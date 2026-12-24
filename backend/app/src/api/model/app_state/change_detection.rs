@@ -126,8 +126,14 @@ impl AppState {
                 || old_config.subsonic != config.subsonic
                 || changed_storage_dir
                 || changed_music_storage
-                || old_config.metadata_update.as_ref().map(|update| (&update.deezer, &update.musicbrainz))
-                    != config.metadata_update.as_ref().map(|update| (&update.deezer, &update.musicbrainz)),
+                || old_config
+                    .metadata_update
+                    .as_ref()
+                    .map(|update| (&update.deezer, &update.musicbrainz, &update.lastfm))
+                    != config
+                        .metadata_update
+                        .as_ref()
+                        .map(|update| (&update.deezer, &update.musicbrainz, &update.lastfm)),
             UpdateChangesFlags::MusicIndex,
         );
         changes
@@ -374,6 +380,33 @@ mod tests {
             ..Config::default()
         });
         assert!(has(deezer_toggled.flags, UpdateChangesFlags::MusicIndex), "deezer toggle rebuilds the index");
+
+        let lastfm_toggled = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            metadata_update: Some(MetadataUpdateConfig {
+                lastfm: tuliprox_core::model::LastFmInfoConfig { enabled: true, ..Default::default() },
+                ..MetadataUpdateConfig::default()
+            }),
+            ..Config::default()
+        });
+        assert!(has(lastfm_toggled.flags, UpdateChangesFlags::MusicIndex), "lastfm toggle rebuilds the index");
+
+        let key_changed = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            subsonic: Some(SubsonicConfig {
+                scrobbling: tuliprox_core::model::ScrobblingConfig {
+                    lastfm: tuliprox_core::model::LastFmConfig {
+                        enabled: true,
+                        api_key: Some("key".to_string()),
+                        api_secret: Some("secret".to_string()),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Config::default()
+        });
+        assert!(has(key_changed.flags, UpdateChangesFlags::MusicIndex), "lastfm key change rebuilds the index");
     }
 
     fn sources_with_music_target(with_subsonic_output: bool) -> crate::model::SourcesConfig {
