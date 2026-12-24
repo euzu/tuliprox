@@ -19,6 +19,17 @@
             "network",
             "storage"
           ]
+        },
+        {
+          "version": "0.2.0",
+          "package_url": "https://github.com/euzu/tuliprox/releases/download/plugin-youtube-input-v0.2.0/youtube-input-0.2.0.tlpx",
+          "min_tuliprox_version": "3.3.186",
+          "plugin_api": 1,
+          "capabilities": [
+            "network",
+            "storage",
+            "process"
+          ]
         }
       ]
     }
