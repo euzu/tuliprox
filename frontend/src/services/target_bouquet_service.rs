@@ -1,11 +1,14 @@
 use crate::{
     error::Error,
-    services::{get_base_href, get_token, request_delete, request_get, request_put, Encoding},
+    services::{get_base_href, get_token, request_delete, request_get, request_post, request_put, Encoding},
 };
 use gloo_net::http::Request;
 use js_sys::{encode_uri_component, Reflect, Uint8Array};
 use shared::{
-    model::{TargetBouquetDto, TargetBouquetStatusDto, TargetBouquetStreamEventDto},
+    model::{
+        ChangeBouquetChannelsDto, ChosenChannelDto, TargetBouquetDto, TargetBouquetStatusDto,
+        TargetBouquetStreamEventDto,
+    },
     utils::concat_path_leading_slash,
 };
 use wasm_bindgen::JsValue;
@@ -210,6 +213,19 @@ impl TargetBouquetService {
     pub async fn save_target_bouquet(target_name: &str, bouquet: &TargetBouquetDto) -> Result<(), Error> {
         let url = Self::target_url(target_name, "selection");
         let _ = request_put::<_, serde_json::Value>(&url, bouquet, Some(Encoding::Json), Some(Encoding::Json)).await?;
+        Ok(())
+    }
+
+    /// The single channels of the target with the state of each one in its input.
+    pub async fn fetch_channels(target_name: &str) -> Result<Vec<ChosenChannelDto>, Error> {
+        request_get(&Self::target_url(target_name, "channels"), None, Some(Encoding::Json))
+            .await?
+            .ok_or(Error::NotFound)
+    }
+
+    pub async fn change_channels(target_name: &str, change: &ChangeBouquetChannelsDto) -> Result<(), Error> {
+        let url = Self::target_url(target_name, "channels");
+        request_post::<_, serde_json::Value>(&url, change, Some(Encoding::Json), Some(Encoding::Json)).await?;
         Ok(())
     }
 

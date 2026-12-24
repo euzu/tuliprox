@@ -1387,6 +1387,11 @@
     "LASTFM_DISABLED": "إعادة توجيه Last.fm معطلة في إعدادات Subsonic."
   },
   "LABEL": {
+    "TARGET_CHANNELS": "قنوات فردية في الهدف",
+    "TARGET_CHANNELS_ONLY": "نشر هذه فقط",
+    "TARGET_CHANNELS_ADD": "إضافة إلى الهدف",
+    "TARGET_CHANNELS_REMOVE": "إزالة من الهدف",
+    "TARGET_CHANNEL_MISSING": "لم تعد في المدخل",
     "BATCH": "دفعة",
     "EXPAND_COLLAPSE": "توسيع أو طي",
     "COLLAPSE_ALIASES": "طي أسماء {name} المستعارة",
@@ -3787,6 +3792,11 @@
       }
     },
     "TARGET_BOUQUET": {
+      "CONFIRM_ONLY": "هل تريد نشر القنوات المحددة فقط ({count}) في الهدف \"{target}\"؟ سيتم استبدال المجموعات والقنوات المختارة من النوع نفسه.",
+      "CHANNELS_SAVED": "تم الحفظ للهدف \"{target}\". سيطبقه تحديث القائمة التالي.",
+      "CONFIRM_LAST_CHANNEL": "هذا آخر اختيار لهذا الهدف. بدونه ينشر الهدف كل شيء. هل تريد إزالته؟",
+      "CHANNELS_HINT": "تُنشر هذه القنوات بالإضافة إلى المجموعات المختارة. لإضافة المزيد، حدد القنوات في المستكشف واختر \"إضافة إلى الهدف\".",
+      "STATUS_CHANNELS": "القائمة البيضاء · {count} مجموعات، {channels} قنوات",
       "CHANGES_APPLY_ON_UPDATE": "يتم تطبيق التغييرات عند تحديث قائمة التشغيل التالي.",
       "NO_FILTER": "لا يوجد مرشح باقات",
       "NO_TARGETS": "لم يتم تكوين أي أهداف.",

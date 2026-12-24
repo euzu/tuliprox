@@ -1395,6 +1395,11 @@
     "LASTFM_DISABLED": "Le renvoi vers Last.fm est désactivé dans les paramètres Subsonic."
   },
   "LABEL": {
+    "TARGET_CHANNELS": "Chaînes individuelles de la cible",
+    "TARGET_CHANNELS_ONLY": "Publier uniquement celles-ci",
+    "TARGET_CHANNELS_ADD": "Ajouter à la cible",
+    "TARGET_CHANNELS_REMOVE": "Retirer de la cible",
+    "TARGET_CHANNEL_MISSING": "Absente de l'entrée",
     "BATCH": "Lot",
     "EXPAND_COLLAPSE": "Déplier ou replier",
     "COLLAPSE_ALIASES": "Replier les alias de {name}",
@@ -3795,6 +3800,11 @@
       }
     },
     "TARGET_BOUQUET": {
+      "CONFIRM_ONLY": "Publier uniquement les {count} chaînes sélectionnées dans la cible \"{target}\" ? Les groupes et chaînes choisis du même type sont remplacés.",
+      "CHANNELS_SAVED": "Enregistré pour la cible \"{target}\". La prochaine mise à jour de la playlist l'applique.",
+      "CONFIRM_LAST_CHANNEL": "C'est le dernier choix de cette cible. Sans lui, la cible publie tout. Le retirer ?",
+      "CHANNELS_HINT": "Ces chaînes sont publiées en plus des groupes choisis. Pour en ajouter, sélectionnez des chaînes dans l'Explorateur et choisissez \"Ajouter à la cible\".",
+      "STATUS_CHANNELS": "Liste blanche · {count} groupes, {channels} chaînes",
       "CHANGES_APPLY_ON_UPDATE": "Les modifications sont appliquées lors de la prochaine mise à jour de la playlist.",
       "NO_FILTER": "Aucun filtre de bouquet",
       "NO_TARGETS": "Aucune cible configurée.",

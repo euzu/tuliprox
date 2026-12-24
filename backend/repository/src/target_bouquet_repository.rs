@@ -1,7 +1,7 @@
 use log::debug;
 use shared::{
     error::TuliproxError,
-    model::{TargetBouquetDto, TargetBouquetFileDto, TARGET_BOUQUET_VERSION},
+    model::{TargetBouquetDto, TargetBouquetFileDto, TargetBouquetMode, TARGET_BOUQUET_VERSION},
 };
 use std::{
     collections::HashSet,
@@ -54,6 +54,13 @@ pub async fn target_bouquet_exists(config_path: &Path, target_name: &str) -> boo
     tokio::fs::try_exists(target_bouquet_path(config_path, target_name)).await.unwrap_or(false)
 }
 
+fn check_channels_mode(bouquet: &TargetBouquetDto) -> Result<(), TuliproxError> {
+    if bouquet.mode == TargetBouquetMode::Blacklist && !bouquet.channels.is_empty() {
+        return Err(TuliproxError::TargetBouquet("Single channels need the bouquet mode 'whitelist'".to_string()));
+    }
+    Ok(())
+}
+
 /// Loads a target bouquet from disk. Returns `Ok(None)` if the file does not exist.
 /// Fails closed with an error on corruption, target mismatch, or unsupported version.
 pub async fn load_target_bouquet(
@@ -66,7 +73,11 @@ pub async fn load_target_bouquet(
 
     let _lock = app_config.file_locks.read_lock(&file_path).await;
 
-    let content = match tokio::fs::read_to_string(&file_path).await {
+    read_bouquet_file(&file_path, target_name).await
+}
+
+async fn read_bouquet_file(file_path: &Path, target_name: &str) -> Result<Option<TargetBouquetFileDto>, TuliproxError> {
+    let content = match tokio::fs::read_to_string(file_path).await {
         Ok(c) => c,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -98,6 +109,7 @@ pub async fn load_target_bouquet(
     }
 
     dto.canonicalize();
+    check_channels_mode(&dto.bouquet)?;
 
     Ok(Some(dto))
 }
@@ -106,27 +118,35 @@ pub async fn load_target_bouquet(
 pub async fn save_target_bouquet(
     app_config: &AppConfig,
     target_name: &str,
-    mut bouquet: TargetBouquetDto,
+    bouquet: TargetBouquetDto,
 ) -> Result<(), TuliproxError> {
-    bouquet.groups.canonicalize_for_target();
+    update_target_bouquet(app_config, target_name, |_| Ok::<_, TuliproxError>(bouquet)).await.map(|_| ())
+}
 
-    let dto = TargetBouquetFileDto::new(target_name, bouquet);
-    let yaml = serde_saphyr::to_string(&dto)
-        .map_err(|err| TuliproxError::TargetBouquet(format!("Failed to serialize target bouquet to YAML: {err}")))?;
-
+/// Replaces the bouquet of a target by what `update` makes of the stored one, `None` when there is none. Nobody else
+/// can write the file in between. Returns the saved bouquet.
+pub async fn update_target_bouquet<E: From<TuliproxError>>(
+    app_config: &AppConfig,
+    target_name: &str,
+    update: impl FnOnce(Result<Option<TargetBouquetDto>, TuliproxError>) -> Result<TargetBouquetDto, E>,
+) -> Result<TargetBouquetDto, E> {
     let paths = app_config.paths.load();
-    let config_path = Path::new(&paths.config_path);
-    let file_path = target_bouquet_path(config_path, target_name);
-
+    let file_path = target_bouquet_path(Path::new(&paths.config_path), target_name);
     let _mutation_lock = app_config.file_locks.write_lock_str(TARGET_BOUQUET_MUTATION_LOCK).await;
     let _file_lock = app_config.file_locks.write_lock(&file_path).await;
 
+    let stored = read_bouquet_file(&file_path, target_name).await;
+    let bouquet = update(stored.map(|file| file.map(|file| file.bouquet)))?;
+    let file = TargetBouquetFileDto::new(target_name, bouquet);
+    check_channels_mode(&file.bouquet)?;
+    let yaml = serde_saphyr::to_string(&file)
+        .map_err(|err| TuliproxError::TargetBouquet(format!("Failed to serialize target bouquet to YAML: {err}")))?;
     write_text_file_atomic(&file_path, &yaml).await.map_err(|err| {
         TuliproxError::TargetBouquet(format!("Failed to write target bouquet {}: {err}", file_path.display()))
     })?;
 
-    debug!("Saved target bouquet for '{}' to {}", target_name, file_path.display());
-    Ok(())
+    debug!("Saved target bouquet for '{target_name}' to {}", file_path.display());
+    Ok(file.bouquet)
 }
 
 /// Deletes a target bouquet file idempotently.

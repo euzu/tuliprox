@@ -75,6 +75,10 @@ pub enum OverrideItemKind {
     Series,
 }
 
+impl OverrideItemKind {
+    pub const ALL: [Self; 3] = [Self::Live, Self::Vod, Self::Series];
+}
+
 impl From<PlaylistItemType> for OverrideItemKind {
     fn from(item_type: PlaylistItemType) -> Self {
         if item_type.is_video() {

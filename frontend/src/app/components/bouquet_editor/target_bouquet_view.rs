@@ -1,6 +1,6 @@
 use crate::{
     app::components::{
-        bouquet_editor::{BouquetEditor, BouquetOrigins, BouquetSelection},
+        bouquet_editor::{chosen_channels::ChosenChannels, BouquetEditor, BouquetOrigins, BouquetSelection},
         LoadingIndicator, RadioButtonGroup, TextButton,
     },
     hooks::use_service_context,
@@ -8,12 +8,12 @@ use crate::{
     services::TargetBouquetService,
 };
 use shared::model::{
-    permission::Permission, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto, TargetBouquetDto,
-    TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
+    permission::Permission, ChosenChannelDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto,
+    TargetBouquetDto, TargetBouquetMode, TargetBouquetStreamEventDto, XtreamCluster,
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
 };
 use wasm_bindgen_futures::spawn_local;
@@ -79,6 +79,26 @@ fn unavailable_groups(
     unavailable
 }
 
+/// The editor knows nothing about a kind whose groups are not loaded. It keeps what is stored, or a target with only
+/// single channels would publish everything of this kind.
+fn keep_kinds_without_groups(
+    mut groups: PlaylistClusterBouquetDto,
+    categories: &PlaylistClusterCategoriesDto,
+    stored: Option<&PlaylistClusterBouquetDto>,
+) -> PlaylistClusterBouquetDto {
+    let Some(stored) = stored else { return groups };
+    for (chosen, available, stored) in [
+        (&mut groups.live, &categories.live, &stored.live),
+        (&mut groups.vod, &categories.vod, &stored.vod),
+        (&mut groups.series, &categories.series, &stored.series),
+    ] {
+        if chosen.is_none() && available.is_none() {
+            chosen.clone_from(stored);
+        }
+    }
+    groups
+}
+
 #[derive(Properties, PartialEq)]
 pub struct TargetBouquetViewProps {
     pub target_name: String,
@@ -102,6 +122,27 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
     let has_unsaved_changes = use_state(|| false);
     let reload_nonce = use_state(|| 0_u64);
     let request_generation = use_mut_ref(|| 0_u64);
+    let channels = use_state(Rc::<Vec<ChosenChannelDto>>::default);
+    let channels_nonce = use_state(|| 0_u64);
+
+    {
+        let (channels, services) = (channels.clone(), services.clone());
+        use_effect_with((props.target_name.clone(), *reload_nonce, *channels_nonce), move |(target_name, _, _)| {
+            let is_current = Rc::new(std::cell::Cell::new(true));
+            let (target_name, is_shown) = (target_name.clone(), Rc::clone(&is_current));
+            spawn_local(async move {
+                let loaded = TargetBouquetService::fetch_channels(&target_name).await;
+                if !is_shown.get() {
+                    return;
+                }
+                match loaded {
+                    Ok(loaded) => channels.set(Rc::new(loaded)),
+                    Err(err) => services.toastr.error(err.to_string()),
+                }
+            });
+            move || is_current.set(false)
+        });
+    }
 
     {
         let target_name = props.target_name.clone();
@@ -252,11 +293,13 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
 
         Callback::from(move |_: String| {
             let groups = if *selection_has_changed {
-                pending_selection.borrow().to_target_dto(&categories, *bouquet_mode)
+                let groups = pending_selection.borrow().to_target_dto(&categories, *bouquet_mode);
+                keep_kinds_without_groups(groups, &categories, active_bouquet.as_ref().map(|value| &value.groups))
             } else {
                 active_bouquet.as_ref().map_or_else(PlaylistClusterBouquetDto::default, |value| value.groups.clone())
             };
-            let bouquet = TargetBouquetDto::new(*bouquet_mode, groups);
+            // Whether an empty choice means everything depends on the single channels, so the server decides.
+            let bouquet = TargetBouquetDto { mode: *bouquet_mode, groups, channels: BTreeMap::new() };
             let services_state = services.clone();
             let translate_state = translate.clone();
             let reload_nonce_state = reload_nonce.clone();
@@ -393,6 +436,18 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                                 }) }
                             </div>
                         } } }
+                        if *bouquet_mode == TargetBouquetMode::Whitelist || !channels.is_empty() {
+                            <ChosenChannels
+                                target_name={props.target_name.clone()}
+                                channels={(*channels).clone()}
+                                has_groups={active_bouquet.as_ref().is_some_and(|value| {
+                                    let groups = &value.groups;
+                                    [&groups.live, &groups.vod, &groups.series].into_iter().flatten().any(|names| !names.is_empty())
+                                })}
+                                {can_write}
+                                on_changed={let nonce = channels_nonce.clone(); move |()| nonce.set(nonce.wrapping_add(1))}
+                            />
+                        }
                         <BouquetEditor
                             categories={Some((*categories).clone())}
                             bouquet={active_bouquet.as_ref().map(|value| value.groups.clone())}
@@ -411,6 +466,14 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kind_without_loaded_groups_keeps_its_stored_choice() {
+        let categories = PlaylistClusterCategoriesDto { live: Some(vec!["News".to_string()]), vod: None, series: None };
+        let stored = PlaylistClusterBouquetDto { live: Some(Vec::new()), vod: Some(Vec::new()), series: None };
+        let groups = keep_kinds_without_groups(PlaylistClusterBouquetDto::default(), &categories, Some(&stored));
+        assert_eq!((groups.live, groups.vod, groups.series), (None, Some(Vec::new()), None));
+    }
 
     #[test]
     fn unavailable_selection_is_preserved_for_display() {
