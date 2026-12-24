@@ -187,9 +187,13 @@ where
 {
     Router::new()
         .route(&concat_path_leading_slash(web_ui_path, MCP_PATH), axum::routing::post(mcp_post))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(app_state), validator_authenticated))
         .layer(Extension(state))
 }
+
+/// The largest REST body that a tool passes on, and some room for the JSON-RPC envelope.
+const MAX_MCP_BODY_BYTES: usize = super::v1_api_config_files::MAX_CONFIG_FILE_BODY_BYTES + 64 * 1024;
 
 async fn mcp_post(
     Extension(state): Extension<Arc<McpState>>,
@@ -3890,5 +3894,125 @@ mod tests {
         );
         let caller_allowed = resolve_caller(&env.state, &allowed_headers, None, &fp_allowed).await;
         assert!(matches!(caller_allowed, CallerContext::ApiUser { .. }));
+    }
+
+    #[test]
+    fn config_file_change_tools_are_destructive_writes_with_strict_schemas() {
+        let read_only: Vec<_> = tools_list(&ToolView::default(), true)
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect();
+        let writable = tools_list(&ToolView::default(), false);
+        for (name, path) in [
+            ("change_mapping_files", "/config/mapping-files/changes"),
+            ("change_template_files", "/config/template-files/changes"),
+        ] {
+            let entry = tool(name);
+            assert_eq!(entry.kind, McpToolKind::Write);
+            assert_eq!(entry.method, McpToolMethod::Post);
+            assert_eq!(entry.path, path);
+            assert!(entry.destructive);
+            assert!(!entry.redact_secrets);
+            assert!(!read_only.iter().any(|i| i == name), "{name} hidden when read_only");
+            let listed = writable.iter().find(|t| t["name"] == name).expect("listed");
+            assert_eq!(
+                listed["annotations"],
+                json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false })
+            );
+            let schema = entry.schema();
+            assert_closed_objects(&schema, name);
+            assert_eq!(schema["required"], json!(["changes"]));
+            assert_eq!(schema["properties"]["changes"]["items"]["required"], json!(["op", "name"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn change_mapping_and_template_files_round_trip_through_mcp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mapping_dir = root.join("mappings.d");
+        let template_dir = root.join("templates.d");
+        let storage_dir = root.join("storage");
+        let backup_dir = root.join("backup");
+        std::fs::create_dir_all(&mapping_dir).unwrap();
+        std::fs::create_dir_all(&template_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::write(root.join("source.yml"), "inputs: []\nsources: []\n").unwrap();
+        let a_map = "mappings:\n  mapping:\n    - id: sports\n";
+        let a_tpl = "templates:\n  - name: KEEP\n    value: 'Sports'\n";
+        std::fs::write(mapping_dir.join("a.yml"), a_map).unwrap();
+        std::fs::write(template_dir.join("a.yml"), a_tpl).unwrap();
+
+        let mut config = config_with_mcp(true, enabled(false));
+        config.storage_dir = storage_dir.to_string_lossy().into_owned();
+        config.backup_dir = Some(backup_dir.to_string_lossy().into_owned());
+        config.mapping_path = Some(mapping_dir.to_string_lossy().into_owned());
+        config.template_path = Some(template_dir.to_string_lossy().into_owned());
+        let writer = bearer(&token(&config, Permission::ConfigRead | Permission::ConfigWrite));
+        let app_state = create_test_app_state(config);
+        let mut paths = (**app_state.app_config.paths.load()).clone();
+        paths.config_path = root.to_string_lossy().into_owned();
+        paths.sources_file_path = root.join("source.yml").to_string_lossy().into_owned();
+        paths.mapping_file_path = Some(mapping_dir.to_string_lossy().into_owned());
+        paths.template_file_path = Some(template_dir.to_string_lossy().into_owned());
+        app_state.app_config.paths.store(Arc::new(paths));
+        let v1 = v1_api_register(true, &app_state, "");
+        let router = mcp_api_register_if_enabled::<()>(&v1, &app_state, true, "").unwrap().with_state(());
+        let headers = [("authorization", writer.as_str())];
+
+        let map_news = "mappings:\n  mapping:\n    - id: news\n";
+        let (_, reply) = post(
+            &router,
+            &call(
+                "change_mapping_files",
+                json!({ "changes": [{ "op": "create", "name": "b.yml", "text": map_news }], "dry_run": true }),
+            ),
+            &headers,
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+        assert!(!mapping_dir.join("b.yml").exists(), "dry run must not write");
+
+        let (_, reply) = post(
+            &router,
+            &call(
+                "change_mapping_files",
+                json!({ "changes": [{ "op": "create", "name": "b.yml", "text": map_news }] }),
+            ),
+            &headers,
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+        assert_eq!(std::fs::read_to_string(mapping_dir.join("b.yml")).unwrap(), map_news);
+
+        let tpl_other = "templates:\n  - name: OTHER\n    value: 'Other'\n";
+        let (_, reply) = post(
+            &router,
+            &call(
+                "change_template_files",
+                json!({ "changes": [{ "op": "create", "name": "b.yml", "text": tpl_other }] }),
+            ),
+            &headers,
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+        assert_eq!(std::fs::read_to_string(template_dir.join("b.yml")).unwrap(), tpl_other);
+
+        for (name, text) in [("list_mapping_files", a_map), ("list_template_files", a_tpl)] {
+            let (_, reply) = post(&router, &call(name, json!({})), &headers).await;
+            assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+            let listed: Value = serde_json::from_str(tool_text(&reply)).unwrap();
+            assert_eq!(listed[0]["name"], "a.yml", "{name}");
+            assert_eq!(listed[0]["text"], text, "{name}");
+            assert_eq!(listed[0]["hash"], blake3::hash(text.as_bytes()).to_hex().to_string(), "{name}");
+        }
+
+        let config = app_state.app_config.config.load_full();
+        let write_only = bearer(&token(&config, Permission::ConfigWrite));
+        let change = json!({ "changes": [{ "op": "create", "name": "c.yml", "text": "mappings:\n  mapping: []\n" }] });
+        let (_, reply) =
+            post(&router, &call("change_mapping_files", change), &[("authorization", write_only.as_str())]).await;
+        assert!(tool_text(&reply).starts_with("HTTP 403"), "{}", tool_text(&reply));
+        assert!(!mapping_dir.join("c.yml").exists(), "a change needs the read permission too");
     }
 }

@@ -45,6 +45,25 @@ pub struct ConfigFileSavedDto {
     pub hash: String,
 }
 
+/// One operation in a batch config file change request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ConfigFileChangeDto {
+    Create { name: String, text: String },
+    Save { name: String, text: String, hash: String },
+    Rename { name: String, to: String, hash: String },
+    Delete { name: String, hash: String },
+}
+
+/// Batch change body for mapping or template files.
+/// With `dry_run` set, all checks run without modifying disk or reloading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigFileChangesDto {
+    pub changes: Vec<ConfigFileChangeDto>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Answer to a successful check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigFileCheckResultDto {

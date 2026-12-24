@@ -3,6 +3,7 @@
 //! is offered as reload or keep editing.
 
 use super::{
+    file_actions::FileActions,
     logic::{
         apply_save, draft_replaced_on_load, draft_survives_load, edit_action, error_position, focus_position,
         is_current_answer, is_current_test_run, is_dirty, mapping_ids_in_text, marked_line, next_seq, parse_test_limit,
@@ -576,6 +577,23 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         })
     };
 
+    let on_files_changed = {
+        let files = files.clone();
+        let files_ref = files_ref.clone();
+        let select_file = select_file.clone();
+        let load_tick = load_tick.clone();
+        let load_tick_ref = load_tick_ref.clone();
+        Callback::from(move |(changed, shown): (Vec<ConfigFileDto>, Option<String>)| {
+            let shown = shown.or_else(|| changed.first().map(|file| file.name.clone()));
+            store_files(&files_ref, &files, Some(Rc::new(changed)));
+            if let Some(name) = shown {
+                select_file.emit(name);
+            }
+            // A list requested before the change still has the old files; only a newer one may apply.
+            bump_load_tick(&load_tick_ref, &load_tick);
+        })
+    };
+
     // Throws the draft away and reads the files from disk again.
     let reload_files = {
         let draft = draft.clone();
@@ -1022,6 +1040,14 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         html! {}
     };
 
+    let file_actions = match files.as_ref() {
+        Some(found) if can_write => html! {
+            <FileActions kind={kind} files={Rc::clone(found)} selected={draft.as_ref().map(|draft| draft.name.clone())}
+                dirty={current_dirty} on_changed={on_files_changed}/>
+        },
+        _ => html! {},
+    };
+
     let body = match (files.as_ref(), draft.as_ref()) {
         (Some(found), Some(current)) if !found.is_empty() => {
             let current = (*current).clone();
@@ -1128,6 +1154,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                         title={translate.t("LABEL.MAPPINGS_RELOAD_DISCARD")} onclick={reload_files.clone()}/>
                 </p>
             }
+            { file_actions }
             { error_box }
             { body }
             { test_panel }

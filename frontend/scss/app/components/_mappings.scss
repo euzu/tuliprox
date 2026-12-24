@@ -72,6 +72,36 @@
     min-height: 0;
   }
 
+  &__file-actions {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-small);
+    align-items: center;
+  }
+
+  &__dialog-body {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+    min-width: 0;
+    overflow-y: auto;
+  }
+
+  &__dialog-text {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  &__order ol {
+    max-height: 12rem;
+    margin: var(--gap-small) 0 0;
+    padding-inline-start: var(--padding-larger);
+    overflow-y: auto;
+    font-family: size.$mono-font;
+    font-size: var(--font-size-sm);
+  }
+
   &__files {
     display: flex;
     flex-flow: column;
@@ -207,7 +237,15 @@
   }
 
   // Stacked layout: the list sits above the text and keeps a bounded height.
+  // The page scrolls, otherwise the buttons and the test run leave no room to edit.
   @media (max-width: size.$mobile-breakpoint) {
+    height: auto;
+
+    &__body {
+      flex: none;
+      height: 75vh;
+    }
+
     &__files {
       height: auto;
       max-height: var(--max-dialog-card-height);

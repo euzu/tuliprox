@@ -463,6 +463,50 @@ pub fn move_file_platform(source: &Path, destination: &Path, replace_existing: b
     move_file_platform_inner(source, destination, replace_existing)
 }
 
+/// Gives a file a new name on the same file system, also in another
+/// directory. An occupied name answers `AlreadyExists`. Without a rename in
+/// one step the old name can stay behind, see [`move_file_platform`], so
+/// `source` has to be a name that only the caller uses.
+pub fn move_file_to_free_name(source: &Path, destination: &Path) -> std::io::Result<()> {
+    move_file_platform_inner(source, destination, false)
+}
+
+/// Like [`move_file_to_free_name`], but always in one step, so it is safe for
+/// names that others use. `false` when the system or the file system cannot
+/// do that; nothing was changed then.
+#[cfg(target_os = "linux")]
+pub fn rename_to_free_name(source: &Path, destination: &Path) -> std::io::Result<bool> {
+    supported(renameat2(source, destination, libc::RENAME_NOREPLACE))
+}
+
+#[cfg(windows)]
+pub fn rename_to_free_name(source: &Path, destination: &Path) -> std::io::Result<bool> {
+    move_file_platform_inner(source, destination, false).map(|()| true)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn rename_to_free_name(_source: &Path, _destination: &Path) -> std::io::Result<bool> { Ok(false) }
+
+/// Swaps the names of two files in one step, so both names exist all the
+/// time. `false` when the system or the file system cannot do that.
+#[cfg(target_os = "linux")]
+pub fn exchange_files(first: &Path, second: &Path) -> std::io::Result<bool> {
+    supported(renameat2(first, second, libc::RENAME_EXCHANGE))
+}
+
+/// `false` when the kernel or the file system does not know the flag.
+#[cfg(target_os = "linux")]
+fn supported(result: std::io::Result<()>) -> std::io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn exchange_files(_first: &Path, _second: &Path) -> std::io::Result<bool> { Ok(false) }
+
 #[cfg(target_os = "linux")]
 fn move_file_platform_inner(source: &Path, destination: &Path, replace_existing: bool) -> std::io::Result<()> {
     if replace_existing {
@@ -502,6 +546,19 @@ fn hard_link_move_with(
 
 #[cfg(target_os = "linux")]
 fn move_file_no_replace_linux(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match renameat2(source, destination, libc::RENAME_NOREPLACE) {
+        // A kernel or filesystem without renameat2 support answers
+        // ENOSYS or EINVAL; an occupied destination answers EEXIST and
+        // never reaches this fallback.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) => {
+            hard_link_move(source, destination)
+        }
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn renameat2(source: &Path, destination: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     let to_c_string = |path: &Path| {
@@ -527,20 +584,13 @@ fn move_file_no_replace_linux(source: &Path, destination: &Path) -> std::io::Res
             source_encoded.as_ptr(),
             libc::AT_FDCWD,
             destination_encoded.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if result == 0 {
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    // A kernel or filesystem without renameat2 support answers
-    // ENOSYS or EINVAL; an occupied destination answers EEXIST and
-    // never reaches this fallback.
-    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-        return hard_link_move(source, destination);
-    }
-    Err(error)
+    Err(std::io::Error::last_os_error())
 }
 
 #[cfg(windows)]
@@ -638,7 +688,8 @@ where
     Ok(())
 }
 
-fn is_ignored_config_entry_name(name: &str) -> bool {
+/// Hidden entries and temporary files of editors.
+pub fn is_ignored_config_entry_name(name: &str) -> bool {
     name.starts_with('.')
         || name.ends_with('~')
         || Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("swp"))
@@ -661,12 +712,17 @@ fn collect_config_yaml_files_into(path: &Path, files: &mut Vec<PathBuf>) -> std:
     Ok(())
 }
 
+/// Merge order comparator for config YAML paths: file name first, then full path.
+pub fn cmp_config_yaml_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
+    a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b))
+}
+
 /// Collects all `.yml`/`.yaml` files below `path` (recursive), ignoring hidden entries and editor temp files.
 /// The result is sorted by file name, ties are broken by the full path.
 pub fn collect_config_yaml_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = vec![];
     collect_config_yaml_files_into(path, &mut files)?;
-    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+    files.sort_by(|a, b| cmp_config_yaml_paths(a, b));
     Ok(files)
 }
 
@@ -793,6 +849,35 @@ pub fn get_file_extension(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn files_change_names_without_replacing_another_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name);
+        let text = |name: &str| std::fs::read_to_string(path(name)).ok();
+        std::fs::create_dir(path("sub")).expect("dir");
+        std::fs::write(path("a"), "a").expect("write");
+        std::fs::write(path("b"), "b").expect("write");
+        let taken = super::move_file_to_free_name(&path("a"), &path("b")).expect_err("taken");
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        super::move_file_to_free_name(&path("a"), &path("sub/a")).expect("free");
+        // Without support nothing changes and the answer is `false`.
+        match super::rename_to_free_name(&path("sub/a"), &path("b")) {
+            Ok(renamed) => assert!(!renamed),
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists),
+        }
+        if super::rename_to_free_name(&path("sub/a"), &path("sub/c")).expect("free") {
+            std::fs::rename(path("sub/c"), path("sub/a")).expect("back");
+        }
+        assert_eq!((text("a"), text("sub/a"), text("b")), (None, Some("a".to_string()), Some("b".to_string())));
+        if super::exchange_files(&path("sub/a"), &path("b")).expect("exchange") {
+            assert_eq!((text("sub/a"), text("b")), (Some("b".to_string()), Some("a".to_string())));
+        }
+        match super::exchange_files(&path("b"), &path("gone")) {
+            Ok(exchanged) => assert!(!exchanged),
+            Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+        }
+    }
+
     #[cfg(unix)]
     use super::hard_link_move_with;
     use super::{

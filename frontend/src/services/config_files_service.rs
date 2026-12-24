@@ -4,8 +4,8 @@ use crate::{
 };
 use shared::{
     model::{
-        ConfigFileCheckDto, ConfigFileCheckResultDto, ConfigFileDto, ConfigFileErrorDto, ConfigFileSaveDto,
-        ConfigFileSavedDto, MappingTestRequestDto, MappingTestResultDto,
+        ConfigFileChangeDto, ConfigFileChangesDto, ConfigFileCheckDto, ConfigFileCheckResultDto, ConfigFileDto,
+        ConfigFileErrorDto, ConfigFileSaveDto, ConfigFileSavedDto, MappingTestRequestDto, MappingTestResultDto,
     },
     utils::{concat_path_leading_slash, percent_encode_unreserved},
 };
@@ -28,6 +28,14 @@ pub enum ConfigFileSaveOutcome {
     Invalid(ConfigFileErrorDto),
     /// The file changed on disk since the hash was read; carries the current hash.
     Conflict(ConfigFileErrorDto),
+}
+
+/// Result of a request that creates, renames, deletes or moves; the refusal keeps the server message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigFileChangeOutcome {
+    /// All files after the change, in load order.
+    Changed(Vec<ConfigFileDto>),
+    Refused(ConfigFileErrorDto),
 }
 
 /// Result of a mapping test run; the failure answers keep their message.
@@ -120,6 +128,16 @@ fn save_outcome(response: &RawResponse) -> Result<ConfigFileSaveOutcome, Error> 
     }
 }
 
+/// Maps the answer of the changes route to its outcome; statuses outside the contract become errors.
+fn change_outcome(response: &RawResponse) -> Result<ConfigFileChangeOutcome, Error> {
+    let body = response.body.as_str();
+    match response.status {
+        200 => serde_json::from_str(body).map(ConfigFileChangeOutcome::Changed).map_err(|_| Error::DeserializeError),
+        status @ (400 | 404 | 409) => Ok(ConfigFileChangeOutcome::Refused(error_dto(body, &status.to_string()))),
+        _ => Err(status_error(response)),
+    }
+}
+
 /// The set of config files a call or a page works with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFilesKind {
@@ -185,6 +203,17 @@ impl ConfigFilesKind {
         };
         let response = request_post_raw(&self.test_url(&get_base_href()), dto).await?;
         test_outcome(&response)
+    }
+
+    /// Applies all changes together or none. With `dry_run` they are only checked, and the answer
+    /// shows the files as they would be.
+    pub async fn change(
+        self,
+        changes: Vec<ConfigFileChangeDto>,
+        dry_run: bool,
+    ) -> Result<ConfigFileChangeOutcome, Error> {
+        let url = concat_path_leading_slash(&self.collection_url(&get_base_href()), "changes");
+        change_outcome(&request_post_raw(&url, ConfigFileChangesDto { changes, dry_run }).await?)
     }
 
     /// Writes `text` as the new content of `name`, guarded by the hash the caller read.
