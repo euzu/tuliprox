@@ -245,10 +245,11 @@ async fn start_session(
     let Ok(session_id) = app_state.player_sessions.start(session.clone(), replaces, max_streams(&app_state)) else {
         return refuse(WebPlayerRefusalDto::PlacesTaken);
     };
+    // First of all, because a client that leaves now ends this function at the next await.
+    watch_session(&app_state, user.username.clone(), session_id.clone());
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
         close_streams(&app_state, &user.username, previous).await;
     }
-    watch_session(&app_state, user.username.clone(), session_id.clone());
     if way == Way::Segments {
         let source = open_stream(Arc::clone(&app_state), session_id.clone(), session, fingerprint, headers);
         let segments = PlayerSegments::start(source, request.client, FIRST_SEGMENT_PATIENCE);

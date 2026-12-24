@@ -80,13 +80,18 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
         const now = Date.now();
         recoveries = [...recoveries.filter(at => now - at < 30000), now];
         if (recoveries.length <= 3 && data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-        else fail(data.networkDetails?.responseType === '' ? data.networkDetails.responseText : undefined);
+        else fail(answerText(data.networkDetails));
       });
       hls.loadSource(url);
       hls.attachMedia(video);
     }, () => fail());
   }
   return { detach };
+}
+
+// Playlists are requested as text; any other kind of request has no `responseText` to read.
+function answerText(request) {
+  return ['', 'text'].includes(request?.responseType) ? request.responseText : undefined;
 }
 
 // Gives the place back when the tab closes: a normal request would be cut off.

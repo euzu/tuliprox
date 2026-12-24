@@ -118,8 +118,8 @@ impl TsSegmenter {
             }
             PcrProgress::First { .. } => self.last_clock_position = position,
             PcrProgress::Discontinuity { .. } => {
+                // A further jump before the cut keeps the time counted since the first one.
                 self.jump.get_or_insert(self.last_clock_position);
-                self.after_jump = Duration::ZERO;
             }
             PcrProgress::None => {}
         }
