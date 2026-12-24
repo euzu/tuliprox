@@ -11,9 +11,13 @@ use crate::{
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
+            me_recording_playback::{allowed_conversions, may_watch, RecordedTitle},
             xtream_api::{xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
-        model::{AppState, PlayerSegments, PlayerSession, SoundConversion, UserApiRequest, PLAYER_HEARTBEAT_SECS},
+        model::{
+            AppState, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion, UserApiRequest,
+            PLAYER_HEARTBEAT_SECS,
+        },
     },
     auth::Fingerprint,
     model::{ConfigTarget, ProxyUserCredentials, WebPlayerConfig},
@@ -32,7 +36,7 @@ use shared::{
     model::{
         PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties, TargetType, VirtualId,
         WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto,
-        WebPlayerStartDto, XtreamCluster,
+        WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
@@ -206,6 +210,49 @@ fn web_player_config(app_state: &AppState) -> WebPlayerConfig {
 
 fn max_streams(app_state: &AppState) -> usize { usize::from(web_player_config(app_state).max_streams) }
 
+/// How a title is going to be played.
+struct Planned {
+    title: PlayerTitle,
+    mode: WebPlayerModeDto,
+    /// File of the session the browser asks for first.
+    file: String,
+    name: String,
+    is_live: bool,
+    /// Set when this server cuts the live stream.
+    cut_live: Option<PlayerItem>,
+}
+
+async fn plan_item(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    virtual_id: u32,
+    client: &WebPlayerClientDto,
+) -> Result<Planned, WebPlayerRefusalDto> {
+    let item = visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
+    let facts = title_facts(app_state, &item);
+    let way = decide(&facts, client)?;
+    let (mode, extension) = match way {
+        Way::Direct => (WebPlayerModeDto::Direct, facts.container.unwrap_or_default()),
+        Way::SourceHls => (WebPlayerModeDto::Hls, HLS_EXT.trim_start_matches('.').to_string()),
+        Way::Segments => (WebPlayerModeDto::Hls, "ts".to_string()),
+    };
+    let file = match mode {
+        WebPlayerModeDto::Hls => format!("{}{HLS_EXT}", virtual_id),
+        WebPlayerModeDto::Direct => format!("{}.{extension}", virtual_id),
+    };
+    let is_live = facts.is_live;
+    let player_item = PlayerItem { virtual_id, item_type: item.header.item_type, extension };
+    Ok(Planned {
+        cut_live: (way == Way::Segments).then(|| player_item.clone()),
+        title: PlayerTitle::Playlist(player_item),
+        mode,
+        file,
+        name: item.header.title.to_string(),
+        is_live,
+    })
+}
+
 async fn start_session(
     fingerprint: Fingerprint,
     State(app_state): State<Arc<AppState>>,
@@ -217,32 +264,28 @@ async fn start_session(
     if !user.player_features.web_player {
         return refuse(WebPlayerRefusalDto::FeatureDisabled);
     }
-    let Some(item) = visible_title(&app_state, user, &api_user.target, request.virtual_id).await else {
-        return refuse(WebPlayerRefusalDto::NotFound);
+    let planned = match &request.title {
+        WebPlayerTitleDto::VirtualId(virtual_id) => {
+            plan_item(&app_state, user, &api_user.target, *virtual_id, &request.client).await
+        }
+        WebPlayerTitleDto::RecordingId(id) => {
+            RecordedTitle::open(&app_state, &api_user.claims, id, &request.client).await.map(|recording| Planned {
+                mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
+                file: recording.entry_file(),
+                name: String::new(),
+                is_live: false,
+                cut_live: None,
+                title: PlayerTitle::Recording(Arc::new(recording)),
+            })
+        }
     };
-    let facts = title_facts(&app_state, &item);
-    let way = match decide(&facts, &request.client) {
-        Ok(way) => way,
+    let Planned { title, mode, file, name, is_live, cut_live } = match planned {
+        Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
-    let (mode, extension) = match way {
-        Way::Direct => (WebPlayerModeDto::Direct, facts.container.unwrap_or_default()),
-        Way::SourceHls => (WebPlayerModeDto::Hls, HLS_EXT.trim_start_matches('.').to_string()),
-        Way::Segments => (WebPlayerModeDto::Hls, "ts".to_string()),
-    };
-    let file = match mode {
-        WebPlayerModeDto::Hls => format!("{}{HLS_EXT}", request.virtual_id),
-        WebPlayerModeDto::Direct => format!("{}.{extension}", request.virtual_id),
-    };
-    let session = PlayerSession {
-        username: user.username.clone(),
-        target_id: api_user.target.id,
-        virtual_id: request.virtual_id,
-        item_type: item.header.item_type,
-        extension,
-    };
+    let session = PlayerSession { username: user.username.clone(), target_id: api_user.target.id, title };
     let replaces = request.replaces.as_deref();
-    let Ok(session_id) = app_state.player_sessions.start(session.clone(), replaces, max_streams(&app_state)) else {
+    let Ok(session_id) = app_state.player_sessions.start(session, replaces, max_streams(&app_state)) else {
         return refuse(WebPlayerRefusalDto::PlacesTaken);
     };
     // First of all, because a client that leaves now ends this function at the next await.
@@ -250,8 +293,8 @@ async fn start_session(
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
         close_streams(&app_state, &user.username, previous).await;
     }
-    if way == Way::Segments {
-        let source = open_stream(Arc::clone(&app_state), session_id.clone(), session, fingerprint, headers);
+    if let Some(item) = cut_live {
+        let source = open_stream(Arc::clone(&app_state), session_id.clone(), item, fingerprint, headers);
         let segments = PlayerSegments::start(source, request.client, FIRST_SEGMENT_PATIENCE);
         app_state.player_sessions.attach(&session_id, segments);
     }
@@ -262,8 +305,8 @@ async fn start_session(
         url: concat_path_leading_slash(web_ui_path, &format!("{PLAYER_STREAM_PATH}/{session_id}/{file}")),
         session_id,
         mode,
-        title: item.header.title.to_string(),
-        is_live: facts.is_live,
+        title: name,
+        is_live,
         heartbeat_secs: PLAYER_HEARTBEAT_SECS,
     })
     .into_response();
@@ -275,19 +318,19 @@ async fn start_session(
 async fn open_stream(
     app_state: Arc<AppState>,
     session_id: String,
-    session: PlayerSession,
+    item: PlayerItem,
     fingerprint: Fingerprint,
     headers: HeaderMap,
 ) -> Result<(Body, SoundConversion), WebPlayerRefusalDto> {
-    let response = open_title(&app_state, &session_id, &session, fingerprint, &headers, false)
+    let session = app_state.player_sessions.get(&session_id).ok_or(WebPlayerRefusalDto::SourceFailed)?;
+    let response = open_title(&app_state, &session_id, &session, &item, fingerprint, &headers, false)
         .await
         .map_err(|_| WebPlayerRefusalDto::SourceFailed)?;
     if !response.status().is_success() {
-        debug!("Web player got status {} for {}", response.status(), session.virtual_id);
+        debug!("Web player got status {} for {}", response.status(), item.virtual_id);
         return Err(WebPlayerRefusalDto::SourceFailed);
     }
-    let allowed = web_player_config(&app_state).max_conversions;
-    let max = if allowed > 0 && app_state.app_config.is_ffmpeg_available().await { usize::from(allowed) } else { 0 };
+    let max = allowed_conversions(&app_state).await;
     let gate = Arc::clone(&app_state.player_sessions.conversions);
     Ok((response.into_body(), SoundConversion { gate, max }))
 }
@@ -331,9 +374,13 @@ async fn keep_session(
         return StatusCode::NOT_FOUND;
     };
     // The rights of the user or the playlist may have changed since the start.
-    if session_owner(&app_state, &session).is_some()
-        && visible_title(&app_state, user, &api_user.target, session.virtual_id).await.is_some()
-    {
+    let allowed = match &session.title {
+        PlayerTitle::Playlist(item) => {
+            visible_title(&app_state, user, &api_user.target, item.virtual_id).await.is_some()
+        }
+        PlayerTitle::Recording(recording) => may_watch(&app_state, &api_user.claims, &recording.id).await,
+    };
+    if allowed && session_owner(&app_state, &session).is_some() {
         return StatusCode::NO_CONTENT;
     }
     if app_state.player_sessions.stop(&id, &user.username).is_some() {
@@ -396,6 +443,7 @@ async fn open_title(
     app_state: &Arc<AppState>,
     session_id: &str,
     session: &PlayerSession,
+    item: &PlayerItem,
     fingerprint: Fingerprint,
     headers: &HeaderMap,
     is_head: bool,
@@ -403,8 +451,8 @@ async fn open_title(
     let (user, target) = session_owner(app_state, session).ok_or(StatusCode::FORBIDDEN)?;
     let user = app_state.check_network_access(&user, &fingerprint).map_err(|_| StatusCode::FORBIDDEN)?;
     let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(session_id)));
-    let stream_id = format!("{}.{}", session.virtual_id, session.extension);
-    let request = ApiStreamRequest::from(stream_context(session.item_type), "", "", &stream_id, "");
+    let stream_id = format!("{}.{}", item.virtual_id, item.extension);
+    let request = ApiStreamRequest::from(stream_context(item.item_type), "", "", &stream_id, "");
     Ok(if target.has_output(TargetType::Xtream) {
         xtream_player_api_stream(
             &fingerprint,
@@ -448,23 +496,33 @@ async fn play(
     let Some(session) = app_state.player_sessions.get(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut response = if let Some(segments) = app_state.player_sessions.segments(&id) {
-        let allowed = session_owner(&app_state, &session)
-            .is_some_and(|(user, _)| app_state.check_network_access(&user, &fingerprint).is_ok());
-        if !allowed {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        segment_response(&segments, &file).await
-    } else {
-        match open_title(&app_state, &id, &session, fingerprint, &headers, method == Method::HEAD).await {
-            // A stop that came while the source was opened found nothing to close.
-            Ok(response) if app_state.player_sessions.get(&id).is_none() => {
-                drop(response);
-                close_streams(&app_state, &session.username, &id).await;
-                StatusCode::NOT_FOUND.into_response()
+    let is_head = method == Method::HEAD;
+    let mut response = match (&session.title, app_state.player_sessions.segments(&id)) {
+        (PlayerTitle::Playlist(item), None) => {
+            match open_title(&app_state, &id, &session, item, fingerprint, &headers, is_head).await {
+                // A stop that came while the source was opened found nothing to close.
+                Ok(response) if app_state.player_sessions.get(&id).is_none() => {
+                    drop(response);
+                    close_streams(&app_state, &session.username, &id).await;
+                    StatusCode::NOT_FOUND.into_response()
+                }
+                Ok(response) => response,
+                Err(status) => status.into_response(),
             }
-            Ok(response) => response,
-            Err(status) => status.into_response(),
+        }
+        (title, segments) => {
+            let allowed = session_owner(&app_state, &session)
+                .is_some_and(|(user, _)| app_state.check_network_access(&user, &fingerprint).is_ok());
+            if !allowed {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            match (title, segments) {
+                (_, Some(segments)) => segment_response(&segments, &file).await,
+                (PlayerTitle::Recording(recording), None) => {
+                    recording.respond(&app_state, &file, &headers, is_head).await
+                }
+                (PlayerTitle::Playlist(_), None) => StatusCode::NOT_FOUND.into_response(),
+            }
         }
     };
     response.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));

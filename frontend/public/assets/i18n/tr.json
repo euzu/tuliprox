@@ -3620,7 +3620,12 @@
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "Aramanızla eşleşen kanal, film veya dizi yok.",
     "WEB_PLAYER_HOME_CHANNELS": "Kanallar",
     "WEB_PLAYER_ADD_FAVOURITE": "Favorilere ekle",
-    "WEB_PLAYER_REMOVE_FAVOURITE": "Favorilerden çıkar"
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Favorilerden çıkar",
+    "WEB_PLAYER_RECORDINGS": "Kayıtlar",
+    "WEB_PLAYER_RECORDING_RUNNING": "Kaydediliyor",
+    "WEB_PLAYER_RECORDINGS_EMPTY": "Henüz kayıt yok",
+    "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "Kayıt bulunamadı",
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Kayıtlar yüklenemedi"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

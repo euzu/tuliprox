@@ -3612,7 +3612,12 @@
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "لا توجد قنوات أو أفلام أو مسلسلات مطابقة لبحثك.",
     "WEB_PLAYER_HOME_CHANNELS": "القنوات",
     "WEB_PLAYER_ADD_FAVOURITE": "إضافة إلى المفضلة",
-    "WEB_PLAYER_REMOVE_FAVOURITE": "إزالة من المفضلة"
+    "WEB_PLAYER_REMOVE_FAVOURITE": "إزالة من المفضلة",
+    "WEB_PLAYER_RECORDINGS": "التسجيلات",
+    "WEB_PLAYER_RECORDING_RUNNING": "جارٍ التسجيل",
+    "WEB_PLAYER_RECORDINGS_EMPTY": "لا توجد تسجيلات بعد",
+    "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "لم يتم العثور على تسجيلات",
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "فشل تحميل التسجيلات"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

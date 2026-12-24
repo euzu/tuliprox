@@ -1,0 +1,475 @@
+use shared::model::{RecordingKind, RecordingTaskDto, TransferStatusDto};
+use std::{collections::HashMap, rc::Rc};
+use yew::prelude::AttrValue;
+
+/// Playback hand-off emitted by the recordings page. Playing the file is
+/// wired by the owner of the page, not by this module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingPlay {
+    pub id: AttrValue,
+    pub title: AttrValue,
+    pub duration_secs: Option<u32>,
+}
+
+/// Kind filter of the recordings page. Live captures show only under `All`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordingFilter {
+    #[default]
+    All,
+    Movies,
+    Series,
+}
+
+impl RecordingFilter {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Movies => "movies",
+            Self::Series => "series",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "all" => Some(Self::All),
+            "movies" => Some(Self::Movies),
+            "series" => Some(Self::Series),
+            _ => None,
+        }
+    }
+
+    pub const fn matches(self, kind: RecordingKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Movies => matches!(kind, RecordingKind::Vod),
+            Self::Series => matches!(kind, RecordingKind::Series),
+        }
+    }
+}
+
+/// Revision fence for snapshot answers. A refresh resets the fence so the
+/// answer to the new request counts even when the server revision has not
+/// moved; an older revision arriving after a newer one is dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotGuard {
+    seen_revision: Option<u64>,
+}
+
+impl SnapshotGuard {
+    pub const fn new() -> Self { Self { seen_revision: None } }
+
+    pub fn reset(&mut self) { self.seen_revision = None; }
+
+    /// Whether a snapshot with this revision may replace the shown list.
+    /// Equal revisions count: byte progress can advance on one revision.
+    pub fn accept(&mut self, revision: u64) -> bool {
+        if self.seen_revision.is_some_and(|seen| revision < seen) {
+            return false;
+        }
+        self.seen_revision = Some(revision);
+        true
+    }
+}
+
+/// The recordings of a new snapshot. Unchanged ones keep their `Rc`, so their cards are not drawn again
+/// while a running recording reports its progress.
+pub fn merge_tasks(previous: &[Rc<RecordingTaskDto>], incoming: &[RecordingTaskDto]) -> Vec<Rc<RecordingTaskDto>> {
+    let known: HashMap<&str, &Rc<RecordingTaskDto>> = previous.iter().map(|task| (task.id.as_str(), task)).collect();
+    incoming
+        .iter()
+        .filter(|task| is_shown(task))
+        .map(|task| match known.get(task.id.as_str()) {
+            Some(held) if ***held == *task => Rc::clone(held),
+            _ => Rc::new(task.clone()),
+        })
+        .collect()
+}
+
+/// The list split for display: running recordings first, finished ones after.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordingSections {
+    pub running: Rc<Vec<Rc<RecordingTaskDto>>>,
+    pub finished: Rc<Vec<Rc<RecordingTaskDto>>>,
+}
+
+impl RecordingSections {
+    pub fn is_empty(&self) -> bool { self.running.is_empty() && self.finished.is_empty() }
+}
+
+pub const fn is_running(task: &RecordingTaskDto) -> bool { matches!(task.status, TransferStatusDto::Running) }
+
+pub const fn is_finished(task: &RecordingTaskDto) -> bool { matches!(task.status, TransferStatusDto::Completed) }
+
+/// Only running and finished recordings are shown. Failed and cancelled
+/// ones never reach the page, and neither do the ones still waiting.
+pub const fn is_shown(task: &RecordingTaskDto) -> bool { is_running(task) || is_finished(task) }
+
+/// The moment a card is dated and sorted by: completion first, then the
+/// programme window, then the scheduled window.
+pub fn display_ts(task: &RecordingTaskDto) -> Option<i64> {
+    task.completed_at.or(task.program_start).or(task.scheduled_start)
+}
+
+/// Window length in seconds: the scheduled window first, then the programme
+/// window. `None` when neither window is usable or does not fit `u32`.
+pub fn duration_secs(task: &RecordingTaskDto) -> Option<u32> {
+    window_secs(task.scheduled_start, task.scheduled_end).or_else(|| window_secs(task.program_start, task.program_end))
+}
+
+fn window_secs(start: Option<i64>, end: Option<i64>) -> Option<u32> {
+    let span = u64::try_from(end?.checked_sub(start?)?).ok()?;
+    u32::try_from(span).ok()
+}
+
+/// Card size: the known total when present, else the bytes transferred.
+pub fn size_bytes(task: &RecordingTaskDto) -> u64 { task.total_bytes.unwrap_or(task.transferred_bytes) }
+
+/// The programme title when set, else the task title.
+pub fn headline(task: &RecordingTaskDto) -> String {
+    match task.program_title.as_deref().map(str::trim) {
+        Some(title) if !title.is_empty() => title.to_string(),
+        _ => task.title.clone(),
+    }
+}
+
+/// The channel name, blank names dropped.
+pub fn channel_label(task: &RecordingTaskDto) -> Option<String> {
+    task.channel_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_string)
+}
+
+/// Case-insensitive substring match over title, programme title and channel.
+/// A blank query matches everything.
+pub fn matches_search(task: &RecordingTaskDto, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let channel = task.channel_name.as_deref().unwrap_or_default();
+    let programme = task.program_title.as_deref().unwrap_or_default();
+    task.title.to_lowercase().contains(&needle)
+        || programme.to_lowercase().contains(&needle)
+        || channel.to_lowercase().contains(&needle)
+}
+
+/// Clock form of a length: `m:ss` under an hour, `h:mm:ss` from an hour up.
+pub fn format_duration(secs: u32) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Newest first. The timestamp decides; the id (which starts with a
+/// fixed-width creation stamp) breaks ties. Undated cards go last.
+fn compare_newest_first(a: &RecordingTaskDto, b: &RecordingTaskDto) -> std::cmp::Ordering {
+    display_ts(b).cmp(&display_ts(a)).then_with(|| b.id.cmp(&a.id))
+}
+
+fn sorted_group(mut items: Vec<Rc<RecordingTaskDto>>) -> Rc<Vec<Rc<RecordingTaskDto>>> {
+    items.sort_by(|a, b| compare_newest_first(a, b));
+    Rc::new(items)
+}
+
+/// Splits the shown recordings into the running group and the finished one,
+/// each narrowed by kind filter and search text and sorted newest first.
+pub fn partition_recordings(tasks: &[Rc<RecordingTaskDto>], filter: RecordingFilter, query: &str) -> RecordingSections {
+    let mut running = Vec::new();
+    let mut finished = Vec::new();
+    for task in tasks {
+        if !is_shown(task) || !filter.matches(task.kind) || !matches_search(task, query) {
+            continue;
+        }
+        if is_running(task) {
+            running.push(Rc::clone(task));
+        } else {
+            finished.push(Rc::clone(task));
+        }
+    }
+    RecordingSections { running: sorted_group(running), finished: sorted_group(finished) }
+}
+
+/// The play hand-off for one finished recording.
+pub fn play_request(task: &RecordingTaskDto) -> RecordingPlay {
+    RecordingPlay {
+        id: AttrValue::from(task.id.clone()),
+        title: AttrValue::from(headline(task)),
+        duration_secs: duration_secs(task),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::model::{RecordingAllowedActions, RecordingVisibility, TaskPriorityDto};
+
+    fn task(id: &str, status: TransferStatusDto, kind: RecordingKind) -> RecordingTaskDto {
+        RecordingTaskDto {
+            id: id.to_string(),
+            title: format!("Title {id}"),
+            kind,
+            priority: TaskPriorityDto::Normal,
+            status,
+            retry_attempts: 0,
+            transferred_bytes: 0,
+            total_bytes: None,
+            next_retry_at: None,
+            error: None,
+            restart_from_beginning_required: false,
+            owner_id: None,
+            visibility: RecordingVisibility::Private,
+            channel_id: None,
+            channel_name: None,
+            program_title: None,
+            program_start: None,
+            program_end: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            pre_roll_secs: 0,
+            post_roll_secs: 0,
+            completed_at: None,
+            filename: None,
+            epg: None,
+            rule_id: None,
+            occurrence_key: None,
+            allowed_actions: RecordingAllowedActions::default(),
+        }
+    }
+
+    fn finished(id: &str, kind: RecordingKind, completed_at: i64) -> RecordingTaskDto {
+        let mut item = task(id, TransferStatusDto::Completed, kind);
+        item.completed_at = Some(completed_at);
+        item
+    }
+
+    fn rc(items: Vec<RecordingTaskDto>) -> Vec<Rc<RecordingTaskDto>> { items.into_iter().map(Rc::new).collect() }
+
+    fn ids(items: &[Rc<RecordingTaskDto>]) -> Vec<&str> { items.iter().map(|item| item.id.as_str()).collect() }
+
+    #[test]
+    fn filter_ids_round_trip_and_unknown_is_none() {
+        for filter in [RecordingFilter::All, RecordingFilter::Movies, RecordingFilter::Series] {
+            assert_eq!(RecordingFilter::from_id(filter.id()), Some(filter));
+        }
+        assert_eq!(RecordingFilter::from_id("everything"), None);
+        assert_eq!(RecordingFilter::default(), RecordingFilter::All);
+    }
+
+    #[test]
+    fn filter_matches_movie_and_series_kinds_only() {
+        assert!(RecordingFilter::All.matches(RecordingKind::Live));
+        assert!(RecordingFilter::All.matches(RecordingKind::Vod));
+        assert!(RecordingFilter::All.matches(RecordingKind::Series));
+        assert!(RecordingFilter::Movies.matches(RecordingKind::Vod));
+        assert!(!RecordingFilter::Movies.matches(RecordingKind::Series));
+        assert!(!RecordingFilter::Movies.matches(RecordingKind::Live));
+        assert!(RecordingFilter::Series.matches(RecordingKind::Series));
+        assert!(!RecordingFilter::Series.matches(RecordingKind::Vod));
+        assert!(!RecordingFilter::Series.matches(RecordingKind::Live));
+    }
+
+    #[test]
+    fn guard_drops_older_revisions_and_keeps_equal_ones() {
+        let mut guard = SnapshotGuard::new();
+        assert!(guard.accept(7));
+        assert!(!guard.accept(6));
+        assert!(guard.accept(7), "progress can advance on the same revision");
+        assert!(guard.accept(8));
+        assert!(!guard.accept(7));
+    }
+
+    #[test]
+    fn guard_reset_lets_the_same_revision_through_again() {
+        let mut guard = SnapshotGuard::new();
+        assert!(guard.accept(7));
+        guard.reset();
+        assert!(guard.accept(7));
+        assert!(!guard.accept(6));
+    }
+
+    #[test]
+    fn partition_shows_only_running_and_completed() {
+        let mut failed = finished("failed", RecordingKind::Vod, 500);
+        failed.status = TransferStatusDto::Failed;
+        let mut cancelled = finished("cancelled", RecordingKind::Vod, 600);
+        cancelled.status = TransferStatusDto::Cancelled;
+        let queued = task("queued", TransferStatusDto::Queued, RecordingKind::Vod);
+        let paused = task("paused", TransferStatusDto::Paused, RecordingKind::Series);
+        let scheduled = task("scheduled", TransferStatusDto::Scheduled, RecordingKind::Live);
+        let running = task("running", TransferStatusDto::Running, RecordingKind::Live);
+        let done = finished("done", RecordingKind::Vod, 100);
+        let sections = partition_recordings(
+            &rc(vec![failed, cancelled, queued, paused, scheduled, running, done]),
+            RecordingFilter::All,
+            "",
+        );
+        assert_eq!(ids(&sections.running), ["running"]);
+        assert_eq!(ids(&sections.finished), ["done"]);
+    }
+
+    #[test]
+    fn partition_sorts_newest_first_with_id_tiebreak_and_undated_last() {
+        let undated = task("undated", TransferStatusDto::Completed, RecordingKind::Vod);
+        let tie_low = finished("2026-a", RecordingKind::Vod, 300);
+        let tie_high = finished("2026-b", RecordingKind::Vod, 300);
+        let newest = finished("newest", RecordingKind::Series, 900);
+        let oldest = finished("oldest", RecordingKind::Live, 100);
+        let sections =
+            partition_recordings(&rc(vec![undated, tie_low, oldest, newest, tie_high]), RecordingFilter::All, "");
+        assert_eq!(ids(&sections.finished), ["newest", "2026-b", "2026-a", "oldest", "undated"]);
+    }
+
+    #[test]
+    fn partition_applies_kind_filter_in_both_groups() {
+        let running_movie = task("run-movie", TransferStatusDto::Running, RecordingKind::Vod);
+        let running_series = task("run-series", TransferStatusDto::Running, RecordingKind::Series);
+        let done_live = finished("done-live", RecordingKind::Live, 10);
+        let done_series = finished("done-series", RecordingKind::Series, 20);
+        let items = rc(vec![running_movie, running_series, done_live, done_series]);
+
+        let movies = partition_recordings(&items, RecordingFilter::Movies, "");
+        assert_eq!(ids(&movies.running), ["run-movie"]);
+        assert!(movies.finished.is_empty());
+
+        let series = partition_recordings(&items, RecordingFilter::Series, "");
+        assert_eq!(ids(&series.running), ["run-series"]);
+        assert_eq!(ids(&series.finished), ["done-series"]);
+
+        let all = partition_recordings(&items, RecordingFilter::All, "");
+        assert_eq!(all.running.len(), 2);
+        assert_eq!(all.finished.len(), 2);
+    }
+
+    #[test]
+    fn search_matches_title_programme_and_channel_case_insensitively() {
+        let mut item = finished("one", RecordingKind::Series, 10);
+        item.title = "Task Name".to_string();
+        item.program_title = Some("Evening Show".to_string());
+        item.channel_name = Some("Channel One".to_string());
+        assert!(matches_search(&item, "task name"));
+        assert!(matches_search(&item, "EVENING"));
+        assert!(matches_search(&item, "channel one"));
+        assert!(matches_search(&item, "  show  "));
+        assert!(!matches_search(&item, "movie"));
+        assert!(matches_search(&item, ""));
+        assert!(matches_search(&item, "   "));
+    }
+
+    #[test]
+    fn partition_search_narrows_both_groups() {
+        let mut running = task("run", TransferStatusDto::Running, RecordingKind::Vod);
+        running.title = "Alpha Film".to_string();
+        let mut done = finished("done", RecordingKind::Vod, 10);
+        done.title = "Beta Film".to_string();
+        let sections = partition_recordings(&rc(vec![running, done]), RecordingFilter::All, "beta");
+        assert!(sections.running.is_empty());
+        assert_eq!(ids(&sections.finished), ["done"]);
+    }
+
+    #[test]
+    fn display_ts_prefers_completion_then_programme_then_schedule() {
+        let mut item = task("one", TransferStatusDto::Completed, RecordingKind::Live);
+        item.scheduled_start = Some(100);
+        item.program_start = Some(200);
+        item.completed_at = Some(300);
+        assert_eq!(display_ts(&item), Some(300));
+        item.completed_at = None;
+        assert_eq!(display_ts(&item), Some(200));
+        item.program_start = None;
+        assert_eq!(display_ts(&item), Some(100));
+        item.scheduled_start = None;
+        assert_eq!(display_ts(&item), None);
+    }
+
+    #[test]
+    fn duration_prefers_schedule_then_programme_and_drops_overflow() {
+        let mut item = task("one", TransferStatusDto::Completed, RecordingKind::Live);
+        item.scheduled_start = Some(0);
+        item.scheduled_end = Some(3600);
+        item.program_start = Some(0);
+        item.program_end = Some(1800);
+        assert_eq!(duration_secs(&item), Some(3600));
+        item.scheduled_end = None;
+        assert_eq!(duration_secs(&item), Some(1800));
+        item.program_end = None;
+        assert_eq!(duration_secs(&item), None);
+        item.scheduled_start = Some(0);
+        item.scheduled_end = Some(5_000_000_000);
+        assert_eq!(duration_secs(&item), None, "a window past u32 seconds has no duration");
+    }
+
+    #[test]
+    fn duration_drops_a_backwards_programme_window() {
+        let mut item = task("one", TransferStatusDto::Completed, RecordingKind::Vod);
+        item.program_start = Some(500);
+        item.program_end = Some(100);
+        assert_eq!(duration_secs(&item), None);
+    }
+
+    #[test]
+    fn duration_falls_back_when_the_scheduled_window_is_backwards() {
+        let mut item = task("one", TransferStatusDto::Completed, RecordingKind::Live);
+        item.scheduled_start = Some(500);
+        item.scheduled_end = Some(100);
+        item.program_start = Some(0);
+        item.program_end = Some(1800);
+        assert_eq!(duration_secs(&item), Some(1800));
+    }
+
+    #[test]
+    fn size_uses_total_when_known_else_transferred() {
+        let mut item = task("one", TransferStatusDto::Completed, RecordingKind::Vod);
+        item.transferred_bytes = 40;
+        assert_eq!(size_bytes(&item), 40);
+        item.total_bytes = Some(50);
+        assert_eq!(size_bytes(&item), 50);
+    }
+
+    #[test]
+    fn headline_and_channel_drop_blank_values() {
+        let mut item = task("one", TransferStatusDto::Completed, RecordingKind::Series);
+        item.title = "Fallback".to_string();
+        item.program_title = Some("  ".to_string());
+        item.channel_name = Some("  ".to_string());
+        assert_eq!(headline(&item), "Fallback");
+        assert_eq!(channel_label(&item), None);
+        item.program_title = Some("Episode".to_string());
+        item.channel_name = Some(" HBO ".to_string());
+        assert_eq!(headline(&item), "Episode");
+        assert_eq!(channel_label(&item).as_deref(), Some("HBO"));
+    }
+
+    #[test]
+    fn format_duration_uses_clock_form() {
+        assert_eq!(format_duration(0), "0:00");
+        assert_eq!(format_duration(59), "0:59");
+        assert_eq!(format_duration(60), "1:00");
+        assert_eq!(format_duration(605), "10:05");
+        assert_eq!(format_duration(3599), "59:59");
+        assert_eq!(format_duration(3600), "1:00:00");
+        assert_eq!(format_duration(3661), "1:01:01");
+        assert_eq!(format_duration(73_800), "20:30:00");
+    }
+
+    #[test]
+    fn play_request_carries_id_headline_and_duration() {
+        let mut item = finished("rec-1", RecordingKind::Vod, 10);
+        item.title = "Task".to_string();
+        item.program_title = Some("The Film".to_string());
+        item.program_start = Some(0);
+        item.program_end = Some(5400);
+        let play = play_request(&item);
+        assert_eq!(play.id.as_ref(), "rec-1");
+        assert_eq!(play.title.as_ref(), "The Film");
+        assert_eq!(play.duration_secs, Some(5400));
+
+        let mut bare = task("rec-2", TransferStatusDto::Completed, RecordingKind::Vod);
+        bare.title = "Bare".to_string();
+        let play = play_request(&bare);
+        assert_eq!(play.title.as_ref(), "Bare");
+        assert_eq!(play.duration_secs, None);
+    }
+}

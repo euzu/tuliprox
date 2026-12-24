@@ -3620,7 +3620,12 @@
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "No channels, movies or series match your search.",
     "WEB_PLAYER_HOME_CHANNELS": "Channels",
     "WEB_PLAYER_ADD_FAVOURITE": "Add to favourites",
-    "WEB_PLAYER_REMOVE_FAVOURITE": "Remove from favourites"
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Remove from favourites",
+    "WEB_PLAYER_RECORDINGS": "Recordings",
+    "WEB_PLAYER_RECORDING_RUNNING": "Recording",
+    "WEB_PLAYER_RECORDINGS_EMPTY": "No recordings yet",
+    "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "No recordings found",
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Failed to load recordings"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

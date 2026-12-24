@@ -3612,7 +3612,12 @@
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "Ningún canal, película o serie coincide con tu búsqueda.",
     "WEB_PLAYER_HOME_CHANNELS": "Canales",
     "WEB_PLAYER_ADD_FAVOURITE": "Añadir a favoritos",
-    "WEB_PLAYER_REMOVE_FAVOURITE": "Quitar de favoritos"
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Quitar de favoritos",
+    "WEB_PLAYER_RECORDINGS": "Grabaciones",
+    "WEB_PLAYER_RECORDING_RUNNING": "Grabando",
+    "WEB_PLAYER_RECORDINGS_EMPTY": "Aún no hay grabaciones",
+    "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "No se encontraron grabaciones",
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "No se pudieron cargar las grabaciones"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

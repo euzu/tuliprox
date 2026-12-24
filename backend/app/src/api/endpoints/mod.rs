@@ -23,6 +23,7 @@ pub(in crate::api) mod me_playback_api;
 pub(in crate::api) mod me_player_api;
 pub(in crate::api) mod me_plugins_rpc_api;
 pub(in crate::api) mod me_progress_api;
+pub(in crate::api) mod me_recording_playback;
 pub(in crate::api) mod me_search_api;
 pub(in crate::api) mod me_shelf_api;
 pub(in crate::api) mod me_sync_api;

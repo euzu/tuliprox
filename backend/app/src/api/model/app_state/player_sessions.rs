@@ -1,6 +1,7 @@
 //! Running web player sessions: one per open player, capped by `web_player.max_streams`.
 
 use super::{PlayerSegments, TranscodeGate};
+use crate::api::endpoints::me_recording_playback::RecordedTitle;
 use shared::model::PlaylistItemType;
 use std::{
     collections::HashMap,
@@ -18,6 +19,19 @@ pub const PLAYER_SESSION_TTL: Duration = Duration::from_secs(150);
 pub struct PlayerSession {
     pub username: String,
     pub target_id: u16,
+    pub title: PlayerTitle,
+}
+
+/// What a session plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerTitle {
+    Playlist(PlayerItem),
+    Recording(Arc<RecordedTitle>),
+}
+
+/// An entry of the playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerItem {
     pub virtual_id: u32,
     pub item_type: PlaylistItemType,
     /// Extension the title is requested with, without the dot.
@@ -141,9 +155,11 @@ mod tests {
         PlayerSession {
             username: username.to_string(),
             target_id: 1,
-            virtual_id,
-            item_type: PlaylistItemType::Video,
-            extension: "mp4".to_string(),
+            title: PlayerTitle::Playlist(PlayerItem {
+                virtual_id,
+                item_type: PlaylistItemType::Video,
+                extension: "mp4".to_string(),
+            }),
         }
     }
 
