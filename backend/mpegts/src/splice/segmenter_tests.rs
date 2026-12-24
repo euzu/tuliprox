@@ -126,3 +126,20 @@ fn a_second_jump_keeps_the_time_since_the_first() {
     // One second before the jumps and twice 99 frames of 40 ms after them.
     assert!(close_to(segments[1].duration, 1000 + 2 * 3960), "{:?}", segments[1].duration);
 }
+
+#[test]
+fn a_segment_lasts_until_its_last_keyframe() {
+    // Keyframes every 37 frames, 1.48 seconds apart.
+    let stream: Vec<u8> = (0..222)
+        .flat_map(|frame| {
+            let key = frame % 37 == 0;
+            let mut packets = if key { vec![pat(0), video_pmt(0)] } else { Vec::new() };
+            packets.push(pes_with_pcr(VIDEO_PID, key, frame * FRAME, &[&h264(if key { 5 } else { 1 })]));
+            packets
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let segments = run(&mut segmenter(), &stream);
+    let millis: Vec<u128> = segments.iter().map(|segment| segment.duration.as_millis()).collect();
+    assert_eq!(millis, [1480, 1480, 1480, 1480, 1480, 1440]);
+}
