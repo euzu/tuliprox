@@ -3586,6 +3586,16 @@
     "TV_CHANNEL_SCHEDULE_START": "Başlangıç zamanı"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "FEATURE_DISABLED": "Hesabın web oynatıcıyı kullanamaz.",
+      "NOT_FOUND": "Bu içerik kullanılamıyor.",
+      "PLACES_TAKEN": "Web oynatıcının tüm yerleri dolu. Birazdan tekrar dene.",
+      "UNSUPPORTED_CONTAINER": "Tarayıcılar bu içeriğin biçimini oynatamaz.",
+      "UNSUPPORTED_VIDEO": "Tarayıcın bu içeriğin video biçimini oynatamıyor.",
+      "UNSUPPORTED_AUDIO": "Tarayıcın bu içeriğin ses biçimini oynatamıyor.",
+      "SERVER": "Sunucu yanıt vermedi. Tekrar dene.",
+      "PLAYBACK": "Oynatma durdu. Kaynak çevrimdışı olabilir."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",
     "CONFIG_CHANGED": "Configuration on server changed.",

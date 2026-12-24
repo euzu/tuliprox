@@ -3586,6 +3586,16 @@
     "TV_CHANNEL_SCHEDULE_START": "Heure de début"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "FEATURE_DISABLED": "Votre compte ne peut pas utiliser le lecteur web.",
+      "NOT_FOUND": "Ce titre n'est pas disponible.",
+      "PLACES_TAKEN": "Toutes les places du lecteur web sont prises. Réessayez dans un instant.",
+      "UNSUPPORTED_CONTAINER": "Les navigateurs ne peuvent pas lire le format de ce titre.",
+      "UNSUPPORTED_VIDEO": "Votre navigateur ne peut pas lire le format vidéo de ce titre.",
+      "UNSUPPORTED_AUDIO": "Votre navigateur ne peut pas lire le format audio de ce titre.",
+      "SERVER": "Le serveur n'a pas répondu. Réessayez.",
+      "PLAYBACK": "La lecture s'est arrêtée. La source est peut-être hors ligne."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
     "COPIED_TO_CLIPBOARD": "Copié dans le presse-papiers.",
     "CONFIG_CHANGED": "La configuration sur le serveur a changé.",

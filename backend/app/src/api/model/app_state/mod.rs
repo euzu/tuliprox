@@ -26,6 +26,7 @@ pub mod music;
 mod network_access;
 mod override_state;
 mod player_rpc_windows;
+mod player_sessions;
 mod playlist_update_control;
 #[cfg(feature = "plugins")]
 mod plugin_guide;
@@ -55,8 +56,8 @@ pub use self::test_support::{
 };
 pub use self::{
     auth_state::*, cancel_tokens::*, hidden_overlay::*, hls_state::*, http_clients::*, music::*, override_state::*,
-    player_rpc_windows::*, playlist_update_control::*, plugin_state::*, recording_state::*, reload::*,
-    resource_cache::*, system_jobs::*, transcode_gate::*, tv::*, view::*,
+    player_rpc_windows::*, player_sessions::*, playlist_update_control::*, plugin_state::*, recording_state::*,
+    reload::*, resource_cache::*, system_jobs::*, transcode_gate::*, tv::*, view::*,
 };
 #[cfg(feature = "plugins")]
 pub use self::{plugin_guide::AppPluginGuide, plugin_jobs::AppPluginJobs};
@@ -101,6 +102,8 @@ pub struct AppState {
     pub music_views: Arc<MusicViewCache>,
     /// Running Subsonic transcodes, capped by the live config value.
     pub subsonic_transcodes: Arc<TranscodeGate>,
+    /// Open web players, capped by the live config value.
+    pub player_sessions: Arc<PlayerSessions>,
     /// Radio stations and their supervised pipelines.
     pub radio: Arc<RadioRegistry>,
     /// TV channels and their supervised HLS pipelines.

@@ -320,7 +320,10 @@ pub fn music_state_key_for(music_id: Option<&str>) -> Option<String> {
 /// A fresh stable music id for one account: 128 random bits as
 /// lowercase hex. API creates and the startup id migration share
 /// this generator, so both hand out indistinguishable ids.
-pub fn generate_music_id() -> String {
+pub fn generate_music_id() -> String { generate_random_id() }
+
+/// 128 random bits as lowercase hex.
+pub fn generate_random_id() -> String {
     use rand::RngExt as _;
     let mut secret = [0u8; 16];
     rand::rng().fill(&mut secret);

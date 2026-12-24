@@ -3578,6 +3578,16 @@
     "TV_CHANNEL_SCHEDULE_START": "Hora de inicio"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "FEATURE_DISABLED": "Tu cuenta no puede usar el reproductor web.",
+      "NOT_FOUND": "Este título no está disponible.",
+      "PLACES_TAKEN": "Todas las plazas del reproductor web están ocupadas. Inténtalo de nuevo en un momento.",
+      "UNSUPPORTED_CONTAINER": "Los navegadores no pueden reproducir el formato de este título.",
+      "UNSUPPORTED_VIDEO": "Tu navegador no puede reproducir el formato de vídeo de este título.",
+      "UNSUPPORTED_AUDIO": "Tu navegador no puede reproducir el formato de audio de este título.",
+      "SERVER": "El servidor no respondió. Inténtalo de nuevo.",
+      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
     "COPIED_TO_CLIPBOARD": "Copiado al portapapeles.",
     "CONFIG_CHANGED": "La configuración en el servidor ha cambiado.",

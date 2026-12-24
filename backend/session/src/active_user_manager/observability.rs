@@ -132,6 +132,14 @@ impl ActiveUserManager {
         }
     }
 
+    /// Tokens of the user's sessions that begin with `prefix`. HLS keeps a session while no stream is open.
+    pub async fn session_tokens_with_prefix(&self, username: &str, prefix: &str) -> Vec<String> {
+        let connections = self.connections.read().await;
+        connections.by_key.get(username).map_or_else(Vec::new, |data| {
+            data.sessions.iter().filter(|s| s.token.starts_with(prefix)).map(|s| s.token.to_string()).collect()
+        })
+    }
+
     /// Read bound member input name for a user session if any.
     pub async fn bound_member_input(&self, username: &str) -> Option<Arc<str>> {
         let connections = self.connections.read().await;

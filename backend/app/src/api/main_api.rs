@@ -510,6 +510,7 @@ async fn create_shared_data(
         music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
         music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        player_sessions: Arc::default(),
         radio: Arc::new(crate::api::model::RadioRegistry::from_config(&app_config.config.load())),
         tv: Arc::new(crate::api::model::TvRegistry::from_config(&app_config.config.load())),
         subsonic_users: crate::api::model::SubsonicUserState::for_app_config(
@@ -1507,6 +1508,7 @@ mod tests {
                 music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
                 music_views: Arc::new(crate::api::model::MusicViewCache::new()),
                 subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+                player_sessions: Arc::default(),
                 radio: Arc::new(crate::api::model::RadioRegistry::new(4)),
                 tv: Arc::new(crate::api::model::TvRegistry::new(4)),
                 subsonic_users,

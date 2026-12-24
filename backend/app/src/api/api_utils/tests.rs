@@ -37,6 +37,7 @@ mod admission_request_classification;
 mod admission_session_admission;
 mod admission_strategy_chain;
 mod playback_id_replacement;
+mod web_player_sessions;
 
 mod recording_shared_stream_rides;
 mod stream_responses_free_shared_joins;

@@ -339,6 +339,20 @@ async fn token_refresh(
     }
 }
 
+/// What the web player needs beyond `default-src 'self'`: segments reach the video element and the demuxer worker as
+/// blobs. A browser honours only the first of two equal directives, so a configured one replaces ours.
+fn player_policy(custom: &[String]) -> Vec<String> {
+    ["media-src", "worker-src"]
+        .into_iter()
+        .filter(|name| {
+            !custom.iter().flat_map(|attribute| attribute.split(';')).any(|directive| {
+                directive.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case(name))
+            })
+        })
+        .map(|name| format!("{name} 'self' blob:"))
+        .collect()
+}
+
 /// Adds `nonce` to all <script> tags that do not yet have one.
 /// Also removes any existing <meta http-equiv="Content-Security-Policy"> tags.
 fn inject_nonce_with_parser(html: String, nonce_b64: &str) -> String {
@@ -426,6 +440,7 @@ async fn index(
                     "frame-ancestors 'none'".to_string(),
                 ];
 
+                attrs.extend(player_policy(csp.custom_attributes.as_deref().unwrap_or_default()));
                 if let Some(custom) = &csp.custom_attributes {
                     attrs.extend(custom.clone());
                 }

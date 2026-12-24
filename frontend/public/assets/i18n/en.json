@@ -3586,6 +3586,16 @@
     "TV_CHANNEL_SCHEDULE_START": "Start time"
   },
   "MESSAGES": {
+    "WEB_PLAYER": {
+      "FEATURE_DISABLED": "Your account cannot use the web player.",
+      "NOT_FOUND": "This title is not available.",
+      "PLACES_TAKEN": "All places of the web player are taken. Try again in a moment.",
+      "UNSUPPORTED_CONTAINER": "Browsers cannot play the format of this title.",
+      "UNSUPPORTED_VIDEO": "Your browser cannot play the video format of this title.",
+      "UNSUPPORTED_AUDIO": "Your browser cannot play the audio format of this title.",
+      "SERVER": "The server did not answer. Try again.",
+      "PLAYBACK": "Playback stopped. The source may be offline."
+    },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",
     "CONFIG_CHANGED": "Configuration on server changed.",
