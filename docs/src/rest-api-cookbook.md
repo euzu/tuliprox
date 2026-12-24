@@ -1313,6 +1313,7 @@ answers `504`. The routes never return tokens, passwords or URLs.
 | `POST` | `/api/v1/config/template-files/changes`  | Create, save, rename, or delete template files |
 
 The mapping-file routes serve the files behind `mapping_path` (one file or a directory) in merge order.
+`GET /api/v1/config/mapping-files?name=<file>` (likewise for template files) returns only that one file.
 Each entry carries `name`, the raw `text` exactly as written (`${env:VAR}` references are never resolved),
 the blake3 `hash` of the raw bytes, and the `mapping_ids` the file defines. A save sends the new `text`
 plus the `hash` that was read; the server answers `409` with the current hash when the file changed in the

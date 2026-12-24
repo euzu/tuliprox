@@ -3,6 +3,8 @@
 ## Unreleased
 
 - New dark theme Graphite: neutral dark grey without a blue tint.
+- Fixed: the MCP tools `list_mapping_files` and `list_template_files` no longer cut a long answer. They leave the texts
+  out then, and `name` reads a single file.
 - Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).
 - Artist biographies and similar artists from Last.fm for `getArtistInfo` and `getArtistInfo2` (`metadata_update.lastfm`, uses the scrobbling API key).
 - The Jobs page can select waiting and running jobs and cancel them together after one confirmation.
