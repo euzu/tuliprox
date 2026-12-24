@@ -1,3 +1,4 @@
+pub mod epg_source_move;
 pub mod runtime_config_report;
 pub mod source_patch;
 
@@ -857,7 +858,13 @@ pub async fn prepare_sources_batch(
                 return Err(err);
             }
         }
-        // we need to prepare epg after alias, because epg `auto` depends on the first input url.
+    }
+    // The address of an `auto` source depends on the first account, and any input can link it. So all aliases come
+    // first, then the addresses, then the links.
+    if include_computed {
+        sources.resolve_auto_epg_sources()?;
+    }
+    for input in &mut sources.inputs {
         input.prepare_epg(include_computed, sources.epg_sources.as_deref().unwrap_or_default())?;
     }
     Ok(())
@@ -2882,6 +2889,41 @@ sources:
         let sanitized = sanitize_sources_for_persist(sources).await;
         assert!(sanitized.inputs[0].aliases.is_none());
         assert!(std::fs::read_to_string(path).expect("read persisted csv").contains("updated"));
+    }
+
+    #[tokio::test]
+    async fn a_linked_auto_guide_uses_the_account_of_a_later_batch_input() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("accounts.csv");
+        std::fs::write(&path, "#name;username;password;url;max_connections\nfirst;user;pass;http://portal.example;1\n")
+            .expect("write csv");
+        let yaml = format!(
+            r#"
+epg_sources:
+  - {{name: portal, url: auto, input: accounts}}
+inputs:
+  - name: tv
+    type: m3u
+    url: http://tv.example/tv.m3u
+    epg: {{sources: [{{source: portal, priority: -1}}]}}
+  - name: accounts
+    type: xtream
+    url: "batch://{}"
+sources: []
+"#,
+            path.display().to_string().replace('\\', "/")
+        );
+        let mut sources: SourcesConfigDto = shared::utils::yaml_from_str(&yaml).expect("sources");
+        let written = sources.clone();
+
+        prepare_sources_batch(&mut sources, true).await.expect("prepared");
+
+        let guide = &sources.inputs[0].epg.as_ref().expect("epg").t_sources[0];
+        assert_eq!(guide.url, "http://portal.example/xmltv.php?username=user&password=pass");
+        assert_eq!((guide.t_input.as_deref(), guide.priority), (Some("accounts"), -1));
+        // What a save writes has no resolved address.
+        let epg_yaml = |sources: &SourcesConfigDto| serde_saphyr::to_string(&sources.epg_sources).expect("yaml");
+        assert_eq!(epg_yaml(&sources), epg_yaml(&written));
     }
 
     #[tokio::test]

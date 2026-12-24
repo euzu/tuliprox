@@ -3,7 +3,7 @@ use crate::{
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
-        config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto,
+        config::target::ConfigTargetDto, output_media_violation, ConfigInputDto, ConfigProviderDto, EpgSourceDto,
         HdHomeRunDeviceOverview, InputType, NamedEpgSourceDto, OutputMediaViolation, PatternTemplate,
     },
     utils::{
@@ -163,6 +163,17 @@ impl SourcesConfigDto {
         let mut names = HashSet::new();
         for source in self.epg_sources.iter_mut().flatten() {
             source.prepare()?;
+            if let Some(account) = source.input.as_deref() {
+                let reason = match self.inputs.iter().find(|input| input.name.trim() == account) {
+                    None => "is not defined",
+                    Some(input) if input.input_type.is_library() => "has no EPG address",
+                    Some(_) => "",
+                };
+                if !reason.is_empty() {
+                    let name = &source.name;
+                    return Err(TuliproxError::ConfigEpg(format!("EPG source '{name}': input '{account}' {reason}")));
+                }
+            }
             let url = source.url.trim();
             check_provider_scheme_url!(url, provider_names);
             if !names.insert(source.name.as_str()) {
@@ -176,6 +187,29 @@ impl SourcesConfigDto {
                     .resolve_link(named)
                     .map_err(|err| TuliproxError::ConfigInput(format!("Input '{}': {err}", input.name)))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Builds the address of every `auto` source that an input uses from the account of its input. The aliases must
+    /// be loaded. A source without a link needs no address, so an account without credentials is no error there.
+    pub fn resolve_auto_epg_sources(&mut self) -> Result<(), TuliproxError> {
+        let inputs = self.inputs.iter().filter(|input| !input.input_type.is_library());
+        let linked: HashSet<&str> = inputs
+            .flat_map(|input| input.epg.iter().flat_map(|epg| epg.sources.iter().flatten()))
+            .filter_map(EpgSourceDto::link_name)
+            .collect();
+        let is_used = |source: &NamedEpgSourceDto| source.is_auto() && linked.contains(source.name.trim());
+        for source in self.epg_sources.iter_mut().flatten().filter(|source| is_used(source)) {
+            let account = source.input.as_deref().map(str::trim).unwrap_or_default();
+            let url = self
+                .inputs
+                .iter()
+                .find(|input| input.name.trim() == account)
+                .ok_or_else(|| format!("input '{account}' is not defined"))
+                .and_then(ConfigInputDto::generate_auto_epg_url)
+                .map_err(|err| TuliproxError::ConfigEpg(format!("EPG source '{}': {err}", source.name)))?;
+            source.t_url = Some(url);
         }
         Ok(())
     }
@@ -950,7 +984,17 @@ sources: []
                 "{source: guide}",
                 "unique: guide",
             ),
-            ("  - {name: guide, url: Auto}".to_string(), "{url: auto}", "url: auto is only possible"),
+            ("  - {name: guide, url: Auto}".to_string(), "{url: auto}", "url: auto needs the name of an input"),
+            (
+                "  - {name: guide, url: auto, input: other}".to_string(),
+                "{source: guide}",
+                "input 'other' is not defined",
+            ),
+            (
+                "  - {name: guide, url: 'http://b.invalid/x.xml', input: tv}".to_string(),
+                "{source: guide}",
+                "only possible with url: auto",
+            ),
             ("  - {name: ' ', url: 'http://b.invalid/x.xml'}".to_string(), "{url: auto}", "has no name"),
             ("  - {name: guide, url: ''}".to_string(), "{source: guide}", "url is empty"),
             ("  - {name: guide, url: 'provider://none/x.xml'}".to_string(), "{source: guide}", "none is not defined"),
@@ -963,5 +1007,22 @@ sources: []
             let err = check_epg_sources(&epg_sources, input_source).expect_err(expected).to_string();
             assert!(err.contains(expected), "{expected}: {err}");
         }
+    }
+
+    #[test]
+    fn only_a_linked_auto_source_needs_an_address() {
+        let sources = |link: &str| -> SourcesConfigDto {
+            let yaml = format!(
+                "epg_sources: [{{name: guide, url: auto, input: other}}]\ninputs:\n  - {{name: tv, type: m3u, url: \
+                 'http://tv.invalid/tv.m3u', epg: {{sources: [{link}]}}}}\n  - {{name: other, type: xtream, url: \
+                 'http://b.invalid'}}\nsources: []\n"
+            );
+            crate::utils::yaml_from_str(&yaml).expect("sources")
+        };
+        let mut unused = sources("");
+        unused.resolve_auto_epg_sources().expect("nobody needs the address");
+        assert_eq!(unused.epg_sources.as_ref().expect("entries")[0].t_url, None);
+        let err = sources("{source: guide}").resolve_auto_epg_sources().expect_err("no credentials").to_string();
+        assert!(err.contains("EPG source 'guide'"), "{err}");
     }
 }

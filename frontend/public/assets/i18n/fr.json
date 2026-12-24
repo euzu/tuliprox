@@ -497,15 +497,14 @@
       "STRIP": "Termes à ignorer lors de la correspondance intelligente EPG (par ex. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
-      "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : la durée de cache de l'entrée s'applique, 0 télécharge à chaque mise à jour, sauf qu'un téléchargement de la même source terminé dans les deux dernières minutes est réutilisé.",
       "LOGO_OVERRIDE": "Remplace les logos de la playlist/du fournisseur par les icônes de cette source EPG XMLTV.",
       "PRIORITY": "Détermine quelle source EPG est préférée si plusieurs sources fournissent des données pour la même chaîne.",
-      "SOURCE": "Une source EPG nommée du canevas, ou une URL propre à cette entrée. La priorité et le remplacement du logo restent dans l'entrée.",
-      "URL": "L'URL du fichier EPG XMLTV."
+      "SOURCE": "La source EPG utilisée par cette entrée. Les sources sont des blocs du canevas. La priorité et le remplacement du logo appartiennent à ce lien."
     },
     "NAMED_EPG_SOURCE": {
       "NAME": "Nom unique de cette source EPG. Les entrées y font référence et l'état EPG l'affiche.",
       "TYPE": "XMLTV pour un guide avec chaînes et programmes, ICS pour un calendrier qui devient une chaîne.",
+      "INPUT": "L'entrée dont le compte fournit le guide (`auto`). L'adresse suit son URL, son nom d'utilisateur et son mot de passe. Choisissez une URL propre pour tout autre guide.",
       "URL": "URL ou chemin local du guide. Toutes les entrées reliées partagent un seul téléchargement, sauf si les entrées utilisent des routes proxy ou des en-têtes différents, ce qui peut provoquer des téléchargements séparés.",
       "CACHE_DURATION": "Durée de réutilisation du guide téléchargé, par exemple 12h ou 2d. Vide : durée de cache de l'entrée qui le lit.",
       "CHANNEL_ID": "ID de la chaîne créée à partir du calendrier. Les chaînes de la playlist y font référence par leur ID EPG.",
@@ -562,7 +561,7 @@
       "RADIO_STATION_FORMAT": "Format audio encodé du flux.",
       "RADIO_STATION_BITRATE": "Débit de l’encodeur en kbit/s, entre 64 et 320.",
       "RADIO_STATION_IDLE": "Ce que fait la station quand personne n’écoute.",
-      "EPG_SOURCES": "Sources EPG (Guide électronique des programmes) associées à cette entrée.\n Vous pouvez utiliser `auto` pour créer l'URL EPG à partir de vos paramètres d'entrée,\nou vous pouvez saisir l'URL EPG complète.",
+      "EPG_SOURCES": "Sources EPG utilisées par cette entrée, avec priorité et remplacement du logo. Les guides eux-mêmes sont définis comme blocs EPG sur le canevas.",
       "FETCH_METHOD": "Méthode HTTP utilisée pour récupérer l'entrée (par ex., GET, POST).",
       "HEADERS": "En-têtes HTTP personnalisés envoyés lors de la récupération de la playlist d'entrée.",
       "INPUT_TYPE": "Définit le protocole de diffusion ou le format source (par ex. xtream, m3u).",
@@ -1635,7 +1634,7 @@
     "EPG_SOURCE_URL": "URL de la source EPG",
     "EPG_SOURCE": "Source EPG",
     "EPG_SOURCE_OWN_URL": "URL propre",
-    "EPG_SOURCE_SHARE": "Utiliser pour plusieurs entrées",
+    "EPG_SOURCE_INPUT": "Adresse de l'entrée",
     "EPG_CHANNEL_TITLE": "Titre de la chaîne",
     "EPG_MATCH_NAMES": "Autres noms",
     "EPG_TIMESHIFT": "Décalage horaire EPG",
@@ -4033,10 +4032,13 @@
     "TV_CHANNEL_RESTARTED": "Redémarrage de la chaîne TV demandé",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "Chaîne TV enregistrée, mais la configuration mise à jour n'a pas pu être rechargée. Réessayez pour charger la dernière révision avant de modifier à nouveau.",
     "RADIO_STATION_REQUIRED": "Ajoutez au moins une station radio avant d'appliquer.",
+    "INPUT_NAME_REQUIRED": "Saisissez un nom pour l'entrée.",
     "EPG_SOURCE_NAME_REQUIRED": "Saisissez un nom pour la source EPG.",
     "EPG_SOURCE_NAME_TAKEN": "Ce nom est déjà utilisé par une autre source EPG.",
     "EPG_SOURCE_URL_REQUIRED": "Saisissez l'URL de la source EPG.",
-    "EPG_SOURCE_AUTO_REFUSED": "`auto` appartient à une seule entrée. Définissez-le dans la liste EPG de cette entrée.",
+    "EPG_SOURCE_INPUT_REQUIRED": "Choisissez l'entrée dont le compte fournit le guide.",
+    "EPG_SOURCE_INPUT_IN_USE": "Ces sources EPG tirent leur adresse de cette entrée. Modifiez-les ou supprimez-les d'abord :",
+    "EPG_SOURCE_NONE_DEFINED": "Il n'y a pas encore de source EPG. Ajoutez d'abord un bloc EPG au canevas.",
     "EPG_SOURCE_CHANNEL_ID_REQUIRED": "Une source de calendrier a besoin d'un ID de chaîne."
   },
   "SETUP": {

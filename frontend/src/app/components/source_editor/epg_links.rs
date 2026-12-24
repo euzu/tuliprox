@@ -1,8 +1,8 @@
 //! The wires between EPG source blocks and inputs. The link in the input is the only stored state; the connections
 //! on the canvas are derived from it, so both can never disagree.
 
-use super::editor_model::{Block, BlockInstance, BlockType, Connection};
-use shared::model::{ConfigInputDto, EpgConfigDto, EpgSourceDto, NamedEpgSourceDto};
+use super::editor_model::{Block, BlockId, BlockInstance, BlockType, Connection};
+use shared::model::{ConfigInputDto, EpgConfigDto, EpgSourceDto, InputType, NamedEpgSourceDto, SourcesConfigDto};
 use std::{collections::HashSet, rc::Rc};
 
 pub(crate) fn epg_source_name(block: &Block) -> Option<&str> {
@@ -82,56 +82,70 @@ pub(crate) fn rename_link(block: &mut Block, old_name: &str, new_name: &str) {
     });
 }
 
-/// Moves the settings of a source of one input into a named source. `None` for a link and for sources that only make
-/// sense inside the input. The second value is the link that replaces the source.
-pub(crate) fn share_source(source: &EpgSourceDto, taken: &[String]) -> Option<(NamedEpgSourceDto, EpgSourceDto)> {
-    let url = source.url.trim();
-    if source.link_name().is_some() || url.is_empty() || url.eq_ignore_ascii_case("auto") {
-        return None;
+/// Points `auto` sources of the input `old_name` to `new_name`.
+pub(crate) fn rename_epg_account(block: &mut Block, old_name: &str, new_name: &str) {
+    if let BlockInstance::EpgSource(source) = &mut block.instance {
+        if source.input.as_deref().is_some_and(|input| input.trim() == old_name) {
+            Rc::make_mut(source).input = Some(new_name.to_string());
+        }
     }
-    let base = name_from_url(url);
-    let name = std::iter::once(base.clone())
-        .chain((2..=taken.len() + 1).map(|counter| format!("{base}_{counter}")))
-        .find(|name| !taken.contains(name))?;
-    let link = EpgSourceDto {
-        source: Some(name.clone()),
-        priority: source.priority,
-        logo_override: source.logo_override,
-        ..EpgSourceDto::default()
-    };
-    let named = NamedEpgSourceDto {
-        name,
-        source_type: source.source_type,
-        url: url.to_string(),
-        channel_id: source.channel_id.clone(),
-        channel_title: source.channel_title.clone(),
-        match_names: source.match_names.clone(),
-        ics: source.ics.clone(),
-        cache_duration: source.cache_duration.clone(),
-    };
-    Some((named, link))
 }
 
-/// The host of a URL or the file name of a path. Never the credentials, a name shows up in the status page.
-fn name_from_url(url: &str) -> String {
-    let name = if let Some((_, rest)) = url.split_once("://").filter(|(scheme, _)| *scheme != "file") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        host.split(':').next().unwrap_or_default()
-    } else {
-        url.rsplit(['/', '\\']).next().unwrap_or_default()
+/// The EPG sources that lose their account when the blocks `deleted` go away.
+pub(crate) fn epg_sources_without_account(blocks: &[Block], deleted: &[BlockId]) -> Vec<String> {
+    let is_deleted_input = |name: &str| {
+        blocks.iter().any(|block| {
+            deleted.contains(&block.id)
+                && matches!(&block.instance, BlockInstance::Input(input) if input.name.trim() == name)
+        })
     };
-    if name.is_empty() {
-        "epg".to_string()
-    } else {
-        name.to_string()
+    let sources = blocks.iter().filter(|block| !deleted.contains(&block.id));
+    let affected = sources.filter_map(|block| match &block.instance {
+        BlockInstance::EpgSource(source) => {
+            source.input.as_deref().filter(|input| is_deleted_input(input.trim())).map(|_| source.name.clone())
+        }
+        _ => None,
+    });
+    affected.collect()
+}
+
+/// The inputs whose account can deliver an `auto` guide.
+pub(crate) fn epg_accounts(blocks: &[Block]) -> Vec<String> {
+    let inputs = blocks.iter().filter_map(|block| match &block.instance {
+        BlockInstance::Input(input) if !input.input_type.is_library() && input.input_type != InputType::Plugin => {
+            Some(input.name.trim())
+        }
+        _ => None,
+    });
+    inputs.filter(|name| !name.is_empty()).map(ToString::to_string).collect()
+}
+
+/// Moves sources that are defined inside the input blocks to `named`, which then holds every EPG source.
+pub(crate) fn move_epg_sources(blocks: &mut [Block], named: Option<Vec<NamedEpgSourceDto>>) -> Vec<NamedEpgSourceDto> {
+    let mut inputs: Vec<_> = blocks
+        .iter_mut()
+        .filter_map(|block| match &mut block.instance {
+            BlockInstance::Input(input) => Some(input),
+            _ => None,
+        })
+        .collect();
+    let mut sources = SourcesConfigDto {
+        epg_sources: named,
+        inputs: inputs.iter().map(|input| input.as_ref().clone()).collect(),
+        ..SourcesConfigDto::default()
+    };
+    if sources.move_epg_sources() {
+        for (input, moved) in inputs.iter_mut().zip(sources.inputs) {
+            **input = Rc::new(moved);
+        }
     }
+    sources.epg_sources.unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::model::{EpgSmartMatchConfigDto, InputType};
+    use shared::model::EpgSmartMatchConfigDto;
 
     fn epg_block(id: u16, name: &str) -> Block {
         let source = NamedEpgSourceDto { name: name.to_string(), ..NamedEpgSourceDto::default() };
@@ -224,33 +238,37 @@ mod tests {
     }
 
     #[test]
-    fn sharing_moves_the_settings_and_leaves_a_link() {
-        let source = EpgSourceDto {
-            url: "https://user:secret@guide.example:8080/x.xml?token=1".to_string(),
-            priority: 4,
-            logo_override: true,
-            cache_duration: Some("12h".to_string()),
-            ..EpgSourceDto::default()
-        };
-        let (named, link) = share_source(&source, &["guide.example".to_string()]).unwrap();
-        assert_eq!(named.name, "guide.example_2");
-        assert_eq!((named.url.as_str(), named.cache_duration.as_deref()), (source.url.as_str(), Some("12h")));
-        let expected = EpgSourceDto {
-            source: Some("guide.example_2".to_string()),
-            priority: 4,
-            logo_override: true,
-            ..EpgSourceDto::default()
-        };
-        assert_eq!(link, expected);
-        assert!(share_source(&link, &[]).is_none());
-        assert!(share_source(&EpgSourceDto { url: " Auto ".to_string(), ..EpgSourceDto::default() }, &[]).is_none());
+    fn sources_inside_inputs_become_blocks_of_their_own() {
+        let mut blocks = vec![input_block(1), input_block(2)];
+        for (block, name) in blocks.iter_mut().zip(["one", "two"]) {
+            change_input(block, |input| {
+                input.name = name.into();
+                let source = |url: &str| EpgSourceDto { url: url.into(), priority: 2, ..EpgSourceDto::default() };
+                let sources = Some(vec![source("auto"), source("/data/guide.xml")]);
+                input.epg = Some(EpgConfigDto { sources, ..EpgConfigDto::default() });
+            });
+        }
+        let named = move_epg_sources(&mut blocks, None);
+        let entries: Vec<_> = named.iter().map(|s| (s.name.as_str(), s.url.as_str(), s.input.as_deref())).collect();
+        assert_eq!(
+            entries,
+            [
+                ("one_epg", "auto", Some("one")),
+                ("guide.xml", "/data/guide.xml", None),
+                ("two_epg", "auto", Some("two"))
+            ]
+        );
+        assert_eq!(links_of(input(&blocks[1])).collect::<Vec<_>>(), ["two_epg", "guide.xml"]);
+        assert_eq!(input(&blocks[1]).epg.as_ref().unwrap().sources.as_ref().unwrap()[0].priority, 2);
     }
 
     #[test]
-    fn names_come_from_the_host_or_the_file() {
-        assert_eq!(name_from_url("provider://main/xmltv.php"), "main");
-        assert_eq!(name_from_url("/data/epg/guide.xml"), "guide.xml");
-        assert_eq!(name_from_url("file:///data/epg/guide.xml"), "guide.xml");
-        assert_eq!(name_from_url("https:///x"), "epg");
+    fn libraries_and_plugins_have_no_account() {
+        let mut blocks = vec![input_block(1), plugin_input_block(2), input_block(3), epg_block(4, "guide")];
+        for (block, name) in blocks.iter_mut().zip(["one", "plugin", "files"]) {
+            change_input(block, |input| input.name = name.into());
+        }
+        change_input(&mut blocks[2], |input| input.input_type = InputType::Library);
+        assert_eq!(epg_accounts(&blocks), ["one"]);
     }
 }

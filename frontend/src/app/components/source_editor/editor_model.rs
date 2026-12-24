@@ -340,8 +340,8 @@ pub struct SourceEditorContext {
     pub target_music_only: bool,
     /// Names of the EPG source blocks except the edited one.
     pub other_epg_sources: Rc<Vec<String>>,
-    /// Adds a block for a source that was defined in an input until now.
-    pub add_epg_source: Callback<NamedEpgSourceDto>,
+    /// Names of the inputs whose account can deliver an `auto` guide.
+    pub epg_accounts: Rc<Vec<String>>,
     pub edit_mode: UseStateHandle<EditMode>,
     pub allow_write: bool,
 }

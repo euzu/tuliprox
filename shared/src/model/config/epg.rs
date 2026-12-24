@@ -41,6 +41,9 @@ pub struct EpgSourceDto {
     /// The name of the `epg_sources` entry these settings come from.
     #[serde(skip)]
     pub t_name: Option<String>,
+    /// The input whose account builds the address of a linked `auto` source.
+    #[serde(skip)]
+    pub t_input: Option<String>,
 }
 
 /// An EPG source that several inputs can link by name.
@@ -51,6 +54,9 @@ pub struct NamedEpgSourceDto {
     #[serde(default, rename = "type")]
     pub source_type: EpgSourceTypeDto,
     pub url: String,
+    /// The input whose account builds the address. Set exactly when `url` is `auto`.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub input: Option<String>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
@@ -62,6 +68,9 @@ pub struct NamedEpgSourceDto {
     /// How long a downloaded guide is reused. Without a value the `cache_duration` of the linking input applies.
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub cache_duration: Option<String>,
+    /// The address of an `auto` source, built from the account of `input`.
+    #[serde(skip)]
+    pub t_url: Option<String>,
 }
 
 impl Default for EpgSourceDto {
@@ -79,6 +88,7 @@ impl Default for EpgSourceDto {
             cache_duration: None,
             cache_duration_seconds: None,
             t_name: None,
+            t_input: None,
         }
     }
 }
@@ -101,5 +111,6 @@ pub struct EpgConfigDto {
 mod tests;
 
 mod ics;
+mod move_sources;
 mod prepare;
 pub use ics::{IcsDummyConfigDto, IcsEpgSourceConfigDto, IcsEventMappingDto};
