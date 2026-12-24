@@ -227,9 +227,13 @@ Warnings:
 * YouTube may lock an account that is used this way, so a second account is the better choice.
 * Cookies expire. When the bot check returns, export the file again (step 1) and replace it; the input error then
   names the renew hint instead of the set hint.
+* A container that mounts the single file keeps the old one when an editor or `mv` replaces it. Recreate the container
+  then (`docker compose up -d --force-recreate`), or mount the folder instead.
 
 Still not working:
 
+* The error says that yt-dlp failed with the cookies file: the file is missing, not readable for the container user or not
+  in the Netscape format. The message leaves out what yt-dlp printed, because that can contain cookie values.
 * Update `yt-dlp` (see above) and restart the container.
 * Install [Deno](https://deno.land/) and make it available on `PATH`; `yt-dlp` may need a JavaScript runtime.
 * Update the input less often, and fetch fewer targets at once.
