@@ -56,6 +56,29 @@ pub struct CatalogTitleDto {
     pub added: Option<String>,
 }
 
+/// One live channel of a unified search result. `logo` is a relative sealed
+/// web UI resource address without user credentials, omitted when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchChannelDto {
+    pub virtual_id: u32,
+    pub name: String,
+    pub channel_no: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_channel_id: Option<String>,
+    pub has_catchup: bool,
+}
+
+/// Unified search result over live channels, movies, and series of the caller.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeSearchDto {
+    pub live: Vec<SearchChannelDto>,
+    pub movies: Vec<CatalogTitleDto>,
+    pub series: Vec<CatalogTitleDto>,
+}
+
 /// One page of catalog titles; `next_offset` is `null` when the page reaches the end.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogTitlePageDto {

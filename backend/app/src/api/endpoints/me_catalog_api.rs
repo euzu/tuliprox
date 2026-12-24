@@ -39,7 +39,11 @@ use shared::{
     },
     utils::{concat_path_leading_slash, extract_year, normalize_container_extension},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BinaryHeap, HashMap},
+    sync::Arc,
+};
 use tuliprox_core::model::ProxyUserCredentials;
 use tuliprox_repository::{
     iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, load_target_playlist_item, LoadedTargetPlaylistItem,
@@ -48,24 +52,26 @@ use tuliprox_repository::{
 
 const DEFAULT_LIMIT: usize = 60;
 const MAX_LIMIT: usize = 200;
+const NEWEST_DEFAULT_LIMIT: usize = 20;
+const NEWEST_MAX_LIMIT: usize = 50;
 
-fn error_response(status: StatusCode, code: &str) -> Response {
+pub(super) fn error_response(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
 }
 
-fn forbidden() -> Response { error_response(StatusCode::FORBIDDEN, "forbidden") }
+pub(super) fn forbidden() -> Response { error_response(StatusCode::FORBIDDEN, "forbidden") }
 
 fn not_found() -> Response { error_response(StatusCode::NOT_FOUND, "not_found") }
 
 /// The catalog side of one request: movies or series of the caller target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CatalogKind {
+pub(super) enum CatalogKind {
     Movies,
     Series,
 }
 
 impl CatalogKind {
-    const fn cluster(self) -> XtreamCluster {
+    pub(super) const fn cluster(self) -> XtreamCluster {
         match self {
             Self::Movies => XtreamCluster::Video,
             Self::Series => XtreamCluster::Series,
@@ -79,7 +85,7 @@ impl CatalogKind {
         }
     }
 
-    fn accepts(self, item_type: PlaylistItemType) -> bool {
+    pub(super) fn accepts(self, item_type: PlaylistItemType) -> bool {
         match self {
             Self::Movies => item_type.is_video(),
             Self::Series => item_type.is_series_info(),
@@ -89,27 +95,31 @@ impl CatalogKind {
 
 /// Visibility of the caller for one catalog kind: cluster rights, the target
 /// cluster skip and the content filter of the user.
-struct CatalogAccess<'a> {
+pub(super) struct CatalogAccess<'a> {
     user: &'a ProxyUserCredentials,
     kind: CatalogKind,
     target_skips: bool,
 }
 
 impl<'a> CatalogAccess<'a> {
-    fn new(app_state: &AppState, api_user: &'a ApiUserContext, kind: CatalogKind) -> Self {
+    pub(super) fn new(app_state: &AppState, api_user: &'a ApiUserContext, kind: CatalogKind) -> Self {
         let skipped = app_state.app_config.skipped_playlist_clusters(&api_user.target.name);
         Self { user: &api_user.user, kind, target_skips: skipped.contains(kind.flag()) }
     }
 
-    fn cluster_allowed(&self) -> bool { !self.target_skips && self.user.allows_cluster(self.kind.cluster()) }
+    pub(super) const fn cluster(&self) -> XtreamCluster { self.kind.cluster() }
+
+    pub(super) fn cluster_allowed(&self) -> bool { !self.target_skips && self.user.allows_cluster(self.kind.cluster()) }
 }
 
 /// Whether `record` may be seen by this caller, optionally under a group and search text.
+/// With `needle_in_group`, the search text also matches the group name.
 fn visible<R>(
     access: &CatalogAccess<'_>,
     record: &R,
     group: Option<&str>,
     needle: Option<&CaseInsensitiveNeedle>,
+    needle_in_group: bool,
 ) -> bool
 where
     R: StoredPlaylistRecord,
@@ -126,7 +136,9 @@ where
         return false;
     }
     if let Some(needle) = needle {
-        let matched = needle.is_in(record.name()) || needle.is_in(record.title()) || needle.is_in(record.group());
+        let matched = needle.is_in(record.name())
+            || needle.is_in(record.title())
+            || (needle_in_group && needle.is_in(record.group()));
         if !matched {
             return false;
         }
@@ -135,20 +147,44 @@ where
 }
 
 #[derive(Clone)]
-enum CatalogRecord {
+pub(super) enum CatalogRecord {
     Xtream(XtreamPlaylistItem),
     M3u(M3uPlaylistItem),
 }
 
-impl CatalogRecord {
-    fn virtual_id(&self) -> u32 {
+/// Borrowed view of one stored record; reading it never copies the record.
+#[derive(Clone, Copy)]
+pub(super) enum CatalogRecordRef<'a> {
+    Xtream(&'a XtreamPlaylistItem),
+    M3u(&'a M3uPlaylistItem),
+}
+
+// Copies the borrowed view; used only for a record the caller keeps.
+impl<'a> From<CatalogRecordRef<'a>> for CatalogRecord {
+    fn from(view: CatalogRecordRef<'a>) -> Self {
+        match view {
+            CatalogRecordRef::Xtream(item) => Self::Xtream(item.clone()),
+            CatalogRecordRef::M3u(item) => Self::M3u(item.clone()),
+        }
+    }
+}
+
+impl<'a> CatalogRecordRef<'a> {
+    pub(super) fn virtual_id(&self) -> u32 {
         match self {
             Self::Xtream(item) => item.virtual_id.get(),
             Self::M3u(item) => item.virtual_id.get(),
         }
     }
 
-    fn title(&self) -> &str {
+    pub(super) fn name(&self) -> &'a str {
+        match self {
+            Self::Xtream(item) => &item.name,
+            Self::M3u(item) => &item.name,
+        }
+    }
+
+    pub(super) fn title(&self) -> &'a str {
         let (title, name) = match self {
             Self::Xtream(item) => (item.title.as_ref(), item.name.as_ref()),
             Self::M3u(item) => (item.title.as_ref(), item.name.as_ref()),
@@ -160,19 +196,117 @@ impl CatalogRecord {
         }
     }
 
-    fn group(&self) -> &str {
+    pub(super) fn group(&self) -> &'a str {
         match self {
             Self::Xtream(item) => &item.group,
             Self::M3u(item) => &item.group,
         }
     }
 
-    fn properties(&self) -> Option<&StreamProperties> {
+    pub(super) fn logo(&self) -> &'a str {
+        match self {
+            Self::Xtream(item) => &item.logo,
+            Self::M3u(item) => &item.logo,
+        }
+    }
+
+    pub(super) fn logo_small(&self) -> &'a str {
+        match self {
+            Self::Xtream(item) => &item.logo_small,
+            Self::M3u(item) => &item.logo_small,
+        }
+    }
+
+    pub(super) fn time_shift(&self) -> &'a str {
+        match self {
+            Self::Xtream(_) => "",
+            Self::M3u(item) => &item.time_shift,
+        }
+    }
+
+    pub(super) fn epg_channel_id(&self) -> Option<&'a str> {
+        match self {
+            Self::Xtream(item) => item.epg_channel_id.as_deref(),
+            Self::M3u(item) => item.epg_channel_id.as_deref(),
+        }
+    }
+
+    pub(super) fn channel_no(&self) -> u32 {
+        match self {
+            Self::Xtream(item) => item.channel_no,
+            Self::M3u(item) => item.chno,
+        }
+    }
+
+    pub(super) fn item_type(&self) -> PlaylistItemType {
+        match self {
+            Self::Xtream(item) => item.item_type,
+            Self::M3u(item) => item.item_type,
+        }
+    }
+
+    pub(super) fn properties(&self) -> Option<&'a StreamProperties> {
         match self {
             Self::Xtream(item) => item.additional_properties.as_ref(),
             Self::M3u(item) => item.additional_properties.as_ref(),
         }
     }
+
+    /// The stored `added` value as unix seconds, when it reads as a number.
+    pub(super) fn added_seconds(&self) -> Option<i64> { catalog_added(self.properties())?.trim().parse::<i64>().ok() }
+
+    /// Whether this record may be seen by the caller, optionally under a group and search text.
+    pub(super) fn matches(
+        &self,
+        access: &CatalogAccess<'_>,
+        group: Option<&str>,
+        needle: Option<&CaseInsensitiveNeedle>,
+        needle_in_group: bool,
+    ) -> bool {
+        match self {
+            Self::Xtream(item) => visible(access, *item, group, needle, needle_in_group),
+            Self::M3u(item) => visible(access, *item, group, needle, needle_in_group),
+        }
+    }
+
+    fn record_visible(&self, access: &CatalogAccess<'_>) -> bool {
+        match self {
+            Self::Xtream(item) => visible(access, *item, None, None, true),
+            Self::M3u(item) => visible(access, *item, None, None, true),
+        }
+    }
+}
+
+impl CatalogRecord {
+    /// The borrowed view of this record.
+    pub(super) fn view(&self) -> CatalogRecordRef<'_> {
+        match self {
+            Self::Xtream(item) => CatalogRecordRef::Xtream(item),
+            Self::M3u(item) => CatalogRecordRef::M3u(item),
+        }
+    }
+
+    pub(super) fn virtual_id(&self) -> u32 { self.view().virtual_id() }
+
+    pub(super) fn name(&self) -> &str { self.view().name() }
+
+    pub(super) fn title(&self) -> &str { self.view().title() }
+
+    pub(super) fn group(&self) -> &str { self.view().group() }
+
+    pub(super) fn logo(&self) -> &str { self.view().logo() }
+
+    pub(super) fn logo_small(&self) -> &str { self.view().logo_small() }
+
+    pub(super) fn time_shift(&self) -> &str { self.view().time_shift() }
+
+    pub(super) fn epg_channel_id(&self) -> Option<&str> { self.view().epg_channel_id() }
+
+    pub(super) fn channel_no(&self) -> u32 { self.view().channel_no() }
+
+    pub(super) fn properties(&self) -> Option<&StreamProperties> { self.view().properties() }
+
+    fn record_visible(&self, access: &CatalogAccess<'_>) -> bool { self.view().record_visible(access) }
 
     fn to_xtream_item(&self) -> XtreamPlaylistItem {
         match self {
@@ -180,13 +314,19 @@ impl CatalogRecord {
             Self::M3u(item) => XtreamPlaylistItem::from(&PlaylistItem::from(item)),
         }
     }
+}
 
-    fn record_visible(&self, access: &CatalogAccess<'_>) -> bool {
-        match self {
-            Self::Xtream(item) => visible(access, item, None, None),
-            Self::M3u(item) => visible(access, item, None, None),
+impl<'a, 'b> From<&'b CatalogRecordRef<'a>> for PlaylistItem {
+    fn from(view: &'b CatalogRecordRef<'a>) -> Self {
+        match view {
+            CatalogRecordRef::Xtream(item) => PlaylistItem::from(*item),
+            CatalogRecordRef::M3u(item) => PlaylistItem::from(*item),
         }
     }
+}
+
+impl From<&CatalogRecord> for PlaylistItem {
+    fn from(record: &CatalogRecord) -> Self { PlaylistItem::from(&record.view()) }
 }
 
 /// Accumulates one page: skips `offset` matches, then keeps up to `limit`
@@ -203,8 +343,9 @@ impl PageBuilder {
         Self { skip: offset, limit, records: Vec::with_capacity(limit.min(DEFAULT_LIMIT)), has_more: false }
     }
 
-    /// Takes one matching record; `false` ends the scan.
-    fn take(&mut self, record: CatalogRecord) -> bool {
+    /// Takes one matching record; `false` ends the scan. Only a record kept
+    /// on the page is copied.
+    fn take(&mut self, view: CatalogRecordRef<'_>) -> bool {
         if self.skip > 0 {
             self.skip -= 1;
             return true;
@@ -213,7 +354,7 @@ impl PageBuilder {
             self.has_more = true;
             return false;
         }
-        self.records.push(record);
+        self.records.push(CatalogRecord::from(view));
         true
     }
 }
@@ -241,57 +382,97 @@ impl GroupBuilder {
 /// Memory reads prefer the Xtream tree when the target has an Xtream output, like the file reads.
 fn prefer_xtream_source(target: &ConfigTarget) -> bool { target.has_output(TargetType::Xtream) }
 
-fn scan_memory_xtream_page(
-    storage: &tuliprox_repository::PlaylistXtreamStorage,
-    access: &CatalogAccess<'_>,
-    group: Option<&str>,
-    needle: Option<&CaseInsensitiveNeedle>,
-    builder: &mut PageBuilder,
-) {
-    let (tree, order) = storage.get_cluster(access.kind.cluster());
+fn walk_memory_xtream<V>(storage: &tuliprox_repository::PlaylistXtreamStorage, cluster: XtreamCluster, visit: &mut V)
+where
+    V: FnMut(CatalogRecordRef<'_>) -> bool,
+{
+    let (tree, order) = storage.get_cluster(cluster);
     for (_, key) in order {
         let Some(record) = tree.query(key) else { continue };
-        if visible(access, record, group, needle) && !builder.take(CatalogRecord::Xtream(record.clone())) {
+        if !visit(CatalogRecordRef::Xtream(record)) {
             break;
         }
     }
 }
 
-fn scan_memory_m3u_page(
-    tree: &tuliprox_repository::bplustree::BPlusTree<u32, M3uPlaylistItem>,
-    access: &CatalogAccess<'_>,
-    group: Option<&str>,
-    needle: Option<&CaseInsensitiveNeedle>,
-    builder: &mut PageBuilder,
-) {
+fn walk_memory_m3u<V>(tree: &tuliprox_repository::bplustree::BPlusTree<u32, M3uPlaylistItem>, visit: &mut V)
+where
+    V: FnMut(CatalogRecordRef<'_>) -> bool,
+{
     // The in-memory M3U tree has no order list; playlist order is its source ordinal.
     let mut keys: Vec<(u32, u32)> = tree.iter().map(|(key, record)| (record.source_ordinal, *key)).collect();
     keys.sort_unstable();
     for (_, key) in &keys {
         let Some(record) = tree.query(key) else { continue };
-        if visible(access, record, group, needle) && !builder.take(CatalogRecord::M3u(record.clone())) {
+        if !visit(CatalogRecordRef::M3u(record)) {
             break;
         }
     }
 }
 
-async fn scan_stream_page<R>(
+async fn walk_stream<R, V>(
     mut records: LockedReceiverStream<Result<R, TuliproxError>>,
-    access: &CatalogAccess<'_>,
-    group: Option<&str>,
-    needle: Option<&CaseInsensitiveNeedle>,
-    builder: &mut PageBuilder,
+    mut visit: V,
     convert: impl Fn(R) -> CatalogRecord,
 ) -> Result<(), TuliproxError>
 where
-    R: StoredPlaylistRecord,
-    for<'a> PlaylistItem: From<&'a R>,
+    V: FnMut(CatalogRecordRef<'_>) -> bool,
 {
     while let Some(entry) = records.next().await {
-        let record = entry?;
-        if visible(access, &record, group, needle) && !builder.take(convert(record)) {
+        let record = convert(entry?);
+        if !visit(record.view()) {
             break;
         }
+    }
+    Ok(())
+}
+
+/// Walks the stored records of one cluster of the caller target in playlist
+/// order. `visit` gets the borrowed view of each record and returns `false`
+/// to stop the walk; it copies only a record it keeps. The preferred memory
+/// tree is used when the target playlist is cached, otherwise the stored
+/// target files are streamed record by record.
+pub(super) async fn scan_catalog_records<V>(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    cluster: XtreamCluster,
+    mut visit: V,
+) -> Result<(), TuliproxError>
+where
+    V: FnMut(CatalogRecordRef<'_>) -> bool,
+{
+    {
+        let playlists = app_state.playlists.data.read().await;
+        if let Some(storage) = playlists.get(api_user.target.name.as_str()) {
+            if prefer_xtream_source(&api_user.target) {
+                if let Some(xtream_storage) = &storage.xtream {
+                    walk_memory_xtream(xtream_storage, cluster, &mut visit);
+                    return Ok(());
+                }
+                if let Some(tree) = &storage.m3u {
+                    walk_memory_m3u(tree, &mut visit);
+                    return Ok(());
+                }
+            } else {
+                if let Some(tree) = &storage.m3u {
+                    walk_memory_m3u(tree, &mut visit);
+                    return Ok(());
+                }
+                if let Some(xtream_storage) = &storage.xtream {
+                    walk_memory_xtream(xtream_storage, cluster, &mut visit);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if api_user.target.has_output(TargetType::Xtream) {
+        if let Some(records) = iter_raw_xtream_target_playlist(&app_state.app_config, &api_user.target, cluster).await {
+            walk_stream(records, visit, CatalogRecord::Xtream).await?;
+        }
+    } else if let Some(records) =
+        iter_raw_m3u_target_playlist(&app_state.app_config, &api_user.target, Some(cluster)).await
+    {
+        walk_stream(records, visit, CatalogRecord::M3u).await?;
     }
     Ok(())
 }
@@ -308,91 +489,14 @@ async fn scan_page(
     limit: usize,
 ) -> Result<PageBuilder, TuliproxError> {
     let mut builder = PageBuilder::new(offset, limit);
-    {
-        let playlists = app_state.playlists.data.read().await;
-        if let Some(storage) = playlists.get(api_user.target.name.as_str()) {
-            if prefer_xtream_source(&api_user.target) {
-                if let Some(xtream_storage) = &storage.xtream {
-                    scan_memory_xtream_page(xtream_storage, access, group, needle, &mut builder);
-                    return Ok(builder);
-                }
-                if let Some(tree) = &storage.m3u {
-                    scan_memory_m3u_page(tree, access, group, needle, &mut builder);
-                    return Ok(builder);
-                }
-            } else {
-                if let Some(tree) = &storage.m3u {
-                    scan_memory_m3u_page(tree, access, group, needle, &mut builder);
-                    return Ok(builder);
-                }
-                if let Some(xtream_storage) = &storage.xtream {
-                    scan_memory_xtream_page(xtream_storage, access, group, needle, &mut builder);
-                    return Ok(builder);
-                }
-            }
+    scan_catalog_records(app_state, api_user, access.cluster(), |view| {
+        if !view.matches(access, group, needle, true) {
+            return true;
         }
-    }
-    if api_user.target.has_output(TargetType::Xtream) {
-        if let Some(records) =
-            iter_raw_xtream_target_playlist(&app_state.app_config, &api_user.target, access.kind.cluster()).await
-        {
-            scan_stream_page(records, access, group, needle, &mut builder, CatalogRecord::Xtream).await?;
-        }
-    } else if let Some(records) =
-        iter_raw_m3u_target_playlist(&app_state.app_config, &api_user.target, Some(access.kind.cluster())).await
-    {
-        scan_stream_page(records, access, group, needle, &mut builder, CatalogRecord::M3u).await?;
-    }
+        builder.take(view)
+    })
+    .await?;
     Ok(builder)
-}
-
-fn scan_memory_xtream_groups(
-    storage: &tuliprox_repository::PlaylistXtreamStorage,
-    access: &CatalogAccess<'_>,
-    builder: &mut GroupBuilder,
-) {
-    let (tree, order) = storage.get_cluster(access.kind.cluster());
-    for (_, key) in order {
-        if let Some(record) = tree.query(key) {
-            if visible(access, record, None, None) {
-                builder.add(record.group());
-            }
-        }
-    }
-}
-
-fn scan_memory_m3u_groups(
-    tree: &tuliprox_repository::bplustree::BPlusTree<u32, M3uPlaylistItem>,
-    access: &CatalogAccess<'_>,
-    builder: &mut GroupBuilder,
-) {
-    let mut keys: Vec<(u32, u32)> = tree.iter().map(|(key, record)| (record.source_ordinal, *key)).collect();
-    keys.sort_unstable();
-    for (_, key) in &keys {
-        if let Some(record) = tree.query(key) {
-            if visible(access, record, None, None) {
-                builder.add(record.group());
-            }
-        }
-    }
-}
-
-async fn scan_stream_groups<R>(
-    mut records: LockedReceiverStream<Result<R, TuliproxError>>,
-    access: &CatalogAccess<'_>,
-    builder: &mut GroupBuilder,
-) -> Result<(), TuliproxError>
-where
-    R: StoredPlaylistRecord,
-    for<'a> PlaylistItem: From<&'a R>,
-{
-    while let Some(entry) = records.next().await {
-        let record = entry?;
-        if visible(access, &record, None, None) {
-            builder.add(record.group());
-        }
-    }
-    Ok(())
 }
 
 /// Counts the visible titles per group of the caller target, in playlist order.
@@ -402,53 +506,103 @@ async fn scan_groups(
     access: &CatalogAccess<'_>,
 ) -> Result<Vec<CatalogGroupDto>, TuliproxError> {
     let mut builder = GroupBuilder::default();
-    {
-        let playlists = app_state.playlists.data.read().await;
-        if let Some(storage) = playlists.get(api_user.target.name.as_str()) {
-            if prefer_xtream_source(&api_user.target) {
-                if let Some(xtream_storage) = &storage.xtream {
-                    scan_memory_xtream_groups(xtream_storage, access, &mut builder);
-                    return Ok(builder.groups);
-                }
-                if let Some(tree) = &storage.m3u {
-                    scan_memory_m3u_groups(tree, access, &mut builder);
-                    return Ok(builder.groups);
-                }
-            } else {
-                if let Some(tree) = &storage.m3u {
-                    scan_memory_m3u_groups(tree, access, &mut builder);
-                    return Ok(builder.groups);
-                }
-                if let Some(xtream_storage) = &storage.xtream {
-                    scan_memory_xtream_groups(xtream_storage, access, &mut builder);
-                    return Ok(builder.groups);
-                }
-            }
+    scan_catalog_records(app_state, api_user, access.cluster(), |view| {
+        if view.matches(access, None, None, true) {
+            builder.add(view.group());
         }
-    }
-    if api_user.target.has_output(TargetType::Xtream) {
-        if let Some(records) =
-            iter_raw_xtream_target_playlist(&app_state.app_config, &api_user.target, access.kind.cluster()).await
-        {
-            scan_stream_groups(records, access, &mut builder).await?;
-        }
-    } else if let Some(records) =
-        iter_raw_m3u_target_playlist(&app_state.app_config, &api_user.target, Some(access.kind.cluster())).await
-    {
-        scan_stream_groups(records, access, &mut builder).await?;
-    }
+        true
+    })
+    .await?;
     Ok(builder.groups)
+}
+
+/// One of the newest titles kept while scanning, ordered by the stored
+/// `added` value, then by virtual id.
+struct NewestEntry {
+    added: i64,
+    record: CatalogRecord,
+}
+
+impl NewestEntry {
+    fn key(&self) -> (i64, u32) { (self.added, self.record.virtual_id()) }
+}
+
+impl PartialEq for NewestEntry {
+    fn eq(&self, other: &Self) -> bool { self.key() == other.key() }
+}
+
+impl Eq for NewestEntry {}
+
+impl PartialOrd for NewestEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for NewestEntry {
+    fn cmp(&self, other: &Self) -> Ordering { self.key().cmp(&other.key()) }
+}
+
+/// Keeps only the newest `limit` records in a bounded min-heap: the smallest
+/// kept pair on top, replaced whenever a newer record arrives. Records
+/// without a readable `added` value are skipped.
+struct NewestBuilder {
+    limit: usize,
+    heap: BinaryHeap<Reverse<NewestEntry>>,
+}
+
+impl NewestBuilder {
+    fn new(limit: usize) -> Self { Self { limit, heap: BinaryHeap::with_capacity(limit) } }
+
+    /// Takes one visible record; the scan always continues to the end. The
+    /// record is copied only when it enters the heap.
+    fn take(&mut self, view: CatalogRecordRef<'_>) -> bool {
+        let Some(added) = view.added_seconds() else { return true };
+        let key = (added, view.virtual_id());
+        let enters = self.heap.len() < self.limit || self.heap.peek().is_some_and(|smallest| key > smallest.0.key());
+        if enters {
+            if self.heap.len() >= self.limit {
+                let _ = self.heap.pop();
+            }
+            self.heap.push(Reverse(NewestEntry { added, record: CatalogRecord::from(view) }));
+        }
+        true
+    }
+
+    /// The kept records, newest first; equal times keep the higher virtual id first.
+    fn records(self) -> Vec<CatalogRecord> {
+        let mut entries: Vec<NewestEntry> = self.heap.into_iter().map(|entry| entry.0).collect();
+        entries.sort_unstable_by_key(|entry| Reverse(entry.key()));
+        entries.into_iter().map(|entry| entry.record).collect()
+    }
+}
+
+/// Reads the newest visible titles of the caller target, keeping only the
+/// best `limit` records while scanning.
+async fn scan_newest(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    access: &CatalogAccess<'_>,
+    limit: usize,
+) -> Result<Vec<CatalogRecord>, TuliproxError> {
+    let mut builder = NewestBuilder::new(limit);
+    scan_catalog_records(app_state, api_user, access.cluster(), |view| {
+        if !view.matches(access, None, None, true) {
+            return true;
+        }
+        builder.take(view)
+    })
+    .await?;
+    Ok(builder.records())
 }
 
 /// Sealed picture rewriting of one request, shared by poster, backdrop and still URLs.
 /// Addresses stay relative and carry no user credentials; the resource route is public.
-struct CatalogPictures {
+pub(super) struct CatalogPictures {
     encrypt_secret: [u8; 16],
     resource_url: String,
 }
 
 impl CatalogPictures {
-    fn new(app_state: &AppState) -> Self {
+    pub(super) fn new(app_state: &AppState) -> Self {
         let config = app_state.app_config.config.load();
         let web_ui_path = config.web_ui.as_ref().and_then(|web_ui| web_ui.path.as_deref()).unwrap_or("");
         Self {
@@ -457,7 +611,7 @@ impl CatalogPictures {
         }
     }
 
-    fn seal(&self, raw: &str) -> Option<String> {
+    pub(super) fn seal(&self, raw: &str) -> Option<String> {
         if raw.is_empty() {
             return None;
         }
@@ -485,10 +639,7 @@ fn poster_candidates(record: &CatalogRecord) -> Vec<&str> {
         }
         _ => {}
     }
-    let (logo, logo_small) = match record {
-        CatalogRecord::Xtream(item) => (item.logo.as_ref(), item.logo_small.as_ref()),
-        CatalogRecord::M3u(item) => (item.logo.as_ref(), item.logo_small.as_ref()),
-    };
+    let (logo, logo_small) = (record.logo(), record.logo_small());
     if !logo.is_empty() {
         candidates.push(logo);
     }
@@ -540,7 +691,7 @@ fn catalog_added(properties: Option<&StreamProperties>) -> Option<String> {
     properties.and_then(StreamProperties::get_added).map(|added| added.to_string())
 }
 
-fn title_dto(record: &CatalogRecord, pictures: &CatalogPictures, replace_rating: bool) -> CatalogTitleDto {
+pub(super) fn title_dto(record: &CatalogRecord, pictures: &CatalogPictures, replace_rating: bool) -> CatalogTitleDto {
     CatalogTitleDto {
         virtual_id: record.virtual_id(),
         title: record.title().to_string(),
@@ -707,6 +858,11 @@ async fn load_record(
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct CatalogNewestQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct CatalogListQuery {
     pub group: Option<String>,
     pub search: Option<String>,
@@ -729,7 +885,7 @@ fn validate_list_query(query: &CatalogListQuery) -> (Option<String>, Option<Case
     (group, needle, offset, limit)
 }
 
-fn web_player_allowed(api_user: &ApiUserContext) -> bool { api_user.user.player_features.web_player }
+pub(super) fn web_player_allowed(api_user: &ApiUserContext) -> bool { api_user.user.player_features.web_player }
 
 async fn get_catalog_groups(app_state: &AppState, api_user: &ApiUserContext, kind: CatalogKind) -> Response {
     if !web_player_allowed(api_user) {
@@ -741,6 +897,32 @@ async fn get_catalog_groups(app_state: &AppState, api_user: &ApiUserContext, kin
     }
     match scan_groups(app_state, api_user, &access).await {
         Ok(groups) => Json(groups).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_catalog"),
+    }
+}
+
+async fn get_catalog_newest(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    kind: CatalogKind,
+    query: &CatalogNewestQuery,
+) -> Response {
+    if !web_player_allowed(api_user) {
+        return forbidden();
+    }
+    let limit = query.limit.unwrap_or(NEWEST_DEFAULT_LIMIT).clamp(1, NEWEST_MAX_LIMIT);
+    let access = CatalogAccess::new(app_state, api_user, kind);
+    if !access.cluster_allowed() {
+        return Json(Vec::<CatalogTitleDto>::new()).into_response();
+    }
+    match scan_newest(app_state, api_user, &access, limit).await {
+        Ok(records) => {
+            let pictures = CatalogPictures::new(app_state);
+            let replace_rating = app_state.app_config.config.load().replace_xtream_rating();
+            let items: Vec<CatalogTitleDto> =
+                records.iter().map(|record| title_dto(record, &pictures, replace_rating)).collect();
+            Json(items).into_response()
+        }
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_catalog"),
     }
 }
@@ -886,6 +1068,22 @@ pub async fn get_series_groups(State(app_state): State<Arc<AppState>>, api_user:
     get_catalog_groups(&app_state, &api_user, CatalogKind::Series).await
 }
 
+pub async fn get_movies_newest(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Query(query): Query<CatalogNewestQuery>,
+) -> Response {
+    get_catalog_newest(&app_state, &api_user, CatalogKind::Movies, &query).await
+}
+
+pub async fn get_series_newest(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Query(query): Query<CatalogNewestQuery>,
+) -> Response {
+    get_catalog_newest(&app_state, &api_user, CatalogKind::Series, &query).await
+}
+
 pub async fn get_movies(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -941,6 +1139,8 @@ pub fn me_catalog_api_router() -> Router<Arc<AppState>> {
             .route("/series/groups", get(get_series_groups))
             .route("/movies", get(get_movies))
             .route("/series", get(get_series))
+            .route("/movies/newest", get(get_movies_newest))
+            .route("/series/newest", get(get_series_newest))
             .route("/movies/{virtual_id}", get(get_movie))
             .route("/series/{virtual_id}", get(get_series_details_route)),
     )
@@ -2153,5 +2353,152 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = to_bytes(res.into_body(), 262_144).await.unwrap();
         assert_eq!(bytes.as_ref(), b"poster-bytes");
+    }
+
+    fn movie_item_added(vid: u32, group: &str, title: &str, ordinal: u32, added: &str) -> XtreamPlaylistItem {
+        let mut item = movie_item(vid, group, title, ordinal);
+        if let Some(StreamProperties::Video(video)) = &mut item.additional_properties {
+            video.added = Arc::from(added);
+        }
+        item
+    }
+
+    fn series_item_added(vid: u32, group: &str, title: &str, ordinal: u32, added: &str) -> XtreamPlaylistItem {
+        let mut episode = episode_item(901, 1, 1, "Pilot");
+        episode.added = Arc::from(added);
+        series_item(vid, group, title, ordinal, Some(vec![episode]))
+    }
+
+    fn title_ids(titles: &[CatalogTitleDto]) -> Vec<u32> { titles.iter().map(|title| title.virtual_id).collect() }
+
+    #[tokio::test]
+    async fn catalog_newest_order_limit_filter_and_rights() {
+        let env = setup_catalog_env();
+        let mut bare = movie_item(206, "Movies", "Bare Movie", 6);
+        bare.additional_properties = None;
+        seed_xtream_disk(
+            &env,
+            XtreamCluster::Video,
+            vec![
+                movie_item_added(201, "Movies", "Alpha Movie", 4, "100"),
+                movie_item_added(202, "Movies", "Beta Movie", 3, "300"),
+                movie_item_added(203, "Docs", "Gamma Doc", 2, "200"),
+                movie_item_added(204, "Movies", "Delta Movie", 1, "300"),
+                movie_item_added(205, "Movies", "Broken Movie", 5, "not-a-number"),
+                bare,
+            ],
+        );
+        seed_xtream_disk(
+            &env,
+            XtreamCluster::Series,
+            vec![
+                series_item_added(301, "Series", "Old Show", 2, "10"),
+                series_item_added(302, "Series", "New Show", 1, "30"),
+                series_item(303, "Series", "Undated Show", 3, None),
+            ],
+        );
+        let router = catalog_router(&env);
+
+        // Highest added first; the tie at 300 keeps the higher virtual id first.
+        // The unreadable and missing added values never appear.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/newest", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![204, 202, 203, 201]);
+        assert_eq!(titles[0].added.as_deref(), Some("300"));
+        assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(204));
+
+        for (uri, expected) in [
+            ("/api/v1/me/catalog/movies/newest?limit=2", vec![204, 202]),
+            ("/api/v1/me/catalog/movies/newest?limit=9999", vec![204, 202, 203, 201]),
+            ("/api/v1/me/catalog/movies/newest?limit=0", vec![204]),
+        ] {
+            let (status, bytes) = request(&router, "GET", uri, &env.bob_token).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(title_ids(&titles), expected, "{uri}");
+        }
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/newest", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![302, 301]);
+
+        // Alice sees the Movies group only; Dave has no series cluster.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/newest", &env.alice_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![204, 202, 201]);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/newest", &env.dave_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(titles, Vec::<CatalogTitleDto>::new());
+
+        // Carol has no web player right.
+        for uri in ["/api/v1/me/catalog/movies/newest", "/api/v1/me/catalog/series/newest"] {
+            let (status, bytes) = request(&router, "GET", uri, &env.carol_token).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body, json!({ "error": "forbidden" }), "{uri}");
+        }
+
+        let (status, _) = request(&router, "GET", "/api/v1/me/catalog/movies/newest?limit=abc", &env.bob_token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, bytes) = request(&router, "HEAD", "/api/v1/me/catalog/movies/newest", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn catalog_newest_m3u_only_and_memory_cache() {
+        let env = setup_catalog_env();
+        let mut old = m3u_item(
+            401,
+            "Movies",
+            "Old M3U Movie",
+            1,
+            PlaylistItemType::Video,
+            StreamProperties::Video(Box::new(video_props(401, "Old M3U Movie"))),
+        );
+        if let Some(StreamProperties::Video(video)) = &mut old.additional_properties {
+            video.added = Arc::from("5");
+        }
+        let mut new = m3u_item(
+            402,
+            "Movies",
+            "New M3U Movie",
+            2,
+            PlaylistItemType::Video,
+            StreamProperties::Video(Box::new(video_props(402, "New M3U Movie"))),
+        );
+        if let Some(StreamProperties::Video(video)) = &mut new.additional_properties {
+            video.added = Arc::from("9");
+        }
+        seed_m3u_disk(&env, "m3uonly", vec![old, new]);
+
+        let mut vod = BPlusTree::new();
+        vod.insert(201, movie_item_added(201, "Movies", "Alpha Movie", 1, "10"));
+        vod.insert(202, movie_item_added(202, "Movies", "Beta Movie", 2, "20"));
+        env.app_state.playlists.data.write().await.insert(
+            "main".to_string(),
+            TargetPlaylistStorage {
+                xtream: Some(PlaylistXtreamStorage::from_trees(BPlusTree::new(), vod, BPlusTree::new())),
+                m3u: None,
+                id_mapping: None,
+            },
+        );
+        let router = catalog_router(&env);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/newest", &env.eve_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![402, 401]);
+        assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(402));
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/newest", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![202, 201]);
     }
 }

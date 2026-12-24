@@ -493,6 +493,84 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
 
+  /api/v1/me/search:
+    get:
+      tags:
+        - Player API
+      operationId: getMeSearch
+      summary: Search live channels, movies, and series
+      description: |
+        Searches the live channels, movies, and series of the caller's target playlist that pass their
+        content filter, matching the query text case-insensitively on name and title, in playlist order.
+        Each kind is capped separately. A kind whose cluster the caller may not see answers empty and is
+        not read. Answers from the stored playlist only; no provider is contacted. Requires the
+        `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search text with at least two trimmed characters, matched case-insensitively on name and title.
+          schema:
+            type: string
+          example: alpha
+        - name: limit
+          in: query
+          required: false
+          description: Results per kind (clamped between 1 and 50, default 20).
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 50
+          example: 20
+      responses:
+        '200':
+          description: Matching live channels, movies, and series, each in playlist order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeSearchDto'
+              example:
+                live:
+                  - virtual_id: 104
+                    name: Alpha Two
+                    channel_no: 11
+                    logo: "/api/v1/playlist/resource/<sealed-token>"
+                    group: News
+                    epg_channel_id: "104.example.com"
+                    has_catchup: true
+                movies:
+                  - virtual_id: 201
+                    title: Alpha Movie
+                    group: Movies
+                    poster: "/api/v1/playlist/resource/<sealed-token>"
+                    rating: 8.5
+                    year: 2024
+                    added: "1700000000"
+                series: []
+        '400':
+          description: "`invalid_query`: the search text has fewer than two trimmed characters."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: invalid_query
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_search`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_search
+
   /api/v1/me/catalog/movies/groups:
     get:
       tags:
@@ -706,6 +784,117 @@ paths:
                     rating: 9.0
                     year: 2023
                 next_offset: null
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_catalog`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_catalog
+
+  /api/v1/me/catalog/movies/newest:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogMoviesNewest
+      summary: Newest visible movies
+      description: |
+        Lists the movies of the caller's target playlist that pass their content filter, newest first by
+        the stored `added` value; equal values keep the higher virtual id first. Titles without a readable
+        `added` number are omitted. Answers from the stored playlist only; no provider is contacted.
+        Requires the `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of titles to return (clamped between 1 and 50, default 20).
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 50
+          example: 20
+      responses:
+        '200':
+          description: Newest visible movies as a plain array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CatalogTitleDto'
+              example:
+                - virtual_id: 201
+                  title: Space Movie
+                  group: Movies
+                  poster: "/api/v1/playlist/resource/<sealed-token>"
+                  rating: 8.5
+                  year: 2024
+                  added: "1700000000"
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_catalog`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_catalog
+
+  /api/v1/me/catalog/series/newest:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogSeriesNewest
+      summary: Newest visible series
+      description: |
+        Lists the series of the caller's target playlist that pass their content filter, newest first by
+        the stored `added` value; equal values keep the higher virtual id first. Titles without a readable
+        `added` number are omitted. Answers from the stored playlist only; no provider is contacted.
+        Requires the `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of titles to return (clamped between 1 and 50, default 20).
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 50
+          example: 20
+      responses:
+        '200':
+          description: Newest visible series as a plain array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CatalogTitleDto'
+              example:
+                - virtual_id: 301
+                  title: Space Journey
+                  group: Series
+                  rating: 9.0
+                  year: 2023
+                  added: "1700000000"
         '400':
           $ref: '#/components/responses/BadRequestError'
         '401':
@@ -4381,6 +4570,66 @@ components:
           nullable: true
           description: Offset of the next page, or null at the end.
           example: null
+
+    SearchChannelDto:
+      type: object
+      description: One live channel of a unified search result.
+      required:
+        - virtual_id
+        - name
+        - channel_no
+        - group
+        - has_catchup
+      properties:
+        virtual_id:
+          type: integer
+          description: Virtual channel ID.
+          example: 104
+        name:
+          type: string
+          description: Display name of the channel.
+          example: Alpha Two
+        channel_no:
+          type: integer
+          description: Stored channel number, or 0 when none is stored.
+          example: 11
+        logo:
+          type: string
+          description: Relative sealed web UI resource address of the channel logo, without user credentials (omitted when absent).
+          example: "/api/v1/playlist/resource/<sealed-token>"
+        group:
+          type: string
+          description: Category or playlist group name.
+          example: News
+        epg_channel_id:
+          type: string
+          description: EPG mapping identifier if assigned (omitted when unknown).
+          example: "104.example.com"
+        has_catchup:
+          type: boolean
+          description: Whether catch-up is available for the channel.
+          example: true
+
+    MeSearchDto:
+      type: object
+      description: Unified search result over live channels, movies, and series of the caller.
+      required:
+        - live
+        - movies
+        - series
+      properties:
+        live:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchChannelDto'
+        movies:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogTitleDto'
+        series:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogTitleDto'
 
     CatalogDetailsDto:
       type: object
