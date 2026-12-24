@@ -116,6 +116,13 @@ cancel them with `cancel-job`; see [Queueing jobs](../plugins/host-api.md#queuei
 A plugin sees and cancels only the jobs it queued, may hold at most `per_plugin_limit` waiting jobs per lane, and its
 jobs carry the source `plugin` with the plugin id, so `per_source_limit` counts each plugin apart.
 
+### Updates and running streams
+
+Updates run on threads of their own. On Linux these threads have a low priority, so a running stream gets the processor
+first and an update uses what is left. This needs no setting. On other systems the threads are separate, with normal
+priority. If streams still stutter during an update, leave `process_parallel` off and spread the schedules, so that one
+update runs at a time.
+
 ### Running updates in parallel
 
 `process_parallel` in `config.yml` is the one switch for update concurrency.

@@ -11,6 +11,23 @@ use tokio_util::sync::CancellationToken;
 fn manager() -> Arc<MetadataUpdateManager> { Arc::new(MetadataUpdateManager::new(CancellationToken::new())) }
 
 #[tokio::test]
+async fn work_queued_from_another_runtime_runs_on_the_runtime_of_the_manager() {
+    let manager = manager();
+    let own_thread = std::thread::current().id();
+    let other = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().expect("runtime");
+    let (sender, ran_on) = tokio::sync::oneshot::channel();
+    let caller = other.spawn(async move {
+        manager.spawn(async move {
+            let _ = sender.send(std::thread::current().id());
+        });
+        std::thread::current().id()
+    });
+    assert_ne!(caller.await.expect("caller"), own_thread, "the caller runs elsewhere");
+    assert_eq!(ran_on.await.expect("work runs"), own_thread);
+    other.shutdown_background();
+}
+
+#[tokio::test]
 async fn a_second_request_while_the_first_run_is_queued_is_dropped() {
     let manager = manager();
     // Hold the pause gate, so the spawned run cannot pass the window and clear its marker.

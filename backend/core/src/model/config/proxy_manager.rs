@@ -447,10 +447,6 @@ impl ProxyManager {
     #[must_use]
     pub fn snapshot(&self) -> Arc<ProxySnapshot> { self.current.load_full() }
 
-    /// A manager frozen at the current snapshot, for work that must not follow later reloads.
-    #[must_use]
-    pub fn pinned(&self) -> Self { Self::at(self.snapshot()) }
-
     /// A manager frozen at `snapshot`, for work that already holds the snapshot it belongs to.
     #[must_use]
     pub fn at(snapshot: Arc<ProxySnapshot>) -> Self { Self { current: ArcSwap::new(snapshot) } }
@@ -881,7 +877,7 @@ mod tests {
     fn pinned_manager_ignores_later_reloads() {
         let sources = sources(vec![input("input_a", None)], &[]);
         let manager = ProxyManager::new(snapshot_for(vec![vpn_at("8001", "input_a")], &sources));
-        let pinned = manager.pinned();
+        let pinned = ProxyManager::at(manager.snapshot());
 
         manager.store(snapshot_for(vec![], &sources));
         manager.store_assignments(&ProxyAssignments::default());
