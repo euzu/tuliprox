@@ -16,6 +16,8 @@
 - The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.
 - **Matchday finds games on normal channels.** Channels listed under `sources[].linear`, such as ESPN 2, are searched by
   their guide titles, and a game's event channel gets them as one more stream.
+- **The YouTube input can sign in.** With the `yt-dlp` resolver, `ytdlp_cookies_file` names a `cookies.txt` on the server.
+  This helps when YouTube answers "Sign in to confirm you're not a bot". The plugin page explains how to export the file.
 - Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
   `host-v1-4`).
 - **Pause a job queue.** Each queue on the Jobs page can be paused and resumed, also over the API and MCP. Running jobs

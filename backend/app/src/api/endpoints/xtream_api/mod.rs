@@ -2097,18 +2097,13 @@ async fn xtream_player_api_timeshift_query_stream(
     .into_response()
 }
 
-/// Fetches stream info from the provider and answers it like the stream-info response.
-/// `None` means no provider fetch applies (no provider id, no or maintained input, no info
-/// URL, or a failed fetch); the caller then answers from the stored item. Visibility is
-/// checked by the caller before this is called.
-pub(in crate::api) async fn load_stream_info_from_provider(
+/// The input to ask for the details of `pli` and the address, or `None` when it must not be asked.
+fn provider_info_source(
     app_state: &AppState,
-    user: &ProxyUserCredentials,
-    target: &Arc<ConfigTarget>,
+    target: &ConfigTarget,
     pli: &XtreamPlaylistItem,
     cluster: XtreamCluster,
-    client_ip: &str,
-) -> Option<axum::response::Response> {
+) -> Option<(Arc<ConfigInput>, String)> {
     if pli.provider_id == 0 {
         return None;
     }
@@ -2122,6 +2117,47 @@ pub(in crate::api) async fn load_stream_info_from_provider(
         return None;
     }
     let info_url = xtream::get_xtream_player_api_info_url(&input, cluster, pli.provider_id)?;
+    Some((input, info_url))
+}
+
+/// Loads missing movie details into the M3U playlist of a target. A failure keeps the stored movie.
+pub(in crate::api) async fn load_m3u_vod_info_from_provider(
+    app_state: &AppState,
+    target: &ConfigTarget,
+    pli: &XtreamPlaylistItem,
+) {
+    let Some((input, info_url)) = provider_info_source(app_state, target, pli, XtreamCluster::Video) else { return };
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let Ok(route) = snapshot.route_for_account(&input, None) else { return };
+    if let Err(err) = xtream::load_m3u_vod_info(
+        route.client(),
+        &snapshot,
+        &app_state.app_config,
+        &app_state.playlists,
+        &input,
+        target,
+        pli,
+        &info_url,
+    )
+    .await
+    {
+        debug!("Failed to load movie details: {}", sanitize_sensitive_info(&err.to_string()));
+    }
+}
+
+/// Fetches stream info from the provider and answers it like the stream-info response.
+/// `None` means no provider fetch applies (no provider id, no or maintained input, no info
+/// URL, or a failed fetch); the caller then answers from the stored item. Visibility is
+/// checked by the caller before this is called.
+pub(in crate::api) async fn load_stream_info_from_provider(
+    app_state: &AppState,
+    user: &ProxyUserCredentials,
+    target: &Arc<ConfigTarget>,
+    pli: &XtreamPlaylistItem,
+    cluster: XtreamCluster,
+    client_ip: &str,
+) -> Option<axum::response::Response> {
+    let (input, info_url) = provider_info_source(app_state, target, pli, cluster)?;
     // redirect is only possible for live streams
     if user.proxy == ProxyType::Redirect && cluster == XtreamCluster::Live {
         return Some(match api_utils::resolve_redirect_location(Some(&input), &info_url) {

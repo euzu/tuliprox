@@ -332,6 +332,12 @@ impl PlaylistStorageState {
         }
     }
 
+    pub async fn update_m3u_item(&self, target: &ConfigTarget, item: M3uPlaylistItem) {
+        if let Some(m3u) = self.data.write().await.get_mut(&target.name).and_then(|storage| storage.m3u.as_mut()) {
+            m3u.insert(item.virtual_id.get(), item);
+        }
+    }
+
     pub async fn insert_playlist_items(&self, target: &ConfigTarget, pli_list: Vec<PlaylistItem>) {
         if target.use_memory_cache {
             if let Some(storage) = self.data.write().await.get_mut(&target.name) {

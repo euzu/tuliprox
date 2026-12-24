@@ -13,7 +13,7 @@ use crate::{
             hls_api::user_allows_entry_filter,
             v1_api_playlist::{inspect_common::CaseInsensitiveNeedle, items::StoredPlaylistRecord},
             xmltv_api::rewrite_epg_resource_icon,
-            xtream_api::load_stream_info_from_provider,
+            xtream_api::{load_m3u_vod_info_from_provider, load_stream_info_from_provider},
         },
         model::AppState,
     },
@@ -77,19 +77,22 @@ impl CatalogKind {
         }
     }
 
-    const fn flag(self) -> ClusterFlags {
-        match self {
-            Self::Movies => ClusterFlags::Vod,
-            Self::Series => ClusterFlags::Series,
-        }
-    }
-
     pub(super) fn accepts(self, item_type: PlaylistItemType) -> bool {
         match self {
             Self::Movies => item_type.is_video(),
             Self::Series => item_type.is_series_info(),
         }
     }
+}
+
+/// Whether every input of the target leaves `cluster` out.
+pub(super) fn target_skips_cluster(app_state: &AppState, target_name: &str, cluster: XtreamCluster) -> bool {
+    let flag = match cluster {
+        XtreamCluster::Live => ClusterFlags::Live,
+        XtreamCluster::Video => ClusterFlags::Vod,
+        XtreamCluster::Series => ClusterFlags::Series,
+    };
+    app_state.app_config.skipped_playlist_clusters(target_name).contains(flag)
 }
 
 /// Groups the caller chose for `cluster` of the output the catalog is read from, `None` for all.
@@ -120,11 +123,10 @@ pub(super) struct CatalogAccess<'a> {
 
 impl<'a> CatalogAccess<'a> {
     pub(super) async fn new(app_state: &AppState, api_user: &'a ApiUserContext, kind: CatalogKind) -> Self {
-        let skipped = app_state.app_config.skipped_playlist_clusters(&api_user.target.name);
         Self {
             user: &api_user.user,
             kind,
-            target_skips: skipped.contains(kind.flag()),
+            target_skips: target_skips_cluster(app_state, &api_user.target.name, kind.cluster()),
             groups: chosen_groups(app_state, api_user, kind.cluster()).await,
             film_sources: (kind == CatalogKind::Movies)
                 .then(|| app_state.app_config.vod_catalogue_sources(&api_user.target.name)),
@@ -1045,7 +1047,15 @@ async fn maybe_load_details(
         // Series details without episodes must not answer from the resolved-info cache.
         pli.clear_series_details();
     }
-    let _ = load_stream_info_from_provider(app_state, &api_user.user, &api_user.target, &pli, kind.cluster(), "").await;
+    if matches!(record, CatalogRecord::M3u(_)) {
+        // An M3U playlist holds movies but no series entries.
+        if kind == CatalogKind::Movies {
+            load_m3u_vod_info_from_provider(app_state, &api_user.target, &pli).await;
+        }
+    } else {
+        let _ =
+            load_stream_info_from_provider(app_state, &api_user.user, &api_user.target, &pli, kind.cluster(), "").await;
+    }
     let access = CatalogAccess::new(app_state, api_user, kind).await;
     match load_record(app_state, api_user, record.virtual_id(), kind).await {
         Some(loaded) if loaded.record_visible(&access) => loaded,
@@ -2280,6 +2290,46 @@ mod tests {
         let stored: CatalogDetailsDto = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(stored.genre.as_deref(), Some("Drama"));
         assert_eq!(provider.take_actions(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn catalog_load_stores_movie_details_in_an_m3u_only_target() {
+        let env = setup_catalog_env();
+        let provider = CatalogProvider::start().await;
+        wire_provider(&env, &provider.url);
+        {
+            let mut sources = (*env.app_state.app_config.sources.load_full()).clone();
+            sources.sources[1].inputs = vec!["provider".into()];
+            env.app_state.app_config.sources.store(Arc::new(sources));
+        }
+        let bare = |vid: u32, title: &str| {
+            let properties =
+                StreamProperties::Video(Box::new(VideoStreamProperties { details: None, ..video_props(vid, title) }));
+            m3u_item(vid, "Movies", title, vid, PlaylistItemType::Video, properties)
+        };
+        seed_m3u_disk(&env, "m3uonly", vec![bare(201, "Alpha Movie"), bare(202, "Beta Movie")]);
+        let router = catalog_router(&env);
+
+        for (uri, actions) in [
+            ("/api/v1/me/catalog/movies/201?load=true", vec!["get_vod_info".to_string()]),
+            ("/api/v1/me/catalog/movies/201?load=true", Vec::new()),
+            ("/api/v1/me/catalog/movies/201", Vec::new()),
+        ] {
+            let (status, bytes) = request(&router, "GET", uri, &env.eve_token).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let movie: CatalogDetailsDto = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(movie.title, "Alpha Movie");
+            assert_eq!(movie.plot.as_deref(), Some("Provider plot"), "{uri}");
+            assert_eq!(provider.take_actions(), actions, "{uri}");
+        }
+
+        // The list keeps its order and the other movie is untouched.
+        let (_, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies", &env.eve_token).await;
+        let page: CatalogTitlePageDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page_ids(&page), [201, 202]);
+        let (_, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/202", &env.eve_token).await;
+        let other: CatalogDetailsDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(other.plot, None);
     }
 
     #[tokio::test]

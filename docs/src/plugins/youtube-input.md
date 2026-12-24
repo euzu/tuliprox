@@ -42,6 +42,7 @@ Everything a fetch needs belongs to the input itself. The plugin has no global s
 | `channels` | Targets for this input: `@handle`, channel id `UC…`, playlist id `PL…`, or a video. Added to the input's `Url`; a target named twice is fetched once |
 | `resolver` | Stream resolver: `invidious` (default) or `yt-dlp` |
 | `ytdlp_path` | Optional custom path to `yt-dlp`. If empty, searches `/app/bin/yt-dlp` then `PATH` |
+| `ytdlp_cookies_file` | Optional path to a `cookies.txt` (Netscape format) on the server that `yt-dlp` signs in with. Only used with `yt-dlp`; empty asks without signing in |
 | `invidious_instances` | Mirrors this input resolves streams through, in failover order. Required with `invidious`; optional with `yt-dlp` |
 | `mode` | `recent_uploads` (newest videos) or `live_only` (only the current live stream) |
 | `max_uploads` | Newest uploads per channel, 1 to 15 |
@@ -183,12 +184,59 @@ live broadcasts to HLS manifest URLs.
   and are bound to the server's IP address. Client players cannot play these URLs directly; playback must pass through
   Tuliprox (proxied stream mode), not in redirect mode.
 * **YouTube bot check:** YouTube may answer a server with "Sign in to confirm you're not a bot". yt-dlp then fails for
-  that video and the update card shows this message as the reason. Fewer and less frequent updates make it less likely.
+  that video, and the update card shows this message as the reason, with a hint to set or renew the cookies file (see
+  [Signing in with cookies](#signing-in-with-cookies)). Fewer and less frequent updates make it less likely.
 * **Separate audio and video:** YouTube often offers no combined format. The plugin then uses the HLS master playlist
   yt-dlp reports, which carries both.
 * **Batch resolution:** All cache-missing videos in an input fetch are resolved in a single batch process run, bounded
   by the remaining fetch budget. Resolved stream URLs are kept in the KV store with their TTL capped below the signed
   URL's expiry.
+
+## Signing in with cookies
+
+Without a session, YouTube often answers "Sign in to confirm you're not a bot" and `yt-dlp` fails for that video. The
+optional `ytdlp_cookies_file` field (only used with the `yt-dlp` resolver) makes `yt-dlp` sign in with a `cookies.txt`
+exported from a browser session of your own:
+
+1. Open a private browser window, sign in to YouTube there, and export the cookies as a `cookies.txt` (Netscape
+   format), as the [yt-dlp wiki describes](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
+2. Put the file into the config folder on the server, next to `config.yml`. Give it owner-only rights
+   (`chmod 600 cookies.txt`); the owner must be the user the container runs as. Keep it writable for that user:
+   `yt-dlp` writes renewed cookies back into the file.
+3. With Docker Compose, the file is already in the container when the config folder is mounted. Otherwise mount it
+   (writable, so no `:ro`):
+
+   ```yaml
+   services:
+     tuliprox:
+       image: ghcr.io/euzu/tuliprox:latest
+       volumes:
+         - ./yt-dlp:/app/bin/yt-dlp:ro
+         - ./cookies.txt:/app/config/cookies.txt
+   ```
+
+4. Set `ytdlp_cookies_file` on the input to the path inside the container, for example
+   `ytdlp_cookies_file: /app/config/cookies.txt` in its `plugin_config`.
+5. Press **Check** in the input form: it reports whether a cookies file is set, without naming its path. Then update
+   the input.
+
+Warnings:
+
+* The file works like a password: anyone who has it can sign in as that account. Never commit it, share it, or copy it
+  anywhere else.
+* YouTube may lock an account that is used this way, so a second account is the better choice.
+* Cookies expire. When the bot check returns, export the file again (step 1) and replace it; the input error then
+  names the renew hint instead of the set hint.
+* A container that mounts the single file keeps the old one when an editor or `mv` replaces it. Recreate the container
+  then (`docker compose up -d --force-recreate`), or mount the folder instead.
+
+Still not working:
+
+* The error says that yt-dlp failed with the cookies file: the file is missing, not readable for the container user or not
+  in the Netscape format. The message leaves out what yt-dlp printed, because that can contain cookie values.
+* Update `yt-dlp` (see above) and restart the container.
+* Install [Deno](https://deno.land/) and make it available on `PATH`; `yt-dlp` may need a JavaScript runtime.
+* Update the input less often, and fetch fewer targets at once.
 
 ## Field Reference
 
@@ -199,6 +247,7 @@ Values an input leaves empty keep the plugin's built-in default.
 | `channels` | `[]` | Targets for this input (@handle, channel ID `UC...`, playlist ID `PL...`, or a video). Added to the input's `Url`; one entry may hold a comma-separated list. |
 | `resolver` | `"invidious"` | `invidious` (Invidious REST API) or `yt-dlp` (local `yt-dlp` executable). |
 | `ytdlp_path` | *(none)* | Optional custom path to `yt-dlp`. If empty, searches `/app/bin/yt-dlp` then `PATH`. |
+| `ytdlp_cookies_file` | *(none)* | Optional server-side path to a `cookies.txt` (Netscape format) that `yt-dlp` signs in with. Only used when `resolver` is `yt-dlp`. The plugin never reads, logs or returns the file or its path. |
 | `invidious_instances` | *(none)* | Invidious mirrors for stream resolution with sticky failover. Required when `resolver` is `invidious`. |
 | `mode` | `"recent_uploads"` | `recent_uploads` (latest uploads) or `live_only` (active streams only). |
 | `max_uploads` | `10` | Uploads to import per channel (1 to 15; RSS provides up to 15). |

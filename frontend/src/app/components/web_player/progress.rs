@@ -251,7 +251,9 @@ impl ProgressSaveState {
                 self.set_forbidden(true);
                 None
             }
-            Err(false) | Ok(None) => {
+            // The stored position is unknown, so nothing may be saved over it.
+            Err(false) => None,
+            Ok(None) => {
                 if let Some(active) = &mut self.active {
                     active.resume_applied = true;
                     active.last_saved_pos = Some(0);
@@ -613,5 +615,17 @@ mod tests {
         assert_eq!(state.on_video_duration(Some(5400)), Some(600));
         let later = PlaybackSample { position_secs: 620, duration_secs: Some(5400), ended: false };
         assert_eq!(state.record_sample(later).map(|job| job.dto.position_secs), Some(620));
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_stored_position_is_unknown() {
+        let mut state = ProgressSaveState::default();
+        assert!(state.begin_title(Some(movie_target(10, None))));
+        let generation = state.current_generation();
+        assert_eq!(state.on_video_duration(Some(1000)), None);
+        assert_eq!(state.on_progress_loaded(generation, Err(false)), None);
+        assert_eq!(state.record_sample(sample(5, Some(1000), false)), None);
+        assert_eq!(state.flush_active(Some(sample(20, Some(1000), false))), None);
+        assert!(state.prepare_leave_keepalive(Some(sample(25, Some(1000), false))).is_none());
     }
 }
