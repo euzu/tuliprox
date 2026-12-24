@@ -75,8 +75,10 @@ pub enum EnrichOutcome {
     /// valid Grand Prix classifications and the event's calendar-derived status
     /// are preserved while callers must treat its days as unsettled for cache TTLs.
     ResultsFailed,
-    /// Stopped before a due endpoint because the run deadline was reached.
-    StoppedAtBudget,
+    /// Stopped before a due endpoint because the run deadline was reached. The flag
+    /// is set when a due endpoint already failed: the provider, not only the budget,
+    /// ended this enrichment.
+    StoppedAtBudget(bool),
 }
 
 /// The Jolpica-F1 provider for one base URL.
@@ -102,7 +104,8 @@ impl Provider {
     /// Session endpoints are requested only once their scheduled start time has
     /// passed (`now_unix >= session.start_unix`). Before each due endpoint, the
     /// host clock is checked against `deadline`; once reached, enrichment stops
-    /// immediately and returns [`EnrichOutcome::StoppedAtBudget`]. When the
+    /// immediately and returns [`EnrichOutcome::StoppedAtBudget`] carrying whether
+    /// an earlier endpoint already failed. When the
     /// Grand Prix has no race classification yet, qualifying provides the
     /// pre-race grid roster, or `driverstandings.json` is fetched at most once
     /// per season via `season_roster`. Backoff errors abort immediately;
@@ -132,7 +135,7 @@ impl Provider {
 
         if session_started(&entry.event, "qualifying", now_unix) {
             if now_fn() >= deadline {
-                return Ok(EnrichOutcome::StoppedAtBudget);
+                return Ok(EnrichOutcome::StoppedAtBudget(results_failed));
             }
             match self.client.qualifying(entry.season, entry.round) {
                 Ok(payload) => parse::apply_qualifying(&mut entry.event, parse::qualifying_results(&payload)),
@@ -144,7 +147,7 @@ impl Provider {
 
         if entry.has_sprint && session_started(&entry.event, "sprint", now_unix) {
             if now_fn() >= deadline {
-                return Ok(EnrichOutcome::StoppedAtBudget);
+                return Ok(EnrichOutcome::StoppedAtBudget(results_failed));
             }
             match self.client.sprint(entry.season, entry.round) {
                 Ok(payload) => parse::apply_sprint(&mut entry.event, parse::sprint_results(&payload)),
@@ -156,7 +159,7 @@ impl Provider {
 
         if session_started(&entry.event, "race", now_unix) {
             if now_fn() >= deadline {
-                return Ok(EnrichOutcome::StoppedAtBudget);
+                return Ok(EnrichOutcome::StoppedAtBudget(results_failed));
             }
             match self.client.results(entry.season, entry.round) {
                 Ok(payload) => {
@@ -175,7 +178,7 @@ impl Provider {
         if !race_has_results(&entry.event) && !parse::apply_qualifying_pre_race_roster(&mut entry.event) {
             if season_roster.is_none() {
                 if now_fn() >= deadline {
-                    return Ok(EnrichOutcome::StoppedAtBudget);
+                    return Ok(EnrichOutcome::StoppedAtBudget(results_failed));
                 }
                 match self.client.driver_standings(entry.season) {
                     Ok(payload) => {
@@ -399,7 +402,7 @@ mod tests {
         let mut roster_cache = None;
         assert_eq!(
             provider.enrich_race(&mut races[1], after_r2, deadline, &mut roster_cache),
-            Ok(EnrichOutcome::StoppedAtBudget)
+            Ok(EnrichOutcome::StoppedAtBudget(false))
         );
         assert_eq!(
             mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
@@ -422,7 +425,7 @@ mod tests {
                 after_r2
             }
         });
-        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget));
+        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget(false)));
         assert_eq!(
             mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
             [format!("{BASE}/2026/races.json"), format!("{BASE}/2026/2/qualifying.json")]
@@ -445,7 +448,7 @@ mod tests {
                 after_r2
             }
         });
-        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget));
+        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget(false)));
         assert_eq!(
             mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
             [
@@ -473,7 +476,11 @@ mod tests {
                 after_r2
             }
         });
-        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget));
+        assert_eq!(
+            outcome,
+            Ok(EnrichOutcome::StoppedAtBudget(true)),
+            "the provider failures before the stop stay visible"
+        );
         assert_eq!(
             mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
             [

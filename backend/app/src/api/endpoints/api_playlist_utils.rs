@@ -163,6 +163,52 @@ async fn merge_target_hidden_explorer_items(
     apply_overlay_target(items, target, app_state).await;
 }
 
+/// Collects the visible Xtream target rows of the explorer, classifying each row so a
+/// failover group row carries the archive of its playable members. Unreadable records are skipped and logged.
+async fn collect_xtream_target_explorer_items<S, E>(
+    mut stream: S,
+    target: &ConfigTarget,
+    cluster: XtreamCluster,
+    app_state: &Arc<AppState>,
+    encrypt_secret: &[u8; 16],
+    resource_url: &str,
+    imdb_config: Option<&ImdbConfig>,
+) -> Vec<UiPlaylistItem>
+where
+    S: tokio_stream::Stream<Item = Result<shared::model::XtreamPlaylistItem, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let mut items = Vec::new();
+    let mut skipped = 0usize;
+    while let Some(res) = stream.next().await {
+        match res {
+            Ok(item) if visible_in_target_listing(cluster, &item) => {
+                let classified = tuliprox_repository::target_stream_item::classify_virtual_id(
+                    &app_state.app_config,
+                    &app_state.playlists,
+                    target,
+                    item.virtual_id,
+                )
+                .await;
+                items.push(rewrite_resource_url(
+                    encrypt_secret,
+                    resource_url,
+                    apply_raw_item_effective_rating(target_explorer_item(app_state, &classified, item), imdb_config),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                skipped += 1;
+                log::warn!("Skipping unreadable playlist record for '{}': {err}", target.name);
+            }
+        }
+    }
+    if skipped > 0 {
+        log::warn!("Skipped {skipped} unreadable records for '{}' in explorer mode", target.name);
+    }
+    items
+}
+
 pub(in crate::api::endpoints) async fn get_playlist_for_target(
     cfg_target: Option<&ConfigTarget>,
     app_state: &Arc<AppState>,
@@ -182,20 +228,14 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
             };
             if explorer {
                 let imdb_config = config.metadata_update.as_ref().map(|m| &m.imdb);
-                let mut items = collect_explorer_items(
+                let mut items = collect_xtream_target_explorer_items(
                     channel_iterator,
-                    |item| {
-                        if visible_in_target_listing(cluster, &item) {
-                            Some(rewrite_resource_url(
-                                &encrypt_secret,
-                                &resource_url,
-                                apply_raw_item_effective_rating(target_explorer_item(app_state, item), imdb_config),
-                            ))
-                        } else {
-                            None
-                        }
-                    },
-                    &target.name,
+                    target,
+                    cluster,
+                    app_state,
+                    &encrypt_secret,
+                    &resource_url,
+                    imdb_config,
                 )
                 .await;
                 merge_target_hidden_explorer_items(

@@ -723,6 +723,7 @@ pub fn compute_target_analytics(
         version: TARGET_ANALYTICS_VERSION,
         success: true,
         updated_at: now,
+        published_at: None,
         took_secs,
         inputs: analytics_input.input_names(),
         live: ClusterAnalytics {
@@ -781,7 +782,9 @@ pub async fn persist_target_analytics(
     let success = outcome != TargetAnalyticsOutcome::Failed;
 
     let (final_dto, write_csv) = if outcome == TargetAnalyticsOutcome::Published {
-        (analytics_dto, true)
+        let mut dto = analytics_dto;
+        dto.published_at = Some(dto.updated_at);
+        (dto, true)
     } else {
         match load_target_analytics(&target_storage_path).await {
             Ok(Some(mut previous)) => {
@@ -791,7 +794,7 @@ pub async fn persist_target_analytics(
                 (previous, false)
             }
             // No earlier snapshot: this run's metrics are the only ones there are.
-            Ok(None) => (TargetAnalyticsDto { success, updated_at: now, ..analytics_dto }, success),
+            Ok(None) => (TargetAnalyticsDto { success, updated_at: now, published_at: None, ..analytics_dto }, success),
             Err(err) => {
                 warn!("Failed to read previous target '{target_name}' analytics: {err}");
                 return;
@@ -1302,6 +1305,7 @@ mod tests {
             version: TARGET_ANALYTICS_VERSION,
             success: true,
             updated_at: 1_000,
+            published_at: None,
             took_secs: 3,
             inputs: vec!["in1".to_string()],
             live: ClusterAnalytics { count: 42, groups: 5, input_count: 50 },
@@ -1335,12 +1339,14 @@ mod tests {
         let loaded = load_target_analytics(&target_storage).await.unwrap().unwrap();
         assert!(loaded.success);
         assert_eq!(loaded.live.count, 42);
+        assert_eq!(loaded.published_at, Some(1_000));
 
         // 2. Failed run: input analytics has 0 counts
         let zero_dto = TargetAnalyticsDto {
             version: TARGET_ANALYTICS_VERSION,
             success: true,
             updated_at: 2_000,
+            published_at: None,
             took_secs: 1,
             inputs: vec!["in1".to_string()],
             live: ClusterAnalytics { count: 0, groups: 0, input_count: 50 },
@@ -1364,6 +1370,7 @@ mod tests {
         assert_eq!(reloaded.episodes, Some(100), "previous episodes must be preserved");
         assert_eq!(reloaded.took_secs, 1);
         assert!(reloaded.updated_at >= 1_000);
+        assert_eq!(reloaded.published_at, Some(1_000), "a failed run keeps the publication time");
 
         // 3. Successful run that published nothing: previous metrics stay, the run is recorded as successful.
         persist_target_analytics(
@@ -1378,6 +1385,7 @@ mod tests {
         .await;
         let unchanged = load_target_analytics(&target_storage).await.unwrap().unwrap();
         assert!(unchanged.success);
+        assert_eq!(unchanged.published_at, Some(1_000), "an unpublished run keeps the publication time");
         assert_eq!(unchanged.live.count, 42, "previous metrics are kept for an unpublished run");
         assert_eq!(
             tokio::fs::read_to_string(&catchup_csv_path).await.unwrap(),
@@ -1392,6 +1400,7 @@ mod tests {
         persist_target_analytics(&config, &fresh.name, zero_dto, "", "", "", TargetAnalyticsOutcome::Failed).await;
         let first_failure = load_target_analytics(&fresh_storage).await.unwrap().expect("failed snapshot written");
         assert!(!first_failure.success);
+        assert_eq!(first_failure.published_at, None, "nothing was published yet");
         assert_eq!(first_failure.live.input_count, 50);
         assert!(!tuliprox_repository::get_target_analytics_unmapped_file_path(&fresh_storage).exists());
         assert!(!tuliprox_repository::get_target_analytics_catchup_without_epg_file_path(&fresh_storage).exists());

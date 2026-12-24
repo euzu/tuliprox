@@ -1323,12 +1323,26 @@ pub(crate) fn clear_explorer_catchup(item: &mut UiPlaylistItem) {
 }
 
 /// Explorer row of the Xtream target listing. Catch-up shows only when the Xtream output
-/// can serve the archive, like in the catch-up table.
-pub(crate) fn target_explorer_item(app_state: &Arc<AppState>, item: XtreamPlaylistItem) -> UiPlaylistItem {
-    let supported = single_item_supports_archive(app_state, &item);
+/// can serve the archive, like in the catch-up table. A failover group shows the archive
+/// of its playable members, as the catch-up table advertises it.
+pub(crate) fn target_explorer_item(
+    app_state: &Arc<AppState>,
+    classified: &ResolvedStreamTarget,
+    item: XtreamPlaylistItem,
+) -> UiPlaylistItem {
+    let group_days = classified.group().map(|_| catchup_archive_days(app_state, classified, &item));
+    let supported = group_days.is_none() && single_item_supports_archive(app_state, &item);
     let mut ui_item = UiPlaylistItem::from_xtream(item, true);
-    if !supported {
-        clear_explorer_catchup(&mut ui_item);
+    match group_days {
+        Some(Some(days)) => {
+            if let Some(meta) = ui_item.explorer_meta.as_mut() {
+                meta.has_catchup = true;
+                meta.catchup_days = Some(days);
+            }
+        }
+        Some(None) => clear_explorer_catchup(&mut ui_item),
+        None if !supported => clear_explorer_catchup(&mut ui_item),
+        None => {}
     }
     ui_item
 }

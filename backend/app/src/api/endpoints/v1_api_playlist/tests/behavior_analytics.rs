@@ -149,6 +149,7 @@ async fn setup_fixture() -> Fixture {
         version: TARGET_ANALYTICS_VERSION,
         success: true,
         updated_at: 1_700_000_000,
+        published_at: Some(1_700_000_000),
         took_secs: 3,
         inputs: vec!["provider1".to_string()],
         live: ClusterAnalytics { count: 42, groups: 4, input_count: 50 },

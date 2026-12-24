@@ -272,6 +272,7 @@ mod tests {
             version: TARGET_ANALYTICS_VERSION,
             success,
             updated_at: 1_700_000_000,
+            published_at: Some(1_700_000_000),
             took_secs: 15,
             inputs: vec!["p1".into()],
             live: ClusterAnalytics { count: 100, groups: 10, input_count: 120 },

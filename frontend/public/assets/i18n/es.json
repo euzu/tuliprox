@@ -498,7 +498,7 @@
       "TYPE": "XMLTV para una guía con canales y programas, ICS para un calendario que se convierte en un canal.",
       "INPUT": "La entrada cuya cuenta entrega la guía (`auto`). La dirección sigue su URL, usuario y contraseña. Elija URL propia para cualquier otra guía.",
       "URL": "URL o ruta local de la guía. Todas las entradas conectadas comparten una sola descarga, salvo que las entradas usen rutas de proxy o encabezados diferentes, lo que puede causar descargas separadas.",
-      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee.",
+      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee. 0 descarga en cada actualización; solo se reutiliza una copia de la misma fuente de los últimos dos minutos.",
       "CHANNEL_ID": "ID del canal que se crea a partir del calendario. Los canales de la lista hacen referencia a él con su ID EPG.",
       "CHANNEL_TITLE": "Nombre visible del canal del calendario. Vacío usa el ID de canal.",
       "MATCH_NAMES": "Más nombres con los que la coincidencia inteligente encuentra el canal del calendario.",

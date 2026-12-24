@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed: a failover group whose representative has no catch-up but a member does now shows catch-up in the Playlist Explorer.
+- Fixed: the update page shows a target only after a published update, and a failed run no longer moves its time.
+- Fixed: a Matchday cache reset whose epoch write failed still drops the automatic matches at the next read.
+- Fixed: a Matchday run whose enrichments failed before the budget ended no longer reports all is fine.
+- Fixed: a user database in the old storage format with short user rows now gets the merge guard after migration.
 - The figures on the input cards of the update page now say that they count the entries loaded from the provider,
   before any filter of a target, and a question mark explains them.
 - The update page shows for each target how many live channels, movies and series the last update published, with

@@ -506,7 +506,7 @@
       "TYPE": "XMLTV for a guide with channels and programmes, ICS for a calendar that becomes one channel.",
       "INPUT": "The input whose account delivers the guide (`auto`). The address follows its URL, user name and password. Choose own URL for any other guide.",
       "URL": "URL or local path of the guide. Every input connected to this source shares one download, unless inputs use different proxy routes or headers, which can cause separate downloads.",
-      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it.",
+      "CACHE_DURATION": "How long the downloaded guide is reused, for example 12h or 2d. Empty uses the cache duration of the input that reads it. 0 downloads on every update; only a copy of the same source from the last two minutes is still reused.",
       "CHANNEL_ID": "ID of the channel that is created from the calendar. Playlist channels refer to it by their EPG ID.",
       "CHANNEL_TITLE": "Display name of the calendar channel. Empty uses the channel ID.",
       "MATCH_NAMES": "More names under which smart matching finds the calendar channel.",

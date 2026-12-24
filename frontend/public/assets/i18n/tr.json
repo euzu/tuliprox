@@ -266,7 +266,7 @@
   },
   "UNAUTHORIZED": "Not authorized",
   "EXPLANATION": {
-    "PLAYLIST_UPDATE_POPULATION": "Bu girdinin sağlayıcının teslim ettiği girdileri. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
+    "PLAYLIST_UPDATE_POPULATION": "Sağlayıcının teslim ettiği şekliyle bu girdinin kayıtları. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
     "MAPPINGS_TEST": {
       "MAPPING": "Önizlenecek düzenlenen metindeki eşleme. Yalnızca düzenlenen metinde tanımlı kimlikler seçilebilir.",
       "INPUT": "Test çalıştırmasının depolanan çalma listesini okuduğu girdi. Sağlayıcıdan hiçbir şey alınmaz.",
@@ -506,7 +506,7 @@
       "TYPE": "Kanalları ve programları olan rehber için XMLTV, tek kanala dönüşen takvim için ICS.",
       "INPUT": "Hesabı rehberi sağlayan giriş (`auto`). Adres, girişin URL, kullanıcı adı ve parolasını izler. Diğer rehberler için kendi URL'yi seçin.",
       "URL": "Rehberin URL'si veya yerel yolu. Bağlı tüm girişler tek bir indirmeyi paylaşır, ancak girişler farklı proxy rotaları veya başlıklar kullanıyorsa ayrı indirmeler oluşabilir.",
-      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir.",
+      "CACHE_DURATION": "İndirilen rehberin ne kadar süre yeniden kullanılacağı, örneğin 12h veya 2d. Boşsa onu okuyan girişin önbellek süresi geçerlidir. 0 her güncellemede indirir; yalnızca aynı kaynağın son iki dakikada indirilen kopyası yeniden kullanılır.",
       "CHANNEL_ID": "Takvimden oluşturulan kanalın kimliği. Listedeki kanallar EPG kimlikleriyle buna başvurur.",
       "CHANNEL_TITLE": "Takvim kanalının görünen adı. Boşsa kanal kimliği kullanılır.",
       "MATCH_NAMES": "Akıllı eşleştirmenin takvim kanalını bulacağı diğer adlar.",
