@@ -2,6 +2,7 @@
 //! its spelling stay. The result is parsed again and compared; anything the line scan does not
 //! understand (flow style, anchors used elsewhere) is refused instead of guessed.
 
+use super::logic::file_entry_names;
 use crate::services::ConfigFilesKind;
 use serde_json::Value;
 
@@ -187,8 +188,13 @@ pub fn move_entry(kind: ConfigFilesKind, from_text: &str, to_text: &str, name: &
     let path = list_path(kind);
     let list_key = path[path.len() - 1];
     let (from_entries, from_rest) = split_entries(parse(from_text)?, path)?;
-    let index =
-        from_entries.iter().position(|entry| entry.get(name_key(kind)).and_then(Value::as_str) == Some(name))?;
+    // The offered names keep the spelling of the text, a parsed `0x2A` would be a number.
+    let names = file_entry_names(kind, from_text);
+    let index = if names.len() == from_entries.len() {
+        names.iter().position(|known| known == name)
+    } else {
+        from_entries.iter().position(|entry| entry.get(name_key(kind)).and_then(Value::as_str) == Some(name))
+    }?;
 
     let from_lines: Vec<&str> = from_text.lines().collect();
     let from_list = find_list(&from_lines, path)?;
@@ -243,6 +249,16 @@ mod tests {
 
     fn mapping(from: &str, to: &str, name: &str) -> Option<MovedEntry> {
         move_entry(ConfigFilesKind::Mapping, from, to, name)
+    }
+
+    #[test]
+    fn an_entry_with_a_number_as_its_name_moves() {
+        let moved = mapping("mappings:\n  mapping:\n    - id: 0x2A\n    - id: b\n", "", "0x2A").expect("moved");
+        assert_eq!(moved.from_text, "mappings:\n  mapping:\n    - id: b\n");
+        assert_eq!(moved.to_text, "mappings:\n  mapping:\n    - id: 0x2A\n");
+        let template = "templates:\n  - name: 42\n    value: a\n";
+        let moved = move_entry(ConfigFilesKind::Template, template, "", "42").expect("moved");
+        assert_eq!(moved.to_text, template);
     }
 
     #[test]

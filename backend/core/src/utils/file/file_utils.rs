@@ -638,7 +638,8 @@ where
     Ok(())
 }
 
-fn is_ignored_config_entry_name(name: &str) -> bool {
+/// Hidden entries and temporary files of editors.
+pub fn is_ignored_config_entry_name(name: &str) -> bool {
     name.starts_with('.')
         || name.ends_with('~')
         || Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("swp"))

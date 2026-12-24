@@ -1324,11 +1324,12 @@ The template-file routes serve the files behind `template_path` the same way: ea
 save validate the complete set including target filters, mappings and user filters, so removing a template that
 is still used is refused with `400`.
 
-Both `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes` (`config.write`)
-apply 1 to 50 operations (`create`, `save`, `rename`, `delete`) in one hash-checked transaction and return the
-resulting file list in merge order. With `"dry_run": true`, all checks and full validation run without writing or
+Both `POST /api/v1/config/mapping-files/changes` and `POST /api/v1/config/template-files/changes`
+(`config.read` and `config.write`) apply 1 to 50 operations (`create`, `save`, `rename`, `delete`) in one hash-checked
+request and return the resulting file list in merge order. With `"dry_run": true`, all checks and full validation run without writing or
 reloading. Moving an id or template between files is a `save` of both files (or `create` plus `save`) in one request.
-`create`, `rename`, and `delete` require a directory configuration, refuse symlinks, refuse deleting the last
+`create`, `rename`, and `delete` require a directory configuration, refuse symlinks and files with a symlink to them,
+refuse deleting the last
 remaining file, do not create missing subdirectories, and return `409` on hash mismatch or existing targets
 (including case-only collisions). On write or reload failure, changes are rolled back in reverse order and reloaded once
 more.

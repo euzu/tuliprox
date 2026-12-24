@@ -269,7 +269,7 @@
     "CONFIG_FILES": {
       "NAME": "Dateien werden in der Reihenfolge ihrer Namen geladen, verglichen als Text: 10_sports.yml kommt vor 2_news.yml, daher besser 02_news.yml. Ohne Endung wird .yml ergänzt. Ein Unterverzeichnis muss schon vorhanden sein.",
       "ENTRY": "Der Eintrag wandert mit den Kommentaren direkt darüber.",
-      "TARGET": "Der Eintrag wird am Ende dieser Datei eingefügt. Beide Dateien ändern sich zusammen oder gar nicht."
+      "TARGET": "Der Eintrag wird am Ende dieser Datei eingefügt. Schlägt das Speichern einer der beiden Dateien fehl, versucht der Server beide wiederherzustellen und meldet das Ergebnis."
     },
     "PLAYLIST_UPDATE_POPULATION": "Einträge dieser Eingabe, wie der Anbieter sie liefert. Filter, Bouquets und Zuordnungen eines Ziels ändern diese Zahlen nicht.",
     "MAPPINGS_TEST": {

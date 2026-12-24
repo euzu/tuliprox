@@ -269,7 +269,7 @@
     "CONFIG_FILES": {
       "NAME": "Les fichiers sont chargés dans l'ordre de leur nom, comparé comme du texte : 10_sports.yml vient avant 2_news.yml, préférez donc 02_news.yml. Sans extension, .yml est ajouté. Le sous-répertoire doit exister.",
       "ENTRY": "L'entrée se déplace avec les commentaires situés juste au-dessus.",
-      "TARGET": "L'entrée est ajoutée à la fin de ce fichier. Les deux fichiers changent ensemble ou pas du tout."
+      "TARGET": "L'entrée est ajoutée à la fin de ce fichier. Si l'enregistrement de l'un des deux fichiers échoue, le serveur tente de restaurer les deux et indique le résultat."
     },
     "PLAYLIST_UPDATE_POPULATION": "Entrées de cette entrée telles que le fournisseur les fournit. Les filtres, bouquets et correspondances d'une cible ne modifient pas ces chiffres.",
     "MAPPINGS_TEST": {

@@ -36,8 +36,10 @@ pub(crate) const MAX_CONFIG_FILE_TEXT_BYTES: usize = 1024 * 1024;
 /// Largest accepted request body, in bytes. The JSON body carries the text
 /// escaped, so it may exceed the text limit itself.
 pub(crate) const MAX_CONFIG_FILE_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Longest accepted relative file name, in characters.
+/// Longest accepted relative file name, in bytes.
 pub(crate) const MAX_CONFIG_FILE_NAME_BYTES: usize = 200;
+/// Longest accepted name without its directories. A backup adds 107 bytes, and most file systems stop at 255.
+const MAX_CONFIG_FILE_BASE_NAME_BYTES: usize = 140;
 /// Largest number of operations in one batch change request.
 pub(crate) const MAX_CONFIG_FILE_CHANGES: usize = 50;
 
@@ -177,7 +179,10 @@ fn is_well_formed_new_name(name: &str) -> bool {
     is_well_formed_name(name)
         && name.len() <= MAX_CONFIG_FILE_NAME_BYTES
         && path.extension().is_some_and(|ext| ext == "yml" || ext == "yaml")
-        && name.split('/').all(|segment| !segment.is_empty() && !segment.starts_with('.'))
+        && path.file_name().is_some_and(|base| base.len() <= MAX_CONFIG_FILE_BASE_NAME_BYTES)
+        && name
+            .split('/')
+            .all(|segment| !segment.is_empty() && !tuliprox_core::utils::is_ignored_config_entry_name(segment))
 }
 
 fn join_relative_path(root: &std::path::Path, name: &str) -> PathBuf {
@@ -1069,6 +1074,15 @@ fn prepare_changes(
         }
     }
 
+    // A link to a removed file would be listed here, but the loader could not open it.
+    let removed_targets: HashSet<PathBuf> = entries
+        .iter()
+        .filter(|entry| {
+            rename_by_name.contains_key(entry.name.as_str()) || delete_by_name.contains_key(entry.name.as_str())
+        })
+        .filter_map(|entry| std::fs::canonicalize(&entry.path).ok())
+        .collect();
+
     let decode_utf8 = |name: &str, bytes: Vec<u8>| -> Result<String, Box<Response>> {
         String::from_utf8(bytes).map_err(|_| {
             Box::new(file_error(
@@ -1111,6 +1125,14 @@ fn prepare_changes(
         {
             replaced_names.push(entry.name.clone());
             new_entries.push((entry.name.clone(), entry.path.clone(), alias_text.to_string(), inside_root));
+        } else if is_symlink(&entry.path)
+            && std::fs::canonicalize(&entry.path).is_ok_and(|target| removed_targets.contains(&target))
+        {
+            return Err(Box::new(file_error(
+                StatusCode::BAD_REQUEST,
+                format!("{} file '{}' is a link to a file that this change removes", kind.label(), entry.name),
+                &entry.name,
+            )));
         } else {
             let text = decode_utf8(&entry.name, bytes)?;
             new_entries.push((entry.name.clone(), entry.path.clone(), text, inside_root));
@@ -1175,76 +1197,163 @@ async fn backup_mutations(ctx: &ConfigFilesContext, mutations: &[FileMutation]) 
     Ok(())
 }
 
-/// The checks take a while, and an editor on the server does not know the file locks.
-fn check_still_free(path: &std::path::Path) -> Result<(), String> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        return Err(format!("file '{name}' was created by someone else in the meantime"));
+/// Why a change stopped. An editor on the server does not know the file locks, so a file can change until the end.
+#[derive(Debug)]
+enum ApplyError {
+    ChangedElsewhere(String),
+    Failed(String),
+    /// A file could not get its name back, the message says where its content is.
+    NotRestored(String),
+}
+
+impl ApplyError {
+    fn message(&self) -> &str {
+        match self {
+            Self::ChangedElsewhere(message) | Self::Failed(message) | Self::NotRestored(message) => message,
+        }
+    }
+}
+
+impl From<std::io::Error> for ApplyError {
+    fn from(err: std::io::Error) -> Self { Self::Failed(err.to_string()) }
+}
+
+/// A checked file that is gone was removed by someone else.
+fn access_error(err: std::io::Error, path: &std::path::Path) -> ApplyError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        changed_elsewhere(path)
+    } else {
+        err.into()
+    }
+}
+
+fn changed_elsewhere(path: &std::path::Path) -> ApplyError {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ApplyError::ChangedElsewhere(format!("file '{name}' was changed by someone else in the meantime"))
+}
+
+/// A name in the same directory that the configuration loader ignores.
+fn hidden_sibling(path: &std::path::Path) -> PathBuf { path.with_file_name(format!(".{:016x}.tmp", fastrand::u64(..))) }
+
+/// Gives a file its new name, but never replaces another file.
+async fn move_to_free_name(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
+    match tokio::fs::hard_link(from, to).await {
+        Ok(()) => {
+            if let Err(err) = tokio::fs::remove_file(from).await {
+                let _ = tokio::fs::remove_file(to).await;
+                return Err(err.into());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(changed_elsewhere(to)),
+        // Not every file system has hard links, an empty file reserves the name there.
+        Err(_) => reserve_and_rename(from, to).await,
+    }
+}
+
+async fn reserve_and_rename(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
+    match tokio::fs::OpenOptions::new().write(true).create_new(true).open(to).await {
+        Ok(placeholder) => drop(placeholder.into_std().await),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(changed_elsewhere(to)),
+        Err(err) => return Err(err.into()),
+    }
+    if let Err(err) = tokio::fs::rename(from, to).await {
+        let _ = tokio::fs::remove_file(to).await;
+        return Err(err.into());
     }
     Ok(())
 }
 
-async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<AppliedStep>, Result<(), String>) {
-    let mut applied = Vec::new();
-    for mutation in mutations {
-        if let FileMutation::Create { path, text } = mutation {
-            if let Err(err) = check_still_free(path) {
-                return (applied, Err(err));
+/// Takes a file out of the configuration, but only with the content that was checked.
+async fn set_aside(path: &std::path::Path, checked: &[u8]) -> Result<PathBuf, ApplyError> {
+    let aside = hidden_sibling(path);
+    tokio::fs::rename(path, &aside).await.map_err(|err| access_error(err, path))?;
+    let err = match tokio::fs::read(&aside).await {
+        Ok(bytes) if bytes == checked => return Ok(aside),
+        Ok(_) => changed_elsewhere(path),
+        Err(err) => err.into(),
+    };
+    Err(put_back(&aside, path, err).await)
+}
+
+/// Returns `reason`, or that the file could not get its name back.
+async fn put_back(aside: &std::path::Path, path: &std::path::Path, reason: ApplyError) -> ApplyError {
+    let Err(err) = move_to_free_name(aside, path).await else { return reason };
+    error!("Failed to put '{}' back, its content is in '{}': {}", path.display(), aside.display(), err.message());
+    let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    ApplyError::NotRestored(format!("file '{}' could not be put back, its content is in '{}'", name(path), name(aside)))
+}
+
+async fn write_text(path: &std::path::Path, text: &str) -> Result<(), ApplyError> {
+    let default_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("config.yml");
+    crate::config_loader::write_config_text_file_without_backup(&path.to_string_lossy(), text, default_name)
+        .await
+        .map(|_| ())
+        .map_err(|err| ApplyError::Failed(err.to_string()))
+}
+
+async fn apply_mutation(mutation: &FileMutation) -> Result<Option<AppliedStep>, ApplyError> {
+    Ok(Some(match mutation {
+        FileMutation::Create { path, text } => {
+            let draft = hidden_sibling(path);
+            write_text(&draft, text).await?;
+            if let Err(err) = move_to_free_name(&draft, path).await {
+                let _ = tokio::fs::remove_file(&draft).await;
+                return Err(err);
             }
-            let path_str = path.to_string_lossy();
-            let default_name = path.file_name().map_or("config.yml", |v| v.to_str().unwrap_or("config.yml"));
-            if let Err(err) =
-                crate::config_loader::write_config_text_file_without_backup(&path_str, text, default_name).await
-            {
-                return (applied, Err(err.to_string()));
-            }
-            applied.push(AppliedStep::Created { path: path.clone() });
+            AppliedStep::Created { path: path.clone() }
         }
-    }
-    for mutation in mutations {
-        if let FileMutation::Save { write_path, text, previous_bytes, previous_mode } = mutation {
+        FileMutation::Save { write_path, text, previous_bytes, previous_mode } => {
+            let current = tokio::fs::read(write_path).await.map_err(|err| access_error(err, write_path))?;
+            if current != *previous_bytes {
+                return Err(changed_elsewhere(write_path));
+            }
             if text.as_bytes() == previous_bytes.as_slice() {
-                continue;
+                return Ok(None);
             }
-            let path_str = write_path.to_string_lossy();
-            let default_name = write_path.file_name().map_or("config.yml", |v| v.to_str().unwrap_or("config.yml"));
-            if let Err(err) =
-                crate::config_loader::write_config_text_file_without_backup(&path_str, text, default_name).await
-            {
-                return (applied, Err(err.to_string()));
-            }
-            applied.push(AppliedStep::Saved {
+            write_text(write_path, text).await?;
+            AppliedStep::Saved {
                 path: write_path.clone(),
                 previous_bytes: previous_bytes.clone(),
                 previous_mode: *previous_mode,
-            });
+            }
         }
-    }
-    for mutation in mutations {
-        if let FileMutation::Rename { from_path, to_path, bytes } = mutation {
-            if let Err(err) = check_still_free(to_path) {
-                return (applied, Err(err));
+        FileMutation::Rename { from_path, to_path, bytes } => {
+            let aside = set_aside(from_path, bytes).await?;
+            if let Err(err) = move_to_free_name(&aside, to_path).await {
+                return Err(put_back(&aside, from_path, err).await);
             }
-            if let Err(err) = tokio::fs::rename(from_path, to_path).await {
-                return (applied, Err(err.to_string()));
-            }
-            applied.push(AppliedStep::Renamed {
-                from_path: from_path.clone(),
-                to_path: to_path.clone(),
-                bytes: bytes.clone(),
-            });
+            AppliedStep::Renamed { from_path: from_path.clone(), to_path: to_path.clone(), bytes: bytes.clone() }
         }
-    }
-    for mutation in mutations {
-        if let FileMutation::Delete { path, previous_bytes, previous_mode } = mutation {
-            if let Err(err) = tokio::fs::remove_file(path).await {
-                return (applied, Err(err.to_string()));
+        FileMutation::Delete { path, previous_bytes, previous_mode } => {
+            let aside = set_aside(path, previous_bytes).await?;
+            if let Err(err) = tokio::fs::remove_file(&aside).await {
+                return Err(put_back(&aside, path, err.into()).await);
             }
-            applied.push(AppliedStep::Deleted {
+            AppliedStep::Deleted {
                 path: path.clone(),
                 previous_bytes: previous_bytes.clone(),
                 previous_mode: *previous_mode,
-            });
+            }
+        }
+    }))
+}
+
+/// New files first and deletions last, so an interruption keeps as much as possible.
+async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<AppliedStep>, Result<(), ApplyError>) {
+    let order = |mutation: &&FileMutation| match mutation {
+        FileMutation::Create { .. } => 0,
+        FileMutation::Save { .. } => 1,
+        FileMutation::Rename { .. } => 2,
+        FileMutation::Delete { .. } => 3,
+    };
+    let mut ordered: Vec<&FileMutation> = mutations.iter().collect();
+    ordered.sort_by_key(order);
+    let mut applied = Vec::new();
+    for mutation in ordered {
+        match apply_mutation(mutation).await {
+            Ok(step) => applied.extend(step),
+            Err(err) => return (applied, Err(err)),
         }
     }
     (applied, Ok(()))
@@ -1290,7 +1399,8 @@ async fn undo_applied_steps(kind: ConfigFileKind, app_state: &AppState, applied:
                 }
             }
             AppliedStep::Renamed { from_path, to_path, bytes } => {
-                if let Err(err) = tokio::fs::rename(&to_path, &from_path).await {
+                if let Err(err) = move_to_free_name(&to_path, &from_path).await {
+                    let err = err.message();
                     error!(
                         "Failed to restore renamed {} file '{}' back to '{}': {err}",
                         kind.label(),
@@ -1307,29 +1417,32 @@ async fn undo_applied_steps(kind: ConfigFileKind, app_state: &AppState, applied:
     undo_ok
 }
 
+/// Whether the files are as they were before, and the text of the answer.
 async fn undo_and_reload(
     kind: ConfigFileKind,
     app_state: &Arc<AppState>,
     applied: Vec<AppliedStep>,
     redaction_texts: &[String],
     single_save_name: Option<&str>,
-) -> String {
+) -> (bool, String) {
     if applied.is_empty() {
-        return match single_save_name {
+        let answer = match single_save_name {
             Some(name) => format!("{} file '{name}' could not be saved; no files were modified", kind.title()),
             None => format!("{} changes failed; no files were modified", kind.title()),
         };
+        return (true, answer);
     }
     if !undo_applied_steps(kind, app_state, applied).await {
-        return match single_save_name {
+        let answer = match single_save_name {
             Some(name) => format!(
                 "{} file '{name}' could not be loaded and the previous file could not be written back",
                 kind.title()
             ),
             None => format!("{} changes failed and rolling back the files failed", kind.title()),
         };
+        return (false, answer);
     }
-    match load_kind(kind, app_state, false).await {
+    let answer = match load_kind(kind, app_state, false).await {
         Err(reload_err) => {
             let message = redact_env_values(&reload_err.to_string(), redaction_texts);
             error!("Failed to reload restored {} files: {message}", kind.label());
@@ -1348,6 +1461,29 @@ async fn undo_and_reload(
             Some(name) => format!("{} file '{name}' could not be loaded, the previous file was restored", kind.title()),
             None => format!("{} changes failed, the previous files were restored", kind.title()),
         },
+    };
+    (true, answer)
+}
+
+async fn apply_error_response(
+    kind: ConfigFileKind,
+    app_state: &Arc<AppState>,
+    err: &ApplyError,
+    applied: Vec<AppliedStep>,
+    redaction_texts: &[String],
+    single_save_name: Option<&str>,
+) -> Response {
+    let message = redact_env_values(err.message(), redaction_texts);
+    error!("Failed to apply {} file changes: {message}", kind.label());
+    let (restored, answer) = undo_and_reload(kind, app_state, applied, redaction_texts, single_save_name).await;
+    match err {
+        ApplyError::ChangedElsewhere(_) if restored => {
+            plain_error(StatusCode::CONFLICT, format!("{answer}: {message}"))
+        }
+        // The other answer would say that nothing changed.
+        ApplyError::NotRestored(_) if restored => plain_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        ApplyError::NotRestored(_) => plain_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{answer}: {message}")),
+        _ => plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer),
     }
 }
 
@@ -1436,10 +1572,7 @@ async fn run_changes(
     }
     let (applied, write_res) = apply_mutations(&prepared.mutations).await;
     if let Err(err) = write_res {
-        let message = redact_env_values(&err, &redaction_texts);
-        error!("Failed to apply {} file changes: {message}", kind.label());
-        let answer = undo_and_reload(kind, app_state, applied, &redaction_texts, single_save_name).await;
-        return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
+        return apply_error_response(kind, app_state, &err, applied, &redaction_texts, single_save_name).await;
     }
     if let Err(err) = load_kind(kind, app_state, true).await {
         let message = redact_env_values(&err.to_string(), &redaction_texts);
@@ -1448,7 +1581,7 @@ async fn run_changes(
             ConfigFileKind::Template => "templates",
         };
         error!("Failed to reload {reloads} after changes: {message}");
-        let answer = undo_and_reload(kind, app_state, applied, &redaction_texts, single_save_name).await;
+        let (_, answer) = undo_and_reload(kind, app_state, applied, &redaction_texts, single_save_name).await;
         return plain_error(StatusCode::INTERNAL_SERVER_ERROR, answer);
     }
     if kind == ConfigFileKind::Template {
@@ -1571,19 +1704,23 @@ pub(crate) fn register_config_files_with_permissions(
     let read = Router::new()
         .route(prefix, get(move |State(state): State<Arc<AppState>>| async move { list_files(kind, &state).await }))
         .layer(permission_layer!(app_state, Permission::ConfigRead));
-    let mut write = Router::new()
-        .route(
-            format!("{prefix}/check").as_str(),
-            post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
-                check_file(kind, &state, &dto.name, &dto.text, dto.hash.as_deref()).await
-            }),
-        )
+    let mut write = Router::new().route(
+        format!("{prefix}/check").as_str(),
+        post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileCheckDto>| async move {
+            check_file(kind, &state, &dto.name, &dto.text, dto.hash.as_deref()).await
+        }),
+    );
+    // The answer holds the text of every file, so it also needs the read permission.
+    let change = Router::new()
         .route(
             format!("{prefix}/changes").as_str(),
             post(move |State(state): State<Arc<AppState>>, Json(dto): Json<ConfigFileChangesDto>| async move {
                 apply_changes(kind, &state, dto).await
             }),
-        );
+        )
+        .layer(permission_layer!(app_state, Permission::ConfigRead))
+        .layer(permission_layer!(app_state, Permission::ConfigWrite))
+        .layer(DefaultBodyLimit::max(MAX_CONFIG_FILE_BODY_BYTES));
     if kind == ConfigFileKind::Mapping {
         write = write.route(format!("{prefix}/test").as_str(), post(super::v1_api_mapping_files::mapping_test_run));
     }
@@ -1600,5 +1737,139 @@ pub(crate) fn register_config_files_with_permissions(
         )
         .layer(permission_layer!(app_state, Permission::ConfigWrite))
         .layer(DefaultBodyLimit::max(MAX_CONFIG_FILE_BODY_BYTES));
-    Router::new().merge(read).merge(write)
+    Router::new().merge(read).merge(change).merge(write)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conflict<T>(result: &Result<T, ApplyError>) -> bool { matches!(result, Err(ApplyError::ChangedElsewhere(_))) }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn an_edit_on_the_server_stops_every_kind_of_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a.yml"), dir.path().join("b.yml"));
+        std::fs::write(&a, "edited").expect("write");
+        std::fs::write(&b, "other").expect("write");
+        let checked = b"checked".to_vec();
+        let free = dir.path().join("free.yml");
+        let changes = [
+            FileMutation::Create { path: b.clone(), text: "new".to_string() },
+            FileMutation::Save {
+                write_path: a.clone(),
+                text: "new".to_string(),
+                previous_bytes: checked.clone(),
+                previous_mode: None,
+            },
+            FileMutation::Save {
+                write_path: a.clone(),
+                text: "checked".to_string(),
+                previous_bytes: checked.clone(),
+                previous_mode: None,
+            },
+            FileMutation::Rename { from_path: a.clone(), to_path: free, bytes: checked.clone() },
+            FileMutation::Rename { from_path: a.clone(), to_path: b.clone(), bytes: b"edited".to_vec() },
+            FileMutation::Delete { path: a.clone(), previous_bytes: checked, previous_mode: None },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            assert!(conflict(&apply_mutation(change).await), "change {index}");
+            assert_eq!(names_in(dir.path()), ["a.yml", "b.yml"], "change {index}");
+            assert_eq!(std::fs::read(&a).expect("read"), b"edited", "change {index}");
+            assert_eq!(std::fs::read(&b).expect("read"), b"other", "change {index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_gone_counts_as_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gone.yml");
+        let save = FileMutation::Save {
+            write_path: path.clone(),
+            text: "new".to_string(),
+            previous_bytes: b"checked".to_vec(),
+            previous_mode: None,
+        };
+        let delete = FileMutation::Delete { path, previous_bytes: b"checked".to_vec(), previous_mode: None };
+        assert!(conflict(&apply_mutation(&save).await));
+        assert!(conflict(&apply_mutation(&delete).await));
+        assert_eq!(names_in(dir.path()), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_can_not_go_back_is_reported_with_its_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (aside, path) = (dir.path().join(".x.tmp"), dir.path().join("a.yml"));
+        std::fs::write(&aside, "a").expect("write");
+        std::fs::write(&path, "new").expect("write");
+        let err = put_back(&aside, &path, changed_elsewhere(&path)).await;
+        assert!(matches!(err, ApplyError::NotRestored(_)));
+        assert!(err.message().contains("a.yml") && err.message().contains(".x.tmp"), "{}", err.message());
+        assert_eq!(names_in(dir.path()), [".x.tmp", "a.yml"]);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_undoes_the_changes_before_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = crate::api::model::create_test_app_state(tuliprox_core::model::Config::default());
+        let (a, b) = (dir.path().join("a.yml"), dir.path().join("b.yml"));
+        std::fs::write(&a, "a").expect("write");
+        std::fs::write(&b, "edited").expect("write");
+        let (applied, result) = apply_mutations(&[
+            FileMutation::Delete { path: b.clone(), previous_bytes: b"b".to_vec(), previous_mode: None },
+            FileMutation::Rename { from_path: a.clone(), to_path: dir.path().join("c.yml"), bytes: b"a".to_vec() },
+            FileMutation::Create { path: dir.path().join("d.yml"), text: "d".to_string() },
+        ])
+        .await;
+        assert!(conflict(&result));
+        assert_eq!(applied.len(), 2);
+        let err = result.expect_err("conflict");
+        let response = apply_error_response(ConfigFileKind::Mapping, &app_state, &err, applied, &[], None).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(names_in(dir.path()), ["a.yml", "b.yml"]);
+        assert_eq!(std::fs::read(&b).expect("read"), b"edited");
+    }
+
+    #[tokio::test]
+    async fn a_reserved_name_is_never_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, taken, free) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("c"));
+        std::fs::write(&from, "a").expect("write");
+        std::fs::write(&taken, "b").expect("write");
+        assert!(conflict(&reserve_and_rename(&from, &taken).await));
+        assert_eq!(std::fs::read(&taken).expect("read"), b"b");
+        assert!(reserve_and_rename(&from, &free).await.is_ok());
+        assert_eq!(names_in(dir.path()), ["b", "c"]);
+        assert_eq!(std::fs::read(&free).expect("read"), b"a");
+    }
+
+    #[test]
+    fn new_names_are_ones_that_the_loader_finds_and_a_backup_can_hold() {
+        assert!(is_well_formed_new_name("sub/a.yml"));
+        for name in ["archive~/a.yml", "archive.swp/a.yml", "archive.SWP/a.yml", ".git/a.yml", "a.txt"] {
+            assert!(!is_well_formed_new_name(name), "{name}");
+        }
+        let longest = "a".repeat(MAX_CONFIG_FILE_BASE_NAME_BYTES - 4);
+        assert!(is_well_formed_new_name(&format!("sub/{longest}.yml")));
+        assert!(!is_well_formed_new_name(&format!("sub/{longest}a.yml")));
+    }
+
+    #[tokio::test]
+    async fn the_longest_new_name_can_be_backed_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(format!("{}.yml", "a".repeat(MAX_CONFIG_FILE_BASE_NAME_BYTES - 4)));
+        std::fs::write(&file, "a").expect("write");
+        let backup =
+            crate::config_loader::backup_config_text_file(&file, &dir.path().join("backup").to_string_lossy()).await;
+        assert!(backup.is_ok(), "{:?}", backup.err());
+    }
 }

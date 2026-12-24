@@ -269,7 +269,7 @@
     "CONFIG_FILES": {
       "NAME": "Files load in the order of their names, compared as text: 10_sports.yml comes before 2_news.yml, so use 02_news.yml. Without an extension .yml is added. A subdirectory has to exist.",
       "ENTRY": "The entry moves with the comments right above it.",
-      "TARGET": "The entry is added at the end of this file. Both files change together or not at all."
+      "TARGET": "The entry is added at the end of this file. If saving one of the two files fails, the server tries to restore both and reports the result."
     },
     "PLAYLIST_UPDATE_POPULATION": "Entries of this input as the provider delivers them. Filters, bouquets and mappings of a target do not change these numbers.",
     "MAPPINGS_TEST": {

@@ -187,9 +187,13 @@ where
 {
     Router::new()
         .route(&concat_path_leading_slash(web_ui_path, MCP_PATH), axum::routing::post(mcp_post))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_MCP_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(app_state), validator_authenticated))
         .layer(Extension(state))
 }
+
+/// The largest REST body that a tool passes on, and some room for the JSON-RPC envelope.
+const MAX_MCP_BODY_BYTES: usize = super::v1_api_config_files::MAX_CONFIG_FILE_BODY_BYTES + 64 * 1024;
 
 async fn mcp_post(
     Extension(state): Extension<Arc<McpState>>,
@@ -3993,5 +3997,22 @@ mod tests {
         .await;
         assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
         assert_eq!(std::fs::read_to_string(template_dir.join("b.yml")).unwrap(), tpl_other);
+
+        for (name, text) in [("list_mapping_files", a_map), ("list_template_files", a_tpl)] {
+            let (_, reply) = post(&router, &call(name, json!({})), &headers).await;
+            assert_eq!(reply["result"]["isError"], false, "{}", tool_text(&reply));
+            let listed: Value = serde_json::from_str(tool_text(&reply)).unwrap();
+            assert_eq!(listed[0]["name"], "a.yml", "{name}");
+            assert_eq!(listed[0]["text"], text, "{name}");
+            assert_eq!(listed[0]["hash"], blake3::hash(text.as_bytes()).to_hex().to_string(), "{name}");
+        }
+
+        let config = app_state.app_config.config.load_full();
+        let write_only = bearer(&token(&config, Permission::ConfigWrite));
+        let change = json!({ "changes": [{ "op": "create", "name": "c.yml", "text": "mappings:\n  mapping: []\n" }] });
+        let (_, reply) =
+            post(&router, &call("change_mapping_files", change), &[("authorization", write_only.as_str())]).await;
+        assert!(tool_text(&reply).starts_with("HTTP 403"), "{}", tool_text(&reply));
+        assert!(!mapping_dir.join("c.yml").exists(), "a change needs the read permission too");
     }
 }

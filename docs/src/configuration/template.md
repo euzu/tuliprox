@@ -121,9 +121,10 @@ target filters, the mappings and the user filters of `api-proxy.yml` - and
 When `template_path` points to a directory, the buttons above the editor create, rename and delete files and move a
 template into another or a new file, with a preview of the merge order. Over the API, `POST /api/v1/config/template-files/changes` (and the
 `change_template_files` MCP tool) creates, saves, renames, and deletes up to 50 files in one hash-checked
-transaction (`dry_run: true` previews the merged list without writing). Moving a template between files in one request
-is allowed; deleting the last remaining file, renaming or deleting a symlink, or dropping a template that is still used
-is refused. Nothing invalid reaches the disk; a valid save or batch change is
+request (`dry_run: true` previews the merged list without writing). It needs `config.read` too, because the answer holds
+the text of every file. Moving a template between files in one request is allowed; deleting the last remaining file,
+renaming or deleting a symlink or a file with a symlink to it, or dropping a template that is still used is
+refused. Nothing invalid reaches the disk; a valid save or batch change is
 written byte for byte (comments stay), backed up and reloaded once, like a hand edit of the file.
 Reading needs the **config read** permission (`config.read`), saving and checking need **config write**
 (`config.write`). See the [REST API cookbook](../rest-api-cookbook.md#configuration) for the endpoint list.

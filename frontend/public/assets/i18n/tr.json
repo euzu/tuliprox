@@ -269,7 +269,7 @@
     "CONFIG_FILES": {
       "NAME": "Dosyalar ad sırasına göre yüklenir, adlar metin olarak karşılaştırılır: 10_sports.yml, 2_news.yml dosyasından önce gelir, bu yüzden 02_news.yml kullanın. Uzantı yoksa .yml eklenir. Alt dizin önceden var olmalıdır.",
       "ENTRY": "Kayıt, hemen üstündeki yorumlarla birlikte taşınır.",
-      "TARGET": "Kayıt bu dosyanın sonuna eklenir. İki dosya birlikte değişir ya da hiçbiri değişmez."
+      "TARGET": "Kayıt bu dosyanın sonuna eklenir. İki dosyadan biri kaydedilemezse sunucu ikisini de geri yüklemeyi dener ve sonucu bildirir."
     },
     "PLAYLIST_UPDATE_POPULATION": "Bu girdinin sağlayıcının teslim ettiği girdileri. Bir hedefin filtreleri, paketleri ve eşlemeleri bu sayıları değiştirmez.",
     "MAPPINGS_TEST": {

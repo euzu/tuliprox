@@ -1907,7 +1907,10 @@ mod tests {
     async fn changes_invalid_names_limits_and_duplicates_are_refused() {
         let other = "mappings:\n  mapping:\n    - id: news\n";
         let setup = setup(&[("a.yml", SPORTS), ("b.yml", other)], EMPTY_SOURCES, false);
-        let too_long = format!("{}.yml", "x".repeat(197));
+        let sub = "s".repeat(60);
+        std::fs::create_dir(setup.file("mappings.d").join(&sub)).expect("create subdir");
+        let too_long = format!("{sub}/{}.yml", "x".repeat(136));
+        let too_long_last_part = format!("{}.yml", "x".repeat(137));
         let invalid_names = [
             "",
             "/a.yml",
@@ -1922,6 +1925,7 @@ mod tests {
             "c.txt",
             "c.YML",
             too_long.as_str(),
+            too_long_last_part.as_str(),
         ];
         for bad in invalid_names {
             let (status, body) = call_changes(
@@ -1932,14 +1936,14 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "bad name '{bad}': {body}");
         }
 
-        let max_len = format!("{}.yml", "x".repeat(196));
-        assert_eq!(max_len.chars().count(), 200);
+        let max_len = format!("{sub}/{}.yml", "x".repeat(135));
+        assert_eq!(max_len.len(), 200);
         let (status, body) = call_changes(
             &setup,
             serde_json::json!({ "changes": [{ "op": "create", "name": max_len, "text": other }], "dry_run": true }),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "200-char name should pass: {body}");
+        assert_eq!(status, StatusCode::OK, "200-byte name should pass: {body}");
 
         for bad_body in [
             serde_json::json!({ "changes": [] }),
@@ -2158,6 +2162,23 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert!(body.contains("symlink"), "body: {body}");
         assert!(setup.file("mappings.d/link.yml").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_with_a_link_to_it_can_not_be_renamed_or_deleted() {
+        let beta = "mappings:\n  mapping:\n    - id: beta\n";
+        let setup = setup(&[("a.yml", SPORTS), ("b.yml", beta)], EMPTY_SOURCES, false);
+        std::os::unix::fs::symlink(setup.file("mappings.d/b.yml"), setup.file("mappings.d/link.yml")).expect("link");
+        for change in [
+            serde_json::json!({ "op": "rename", "name": "b.yml", "to": "c.yml", "hash": hash_of_text(beta) }),
+            serde_json::json!({ "op": "delete", "name": "b.yml", "hash": hash_of_text(beta) }),
+        ] {
+            let (status, body) = call_changes(&setup, serde_json::json!({ "changes": [change] })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert!(body.contains("link.yml"), "body: {body}");
+            assert_eq!(setup.read("mappings.d/b.yml"), beta.as_bytes());
+        }
     }
 
     #[tokio::test]

@@ -261,7 +261,7 @@
     "CONFIG_FILES": {
       "NAME": "Los archivos se cargan por orden de nombre, comparados como texto: 10_sports.yml va antes de 2_news.yml, por eso conviene 02_news.yml. Sin extensión se añade .yml. El subdirectorio debe existir.",
       "ENTRY": "La entrada se mueve con los comentarios que tiene justo encima.",
-      "TARGET": "La entrada se añade al final de este archivo. Los dos archivos cambian juntos o no cambia ninguno."
+      "TARGET": "La entrada se añade al final de este archivo. Si falla el guardado de uno de los dos archivos, el servidor intenta restaurar ambos e informa del resultado."
     },
     "PLAYLIST_UPDATE_POPULATION": "Entradas de esta entrada tal como las entrega el proveedor. Los filtros, paquetes y asignaciones de un destino no cambian estas cifras.",
     "MAPPINGS_TEST": {
