@@ -205,31 +205,6 @@ async fn mapping_removes_catchup_but_keeps_the_channel() {
     assert_eq!(summary.losses, vec![loss("StripMe", "G1", "mapping", "catchup_removed_by_mapping")]);
 }
 
-#[test]
-fn counts_only_items_counted_at_the_input() {
-    let mut tracker = CatchupLossTracker::new();
-    let mut mapped = catchup_item("Mapped", "G1");
-    mapped.header.id = "mapped".intern();
-    if let Some(StreamProperties::Live(live)) = mapped.header.additional_properties.as_mut() {
-        live.catchup = None;
-        live.tv_archive = None;
-        live.tv_archive_duration = None;
-    }
-    assert!(!live_item_has_catchup(&mapped), "no catch-up at the input");
-    let mut counted = catchup_item("Counted", "G1");
-    counted.header.id = "counted".intern();
-    tracker.note_input_item(&counted);
-    tracker.note_input_item(&mapped);
-    // A later stage grants the catch-up.
-    if let Some(StreamProperties::Live(live)) = mapped.header.additional_properties.as_mut() {
-        live.tv_archive = Some(1);
-        live.tv_archive_duration = Some(7);
-    }
-    assert!(live_item_has_catchup(&mapped), "the later stage granted the catch-up");
-    assert!(!tracker.counts(&mapped), "never counted at the input, so losing it is no loss");
-    assert!(tracker.counts(&counted), "counted at the input with catch-up from the start");
-}
-
 #[tokio::test]
 async fn mapping_removes_the_channel() {
     let discard = rhai_mapping("discard", r#"Name = "DropMe""#, "item = 1;");

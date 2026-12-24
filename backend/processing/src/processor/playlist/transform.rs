@@ -226,9 +226,6 @@ pub(crate) struct CatchupLossTracker {
     hidden_uuids: HashSet<UUIDType>,
     /// Favourite rows added during processing. They never entered at the input, so losing one is no loss.
     copies: HashSet<UUIDType>,
-    /// Channels counted at the input. A channel that gains catch-up only later was never
-    /// counted, so losing it is no loss either. One entry per counted channel of the run.
-    counted_uuids: HashSet<UUIDType>,
 }
 
 struct CountedChannel {
@@ -279,21 +276,7 @@ impl CatchupLossTracker {
 
     /// Whether losing this channel now would be a loss: it has catch-up and was counted at the input.
     pub(crate) fn counts(&self, item: &PlaylistItem) -> bool {
-        self.active
-            && live_item_has_catchup(item)
-            && !self.is_hidden_item(item)
-            && !self.is_copy(item)
-            && self.is_counted(item)
-    }
-
-    fn is_counted(&self, item: &PlaylistItem) -> bool {
-        !self.counted_uuids.is_empty() && resolve_item_uuid(item).is_some_and(|uuid| self.counted_uuids.contains(&uuid))
-    }
-
-    fn note_counted(&mut self, item: &PlaylistItem) {
-        if let Some(uuid) = resolve_item_uuid(item) {
-            self.counted_uuids.insert(uuid);
-        }
+        self.active && live_item_has_catchup(item) && !self.is_hidden_item(item) && !self.is_copy(item)
     }
 
     fn is_copy(&self, item: &PlaylistItem) -> bool {
@@ -322,7 +305,6 @@ impl CatchupLossTracker {
         self.active = true;
         self.input += 1;
         self.survivors += 1;
-        self.note_counted(item);
         if self.is_hidden_item(item) {
             self.record_loss_item(item, "hidden", "hidden_override");
         }
@@ -333,7 +315,6 @@ impl CatchupLossTracker {
         self.active = true;
         self.input += 1;
         self.survivors += 1;
-        self.note_counted(item);
         self.record_loss_item(item, "override", "catchup_removed_by_override");
     }
 

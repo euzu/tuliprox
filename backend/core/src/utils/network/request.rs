@@ -204,10 +204,7 @@ pub use self::{
         create_client_with_redirect_for_selection_in, create_client_with_redirect_in, create_tmdb_client,
         get_client_request,
     },
-    destination::{
-        classify_ip, is_public_ip, resolve_public_socket_addrs, resolve_resource_socket_addrs,
-        resource_destination_generation,
-    },
+    destination::{classify_ip, is_public_ip, resolve_public_socket_addrs, resolve_resource_socket_addrs},
     download::{
         classify_resource_destination, download_text_content, download_text_content_as_stream,
         download_text_content_with_headers, download_text_content_with_headers_and_options,

@@ -21,7 +21,7 @@ use crate::{
     utils::{
         canonicalize_output_epg_id, canonicalize_untrusted_epg_id, deobscure_authenticated_bytes, file_exists_async,
         get_epg_processing_options, obscure_authenticated_bytes,
-        request::{classify_resource_destination, resource_destination_generation, ResourceDestination},
+        request::{classify_resource_destination, ResourceDestination},
         EpgIdOutputCase, EpgProcessingOptions, EpgTimeShift,
     },
 };
@@ -992,8 +992,6 @@ async fn xmltv_api(
                 _ => "",
             },
             sampled_extensions: 0,
-            // An expired icon host verdict can restore a dropped icon in the next render.
-            icon_verdicts: resource_destination_generation(),
         };
         list_etag::fingerprint(request, &ctx, &files, &epg_path).await
     } else {

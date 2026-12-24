@@ -138,9 +138,6 @@ pub(crate) struct ListFingerprint<'a> {
     pub proxy: &'a str,
     /// Generation of the sampled container extensions, `0` for a list that does not use them.
     pub sampled_extensions: u64,
-    /// Generation of the icon host verdicts the list was rendered with, `0` for a list that
-    /// does not classify icon hosts.
-    pub icon_verdicts: u64,
 }
 
 fn feed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
@@ -179,7 +176,6 @@ async fn fingerprint_at(
     hasher.update(&[u8::from(ctx.category_id.is_some())]);
     hasher.update(&ctx.category_id.unwrap_or_default().to_be_bytes());
     hasher.update(&ctx.sampled_extensions.to_be_bytes());
-    hasher.update(&ctx.icon_verdicts.to_be_bytes());
     feed_str(&mut hasher, ctx.content_type);
     feed_str(&mut hasher, ctx.output);
     feed_str(&mut hasher, ctx.proxy);
@@ -399,7 +395,6 @@ mod tests {
             output: "",
             proxy: "redirect",
             sampled_extensions: 0,
-            icon_verdicts: 0,
         }
     }
 
@@ -442,12 +437,6 @@ mod tests {
         assert_ne!(first, lowest);
         let sampled = ListFingerprint { sampled_extensions: 1, ..test_fingerprint() };
         assert_ne!(first, fingerprint_at(0, &sampled, &files, &database, later).await.expect("tag"));
-        let icons = ListFingerprint { icon_verdicts: 1, ..test_fingerprint() };
-        assert_ne!(
-            first,
-            fingerprint_at(0, &icons, &files, &database, later).await.expect("tag"),
-            "an expired icon host verdict is part of the tag"
-        );
         let proxied = ListFingerprint { proxy: "reverse", ..test_fingerprint() };
         assert_ne!(
             first,

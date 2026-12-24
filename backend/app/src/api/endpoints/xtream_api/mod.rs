@@ -2402,7 +2402,6 @@ async fn category_list_etag(
         content_type: "",
         output: "",
         sampled_extensions: 0,
-        icon_verdicts: 0,
     };
     list_etag::fingerprint(request, &ctx, &files, &category_file).await
 }
@@ -3029,7 +3028,6 @@ async fn xtream_player_api_inner(
                             } else {
                                 0
                             },
-                            icon_verdicts: 0,
                         };
                         list_etag::fingerprint(request, &ctx, &files, &database).await
                     }
