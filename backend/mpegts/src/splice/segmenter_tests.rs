@@ -113,3 +113,16 @@ fn what_follows_a_jump_before_the_next_keyframe_counts_for_the_segment_it_is_in(
     assert!(!segments[1].discontinuity && segments[2].discontinuity);
     assert!(close_to(segments[2].duration, 2000), "{:?}", segments[2].duration);
 }
+
+#[test]
+fn a_second_jump_keeps_the_time_since_the_first() {
+    let without_keyframe =
+        |start: u64| (0..100).flat_map(move |frame| pes_with_pcr(VIDEO_PID, false, start + frame * FRAME, &[&h264(1)]));
+    let mut stream = seconds(3, 0);
+    stream.extend(without_keyframe(9_000 * FRAME));
+    stream.extend(without_keyframe(20_000 * FRAME));
+    stream.extend(seconds(1, 40_000 * FRAME));
+    let segments = run(&mut segmenter(), &stream);
+    // One second before the jumps and twice 99 frames of 40 ms after them.
+    assert!(close_to(segments[1].duration, 1000 + 2 * 3960), "{:?}", segments[1].duration);
+}

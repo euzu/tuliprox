@@ -260,6 +260,9 @@ where
     output.push(cutter.finish());
 }
 
+/// What the converter makes of the sound.
+const CONVERTED_SOUND: &str = "aac";
+
 /// A permit when the sound has to be converted.
 async fn plan(
     codecs: &TsCodecs,
@@ -272,7 +275,7 @@ async fn plan(
     if sound_fits(&codecs.audio, client) {
         return Ok(None);
     }
-    if sound.max == 0 {
+    if sound.max == 0 || !has(&client.audio, CONVERTED_SOUND) {
         return Err(WebPlayerRefusalDto::UnsupportedAudio);
     }
     sound.gate.acquire(sound.max, Duration::ZERO).await.map(Some).ok_or(WebPlayerRefusalDto::PlacesTaken)
@@ -283,7 +286,7 @@ fn spawn_converter() -> std::io::Result<Child> {
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-probesize", "2M", "-analyzeduration", "2M", "-copyts"])
         .args(["-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0?", "-map", "0:a:0", "-c:v", "copy"])
-        .args(["-c:a", "aac", "-ac", "2", "-b:a", "192k", "-muxdelay", "0", "-muxpreload", "0"])
+        .args(["-c:a", CONVERTED_SOUND, "-ac", "2", "-b:a", "192k", "-muxdelay", "0", "-muxpreload", "0"])
         // The cutter starts segments at a program table in front of a keyframe.
         .args(["-mpegts_flags", "+pat_pmt_at_frames", "-flush_packets", "1", "-f", "mpegts", "pipe:1"])
         .stdin(Stdio::piped())
@@ -396,6 +399,9 @@ mod tests {
             assert!(matches!(permit, Ok(Some(_))));
             assert!(matches!(plan(&audio, &client(), &one).await, Err(WebPlayerRefusalDto::PlacesTaken)));
         }
+        let deaf = WebPlayerClientDto { audio: Vec::new(), ..client() };
+        let refused = plan(&codecs("h264", &["ac3"]), &deaf, &sound(1)).await;
+        assert!(matches!(refused, Err(WebPlayerRefusalDto::UnsupportedAudio)), "it cannot play the converted sound");
     }
 
     #[tokio::test]

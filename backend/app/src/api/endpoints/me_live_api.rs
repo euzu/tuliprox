@@ -292,8 +292,11 @@ async fn scan_in_memory_live_records<V: LiveRecordVisitor>(
     }
     if target.has_output(TargetType::M3u) {
         if let Some(tree) = &storage.m3u {
-            for (_, record) in tree {
-                if visitor.visit(record).is_break() {
+            // The tree is sorted by id; the order of the playlist is the ordinal of the records.
+            let mut order: Vec<(u32, u32)> = tree.iter().map(|(id, record)| (record.source_ordinal, *id)).collect();
+            order.sort_unstable();
+            for (_, id) in &order {
+                if tree.query(id).is_some_and(|record| visitor.visit(record).is_break()) {
                     break;
                 }
             }
@@ -901,8 +904,8 @@ mod tests {
             &cfg,
             "m3u_mem",
             vec![
-                m3u_live_item(1, 1, "Music", "MTV 1", 5, "", None, false),
-                m3u_live_item(2, 2, "Music", "MTV 2", 6, "", None, true),
+                m3u_live_item(8, 1, "Music", "MTV 1", 5, "", None, false),
+                m3u_live_item(3, 2, "Music", "MTV 2", 6, "", None, true),
             ],
         );
 
@@ -927,12 +930,16 @@ mod tests {
         let p: UserLivePageDto<UserLiveChannelDto> = serde_json::from_slice(&b).unwrap();
         assert_eq!(p.items.iter().map(|c| c.virtual_id).collect::<Vec<_>>(), vec![10, 20]);
 
-        // M3U memory-cache target returns cached items
+        // M3U memory-cache target keeps source_ordinal order too (8 before 3)
         let t_mmem = create_jwt_api_user(&env.web_auth, "u_mmem", UserId::api("u_mmem")).unwrap();
         let (s, _, b) = call(&app, Method::GET, "/api/v1/me/live/groups", &t_mmem).await;
         assert_eq!(s, StatusCode::OK);
         let groups: Vec<UserLiveGroupDto> = serde_json::from_slice(&b).unwrap();
         assert_eq!(groups, vec![UserLiveGroupDto { name: "Music".to_string(), channel_count: 2 }]);
+        let (s, _, b) = call(&app, Method::GET, "/api/v1/me/live/channels?group=Music", &t_mmem).await;
+        assert_eq!(s, StatusCode::OK);
+        let p: UserLivePageDto<UserLiveChannelDto> = serde_json::from_slice(&b).unwrap();
+        assert_eq!(p.items.iter().map(|c| c.virtual_id).collect::<Vec<_>>(), vec![8, 3]);
     }
 
     #[tokio::test]
