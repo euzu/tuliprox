@@ -63,7 +63,8 @@ pub fn show_field_explanation(
 ) {
     let mut explanation = None;
     if let Some(hint_key) = hint_key {
-        explanation = t_safe(translate, &format!("EXPLANATION.{hint_key}"));
+        // Some fields pass a full key, for example of a label.
+        explanation = t_safe(translate, &format!("EXPLANATION.{hint_key}")).or_else(|| t_safe(translate, hint_key));
     }
 
     if explanation.is_none() {

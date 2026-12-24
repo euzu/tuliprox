@@ -1313,6 +1313,11 @@
       "ENABLED": "Пересылает прослушивания в ListenBrainz с личным токеном каждого пользователя.",
       "API_URL": "Базовый URL API ListenBrainz."
     },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "Ваш ключ API TheAudioDB. Если ключ задан, там запрашиваются изображения исполнителей, у которых их нет.\n\nОтправляется только имя исполнителя или его идентификатор MusicBrainz.",
+      "FANART_API_KEY": "Ваш ключ API fanart.tv. Если ключ задан, fanart.tv запрашивается, когда у TheAudioDB нет изображения или он не используется.\n\nТам можно найти только исполнителей с идентификатором MusicBrainz.",
+      "CACHE_DAYS": "Через сколько дней снова искать исполнителя, для которого изображение не найдено. Не меньше 1."
+    },
     "LAST_FM_CONFIG": {
       "ENABLED": "Пересылает прослушивания в Last.fm с подключённой учётной записью каждого пользователя. Требует ключ и секрет API ниже.",
       "API_KEY": "Ключ API приложения Last.fm этой установки.",
@@ -3208,6 +3213,10 @@
     "LASTFM_API_KEY": "Ключ API Last.fm",
     "LASTFM_API_KEY_HINT": "Используется ключ API Last.fm из настроек музыкального API (скробблинг Subsonic). Здесь ключ не хранится.",
     "LASTFM_API_SECRET": "Секрет API Last.fm",
+    "ARTIST_IMAGES": "Изображения исполнителей",
+    "THEAUDIODB_API_KEY": "Ключ API TheAudioDB",
+    "FANART_API_KEY": "Ключ API fanart.tv",
+    "ARTIST_IMAGES_CACHE_DAYS": "Дней хранения кэша изображений",
     "LASTFM_USERNAME": "Имя пользователя Last.fm",
     "MUSIC_SCROBBLING": "Скробблинг музыки",
     "CONNECT_LASTFM": "Подключить Last.fm",

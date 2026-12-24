@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Artist images from TheAudioDB and fanart.tv for artists that still have none (`subsonic.artist_images`).
+
 - Artist biographies and similar artists from Last.fm for `getArtistInfo` and `getArtistInfo2` (`metadata_update.lastfm`, uses the scrobbling API key).
 - The Jobs page can select waiting and running jobs and cancel them together after one confirmation.
 - Fixed: a failover group whose representative has no catch-up but a member does now shows catch-up in the Playlist Explorer.

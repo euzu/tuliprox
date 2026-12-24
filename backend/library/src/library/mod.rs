@@ -1,3 +1,4 @@
+mod artist_images;
 mod classifier;
 mod deezer;
 mod lastfm;
@@ -17,6 +18,7 @@ mod thumbnail;
 mod tmdb;
 mod tmdb_client;
 
+pub use artist_images::*;
 pub use classifier::*;
 pub use deezer::*;
 pub use lastfm::*;

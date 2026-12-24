@@ -1321,6 +1321,11 @@
       "ENABLED": "Çalışları her kullanıcının kendi jetonuyla ListenBrainz'e iletir.",
       "API_URL": "ListenBrainz API'sinin temel URL'si."
     },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "TheAudioDB API anahtarınız. Anahtar varsa görseli olmayan sanatçılar için TheAudioDB'ye sorulur.\n\nYalnızca sanatçı adı veya MusicBrainz kimliği gönderilir.",
+      "FANART_API_KEY": "fanart.tv API anahtarınız. Anahtar varsa TheAudioDB'de görsel yoksa veya kullanılmıyorsa fanart.tv'ye sorulur.\n\nOrada yalnızca MusicBrainz kimliği olan sanatçılar bulunabilir.",
+      "CACHE_DAYS": "Görseli bulunamayan bir sanatçının kaç gün sonra yeniden aranacağı. En az 1."
+    },
     "LAST_FM_CONFIG": {
       "ENABLED": "Çalışları her kullanıcının bağlı hesabıyla Last.fm'e iletir. Aşağıdaki API anahtarını ve gizli anahtarı gerektirir.",
       "API_KEY": "Bu kurulumun Last.fm uygulamasının API anahtarı.",
@@ -3216,6 +3221,10 @@
     "LASTFM_API_KEY": "Last.fm API anahtarı",
     "LASTFM_API_KEY_HINT": "Müzik API ayarlarındaki Last.fm API anahtarını kullanır (Subsonic scrobbling). Buraya anahtar kaydedilmez.",
     "LASTFM_API_SECRET": "Last.fm API gizli anahtarı",
+    "ARTIST_IMAGES": "Sanatçı görselleri",
+    "THEAUDIODB_API_KEY": "TheAudioDB API anahtarı",
+    "FANART_API_KEY": "fanart.tv API anahtarı",
+    "ARTIST_IMAGES_CACHE_DAYS": "Görsel önbellek günleri",
     "LASTFM_USERNAME": "Last.fm kullanıcı adı",
     "MUSIC_SCROBBLING": "Müzik scrobbling",
     "CONNECT_LASTFM": "Last.fm'i bağla",

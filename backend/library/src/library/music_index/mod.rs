@@ -65,6 +65,10 @@ pub enum MusicCover {
     /// the metadata storage override covers directory. It wins
     /// over every other artwork source.
     Custom(Arc<str>),
+    /// An artist image file name in the artist images directory
+    /// of the metadata storage, from `TheAudioDB` or fanart.tv.
+    /// It fills what Deezer left open.
+    ArtistImage(Arc<str>),
 }
 
 /// Results of the online lookups that extend an index build.
@@ -72,6 +76,7 @@ pub enum MusicCover {
 pub struct MusicLookups<'a> {
     pub deezer: &'a crate::library::DeezerArtwork,
     pub facts: &'a crate::library::MusicBrainzFacts,
+    pub artist_images: &'a crate::library::ArtistImages,
 }
 
 /// Replay gain values of one track. Gains are decibels, peaks linear.
@@ -374,7 +379,9 @@ impl MusicIndex {
         deezer: &crate::library::DeezerArtwork,
         overrides: &std::collections::BTreeMap<String, crate::library::TrackMetadataOverride>,
     ) -> Self {
-        let lookups = MusicLookups { deezer, facts: &crate::library::MusicBrainzFacts::default() };
+        let empty_images = crate::library::ArtistImages::default();
+        let lookups =
+            MusicLookups { deezer, facts: &crate::library::MusicBrainzFacts::default(), artist_images: &empty_images };
         Self::build_with_lookups(entries, scan_dirs, ignored_articles, lookups, overrides)
     }
 

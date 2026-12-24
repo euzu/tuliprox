@@ -925,6 +925,7 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
         MusicCover::Thumbnail(hash) => storage.get_thumbnail_path(hash),
         MusicCover::Deezer(file_name) => storage.deezer_file_path(file_name),
         MusicCover::MusicBrainz(file_name) => storage.musicbrainz_dir().join(file_name.as_ref()),
+        MusicCover::ArtistImage(file_name) => storage.artist_images_dir().join(file_name.as_ref()),
         MusicCover::Custom(file_name) => storage.override_cover_path(file_name),
     };
     // Folder images come from the index, so they pass the same scan
@@ -936,7 +937,11 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
             let requested = source_path.to_string_lossy().into_owned();
             Some(checked_track_file(&req.state, &requested).await.ok_or_else(SubsonicError::not_found)?)
         }
-        MusicCover::Thumbnail(_) | MusicCover::Deezer(_) | MusicCover::MusicBrainz(_) | MusicCover::Custom(_) => None,
+        MusicCover::Thumbnail(_)
+        | MusicCover::Deezer(_)
+        | MusicCover::MusicBrainz(_)
+        | MusicCover::Custom(_)
+        | MusicCover::ArtistImage(_) => None,
     };
     if let Some(checked) = &checked_file {
         source_path.clone_from(&checked.path);

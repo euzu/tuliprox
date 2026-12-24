@@ -14,6 +14,7 @@ use tuliprox_core::utils::atomic_json_store::write_file_atomic;
 const THUMBNAILS_PATH: &str = "thumbnails";
 const DEEZER_PATH: &str = "deezer";
 const MUSICBRAINZ_PATH: &str = "musicbrainz";
+const ARTIST_IMAGES_PATH: &str = "artist_images";
 const LASTFM_PATH: &str = "lastfm";
 const LIBRARY_PATH: &str = "library";
 const SCAN_FINGERPRINTS_FILE: &str = "scan_fingerprints.json";
@@ -415,6 +416,9 @@ impl MetadataStorage {
 
     /// Directory holding `MusicBrainz` album facts and their covers.
     pub fn musicbrainz_dir(&self) -> PathBuf { self.storage_dir.join(MUSICBRAINZ_PATH) }
+
+    /// Directory holding artist image records and their files.
+    pub fn artist_images_dir(&self) -> PathBuf { self.storage_dir.join(ARTIST_IMAGES_PATH) }
 
     /// Directory holding Last.fm artist info records.
     pub fn lastfm_dir(&self) -> PathBuf { self.storage_dir.join(LASTFM_PATH) }

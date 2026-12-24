@@ -58,6 +58,13 @@ pub(crate) fn update_subsonic_field(config: &mut ConfigDto, mut subsonic_cfg: Su
             *secret = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
     }
+    let images = &mut subsonic_cfg.artist_images;
+    for secret in [&mut images.theaudiodb_api_key, &mut images.fanart_api_key] {
+        if let Some(value) = secret.as_deref() {
+            let trimmed = value.trim().to_string();
+            *secret = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+    }
     config.subsonic = if subsonic_cfg.is_empty() { None } else { Some(subsonic_cfg) };
 }
 

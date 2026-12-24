@@ -1313,6 +1313,11 @@
       "ENABLED": "يرسل مرات التشغيل إلى ListenBrainz برمز كل مستخدم الخاص.",
       "API_URL": "الرابط الأساسي لواجهة ListenBrainz."
     },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "مفتاح API الخاص بك في TheAudioDB. عند وجود مفتاح تُطلب من هناك صور الفنانين الذين ليس لديهم صورة.\n\nيُرسل فقط اسم الفنان أو معرّف MusicBrainz الخاص به.",
+      "FANART_API_KEY": "مفتاح API الخاص بك في fanart.tv. عند وجود مفتاح يُسأل fanart.tv إذا لم تكن لدى TheAudioDB صورة أو لم يكن مستخدمًا.\n\nلا يمكن العثور هناك إلا على الفنانين الذين لديهم معرّف MusicBrainz.",
+      "CACHE_DAYS": "عدد الأيام قبل البحث مجددًا عن فنان لم يُعثر له على صورة. واحد على الأقل."
+    },
     "LAST_FM_CONFIG": {
       "ENABLED": "يرسل مرات التشغيل إلى Last.fm بحساب كل مستخدم المتصل. ويتطلب مفتاح الواجهة والسر أدناه.",
       "API_KEY": "مفتاح واجهة تطبيق Last.fm لهذا التثبيت.",
@@ -3208,6 +3213,10 @@
     "LASTFM_API_KEY": "مفتاح واجهة Last.fm",
     "LASTFM_API_KEY_HINT": "يستخدم مفتاح Last.fm API من إعدادات Music API (Subsonic scrobbling). لا يُحفظ أي مفتاح هنا.",
     "LASTFM_API_SECRET": "سر واجهة Last.fm",
+    "ARTIST_IMAGES": "صور الفنانين",
+    "THEAUDIODB_API_KEY": "مفتاح TheAudioDB API",
+    "FANART_API_KEY": "مفتاح fanart.tv API",
+    "ARTIST_IMAGES_CACHE_DAYS": "أيام تخزين صور الفنانين",
     "LASTFM_USERNAME": "اسم مستخدم Last.fm",
     "MUSIC_SCROBBLING": "تسجيل استماع الموسيقى",
     "CONNECT_LASTFM": "اتصال Last.fm",

@@ -87,9 +87,7 @@ fn test_state_with_storage(
             enabled,
             legacy_plaintext_auth: legacy,
             ignored_articles: "The".to_string(),
-            transcoding: true,
-            max_transcodes: 4,
-            scrobbling: crate::model::ScrobblingConfig::default(),
+            ..SubsonicConfig::default()
         }),
         user_access_control: true,
         storage_dir: storage_dir.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),

@@ -209,6 +209,7 @@ async fn effective_dto(
             None => match state.music_index.load().track(id).and_then(|track| track.cover.as_ref()) {
                 Some(MusicCover::Deezer(_)) => Some("deezer".to_string()),
                 Some(MusicCover::MusicBrainz(_)) => Some("musicbrainz".to_string()),
+                Some(MusicCover::ArtistImage(_)) => Some("artist_images".to_string()),
                 _ => None,
             },
         }

@@ -253,3 +253,7 @@ library:
 #      enabled: false
 #      api_key: "${env:LASTFM_API_KEY}"       # keep secrets in the environment, never inline
 #      api_secret: "${env:LASTFM_API_SECRET}"
+#  artist_images:                              # artist images from TheAudioDB and fanart.tv for artists without one
+#    theaudiodb_api_key: "${env:THEAUDIODB_API_KEY}"
+#    fanart_api_key: "${env:FANART_API_KEY}"
+#    cache_days: 30                            # days a stored miss stays fresh, at least 1

@@ -1321,6 +1321,11 @@
       "ENABLED": "Forwards plays to ListenBrainz with each user's own token.",
       "API_URL": "Base URL of the ListenBrainz API."
     },
+    "ARTIST_IMAGES_CONFIG": {
+      "THEAUDIODB_API_KEY": "Your TheAudioDB API key. With a key, TheAudioDB is asked for images of artists that have none.\n\nOnly the artist name or its MusicBrainz id is sent.",
+      "FANART_API_KEY": "Your fanart.tv API key. With a key, fanart.tv is asked when TheAudioDB has no image or is not used.\n\nOnly artists with a MusicBrainz id can be looked up there.",
+      "CACHE_DAYS": "Days until an artist without a found image is looked up again. At least 1."
+    },
     "LAST_FM_CONFIG": {
       "ENABLED": "Forwards plays to Last.fm with each user's own connected account. Requires the API key and secret below.",
       "API_KEY": "API key of this deployment's Last.fm application.",
@@ -3216,6 +3221,10 @@
     "LASTFM_API_KEY": "Last.fm API key",
     "LASTFM_API_KEY_HINT": "Uses the Last.fm API key from the music API settings (Subsonic scrobbling). No key is stored here.",
     "LASTFM_API_SECRET": "Last.fm API secret",
+    "ARTIST_IMAGES": "Artist images",
+    "THEAUDIODB_API_KEY": "TheAudioDB API key",
+    "FANART_API_KEY": "fanart.tv API key",
+    "ARTIST_IMAGES_CACHE_DAYS": "Artist image cache days",
     "LASTFM_USERNAME": "Last.fm username",
     "MUSIC_SCROBBLING": "Music scrobbling",
     "CONNECT_LASTFM": "Connect Last.fm",

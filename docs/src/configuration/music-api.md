@@ -99,6 +99,7 @@ stays off while the Web UI music API keeps serving the catalog.
 | `max_transcodes`          | Int    | `4`                                    | Maximum concurrent ffmpeg transcodes. Must be at least 1.                                                                       |
 | `scrobbling.listenbrainz` | Block  | `enabled: false`                       | ListenBrainz forwarding. See Scrobbling below.                                                                                  |
 | `scrobbling.lastfm`       | Block  | `enabled: false`                       | Last.fm forwarding. See Scrobbling below.                                                                                       |
+| `artist_images`           | Block  | all fields unset                       | Artist images from TheAudioDB and fanart.tv. See Artist images below.                                                           |
 
 ### 3. User access
 
@@ -153,6 +154,10 @@ subsonic:
       enabled: true
       api_key: "${env:LASTFM_API_KEY}"
       api_secret: "${env:LASTFM_API_SECRET}"
+  artist_images:
+    theaudiodb_api_key: "${env:THEAUDIODB_API_KEY}"
+    fanart_api_key: "${env:FANART_API_KEY}"
+    cache_days: 30
 ```
 
 In `api-proxy.yml`:
@@ -1065,6 +1070,25 @@ Last.fm skips tracks of 30 seconds or shorter, and an invalid-session answer cle
 session instead of retrying. Plays only queue for a service that is enabled and connected for the user. A queued
 job captures the connection it was queued for: replacing the token or session, or disconnecting, before the send
 or a retry drops the job instead of sending it under the new credential.
+
+## Artist images
+
+For artists that still have no image, the server can look one up at TheAudioDB and fanart.tv. Custom covers and
+Deezer images stay in front; a found image only fills an artist without any cover. There is no extra switch: a
+source is used when its key is set, and the stored images are used only while at least one key is set.
+
+| Field                              | Type     | Default   | Meaning                                                                                        |
+| :-------------------------------   | :------- | :-------- | :--------------------------------------------------------------------------------------------- |
+| `artist_images.theaudiodb_api_key` | String   | unset     | Your TheAudioDB API key. Keep it in the environment and reference it with `${env:...}`.        |
+| `artist_images.fanart_api_key`     | String   | unset     | Your fanart.tv API key. Keep it in the environment and reference it with `${env:...}`.         |
+| `artist_images.cache_days`         | Int      | `30`      | Days a miss stays stored before it is asked again. Must be at least 1.                         |
+
+A key that you add later is used for artists without a stored miss, and for the others after `cache_days`.
+
+TheAudioDB is asked first, then fanart.tv, until one image is found. What leaves the server is only the artist
+name, or the artist's MusicBrainz id when the artist has one; fanart.tv is asked by MusicBrainz id only. The
+keys are never logged and never returned by the config API: the Web UI shows a mask instead, and saving the mask
+back keeps the stored value. An `${env:...}` reference stays visible as written.
 
 ## Limitations
 
