@@ -421,8 +421,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_LASTFM)}</h1>
                     { config_field_bool!(lastfm, translate.t(LABEL_ENABLED), enabled) }
-                    { config_field!(lastfm, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, "LASTFM_CONFIG.CACHE_DAYS") }
-                    { config_field!(lastfm, translate.t(LABEL_LANGUAGE), language, "LASTFM_CONFIG.LANGUAGE") }
+                    { config_field!(lastfm, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days) }
+                    { config_field!(lastfm, translate.t(LABEL_LANGUAGE), language) }
                     <div class="tp__metadata-update-config-view__hint">{translate.t(LABEL_LASTFM_API_KEY_HINT)}</div>
                 </Card>
 

@@ -38,21 +38,7 @@ pub async fn classify_virtual_id(
     if !failover_groups_enabled(target) {
         return ResolvedStreamTarget::Item;
     }
-    let target_data = playlists.failover_groups.get_or_load(app_config, playlists, target).await;
-    if let Some(group) = target_data.groups.get(&vid) {
-        return ResolvedStreamTarget::Group(Arc::clone(group));
-    }
-    if let Some(group_vid) = target_data.aliases.get(&vid) {
-        if let Some(group) = target_data.groups.get(group_vid) {
-            return ResolvedStreamTarget::Group(Arc::clone(group));
-        }
-    }
-    if let Some((group_vid, index)) = target_data.members.get(&vid) {
-        if let Some(group) = target_data.groups.get(group_vid) {
-            return ResolvedStreamTarget::Member { group: Arc::clone(group), index: *index };
-        }
-    }
-    ResolvedStreamTarget::Item
+    playlists.failover_groups.get_or_load(app_config, playlists, target).await.classify(vid)
 }
 
 #[must_use]
