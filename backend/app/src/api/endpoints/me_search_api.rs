@@ -7,8 +7,8 @@
 //! addresses, as in the catalog. No provider is contacted.
 
 use super::me_catalog_api::{
-    chosen_groups, error_response, forbidden, scan_catalog_records, title_dto, web_player_allowed, CatalogAccess,
-    CatalogKind, CatalogPictures, CatalogRecord, CatalogRecordRef,
+    chosen_groups, error_response, forbidden, scan_catalog_records, target_skips_cluster, title_dto,
+    web_player_allowed, CatalogAccess, CatalogKind, CatalogPictures, CatalogRecord, CatalogRecordRef,
 };
 use crate::api::{
     auth_middleware::ApiUserContext,
@@ -25,9 +25,7 @@ use axum::{
 use serde::Deserialize;
 use shared::{
     error::TuliproxError,
-    model::{
-        archive_info, CatalogTitleDto, ClusterFlags, MeSearchDto, SearchChannelDto, StreamProperties, XtreamCluster,
-    },
+    model::{archive_info, CatalogTitleDto, MeSearchDto, SearchChannelDto, StreamProperties, XtreamCluster},
 };
 use std::sync::Arc;
 use tuliprox_core::model::ProxyUserCredentials;
@@ -46,7 +44,7 @@ pub struct MeSearchQuery {
 /// user and no target skip of the live cluster.
 fn live_allowed(app_state: &AppState, api_user: &ApiUserContext) -> bool {
     api_user.user.allows_cluster(XtreamCluster::Live)
-        && !app_state.app_config.skipped_playlist_clusters(&api_user.target.name).contains(ClusterFlags::Live)
+        && !target_skips_cluster(app_state, &api_user.target.name, XtreamCluster::Live)
 }
 
 /// Whether one live record may be seen by the caller under the search text:

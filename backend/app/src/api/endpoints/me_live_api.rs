@@ -7,7 +7,7 @@ use crate::{
     api::{
         auth_middleware::ApiUserContext,
         endpoints::{
-            me_catalog_api::chosen_groups,
+            me_catalog_api::{chosen_groups, target_skips_cluster},
             v1_api_playlist::{
                 epg_inspect::query_channels_epg_programmes,
                 items::{drain_records, is_live_record_visible, StoredPlaylistRecord},
@@ -147,11 +147,16 @@ trait LiveRecordVisitor {
 struct LiveView<'a> {
     user: &'a ProxyUserCredentials,
     groups: Option<UserBouquetFilter>,
+    target_skips: bool,
 }
 
 impl<'a> LiveView<'a> {
     async fn new(app_state: &AppState, api_user: &'a ApiUserContext) -> Self {
-        Self { user: &api_user.user, groups: chosen_groups(app_state, api_user, XtreamCluster::Live).await }
+        Self {
+            user: &api_user.user,
+            groups: chosen_groups(app_state, api_user, XtreamCluster::Live).await,
+            target_skips: target_skips_cluster(app_state, &api_user.target.name, XtreamCluster::Live),
+        }
     }
 
     fn shows<R>(&self, record: &R) -> bool
@@ -159,7 +164,8 @@ impl<'a> LiveView<'a> {
         R: StoredPlaylistRecord,
         for<'b> PlaylistItem: From<&'b R>,
     {
-        self.groups.as_ref().is_none_or(|groups| groups.allows(record.group()))
+        !self.target_skips
+            && self.groups.as_ref().is_none_or(|groups| groups.allows(record.group()))
             && is_live_record_visible(record, self.user)
     }
 }
@@ -778,6 +784,42 @@ mod tests {
     }
 
     use axum::http::HeaderMap;
+
+    #[tokio::test]
+    async fn no_channel_shows_when_every_input_skips_live() {
+        let target = make_target("main", 1, vec![xtream_output()], false);
+        let users = vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![user_dto("alice", true, None, None, None)],
+        }];
+        let env = setup_env(vec![Arc::clone(&target)], users);
+        let cfg = env.app_state.app_config.config.load_full();
+        store_xtream_live(&cfg, "main", vec![xtream_live_item(10, 1, "News", "News 1", 1, "", None, false)]);
+        let app = router(&env.app_state);
+        let token = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+
+        for (skip_live, expected) in [(false, 1), (true, 0)] {
+            let input = tuliprox_core::model::ConfigInput {
+                id: 1,
+                name: "in1".intern(),
+                enabled: true,
+                options: Some(tuliprox_core::model::ConfigInputOptions::from(&shared::model::ConfigInputOptionsDto {
+                    skip_live,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            env.app_state.app_config.sources.store(Arc::new(SourcesConfig {
+                inputs: vec![Arc::new(input)],
+                sources: vec![ConfigSource { inputs: vec!["in1".intern()], targets: vec![Arc::clone(&target)] }],
+                ..Default::default()
+            }));
+            let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/groups", &token).await;
+            assert_eq!(status, StatusCode::OK);
+            let groups: Vec<UserLiveGroupDto> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(groups.len(), expected, "skip_live {skip_live}");
+        }
+    }
 
     #[tokio::test]
     async fn xtream_groups_order_filter_counts_and_paging() {

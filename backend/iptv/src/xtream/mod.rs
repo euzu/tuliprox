@@ -27,7 +27,7 @@ use tuliprox_core::{
 use tuliprox_parser::{xtream, xtream::parse_xtream_series_info};
 use tuliprox_repository::{
     count_input_xtream_cluster, get_input_storage_path, get_target_id_mapping, get_target_storage_path,
-    persist_input_vod_info, persists_input_series_info, publish_staged_xtream_clusters,
+    m3u_update_item_properties, persist_input_vod_info, persists_input_series_info, publish_staged_xtream_clusters,
     rewrite_provider_series_info_episode_virtual_id, stage_input_xtream_playlist_cluster_to_disk,
     write_playlist_batch_item_upsert, write_playlist_item_update, PlaylistStorageState, ProviderEpisodeKey,
     StagedXtreamClusterOutcome, VirtualIdRecord, XtreamClusterPublishBatchResult, XtreamClusterQualityPolicy,
@@ -79,6 +79,60 @@ fn parse_provider_series_info(content: &str) -> Result<XtreamSeriesInfo, serde_j
     serde_json::from_str(content)
 }
 
+/// Parses a provider `get_vod_info` answer and keeps it with the input, so the next update knows it.
+async fn learn_vod_info(
+    app_config: &Arc<AppConfig>,
+    input: &ConfigInput,
+    provider_id: u32,
+    content: &str,
+    pli: &XtreamPlaylistItem,
+) -> Option<VideoStreamProperties> {
+    let storage_path = get_input_storage_path(&input.name, &app_config.config.load().storage_dir).await.ok()?;
+    let info = match parse_provider_vod_info(content) {
+        Ok(info) => info,
+        Err(err) => {
+            error!("Failed to persist video info for provider id {provider_id}: {err}");
+            return None;
+        }
+    };
+    let mut video = VideoStreamProperties::from_info(&info, pli);
+    if let Err(err) =
+        persist_input_vod_info(app_config, &storage_path, XtreamCluster::Video, &input.name, provider_id, &video).await
+    {
+        error!("Failed to persist video stream for input {}: {err}", input.name);
+    }
+    if let Some(StreamProperties::Video(current)) = pli.additional_properties.as_ref() {
+        video.fill_genre_from(current);
+    }
+    Some(video)
+}
+
+/// Loads the details of one movie from the provider and stores them in the M3U playlist of the target.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_m3u_vod_info(
+    client: &reqwest::Client,
+    snapshot: &ProxySnapshot,
+    app_config: &Arc<AppConfig>,
+    playlists: &PlaylistStorageState,
+    input: &ConfigInput,
+    target: &ConfigTarget,
+    pli: &XtreamPlaylistItem,
+    info_url: &str,
+) -> Result<(), TuliproxError> {
+    let failed = |err: String| TuliproxError::ApiXtream(err);
+    let resolved_url = input.resolve_url(info_url)?;
+    let source = InputSource::for_request_url_in(input, resolved_url.to_string(), Some(snapshot))?;
+    let content = get_xtream_stream_info_content(app_config, client, &source, false)
+        .await
+        .map_err(|err| failed(sanitize_sensitive_info(&err.to_string()).into_owned()))?;
+    let provider_id = pli.get_provider_id().ok_or_else(|| failed("Movie has no provider id".to_string()))?;
+    let video = learn_vod_info(app_config, input, provider_id, &content, pli)
+        .await
+        .ok_or_else(|| failed(format!("Provider returned no movie details for {provider_id}")))?;
+    let properties = StreamProperties::Video(Box::new(video));
+    m3u_update_item_properties(app_config, playlists, target, pli.virtual_id.get(), properties).await
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn get_xtream_stream_info(
     client: &reqwest::Client,
@@ -120,62 +174,26 @@ pub async fn get_xtream_stream_info(
             match cluster {
                 XtreamCluster::Live => {}
                 XtreamCluster::Video => {
-                    let storage_dir = &app_config.config.load().storage_dir;
-                    if let Ok(storage_path) = get_input_storage_path(&input.name, storage_dir).await {
-                        match parse_provider_vod_info(&content) {
-                            Ok(info) => {
-                                // parse downloaded info into StreamProperties
-                                let mut video_stream_props = VideoStreamProperties::from_info(&info, pli);
+                    if let Some(video) = learn_vod_info(app_config, input, provider_id, &content, pli).await {
+                        let mut vod_pli = pli.clone();
+                        vod_pli.additional_properties = Some(StreamProperties::Video(Box::new(video)));
 
-                                // persist input info
-                                if let Err(err) = persist_input_vod_info(
-                                    app_config,
-                                    &storage_path,
-                                    cluster,
-                                    &input.name,
-                                    provider_id,
-                                    &video_stream_props,
-                                )
-                                .await
-                                {
-                                    error!("Failed to persist video stream for input {}: {err}", input.name);
-                                }
-
-                                // update target playlist
-                                if let Some(StreamProperties::Video(current)) = pli.additional_properties.as_ref() {
-                                    video_stream_props.fill_genre_from(current);
-                                }
-                                let mut vod_pli = pli.clone();
-                                vod_pli.additional_properties =
-                                    Some(StreamProperties::Video(Box::new(video_stream_props)));
-
-                                match write_playlist_item_update(app_config, &target.name, &vod_pli).await {
-                                    Ok(()) => {
-                                        if target.use_memory_cache {
-                                            playlists.update_playlist_items(target, &[&vod_pli]).await;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        error!("Failed to persist video stream: {err}");
-                                    }
-                                }
-
-                                if let Some(value) = xtream_resolve_stream_info(
-                                    app_config,
-                                    playlists,
-                                    user,
-                                    target,
-                                    xtream_output,
-                                    &vod_pli,
-                                )
-                                .await
-                                {
-                                    return value;
+                        match write_playlist_item_update(app_config, &target.name, &vod_pli).await {
+                            Ok(()) => {
+                                if target.use_memory_cache {
+                                    playlists.update_playlist_items(target, &[&vod_pli]).await;
                                 }
                             }
                             Err(err) => {
-                                error!("Failed to persist video info for provider id {}: {err}", pli.provider_id);
+                                error!("Failed to persist video stream: {err}");
                             }
+                        }
+
+                        if let Some(value) =
+                            xtream_resolve_stream_info(app_config, playlists, user, target, xtream_output, &vod_pli)
+                                .await
+                        {
+                            return value;
                         }
                     }
                 }

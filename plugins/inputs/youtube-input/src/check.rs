@@ -45,6 +45,13 @@ pub(crate) fn check_input(request: ActionRequest) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("invidious");
     let ytdlp_path = request.config.get("ytdlp_path").and_then(Value::as_str);
+    // Only whether a cookies file is set is reported; the path is a credential location.
+    let cookies_set = request
+        .config
+        .get("ytdlp_cookies_file")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|path| !path.is_empty());
 
     let mut lines = Vec::new();
     let mut ok = true;
@@ -65,15 +72,18 @@ pub(crate) fn check_input(request: ActionRequest) -> Result<Value, String> {
     }
 
     match resolver {
-        "yt-dlp" => match ytdlp::find_ytdlp(ytdlp_path) {
-            Ok((path, version)) => {
-                lines.push(format!("Resolver: yt-dlp (found: {path} (version {version}))"));
+        "yt-dlp" => {
+            match ytdlp::find_ytdlp(ytdlp_path) {
+                Ok((path, version)) => {
+                    lines.push(format!("Resolver: yt-dlp (found: {path} (version {version}))"));
+                }
+                Err(tried) => {
+                    ok = false;
+                    lines.push(format!("Resolver: yt-dlp (not found (tried {}))", tried.join(", ")));
+                }
             }
-            Err(tried) => {
-                ok = false;
-                lines.push(format!("Resolver: yt-dlp (not found (tried {}))", tried.join(", ")));
-            }
-        },
+            lines.push(if cookies_set { "Cookies file: set".to_string() } else { "Cookies file: not set".to_string() });
+        }
         "invidious" => {
             lines.push("Resolver: Invidious".to_string());
             if instances.is_empty() {
@@ -249,6 +259,53 @@ mod tests {
         assert!(message.contains("Resolver: yt-dlp (found: /app/bin/yt-dlp (version 2024.11.04))"), "{message}");
         // Invidious is never probed and no instances are required
         assert!(mock::http_requests().is_empty());
+    }
+
+    #[test]
+    fn a_set_cookies_file_is_reported_without_its_path_and_without_a_request() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: b"2024.11.04\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+        let (message, ok) = run(json!({
+            "resolver": "yt-dlp",
+            "channels": ["@news"],
+            "ytdlp_cookies_file": "/secret/cookies.txt",
+        }));
+        assert!(ok, "{message}");
+        assert!(message.contains("Cookies file: set"), "{message}");
+        assert!(!message.contains("/secret/cookies.txt"), "the path stays out of the answer: {message}");
+        assert!(mock::http_requests().is_empty());
+        // Only the version probe runs; the cookies file itself is never read or tested.
+        assert_eq!(mock::process_runs().len(), 1);
+        assert_eq!(mock::process_runs()[0].args, vec!["--version"]);
+    }
+
+    #[test]
+    fn a_blank_cookies_file_is_reported_as_not_set() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: b"2024.11.04\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+        let (message, ok) = run(json!({
+            "resolver": "yt-dlp",
+            "channels": ["@news"],
+            "ytdlp_cookies_file": "   ",
+        }));
+        assert!(ok, "{message}");
+        assert!(message.contains("Cookies file: not set"), "{message}");
     }
 
     #[test]

@@ -11,14 +11,17 @@ use crate::{
     i18n::{use_translation, YewI18n},
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
-use gloo_timers::callback::Interval;
-use shared::model::{WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto};
+use gloo_timers::{callback::Interval, future::TimeoutFuture};
+use shared::model::{WatchProgressDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
 use web_sys::Element;
 use yew::{platform::spawn_local, prelude::*};
+
+/// Waits between the tries to read a stored position.
+const LOAD_RETRY_MS: [u32; 3] = [500, 1_500, 4_000];
 
 /// Why nothing plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,15 +147,9 @@ impl ProgressRunner {
             if let Some(target) = target {
                 let runner = Rc::clone(self);
                 spawn_local(async move {
-                    let result = runner.service.get_one(target.kind, target.item_id).await;
-                    let mapped = match result {
-                        Ok(dto) => Ok(dto),
-                        Err(err) if is_forbidden_error(&err) => {
-                            runner.gate.mark_forbidden();
-                            Err(true)
-                        }
-                        Err(_) => Err(false),
-                    };
+                    // The title may just have been left, with its position still on the way.
+                    runner.gate.saves_done().await;
+                    let mapped = runner.load_progress(target).await;
                     let seek = runner.state.borrow_mut().on_progress_loaded(generation, mapped);
                     if let Some(secs) = seek {
                         if let Some(video) = runner.video.borrow().as_ref() {
@@ -163,6 +160,21 @@ impl ProgressRunner {
             }
         }
         generation
+    }
+
+    /// The stored record of `target`. A passing error is tried again, since nothing is saved without an answer.
+    async fn load_progress(&self, target: PlayProgressTarget) -> Result<Option<WatchProgressDto>, bool> {
+        for wait_ms in LOAD_RETRY_MS {
+            match self.service.get_one(target.kind, target.item_id).await {
+                Ok(dto) => return Ok(dto),
+                Err(err) if is_forbidden_error(&err) => {
+                    self.gate.mark_forbidden();
+                    return Err(true);
+                }
+                Err(_) => TimeoutFuture::new(wait_ms).await,
+            }
+        }
+        Err(false)
     }
 
     fn attach_session(self: &Rc<Self>, video: &Element, enabled: bool) -> Option<(u64, Rc<ProgressObserver>)> {
