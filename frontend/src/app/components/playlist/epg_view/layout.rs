@@ -111,6 +111,26 @@ pub(super) struct ScrollState {
     pub client_width: f64,
 }
 
+/// Least scroll that shows the cell in `row` clear of the sticky header and channel column, as
+/// `(scroll_left, scroll_top)`. `span` holds the pixels of a programme from the start of the timeline;
+/// a wide one that shows a quarter of the view stays where it is. A channel cell never moves the time.
+pub(super) fn reveal_cell(s: &ScrollState, g: &Geometry, row: usize, span: Option<(f64, f64)>) -> (f64, f64) {
+    let row_top = row as f64 * g.row_height;
+    let lowest_top = row_top + g.header_height + g.row_height - s.client_height;
+    let top = s.scroll_top.max(lowest_top).min(row_top);
+    let Some((start, end)) = span else { return (s.scroll_left, top) };
+    let view = (s.client_width - g.channels_width).max(0.0);
+    let shown = end.min(s.scroll_left + view) - start.max(s.scroll_left);
+    let left = if shown >= (end - start).min(view / 4.0) {
+        s.scroll_left
+    } else if start < s.scroll_left {
+        start
+    } else {
+        (end - view).min(start)
+    };
+    (left.max(0.0), top)
+}
+
 pub(super) fn compute_viewport(s: &ScrollState, g: &Geometry) -> Viewport {
     let row_height = g.row_height.max(1.0);
     let content_top = (s.scroll_top - g.header_height).max(0.0);
@@ -189,13 +209,15 @@ fn nearest_programme(times: &[(i64, i64)], current: (i64, i64)) -> usize {
 }
 
 /// Where `key` moves the focus in a grid of `rows` rows. `times` gives the `(start, stop)` minutes of
-/// one row; only the rows the key touches are asked for. Out-of-range positions clamp to the nearest cell.
+/// one row; only the rows the key touches are asked for. From
+/// the channel cell the focus enters the row at `from_min`, the first minute in view. Out-of-range positions clamp to the nearest cell.
 pub(super) fn move_focus(
     rows: usize,
     times: impl Fn(usize) -> Vec<(i64, i64)>,
     pos: GridPos,
     key: GridKey,
     rtl: bool,
+    from_min: i64,
 ) -> GridPos {
     if rows == 0 {
         return pos;
@@ -215,7 +237,10 @@ pub(super) fn move_focus(
     };
     match key {
         GridKey::Right => match programme {
-            None if !programmes.is_empty() => GridPos { row, programme: Some(0) },
+            None if !programmes.is_empty() => {
+                let in_view = programmes.iter().position(|programme| programme.1 > from_min);
+                GridPos { row, programme: in_view.or(Some(programmes.len() - 1)) }
+            }
             Some(index) if index + 1 < programmes.len() => GridPos { row, programme: Some(index + 1) },
             _ => here,
         },
@@ -252,9 +277,9 @@ pub(super) fn move_focus(
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, shift_anchor,
-        wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor, MINUTE_QUANTUM,
-        MIN_PIXELS_PER_MIN, ROW_OVERSCAN,
+        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, reveal_cell,
+        shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor,
+        MINUTE_QUANTUM, MIN_PIXELS_PER_MIN, ROW_OVERSCAN,
     };
 
     #[test]
@@ -405,10 +430,37 @@ mod tests {
         assert!(max_programmes(&compute_viewport(&full_hd, &min_zoom), 30) <= 1500);
     }
 
+    #[test]
+    fn a_focused_cell_is_revealed_with_the_least_scroll() {
+        let grid = Geometry {
+            row_height: 50.0,
+            header_height: 40.0,
+            channels_width: 100.0,
+            pixels_per_min: 2.0,
+            total_rows: 100,
+        };
+        // 200 px of rows and 400 px of time in view.
+        let at = |scroll_left, scroll_top| ScrollState {
+            scroll_top,
+            scroll_left,
+            client_height: 240.0,
+            client_width: 500.0,
+        };
+        assert_eq!(reveal_cell(&at(300.0, 100.0), &grid, 3, None), (300.0, 100.0), "in view");
+        assert_eq!(reveal_cell(&at(300.0, 100.0), &grid, 1, None), (300.0, 50.0), "above, behind the header");
+        assert_eq!(reveal_cell(&at(300.0, 100.0), &grid, 6, None), (300.0, 150.0), "below");
+        let left = |scroll_left, span| reveal_cell(&at(scroll_left, 0.0), &grid, 0, Some(span)).0;
+        assert!((left(300.0, (320.0, 380.0)) - 300.0).abs() < 0.01, "in view");
+        assert!((left(300.0, (200.0, 260.0)) - 200.0).abs() < 0.01, "before the view");
+        assert!((left(300.0, (800.0, 860.0)) - 460.0).abs() < 0.01, "after the view, its end is shown");
+        assert!((left(300.0, (0.0, 450.0)) - 300.0).abs() < 0.01, "a running programme shows enough");
+        assert!((left(300.0, (690.0, 2000.0)) - 690.0).abs() < 0.01, "wider than the view, its start is shown");
+    }
+
     fn pos(row: usize, programme: Option<usize>) -> GridPos { GridPos { row, programme } }
 
     fn moved(rows: &[Vec<(i64, i64)>], pos: GridPos, key: GridKey, rtl: bool) -> GridPos {
-        move_focus(rows.len(), |row| rows[row].clone(), pos, key, rtl)
+        move_focus(rows.len(), |row| rows[row].clone(), pos, key, rtl, 0)
     }
 
     #[test]
@@ -423,6 +475,18 @@ mod tests {
         assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::End, false), pos(0, Some(2)));
         assert_eq!(moved(&rows, pos(0, None), GridKey::End, false), pos(0, Some(2)));
         assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Right, false), pos(0, Some(2)));
+    }
+
+    #[test]
+    fn focus_enters_a_row_at_the_first_programme_in_view() {
+        let rows = [vec![(0, 30), (30, 60), (90, 120)]];
+        let enter = |from_min| {
+            move_focus(rows.len(), |row| rows[row].clone(), pos(0, None), GridKey::Right, false, from_min).programme
+        };
+        assert_eq!(enter(0), Some(0));
+        assert_eq!(enter(30), Some(1), "a programme that ends at the edge is out of view");
+        assert_eq!(enter(70), Some(2), "a gap leads to the next programme");
+        assert_eq!(enter(500), Some(2), "after the last programme the last one is taken");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::{
     layout::{
-        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, shift_anchor,
-        wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor,
+        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, reveal_cell,
+        shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor,
         DEFAULT_PIXELS_PER_MIN, FALLBACK_HEADER_HEIGHT_PX, FALLBACK_ROW_HEIGHT_PX, TIME_BLOCK_MINS,
         ZOOM_EQUALITY_TOLERANCE,
     },
@@ -194,13 +194,16 @@ fn recompute_viewport(
     if let Some(channels) = channels_ref.cast::<HtmlElement>() {
         geometry.borrow_mut().channels_width = f64::from(channels.offset_width());
     }
-    let scroll = ScrollState {
-        scroll_top: f64::from(div.scroll_top()),
-        scroll_left: f64::from(div.scroll_left()),
-        client_height: f64::from(div.client_height()),
-        client_width: f64::from(div.client_width()),
-    };
-    set_viewport.set(compute_viewport(&scroll, &geometry.borrow()));
+    set_viewport.set(compute_viewport(&scroll_state(&div), &geometry.borrow()));
+}
+
+fn scroll_state(container: &HtmlElement) -> ScrollState {
+    ScrollState {
+        scroll_top: f64::from(container.scroll_top()),
+        scroll_left: f64::from(container.scroll_left()),
+        client_height: f64::from(container.client_height()),
+        client_width: f64::from(container.client_width()),
+    }
 }
 
 /// `(channel key, programme index)` a cell click or activation reports.
@@ -222,7 +225,6 @@ struct FocusContext {
     pending_end_total: Rc<RefCell<Option<usize>>>,
     rtl: Rc<RefCell<bool>>,
     container: NodeRef,
-    channels: NodeRef,
     geometry: Rc<RefCell<Geometry>>,
 }
 
@@ -245,9 +247,9 @@ fn holds_focus(container_ref: &NodeRef) -> bool {
 }
 
 /// Gives `next` the roving tabindex and the DOM focus. Runs without a render, so
-/// arrow moves redraw no row. A click keeps the scroll position. Returns false when
-/// the cell is not drawn.
-fn apply_roving(container_ref: &NodeRef, next: GridPos, keep_scroll: bool) -> bool {
+/// arrow moves redraw no row. The browser must not scroll: it would put the cell under
+/// the sticky header. Returns false when the cell is not drawn.
+fn apply_roving(container_ref: &NodeRef, next: GridPos) -> bool {
     let Some(element) = cell_element(container_ref, next) else { return false };
     if let Some(root) = container_ref.cast::<Element>() {
         if let Ok(held) = root.query_selector_all("[data-epg-row][tabindex='0']") {
@@ -260,29 +262,21 @@ fn apply_roving(container_ref: &NodeRef, next: GridPos, keep_scroll: bool) -> bo
     }
     element.set_tab_index(0);
     let options = FocusOptions::new();
-    options.set_prevent_scroll(keep_scroll);
+    options.set_prevent_scroll(true);
     let _ = element.focus_with_options(&options);
     true
 }
 
-/// Scrolls the container so `pos` falls into the drawn window.
-fn scroll_container_to_pos(
-    container: &HtmlElement,
-    channels_width: f64,
-    geometry: &Geometry,
-    model: &EpgGridModel,
-    visible: &[usize],
-    pos: GridPos,
-) {
-    let top = geometry.header_height + pos.row as f64 * geometry.row_height;
+/// Scrolls the container as little as needed to show the cell at `pos`.
+fn scroll_to_cell(container_ref: &NodeRef, geometry: &Geometry, model: &EpgGridModel, visible: &[usize], pos: GridPos) {
+    let Some(container) = container_ref.cast::<HtmlElement>() else { return };
+    let channel = visible.get(pos.row).and_then(|&idx| model.channels.get(idx));
+    let programme = channel.zip(pos.programme).and_then(|(channel, index)| channel.programmes.get(index));
+    let to_px = |minutes| min_to_px(minutes, geometry.pixels_per_min) as f64;
+    let span = programme.map(|programme| (to_px(programme.left_min), to_px(programme.right_min)));
+    let (left, top) = reveal_cell(&scroll_state(&container), geometry, pos.row, span);
+    container.set_scroll_left(left.round() as i32);
     container.set_scroll_top(top.round() as i32);
-    if let Some(programme) = pos.programme {
-        let channel = visible.get(pos.row).and_then(|&idx| model.channels.get(idx));
-        if let Some(programme) = channel.and_then(|channel| channel.programmes.get(programme)) {
-            let left = min_to_px(programme.left_min, geometry.pixels_per_min);
-            container.set_scroll_left((channels_width as i64 + left).max(0) as i32);
-        }
-    }
 }
 
 /// The stored cell clamped to the loaded rows: the active channel first, then row 0.
@@ -335,7 +329,7 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
     if activate {
         event.prevent_default();
         *ctx.focus.borrow_mut() = Some(current);
-        apply_roving(&ctx.container, current, true);
+        apply_roving(&ctx.container, current);
         let channel_key = model.0.channels[visible[current.row]].key;
         ctx.on_focus.borrow().emit((channel_key, current.programme));
         return;
@@ -347,7 +341,10 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
         let programmes = &model.0.channels[visible[row]].programmes;
         programmes.iter().map(|programme| (programme.left_min, programme.right_min)).collect()
     };
-    let next = move_focus(visible.len(), times, current, key, *ctx.rtl.borrow());
+    let from_min = ctx.container.cast::<HtmlElement>().map_or(0, |container| {
+        (f64::from(container.scroll_left()) / ctx.geometry.borrow().pixels_per_min).floor() as i64
+    });
+    let next = move_focus(visible.len(), times, current, key, *ctx.rtl.borrow(), from_min);
     if next == current {
         // Past the last loaded row: ask for the next page and land on it when it arrives.
         if key == GridKey::Down && current.row + 1 == visible.len() {
@@ -362,14 +359,10 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
         return;
     }
     *ctx.focus.borrow_mut() = Some(next);
-    if !apply_roving(&ctx.container, next, false) {
+    let geometry = *ctx.geometry.borrow();
+    scroll_to_cell(&ctx.container, &geometry, &model.0, &visible, next);
+    if !apply_roving(&ctx.container, next) {
         *ctx.pending.borrow_mut() = Some(next);
-        if let Some(container) = ctx.container.cast::<HtmlElement>() {
-            let geometry = *ctx.geometry.borrow();
-            let channels_width =
-                ctx.channels.cast::<HtmlElement>().map_or(geometry.channels_width, |c| f64::from(c.offset_width()));
-            scroll_container_to_pos(&container, channels_width, &geometry, &model.0, &visible, next);
-        }
         (ctx.recompute.borrow())();
     }
 }
@@ -481,7 +474,6 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         pending_end_total: Rc::clone(&pending_end_total),
         rtl: Rc::clone(&latest_rtl),
         container: container_ref.clone(),
-        channels: channels_ref.clone(),
         geometry: Rc::clone(&geometry),
     };
     let on_grid_keydown = {
@@ -502,7 +494,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
             let next = GridPos { row, programme };
             *focus_ref.borrow_mut() = Some(next);
             *pending_ref.borrow_mut() = None;
-            apply_roving(&container_ref, next, true);
+            apply_roving(&container_ref, next);
         })
     };
 
@@ -682,23 +674,13 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                         }
                     } else {
                         let clamped = clamp_grid_pos(&model_ref.0, &visible_render, Some(target), None);
-                        if apply_roving(&container_ref, clamped, false) {
+                        if apply_roving(&container_ref, clamped) {
                             *focus_cell_ref.borrow_mut() = Some(clamped);
                             *pending_focus_ref.borrow_mut() = None;
                             *pending_end_ref.borrow_mut() = None;
-                        } else if let Some(container) = container_ref.cast::<HtmlElement>() {
-                            let geo = *geometry_ref.borrow();
-                            let channels_width = channels_ref
-                                .cast::<HtmlElement>()
-                                .map_or(geo.channels_width, |c| f64::from(c.offset_width()));
-                            scroll_container_to_pos(
-                                &container,
-                                channels_width,
-                                &geo,
-                                &model_ref.0,
-                                &visible_render,
-                                clamped,
-                            );
+                        } else {
+                            let geometry = *geometry_ref.borrow();
+                            scroll_to_cell(&container_ref, &geometry, &model_ref.0, &visible_render, clamped);
                             recompute();
                         }
                     }
