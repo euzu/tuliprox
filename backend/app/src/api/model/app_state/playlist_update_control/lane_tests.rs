@@ -244,6 +244,7 @@ fn with_guide(input: &ConfigInput, provider: &SlowProvider) -> Arc<ConfigInput> 
     input.epg = Some(tuliprox_core::model::EpgConfig {
         sources: vec![tuliprox_core::model::EpgSource {
             name: Some(format!("guide-{}", input.name).intern()),
+            account_input: None,
             source_type: tuliprox_core::model::EpgSourceType::Xmltv,
             url: provider.url(&format!("/{}.xml", input.name)),
             priority: 0,

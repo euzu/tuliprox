@@ -299,7 +299,8 @@ impl Config {
         cache.directory = normalized.clean().to_string_lossy().to_string();
     }
 
-    fn prepare_directories(&mut self, home_path: &str) {
+    /// Resolves the directories of the config against the storage directory and the home path.
+    pub fn prepare_directories(&mut self, home_path: &str) {
         let raw_storage_dir = self.storage_dir.trim().to_string();
         let storage_dir = resolve_storage_directory(&raw_storage_dir, home_path);
         self.storage_dir = utils::resolve_directory_path(&storage_dir);

@@ -3,8 +3,8 @@ use crate::{
         components::{
             add_link, auto_unlink_target_outputs, block_plugin_id, block_warning_key,
             bouquet_editor::TargetBouquetView,
-            can_connect, epg_source_name, plugin_block_label, plugin_issue_text, plugin_ref_issue, remove_link,
-            rename_link,
+            can_connect, epg_accounts, epg_source_name, epg_sources_without_account, move_epg_sources,
+            plugin_block_label, plugin_issue_text, plugin_ref_issue, remove_link, rename_epg_account, rename_link,
             source_editor::layout::{layout, plugin_tile_origin},
             sync_epg_connections, target_is_music_only, target_media_kind, use_plugin_ui, AutoUnlinkedOutput, Block,
             BlockId, BlockInstance, BlockSpec, BlockType, BlockView, Connection, EditMode, InputRow, PageHeader,
@@ -364,6 +364,9 @@ fn duplicate_selection_in_graph(editor_state: &mut EditorState) -> (bool, Vec<Au
         for (old_name, new_name) in &epg_source_rename {
             rename_link(block, old_name, new_name);
         }
+        for (old_name, new_name) in &input_rename {
+            rename_epg_account(block, old_name.trim(), new_name);
+        }
     }
 
     // Duplicate connections fully contained in the selection.
@@ -519,6 +522,17 @@ fn apply_block_instance(
             }
         }
     }
+    if let BlockInstance::Input(input) = &instance {
+        let old_name = state.get_block(block_id).and_then(|block| match &block.instance {
+            BlockInstance::Input(old) => Some(old.name.trim().to_string()),
+            _ => None,
+        });
+        if let Some(old_name) = old_name.filter(|name| !name.is_empty() && name != input.name.trim()) {
+            for block in &mut state.blocks {
+                rename_epg_account(block, &old_name, input.name.trim());
+            }
+        }
+    }
     if let Some(block) = state.get_block_mut(block_id) {
         block.instance = match instance {
             BlockInstance::Input(input_cfg) => {
@@ -536,6 +550,8 @@ fn apply_block_instance(
     let affected = targets_fed_by(state, block_id);
     auto_unlink_targets(state, &affected)
 }
+
+const EPG_ACCOUNT_IN_USE: &str = "MESSAGES.EPG_SOURCE_INPUT_IN_USE";
 
 fn target_type_label_key(target_type: shared::model::TargetType) -> &'static str {
     match target_type {
@@ -1228,8 +1244,9 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                             }
                         }
 
-                        for source in app_config.iter().flat_map(|cfg| cfg.sources.epg_sources.iter().flatten()) {
-                            let instance = BlockInstance::EpgSource(Rc::new(source.clone()));
+                        let named = app_config.as_ref().and_then(|cfg| cfg.sources.epg_sources.clone());
+                        for source in move_epg_sources(&mut gen_blocks, named) {
+                            let instance = BlockInstance::EpgSource(Rc::new(source));
                             gen_blocks.push(create_block(current_id, BlockType::EpgSource, instance));
                             current_id += 1;
                         }
@@ -1331,6 +1348,11 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
             let mut editor_state = editor_state_ref.borrow_mut();
             let ids: Vec<BlockId> = editor_state.selection.selected_blocks.iter().copied().collect();
             if ids.is_empty() {
+                return;
+            }
+            let blocked = epg_sources_without_account(&editor_state.blocks, &ids);
+            if !blocked.is_empty() {
+                services.toastr.error(format!("{} {}", translate.t(EPG_ACCOUNT_IN_USE), blocked.join(", ")));
                 return;
             }
             // Every selected block goes first; only surviving
@@ -2315,6 +2337,11 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
             if !can_write_sources {
                 return;
             }
+            let blocked = epg_sources_without_account(&editor_state_ref.borrow().blocks, &[block_id]);
+            if !blocked.is_empty() {
+                services.toastr.error(format!("{} {}", translate.t(EPG_ACCOUNT_IN_USE), blocked.join(", ")));
+                return;
+            }
             let mut editor_state = editor_state_ref.borrow_mut();
             let (changed, unlinked) = remove_block_from_graph(&mut editor_state, block_id);
             editor_state.selection.with_cleared_blocks(block_id);
@@ -2417,32 +2444,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         })
     };
 
-    let add_epg_source = {
-        let editor_state_ref = editor_state_ref.clone();
-        let edit_mode = edit_mode.clone();
-        let force_update = force_update.clone();
-        let emit_sources_change = emit_sources_change.clone();
-        Callback::from(move |source: NamedEpgSourceDto| {
-            if !can_write_sources {
-                return;
-            }
-            let mut editor_state = editor_state_ref.borrow_mut();
-            // In the column of the edited input, below every other block, so it covers none.
-            let bottom = editor_state.blocks.iter().map(|block| block.position.1).fold(0.0, f32::max);
-            let column = match &*edit_mode {
-                EditMode::Active(block) => block.position.0,
-                EditMode::Inactive => 0.0,
-            };
-            let position = (column, bottom + BLOCK_HEIGHT + CLONE_OFFSET);
-            let id = editor_state.next_id;
-            editor_state.next_id += 1;
-            let instance = BlockInstance::EpgSource(Rc::new(source));
-            editor_state.blocks.push(Block { id, block_type: BlockType::EpgSource, position, instance });
-            drop(editor_state);
-            force_update.set(*force_update + 1);
-            emit_sources_change.emit(());
-        })
-    };
+    let epg_accounts = Rc::new(epg_accounts(&editor_state_ref.borrow().blocks));
     let other_epg_sources = {
         let edited_id = match &*edit_mode {
             EditMode::Active(block) => Some(block.id),
@@ -2455,7 +2457,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
 
     let editor_context = SourceEditorContext {
         other_epg_sources,
-        add_epg_source,
+        epg_accounts,
         on_form_change: form_changed,
         open_target_bouquet,
         bouquet_revision: *bouquet_revision,
@@ -3369,6 +3371,34 @@ mod tests {
         sync_epg_connections(&state.blocks, &mut state.connections);
         state.next_id = 4;
         state
+    }
+
+    #[test]
+    fn an_auto_source_follows_its_input_and_blocks_its_deletion() {
+        let auto = |input: &str| NamedEpgSourceDto {
+            name: "guide".into(),
+            url: "auto".into(),
+            input: Some(input.into()),
+            ..Default::default()
+        };
+        let accounts = |state: &EditorState| -> Vec<Option<String>> {
+            let saved = editor_state_to_sources_config(&SourcesConfigDto::default(), state).epg_sources;
+            saved.unwrap().into_iter().map(|source| source.input).collect()
+        };
+        let mut state = epg_scene();
+        apply_block_instance(&mut state, 1, BlockInstance::EpgSource(Rc::new(auto("one"))));
+        assert_eq!(epg_sources_without_account(&state.blocks, &[2, 3]), ["guide"]);
+        assert_eq!(epg_sources_without_account(&state.blocks, &[3]), Vec::<String>::new());
+        assert_eq!(epg_sources_without_account(&state.blocks, &[1, 2]), Vec::<String>::new());
+
+        let mut renamed = ConfigInputDto::new_with_type(InputType::Xtream);
+        renamed.name = "main".into();
+        apply_block_instance(&mut state, 2, BlockInstance::Input(Rc::new(renamed)));
+        assert_eq!(accounts(&state), [Some("main".to_string())]);
+
+        state.selection.selected_blocks = HashSet::from([1, 2]);
+        assert!(duplicate_selection_in_graph(&mut state).0);
+        assert_eq!(accounts(&state), [Some("main".to_string()), Some("main_copy".to_string())]);
     }
 
     /// The linked names per input as they are saved.

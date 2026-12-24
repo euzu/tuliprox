@@ -493,15 +493,14 @@
       "STRIP": "Términos a ignorar durante la coincidencia inteligente de EPG (p. ej. '4K', 'HD', 'HEVC')."
     },
     "EPG_SOURCE": {
-      "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada, 0 descarga en cada actualización, excepto que se reutiliza una descarga de la misma fuente terminada en los últimos dos minutos.",
       "LOGO_OVERRIDE": "Reemplaza los logotipos de la lista de reproducción/proveedor con iconos de esta fuente EPG XMLTV.",
       "PRIORITY": "Determina qué fuente EPG se prefiere si varias fuentes proporcionan datos para el mismo canal.",
-      "SOURCE": "Una fuente EPG con nombre del lienzo, o una URL propia solo para esta entrada. La prioridad y el reemplazo de logos se quedan en la entrada.",
-      "URL": "La URL del archivo EPG XMLTV."
+      "SOURCE": "La fuente EPG que usa esta entrada. Las fuentes son bloques del lienzo. La prioridad y el reemplazo de logotipos pertenecen a este enlace."
     },
     "NAMED_EPG_SOURCE": {
       "NAME": "Nombre único de esta fuente EPG. Las entradas hacen referencia a él y el estado EPG lo muestra.",
       "TYPE": "XMLTV para una guía con canales y programas, ICS para un calendario que se convierte en un canal.",
+      "INPUT": "La entrada cuya cuenta entrega la guía (`auto`). La dirección sigue su URL, usuario y contraseña. Elija URL propia para cualquier otra guía.",
       "URL": "URL o ruta local de la guía. Todas las entradas conectadas comparten una sola descarga, salvo que las entradas usen rutas de proxy o encabezados diferentes, lo que puede causar descargas separadas.",
       "CACHE_DURATION": "Cuánto tiempo se reutiliza la guía descargada, por ejemplo 12h o 2d. Vacío usa la duración de caché de la entrada que la lee.",
       "CHANNEL_ID": "ID del canal que se crea a partir del calendario. Los canales de la lista hacen referencia a él con su ID EPG.",
@@ -558,7 +557,7 @@
       "RADIO_STATION_FORMAT": "Formato de audio codificado del flujo.",
       "RADIO_STATION_BITRATE": "Bitrate del codificador en kbit/s, entre 64 y 320.",
       "RADIO_STATION_IDLE": "Qué hace la estación cuando nadie escucha.",
-      "EPG_SOURCES": "Fuentes EPG (guía electrónica de programación) asociadas a esta entrada.\n Puede usar `auto` para crear la URL de EPG basada en la configuración de su entrada,\no puede escribir la URL de EPG completa.",
+      "EPG_SOURCES": "Fuentes EPG que usa esta entrada, con prioridad y reemplazo de logotipos. Las guías se definen como bloques EPG en el lienzo.",
       "FETCH_METHOD": "Método HTTP utilizado para obtener la entrada (p. ej., GET, POST).",
       "HEADERS": "Cabeceras HTTP personalizadas enviadas al obtener la lista de reproducción de entrada.",
       "INPUT_TYPE": "Define el protocolo de streaming o el formato de origen (p. ej. xtream, m3u).",
@@ -1628,7 +1627,7 @@
     "EPG_SOURCE_URL": "URL de fuente EPG",
     "EPG_SOURCE": "Fuente EPG",
     "EPG_SOURCE_OWN_URL": "URL propia",
-    "EPG_SOURCE_SHARE": "Usar para varias entradas",
+    "EPG_SOURCE_INPUT": "Dirección de la entrada",
     "EPG_CHANNEL_TITLE": "Título del canal",
     "EPG_MATCH_NAMES": "Más nombres",
     "EPG_TIMESHIFT": "Desplazamiento de tiempo EPG",
@@ -4046,10 +4045,13 @@
     "TV_CHANNEL_RESTARTED": "Reinicio del canal de TV solicitado",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "Canal de TV guardado, pero no se pudo recargar la configuración actualizada. Reintenta para cargar la revisión más reciente antes de editar de nuevo.",
     "RADIO_STATION_REQUIRED": "Añade al menos una estación de radio antes de aplicar.",
+    "INPUT_NAME_REQUIRED": "Introduce un nombre para la entrada.",
     "EPG_SOURCE_NAME_REQUIRED": "Introduce un nombre para la fuente EPG.",
     "EPG_SOURCE_NAME_TAKEN": "Otra fuente EPG ya usa este nombre.",
     "EPG_SOURCE_URL_REQUIRED": "Introduce la URL de la fuente EPG.",
-    "EPG_SOURCE_AUTO_REFUSED": "`auto` pertenece a una sola entrada. Configúralo en la lista EPG de esa entrada.",
+    "EPG_SOURCE_INPUT_REQUIRED": "Elija la entrada cuya cuenta entrega la guía.",
+    "EPG_SOURCE_INPUT_IN_USE": "Estas fuentes EPG toman su dirección de esta entrada. Cámbielas o elimínelas primero:",
+    "EPG_SOURCE_NONE_DEFINED": "Todavía no hay ninguna fuente EPG. Añada primero un bloque EPG al lienzo.",
     "EPG_SOURCE_CHANNEL_ID_REQUIRED": "Una fuente de calendario necesita un ID de canal."
   },
   "SETUP": {

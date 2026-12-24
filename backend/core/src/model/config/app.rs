@@ -1016,6 +1016,7 @@ mod tests {
         let schedules = vec![schedule(Some(vec!["sport".to_string(), "news".to_string()])), schedule(None)];
         let named_source = |name: &str| crate::model::EpgSource {
             name: Some(name.intern()),
+            account_input: None,
             source_type: crate::model::EpgSourceType::Xmltv,
             url: "https://example.invalid/guide.xml".to_string(),
             priority: 0,

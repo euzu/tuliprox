@@ -2,7 +2,7 @@ use super::{ConfigInputAliasDto, ConfigInputDto, InputType, StagedInputType};
 use crate::{
     check_input_connections, check_input_credentials,
     error::TuliproxError,
-    model::{is_valid_plugin_id, NamedEpgSourceDto, PatternTemplate, Prepare},
+    model::{is_valid_plugin_id, EpgSourceDto, NamedEpgSourceDto, PatternTemplate, Prepare},
     utils::{
         get_credentials_from_url_str, get_trimmed_string, is_non_blank_optional_string, parse_duration_seconds,
         parse_provider_scheme_url_parts, sanitize_sensitive_info, trim_last_slash, Internable, BATCH_SCHEME_PREFIX,
@@ -451,8 +451,8 @@ impl ConfigInputDto {
         }
     }
 
-    // Neue ausgelagerte Methode für die URL-Generierung
-    pub(super) fn generate_auto_epg_url(&self) -> Result<String, String> {
+    /// The guide address of the first account of this input.
+    pub fn generate_auto_epg_url(&self) -> Result<String, String> {
         let get_creds = || {
             if self.username.is_some() && self.password.is_some() {
                 return (self.username.clone(), self.password.clone(), Some(self.url.clone()));
@@ -519,7 +519,22 @@ impl ConfigInputDto {
                 return Ok(());
             }
 
-            epg.prepare(named_sources, || self.generate_auto_epg_url(), include_computed)?;
+            let auto_url = |source: &EpgSourceDto| match source.t_input.as_deref() {
+                None => self.generate_auto_epg_url(),
+                Some(account) => named_sources
+                    .iter()
+                    .find(|named| Some(named.name.trim()) == source.t_name.as_deref())
+                    .and_then(|named| named.t_url.clone())
+                    .ok_or_else(|| format!("The EPG address of input '{account}' is not known")),
+            };
+            epg.prepare(named_sources, auto_url, include_computed)?;
+            // The own guide address belongs to this account, like a linked one belongs to its input.
+            let resolved = epg.t_declared.iter().filter(|declared| declared.is_valid());
+            for (declared, source) in resolved.zip(&mut epg.t_sources) {
+                if declared.is_auto() && source.t_input.is_none() {
+                    source.t_input = Some(self.name.to_string());
+                }
+            }
             epg.t_sources = {
                 let mut seen_sources = HashSet::new();
                 epg.t_sources

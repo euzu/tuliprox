@@ -13,17 +13,42 @@
   display: flex;
   flex-flow: row;
   align-items: center;
-  padding: var(--padding-default) var(--padding-large);
+  gap: var(--gap-default);
+  box-sizing: border-box;
+  max-width: min(36rem, calc(100vw - 2rem));
+  padding-block: var(--padding-default);
+  padding-inline: var(--padding-small) var(--padding-default);
+  border: 1px solid var(--toastr-border-color);
   border-radius: var(--border-radius);
+  background-color: var(--toastr-background-color);
+  color: var(--text-color);
   font-size: var(--font-size-md);
   box-shadow: var(--toastr-shadow);
   animation: fadeIn 0.3s ease-out;
   position: relative;
   overflow: hidden;
 
+  // The kind of message shows as a line at the side, the rest stays neutral.
+  &::before {
+    content: "";
+    flex: 0 0 auto;
+    align-self: stretch;
+    width: var(--toastr-marker-width);
+    border-radius: calc(var(--toastr-marker-width) / 2);
+    background-color: var(--toast-color);
+    pointer-events: none;
+  }
+
   &__message {
     display: flex;
+    flex: 1 1 auto;
     flex-flow: column;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .tp__icon-button {
+    fill: var(--menu-icon-color);
   }
 
   .svg-icon {
@@ -36,11 +61,10 @@
     position: absolute;
     left: 0;
     bottom: 0;
-    height: 3px;
+    height: 2px;
     width: 100%;
     transform-origin: left center;
-    background-color: currentColor;
-    opacity: 0.45;
+    background-color: var(--toastr-progress-color);
     animation-name: tp-toast-progress;
     animation-timing-function: linear;
     animation-fill-mode: forwards;
@@ -62,39 +86,19 @@
 }
 
 .tp__toast.success {
-  background-color: var(--toastr-success-background-color);
-  color: var(--toastr-success-color);
-
-  .tp__icon-button {
-    fill: var(--toastr-success-color);
-  }
+  --toast-color: var(--toastr-success-color);
 }
 
 .tp__toast.error {
-  background-color: var(--toastr-error-background-color);
-  color: var(--toastr-error-color);
-
-  .tp__icon-button {
-    fill: var(--toastr-error-color);
-  }
+  --toast-color: var(--toastr-error-color);
 }
 
 .tp__toast.info {
-  background-color: var(--toastr-info-background-color);
-  color: var(--toastr-info-color);
-
-  .tp__icon-button {
-    fill: var(--toastr-info-color);
-  }
+  --toast-color: var(--toastr-info-color);
 }
 
 .tp__toast.warning {
-  background-color: var(--toastr-warning-background-color);
-  color: var(--toastr-warning-color);
-
-  .tp__icon-button {
-    fill: var(--toastr-warning-color);
-  }
+  --toast-color: var(--toastr-warning-color);
 }
 
 @keyframes fadeIn {
