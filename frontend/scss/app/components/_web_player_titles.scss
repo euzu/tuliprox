@@ -256,6 +256,7 @@
     .svg-icon {
       width: var(--font-size-xl);
       height: var(--font-size-xl);
+      fill: currentColor;
     }
   }
 
@@ -607,7 +608,7 @@
       }
     }
 
-    &__groups .tp__menu-item {
+    &__groups.tp__web-live__menu .tp__menu-item {
       width: auto;
     }
 
