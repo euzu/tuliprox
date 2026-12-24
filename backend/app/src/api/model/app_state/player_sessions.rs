@@ -1,5 +1,6 @@
 //! Running web player sessions: one per open player, capped by `web_player.max_streams`.
 
+use super::{PlayerSegments, TranscodeGate};
 use shared::model::PlaylistItemType;
 use std::{
     collections::HashMap,
@@ -26,6 +27,8 @@ pub struct PlayerSession {
 struct Entry {
     session: PlayerSession,
     last_seen: Instant,
+    /// Set when this server makes the HLS of the title. Goes with the session.
+    segments: Option<Arc<PlayerSegments>>,
 }
 
 /// Every place is taken.
@@ -35,6 +38,8 @@ pub struct PlayerPlacesTaken;
 #[derive(Default)]
 pub struct PlayerSessions {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Counts the running sound conversions of all sessions.
+    pub conversions: Arc<TranscodeGate>,
 }
 
 impl PlayerSessions {
@@ -62,7 +67,7 @@ impl PlayerSessions {
             entries.remove(id);
         }
         let id = tuliprox_core::model::generate_random_id();
-        entries.insert(id.clone(), Entry { session, last_seen: now });
+        entries.insert(id.clone(), Entry { session, last_seen: now, segments: None });
         Ok(id)
     }
 
@@ -83,6 +88,13 @@ impl PlayerSessions {
         let now = Instant::now();
         self.lock().get(id).filter(|entry| !entry.is_stale(now)).map(|entry| entry.session.clone())
     }
+
+    /// Hands the HLS of a started title over. It ends here when the session is already gone.
+    pub fn attach(&self, id: &str, segments: PlayerSegments) -> bool {
+        self.lock().get_mut(id).map(|entry| entry.segments = Some(Arc::new(segments))).is_some()
+    }
+
+    pub fn segments(&self, id: &str) -> Option<Arc<PlayerSegments>> { self.lock().get(id)?.segments.clone() }
 
     /// Ends a session of `username` and returns it.
     pub fn stop(&self, id: &str, username: &str) -> Option<PlayerSession> {

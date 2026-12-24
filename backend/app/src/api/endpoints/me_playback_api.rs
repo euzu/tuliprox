@@ -3,17 +3,20 @@
 
 use crate::{
     api::{
-        api_utils::{failover_group::content_filter_item_for_resolved_target, kick_stream, terminate_session_token},
+        api_utils::{
+            failover_group::content_filter_item_for_resolved_target, kick_stream, terminate_session_token,
+            tv_channel_id_for,
+        },
         auth_middleware::ApiUserContext,
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
             xtream_api::{xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
-        model::{AppState, PlayerSession, UserApiRequest, PLAYER_HEARTBEAT_SECS},
+        model::{AppState, PlayerSegments, PlayerSession, SoundConversion, UserApiRequest, PLAYER_HEARTBEAT_SECS},
     },
     auth::Fingerprint,
-    model::{ConfigInputFlags, ConfigTarget, ProxyUserCredentials},
+    model::{ConfigTarget, ProxyUserCredentials, WebPlayerConfig},
 };
 use axum::{
     extract::{Path, State},
@@ -32,10 +35,12 @@ use shared::{
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tuliprox_repository::{load_target_playlist_item, target_stream_item::classify_virtual_id};
 
 const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
+/// How long the page waits for the first segment. Sources with rare keyframes need most of it.
+const FIRST_SEGMENT_PATIENCE: Duration = Duration::from_secs(25);
 const RETRY_AFTER_SECS: HeaderValue = HeaderValue::from_static("30");
 
 /// Registers the session routes below `/api/v1/me`.
@@ -60,6 +65,7 @@ fn refuse(refusal: WebPlayerRefusalDto) -> Response {
         WebPlayerRefusalDto::UnsupportedContainer
         | WebPlayerRefusalDto::UnsupportedVideo
         | WebPlayerRefusalDto::UnsupportedAudio => StatusCode::UNPROCESSABLE_ENTITY,
+        WebPlayerRefusalDto::SourceFailed => StatusCode::BAD_GATEWAY,
     };
     let mut response = (status, Json(WebPlayerErrorDto { error: refusal })).into_response();
     if refusal == WebPlayerRefusalDto::PlacesTaken {
@@ -72,7 +78,7 @@ fn refuse(refusal: WebPlayerRefusalDto) -> Response {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TitleFacts {
     is_live: bool,
-    /// The source can deliver HLS itself.
+    /// The source delivers HLS and no transport stream.
     has_hls: bool,
     container: Option<String>,
     video: Option<String>,
@@ -104,10 +110,10 @@ fn title_facts(app_state: &AppState, item: &PlaylistItem) -> TitleFacts {
     let has_hls = header.item_type == PlaylistItemType::LiveHls
         || from_url.as_deref() == Some("m3u8")
         || (is_live
-            && app_state.app_config.get_input_by_name(&header.input_name).is_some_and(|input| {
-                crate::api::api_utils::tv_channel_id_for(&input, &header.url).is_some()
-                    || (input.input_type.is_xtream() && !input.has_flag(ConfigInputFlags::DisableHlsStreaming))
-            }));
+            && app_state
+                .app_config
+                .get_input_by_name(&header.input_name)
+                .is_some_and(|input| tv_channel_id_for(&input, &header.url).is_some()));
     let container = header
         .additional_properties
         .as_ref()
@@ -130,27 +136,39 @@ fn container_family(extension: &str) -> &str {
     }
 }
 
-fn decide(facts: &TitleFacts, client: &WebPlayerClientDto) -> Result<WebPlayerModeDto, WebPlayerRefusalDto> {
-    let mode = if facts.has_hls {
-        if !client.hls {
-            return Err(WebPlayerRefusalDto::UnsupportedContainer);
-        }
-        WebPlayerModeDto::Hls
-    } else {
-        let playable = !facts.is_live
-            && facts.container.as_deref().is_some_and(|ext| supports(&client.containers, Some(container_family(ext))));
-        if !playable {
-            return Err(WebPlayerRefusalDto::UnsupportedContainer);
-        }
-        WebPlayerModeDto::Direct
+/// How the title reaches the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Direct,
+    /// The HLS of the source, through the HLS proxy.
+    SourceHls,
+    /// HLS made here from the live transport stream.
+    Segments,
+}
+
+fn decide(facts: &TitleFacts, client: &WebPlayerClientDto) -> Result<Way, WebPlayerRefusalDto> {
+    let way = match (facts.has_hls, facts.is_live) {
+        (true, _) => Way::SourceHls,
+        (false, true) => Way::Segments,
+        (false, false) => Way::Direct,
     };
+    let fits = match way {
+        Way::SourceHls | Way::Segments => client.hls,
+        Way::Direct => {
+            facts.container.as_deref().is_some_and(|ext| supports(&client.containers, Some(container_family(ext))))
+        }
+    };
+    if !fits {
+        return Err(WebPlayerRefusalDto::UnsupportedContainer);
+    }
     if !supports(&client.video, facts.video.as_deref()) {
         return Err(WebPlayerRefusalDto::UnsupportedVideo);
     }
-    if !supports(&client.audio, facts.audio.as_deref()) {
+    // The sound of a transport stream is looked at when it runs, and converted if need be.
+    if way != Way::Segments && !supports(&client.audio, facts.audio.as_deref()) {
         return Err(WebPlayerRefusalDto::UnsupportedAudio);
     }
-    Ok(mode)
+    Ok(way)
 }
 
 /// The playlist entry behind `virtual_id` when the user may play it.
@@ -181,21 +199,17 @@ async fn visible_title(
     Some(item)
 }
 
-fn max_streams(app_state: &AppState) -> usize {
-    usize::from(
-        app_state
-            .app_config
-            .config
-            .load()
-            .web_player
-            .as_ref()
-            .map_or_else(shared::model::default_web_player_max_streams, |web_player| web_player.max_streams),
-    )
+fn web_player_config(app_state: &AppState) -> WebPlayerConfig {
+    app_state.app_config.config.load().web_player.clone().unwrap_or_default()
 }
 
+fn max_streams(app_state: &AppState) -> usize { usize::from(web_player_config(app_state).max_streams) }
+
 async fn start_session(
+    fingerprint: Fingerprint,
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    headers: HeaderMap,
     Json(request): Json<WebPlayerStartDto>,
 ) -> Response {
     let user = &api_user.user;
@@ -206,13 +220,18 @@ async fn start_session(
         return refuse(WebPlayerRefusalDto::NotFound);
     };
     let facts = title_facts(&app_state, &item);
-    let mode = match decide(&facts, &request.client) {
-        Ok(mode) => mode,
+    let way = match decide(&facts, &request.client) {
+        Ok(way) => way,
         Err(refusal) => return refuse(refusal),
     };
-    let extension = match mode {
-        WebPlayerModeDto::Hls => HLS_EXT.trim_start_matches('.').to_string(),
-        WebPlayerModeDto::Direct => facts.container.unwrap_or_default(),
+    let (mode, extension) = match way {
+        Way::Direct => (WebPlayerModeDto::Direct, facts.container.unwrap_or_default()),
+        Way::SourceHls => (WebPlayerModeDto::Hls, HLS_EXT.trim_start_matches('.').to_string()),
+        Way::Segments => (WebPlayerModeDto::Hls, "ts".to_string()),
+    };
+    let file = match mode {
+        WebPlayerModeDto::Hls => format!("{}{HLS_EXT}", request.virtual_id),
+        WebPlayerModeDto::Direct => format!("{}.{extension}", request.virtual_id),
     };
     let session = PlayerSession {
         username: user.username.clone(),
@@ -221,15 +240,24 @@ async fn start_session(
         item_type: item.header.item_type,
         extension,
     };
-    let file = format!("{}.{}", session.virtual_id, session.extension);
     let replaces = request.replaces.as_deref();
-    let Ok(session_id) = app_state.player_sessions.start(session, replaces, max_streams(&app_state)) else {
+    let Ok(session_id) = app_state.player_sessions.start(session.clone(), replaces, max_streams(&app_state)) else {
         return refuse(WebPlayerRefusalDto::PlacesTaken);
     };
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
         close_streams(&app_state, &user.username, previous).await;
     }
+    // Also ends the session of a browser that gave up waiting for the first segment.
     watch_session(&app_state, session_id.clone());
+    if way == Way::Segments {
+        let started = start_segments(&app_state, &session_id, &session, &fingerprint, &headers, request.client).await;
+        if let Err(refusal) = started {
+            if app_state.player_sessions.stop(&session_id, &user.username).is_some() {
+                close_streams(&app_state, &user.username, &session_id).await;
+            }
+            return refuse(refusal);
+        }
+    }
 
     let config = app_state.app_config.config.load();
     let web_ui_path = config.web_ui.as_ref().and_then(|web_ui| web_ui.path.as_deref()).unwrap_or_default();
@@ -244,6 +272,30 @@ async fn start_session(
     .into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     response
+}
+
+/// Opens the live stream of the title and cuts it into segments.
+async fn start_segments(
+    app_state: &Arc<AppState>,
+    session_id: &str,
+    session: &PlayerSession,
+    fingerprint: &Fingerprint,
+    headers: &HeaderMap,
+    client: WebPlayerClientDto,
+) -> Result<(), WebPlayerRefusalDto> {
+    let response = open_title(app_state, session_id, session, fingerprint.clone(), headers, false)
+        .await
+        .map_err(|_| WebPlayerRefusalDto::SourceFailed)?;
+    if !response.status().is_success() {
+        debug!("Web player got status {} for {}", response.status(), session.virtual_id);
+        return Err(WebPlayerRefusalDto::SourceFailed);
+    }
+    let allowed = web_player_config(app_state).max_conversions;
+    let max = if allowed > 0 && app_state.app_config.is_ffmpeg_available().await { usize::from(allowed) } else { 0 };
+    let sound = SoundConversion { gate: Arc::clone(&app_state.player_sessions.conversions), max };
+    let segments = PlayerSegments::start(response.into_body(), client, sound, FIRST_SEGMENT_PATIENCE).await?;
+    // A stop that arrived meanwhile has removed the session.
+    app_state.player_sessions.attach(session_id, segments).then_some(()).ok_or(WebPlayerRefusalDto::SourceFailed)
 }
 
 /// Frees the place and the provider connection of a page that vanished without a stop.
@@ -319,31 +371,25 @@ fn stream_context(item_type: PlaylistItemType) -> ApiStreamContext {
     }
 }
 
-async fn play(
+/// Requests the title like a player of the user would, under the identity of the session.
+async fn open_title(
+    app_state: &Arc<AppState>,
+    session_id: &str,
+    session: &PlayerSession,
     fingerprint: Fingerprint,
-    method: Method,
-    State(app_state): State<Arc<AppState>>,
-    Path((id, _file)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(session) = app_state.player_sessions.get(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some((user, target)) = session_owner(&app_state, &session) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let Ok(user) = app_state.check_network_access(&user, &fingerprint) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(id)));
-    let is_head = method == Method::HEAD;
+    headers: &HeaderMap,
+    is_head: bool,
+) -> Result<Response, StatusCode> {
+    let (user, target) = session_owner(app_state, session).ok_or(StatusCode::FORBIDDEN)?;
+    let user = app_state.check_network_access(&user, &fingerprint).map_err(|_| StatusCode::FORBIDDEN)?;
+    let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(session_id)));
     let stream_id = format!("{}.{}", session.virtual_id, session.extension);
     let request = ApiStreamRequest::from(stream_context(session.item_type), "", "", &stream_id, "");
-    let mut response = if target.has_output(TargetType::Xtream) {
+    Ok(if target.has_output(TargetType::Xtream) {
         xtream_player_api_stream(
             &fingerprint,
-            &headers,
-            &app_state,
+            headers,
+            app_state,
             &UserApiRequest::default(),
             request,
             Some((user, target)),
@@ -352,7 +398,44 @@ async fn play(
         .await
         .into_response()
     } else {
-        m3u_api_stream(user, target, &fingerprint, &headers, &app_state, request, None, is_head).await.into_response()
+        m3u_api_stream(user, target, &fingerprint, headers, app_state, request, None, is_head).await.into_response()
+    })
+}
+
+fn segment_response(segments: &PlayerSegments, file: &str) -> Response {
+    let private = (header::CACHE_CONTROL, "private, no-store");
+    if file.ends_with(HLS_EXT) {
+        return ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), private], segments.playlist())
+            .into_response();
+    }
+    segments.segment(file).map_or_else(
+        || StatusCode::NOT_FOUND.into_response(),
+        |data| ([(header::CONTENT_TYPE, "video/mp2t"), private], data).into_response(),
+    )
+}
+
+async fn play(
+    fingerprint: Fingerprint,
+    method: Method,
+    State(app_state): State<Arc<AppState>>,
+    Path((id, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = app_state.player_sessions.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut response = if let Some(segments) = app_state.player_sessions.segments(&id) {
+        let allowed = session_owner(&app_state, &session)
+            .is_some_and(|(user, _)| app_state.check_network_access(&user, &fingerprint).is_ok());
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        segment_response(&segments, &file)
+    } else {
+        match open_title(&app_state, &id, &session, fingerprint, &headers, method == Method::HEAD).await {
+            Ok(response) => response,
+            Err(status) => status.into_response(),
+        }
     };
     response.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
@@ -384,9 +467,9 @@ mod tests {
     #[test]
     fn a_file_plays_directly_when_container_and_codecs_fit() {
         for container in ["mp4", "m4v", "mov", "webm"] {
-            assert_eq!(decide(&movie(container, None, None), &client()), Ok(WebPlayerModeDto::Direct), "{container}");
+            assert_eq!(decide(&movie(container, None, None), &client()), Ok(Way::Direct), "{container}");
         }
-        assert_eq!(decide(&movie("mp4", Some("h264"), Some("aac")), &client()), Ok(WebPlayerModeDto::Direct));
+        assert_eq!(decide(&movie("mp4", Some("h264"), Some("aac")), &client()), Ok(Way::Direct));
         let refused = |facts| decide(&facts, &client()).expect_err("refused");
         assert_eq!(refused(movie("mkv", None, None)), WebPlayerRefusalDto::UnsupportedContainer);
         assert_eq!(refused(movie("mp4", Some("hevc"), None)), WebPlayerRefusalDto::UnsupportedVideo);
@@ -395,14 +478,22 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_needs_hls_on_both_sides() {
-        let channel = TitleFacts { is_live: true, has_hls: true, ..TitleFacts::default() };
-        assert_eq!(decide(&channel, &client()), Ok(WebPlayerModeDto::Hls));
+    fn a_channel_needs_a_browser_with_hls() {
         let without = WebPlayerClientDto { hls: false, ..client() };
-        assert_eq!(decide(&channel, &without), Err(WebPlayerRefusalDto::UnsupportedContainer));
-        let transport_stream =
-            TitleFacts { is_live: true, container: Some("mp4".to_string()), ..TitleFacts::default() };
-        assert_eq!(decide(&transport_stream, &client()), Err(WebPlayerRefusalDto::UnsupportedContainer));
+        for (has_hls, way) in [(true, Way::SourceHls), (false, Way::Segments)] {
+            let channel = TitleFacts { is_live: true, has_hls, ..TitleFacts::default() };
+            assert_eq!(decide(&channel, &client()), Ok(way));
+            assert_eq!(decide(&channel, &without), Err(WebPlayerRefusalDto::UnsupportedContainer));
+        }
+    }
+
+    #[test]
+    fn only_the_sound_of_a_transport_stream_can_be_converted() {
+        let channel =
+            |has_hls, video: &str| TitleFacts { is_live: true, has_hls, ..movie("ts", Some(video), Some("ac3")) };
+        assert_eq!(decide(&channel(false, "h264"), &client()), Ok(Way::Segments));
+        assert_eq!(decide(&channel(true, "h264"), &client()), Err(WebPlayerRefusalDto::UnsupportedAudio));
+        assert_eq!(decide(&channel(false, "hevc"), &client()), Err(WebPlayerRefusalDto::UnsupportedVideo));
     }
 
     #[test]

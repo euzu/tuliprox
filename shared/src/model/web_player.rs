@@ -54,6 +54,8 @@ pub enum WebPlayerRefusalDto {
     UnsupportedContainer,
     UnsupportedVideo,
     UnsupportedAudio,
+    /// The source did not deliver a stream in time.
+    SourceFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

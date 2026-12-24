@@ -91,6 +91,14 @@ impl TsSegmenter {
         (self.started && !self.open.is_empty()).then(|| self.cut(end))
     }
 
+    /// Everything taken but not returned yet, for a caller that goes on with the plain stream.
+    #[must_use]
+    pub fn into_rest(self) -> Vec<u8> {
+        let mut rest = self.open;
+        rest.extend(self.carry);
+        rest
+    }
+
     fn position(&self) -> u64 { self.open_start + self.open.len() as u64 }
 
     fn push_packet(&mut self, packet: &[u8], segments: &mut Vec<TsSegment>) {

@@ -29,14 +29,19 @@ impl Problem {
             Self::Refused(WebPlayerRefusalDto::UnsupportedContainer) => "MESSAGES.WEB_PLAYER.UNSUPPORTED_CONTAINER",
             Self::Refused(WebPlayerRefusalDto::UnsupportedVideo) => "MESSAGES.WEB_PLAYER.UNSUPPORTED_VIDEO",
             Self::Refused(WebPlayerRefusalDto::UnsupportedAudio) => "MESSAGES.WEB_PLAYER.UNSUPPORTED_AUDIO",
+            Self::Refused(WebPlayerRefusalDto::SourceFailed) | Self::Playback => "MESSAGES.WEB_PLAYER.PLAYBACK",
             Self::Server => "MESSAGES.WEB_PLAYER.SERVER",
-            Self::Playback => "MESSAGES.WEB_PLAYER.PLAYBACK",
         }
     }
 
     /// Whether another try with the same title can help.
     const fn can_retry(self) -> bool {
-        matches!(self, Self::Server | Self::Playback | Self::Refused(WebPlayerRefusalDto::PlacesTaken))
+        matches!(
+            self,
+            Self::Server
+                | Self::Playback
+                | Self::Refused(WebPlayerRefusalDto::PlacesTaken | WebPlayerRefusalDto::SourceFailed)
+        )
     }
 }
 
@@ -252,6 +257,7 @@ mod tests {
         assert!(Problem::Server.can_retry());
         assert!(Problem::Playback.can_retry());
         assert!(Problem::Refused(WebPlayerRefusalDto::PlacesTaken).can_retry());
+        assert!(Problem::Refused(WebPlayerRefusalDto::SourceFailed).can_retry());
         for refusal in [
             WebPlayerRefusalDto::FeatureDisabled,
             WebPlayerRefusalDto::NotFound,

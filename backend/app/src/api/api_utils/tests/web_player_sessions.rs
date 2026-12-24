@@ -1,5 +1,5 @@
 use super::{
-    group_playback_support::{first_segment_url, GroupPlaybackEnv},
+    group_playback_support::{first_segment_url, member_ts, GroupPlaybackEnv},
     support::FakeOriginMode,
 };
 use crate::{
@@ -187,4 +187,56 @@ async fn a_session_of_a_user_who_lost_the_right_stops_serving() {
     player.env.app_state.app_config.set_api_proxy(api_proxy).expect("api proxy");
     assert_eq!(player.env.get(&session.url).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(player.env.origin_hits("solis"), 0);
+}
+
+/// `seconds` of video with a keyframe and two clock values each second.
+fn clocked_ts(seconds: u64) -> Vec<u8> {
+    let clock = |half_seconds: u64| {
+        let base = half_seconds * 45_000;
+        let mut packet = vec![0x47, 0x01, 0x00, 0x20, 183, 0x10];
+        packet.extend([(base >> 25) as u8, (base >> 17) as u8, (base >> 9) as u8, (base >> 1) as u8, 0x7E, 0]);
+        packet.resize(188, 0xFF);
+        packet
+    };
+    (0..seconds)
+        .flat_map(|second| [member_ts(0x100, 4), clock(second * 2), clock(second * 2 + 1)])
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+#[tokio::test]
+async fn a_transport_stream_is_cut_into_segments_for_its_session() {
+    let env = GroupPlaybackEnv::builder(&["solis"]).origin_mode("solis", FakeOriginMode::TsThenStall(clocked_ts(9)));
+    let player = PlayerEnv::new(env.build().await, 1, true);
+
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.mode, WebPlayerModeDto::Hls);
+    assert_eq!(player.env.origin_hits("solis"), 1);
+
+    let playlist = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    assert!(playlist.starts_with("#EXTM3U"), "{playlist}");
+    assert!(playlist.contains("#EXTINF:2.") && playlist.contains("seg-0.ts"), "{playlist}");
+    let folder = session.url.rsplit_once('/').expect("folder").0;
+    let segment = player.env.get(&format!("{folder}/seg-0.ts")).await;
+    assert_eq!(segment.status(), StatusCode::OK);
+    assert_eq!(segment.headers()["content-type"], "video/mp2t");
+    let bytes = axum::body::to_bytes(segment.into_body(), 1 << 20).await.expect("segment");
+    assert_eq!((bytes.len() % 188, &bytes[..3]), (0, &[0x47, 0x40, 0x00][..]), "starts with the program table");
+    assert_eq!(player.env.get(&format!("{folder}/seg-99.ts")).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(player.env.origin_hits("solis"), 1, "players of the session share one connection");
+
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
+    assert_eq!(player.env.get(&session.url).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_source_without_a_stream_gives_the_place_back() {
+    let env = GroupPlaybackEnv::builder(&["solis"]).origin_mode("solis", FakeOriginMode::EmptyBody);
+    let player = PlayerEnv::new(env.build().await, 1, true);
+    for _ in 0..2 {
+        let refused = refusal(player.start(player.env.group_vid, None).await).await;
+        assert_eq!(refused, (StatusCode::BAD_GATEWAY, WebPlayerRefusalDto::SourceFailed));
+    }
+    player.wait_for_free_slots().await;
 }

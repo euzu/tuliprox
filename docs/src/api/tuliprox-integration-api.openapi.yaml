@@ -537,6 +537,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WebPlayerErrorDto'
+        '502':
+          description: The source delivered no stream in time.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
         '503':
           description: All places are in use; `Retry-After` is set.
           content:
@@ -4294,6 +4300,7 @@ components:
             - unsupported_container
             - unsupported_video
             - unsupported_audio
+            - source_failed
 
     UserLiveGroupDto:
       type: object

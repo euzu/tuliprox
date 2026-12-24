@@ -1043,8 +1043,8 @@ cluster access answer `200` with empty results so hidden items cannot be inferre
 
 #### Web player sessions
 
-The web player plays a title through a session. The server picks a way the browser can play, without a request to the
-provider, and the session takes one of the places of `web_player.max_streams` until it ends. These routes need
+The web player plays a title through a session. The server picks a way the browser can play,
+and the session takes one of the places of `web_player.max_streams` until it ends. These routes need
 `player_features.web_player: true`.
 
 ##### `POST /api/v1/me/player/sessions`
@@ -1084,9 +1084,12 @@ token, because a video element cannot send one, so treat the session id like a p
 | `403`  | `feature_disabled`                                                   | The user may not use the web player             |
 | `404`  | `not_found`                                                          | Unknown title or hidden for this user           |
 | `422`  | `unsupported_container`, `unsupported_video` or `unsupported_audio`  | The browser cannot play the title               |
+| `502`  | `source_failed`                                                      | The source delivered no stream in time          |
 | `503`  | `places_taken`                                                       | All places are in use, `Retry-After` is set     |
 
-Live channels need a source that delivers HLS.
+A live channel whose source delivers a plain transport stream is cut into HLS segments on the server. The picture is
+never converted. Sound that the browser cannot play becomes AAC with ffmpeg, up to `web_player.max_conversions` streams
+at a time. For such a channel the answer arrives with the first segment, which can take several seconds.
 
 ##### `POST /api/v1/me/player/sessions/{id}/heartbeat`
 

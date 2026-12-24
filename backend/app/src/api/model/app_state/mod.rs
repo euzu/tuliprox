@@ -26,6 +26,7 @@ pub mod music;
 mod network_access;
 mod override_state;
 mod player_rpc_windows;
+mod player_segments;
 mod player_sessions;
 mod playlist_update_control;
 #[cfg(feature = "plugins")]
@@ -56,8 +57,8 @@ pub use self::test_support::{
 };
 pub use self::{
     auth_state::*, cancel_tokens::*, hidden_overlay::*, hls_state::*, http_clients::*, music::*, override_state::*,
-    player_rpc_windows::*, player_sessions::*, playlist_update_control::*, plugin_state::*, recording_state::*,
-    reload::*, resource_cache::*, system_jobs::*, transcode_gate::*, tv::*, view::*,
+    player_rpc_windows::*, player_segments::*, player_sessions::*, playlist_update_control::*, plugin_state::*,
+    recording_state::*, reload::*, resource_cache::*, system_jobs::*, transcode_gate::*, tv::*, view::*,
 };
 #[cfg(feature = "plugins")]
 pub use self::{plugin_guide::AppPluginGuide, plugin_jobs::AppPluginJobs};
