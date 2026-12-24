@@ -51,6 +51,7 @@
   }
 
   &__guide {
+    --epg-channels-width: clamp(8.75rem, 14vw, 12.5rem);
     flex: 1 1 auto;
     min-height: 0;
   }
@@ -92,17 +93,27 @@
   &__title {
     display: flex;
     flex-flow: row wrap;
-    align-items: baseline;
+    align-items: center;
     gap: var(--gap-default);
 
     h2 {
       margin: 0;
+      min-width: 0;
     }
 
-    span {
+    > span {
       color: var(--modest-text-color);
     }
+
+    > .tp__web-favourite-button {
+      margin-inline-start: auto;
+    }
   }
+}
+
+.tp__web-favourite-button {
+  flex: 0 0 auto;
+  max-width: 100%;
 }
 
 .tp__web-player-stage {

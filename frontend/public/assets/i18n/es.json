@@ -3594,7 +3594,9 @@
     "WEB_PLAYER_HOME_NEWEST_SERIES": "Series más recientes",
     "WEB_PLAYER_HOME_EMPTY": "Aún no hay nada aquí. Los títulos que veas o guardes aparecerán aquí.",
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "Ningún canal, película o serie coincide con tu búsqueda.",
-    "WEB_PLAYER_HOME_CHANNELS": "Canales"
+    "WEB_PLAYER_HOME_CHANNELS": "Canales",
+    "WEB_PLAYER_ADD_FAVOURITE": "Añadir a favoritos",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Quitar de favoritos"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3607,7 +3609,9 @@
       "UNSUPPORTED_VIDEO": "Tu navegador no puede reproducir el formato de vídeo de este título.",
       "UNSUPPORTED_AUDIO": "Tu navegador no puede reproducir el formato de audio de este título.",
       "SERVER": "El servidor no respondió. Inténtalo de nuevo.",
-      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea."
+      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea.",
+      "TOO_MANY_FAVOURITES": "Puedes guardar como máximo 1000 favoritos.",
+      "FAVOURITE_UPDATE_FAILED": "No se pudieron actualizar los favoritos. Inténtalo de nuevo."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
     "COPIED_TO_CLIPBOARD": "Copiado al portapapeles.",

@@ -60,7 +60,7 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
     let fallback = if data.channel {
         html! { <AppIcon name="Live" /> }
     } else {
-        html! { <span>{ &data.title }</span> }
+        html! { <AppIcon name="Movie" /> }
     };
 
     let card_class = if data.landscape {

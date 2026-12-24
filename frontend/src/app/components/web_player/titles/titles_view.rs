@@ -8,7 +8,7 @@ use super::{
     title_details::TitleDetails,
 };
 use crate::{
-    app::components::{AppIcon, LoadingIndicator, NoContent, Search, TextButton},
+    app::components::{menu_item::MenuItem, AppIcon, LoadingIndicator, NoContent, Search, TextButton},
     i18n::{use_active_locale, use_translation},
     services::{TitleKind, WebCatalogService},
 };
@@ -124,7 +124,7 @@ fn PosterCard(props: &PosterCardProps) -> Html {
                     <img src={url.to_string()} alt="" loading="lazy" decoding="async" {onerror} />
                 } else {
                     <div class="tp__web-titles__poster-fallback" aria-hidden="true">
-                        <span>{ &item.title }</span>
+                        <AppIcon name="Movie" />
                     </div>
                 }
             </div>
@@ -290,29 +290,25 @@ fn GroupsRail(props: &GroupsRailProps) -> Html {
     let translate = use_translation();
     let total = total_group_count(&props.groups);
     let all_active = props.selected_group.is_none();
-    html! {
-        <nav class="tp__web-titles__groups" aria-label={translate.t("LABEL.GROUPS")}>
-            <TextButton
-                class={if all_active { "tp__web-titles__group-btn active" } else { "tp__web-titles__group-btn" }}
-                name=""
-                title={translate.t("LABEL.ALL")}
-                badge={Some(total.to_string())}
-                aria_pressed={Some(all_active.to_string())}
-                onclick={props.on_select.clone()}
+    let onclick = props.on_select.reform(|(name, _): (String, MouseEvent)| name);
+    let entry = |name: String, label: String, count: usize, active: bool| {
+        html! {
+            <MenuItem
+                key={name.clone()}
+                name={name.clone()}
+                {label}
+                class={if active { "active" } else { "" }}
+                trailing={html! { <span class="tp__web-live__count">{ count }</span> }}
+                onclick={onclick.clone()}
             />
+        }
+    };
+    html! {
+        <nav class="tp__web-titles__groups tp__web-live__menu" aria-label={translate.t("LABEL.GROUPS")}>
+            { entry(String::new(), translate.t("LABEL.ALL"), total, all_active) }
             { for props.groups.iter().map(|group| {
-                let is_active = props.selected_group.as_deref() == Some(group.group.as_str());
-                html! {
-                    <TextButton
-                        key={group.group.clone()}
-                        class={if is_active { "tp__web-titles__group-btn active" } else { "tp__web-titles__group-btn" }}
-                        name={group.group.clone()}
-                        title={group.group.clone()}
-                        badge={Some(group.count.to_string())}
-                        aria_pressed={Some(is_active.to_string())}
-                        onclick={props.on_select.clone()}
-                    />
-                }
+                let active = props.selected_group.as_deref() == Some(group.group.as_str());
+                entry(group.group.clone(), group.group.clone(), group.count, active)
             }) }
         </nav>
     }

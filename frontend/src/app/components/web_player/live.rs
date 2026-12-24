@@ -1,5 +1,9 @@
 use super::{
-    channels::{ChannelAction, ChannelList, Guide, GuideWindow, Page},
+    channels::{
+        favourites_page_to_live_page, initial_live_group, show_favourites_group, ChannelAction, ChannelList, Guide,
+        GuideWindow, LiveGroup, Page,
+    },
+    favourites::{use_live_favourites_count, FavouriteButton, WebFavouritesContext},
     WebPlayerStage,
 };
 use crate::{
@@ -8,10 +12,10 @@ use crate::{
         SplitPane, TextButton,
     },
     i18n::use_translation,
-    services::WebLiveService,
+    services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
 };
-use shared::model::{UserLiveChannelDto, UserLiveGroupDto};
+use shared::model::{PlayerFavouriteKind, UserLiveChannelDto, UserLiveGroupDto};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -19,9 +23,10 @@ const GUIDE_KEY: &str = "tp-web-live-guide";
 const GUIDE_BEFORE_SECS: i64 = 2 * 3600;
 const GUIDE_AFTER_SECS: i64 = 24 * 3600;
 
-fn guide_window(shown: bool) -> Option<GuideWindow> {
+/// The time the guide of a group covers. The favourites are listed without programmes.
+fn guide_window(shown: bool, group: &LiveGroup) -> Option<GuideWindow> {
     let now = chrono::Utc::now().timestamp();
-    shown.then_some((now - GUIDE_BEFORE_SECS, now + GUIDE_AFTER_SECS))
+    (shown && *group != LiveGroup::Favourites).then_some((now - GUIDE_BEFORE_SECS, now + GUIDE_AFTER_SECS))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,30 +39,45 @@ enum Groups {
 #[derive(Properties, PartialEq)]
 struct GroupMenuProps {
     groups: Rc<Vec<UserLiveGroupDto>>,
-    open: Option<Rc<str>>,
-    on_open: Callback<Rc<str>>,
+    favourites_count: usize,
+    open: Option<LiveGroup>,
+    on_open: Callback<LiveGroup>,
 }
 
 #[component]
 fn GroupMenu(props: &GroupMenuProps) -> Html {
-    let onclick = props.on_open.reform(|(name, _): (String, MouseEvent)| Rc::from(name));
-    props
-        .groups
-        .iter()
-        .map(|group| {
-            let active = props.open.as_deref() == Some(group.name.as_str());
-            html! {
+    let translate = use_translation();
+    let on_open_named = props.on_open.reform(|(name, _): (String, MouseEvent)| LiveGroup::Named(Rc::from(name)));
+    let on_open_favourites = props.on_open.reform(|(_, _): (String, MouseEvent)| LiveGroup::Favourites);
+
+    html! {
+        <>
+            if show_favourites_group(props.favourites_count) {
                 <MenuItem
-                    key={group.name.clone()}
-                    name={group.name.clone()}
-                    label={group.name.clone()}
-                    class={if active { "active" } else { "" }}
-                    trailing={html! { <span class="tp__web-live__count">{ group.channel_count }</span> }}
-                    onclick={onclick.clone()}
+                    key="__favourites__"
+                    name="__favourites__"
+                    label={translate.t("LABEL.FAVOURITES")}
+                    icon="Star"
+                    class={if props.open == Some(LiveGroup::Favourites) { "active" } else { "" }}
+                    trailing={html! { <span class="tp__web-live__count">{ props.favourites_count }</span> }}
+                    onclick={on_open_favourites}
                 />
             }
-        })
-        .collect()
+            { for props.groups.iter().map(|group| {
+                let active = matches!(&props.open, Some(LiveGroup::Named(name)) if name.as_ref() == group.name.as_str());
+                html! {
+                    <MenuItem
+                        key={group.name.clone()}
+                        name={group.name.clone()}
+                        label={group.name.clone()}
+                        class={if active { "active" } else { "" }}
+                        trailing={html! { <span class="tp__web-live__count">{ group.channel_count }</span> }}
+                        onclick={on_open_named.clone()}
+                    />
+                }
+            }) }
+        </>
+    }
 }
 
 #[derive(Properties, PartialEq)]
@@ -82,12 +102,13 @@ fn ChannelRow(props: &ChannelRowProps) -> Html {
             }
         </span>
     };
+    let number = (channel.channel_no > 0).then_some(channel.channel_no);
     html! {
         <MenuItem
             name={channel.virtual_id.to_string()}
             label={channel.name.clone()}
             class={classes!("tp__web-live__channel", props.active.then_some("active")).to_string()}
-            leading={html! { <><span class="tp__web-live__number">{ channel.channel_no }</span>{ logo }</> }}
+            leading={html! { <><span class="tp__web-live__number">{ number }</span>{ logo }</> }}
             {onclick}
         />
     }
@@ -212,7 +233,10 @@ fn GuidePane(props: &GuidePaneProps) -> Html {
 #[component]
 pub fn WebPlayerLive() -> Html {
     let translate = use_translation();
+    let fav_ctx = use_context::<WebFavouritesContext>();
+    let live_favourites_count = use_live_favourites_count();
     let service = use_memo((), |()| WebLiveService::new());
+    let fav_service = use_memo((), |()| WebFavouritesService::new());
     let groups = use_state(|| Groups::Loading);
     let attempt = use_state(|| 0_u32);
     let list = use_reducer(ChannelList::default);
@@ -221,7 +245,8 @@ pub fn WebPlayerLive() -> Html {
     let resize_tick = use_state(|| 0_u64);
 
     {
-        let (service, groups, list) = (Rc::clone(&service), groups.setter(), list.dispatcher());
+        let (service, groups, list, fav_ctx) =
+            (Rc::clone(&service), groups.setter(), list.dispatcher(), fav_ctx.clone());
         let guide_shown = *guide_shown;
         use_effect_with(*attempt, move |_| {
             groups.set(Groups::Loading);
@@ -229,11 +254,10 @@ pub fn WebPlayerLive() -> Html {
                 groups.set(match service.groups().await {
                     Ok(loaded) => {
                         let loaded = loaded.unwrap_or_default();
-                        if let Some(first) = loaded.first() {
-                            list.dispatch(ChannelAction::Open(
-                                Rc::from(first.name.as_str()),
-                                guide_window(guide_shown),
-                            ));
+                        let fav_count = fav_ctx.as_ref().map_or(0, WebFavouritesContext::live_count);
+                        if let Some(first) = initial_live_group(fav_count, &loaded) {
+                            let window = guide_window(guide_shown, &first);
+                            list.dispatch(ChannelAction::Open(first, window));
                         }
                         Groups::Loaded(Rc::new(loaded))
                     }
@@ -243,17 +267,20 @@ pub fn WebPlayerLive() -> Html {
         });
     }
     {
-        let (service, dispatcher) = (Rc::clone(&service), list.dispatcher());
+        let (service, fav_service, dispatcher) = (Rc::clone(&service), Rc::clone(&fav_service), list.dispatcher());
         use_effect_with(list.request(), move |request| {
             if let Some(request) = request.clone() {
                 spawn_local(async move {
-                    let page = match request.window {
-                        Some(window) => {
-                            let page = service.guide(&request.group, request.offset, window).await;
-                            page.map(|page| page.map(Page::Guide))
+                    let page = match (&request.group, request.window) {
+                        (LiveGroup::Favourites, _) => {
+                            let page = fav_service.list(Some(PlayerFavouriteKind::Live), request.offset).await;
+                            page.map(|page| page.map(favourites_page_to_live_page).map(Page::Channels))
                         }
-                        None => {
-                            service.channels(&request.group, request.offset).await.map(|page| page.map(Page::Channels))
+                        (LiveGroup::Named(name), Some(window)) => {
+                            service.guide(name, request.offset, window).await.map(|page| page.map(Page::Guide))
+                        }
+                        (LiveGroup::Named(name), None) => {
+                            service.channels(name, request.offset).await.map(|page| page.map(Page::Channels))
                         }
                     };
                     dispatcher.dispatch(match page {
@@ -266,8 +293,11 @@ pub fn WebPlayerLive() -> Html {
     }
 
     let on_open = {
-        let (list, guide_shown) = (list.dispatcher(), *guide_shown);
-        Callback::from(move |group| list.dispatch(ChannelAction::Open(group, guide_window(guide_shown))))
+        let list = list.dispatcher();
+        use_callback(*guide_shown, move |group: LiveGroup, guide_shown| {
+            let window = guide_window(*guide_shown, &group);
+            list.dispatch(ChannelAction::Open(group, window));
+        })
     };
     let on_guide = {
         let (list, guide_shown) = (list.clone(), guide_shown.clone());
@@ -276,7 +306,8 @@ pub fn WebPlayerLive() -> Html {
             set_local_storage_item(GUIDE_KEY, if shown { "1" } else { "0" });
             guide_shown.set(shown);
             if let Some(group) = list.group.clone() {
-                list.dispatch(ChannelAction::Open(group, guide_window(shown)));
+                let window = guide_window(shown, &group);
+                list.dispatch(ChannelAction::Open(group, window));
             }
         })
     };
@@ -315,15 +346,18 @@ pub fn WebPlayerLive() -> Html {
                 <div class="tp__web-live__title">
                     <h2>{ &channel.name }</h2>
                     <span>{ &channel.group }</span>
+                    <FavouriteButton kind={PlayerFavouriteKind::Live} virtual_id={channel.virtual_id} />
                 </div>
             </>
         },
         None => html! { <NoContent icon="Live" text={translate.t("MESSAGES.WEB_PLAYER.CHOOSE_CHANNEL")} /> },
     };
     let playing_id = playing.as_ref().map(|channel| channel.virtual_id);
-    let group_key = list.group.as_deref().unwrap_or_default().to_string();
+    let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
+    let guide_open = list.guide.is_some();
     let channels = html! {
         <>
+            if list.group != Some(LiveGroup::Favourites) {
             <div class="tp__web-live__tools">
                 <TextButton
                     name="guide"
@@ -334,6 +368,7 @@ pub fn WebPlayerLive() -> Html {
                     onclick={on_guide}
                 />
             </div>
+            }
             // A new list starts at its top.
             if let Some(guide) = &list.guide {
                 <GuidePane key={group_key} guide={guide.clone()} list={list.clone()} playing={playing_id} {on_select}
@@ -344,7 +379,7 @@ pub fn WebPlayerLive() -> Html {
         </>
     };
     // With programmes the channels need more room; each view remembers its own width.
-    let (initial_size, max_size, storage_key) = if *guide_shown {
+    let (initial_size, max_size, storage_key) = if guide_open {
         ("48rem", "120rem", "tp-web-live-guide-width")
     } else {
         ("20rem", "36rem", "tp-web-live-channels-width")
@@ -352,7 +387,7 @@ pub fn WebPlayerLive() -> Html {
     let watching = html! {
         <SplitPane
             class="tp__web-live__watching"
-            first_class={classes!("tp__web-live__menu", guide_shown.then_some("tp__web-live__menu--guide"))}
+            first_class={classes!("tp__web-live__menu", guide_open.then_some("tp__web-live__menu--guide"))}
             second_class="tp__web-live__picture"
             first={channels}
             second={picture}
@@ -369,7 +404,14 @@ pub fn WebPlayerLive() -> Html {
         <SplitPane
             class="tp__web-live"
             first_class="tp__web-live__menu"
-            first={html! { <GroupMenu groups={loaded} open={list.group.clone()} {on_open} /> }}
+            first={html! {
+                <GroupMenu
+                    groups={loaded}
+                    favourites_count={live_favourites_count}
+                    open={list.group.clone()}
+                    {on_open}
+                />
+            }}
             second={watching}
             initial_size="14rem"
             min_size="8rem"

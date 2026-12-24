@@ -6,13 +6,15 @@ use super::{
     },
 };
 use crate::{
-    app::components::{AppIcon, LoadingIndicator, NoContent, TabItem, TabSet, TextButton},
+    app::components::{web_player::FavouriteButton, AppIcon, LoadingIndicator, NoContent, TabItem, TabSet, TextButton},
     error::Error,
     hooks::use_key_down,
     i18n::{use_translation, YewI18n},
     services::{TitleKind, WebCatalogService},
 };
-use shared::model::{CatalogDetailsDto, CatalogEpisodeDto, CatalogSeriesDetailsDto, CatalogTitleDto};
+use shared::model::{
+    CatalogDetailsDto, CatalogEpisodeDto, CatalogSeriesDetailsDto, CatalogTitleDto, PlayerFavouriteKind,
+};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -134,7 +136,7 @@ fn render_hero_poster(details: &CatalogDetailsDto, poster_broken: bool, onerror:
                 <img src={url.to_string()} alt="" decoding="async" {onerror} />
             } else {
                 <div class="tp__web-titles__poster-fallback" aria-hidden="true">
-                    <span>{ &details.title }</span>
+                    <AppIcon name="Movie" />
                 </div>
             }
         </div>
@@ -143,6 +145,7 @@ fn render_hero_poster(details: &CatalogDetailsDto, poster_broken: bool, onerror:
 
 fn render_details_hero(
     translate: &YewI18n,
+    kind: PlayerFavouriteKind,
     details: &CatalogDetailsDto,
     poster_broken: bool,
     on_poster_error: Callback<Event>,
@@ -172,8 +175,8 @@ fn render_details_hero(
                 if let Some(plot) = details.plot.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
                     <p class="tp__web-titles-details__plot">{ plot }</p>
                 }
-                if let Some((label, onclick)) = play_action {
-                    <div class="tp__web-titles-details__actions">
+                <div class="tp__web-titles-details__actions">
+                    if let Some((label, onclick)) = play_action {
                         <TextButton
                             class="primary tp__web-titles-details__play"
                             name="play-title"
@@ -181,8 +184,9 @@ fn render_details_hero(
                             title={label}
                             onclick={onclick}
                         />
-                    </div>
-                }
+                    }
+                    <FavouriteButton {kind} virtual_id={details.virtual_id} />
+                </div>
                 if has_credits {
                     <dl class="tp__web-titles-details__credits">
                         if let Some(director) = details.director.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -309,7 +313,14 @@ fn render_detail_body(
                 Callback::from(move |_: String| on_play.emit(req.clone()))
             };
             let play_action = Some((translate.t("LABEL.WEB_PLAYER_PLAY"), play_cb));
-            render_details_hero(translate, details, poster_broken, on_poster_error, play_action)
+            render_details_hero(
+                translate,
+                PlayerFavouriteKind::Movie,
+                details,
+                poster_broken,
+                on_poster_error,
+                play_action,
+            )
         }
         DetailLoadState::Series(series) => {
             let active_season_num = (**active_season)
@@ -327,7 +338,14 @@ fn render_detail_body(
             });
             html! {
                 <>
-                    { render_details_hero(translate, &series.details, poster_broken, on_poster_error, play_action) }
+                    { render_details_hero(
+                        translate,
+                        PlayerFavouriteKind::Series,
+                        &series.details,
+                        poster_broken,
+                        on_poster_error,
+                        play_action,
+                    ) }
                     { render_series_seasons(translate, series, active_season, on_play) }
                 </>
             }

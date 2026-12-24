@@ -3594,7 +3594,9 @@
     "WEB_PLAYER_HOME_NEWEST_SERIES": "أحدث المسلسلات",
     "WEB_PLAYER_HOME_EMPTY": "لا يوجد شيء هنا بعد. ستظهر هنا العناوين التي تشاهدها أو تحفظها.",
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "لا توجد قنوات أو أفلام أو مسلسلات مطابقة لبحثك.",
-    "WEB_PLAYER_HOME_CHANNELS": "القنوات"
+    "WEB_PLAYER_HOME_CHANNELS": "القنوات",
+    "WEB_PLAYER_ADD_FAVOURITE": "إضافة إلى المفضلة",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "إزالة من المفضلة"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3607,7 +3609,9 @@
       "UNSUPPORTED_VIDEO": "لا يمكن لمتصفحك تشغيل تنسيق الفيديو لهذا العنوان.",
       "UNSUPPORTED_AUDIO": "لا يمكن لمتصفحك تشغيل تنسيق الصوت لهذا العنوان.",
       "SERVER": "لم يستجب الخادم. حاول مرة أخرى.",
-      "PLAYBACK": "توقف التشغيل. قد يكون المصدر غير متصل."
+      "PLAYBACK": "توقف التشغيل. قد يكون المصدر غير متصل.",
+      "TOO_MANY_FAVOURITES": "يمكنك حفظ 1000 مفضلة كحد أقصى.",
+      "FAVOURITE_UPDATE_FAILED": "تعذر تحديث المفضلة. حاول مرة أخرى."
     },
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",
     "COPIED_TO_CLIPBOARD": "تم النسخ إلى الحافظة.",

@@ -3602,7 +3602,9 @@
     "WEB_PLAYER_HOME_NEWEST_SERIES": "Newest series",
     "WEB_PLAYER_HOME_EMPTY": "Nothing here yet. Titles you watch or save will appear here.",
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "No channels, movies or series match your search.",
-    "WEB_PLAYER_HOME_CHANNELS": "Channels"
+    "WEB_PLAYER_HOME_CHANNELS": "Channels",
+    "WEB_PLAYER_ADD_FAVOURITE": "Add to favourites",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Remove from favourites"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3615,7 +3617,9 @@
       "UNSUPPORTED_VIDEO": "Your browser cannot play the video format of this title.",
       "UNSUPPORTED_AUDIO": "Your browser cannot play the audio format of this title.",
       "SERVER": "The server did not answer. Try again.",
-      "PLAYBACK": "Playback stopped. The source may be offline."
+      "PLAYBACK": "Playback stopped. The source may be offline.",
+      "TOO_MANY_FAVOURITES": "You can save at most 1000 favourites.",
+      "FAVOURITE_UPDATE_FAILED": "Could not update favourites. Try again."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",

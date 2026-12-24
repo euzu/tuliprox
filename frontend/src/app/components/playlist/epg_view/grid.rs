@@ -145,6 +145,7 @@ fn update_now_line(
     now_line_ref: &NodeRef,
     epg_window: EpgWindow,
     pixels_per_min: f64,
+    channels_ref: &NodeRef,
     recenter: bool,
 ) {
     let Some((start, stop, start_window_min)) = epg_window else { return };
@@ -157,8 +158,10 @@ fn update_now_line(
         let _ = now_line.style().set_property("width", &format!("{now_line_pos}px"));
         let _ = now_line.style().set_property("display", "block");
         if recenter {
-            let container_width = div.client_width();
-            let scroll_pos = (now_line_pos as i32 - (container_width >> 1)).max(0);
+            // A quarter of the programmes in view lies in the past, the rest shows what comes.
+            let channels_width = channels_ref.cast::<HtmlElement>().map_or(0, |channels| channels.offset_width());
+            let programmes_width = (div.client_width() - channels_width).max(0);
+            let scroll_pos = (now_line_pos as i32 - programmes_width / 4).max(0);
             div.set_scroll_left(scroll_pos);
         }
     } else {
@@ -378,7 +381,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
 
             // 2. Now line, recenter after a load, minute ticker per loaded EPG.
             let recenter = epg_window.is_some() && std::mem::take(&mut *pending_recenter.borrow_mut());
-            update_now_line(&container_ref, &now_line_ref, epg_window, rendered_zoom, recenter);
+            update_now_line(&container_ref, &now_line_ref, epg_window, rendered_zoom, &channels_ref, recenter);
             let ticker_window = now_ticker.borrow().as_ref().map(|(window, _)| *window);
             if ticker_window != Some(epg_window) {
                 if let Some((_, _, start_window_min)) = epg_window {
@@ -386,11 +389,19 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                 }
                 let interval = {
                     let container_ref = container_ref.clone();
+                    let channels_ref = channels_ref.clone();
                     let now_line_ref = now_line_ref.clone();
                     let zoom_target = zoom_target.clone();
                     let set_now_min = set_now_min.clone();
                     Interval::new(60_000, move || {
-                        update_now_line(&container_ref, &now_line_ref, epg_window, *zoom_target.borrow(), false);
+                        update_now_line(
+                            &container_ref,
+                            &now_line_ref,
+                            epg_window,
+                            *zoom_target.borrow(),
+                            &channels_ref,
+                            false,
+                        );
                         if let Some((_, _, start_window_min)) = epg_window {
                             set_now_min.set(now_minute(start_window_min));
                         }
