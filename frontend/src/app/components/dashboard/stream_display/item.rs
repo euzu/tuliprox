@@ -1,9 +1,12 @@
 use super::{
-    helpers::{build_technical_chips, is_recording_stream, render_cluster},
+    helpers::{
+        build_technical_chips, cluster_icon, is_recording_stream, render_cluster, show_viewer_headings, viewer_columns,
+        ViewerColumn,
+    },
     meter::{MeterDisplayKind, StreamMeterBadge},
 };
 use crate::{
-    app::components::{country::display_country_code, AppIcon, Chip, Country, RevealContent, ToggleSwitch},
+    app::components::{country::display_country_code, AppIcon, Chip, Country, RevealContent},
     i18n::{use_translation, YewI18n},
     model::t_fmt,
     services::PlaylistService,
@@ -40,58 +43,100 @@ fn only_time(ts: i64) -> String {
     }
 }
 
-/// The values that belong to one viewer and not to the channel.
-fn viewer_stats(stream: &StreamInfo, hide: StreamInfoFieldsSet, metrics_enabled: bool, translate: &YewI18n) -> Html {
-    let started_at = if stream.started_at == 0 { stream.ts } else { stream.started_at };
+fn column_class(column: ViewerColumn) -> &'static str {
+    match column {
+        ViewerColumn::Menu => "tp__stream-display__cell--menu",
+        ViewerColumn::User => "tp__stream-display__cell--user",
+        ViewerColumn::ClientIp => "tp__stream-display__cell--ip",
+        ViewerColumn::Country => "tp__stream-display__cell--country",
+        ViewerColumn::Duration => "tp__stream-display__cell--duration",
+        ViewerColumn::Bandwidth => "tp__stream-display__cell--bandwidth",
+        ViewerColumn::Transferred => "tp__stream-display__cell--transferred",
+        ViewerColumn::Player => "tp__stream-display__cell--player",
+    }
+}
+
+/// One cell of a viewer row: the mobile label (hidden on desktop) over the viewer value.
+fn viewer_cell(
+    column: ViewerColumn,
+    viewer: &StreamViewer,
+    head_title: &str,
+    on_menu: &Callback<MouseEvent>,
+    hide: StreamInfoFieldsSet,
+    translate: &YewI18n,
+) -> Html {
+    let stream = &viewer.stream;
+    let value = match column {
+        ViewerColumn::Menu => {
+            if is_recording_stream(stream) {
+                html! {}
+            } else {
+                html! {
+                    <button class="tp__stream-display__menu" onclick={on_menu.clone()} aria-label={translate.t("LABEL.ACTIONS")}>
+                        <AppIcon name="Handle" />
+                        <span class="tp__stream-display__menu-text">{translate.t("LABEL.ACTIONS")}</span>
+                    </button>
+                }
+            }
+        }
+        ViewerColumn::User => {
+            if is_recording_stream(stream) {
+                html! { <span class="tp__stream-display__recording-badge">{translate.t("LABEL.RECORDING")}</span> }
+            } else {
+                let own_title = (&*stream.channel.title != head_title).then(|| stream.channel.title.to_string());
+                html! {
+                    <>
+                        {viewer_name(stream, viewer.user_comment.clone(), hide)}
+                        if let Some(title) = own_title {
+                            <span class="tp__stream-display__user-comment">{title}</span>
+                        }
+                    </>
+                }
+            }
+        }
+        ViewerColumn::ClientIp => {
+            html! { <span class="tp__stream-display__cell-value--ip">{strip_port(&stream.client_ip).to_string()}</span> }
+        }
+        ViewerColumn::Country => {
+            if display_country_code(stream.country_code.as_deref()).is_some() {
+                html! { <Country country_code={stream.country_code.clone()} /> }
+            } else {
+                html! {}
+            }
+        }
+        ViewerColumn::Duration => {
+            let started_at = if stream.started_at == 0 { stream.ts } else { stream.started_at };
+            html! {
+                <span class="tp__stream-display__duration" data-ts={started_at.to_string()}>
+                    {format_duration(current_time_secs().saturating_sub(started_at))}
+                </span>
+            }
+        }
+        ViewerColumn::Bandwidth => {
+            if stream.meter_uid != 0 {
+                html! { <StreamMeterBadge uid={stream.uid} meter_uid={stream.meter_uid} kind={MeterDisplayKind::Bandwidth} /> }
+            } else {
+                html! {}
+            }
+        }
+        ViewerColumn::Transferred => {
+            if stream.meter_uid != 0 {
+                html! { <StreamMeterBadge uid={stream.uid} meter_uid={stream.meter_uid} kind={MeterDisplayKind::Transferred} /> }
+            } else {
+                html! {}
+            }
+        }
+        ViewerColumn::Player => {
+            html! { <RevealContent preview={Some(html! { &stream.user_agent })}>{&stream.user_agent}</RevealContent> }
+        }
+    };
     html! {
-        <>
-                    if !hide.contains(StreamInfoFields::HideIp) {
-                    <div class="tp__stream-display__stat tp__stream-display__stat--client">
-                        <span class="tp__stream-display__stat-label">{translate.t("LABEL.CLIENT_IP")}</span>
-                        <span class="tp__stream-display__stat-value tp__stream-display__stat-value--ip">{strip_port(&stream.client_ip).to_string()}</span>
-                    </div>
-                    }
-                    if !hide.contains(StreamInfoFields::HideCountry) && display_country_code(stream.country_code.as_deref()).is_some() {
-                        <div class="tp__stream-display__stat tp__stream-display__stat--country">
-                            <span class="tp__stream-display__stat-label">{translate.t("LABEL.COUNTRY")}</span>
-                            <span class="tp__stream-display__stat-value">
-                                <Country country_code={stream.country_code.clone()}/>
-                            </span>
-                        </div>
-                    }
-                    if !hide.contains(StreamInfoFields::HideDuration) {
-                    <div class="tp__stream-display__stat tp__stream-display__stat--duration">
-                        <span class="tp__stream-display__stat-label">{translate.t("LABEL.DURATION")}</span>
-                        <span class="tp__stream-display__stat-value tp__stream-display__duration" data-ts={started_at.to_string()}>
-                            {format_duration(current_time_secs().saturating_sub(started_at))}
-                        </span>
-                    </div>
-                    }
-                    if  metrics_enabled && stream.meter_uid != 0 && !hide.contains(StreamInfoFields::HideBandwidth) {
-                        <div class="tp__stream-display__stat">
-                            <span class="tp__stream-display__stat-label">{translate.t("LABEL.BANDWIDTH")}</span>
-                            <span class="tp__stream-display__stat-value">
-                                <StreamMeterBadge uid={stream.uid} meter_uid={stream.meter_uid} kind={MeterDisplayKind::Bandwidth} />
-                            </span>
-                        </div>
-                    }
-                    if metrics_enabled && stream.meter_uid != 0 && !hide.contains(StreamInfoFields::HideTransferred) {
-                        <div class="tp__stream-display__stat">
-                            <span class="tp__stream-display__stat-label">{translate.t("LABEL.TRANSFERRED")}</span>
-                            <span class="tp__stream-display__stat-value">
-                                <StreamMeterBadge uid={stream.uid} meter_uid={stream.meter_uid} kind={MeterDisplayKind::Transferred} />
-                            </span>
-                        </div>
-                    }
-                    if !hide.contains(StreamInfoFields::HidePlayer) {
-                    <div class="tp__stream-display__stat tp__stream-display__detail">
-                        <span class="tp__stream-display__stat-label">{translate.t("LABEL.PLAYER")}</span>
-                        <span class="tp__stream-display__stat-value">
-                            <RevealContent preview={Some(html! { &stream.user_agent })}>{&stream.user_agent}</RevealContent>
-                        </span>
-                    </div>
-                    }
-        </>
+        <div class={format!("tp__stream-display__cell {}", column_class(column))}>
+            if let Some(key) = column.label_key() {
+                <span class="tp__stream-display__cell-label">{translate.t(key)}</span>
+            }
+            {value}
+        </div>
     }
 }
 
@@ -116,11 +161,10 @@ pub struct StreamViewer {
 #[derive(Properties, PartialEq, Clone)]
 pub struct StreamDisplayItemProps {
     pub stream: Rc<StreamInfo>,
-    pub user_comment: Option<String>,
     pub metrics_enabled: bool,
     pub stream_info: Option<Rc<StreamInfoConfigDto>>,
     pub on_popup_click: Callback<(Rc<StreamInfo>, MouseEvent)>,
-    /// Everybody who watches this shared stream, or empty when the row stands for one viewer.
+    /// Everybody who watches this stream, one entry for a single viewer.
     #[prop_or_default]
     pub viewers: Vec<StreamViewer>,
 }
@@ -228,40 +272,36 @@ fn format_user_comment(user_comment: Option<String>) -> Option<String> {
 
 fn viewer_row(
     viewer: &StreamViewer,
-    head: &StreamInfo,
-    hide: StreamInfoFieldsSet,
+    head_title: &str,
+    columns: &[ViewerColumn],
     props: &StreamDisplayItemProps,
     translate: &YewI18n,
 ) -> Html {
     let stream = &viewer.stream;
-    let recording = is_recording_stream(stream);
-    // Another target can list the same stream under its own name.
-    let own_title = (stream.channel.title != head.channel.title).then(|| stream.channel.title.to_string());
     let on_menu = {
         let on_popup_click = props.on_popup_click.clone();
         let stream = Rc::clone(stream);
         Callback::from(move |event: MouseEvent| on_popup_click.emit((Rc::clone(&stream), event)))
     };
+    let hide = props.stream_info.as_ref().map_or_else(StreamInfoFieldsSet::new, |cfg| cfg.get_flags());
     html! {
         <li key={stream.uid} class="tp__stream-display__viewer">
-            if !recording {
-                <button class="tp__stream-display__menu" onclick={on_menu}>
-                    <AppIcon name="Handle" />
-                </button>
-            }
-            <div class="tp__stream-display__viewer-name">
-                if recording {
-                    <span class="tp__stream-display__recording-badge">{translate.t("LABEL.RECORDING")}</span>
-                } else {
-                    {viewer_name(stream, viewer.user_comment.clone(), hide)}
-                }
-                if let Some(title) = own_title {
-                    <span class="tp__stream-display__user-comment">{title}</span>
-                }
-            </div>
-            <div class="tp__stream-display__stats">
-                {viewer_stats(stream, hide, props.metrics_enabled, translate)}
-            </div>
+            { for columns.iter().map(|column| viewer_cell(*column, viewer, head_title, &on_menu, hide, translate)) }
+        </li>
+    }
+}
+
+/// Column headings over the viewer rows. Shown only for two or more viewers.
+fn viewer_headings(columns: &[ViewerColumn], translate: &YewI18n) -> Html {
+    html! {
+        <li class="tp__stream-display__viewer tp__stream-display__viewer--head" aria-hidden="true">
+            { for columns.iter().map(|column| html! {
+                <div class="tp__stream-display__cell">
+                    if let Some(key) = column.label_key() {
+                        <span>{translate.t(key)}</span>
+                    }
+                </div>
+            })}
         </li>
     }
 }
@@ -270,8 +310,6 @@ fn viewer_row(
 pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
     let translate = use_translation();
     let stream = props.stream.clone();
-    let is_recording = is_recording_stream(&stream);
-    let grouped = !props.viewers.is_empty();
     let chips = build_technical_chips(stream.channel.item_type, stream.channel.technical.as_ref());
 
     let epg_channel_id = stream.channel.epg_channel_id.clone();
@@ -454,109 +492,82 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
         });
     }
 
-    let handle_popup_click = {
-        let stream = stream.clone();
-        let on_popup_click = props.on_popup_click.clone();
-        Callback::from(move |event: MouseEvent| on_popup_click.emit((stream.clone(), event)))
-    };
+    let columns = viewer_columns(hide_properties, props.metrics_enabled);
+    let viewer_count = props.viewers.len();
+    let show_group = !hide_properties.contains(StreamInfoFields::HideGroup);
+    let show_shared = !hide_properties.contains(StreamInfoFields::HideShared) && stream.channel.shared;
+    let has_meta = show_group || show_shared || !chips.is_empty();
 
     html! {
         <article class="tp__stream-display__item">
-            if !is_recording && !grouped {
-                <button class="tp__stream-display__menu" onclick={handle_popup_click}>
-                    <AppIcon name="Handle" />
-                </button>
-            }
-        <div class="tp__stream-display__item-content">
             <div class="tp__stream-display__item-head">
-                <div class="tp__stream-display__identity">
-                    <div class="tp__stream-display__title-row">
-                        <div class="tp__stream-display__title-block">
-                            <div class="tp__stream-display__title-line">
-                                <div class="tp__stream-display__title">{stream.channel.title.to_string()}</div>
-                                if is_recording && !grouped {
-                                    <span class="tp__stream-display__recording-badge">{translate.t("LABEL.RECORDING")}</span>
-                                }
-                            </div>
-                            <div class="tp__stream-display__subtitle">
-                                <span class="tp__stream-display__channel_type">{render_cluster(&stream.channel)}</span>
-                                {" • "}
-                                <span class="tp__stream-display__provider">{stream.provider.clone()}</span>
-                                if grouped {
-                                    {" • "}
-                                    <span class="tp__stream-display__viewer-count">
-                                        {t_fmt(&translate, "LABEL.STREAM_VIEWERS", &[("count", &props.viewers.len().to_string())])}
-                                    </span>
-                                } else if !is_recording {
-                                    {" • "}
-                                    {viewer_name(&stream, props.user_comment.clone(), hide_properties)}
-                                }
-                            </div>
-                            if let Some(member) = stream.member_info.as_ref() {
-                                <div class="tp__stream-display__member-line">
-                                    <span class="tp__stream-display__member-label">{translate.t("LABEL.ACTIVE_MEMBER")}{": "}</span>
-                                    <span class="tp__stream-display__member-value">{format!("{} ({}) • {}", member.title, member.input_name, member.provider)}</span>
-                                </div>
-                            }
-                            if let Some((current, next_opt)) = visible_epg_programmes(
-                                epg_channel_id.as_deref(),
-                                hide_properties.contains(StreamInfoFields::HideEpg),
-                                (*current_next).as_ref(),
-                            ) {
-                                    <div class="tp__stream-display__epg">
-                                        <span class="tp__stream-display__epg-now">
-                                            <span class="tp__stream-display__epg-time">{only_time(current.start_timestamp)}</span>
-                                            {" "}
-                                            <span class="tp__stream-display__epg-title">{&current.title}</span>
-                                        </span>
-                                        if let Some(next) = next_opt.as_ref() {
-                                            <span class="tp__stream-display__epg-next">
-                                                <span class="tp__stream-display__epg-separator">{" ↦ "}</span>
-                                                <span class="tp__stream-display__epg-time">{only_time(next.start_timestamp)}</span>
-                                                {" "}
-                                                <span class="tp__stream-display__epg-title">{&next.title}</span>
-                                            </span>
-                                        }
-                                    </div>
-                            }
+                <div class="tp__stream-display__title-row">
+                    <span class="tp__stream-display__channel-icon" aria-hidden="true">
+                        <AppIcon name={cluster_icon(stream.channel.item_type)} />
+                    </span>
+                    <div class="tp__stream-display__title-block">
+                        <div class="tp__stream-display__title">{stream.channel.title.to_string()}</div>
+                        <div class="tp__stream-display__subtitle">
+                            <span class="tp__stream-display__provider">{stream.provider.clone()}</span>
                         </div>
+                        if let Some(member) = stream.member_info.as_ref() {
+                            <div class="tp__stream-display__member-line">
+                                <span class="tp__stream-display__member-label">{translate.t("LABEL.ACTIVE_MEMBER")}{": "}</span>
+                                <span class="tp__stream-display__member-value">{format!("{} ({}) \u{2022} {}", member.title, member.input_name, member.provider)}</span>
+                            </div>
+                        }
+                        if let Some((current, next_opt)) = visible_epg_programmes(
+                            epg_channel_id.as_deref(),
+                            hide_properties.contains(StreamInfoFields::HideEpg),
+                            (*current_next).as_ref(),
+                        ) {
+                            <div class="tp__stream-display__epg">
+                                <span class="tp__stream-display__epg-now">
+                                    <span class="tp__stream-display__epg-time">{only_time(current.start_timestamp)}</span>
+                                    {" "}
+                                    <span class="tp__stream-display__epg-title">{&current.title}</span>
+                                </span>
+                                if let Some(next) = next_opt.as_ref() {
+                                    <span class="tp__stream-display__epg-next">
+                                        <span class="tp__stream-display__epg-separator">{" \u{21a6} "}</span>
+                                        <span class="tp__stream-display__epg-time">{only_time(next.start_timestamp)}</span>
+                                        {" "}
+                                        <span class="tp__stream-display__epg-title">{&next.title}</span>
+                                    </span>
+                                }
+                            </div>
+                        }
                     </div>
                 </div>
-           </div>
-           <div class="tp__stream-display__row">
-            <div class="tp__stream-display__stats">
-                    if !hide_properties.contains(StreamInfoFields::HideGroup) {
-                    <div class="tp__stream-display__stat tp__stream-display__stat--category">
-                        <span class="tp__stream-display__stat-label">{translate.t("LABEL.GROUP")}</span>
-                        <span class="tp__stream-display__stat-value">{stream.channel.group.to_string()}</span>
-                    </div>
-                    }
-                    if !hide_properties.contains(StreamInfoFields::HideShared) {
-                    <div class="tp__stream-display__stat">
-                        <span class="tp__stream-display__stat-label">{translate.t("LABEL.SHARED")}</span>
-                        <span class="tp__stream-display__stat-value"><ToggleSwitch value={stream.channel.shared} readonly={true} compact={true}/></span>
-                    </div>
-                    }
-                    if !grouped {
-                        {viewer_stats(&stream, hide_properties, props.metrics_enabled, &translate)}
-                    }
+                <div class="tp__stream-display__head-meta">
+                    <span class="tp__stream-display__channel_type">{render_cluster(&stream.channel)}</span>
+                    <span class="tp__stream-display__viewer-count">
+                        {t_fmt(&translate, "LABEL.STREAM_VIEWERS", &[("count", &viewer_count.to_string())])}
+                    </span>
                 </div>
-           </div>
-           <div class="tp__stream-display__row">
-                if !chips.is_empty() {
-                    <div class="tp__stream-display__chips">
-                        { for chips.into_iter().map(|(label, chip_class)| html! {
-                            <Chip label={label} class={Some(format!("tp__stream-display__chip {chip_class}"))} />
-                        })}
-                    </div>
-                }
             </div>
-            if grouped {
-                <ul class="tp__stream-display__viewers">
-                    { for props.viewers.iter().map(|viewer| viewer_row(viewer, &stream, hide_properties, props, &translate)) }
-                </ul>
+            if has_meta {
+                <div class="tp__stream-display__meta">
+                    if show_group {
+                        <span class="tp__stream-display__meta-item">
+                            <span class="tp__stream-display__meta-label">{translate.t("LABEL.GROUP")}</span>
+                            <span class="tp__stream-display__meta-value">{stream.channel.group.to_string()}</span>
+                        </span>
+                    }
+                    if show_shared {
+                        <Chip label={translate.t("LABEL.SHARED")} class={Some("tp__stream-display__chip tp__stream-display__chip--container")} />
+                    }
+                    { for chips.into_iter().map(|(label, chip_class)| html! {
+                        <Chip label={label} class={Some(format!("tp__stream-display__chip {chip_class}"))} />
+                    })}
+                </div>
             }
-        </div>
+            <ul class="tp__stream-display__viewers">
+                if show_viewer_headings(viewer_count) {
+                    {viewer_headings(&columns, &translate)}
+                }
+                { for props.viewers.iter().map(|viewer| viewer_row(viewer, &stream.channel.title, &columns, props, &translate)) }
+            </ul>
         </article>
     }
 }
