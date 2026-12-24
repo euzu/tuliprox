@@ -3,7 +3,7 @@ name: Matchday
 version: 0.1.0
 api_version: 1
 # host-v1-4 (guide-programmes) is new in this release.
-min_tuliprox_version: 3.4.22
+min_tuliprox_version: 3.4.25
 category: automation
 author: tuliprox
 homepage: https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday

@@ -22,8 +22,8 @@ use crate::{
     },
     model::{Config, ConfigTarget},
     repository::{
-        epg_query_channels_by_storage_key, iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist,
-        BPlusTreeQuery, LockedReceiverStream,
+        epg_query_channels_by_storage_key, epg_query_channels_ignoring_case, iter_raw_m3u_target_playlist,
+        iter_raw_xtream_target_playlist, BPlusTreeQuery, LockedReceiverStream,
     },
     utils::{canonicalize_untrusted_epg_id, with_folded_epg_id, EpgIdOutputCase, FileLockManager},
 };
@@ -620,8 +620,8 @@ pub(in crate::api) async fn query_channels_epg_programmes(
         return Ok(None);
     };
     let keys = channel_ids.iter().map(|id| canonicalize_untrusted_epg_id(id, target.epg_id_case())).collect();
-    let found = epg_query_channels_by_storage_key(&app_state.app_config.file_locks, &epg_path, keys).await?;
-    let rows = found.into_iter().map(|(_, channel)| channel.map_or_else(Vec::new, |c| into_window(c, from, to)));
+    let found = epg_query_channels_ignoring_case(&app_state.app_config.file_locks, &epg_path, keys).await?;
+    let rows = found.into_iter().map(|channel| channel.map_or_else(Vec::new, |c| into_window(c, from, to)));
     Ok(Some(rows.collect()))
 }
 

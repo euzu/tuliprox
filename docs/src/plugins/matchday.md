@@ -68,8 +68,8 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 
 ## Requirements
 
-- tuliprox **3.4.22 or newer**. The manifest sets `min_tuliprox_version: 3.4.22`; an older host marks the plugin
-  invalid with ``it needs tuliprox 3.4.22 or newer, this is <version>``.
+- tuliprox **3.4.25 or newer**. The manifest sets `min_tuliprox_version: 3.4.25`; an older host marks the plugin
+  invalid with ``it needs tuliprox 3.4.25 or newer, this is <version>``.
 - The host contract `managed-channel-hooks-v1-1`, the host imports `host-v1-2` and `host-v1-4`, and plugin SDK 1.1.0.
 - Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url`), the
   OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key), the Jolpica-F1 API
@@ -203,7 +203,8 @@ sources:
 - The titles come from the guide that the previous update stored for the target, so a new guide counts one update later.
 - It works for bindings on a target. An input has no stored guide.
 - Streams that name the game come first, unless an `ordering` rule says otherwise. With `fallback_streams: best_only` a
-  normal channel is therefore used only when no other stream shows the game.
+  normal channel is therefore used only when no other stream shows the game. While a game is live, the stream it began
+  with stays first; set `ordering.pin_top_stream_while_live: false` when a better stream should take over at once.
 
 ### 3. Team mode
 
@@ -749,7 +750,7 @@ is open`, `off-season` or `the game has no matched stream`).
 
 ### The plugin is invalid or never loads
 
-An older host reports ``it needs tuliprox 3.4.22 or newer``. A host without `managed-channel-hooks-v1-1` or
+An older host reports ``it needs tuliprox 3.4.25 or newer``. A host without `managed-channel-hooks-v1-1` or
 `host-v1-4` cannot load the component at all. Approving without all four capabilities leaves the plugin unable to run
 its task or its network calls.
 

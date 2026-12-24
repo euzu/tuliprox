@@ -1523,8 +1523,17 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
     assert!(after.channels.iter().all(|channel| channel.failover_group == after.channels[0].failover_group));
     assert!(format!("{:?}", after.channels).contains("https://provider.example/20.ts"));
 
-    // The user keeps the channel out.
+    // The user keeps the channel out, also while the game runs.
+    mock::set_now(start + 600);
+    let live = reconcile(&with_linear, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(live.channels.len(), 3);
     crate::state::user::set_correction("Provider A", "20", Some("ignore")).expect("the correction is stored");
     let ignored = reconcile(&with_linear, &request("Main TV")).expect("the reconcile succeeds");
+    assert_eq!(ignored.channels.len(), 2);
     assert!(!format!("{:?}", ignored.channels).contains("/20.ts"));
+
+    // A pinned event counts without the guide.
+    crate::state::user::set_correction("Provider A", "20", Some("evt-1")).expect("the correction is stored");
+    let pinned = reconcile(&with_linear, &request("Other TV")).expect("the reconcile succeeds");
+    assert!(format!("{:?}", pinned.channels).contains("/20.ts"));
 }

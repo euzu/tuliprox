@@ -180,7 +180,10 @@ guide has no programmes in the answer, and a programme without a title is left o
 guide is the one of the previous update.
 
 Limits: 200 channel ids of 256 bytes each and 14 days per call. The answer ends after 5000 programmes; a
-plugin that gets so many asks again from the channel the answer ended in. The host waits at most 2 seconds.
+plugin that gets so many asks again from the channel the answer ended in. When a single channel fills the
+whole answer, it has to go on with the next channel, or use a shorter time range: the same request gives the
+same answer. The host waits at most 2 seconds. A channel id that differs from the guide only in upper and lower
+case is found as well.
 
 Errors: `forbidden`, `invalid-args:<reason>`, `unknown-target:<name>`, and `unavailable` (the target has no
 stored guide, it could not be read, or CLI mode).

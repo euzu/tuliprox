@@ -41,8 +41,7 @@ const PREGAME_SECS: i64 = 60 * 60;
 /// How long after the start of a game its programme may begin.
 const LATE_START_SECS: i64 = 30 * 60;
 /// Titles with one of these words are not the game itself.
-const NOT_LIVE_WORDS: [&str; 8] =
-    ["replay", "repeat", "encore", "classic", "classics", "highlights", "wiederholung", "rediffusion"];
+const NOT_LIVE_WORDS: [&str; 6] = ["replay", "repeat", "encore", "highlights", "wiederholung", "rediffusion"];
 
 /// One linear channel of a source, with the leagues the source searches.
 pub struct LinearChannel<'a> {
@@ -112,6 +111,39 @@ fn read_programmes(
     Ok(found)
 }
 
+/// A linear channel as one stream of `event`.
+pub fn stream_of_event(
+    keywords: &KeywordSet,
+    stream: &InventoryStream,
+    event: &Event,
+    method: MatchMethod,
+    title: Option<&str>,
+) -> MatchedStream {
+    let keyword = keywords.match_stream(
+        Some(&stream.stream_key),
+        &stream.name,
+        &event_identity_text(event),
+        title,
+        Some(&stream.group),
+    );
+    MatchedStream {
+        stream_key: stream.stream_key.clone(),
+        input_name: stream.input.clone(),
+        group: stream.group.clone(),
+        stream_name: stream.name.clone(),
+        url: stream.url.clone(),
+        local_broadcast: has_local_broadcast(event),
+        event_id: event.id.clone(),
+        segment: None,
+        feed_side: None,
+        feed_team_id: None,
+        keyword: keyword.map(|keyword| keyword.label),
+        match_type: StreamMatchType::Event,
+        match_method: Some(method.as_str().to_string()),
+        program_title: title.map(str::to_string),
+    }
+}
+
 /// The linear channels that show an event of their leagues, as streams of it.
 pub fn match_titles(input: &TitleMatchInput<'_>, channels: &[LinearChannel<'_>]) -> Vec<MatchedStream> {
     let TitleMatchInput { settings, target, events, aliases, now, deadline_unix } = *input;
@@ -152,7 +184,7 @@ pub fn match_titles(input: &TitleMatchInput<'_>, channels: &[LinearChannel<'_>])
     let keyword_set = KeywordSet::new(&lifecycle.keywords);
     let mut streams = Vec::new();
     let mut seen: BTreeSet<(u32, String)> = BTreeSet::new();
-    for ((start, leagues), programmes) in slots {
+    for ((_, leagues), programmes) in slots {
         if clock::now_unix() >= deadline_unix {
             warn!("`{target}`: the time for guide titles is spent; the rest waits for the next update");
             break;
@@ -163,7 +195,11 @@ pub fn match_titles(input: &TitleMatchInput<'_>, channels: &[LinearChannel<'_>])
             .filter(|event| programmes.iter().any(|programme| covers_start(programme, event.start_unix)))
             .map(|event| (event.id.clone(), (*event).clone()))
             .collect();
-        let Some(day) = time::local_date(&tz, start).filter(|_| !pool.is_empty()) else { continue };
+        // A pregame show can begin the day before its event.
+        let days: BTreeSet<_> = pool.values().filter_map(|event| time::local_date(&tz, event.start_unix)).collect();
+        if days.is_empty() {
+            continue;
+        }
         let config = MatcherConfig {
             search_leagues: leagues.to_vec(),
             user_tz: tz,
@@ -182,44 +218,22 @@ pub fn match_titles(input: &TitleMatchInput<'_>, channels: &[LinearChannel<'_>])
         );
         for programme in programmes {
             let stream = channels[programme.channel as usize].stream;
-            let event = texts_of(programme).iter().find_map(|text| {
-                matcher
-                    .match_stream(i64::from(programme.channel), text, day)
-                    .into_iter()
-                    .filter(|outcome| outcome.is_matched())
-                    .find_map(|outcome| outcome.event)
-                    .filter(|event| covers_start(programme, event.start_unix))
-            });
+            let texts = texts_of(programme);
+            let event =
+                texts.iter().flat_map(|text| days.iter().map(move |day| (text, *day))).find_map(|(text, day)| {
+                    matcher
+                        .match_stream(i64::from(programme.channel), text, day)
+                        .into_iter()
+                        .filter(|outcome| outcome.is_matched())
+                        .find_map(|outcome| outcome.event)
+                        .filter(|event| covers_start(programme, event.start_unix))
+                });
             let Some(event) = event else { continue };
             if !seen.insert((programme.channel, event.id.clone())) {
                 continue;
             }
             debug!("`{target}`: `{}` shows event `{}` as `{}`", stream.name, event.id, programme.title);
-            let keyword = keyword_set
-                .match_stream(
-                    Some(&stream.stream_key),
-                    &stream.name,
-                    &event_identity_text(&event),
-                    Some(&programme.title),
-                    Some(&stream.group),
-                )
-                .map(|keyword| keyword.label);
-            streams.push(MatchedStream {
-                stream_key: stream.stream_key.clone(),
-                input_name: stream.input.clone(),
-                group: stream.group.clone(),
-                stream_name: stream.name.clone(),
-                url: stream.url.clone(),
-                local_broadcast: has_local_broadcast(&event),
-                event_id: event.id,
-                segment: None,
-                feed_side: None,
-                feed_team_id: None,
-                keyword,
-                match_type: StreamMatchType::Event,
-                match_method: Some(MatchMethod::Epg.as_str().to_string()),
-                program_title: Some(programme.title.clone()),
-            });
+            streams.push(stream_of_event(&keyword_set, stream, &event, MatchMethod::Epg, Some(&programme.title)));
         }
     }
     streams
@@ -310,13 +324,16 @@ mod tests {
     }
 
     /// The event ids the channel "ESPN 2" is matched to with these programmes.
-    fn matched(events: &[Event], rows: Vec<GuideProgramme>) -> Vec<String> {
+    fn matched(events: &[Event], rows: Vec<GuideProgramme>) -> Vec<String> { matched_in("nfl", events, rows) }
+
+    fn matched_in(league: &str, events: &[Event], rows: Vec<GuideProgramme>) -> Vec<String> {
         mock::reset();
         mock::set_now(KICKOFF - 5 * HOUR);
         for row in rows {
             mock::set_guide_programme("TV", "espn2.us", row);
         }
-        let settings = Settings::parse(r#"{"leagues":["nfl"],"timezone":"UTC","days_ahead":3}"#).expect("settings");
+        let settings = Settings::parse(&format!(r#"{{"leagues":["{league}"],"timezone":"UTC","days_ahead":3}}"#))
+            .expect("settings");
         let stream = InventoryStream {
             stream_key: "7".to_string(),
             name: "ESPN 2".to_string(),
@@ -333,7 +350,7 @@ mod tests {
             now: clock::now_unix(),
             deadline_unix: clock::now_unix() + 2,
         };
-        let found = match_titles(&input, &[LinearChannel { stream: &stream, leagues: vec!["nfl".to_string()] }]);
+        let found = match_titles(&input, &[LinearChannel { stream: &stream, leagues: vec![league.to_string()] }]);
         assert!(found.iter().all(|stream| stream.match_method.as_deref() == Some("epg") && stream.stream_key == "7"));
         found.into_iter().map(|stream| stream.event_id).collect()
     }
@@ -366,6 +383,29 @@ mod tests {
         // A preview that ends before the game is not the game.
         let preview = GuideProgramme { stop: KICKOFF, ..row(KICKOFF - 1800, title, None) };
         assert!(matched(&game, vec![preview]).is_empty());
+    }
+
+    #[test]
+    fn a_programme_can_begin_the_day_before_the_event() {
+        // 00:15 in the time zone of the user.
+        let start = KICKOFF + 6 * HOUR + 900;
+        let card = Event {
+            league: "ufc".to_string(),
+            sport: "mma".to_string(),
+            name: "UFC 315: Muhammad vs. Della Maddalena".to_string(),
+            short_name: "UFC 315".to_string(),
+            ..event("evt-1", start)
+        };
+        let title = "UFC 315: Muhammad vs. Della Maddalena";
+        assert_eq!(matched_in("ufc", &[card.clone()], vec![row(start, title, None)]), ["evt-1"]);
+        assert_eq!(matched_in("ufc", &[card], vec![row(start - 45 * 60, title, None)]), ["evt-1"]);
+    }
+
+    #[test]
+    fn classic_is_part_of_event_names() {
+        let game = [event("evt-1", KICKOFF)];
+        let teams = Some("Detroit Lions at Kansas City Chiefs");
+        assert_eq!(matched(&game, vec![row(KICKOFF, "NFL Winter Classic", teams)]), ["evt-1"]);
     }
 
     #[test]

@@ -116,6 +116,7 @@ lists the files behind `template_path` (one file or a directory) in merge order 
 the template names each file defines. `${env:VAR}` references are served unresolved. `?name=<file>` (the `name`
 argument of `list_template_files` over MCP) reads one file alone; when all texts exceed the MCP response limit,
 the MCP answer leaves them out with `texts_omitted` and a `note` and keeps name, hash and template names.
+A single file over the limit needs a higher limit or the REST API.
 `PUT /api/v1/config/template-files/{name}` saves one file hash-checked (409 on conflict) after validating the
 complete set in memory - the template files, the inline templates of `source.yml` and the mapping files, the
 target filters, the mappings and the user filters of `api-proxy.yml` - and

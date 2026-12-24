@@ -589,7 +589,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "list_mapping_files",
-        description: "List the mapping files behind mapping_path in load order, each with its raw text and `hash`. change_mapping_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file. When the texts do not fit the response limit, the answer leaves them out (`texts_omitted` and a `note` say so) and keeps name, hash and mapping_ids; read one file with the `name` argument.",
+        description: "List the mapping files behind mapping_path in load order, each with its raw text and `hash`. change_mapping_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file. When the texts do not fit the response limit, the answer leaves them out (`texts_omitted` and a `note` say so) and keeps name, hash and mapping_ids; read one file with the `name` argument. A single file over the limit needs a higher `mcp.max_response_bytes` or the REST API.",
         input_schema: CONFIG_FILE_LIST_SCHEMA,
         method: McpToolMethod::Get,
         path: "/config/mapping-files",
@@ -615,7 +615,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "list_template_files",
-        description: "List the template files behind template_path in load order, each with its raw text and `hash`. change_template_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file. When the texts do not fit the response limit, the answer leaves them out (`texts_omitted` and a `note` say so) and keeps name, hash and template_names; read one file with the `name` argument.",
+        description: "List the template files behind template_path in load order, each with its raw text and `hash`. change_template_files needs this hash for save, rename and delete, and the raw text keeps the comments of an entry that moves to another file. When the texts do not fit the response limit, the answer leaves them out (`texts_omitted` and a `note` say so) and keeps name, hash and template_names; read one file with the `name` argument. A single file over the limit needs a higher `mcp.max_response_bytes` or the REST API.",
         input_schema: CONFIG_FILE_LIST_SCHEMA,
         method: McpToolMethod::Get,
         path: "/config/template-files",

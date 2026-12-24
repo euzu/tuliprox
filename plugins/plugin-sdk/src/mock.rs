@@ -219,6 +219,12 @@ pub(crate) fn guide_programmes(
     from: i64,
     to: i64,
 ) -> Result<Vec<crate::guide::GuideProgramme>, String> {
+    if channel_ids.len() > 200 || channel_ids.iter().any(|id| id.len() > 256) {
+        return Err("invalid-args:at most 200 channel ids of 256 bytes".to_string());
+    }
+    if to <= from || to.saturating_sub(from) > 14 * 24 * 60 * 60 {
+        return Err("invalid-args:the time range must be positive and at most 14 days".to_string());
+    }
     with(|host| {
         if !host.guide.iter().any(|(name, ..)| name == target) {
             return Err("unavailable".to_string());
@@ -236,6 +242,7 @@ pub(crate) fn guide_programmes(
             rows.sort_by_key(|row| row.start);
             found.extend(rows);
         }
+        found.truncate(5000);
         Ok(found)
     })
 }

@@ -1805,11 +1805,14 @@ pub(super) fn merged_catchup_members(groups: &[tuliprox_repository::PendingFailo
     members.len().saturating_sub(published)
 }
 
-/// Whether a successful run counts as a new publication. STRM, plugin and Subsonic outputs do not report what they
-/// wrote, so a target with one of them always counts.
+/// Whether a successful run counts as a new publication. STRM and plugin outputs do not report what they wrote, so a
+/// target with one of them always counts. A music target counts when it has no lineup of its own: next to a kept lineup
+/// the analytics still describe that lineup.
 pub(super) fn publishes(target: &ConfigTarget, lineup_written: bool) -> bool {
+    let has = |kinds: &[TargetType]| kinds.iter().any(|kind| target.has_output(*kind));
     lineup_written
-        || [TargetType::Strm, TargetType::Plugin, TargetType::Subsonic].iter().any(|kind| target.has_output(*kind))
+        || has(&[TargetType::Strm, TargetType::Plugin])
+        || (has(&[TargetType::Subsonic]) && !has(&[TargetType::M3u, TargetType::Xtream]))
 }
 
 #[allow(clippy::too_many_lines)]

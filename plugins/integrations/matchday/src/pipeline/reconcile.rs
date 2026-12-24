@@ -13,13 +13,18 @@
 
 use super::{
     cached_events, channel_number,
-    guide_titles::{match_titles, LinearChannel, TitleMatchInput},
+    guide_titles::{match_titles, stream_of_event, LinearChannel, TitleMatchInput},
     Renderer, MAX_CHANNELS, MAX_PROGRAMMES,
 };
 use crate::{
     cache,
-    lifecycle::{plan_channels, LifecycleInput, LifecyclePlan, MatchedStream, PlannedChannel, StreamMatchType},
-    logos, numbering,
+    lifecycle::{
+        identity::base_event_id, plan_channels, KeywordSet, LifecycleInput, LifecyclePlan, MatchedStream,
+        PlannedChannel, PreviousChannel, StreamMatchType,
+    },
+    logos,
+    matching::result::MatchMethod,
+    numbering,
     settings::FallbackStreams,
     state::{
         fingerprint,
@@ -274,19 +279,28 @@ fn linear_streams(
     hook_started: i64,
 ) -> Result<Vec<MatchedStream>, String> {
     let mut channels = Vec::new();
+    let mut pinned = Vec::new();
+    let keywords = KeywordSet::new(&settings.lifecycle().keywords);
     for (input, inventory) in inventories {
         let Some(source) = settings.source_for(input).filter(|source| !source.linear.is_empty()) else { continue };
         let leagues = if source.leagues.is_empty() { settings.league_codes() } else { source.leagues };
-        channels.extend(
-            inventory
-                .values()
-                .filter(|stream| !stream.epg_id.is_empty() && source.linear.matches(&stream.name))
-                .filter(|stream| corrections.get(input, &stream.stream_key) != Some(user::IGNORE))
-                .map(|stream| LinearChannel { stream, leagues: leagues.clone() }),
-        );
+        for stream in inventory.values() {
+            if stream.epg_id.is_empty() || !source.linear.matches(&stream.name) {
+                continue;
+            }
+            match corrections.get(input, &stream.stream_key) {
+                None => channels.push(LinearChannel { stream, leagues: leagues.clone() }),
+                // A user's choice replaces the guide. An ignored channel names no event.
+                Some(event_id) => pinned.extend(
+                    events
+                        .get(event_id)
+                        .map(|event| stream_of_event(&keywords, stream, event, MatchMethod::UserCorrected, None)),
+                ),
+            }
+        }
     }
     if channels.is_empty() {
-        return Ok(Vec::new());
+        return Ok(pinned);
     }
     let aliases = user::matcher_aliases()?;
     let input = TitleMatchInput {
@@ -297,7 +311,23 @@ fn linear_streams(
         now: hook_started,
         deadline_unix: hook_started.saturating_add(GUIDE_BUDGET_SECS),
     };
-    Ok(match_titles(&input, &channels))
+    pinned.extend(match_titles(&input, &channels));
+    Ok(pinned)
+}
+
+/// The previous channels without members the user ignored or pinned to another
+/// event. A running game keeps its other members.
+fn without_corrected(state: &PlanState, corrections: &user::Corrections) -> Vec<PreviousChannel> {
+    let mut channels = state.previous();
+    for channel in &mut channels {
+        let event_id = channel.event_id.as_str();
+        channel.members.retain(|member| {
+            corrections
+                .get(&member.input, &member.stream_key)
+                .is_none_or(|target| target == event_id || target == base_event_id(event_id))
+        });
+    }
+    channels
 }
 
 /// The `reconcile` body.
@@ -407,7 +437,7 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
     let input_state = LifecycleInput {
         streams,
         events: all_events,
-        previous: previous.as_ref().map(PlanState::previous).unwrap_or_default(),
+        previous: previous.as_ref().map(|state| without_corrected(state, &corrections)).unwrap_or_default(),
         occupied_numbers: BTreeSet::new(),
         now_unix: now,
         last_reset_unix: previous.as_ref().and_then(|state| state.last_reset_unix),

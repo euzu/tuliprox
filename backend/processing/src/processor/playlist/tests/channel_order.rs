@@ -343,6 +343,8 @@ fn an_output_without_a_write_report_always_counts_as_published() {
 
     assert!(!publishes(&m3u, false));
     assert!(publishes(&m3u, true));
-    assert!(publishes(&target("{type: m3u}, {type: subsonic}"), false));
+    assert!(publishes(&target("{type: subsonic}"), false));
+    assert!(!publishes(&target("{type: m3u}, {type: subsonic}"), false), "the kept lineup keeps its analytics");
+    assert!(publishes(&target("{type: m3u}, {type: subsonic}"), true));
     assert!(publishes(&target("{type: m3u}, {type: strm, directory: strm, style: kodi}"), false));
 }

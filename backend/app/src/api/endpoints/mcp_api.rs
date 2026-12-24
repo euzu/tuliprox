@@ -721,7 +721,7 @@ async fn call_tool_in(
         redact_split_stream_json(&raw_text)
     } else if matches!(tool.name(), "list_mapping_files" | "list_template_files") && status.is_success() {
         // All texts together can exceed the limit; leave them out instead of cutting the JSON.
-        let bytes = read_capped(response.into_body(), REDACT_BODY_LIMIT).await;
+        let bytes = read_capped(response.into_body(), REDACT_BODY_LIMIT.max(max_bytes)).await;
         config_file_list_text(&bytes, max_bytes)
     } else if !tool.redact_secrets() {
         let bytes = read_capped(response.into_body(), max_bytes).await;
@@ -933,11 +933,12 @@ fn config_file_list_text(bytes: &[u8], max_bytes: usize) -> String {
             file
         })
         .collect();
-    let answer = json!({
-        "files": files,
-        "texts_omitted": true,
-        "note": "The file texts do not fit the response limit and were left out; read one file with the name argument.",
-    });
+    let note = if files.len() == 1 {
+        "The text of this file does not fit the response limit; raise mcp.max_response_bytes or read it over the REST API."
+    } else {
+        "The file texts do not fit the response limit and were left out; read one file with the name argument."
+    };
+    let answer = json!({ "files": files, "texts_omitted": true, "note": note });
     let text = serde_json::to_string(&answer).unwrap_or_default();
     if text.len() <= max_bytes {
         text
@@ -4115,6 +4116,15 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0]["name"], "b.yml");
         assert_eq!(files[0]["text"], b_map);
+
+        std::fs::write(
+            mapping_dir.join("b.yml"),
+            b_map.repeat(3).replace("mappings:\n  mapping:\n    - id: news\n", ""),
+        )
+        .unwrap();
+        let (_, reply) = post(&router, &call("list_mapping_files", json!({ "name": "b.yml" })), &headers).await;
+        let text = tool_text(&reply);
+        assert!(text.contains("mcp.max_response_bytes"), "a file over the limit names a way out: {text}");
 
         let (_, reply) = post(&router, &call("list_mapping_files", json!({ "name": "nope.yml" })), &headers).await;
         assert_eq!(reply["result"]["isError"], true, "an unknown name is an error: {}", tool_text(&reply));
