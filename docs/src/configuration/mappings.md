@@ -129,9 +129,10 @@ texts come from `GET /api/v1/config/mapping-files` (`list_mapping_files` over MC
   while the request is prepared, gives `400`, `404` or `500`; nothing was changed then, so load the file list again.
 - Undoing leaves a file alone when it was edited again; the answer is then `500`. The backups are
   copied before the first change, an edit made after that is not in them. New files have no backup.
-- A save swaps the old and the new file in one step on Linux. On other systems, and on file systems that cannot do
-  that (some network mounts), the name is free for a moment. If the server stops right then, the file is missing: copy
-  it back from the backup directory.
+- Saves and renames happen in one step on Linux. On other systems, and on file systems that cannot do that (some
+  network mounts), the name is free for a moment. If the server stops right then, the file is missing. Look for a hidden
+  file that ends in `.tmp` in the same directory first, it holds the latest content. Otherwise copy the file back from
+  the backup directory.
 
 When the mapping files change elsewhere (another tab, a save through the API, a hand edit), the page reloads
 the list if nothing is unsaved. With unsaved text it only shows a hint; the reload button there discards the

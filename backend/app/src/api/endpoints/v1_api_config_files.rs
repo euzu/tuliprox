@@ -30,7 +30,7 @@ use std::{
     path::{Component, PathBuf},
     sync::Arc,
 };
-use tuliprox_core::utils::{exchange_files, move_file_to_free_name};
+use tuliprox_core::utils::{exchange_files, move_file_to_free_name, rename_to_free_name};
 
 /// Largest accepted config file text, in bytes.
 pub(crate) const MAX_CONFIG_FILE_TEXT_BYTES: usize = 1024 * 1024;
@@ -1243,7 +1243,8 @@ async fn blocking_io<T: Send + 'static>(
     tokio::task::spawn_blocking(task).await.unwrap_or_else(|err| Err(std::io::Error::other(err)))
 }
 
-/// Gives a file its new name, but never replaces another file.
+/// Gives a file its new name, but never replaces another file. `from` is one of the hidden names, or both names were
+/// already renamed in one step.
 async fn move_to_free_name(from: &std::path::Path, to: &std::path::Path) -> Result<(), ApplyError> {
     let paths = (from.to_path_buf(), to.to_path_buf());
     match blocking_io(move || move_file_to_free_name(&paths.0, &paths.1)).await {
@@ -1345,15 +1346,30 @@ async fn undo_mutation(mutation: &FileMutation) -> Result<(), ApplyError> {
     }
 }
 
-/// The file has one of the two names all the time.
+/// The file has one of the two names all the time where the file system can rename in one step.
 async fn move_checked(from: &std::path::Path, to: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
-    move_to_free_name(from, to).await?;
+    let paths = (from.to_path_buf(), to.to_path_buf());
+    match blocking_io(move || rename_to_free_name(&paths.0, &paths.1)).await {
+        Ok(true) => {}
+        Ok(false) => return move_by_hidden_name(from, to, checked).await,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(changed_elsewhere(to)),
+        Err(err) => return Err(access_error(err, from)),
+    }
     let err = match tokio::fs::read(to).await {
         Ok(bytes) if bytes == checked => return Ok(()),
         Ok(_) => changed_elsewhere(from),
         Err(err) => err.into(),
     };
     Err(put_back(to, from, err).await)
+}
+
+/// For file systems that cannot refuse a taken name: only a hidden name is ever removed.
+async fn move_by_hidden_name(from: &std::path::Path, to: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
+    let aside = set_aside(from, checked).await?;
+    match move_to_free_name(&aside, to).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(put_back(&aside, from, err).await),
+    }
 }
 
 async fn remove_checked(path: &std::path::Path, checked: &[u8]) -> Result<(), ApplyError> {
@@ -2002,6 +2018,26 @@ mod tests {
         assert!(swap_in(&draft, &path, b"old").await.is_ok());
         assert_eq!(std::fs::read(&path).expect("read"), b"new");
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn renaming_works_without_a_rename_that_refuses_taken_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("dir");
+        let (from, taken, free) = (dir.path().join("a.yml"), sub.join("b.yml"), sub.join("c.yml"));
+        std::fs::write(&from, "a").expect("write");
+        std::fs::write(&taken, "b").expect("write");
+        assert!(conflict(&move_by_hidden_name(&from, &free, b"other").await));
+        assert!(conflict(&move_by_hidden_name(&from, &taken, b"a").await));
+        assert_eq!(names_in(dir.path()), ["a.yml", "sub"]);
+        assert_eq!(names_in(&sub), ["b.yml"]);
+        assert_eq!(std::fs::read(&from).expect("read"), b"a");
+        assert_eq!(std::fs::read(&taken).expect("read"), b"b");
+        assert!(move_by_hidden_name(&from, &free, b"a").await.is_ok());
+        assert_eq!(names_in(dir.path()), ["sub"]);
+        assert_eq!(names_in(&sub), ["b.yml", "c.yml"]);
+        assert_eq!(std::fs::read(&free).expect("read"), b"a");
     }
 
     #[tokio::test]
