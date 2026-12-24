@@ -190,7 +190,7 @@ mod tests {
             url: format!("http://p.invalid/live/u/p/{id}.ts").into(),
             group: group.into(),
             item_type,
-            xtream_cluster: XtreamCluster::try_from(item_type).expect("cluster"),
+            xtream_cluster: XtreamCluster::from(item_type),
             ..Default::default()
         }
     }

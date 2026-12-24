@@ -77,7 +77,7 @@ fn targets_of(sources: &SourcesConfigDto, items: &[Rc<UiPlaylistItem>]) -> Vec<S
         .sources
         .iter()
         .filter(|source| parents.iter().all(|parent| source.inputs.iter().any(|input| input.as_ref() == *parent)))
-        .flat_map(|source| source.targets.iter().map(|target| target.name.to_string()))
+        .flat_map(|source| source.targets.iter().map(|target| target.name.clone()))
         .collect()
 }
 
