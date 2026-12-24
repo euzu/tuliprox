@@ -67,6 +67,7 @@ mod group_order;
 pub(in crate::api::endpoints) mod inspect_common;
 pub(in crate::api::endpoints) mod items;
 mod overrides;
+pub(in crate::api::endpoints) use overrides::{stored_item_keys, stored_item_state};
 mod recording;
 mod resources;
 mod routes;

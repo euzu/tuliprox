@@ -60,7 +60,7 @@ const EPG_SEARCH_MAX_LIMIT: u32 = 50;
 /// Upper bound of matches one search collects before it stops collecting.
 const EPG_SEARCH_MAX_MATCHES: usize = 500;
 /// Every override item kind, in file section order.
-const ALL_KINDS: [OverrideItemKind; 3] = [OverrideItemKind::Live, OverrideItemKind::Vod, OverrideItemKind::Series];
+const ALL_KINDS: [OverrideItemKind; 3] = OverrideItemKind::ALL;
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -497,7 +497,7 @@ async fn scan_input_item_matches(
 
 /// Override keys found in the stored playlists of an input and its aliases, and the item kinds
 /// whose inventory is complete. Only a complete kind can prove an entry orphaned.
-struct OrphanInventory {
+pub(in crate::api::endpoints) struct OrphanInventory {
     keys: HashSet<(OverrideItemKind, Arc<str>)>,
     scanned: HashSet<OverrideItemKind>,
 }
@@ -1396,7 +1396,20 @@ fn status_is_loaded_successfully(status: &crate::processing::input_cache::InputS
         && status.clusters.values().all(|cluster| cluster.status == crate::processing::input_cache::ClusterState::Ok)
 }
 
-fn orphan_state(inventory: Option<&OrphanInventory>, kind: OverrideItemKind, id: &str) -> OverrideEntryState {
+/// The override keys an input and its accounts have stored, `None` when they are not known for sure.
+pub(in crate::api::endpoints) async fn stored_item_keys(
+    app_state: &Arc<AppState>,
+    parent: &ConfigInput,
+    aliases: &InputAliasMap,
+) -> Option<OrphanInventory> {
+    scan_input_orphan_inventory(app_state, parent, aliases).await.ok().flatten()
+}
+
+pub(in crate::api::endpoints) fn stored_item_state(
+    inventory: Option<&OrphanInventory>,
+    kind: OverrideItemKind,
+    id: &str,
+) -> OverrideEntryState {
     match inventory {
         Some(inventory) if inventory.keys.contains(&(kind, Arc::from(id))) => OverrideEntryState::Active,
         Some(inventory) if inventory.scanned.contains(&kind) => OverrideEntryState::Orphaned,
@@ -1421,7 +1434,7 @@ fn push_orphan_entries(
                 kind,
                 id: id.clone(),
                 hint: item.hint.clone(),
-                state: orphan_state(inventory, kind, id),
+                state: stored_item_state(inventory, kind, id),
             });
         }
     }

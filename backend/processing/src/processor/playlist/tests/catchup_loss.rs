@@ -283,9 +283,11 @@ async fn bouquet_rejection_is_its_own_reason() {
     let target = target_with(None, vec![]);
     let bouquet_dto =
         shared::model::PlaylistClusterBouquetDto { live: Some(vec!["Kids".to_string()]), vod: None, series: None };
-    let bouquet =
-        tuliprox_core::model::TargetBouquetFilter::from_dto(shared::model::TargetBouquetDto::whitelist(bouquet_dto))
-            .expect("bouquet parses");
+    let bouquet = tuliprox_core::model::TargetBouquetFilter::from_dto(
+        shared::model::TargetBouquetDto::whitelist(bouquet_dto),
+        Arc::default(),
+    )
+    .expect("bouquet parses");
     let groups = vec![
         PlaylistGroup {
             id: 1,

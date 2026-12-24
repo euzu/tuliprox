@@ -12,7 +12,7 @@ use shared::{
     },
     utils::Internable,
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use tuliprox_core::model::{
     ClusterUpdateRejection, ConfigInput, ConfigRename, ConfigTarget, FilterOutcome, TransformStage,
 };
@@ -49,9 +49,11 @@ async fn execute_pipe_applies_target_bouquet_prefilter() {
 
     let bouquet_dto =
         shared::model::PlaylistClusterBouquetDto { live: Some(vec!["Kids".to_string()]), vod: None, series: None };
-    let filter =
-        tuliprox_core::model::TargetBouquetFilter::from_dto(shared::model::TargetBouquetDto::whitelist(bouquet_dto))
-            .unwrap();
+    let filter = tuliprox_core::model::TargetBouquetFilter::from_dto(
+        shared::model::TargetBouquetDto::whitelist(bouquet_dto),
+        Arc::default(),
+    )
+    .unwrap();
 
     let (mut processed, _outcome) =
         execute_pipe(&target, &vec![], &mut fetched, &mut duplicates, false, Some(&filter), &NoPlugins, None)
@@ -111,9 +113,11 @@ async fn execute_pipe_prefilter_does_not_suppress_allowed_duplicate() {
 
     let bouquet_dto =
         shared::model::PlaylistClusterBouquetDto { live: Some(vec!["Kids".to_string()]), vod: None, series: None };
-    let filter =
-        tuliprox_core::model::TargetBouquetFilter::from_dto(shared::model::TargetBouquetDto::whitelist(bouquet_dto))
-            .unwrap();
+    let filter = tuliprox_core::model::TargetBouquetFilter::from_dto(
+        shared::model::TargetBouquetDto::whitelist(bouquet_dto),
+        Arc::default(),
+    )
+    .unwrap();
 
     let (mut processed, _outcome) =
         execute_pipe(&target, &vec![], &mut fetched, &mut duplicates, false, Some(&filter), &NoPlugins, None)

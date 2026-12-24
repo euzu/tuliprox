@@ -1,5 +1,6 @@
 pub mod bulk_edit;
 pub mod bulk_tools;
+pub mod channel_choice;
 pub mod channel_order_panel;
 pub mod detail_panel;
 pub mod edit_panel;

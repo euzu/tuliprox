@@ -6,27 +6,33 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use shared::{
     error::TuliproxError,
     model::{
-        permission::Permission, TargetBouquetDto, TargetBouquetStatusDto, TargetBouquetStreamEventDto, XtreamCluster,
+        permission::Permission, ChangeBouquetChannelsDto, ChosenChannelDto, ChosenChannelsDto, OverrideEntryState,
+        OverrideItemKind, SaveTargetBouquetDto, TargetBouquetDto, TargetBouquetMode, TargetBouquetStatusDto,
+        TargetBouquetStreamEventDto, XtreamCluster,
     },
 };
-use std::sync::Arc;
-use tuliprox_core::model::{ConfigInput, ConfigInputFlags, ConfigTarget, SourcesConfig};
+use std::{collections::BTreeMap, sync::Arc};
+use tuliprox_core::model::{ConfigInput, ConfigInputFlags, ConfigTarget, InputAliasMap, SourcesConfig};
+
+const MAX_CHANNEL_NAME_CHARS: usize = 200;
 
 pub fn target_bouquet_api_register_with_permissions(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
     let read_routes = Router::new()
         .route("/target-bouquets/status", get(get_target_bouquet_status))
         .route("/target-bouquets/groups", get(get_target_bouquet_groups))
+        .route("/target-bouquets/channels", get(get_target_bouquet_channels))
         .layer(permission_layer!(app_state, Permission::PlaylistRead));
 
     let write_routes = Router::new()
         .route("/target-bouquets/selection", put(save_target_bouquet_handler))
         .route("/target-bouquets/selection", delete(delete_target_bouquet_handler))
+        .route("/target-bouquets/channels", post(change_target_bouquet_channels))
         .layer(permission_layer!(app_state, Permission::PlaylistWrite));
 
     Router::new().merge(read_routes).merge(write_routes)
@@ -36,8 +42,10 @@ pub fn target_bouquet_api_register_unprotected() -> Router<Arc<AppState>> {
     Router::new()
         .route("/target-bouquets/status", get(get_target_bouquet_status))
         .route("/target-bouquets/groups", get(get_target_bouquet_groups))
+        .route("/target-bouquets/channels", get(get_target_bouquet_channels))
         .route("/target-bouquets/selection", put(save_target_bouquet_handler))
         .route("/target-bouquets/selection", delete(delete_target_bouquet_handler))
+        .route("/target-bouquets/channels", post(change_target_bouquet_channels))
 }
 
 #[derive(serde::Deserialize)]
@@ -84,6 +92,7 @@ async fn target_summary(state: &AppState, target_name: &str) -> Result<Option<Ta
                 .map(Vec::len)
                 .sum()
         }),
+        channel_count: active_bouquet.map_or(0, |value| value.bouquet.channel_count()),
     }))
 }
 
@@ -218,11 +227,7 @@ async fn get_target_bouquet_groups(
 ) -> Response {
     let sources = app_state.app_config.sources.load();
     let Some((target, inputs)) = resolve_target_with_inputs(&sources, &query.target) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("Target '{}' not found", query.target) })),
-        )
-            .into_response();
+        return target_not_found(&query.target);
     };
     drop(sources);
 
@@ -269,23 +274,166 @@ async fn get_target_bouquet_groups(
 async fn save_target_bouquet_handler(
     State(app_state): State<Arc<AppState>>,
     Query(query): Query<TargetBouquetQuery>,
-    Json(bouquet): Json<TargetBouquetDto>,
+    Json(mut bouquet): Json<SaveTargetBouquetDto>,
 ) -> Response {
     let sources = app_state.app_config.sources.load();
-    let Some(target) = sources.get_target_by_name(&query.target) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("Target '{}' not found", query.target) })),
-        )
-            .into_response();
+    let Some((target, inputs)) = resolve_target_with_inputs(&sources, &query.target) else {
+        return target_not_found(&query.target);
     };
-
-    match tuliprox_repository::save_target_bouquet(&app_state.app_config, &target.name, bouquet).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response(),
-        Err(err) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": err.to_string() }))).into_response()
+    let aliases = InputAliasMap::from_inputs(&sources.inputs);
+    drop(sources);
+    if let Some(channels) = bouquet.channels.take() {
+        match channels_by_parent(channels, &inputs, &aliases) {
+            Ok(channels) => bouquet.channels = Some(channels),
+            Err(input) => return unknown_input(&target.name, &input),
         }
     }
+
+    let saved = tuliprox_repository::update_target_bouquet(&app_state.app_config, &target.name, |stored| {
+        let SaveTargetBouquetDto { mode, groups, channels } = bouquet;
+        // A stored file that can not be read is replaced, the editor says so.
+        let channels =
+            channels.unwrap_or_else(|| stored.ok().flatten().map(|stored| stored.channels).unwrap_or_default());
+        if mode == TargetBouquetMode::Blacklist && !channels.is_empty() {
+            return Err(BouquetChangeError::Refused(
+                "This target has single channels. Remove them before you change to the mode 'blacklist'",
+            ));
+        }
+        Ok(TargetBouquetDto { mode, groups, channels })
+    });
+    match saved.await {
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Why a change of a bouquet did not happen.
+enum BouquetChangeError {
+    /// The change does not fit the stored bouquet.
+    Refused(&'static str),
+    Storage(TuliproxError),
+}
+
+impl From<TuliproxError> for BouquetChangeError {
+    fn from(err: TuliproxError) -> Self { Self::Storage(err) }
+}
+
+impl IntoResponse for BouquetChangeError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            Self::Refused(reason) => (StatusCode::CONFLICT, reason.to_string()),
+            Self::Storage(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+        (status, Json(serde_json::json!({ "error": message }))).into_response()
+    }
+}
+
+/// Files the channels under the parent of their account. `Err` names an input the target does not have.
+fn channels_by_parent(
+    channels: BTreeMap<String, ChosenChannelsDto>,
+    inputs: &[Arc<ConfigInput>],
+    aliases: &InputAliasMap,
+) -> Result<BTreeMap<String, ChosenChannelsDto>, String> {
+    let mut by_parent: BTreeMap<String, ChosenChannelsDto> = BTreeMap::new();
+    for (input, mut chosen) in channels {
+        let parent = aliases.parent_of(&input).unwrap_or(&input);
+        if !inputs.iter().any(|known| known.name.as_ref() == parent) {
+            return Err(input);
+        }
+        let known = by_parent.entry(parent.to_string()).or_default();
+        for kind in OverrideItemKind::ALL {
+            let named = std::mem::take(chosen.of_kind_mut(kind));
+            known.of_kind_mut(kind).extend(named.into_iter().filter_map(|(id, name)| {
+                let id = id.trim();
+                (!id.is_empty()).then(|| (id.to_string(), name.trim().chars().take(MAX_CHANNEL_NAME_CHARS).collect()))
+            }));
+        }
+    }
+    Ok(by_parent)
+}
+
+fn unknown_input(target: &str, input: &str) -> Response {
+    let message = format!("Target '{target}' has no input '{input}'");
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+async fn change_target_bouquet_channels(
+    State(app_state): State<Arc<AppState>>,
+    Query(query): Query<TargetBouquetQuery>,
+    Json(mut change): Json<ChangeBouquetChannelsDto>,
+) -> Response {
+    let sources = app_state.app_config.sources.load();
+    let Some((target, inputs)) = resolve_target_with_inputs(&sources, &query.target) else {
+        return target_not_found(&query.target);
+    };
+    let aliases = InputAliasMap::from_inputs(&sources.inputs);
+    drop(sources);
+
+    match channels_by_parent(change.add, &inputs, &aliases) {
+        Ok(add) => change.add = add,
+        Err(input) => return unknown_input(&target.name, &input),
+    }
+    // Channels of an input that the target lost can still be removed, by the name they are stored under.
+    change.remove = change
+        .remove
+        .into_iter()
+        .map(|(input, chosen)| (aliases.parent_of(&input).map_or(input.clone(), str::to_string), chosen))
+        .collect();
+
+    let saved = tuliprox_repository::update_target_bouquet(&app_state.app_config, &target.name, |stored| {
+        let mut bouquet = stored?.unwrap_or_default();
+        bouquet.change_channels(change).map_err(BouquetChangeError::Refused)?;
+        Ok::<_, BouquetChangeError>(bouquet)
+    });
+    match saved.await {
+        Ok(bouquet) => Json(bouquet).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// The single channels of a target, with those that their input no longer has marked.
+async fn get_target_bouquet_channels(
+    State(app_state): State<Arc<AppState>>,
+    Query(query): Query<TargetBouquetQuery>,
+) -> Response {
+    let sources = app_state.app_config.sources.load();
+    let Some((target, inputs)) = resolve_target_with_inputs(&sources, &query.target) else {
+        return target_not_found(&query.target);
+    };
+    let aliases = InputAliasMap::from_inputs(&sources.inputs);
+    drop(sources);
+    let stored = match tuliprox_repository::load_target_bouquet(&app_state.app_config, &target.name).await {
+        Ok(stored) => stored.map(|file| file.bouquet.channels).unwrap_or_default(),
+        Err(err) => return BouquetChangeError::Storage(err).into_response(),
+    };
+
+    let mut channels = Vec::new();
+    for (input_name, chosen) in stored {
+        let parent = inputs.iter().find(|input| input.name.as_ref() == input_name);
+        let inventory = match parent {
+            Some(input) => super::v1_api_playlist::stored_item_keys(&app_state, input, &aliases).await,
+            None => None,
+        };
+        for kind in OverrideItemKind::ALL {
+            for (id, name) in chosen.of_kind(kind) {
+                // The target can not get anything from an input that it no longer has.
+                let state = match parent {
+                    Some(_) => super::v1_api_playlist::stored_item_state(inventory.as_ref(), kind, id),
+                    None => OverrideEntryState::Orphaned,
+                };
+                let (input, id, name) = (input_name.clone(), id.clone(), name.clone());
+                channels.push(ChosenChannelDto { input, kind, id, name, state });
+            }
+        }
+    }
+    let mut response = Json(channels).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn target_not_found(target: &str) -> Response {
+    (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": format!("Target '{target}' not found") })))
+        .into_response()
 }
 
 async fn delete_target_bouquet_handler(
@@ -294,11 +442,7 @@ async fn delete_target_bouquet_handler(
 ) -> Response {
     let sources = app_state.app_config.sources.load();
     let Some(target) = sources.get_target_by_name(&query.target) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("Target '{}' not found", query.target) })),
-        )
-            .into_response();
+        return target_not_found(&query.target);
     };
 
     match tuliprox_repository::delete_target_bouquet(&app_state.app_config, &target.name).await {
@@ -457,6 +601,69 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let events: Vec<TargetBouquetStreamEventDto> = serde_json::from_slice(&body).unwrap();
         assert!(matches!(events.first(), Some(TargetBouquetStreamEventDto::Selection { bouquet: None })));
+    }
+
+    async fn call(router: &Router, method: &str, path: &str, body: Option<serde_json::Value>) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/target-bouquets/{path}?target=living_room"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn single_channels_are_changed_one_by_one_and_survive_a_save_of_the_groups() {
+        use serde_json::json;
+        let temp_dir = TempDir::new().unwrap();
+        let app_state = setup_test_app_state(&temp_dir);
+        let router = target_bouquet_api_register_unprotected().with_state(Arc::clone(&app_state));
+        let live = |ids: serde_json::Value| json!({ "provider1": { "live": ids } });
+
+        let (status, _) = call(&router, "POST", "channels", Some(json!({ "add": live(json!({ "7": "One" })) }))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "everything is published, one more channel would leave the rest out");
+        let unknown = json!({ "replace": true, "add": { "unconnected": { "live": { "7": "One" } } } });
+        assert_eq!(call(&router, "POST", "channels", Some(unknown)).await.0, StatusCode::BAD_REQUEST);
+
+        let choose = json!({ "replace": true, "add": live(json!({ "7": " One ", " ": "blank" })) });
+        assert_eq!(call(&router, "POST", "channels", Some(choose)).await.0, StatusCode::OK);
+        let add = |id: &str| json!({ "add": live(json!({ id: "Next" })) });
+        let (first, second) = tokio::join!(
+            call(&router, "POST", "channels", Some(add("8"))),
+            call(&router, "POST", "channels", Some(add("9")))
+        );
+        assert_eq!((first.0, second.0), (StatusCode::OK, StatusCode::OK));
+
+        let groups = json!({ "mode": "whitelist", "groups": { "live": ["News"], "vod": null, "series": null } });
+        assert_eq!(call(&router, "PUT", "selection", Some(groups.clone())).await.0, StatusCode::OK);
+        let blacklist = json!({ "mode": "blacklist", "groups": groups["groups"] });
+        assert_eq!(call(&router, "PUT", "selection", Some(blacklist)).await.0, StatusCode::CONFLICT);
+
+        let (status, body) = call(&router, "GET", "channels", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let channels: Vec<ChosenChannelDto> = serde_json::from_str(&body).unwrap();
+        let found: Vec<_> = channels.iter().map(|channel| (channel.id.as_str(), channel.name.as_str())).collect();
+        assert_eq!(found, [("7", "One"), ("8", "Next"), ("9", "Next")]);
+        assert!(channels.iter().all(|channel| channel.state == OverrideEntryState::Unknown), "no playlist is stored");
+
+        let stored = tuliprox_repository::load_target_bouquet(&app_state.app_config, "living_room").await.unwrap();
+        assert_eq!(stored.unwrap().bouquet.groups.live, Some(vec!["News".to_string()]));
+
+        let mut unknown = groups.clone();
+        unknown["channels"] = json!({ "unconnected": { "live": { "7": "One" } } });
+        assert_eq!(call(&router, "PUT", "selection", Some(unknown)).await.0, StatusCode::BAD_REQUEST);
+
+        let remove = json!({ "remove": live(json!({ "7": "", "8": "", "9": "" })) });
+        assert_eq!(
+            call(&router, "POST", "channels", Some(remove)).await.0,
+            StatusCode::OK,
+            "the group is still chosen"
+        );
+        assert_eq!(call(&router, "GET", "channels", None).await.1, "[]");
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ That makes it usable both for IPTV players and for media-server-oriented workflo
 
 - filter channels and groups
 - manage target-specific group bouquets in whitelist or blacklist mode from the Source Editor
+- publish only a few chosen channels in a target, or add single channels to its groups, from the Explorer
 - let users pick their own groups in the Web UI, as whitelist or as blacklist that shows new groups by default
 - let users order their Xtream categories (provider order, A-Z, Z-A, or custom)
 - rename or normalize entries

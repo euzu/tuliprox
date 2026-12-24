@@ -1394,6 +1394,11 @@
     "LASTFM_DISABLED": "Last.fm forwarding is disabled in the Subsonic settings."
   },
   "LABEL": {
+    "TARGET_CHANNELS": "Single channels in the target",
+    "TARGET_CHANNELS_ONLY": "Publish only these",
+    "TARGET_CHANNELS_ADD": "Add to target",
+    "TARGET_CHANNELS_REMOVE": "Remove from target",
+    "TARGET_CHANNEL_MISSING": "Not in the input any more",
     "BATCH": "Batch",
     "EXPAND_COLLAPSE": "Expand or collapse",
     "COLLAPSE_ALIASES": "Collapse aliases of {name}",
@@ -3796,6 +3801,11 @@
       }
     },
     "TARGET_BOUQUET": {
+      "CONFIRM_ONLY": "Publish only the {count} selected channels in target \"{target}\"? Chosen groups and channels of the same kind are replaced.",
+      "CHANNELS_SAVED": "Saved for target \"{target}\". The next playlist update applies it.",
+      "CONFIRM_LAST_CHANNEL": "This is the last choice of this target. Without it the target publishes everything. Remove it?",
+      "CHANNELS_HINT": "These channels are published in addition to the chosen groups. Add more in the Explorer: select channels and choose \"Add to target\".",
+      "STATUS_CHANNELS": "Whitelist · {count} groups, {channels} channels",
       "CHANGES_APPLY_ON_UPDATE": "Changes are applied by the next playlist update.",
       "NO_FILTER": "No bouquet filter",
       "NO_TARGETS": "No targets configured.",
