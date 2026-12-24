@@ -40,6 +40,13 @@
       "placeholder": "form.ytdlp_path.placeholder",
       "row": true
     },
+    "ytdlp_cookies_file": {
+      "type": "string",
+      "title": "form.ytdlp_cookies_file.title",
+      "description": "form.ytdlp_cookies_file.description",
+      "placeholder": "form.ytdlp_cookies_file.placeholder",
+      "row": true
+    },
     "invidious_instances": {
       "type": "array",
       "items": {
