@@ -1,15 +1,5 @@
 use shared::model::{RecordingKind, RecordingTaskDto, TransferStatusDto};
 use std::{collections::HashMap, rc::Rc};
-use yew::prelude::AttrValue;
-
-/// Playback hand-off emitted by the recordings page. Playing the file is
-/// wired by the owner of the page, not by this module.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordingPlay {
-    pub id: AttrValue,
-    pub title: AttrValue,
-    pub duration_secs: Option<u32>,
-}
 
 /// Kind filter of the recordings page. Live captures show only under `All`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,15 +180,6 @@ pub fn partition_recordings(tasks: &[Rc<RecordingTaskDto>], filter: RecordingFil
         }
     }
     RecordingSections { running: sorted_group(running), finished: sorted_group(finished) }
-}
-
-/// The play hand-off for one finished recording.
-pub fn play_request(task: &RecordingTaskDto) -> RecordingPlay {
-    RecordingPlay {
-        id: AttrValue::from(task.id.clone()),
-        title: AttrValue::from(headline(task)),
-        duration_secs: duration_secs(task),
-    }
 }
 
 #[cfg(test)]
@@ -455,21 +436,14 @@ mod tests {
     }
 
     #[test]
-    fn play_request_carries_id_headline_and_duration() {
-        let mut item = finished("rec-1", RecordingKind::Vod, 10);
-        item.title = "Task".to_string();
-        item.program_title = Some("The Film".to_string());
-        item.program_start = Some(0);
-        item.program_end = Some(5400);
-        let play = play_request(&item);
-        assert_eq!(play.id.as_ref(), "rec-1");
-        assert_eq!(play.title.as_ref(), "The Film");
-        assert_eq!(play.duration_secs, Some(5400));
-
-        let mut bare = task("rec-2", TransferStatusDto::Completed, RecordingKind::Vod);
-        bare.title = "Bare".to_string();
-        let play = play_request(&bare);
-        assert_eq!(play.title.as_ref(), "Bare");
-        assert_eq!(play.duration_secs, None);
+    fn unchanged_recordings_keep_their_cards() {
+        let old = [Rc::new(finished("a", RecordingKind::Vod, 1)), Rc::new(finished("b", RecordingKind::Vod, 2))];
+        let mut grown = finished("b", RecordingKind::Vod, 2);
+        grown.transferred_bytes += 1;
+        let waiting = task("c", TransferStatusDto::Queued, RecordingKind::Vod);
+        let merged = merge_tasks(&old, &[finished("a", RecordingKind::Vod, 1), grown.clone(), waiting]);
+        assert_eq!(merged.len(), 2, "one that waits is not kept");
+        assert!(Rc::ptr_eq(&merged[0], &old[0]));
+        assert_eq!(*merged[1], grown);
     }
 }

@@ -2,7 +2,7 @@ use super::super::progress::{resume_position_secs, PlayProgressTarget};
 use crate::services::TitleKind;
 use shared::model::{
     CatalogDetailsDto, CatalogEpisodeDto, CatalogGroupDto, CatalogSeasonDto, CatalogTitleDto, CatalogTitlePageDto,
-    SearchRequest, WatchProgressDto, WatchProgressKind,
+    SearchRequest, WatchProgressDto, WatchProgressKind, WebPlayerTitleDto,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -16,7 +16,7 @@ pub const HOVER_BACKDROP_DELAY_MS: u32 = 250;
 /// Payload emitted when the user starts playback from the catalog or details view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayRequest {
-    pub virtual_id: u32,
+    pub item: WebPlayerTitleDto,
     pub title: String,
     pub progress: Option<PlayProgressTarget>,
     /// The episode after this one in the order the details page showed, already built to play.
@@ -25,7 +25,19 @@ pub struct PlayRequest {
 
 impl PlayRequest {
     pub fn new(virtual_id: u32, title: String, progress: Option<PlayProgressTarget>) -> Self {
-        Self { virtual_id, title, progress, next_episode: None }
+        Self { item: WebPlayerTitleDto::VirtualId(virtual_id), title, progress, next_episode: None }
+    }
+
+    pub fn recording(id: String, title: String) -> Self {
+        Self { item: WebPlayerTitleDto::RecordingId(id), title, progress: None, next_episode: None }
+    }
+
+    /// Id in the playlist, which a recording does not have.
+    pub fn virtual_id(&self) -> Option<u32> {
+        match self.item {
+            WebPlayerTitleDto::VirtualId(id) => Some(id),
+            WebPlayerTitleDto::RecordingId(_) => None,
+        }
     }
 
     /// The same request with `next_episode` attached.
@@ -854,8 +866,10 @@ mod tests {
             CatalogSeasonDto { season: 1, episodes: vec![sample_episode(11, 1, 5), sample_episode(12, 1, 1)] },
         ];
         let requests = episode_play_requests("Show", 10, &seasons, &HashMap::new(), true);
-        let pairs: Vec<_> =
-            requests.iter().map(|r| (r.virtual_id, r.next_episode.as_ref().map(|next| next.virtual_id))).collect();
+        let pairs: Vec<_> = requests
+            .iter()
+            .filter_map(|r| Some((r.virtual_id()?, r.next_episode.as_ref().and_then(|next| next.virtual_id()))))
+            .collect();
         assert_eq!(pairs, [(30, Some(31)), (31, Some(32)), (32, Some(11)), (11, Some(12)), (12, None)]);
     }
 
@@ -880,10 +894,13 @@ mod tests {
             },
         );
         let requests = episode_play_requests("Show", 10, &seasons, &progress, true);
-        assert_eq!(requests.iter().map(|r| r.virtual_id).collect::<Vec<_>>(), vec![101, 102, 301]);
+        assert_eq!(requests.iter().filter_map(|r| r.virtual_id()).collect::<Vec<_>>(), vec![101, 102, 301]);
         let first = &requests[0];
-        assert_eq!(first.next_episode.as_ref().map(|r| r.virtual_id), Some(102));
-        assert_eq!(first.next_episode.as_ref().and_then(|r| r.next_episode.as_ref()).map(|r| r.virtual_id), Some(301));
+        assert_eq!(first.next_episode.as_ref().and_then(|r| r.virtual_id()), Some(102));
+        assert_eq!(
+            first.next_episode.as_ref().and_then(|r| r.next_episode.as_ref()).and_then(|r| r.virtual_id()),
+            Some(301)
+        );
         let last = first.next_episode.clone().and_then(|r| r.next_episode.clone()).unwrap_or(first.clone());
         assert_eq!(last.next_episode, None);
         assert_eq!(

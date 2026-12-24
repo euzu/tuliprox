@@ -12,7 +12,9 @@ use crate::{
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
 use gloo_timers::{callback::Interval, future::TimeoutFuture};
-use shared::model::{WatchProgressDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto};
+use shared::model::{
+    WatchProgressDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
+};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
@@ -72,7 +74,7 @@ enum Shown {
 /// so quick switching never holds two places.
 #[derive(Default)]
 struct Wish {
-    title: Option<u32>,
+    title: Option<WebPlayerTitleDto>,
     /// What stays on the page when nothing shall play.
     problem: Option<Problem>,
     /// Grows with every wish, also for the same title again.
@@ -298,12 +300,13 @@ struct Player {
 }
 
 impl Player {
-    fn play(self: &Rc<Self>, title: Option<u32>, progress: Option<PlayProgressTarget>) {
-        self.progress.start_title(title.and(progress));
+    fn play(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, progress: Option<PlayProgressTarget>) {
+        self.progress.start_title(title.as_ref().and(progress));
         self.change(title, None);
     }
 
-    fn change(self: &Rc<Self>, title: Option<u32>, problem: Option<Problem>) {
+    fn change(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, problem: Option<Problem>) {
+        let shown = if title.is_some() { Shown::Loading } else { nothing(problem) };
         let start = {
             let mut wish = self.wish.borrow_mut();
             wish.title = title;
@@ -311,7 +314,7 @@ impl Player {
             wish.number = wish.number.wrapping_add(1);
             !std::mem::replace(&mut wish.starting, true)
         };
-        self.shown.set(if title.is_some() { Shown::Loading } else { nothing(problem) });
+        self.shown.set(shown);
         if start {
             let player = Rc::clone(self);
             spawn_local(async move { player.run().await });
@@ -322,10 +325,10 @@ impl Player {
         loop {
             let (title, problem, number, previous) = {
                 let wish = self.wish.borrow();
-                (wish.title, wish.problem, wish.number, wish.session.clone())
+                (wish.title.clone(), wish.problem, wish.number, wish.session.clone())
             };
-            let shown = if let Some(virtual_id) = title {
-                self.start(virtual_id, previous).await
+            let shown = if let Some(title) = title {
+                self.start(title, previous).await
             } else {
                 self.stop(previous).await;
                 nothing(problem)
@@ -340,8 +343,8 @@ impl Player {
         }
     }
 
-    async fn start(&self, virtual_id: u32, previous: Option<String>) -> Shown {
-        let request = WebPlayerStartDto { virtual_id, client: media::client(), replaces: previous.clone() };
+    async fn start(&self, title: WebPlayerTitleDto, previous: Option<String>) -> Shown {
+        let request = WebPlayerStartDto { title, client: media::client(), replaces: previous.clone() };
         match self.service.start(&request).await {
             Ok(Some(session)) => {
                 self.wish.borrow_mut().session = Some(session.session_id.clone());
@@ -380,8 +383,8 @@ impl Player {
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct WebPlayerStageProps {
-    /// The title to play; `None` stops.
-    pub virtual_id: Option<u32>,
+    /// The title to play.
+    pub item: WebPlayerTitleDto,
     /// Watch progress coordinates for movies and episodes; `None` for live channels.
     #[prop_or_default]
     pub progress: Option<PlayProgressTarget>,
@@ -537,8 +540,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     }
     {
         let (ended, panel_cancelled, countdown) = (ended.clone(), panel_cancelled.clone(), countdown.clone());
-        let next_id = props.next_episode.as_ref().map(|request| request.virtual_id);
-        use_effect_with((props.virtual_id, next_id), move |_| {
+        let next_id = props.next_episode.as_ref().map(|request| request.item.clone());
+        use_effect_with((props.item.clone(), next_id), move |_| {
             ended.set(false);
             panel_cancelled.set(false);
             countdown.set(AutoplayCountdown::default());
@@ -570,7 +573,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     }
     {
         let (video_ref, stage_ref) = (video.clone(), stage_ref.clone());
-        let is_live = props.progress.is_none();
+        let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
         use_key_down((dialog_shown, is_live, pip), move |event: &KeyboardEvent| {
@@ -617,8 +620,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
 
     {
         let player = Rc::clone(&player);
-        use_effect_with((props.virtual_id, props.progress), move |(virtual_id, progress)| {
-            player.play(*virtual_id, *progress);
+        use_effect_with((props.item.clone(), props.progress), move |(item, progress)| {
+            player.play(Some(item.clone()), *progress);
         });
     }
     {
@@ -681,8 +684,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     }
 
     let retry = {
-        let (player, virtual_id, progress) = (Rc::clone(&player), props.virtual_id, props.progress);
-        Callback::from(move |()| player.play(virtual_id, progress))
+        let (player, item, progress) = (Rc::clone(&player), props.item.clone(), props.progress);
+        Callback::from(move |()| player.play(Some(item.clone()), progress))
     };
     let on_fullscreen = {
         let stage_ref = stage_ref.clone();

@@ -5,7 +5,7 @@ use crate::{
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
         web_player::{
-            RecordingPlay, RecordingsView, TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerTitles,
+            TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerRecordings, WebPlayerTitles,
             WebProgressGate,
         },
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
@@ -139,12 +139,7 @@ pub fn ApiUserView() -> Html {
         tabs.push(tab(TAB_MOVIES, translate.t("LABEL.WEB_PLAYER_MOVIES"), "Movie", movies));
         tabs.push(tab(TAB_SERIES, translate.t("LABEL.SERIES"), "Series", series));
         if *recordings_available {
-            // Playing a recording is wired by a later step; for now the
-            // page only hands the choice over.
-            let recordings = while_open(
-                TAB_RECORDINGS,
-                html! { <RecordingsView on_play={Callback::<RecordingPlay>::noop()} covered={false} refresh_tick={0} /> },
-            );
+            let recordings = while_open(TAB_RECORDINGS, html! { <WebPlayerRecordings /> });
             tabs.push(tab(TAB_RECORDINGS, translate.t("LABEL.WEB_PLAYER_RECORDINGS"), "Record", recordings));
         }
     }

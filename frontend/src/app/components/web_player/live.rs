@@ -17,7 +17,7 @@ use crate::{
     services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
 };
-use shared::model::{PlayerFavouriteKind, UserLiveChannelDto, UserLiveGroupDto};
+use shared::model::{PlayerFavouriteKind, UserLiveChannelDto, UserLiveGroupDto, WebPlayerTitleDto};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -410,7 +410,7 @@ pub fn WebPlayerLive() -> Html {
     let picture = match &*playing {
         Some(channel) => html! {
             <>
-                <WebPlayerStage virtual_id={channel.virtual_id} tools={channel_buttons} />
+                <WebPlayerStage item={WebPlayerTitleDto::VirtualId(channel.virtual_id)} tools={channel_buttons} />
                 <div class="tp__web-live__title">
                     <h2>{ &channel.name }</h2>
                     <span>{ &channel.group }</span>

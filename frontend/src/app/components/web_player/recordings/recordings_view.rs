@@ -1,8 +1,8 @@
 use super::{
-    super::titles::search_query_from_request,
+    super::titles::{search_query_from_request, PlayRequest},
     model::{
         channel_label, display_ts, duration_secs, format_duration, headline, merge_tasks, partition_recordings,
-        play_request, size_bytes, RecordingFilter, RecordingPlay, RecordingSections, SnapshotGuard,
+        size_bytes, RecordingFilter, RecordingSections, SnapshotGuard,
     },
 };
 use crate::{
@@ -22,7 +22,7 @@ use yew::prelude::*;
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct RecordingsViewProps {
-    pub on_play: Callback<RecordingPlay>,
+    pub on_play: Callback<PlayRequest>,
     /// A playing title lies over this page.
     #[prop_or_default]
     pub covered: bool,
@@ -52,7 +52,7 @@ struct RecordingCardProps {
     item: Rc<RecordingTaskDto>,
     running: bool,
     locale: String,
-    on_play: Callback<RecordingPlay>,
+    on_play: Callback<PlayRequest>,
 }
 
 impl PartialEq for RecordingCardProps {
@@ -77,7 +77,7 @@ fn RecordingCard(props: &RecordingCardProps) -> Html {
     let play_onclick = {
         let on_play = props.on_play.clone();
         let item = Rc::clone(item);
-        Callback::from(move |_: String| on_play.emit(play_request(&item)))
+        Callback::from(move |_: String| on_play.emit(PlayRequest::recording(item.id.clone(), headline(&item))))
     };
     let play_label = translate.t("LABEL.WEB_PLAYER_PLAY");
 
@@ -123,7 +123,7 @@ fn render_card_grid(
     items: &Rc<Vec<Rc<RecordingTaskDto>>>,
     running: bool,
     locale: &str,
-    on_play: &Callback<RecordingPlay>,
+    on_play: &Callback<PlayRequest>,
 ) -> Html {
     html! {
         <div class="tp__web-player-recordings__grid">
@@ -145,7 +145,7 @@ fn render_group(
     items: &Rc<Vec<Rc<RecordingTaskDto>>>,
     running: bool,
     locale: &str,
-    on_play: &Callback<RecordingPlay>,
+    on_play: &Callback<PlayRequest>,
 ) -> Html {
     html! {
         <section class="tp__web-player-recordings__group">
@@ -162,7 +162,7 @@ struct RecordingsBody {
     sections: RecordingSections,
     narrowed: bool,
     locale: String,
-    on_play: Callback<RecordingPlay>,
+    on_play: Callback<PlayRequest>,
     on_retry: Callback<()>,
 }
 
@@ -264,9 +264,11 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
         let latest = Rc::clone(&latest);
         let failed = failed.clone();
         let guard = guard.clone();
-        let websocket = Rc::clone(&services.websocket);
+        let (websocket, auth) = (Rc::clone(&services.websocket), Rc::clone(&services.auth));
         let event = Rc::clone(&services.event);
         use_effect_with((), move |()| {
+            auth.show_recordings();
+            websocket.connect_ws_with_backoff();
             let request_snapshot = {
                 let websocket = Rc::clone(&websocket);
                 Rc::new(move || {
@@ -453,7 +455,7 @@ mod tests {
         item: Rc<RecordingTaskDto>,
         running: bool,
         locale: &str,
-        on_play: Callback<RecordingPlay>,
+        on_play: Callback<PlayRequest>,
     ) -> RecordingCardProps {
         RecordingCardProps { item, running, locale: locale.to_string(), on_play }
     }

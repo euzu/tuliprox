@@ -53,7 +53,7 @@ pub fn WebPlayerWatching(props: &WebPlayerWatchingProps) -> Html {
                 }
             </div>
             <WebPlayerStage
-                virtual_id={props.request.virtual_id}
+                item={props.request.item.clone()}
                 progress={props.request.progress}
                 next_episode={props.request.next_episode.clone()}
                 on_next_episode={props.on_play.clone()}

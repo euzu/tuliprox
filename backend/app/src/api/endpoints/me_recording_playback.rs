@@ -21,7 +21,7 @@ use tokio_util::io::ReaderStream;
 use tuliprox_mpegts::file_parts::TsFileParts;
 
 /// How long a part waits for one of the sound conversions the server allows.
-const CONVERSION_PATIENCE: Duration = Duration::from_secs(15);
+const CONVERSION_PATIENCE: Duration = Duration::from_secs(8);
 const PRIVATE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "private, no-store");
 
 enum Delivery {
@@ -237,4 +237,196 @@ fn playlist(plan: &TsFileParts) -> String {
     }
     text.push_str("#EXT-X-ENDLIST\n");
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::model::create_test_app_state, model::Config};
+    use http_body_util::BodyExt;
+    use shared::model::{
+        recording::{RecordingMetadata, RecordingOwner, RecordingSource, RecordingVisibility},
+        Permission, RoleSet, UserId, CURRENT_PERMISSION_SCHEMA_VERSION,
+    };
+
+    const PICTURE_PID: u16 = 0x100;
+    const PACKETS_PER_SECOND: u32 = 50;
+
+    fn packet(pid: u16, starts: bool, clock: Option<u64>, payload: &[u8]) -> Vec<u8> {
+        let [high, low] = pid.to_be_bytes();
+        let mut packet = vec![0x47, high | if starts { 0x40 } else { 0 }, low, 0x30];
+        let room = 183 - payload.len();
+        packet.push(u8::try_from(room).unwrap());
+        let mut field = vec![if clock.is_some() { 0x10 } else { 0 }];
+        if let Some(clock) = clock {
+            let bits = (clock << 15) | 0x7E00;
+            field.extend(&bits.to_be_bytes()[2..]);
+        }
+        field.resize(room, 0xFF);
+        packet.extend(field);
+        packet.extend(payload);
+        assert_eq!(packet.len(), 188);
+        packet
+    }
+
+    fn table(pid: u16, body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0];
+        payload.extend(body);
+        payload.extend([0; 4]);
+        packet(pid, true, None, &payload)
+    }
+
+    /// H.264 with `sound`, a stream type of the program table, and a keyframe every second.
+    fn recording(seconds: u32, sound: u8) -> Vec<u8> {
+        let mut file = table(0, &[0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0]);
+        let streams = [0x1B, 0xE1, 0, 0xF0, 0, sound, 0xE1, 1, 0xF0, 0];
+        file.extend(table(0x1000, &[&[2, 0xB0, 23, 0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0], streams.as_slice()].concat()));
+        for number in 0..seconds * PACKETS_PER_SECOND {
+            let unit = if number % PACKETS_PER_SECOND == 0 { 0x65 } else { 0x41 };
+            let clock = 90_000 / u64::from(PACKETS_PER_SECOND) * u64::from(number);
+            let picture = [0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0, 0, 0, 1, unit, 0x88];
+            file.extend(packet(PICTURE_PID, true, Some(clock), &picture));
+        }
+        file
+    }
+
+    fn client() -> WebPlayerClientDto {
+        let list = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        WebPlayerClientDto { hls: true, containers: list(&["mp4"]), video: list(&["h264"]), audio: list(&["aac"]) }
+    }
+
+    fn claims(user: &str) -> Claims {
+        Claims {
+            username: user.to_string(),
+            iss: "tuliprox".to_string(),
+            iat: 0,
+            exp: 0,
+            roles: RoleSet::new(),
+            permissions: Permission::RecordingRead.into(),
+            pwd_version: 0,
+            subject_id: Some(UserId::from(user)),
+            permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        }
+    }
+
+    /// A server with one finished recording of `ann`, whose id is its file name.
+    async fn server_with(file: &str, content: &[u8]) -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let recording = crate::model::RecordingConfig::from(&shared::model::RecordingConfigDto {
+            enabled: true,
+            directory: Some(dir.path().to_str().unwrap().to_string()),
+            ..Default::default()
+        });
+        let metadata = RecordingMetadata::new_live(
+            RecordingOwner::User(UserId::from("ann")),
+            RecordingVisibility::Private,
+            RecordingSource::new("target", "42", "provider"),
+            1000,
+            2000,
+            0,
+            0,
+        );
+        let mut task = crate::api::model::RecordingTask::new(
+            shared::model::RecordingKind::Live,
+            "https://example.com/live",
+            file,
+            &recording,
+            Some(Arc::from("provider")),
+            recording.priority,
+            metadata,
+        )
+        .expect("valid task");
+        task.uuid = file.to_string();
+        task.recording.relative_path = Some(file.to_string());
+        let state = create_test_app_state(Config {
+            video: Some(crate::model::VideoConfig {
+                extensions: Vec::new(),
+                web_search: None,
+                recording: Some(recording),
+            }),
+            ..Config::default()
+        });
+        state.recording.queue.finished.write().await.push(task);
+        tokio::fs::write(dir.path().join(file), content).await.unwrap();
+        (dir, state)
+    }
+
+    async fn ask(title: &RecordedTitle, state: &Arc<AppState>, file: &str) -> (StatusCode, Vec<u8>) {
+        let response = title.respond(state, file, &HeaderMap::new(), false).await;
+        let status = response.status();
+        (status, response.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_the_playlist_make_up_the_recording() {
+        let file = recording(60, 0x0F);
+        let (dir, state) = server_with("news.ts", &file).await;
+        let title = RecordedTitle::open(&state, &claims("ann"), "news.ts", &client()).await.expect("title");
+        assert!(title.is_hls());
+        let (status, text) = ask(&title, &state, &title.entry_file()).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.ends_with("#EXT-X-ENDLIST\n"), "{text}");
+        let names: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(names.len(), 7);
+
+        let (header, mut rest) = file.split_at(376);
+        for name in names {
+            let (status, part) = ask(&title, &state, name).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            let media = part.strip_prefix(header).expect("program tables first");
+            rest = rest.strip_prefix(media).expect("the next bytes of the file");
+        }
+        assert!(rest.is_empty());
+        for unknown in ["part-7.ts", "part-x.ts", "news.ts"] {
+            assert_eq!(ask(&title, &state, unknown).await.0, StatusCode::NOT_FOUND, "{unknown}");
+        }
+        std::fs::remove_file(dir.path().join("news.ts")).unwrap();
+        assert_eq!(ask(&title, &state, "part-0.ts").await.0, StatusCode::NOT_FOUND, "deleted meanwhile");
+        assert!(!may_watch(&state, &claims("ann"), "news.ts").await);
+    }
+
+    #[tokio::test]
+    async fn a_file_the_browser_knows_is_sent_as_it_is() {
+        let (_dir, state) = server_with("film.mp4", b"0123456789").await;
+        let title = RecordedTitle::open(&state, &claims("ann"), "film.mp4", &client()).await.expect("title");
+        assert!(!title.is_hls());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, header::HeaderValue::from_static("bytes=2-4"));
+        let response = title.respond(&state, &title.entry_file(), &headers, false).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), b"234");
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_played_is_refused() {
+        let (_dir, state) = server_with("news.ts", &recording(10, 0x0F)).await;
+        let open = |user: &'static str, client: WebPlayerClientDto| {
+            let state = Arc::clone(&state);
+            async move { RecordedTitle::open(&state, &claims(user), "news.ts", &client).await.err() }
+        };
+        assert_eq!(open("ann", client()).await, None);
+        assert_eq!(open("bob", client()).await, Some(WebPlayerRefusalDto::NotFound), "private to ann");
+        let without_hls = WebPlayerClientDto { hls: false, ..client() };
+        assert_eq!(open("ann", without_hls).await, Some(WebPlayerRefusalDto::UnsupportedContainer));
+        let hevc_only = WebPlayerClientDto { video: vec!["hevc".to_string()], ..client() };
+        assert_eq!(open("ann", hevc_only).await, Some(WebPlayerRefusalDto::UnsupportedVideo));
+
+        let (_dir, state) = server_with("film.mkv", b"matroska").await;
+        let refusal = RecordedTitle::open(&state, &claims("ann"), "film.mkv", &client()).await.err();
+        assert_eq!(refusal, Some(WebPlayerRefusalDto::UnsupportedContainer));
+    }
+
+    #[test]
+    fn unsupported_sound_needs_a_free_converter() {
+        let file = recording(10, 0x81);
+        let end = file.len() as u64;
+        let plan = TsFileParts::plan(&mut std::io::Cursor::new(file), 0..end).expect("parts");
+        assert_eq!(check_codecs(&plan, &client(), 1), Ok(true));
+        assert_eq!(check_codecs(&plan, &client(), 0), Err(WebPlayerRefusalDto::UnsupportedAudio));
+        let with_ac3 = WebPlayerClientDto { audio: vec!["ac3".to_string()], ..client() };
+        assert_eq!(check_codecs(&plan, &with_ac3, 0), Ok(false));
+    }
 }

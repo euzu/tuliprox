@@ -13,7 +13,10 @@ use shared::{
     },
     utils::{concat_path, concat_path_leading_slash},
 };
-use std::{cell::RefCell, future::Future};
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+};
 
 fn decode_jwt_payload(token: &str) -> Option<Claims> {
     let payload_enc = token.split('.').nth(1)?;
@@ -53,6 +56,8 @@ pub struct AuthService {
     roles: RefCell<Vec<String>>,
     permissions: RefCell<PermissionSet>,
     token_exp: RefCell<Option<i64>>,
+    /// An API user opened the recordings. The token of such a user names no permissions.
+    shows_recordings: Cell<bool>,
     session: Mutable<SessionState>,
 }
 
@@ -65,7 +70,15 @@ impl AuthService {
             roles: RefCell::new(vec![]),
             permissions: RefCell::new(PermissionSet::new()),
             token_exp: RefCell::new(None),
+            shows_recordings: Cell::new(false),
         }
+    }
+
+    /// Keeps the live connection open for the recordings until the sign-out.
+    pub fn show_recordings(&self) { self.shows_recordings.set(true); }
+
+    pub fn follows_recordings(&self) -> bool {
+        self.shows_recordings.get() || self.has_permission(Permission::RecordingRead)
     }
 
     pub fn get_username(&self) -> String { self.username.borrow().to_string() }
@@ -116,6 +129,7 @@ impl AuthService {
         self.roles.borrow_mut().clear();
         *self.permissions.borrow_mut() = PermissionSet::new();
         *self.token_exp.borrow_mut() = None;
+        self.shows_recordings.set(false);
         let generation = self.session_generation().wrapping_add(1);
         self.session.set(SessionState { generation, ..SessionState::default() });
     }
@@ -289,13 +303,14 @@ mod tests {
         use base64::Engine as _;
         use futures_signals::signal::Mutable;
         use shared::model::{Claims, PermissionSet, RoleSet, UserId, TOKEN_NO_AUTH};
-        use std::cell::RefCell;
+        use std::cell::{Cell, RefCell};
         let service = AuthService {
             auth_path: String::new(),
             username: RefCell::new(String::new()),
             roles: RefCell::new(Vec::new()),
             permissions: RefCell::new(PermissionSet::new()),
             token_exp: RefCell::new(None),
+            shows_recordings: Cell::new(false),
             session: Mutable::new(SessionState::default()),
         };
         let mut claims = Claims {
