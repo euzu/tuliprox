@@ -150,19 +150,19 @@ pub(super) fn parse_enum_list<E: QueryEnum + PartialEq>(
 
 /// Case-insensitive substring matcher with an allocation-free path for ASCII needles.
 #[derive(Debug, Clone)]
-pub(super) struct CaseInsensitiveNeedle {
+pub(in crate::api::endpoints) struct CaseInsensitiveNeedle {
     needle: String,
     ascii: bool,
 }
 
 impl CaseInsensitiveNeedle {
     /// `None` for an empty (or blank-only) search text: no filter.
-    pub(super) fn new(text: Option<&str>) -> Option<Self> {
+    pub(in crate::api::endpoints) fn new(text: Option<&str>) -> Option<Self> {
         let text = text.map(str::trim).filter(|text| !text.is_empty())?;
         Some(Self { needle: text.to_lowercase(), ascii: text.is_ascii() })
     }
 
-    pub(super) fn is_in(&self, haystack: &str) -> bool {
+    pub(in crate::api::endpoints) fn is_in(&self, haystack: &str) -> bool {
         if self.ascii {
             let needle = self.needle.as_bytes();
             needle.len() <= haystack.len()
@@ -174,7 +174,7 @@ impl CaseInsensitiveNeedle {
 
     /// Whether `haystack` is the needle itself rather than merely containing it; for id searches, where a
     /// substring of a hash is a false positive.
-    pub(super) fn is_exact(&self, haystack: &str) -> bool {
+    pub(in crate::api::endpoints) fn is_exact(&self, haystack: &str) -> bool {
         if self.ascii {
             haystack.eq_ignore_ascii_case(&self.needle)
         } else {

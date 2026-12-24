@@ -215,6 +215,15 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `PUT`    | `/api/v1/me/shelf/favourites/{kind}/{vid}`   | Web player shelf   |
 | `DELETE` | `/api/v1/me/shelf/favourites/{kind}/{vid}`   | Web player shelf   |
 | `GET`    | `/api/v1/me/shelf/continue`                  | Web player shelf   |
+| `GET`    | `/api/v1/me/catalog/movies/groups`           | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/groups`           | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies`                  | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series`                  | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies/newest`           | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/newest`           | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies/{virtual_id}`     | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/{virtual_id}`     | Catalog            |
+| `GET`    | `/api/v1/me/search`                          | Search             |
 | `GET`    | `/api/v1/me/streams`                         | Own streams        |
 | `GET`    | `/api/v1/me/streams/joinable`                | Shared streams     |
 | `DELETE` | `/api/v1/me/streams/{uid}`                   | Own streams        |
@@ -1163,6 +1172,169 @@ answers `403 {"error":"feature_disabled"}`. Episodes include `series_virtual_id`
 
 Favourites are stored per user in `{config_path}/user_settings/api_favourites/<encoded-username>.json` and removed when
 the user is deleted.
+
+#### Movie and series catalog
+
+The catalog routes answer from the stored playlist of the caller's target. Only a detail route with `load=true`
+contacts the provider (see below); every other request is answered from stored data only. They require the
+`player_features.web_player` right. Only titles pass that the caller's cluster rights and content filter allow, in
+playlist order. A hidden title counts nowhere and answers like an absent one. Pictures are relative sealed web UI
+resource addresses without user credentials, for Xtream and M3U targets alike. All routes are `GET` (and `HEAD`);
+`HEAD` never loads details. A `load=true` request stores the fetched details like the Xtream info actions do, so
+later requests answer from storage.
+
+```bash
+curl -s "$BASE_URL/api/v1/me/catalog/movies/groups" -H "Authorization: Bearer $TOKEN" | jq .
+curl -s -G "$BASE_URL/api/v1/me/catalog/movies" \
+    -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "group=Movies" \
+    --data-urlencode "search=space" \
+    --data-urlencode "offset=0" \
+    --data-urlencode "limit=60" | jq .
+curl -s "$BASE_URL/api/v1/me/catalog/series/301" -H "Authorization: Bearer $TOKEN" | jq .
+curl -s "$BASE_URL/api/v1/me/catalog/series/301?load=true" -H "Authorization: Bearer $TOKEN" | jq .
+```
+
+```json
+[
+  { "group": "Movies", "count": 2 }
+]
+```
+
+```json
+{
+  "items": [
+    {
+      "virtual_id": 201,
+      "title": "Space Movie",
+      "group": "Movies",
+      "poster": "/api/v1/playlist/resource/<sealed-token>",
+      "rating": 8.5,
+      "year": 2024,
+      "added": "1700000000"
+    }
+  ],
+  "next_offset": null
+}
+```
+
+The group routes answer the visible groups in playlist order with the number of visible titles; empty groups are
+omitted. The list routes accept these parameters:
+
+| Parameter | Type    | Default | Notes                                                              |
+|:----------|:--------|:--------|:-------------------------------------------------------------------|
+| `group`   | string  | none    | Exact group name; a blank value behaves like none                  |
+| `search`  | string  | none    | Case-insensitive match on name, title, or group                    |
+| `offset`  | integer | `0`     | Number of matching titles to skip                                  |
+| `limit`   | integer | `60`    | Page size, clamped to `1..200`                                     |
+
+`search` works with or without `group`; both filters combine. A list answer carries the matching
+titles in playlist order as `items` and the `offset` of the next page as `next_offset`, which is `null`
+when the page reaches the end. `rating` is the stored rating on a ten-point scale and
+`added` is the stored value as published by the Xtream listing; fields without a stored value are omitted.
+
+The newest routes (`/api/v1/me/catalog/movies/newest` and `/api/v1/me/catalog/series/newest`) answer a plain array
+of visible titles ordered by the stored `added` value, highest first; equal values keep the higher `virtual_id`
+first. Titles without a readable `added` number are omitted. They accept one parameter: `limit` (default `20`,
+clamped to `1..50`). Like the other catalog routes they answer from stored data only and never contact the provider.
+
+The detail routes answer the stored details of one visible title. Fields that are not stored are omitted:
+
+```json
+{
+  "virtual_id": 201,
+  "title": "Space Movie",
+  "year": 2024,
+  "duration": "01:30:00",
+  "genre": "Drama",
+  "rating": 8.5,
+  "plot": "A plot",
+  "director": "A Director",
+  "cast": "Actor One",
+  "poster": "/api/v1/playlist/resource/<sealed-token>",
+  "backdrops": ["/api/v1/playlist/resource/<sealed-token>"],
+  "container_extension": "mkv",
+  "video_codec": "h264",
+  "audio_codec": "aac"
+}
+```
+
+`video_codec` and `audio_codec` are the codec names of the stored video and audio information. A series answer carries
+the same fields plus `episodes_loaded` and `seasons`. Each season holds its episodes in stored order; an episode
+carries `virtual_id`, `season`, `episode`, `title`, and the stored `plot`, `duration`, `still`, and
+`container_extension` when present. When the episodes of a series are not stored yet, the answer carries
+`episodes_loaded: false` and an empty `seasons` list.
+
+The detail routes accept `load=true` (default false; any other value is a parameter error). Without it, or on
+`HEAD`, no provider is contacted. With `load=true`, a title whose details are not stored yet (for a series: whose
+episodes are not stored) is fetched once from the provider through the same path as the Xtream `get_vod_info` and
+`get_series_info` actions, stored like those actions store it, and answered from storage; episode `virtual_id`
+values are the playable ids of the caller's target. When the details are already stored, `load=true` contacts
+nobody. If the provider answer fails, the route still answers `200` with the stored part (for a series with
+`episodes_loaded: false`). Visibility (web player right, cluster rights, content filter) is checked before the
+provider is asked; a hidden title answers `404` as usual and no provider request is made.
+
+| Status | Body                         | Meaning                                                      |
+|:-------|:-----------------------------|:-------------------------------------------------------------|
+| `200`  | groups, page, or details     | Visible catalog data                                         |
+| `400`  | `invalid_virtual_id`         | The detail id is `0`                                         |
+| `400`  | framework rejection          | A parameter is not a number (`limit`, `offset`, or the id)   |
+| `403`  | `{"error":"forbidden"}`      | The `web_player` right is missing                            |
+| `404`  | `{"error":"not_found"}`      | The title is absent, filtered, or its cluster is not allowed |
+| `500`  | `failed_reading_catalog`     | The stored target playlist could not be read                 |
+
+Errors answer as JSON `{"error":"<code>"}`. Without the movie or series cluster, the group and list routes answer
+empty (`200`) and the detail routes answer `404`.
+
+#### Unified search
+
+`GET /api/v1/me/search` answers one search over everything the caller may see in the target playlist: live
+channels, movies, and series. It requires the `web_player` right and answers from stored data only. The query
+parameter `q` is required and needs at least two characters after trimming; shorter values answer `400` with
+`{"error":"invalid_query"}`. The optional `limit` (default `20`, clamped to `1..50`) caps each kind separately.
+Matching is a case-insensitive substring search on the name and title of each item, in playlist order; a scan
+stops as soon as its kind is full. A kind whose cluster the caller may not see is not read and answers an empty
+array. Live pictures are relative sealed web UI resource addresses without user credentials, like catalog posters.
+
+```bash
+curl -s -G "$BASE_URL/api/v1/me/search" \
+    -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "q=alpha" \
+    --data-urlencode "limit=20" | jq .
+```
+
+```json
+{
+  "live": [
+    {
+      "virtual_id": 104,
+      "name": "Alpha Two",
+      "channel_no": 11,
+      "logo": "/api/v1/playlist/resource/<sealed-token>",
+      "group": "News",
+      "epg_channel_id": "104.example.com",
+      "has_catchup": true
+    }
+  ],
+  "movies": [
+    {
+      "virtual_id": 201,
+      "title": "Alpha Movie",
+      "group": "Movies",
+      "poster": "/api/v1/playlist/resource/<sealed-token>",
+      "rating": 8.5,
+      "year": 2024,
+      "added": "1700000000"
+    }
+  ],
+  "series": []
+}
+```
+
+A live item carries `virtual_id`, `name`, `channel_no`, `group`, and `has_catchup`, plus `logo` and
+`epg_channel_id` when stored. Errors answer as JSON `{"error":"<code>"}`: `400` with `invalid_query` for a
+short query, `403` with `forbidden` without the `web_player` right, and `500` with `failed_reading_search`
+when the stored playlist cannot be read.
 
 ### 4.5 Bouquet and categories
 

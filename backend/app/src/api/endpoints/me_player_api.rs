@@ -872,6 +872,8 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
             .route("/plugins/{id}/rpc/{method}", super::me_plugins_rpc_api::player_plugin_rpc_route())
             .merge(super::me_playback_api::me_playback_api_router())
             .merge(super::me_progress_api::me_progress_api_router())
+            .merge(super::me_catalog_api::me_catalog_api_router())
+            .merge(super::me_search_api::me_search_api_router())
             .nest("/sync", sync_router),
     )
 }
