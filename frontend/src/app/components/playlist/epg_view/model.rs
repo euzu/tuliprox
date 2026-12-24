@@ -3,7 +3,7 @@ use chrono::{Local, Offset, TimeZone, Utc};
 use shared::model::{EpgGridRow, EpgTv, SearchRequest, REGEX_CACHE};
 use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 
-pub(super) struct EpgGridProgramme {
+pub struct EpgGridProgramme {
     pub start: i64,
     pub stop: i64,
     /// Minutes relative to `EpgGridModel::start_window_min`.
@@ -14,7 +14,7 @@ pub(super) struct EpgGridProgramme {
     pub title: Rc<str>,
 }
 
-pub(super) struct EpgGridChannel {
+pub struct EpgGridChannel {
     /// Stable index in the loaded data, used as render key.
     pub key: usize,
     pub epg_id: Arc<str>,
@@ -29,7 +29,7 @@ pub(super) struct EpgGridChannel {
     pub max_stop_prefix: Vec<i64>,
 }
 
-pub(super) struct EpgGridModel {
+pub struct EpgGridModel {
     /// Unix secs of the earliest start and latest stop over all programmes.
     pub start: i64,
     pub stop: i64,
@@ -40,7 +40,7 @@ pub(super) struct EpgGridModel {
 
 /// Identity handle for hook dependencies: equal only when it is the same model instance.
 #[derive(Clone)]
-pub(super) struct ModelRef(pub Rc<EpgGridModel>);
+pub struct ModelRef(pub Rc<EpgGridModel>);
 
 impl PartialEq for ModelRef {
     fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
