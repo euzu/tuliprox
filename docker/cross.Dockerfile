@@ -106,6 +106,7 @@ RUN cargo build --target wasm32-unknown-unknown --release
 # Now copy the actual frontend source and build the project
 WORKDIR /src
 COPY frontend ./frontend/
+COPY CHANGELOG.md ./
 
 WORKDIR /src/frontend
 

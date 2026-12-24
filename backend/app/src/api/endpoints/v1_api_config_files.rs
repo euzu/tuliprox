@@ -1486,7 +1486,8 @@ async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<&FileMutation>, Res
     (applied, Ok(()))
 }
 
-/// Removed files are not recorded: the watcher then reloads once more, which also covers a file that came back meanwhile.
+/// A deleted file and the old name of a renamed file lose their marker. A removal itself is not recorded as an
+/// own write: the watcher then reloads once more, which also covers a file that came back meanwhile.
 async fn mark_template_writes(app_state: &AppState, mutations: &[FileMutation]) {
     for mutation in mutations {
         match mutation {
@@ -1496,10 +1497,14 @@ async fn mark_template_writes(app_state: &AppState, mutations: &[FileMutation]) 
             FileMutation::Save { write_path, text, .. } => {
                 app_state.app_config.file_locks.mark_internal_write_content(write_path, text.as_bytes()).await;
             }
-            FileMutation::Rename { to_path, bytes, .. } => {
-                app_state.app_config.file_locks.mark_internal_write_content(to_path, bytes).await;
+            FileMutation::Rename { from_path, to_path, bytes, .. } => {
+                let locks = &app_state.app_config.file_locks;
+                locks.forget_internal_write_revision(from_path).await;
+                locks.mark_internal_write_content(to_path, bytes).await;
             }
-            FileMutation::Delete { .. } => {}
+            FileMutation::Delete { path, .. } => {
+                app_state.app_config.file_locks.forget_internal_write_revision(path).await;
+            }
         }
     }
 }
@@ -1906,6 +1911,38 @@ mod tests {
             assert_eq!(std::fs::read(&a).expect("read"), b"edited", "change {index}");
             assert_eq!(std::fs::read(&b).expect("read"), b"other", "change {index}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_or_renamed_template_loses_its_write_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = crate::api::model::create_test_app_state(tuliprox_core::model::Config::default());
+        let locks = &app_state.app_config.file_locks;
+
+        let old = dir.path().join("old.yml");
+        std::fs::write(&old, "same").expect("write");
+        let created = [FileMutation::Create { path: old.clone(), text: "same".to_string() }];
+        mark_template_writes(&app_state, &created).await;
+        assert!(locks.is_internal_write_revision(&old).await);
+
+        std::fs::remove_file(&old).expect("remove");
+        let deleted =
+            [FileMutation::Delete { path: old.clone(), previous_bytes: b"same".to_vec(), previous_mode: None }];
+        mark_template_writes(&app_state, &deleted).await;
+        std::fs::write(&old, "same").expect("write back");
+        assert!(!locks.is_internal_write_revision(&old).await, "a deleted file keeps no marker");
+
+        let from = dir.path().join("from.yml");
+        let to = dir.path().join("to.yml");
+        std::fs::write(&from, "same").expect("write");
+        let created = [FileMutation::Create { path: from.clone(), text: "same".to_string() }];
+        mark_template_writes(&app_state, &created).await;
+        std::fs::rename(&from, &to).expect("rename");
+        let renamed = [FileMutation::Rename { from_path: from.clone(), to_path: to.clone(), bytes: b"same".to_vec() }];
+        mark_template_writes(&app_state, &renamed).await;
+        assert!(locks.is_internal_write_revision(&to).await, "the new name carries the marker");
+        std::fs::write(&from, "same").expect("write back");
+        assert!(!locks.is_internal_write_revision(&from).await, "the old name keeps no marker");
     }
 
     #[tokio::test]

@@ -91,11 +91,12 @@ impl ArtistImages {
     }
 
     #[must_use]
-    pub fn artist_cover(&self, artist: &str) -> Option<String> {
+    pub fn artist_cover(&self, artist: &str, mbid: Option<&str>) -> Option<String> {
         if is_unknown_artist(artist) {
             return None;
         }
-        self.records.get(&normalize_match_text(artist)).and_then(|record| record.file.clone())
+        let key = artist_image_key(artist, mbid)?;
+        self.records.get(&key).and_then(|record| record.file.clone())
     }
 }
 
@@ -107,7 +108,7 @@ pub struct ArtistImageLookup {
     pub mbid: Option<String>,
 }
 
-/// All artists of an index by normalized name, with a lookup for
+/// All artists of an index by their image key, with a lookup for
 /// those that miss an image. Artists with an image are known but
 /// not wanted, so their records stay.
 pub struct ArtistImageLookups {
@@ -115,6 +116,19 @@ pub struct ArtistImageLookups {
     /// Without it an artist may be missing here although it is in
     /// the library, so its record and image have to stay.
     complete: bool,
+}
+
+/// The record key of one artist. A valid `MusicBrainz` id belongs to the key, so two artists with one name keep
+/// separate images. Without an id the normalized name alone is the key.
+fn artist_image_key(name: &str, mbid: Option<&str>) -> Option<String> {
+    let normalized = normalize_match_text(name);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(match mbid.filter(|id| is_valid_uuid(id)) {
+        Some(id) => format!("{normalized}|{}", id.to_ascii_lowercase()),
+        None => normalized,
+    })
 }
 
 /// True for the hyphenated hex form of a `MusicBrainz` id. Only such
@@ -140,10 +154,9 @@ pub fn artist_image_lookups(index: &MusicIndex) -> ArtistImageLookups {
         if is_unknown_artist(&artist.name) {
             continue;
         }
-        let key = normalize_match_text(&artist.name);
-        if key.is_empty() {
+        let Some(key) = artist_image_key(&artist.name, artist.mb_artist_id.as_deref()) else {
             continue;
-        }
+        };
         let lookup = artist.cover.is_none().then(|| ArtistImageLookup {
             name: artist.name.to_string(),
             mbid: artist.mb_artist_id.as_deref().filter(|id| is_valid_uuid(id)).map(str::to_string),
@@ -724,8 +737,9 @@ mod tests {
 
     fn load(dir: &Path) -> ArtistImages { ArtistImages::load(dir).expect("images load") }
 
-    fn record(dir: &Path, artist: &str) -> Option<ArtistImageRecord> {
-        load(dir).records.get(&crate::library::normalize_match_text(artist)).cloned()
+    fn record(dir: &Path, artist: &str, mbid: Option<&str>) -> Option<ArtistImageRecord> {
+        let key = super::artist_image_key(artist, mbid)?;
+        load(dir).records.get(&key).cloned()
     }
 
     async fn run(server: &MockServer, dir: &Path, index: &MusicIndex, now: i64) -> (usize, usize, bool) {
@@ -791,7 +805,7 @@ mod tests {
         assert_eq!(server.count("fanart"), 0, "fanart.tv is not asked after a hit");
         assert_eq!(server.count("/img/adb.jpg"), 1);
 
-        let stored = record(dir.path(), "Artist").expect("a stored record");
+        let stored = record(dir.path(), "Artist", Some(MBID)).expect("a stored record");
         assert_eq!(stored.source, ArtistImageSource::TheAudioDb);
         assert_eq!(stored.updated_at, NOW);
         let file = stored.file.clone().expect("a stored file");
@@ -827,7 +841,7 @@ mod tests {
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 1, false));
         assert_eq!(server.count("artist-mb.php"), 1, "TheAudioDB is asked first");
         assert_eq!(server.count(&format!("/{MBID}")), 1, "fanart.tv is asked after the miss");
-        let stored = record(dir.path(), "Artist").expect("a stored record");
+        let stored = record(dir.path(), "Artist", Some(MBID)).expect("a stored record");
         assert_eq!(stored.source, ArtistImageSource::FanartTv);
         let file = stored.file.expect("a stored file");
         assert_eq!(std::fs::read(dir.path().join(&file)).expect("image"), REAL_JPEG);
@@ -843,7 +857,7 @@ mod tests {
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 1, false));
         assert_eq!(server.count("search.php"), 1);
         assert_eq!(server.count("artist-mb.php"), 0);
-        assert!(record(dir.path(), "Artist").and_then(|record| record.file).is_some());
+        assert!(record(dir.path(), "Artist", None).and_then(|record| record.file).is_some());
         server.stop();
     }
 
@@ -869,7 +883,7 @@ mod tests {
         // No MusicBrainz id: fanart.tv cannot be asked.
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 0, false));
         assert_eq!(
-            record(dir.path(), "Artist"),
+            record(dir.path(), "Artist", None),
             Some(ArtistImageRecord { updated_at: NOW, file: None, source: ArtistImageSource::TheAudioDb })
         );
         assert_eq!(server.count("/img/x.jpg"), 0, "a wrong-name image is never downloaded");
@@ -898,7 +912,7 @@ mod tests {
         assert_eq!(server.count("artist-mb.php"), 1);
         assert_eq!(server.count(&format!("/{MBID}")), 1, "a fanart 404 answers as a miss");
         assert_eq!(
-            record(dir.path(), "Artist"),
+            record(dir.path(), "Artist", Some(MBID)),
             Some(ArtistImageRecord { updated_at: NOW, file: None, source: ArtistImageSource::TheAudioDb })
         );
         assert_eq!(run(&server, dir.path(), &bare, NOW + 1).await, (0, 0, false));
@@ -921,7 +935,7 @@ mod tests {
             let (looked_up, found, stopped) = run(&server, dir.path(), &bare, NOW).await;
             assert_eq!((found, stopped), (0, false), "status {status}");
             assert_eq!(looked_up, 0, "status {status}: nothing is stored");
-            assert_eq!(record(dir.path(), "Artist"), None, "status {status}");
+            assert_eq!(record(dir.path(), "Artist", Some(MBID)), None, "status {status}");
             assert_eq!(server.count("artist-mb.php"), 1, "status {status}");
             assert_eq!(server.count(&format!("/{MBID}")), 1, "status {status}: fanart still goes on");
             server.stop();
@@ -941,7 +955,7 @@ mod tests {
         let entries = [track("a/1.mp3", song("Artist", Some(MBID)))];
         let bare = index(&entries, &ArtistImages::default());
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (0, 0, false));
-        assert_eq!(record(dir.path(), "Artist"), None);
+        assert_eq!(record(dir.path(), "Artist", Some(MBID)), None);
         server.stop();
     }
 
@@ -960,8 +974,11 @@ mod tests {
         let lookups = artist_image_lookups(&bare);
         let summary = run_artist_image_lookups(&client, dir.path(), &config(), lookups, NOW, &|| false).await;
         assert_eq!((summary.looked_up, summary.found, summary.stopped), (1, 1, false));
-        assert_eq!(record(dir.path(), "Artist").map(|record| record.source), Some(ArtistImageSource::FanartTv));
-        assert_eq!(record(dir.path(), "Nameless"), None);
+        assert_eq!(
+            record(dir.path(), "Artist", Some(MBID)).map(|record| record.source),
+            Some(ArtistImageSource::FanartTv)
+        );
+        assert_eq!(record(dir.path(), "Nameless", None), None);
         server.stop();
     }
 
@@ -990,7 +1007,7 @@ mod tests {
         let entries = [track("a/1.mp3", song("Artist", Some(MBID)))];
         let bare = index(&entries, &ArtistImages::default());
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 0, false));
-        assert_eq!(record(dir.path(), "Artist").and_then(|record| record.file), None);
+        assert_eq!(record(dir.path(), "Artist", Some(MBID)).and_then(|record| record.file), None);
         assert_eq!(server.count("evil.example"), 0, "no request leaves for a foreign host");
         server.stop();
     }
@@ -1022,7 +1039,10 @@ mod tests {
         let entries = [track("a/1.mp3", song("Artist", Some(MBID)))];
         let bare = index(&entries, &ArtistImages::default());
         assert_eq!(run(&server, dir.path(), &bare, NOW).await, (1, 1, false));
-        assert_eq!(record(dir.path(), "Artist").map(|record| record.source), Some(ArtistImageSource::FanartTv));
+        assert_eq!(
+            record(dir.path(), "Artist", Some(MBID)).map(|record| record.source),
+            Some(ArtistImageSource::FanartTv)
+        );
         server.stop();
     }
 
@@ -1062,14 +1082,14 @@ mod tests {
         let server = both_hit_server().await;
         let entries = [track("a/1.mp3", song("Artist", Some(MBID)))];
         assert_eq!(run(&server, dir.path(), &index(&entries, &ArtistImages::default()), NOW).await, (1, 1, false));
-        let file = record(dir.path(), "Artist").and_then(|record| record.file).expect("a stored file");
+        let file = record(dir.path(), "Artist", Some(MBID)).and_then(|record| record.file).expect("a stored file");
         std::fs::remove_file(dir.path().join(&file)).expect("remove the image");
 
         let images = load(dir.path());
-        assert_eq!(images.artist_cover("Artist"), None, "the missing file is no longer announced");
+        assert_eq!(images.artist_cover("Artist", Some(MBID)), None, "the missing file is no longer announced");
         let rebuilt = index(&entries, &images);
         assert_eq!(rebuilt.artists()[0].cover, None);
-        assert!(record(dir.path(), "Artist").is_some(), "the record stays");
+        assert!(record(dir.path(), "Artist", Some(MBID)).is_some(), "the record stays");
         assert_eq!(run(&server, dir.path(), &rebuilt, NOW + 1).await, (1, 1, false), "the image is fetched again");
         assert!(dir.path().join(&file).exists(), "the image file is back on disk");
         server.stop();
@@ -1093,6 +1113,52 @@ mod tests {
         server.stop();
     }
 
+    #[tokio::test]
+    async fn two_artists_with_one_name_and_different_ids_keep_separate_images() {
+        const OTHER_MBID: &str = "123e4567-e89b-12d3-a456-426614174001";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = start_mock(|path: &str, text: &str| {
+            let host = host_of(text);
+            if path.contains("artist-mb.php") && path.contains(OTHER_MBID) {
+                let body = format!(
+                    "{{\"artists\":[{{\"strMusicBrainzID\":\"{OTHER_MBID}\",\"strArtistThumb\":\"http://{host}/img/two.jpg\"}}]}}"
+                );
+                return (200, "application/json", body.into_bytes());
+            }
+            if path.contains("artist-mb.php") {
+                let body = format!(
+                    "{{\"artists\":[{{\"strMusicBrainzID\":\"{MBID}\",\"strArtistThumb\":\"http://{host}/img/one.jpg\"}}]}}"
+                );
+                return (200, "application/json", body.into_bytes());
+            }
+            if path.starts_with("/img/") {
+                return (200, "image/jpeg", REAL_JPEG.to_vec());
+            }
+            (404, "text/plain", Vec::new())
+        })
+        .await;
+        let entries =
+            [track("a/1.mp3", song("Artist", Some(MBID))), track("b/2.mp3", song("Artist", Some(OTHER_MBID)))];
+        let bare = index(&entries, &ArtistImages::default());
+        assert_eq!(bare.artists().len(), 2);
+
+        assert_eq!(run(&server, dir.path(), &bare, NOW).await, (2, 2, false));
+        assert_eq!(server.count("artist-mb.php"), 2);
+
+        let filled = index(&entries, &load(dir.path()));
+        let covers: Vec<String> = filled
+            .artists()
+            .iter()
+            .filter_map(|artist| match &artist.cover {
+                Some(MusicCover::ArtistImage(file)) => Some(file.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(covers.len(), 2, "both artists get their own stored image");
+        assert_ne!(covers[0], covers[1], "the two ids do not share one image file");
+        server.stop();
+    }
+
     #[test]
     fn uuid_and_host_checks_take_exact_values() {
         assert!(is_valid_uuid(MBID));
@@ -1113,7 +1179,7 @@ mod tests {
     async fn a_damaged_file_is_an_error_and_a_missing_one_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = ArtistImages::load(dir.path()).expect("a missing file is no error");
-        assert_eq!(missing.artist_cover("Artist"), None);
+        assert_eq!(missing.artist_cover("Artist", None), None);
         std::fs::write(dir.path().join(ARTIST_IMAGES_FILE), b"garbage bytes that are not a database".repeat(64))
             .expect("write a damaged file");
         assert!(ArtistImages::load(dir.path()).is_err(), "a damaged file must not read as empty");
@@ -1143,7 +1209,7 @@ mod tests {
         let server = both_hit_server().await;
         let entries = [track("a/1.mp3", song("Artist", Some(MBID)))];
         assert_eq!(run(&server, dir.path(), &index(&entries, &ArtistImages::default()), NOW).await, (1, 1, false));
-        let kept = record(dir.path(), "Artist").and_then(|record| record.file).expect("a stored file");
+        let kept = record(dir.path(), "Artist", Some(MBID)).and_then(|record| record.file).expect("a stored file");
         std::fs::write(dir.path().join("orphan.jpg"), b"x").expect("write an orphan");
         assert_eq!(run(&server, dir.path(), &index(&entries, &load(dir.path())), NOW + 1).await, (0, 0, false));
         assert!(dir.path().join(&kept).exists(), "the referenced file stays");

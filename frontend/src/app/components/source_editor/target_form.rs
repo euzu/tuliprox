@@ -176,14 +176,18 @@ impl Internable for TargetFormPage {
 /// switched away from it in this form.
 pub fn deduplicate_keep_options(
     current: &DeduplicateKeep,
-    remembered: Option<&DeduplicateConfig>,
+    remembered_plugin: Option<&PluginRef>,
 ) -> Vec<DeduplicateKeep> {
-    let remembered_plugin = remembered.and_then(|config| config.keep.plugin());
     let mut options = vec![DeduplicateKeep::BestQuality, DeduplicateKeep::First];
     if let Some(plugin) = current.plugin().or(remembered_plugin) {
         options.push(DeduplicateKeep::Plugin(plugin.clone()));
     }
     options
+}
+
+/// The plugin to remember after a config was shown. A built-in choice keeps the plugin remembered before it.
+pub fn remember_plugin(keep: &DeduplicateKeep, remembered: Option<&PluginRef>) -> Option<PluginRef> {
+    keep.plugin().or(remembered).cloned()
 }
 
 /// The `deduplicate` value after the on/off switch changes. Switching on
@@ -393,10 +397,13 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
     // The deduplicate config last shown, so switching deduplicate off and
     // back on in this form restores it instead of the defaults.
     let remembered_deduplicate = use_mut_ref(|| None::<DeduplicateConfig>);
+    // The plugin choice stays remembered apart from that config, so a built-in choice cannot drop it.
+    let remembered_plugin = use_mut_ref(|| None::<PluginRef>);
     let remembered_block_id = use_mut_ref(|| None::<BlockId>);
     // Another block starts without the config of the block before it.
     if remembered_block_id.replace(Some(props.block_id)) != Some(props.block_id) {
         *remembered_deduplicate.borrow_mut() = None;
+        *remembered_plugin.borrow_mut() = None;
     }
 
     let view_visible = use_state(|| TargetFormPage::Main);
@@ -579,6 +586,8 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
             let deduplicate = target_options_state.form.deduplicate.clone();
             if let Some(config) = &deduplicate {
                 *remembered_deduplicate.borrow_mut() = Some(config.clone());
+                let remembered = remember_plugin(&config.keep, remembered_plugin.borrow().as_ref());
+                *remembered_plugin.borrow_mut() = remembered;
             }
             let enabled = deduplicate.is_some();
             if readonly {
@@ -626,7 +635,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                     </div>
                 };
             }
-            let remembered = { remembered_deduplicate.borrow().clone() };
+            let plugin_remembered = { remembered_plugin.borrow().clone() };
             let on_toggle = {
                 let state = target_options_state.clone();
                 let current = deduplicate.clone();
@@ -669,7 +678,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                     .collect::<Vec<_>>(),
                 );
                 let keep_options = Rc::new(
-                    deduplicate_keep_options(&config.keep, remembered.as_ref())
+                    deduplicate_keep_options(&config.keep, plugin_remembered.as_ref())
                         .iter()
                         .map(|keep| {
                             let (id, label) = match keep {
@@ -1576,7 +1585,7 @@ mod tests {
 
     #[test]
     fn deduplicate_keep_options_offer_the_saved_plugin() {
-        use shared::model::{DeduplicateConfig, DeduplicateKeep, PluginRef};
+        use shared::model::{DeduplicateKeep, PluginRef};
         let plugin: PluginRef = "plugin:my-dedup".parse().unwrap();
         assert_eq!(
             super::deduplicate_keep_options(&DeduplicateKeep::BestQuality, None),
@@ -1586,10 +1595,29 @@ mod tests {
             super::deduplicate_keep_options(&DeduplicateKeep::Plugin(plugin.clone()), None),
             [DeduplicateKeep::BestQuality, DeduplicateKeep::First, DeduplicateKeep::Plugin(plugin.clone())]
         );
-        let remembered =
-            DeduplicateConfig { keep: DeduplicateKeep::Plugin(plugin.clone()), ..DeduplicateConfig::default() };
         assert_eq!(
-            super::deduplicate_keep_options(&DeduplicateKeep::First, Some(&remembered)),
+            super::deduplicate_keep_options(&DeduplicateKeep::First, Some(&plugin)),
+            [DeduplicateKeep::BestQuality, DeduplicateKeep::First, DeduplicateKeep::Plugin(plugin)]
+        );
+    }
+
+    #[test]
+    fn the_remembered_plugin_survives_a_built_in_choice() {
+        use shared::model::{DeduplicateKeep, PluginRef};
+        let plugin: PluginRef = "plugin:my-dedup".parse().unwrap();
+        let mut remembered = super::remember_plugin(&DeduplicateKeep::Plugin(plugin.clone()), None);
+        assert_eq!(remembered, Some(plugin.clone()));
+
+        remembered = super::remember_plugin(&DeduplicateKeep::First, remembered.as_ref());
+        assert_eq!(
+            super::deduplicate_keep_options(&DeduplicateKeep::First, remembered.as_ref()),
+            [DeduplicateKeep::BestQuality, DeduplicateKeep::First, DeduplicateKeep::Plugin(plugin.clone())],
+            "the plugin stays selectable after a built-in choice"
+        );
+
+        remembered = super::remember_plugin(&DeduplicateKeep::BestQuality, remembered.as_ref());
+        assert_eq!(
+            super::deduplicate_keep_options(&DeduplicateKeep::BestQuality, remembered.as_ref()),
             [DeduplicateKeep::BestQuality, DeduplicateKeep::First, DeduplicateKeep::Plugin(plugin)]
         );
     }

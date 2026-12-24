@@ -6,6 +6,8 @@
   their guide titles, and a game's event channel gets them as one more stream.
 - Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
   `host-v1-4`).
+- **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
+  browser has not shown yet.
 - New dark theme Graphite: neutral dark grey without a blue tint.
 - Fixed: the MCP tools `list_mapping_files` and `list_template_files` no longer cut a long answer. They leave the texts
   out then, and `name` reads a single file.

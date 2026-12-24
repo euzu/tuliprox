@@ -1579,3 +1579,26 @@ async fn failed_music_publication_removes_the_readable_old_catalog() {
         "the old set no longer loads after the failed publication"
     );
 }
+
+#[tokio::test]
+async fn a_run_reports_whether_an_output_wrote_a_lineup() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let run = |filter: Option<&str>| {
+        let output = M3uTargetOutput {
+            filter: filter.map(|text| shared::foundation::get_filter(text, None).unwrap()),
+            ..M3uTargetOutput::default()
+        };
+        let target = target_with_options("selected", vec![TargetOutput::M3u(output)], false);
+        let app = app.clone();
+        async move {
+            let options = TargetPlaylistPersistOptions::default();
+            let written = Arc::clone(&options.lineup_written);
+            let mut playlist = [target_group(XtreamCluster::Live, 1, "News")];
+            persist_playlist(&app, &mut playlist, None, &target, None, options).await.unwrap();
+            written.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    };
+    assert!(run(None).await);
+    assert!(!run(Some("Group ~ \"Nothing\"")).await, "a filter that admits nothing keeps the old playlist");
+}

@@ -87,6 +87,11 @@ impl FileLockManager {
         self.internal_write_revisions.lock().await.insert(normalize_path(path), blake3::hash(content));
     }
 
+    /// Drops the marker of one path. A removal is not an own write, so nothing is recorded for it.
+    pub async fn forget_internal_write_revision(&self, path: &Path) {
+        self.internal_write_revisions.lock().await.remove(&normalize_path(path));
+    }
+
     pub async fn is_internal_write_revision(&self, path: &Path) -> bool {
         let Ok(content) = tokio::fs::read(path).await else {
             self.internal_write_revisions.lock().await.remove(&normalize_path(path));
@@ -341,6 +346,20 @@ mod tests {
             .expect("the writer task must not panic");
         assert!(!observed.is_current());
         drop(write_guard);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_write_marker_does_not_match_the_same_content_again() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.yml");
+        let locks = FileLockManager::new();
+        tokio::fs::write(&path, b"same").await?;
+        locks.mark_internal_write_content(&path, b"same").await;
+        assert!(locks.is_internal_write_revision(&path).await);
+        locks.forget_internal_write_revision(&path).await;
+        assert!(!locks.is_internal_write_revision(&path).await);
         Ok(())
     }
 

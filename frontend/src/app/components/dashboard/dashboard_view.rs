@@ -2,7 +2,7 @@ use crate::{
     app::{
         components::{
             Card, CreditsActionCard, DiscordActionCard, DocumentationActionCard, GithubActionCard, IpinfoActionCard,
-            MaintenanceActionCard, PageHeader, PluginSlot, UserActionCard, VersionActionCard,
+            MaintenanceActionCard, PageHeader, PluginSlot, UserActionCard, VersionActionCard, WhatsNewActionCard,
         },
         context::StatusContext,
     },
@@ -27,6 +27,7 @@ pub fn DashboardView() -> Html {
                  <VersionActionCard version={status_ctx.status.as_ref().map_or_else(String::new,  |s| s.version.clone())}
                      build_time={status_ctx.status.as_ref().map_or_else(String::new,  |s| s.build_time.as_ref().map_or_else(String::new, std::clone::Clone::clone))}/>
               </Card>
+              <Card><WhatsNewActionCard /></Card>
               <Card><UserActionCard /></Card>
               <Card><DocumentationActionCard /></Card>
               <Card><DiscordActionCard /></Card>
