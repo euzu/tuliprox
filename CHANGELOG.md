@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-- **Watch live TV in the Web UI.** Users with `player_features.web_player` get a Live TV page with their groups and
-  channels and a large picture. `web_player.max_streams` limits how many streams run at the same time. Channels
-  without HLS are cut into HLS by the server, and sound the browser cannot play is converted with ffmpeg.
+- **Watch TV, movies and series in the Web UI.** Users with `player_features.web_player` get a player of their own: a
+  home page with what they watched, their favourites and new titles, a search over everything, live TV with groups,
+  channels and an optional programme guide, and movies and series as posters with details. `web_player.max_streams`
+  limits how many streams run at the same time. Channels without HLS are cut into HLS by the server, and sound the
+  browser cannot play is converted with ffmpeg.
+- The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.
 - **Matchday finds games on normal channels.** Channels listed under `sources[].linear`, such as ESPN 2, are searched by
   their guide titles, and a game's event channel gets them as one more stream.
 - Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
