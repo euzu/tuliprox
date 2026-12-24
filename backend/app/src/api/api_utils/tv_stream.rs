@@ -1661,6 +1661,7 @@ mod tests {
             qos_aggregation: None,
             hls_cache: None,
             hls_origin_telemetry: None,
+            trusted_proxies: vec![],
         });
         let state = crate::api::model::create_test_app_state(config);
         let tv_input = Arc::new(ConfigInput {
@@ -2231,6 +2232,7 @@ mod tests {
                 qos_aggregation: None,
                 hls_cache: None,
                 hls_origin_telemetry: None,
+                trusted_proxies: vec![],
             }),
             ..Config::default()
         };
@@ -3494,6 +3496,7 @@ mod tests {
                 qos_aggregation: None,
                 hls_cache: None,
                 hls_origin_telemetry: None,
+                trusted_proxies: vec![],
             }),
             ..Config::default()
         };

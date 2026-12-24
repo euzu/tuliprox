@@ -509,6 +509,7 @@ async fn dash_stream_request_remains_redirect_and_preserves_provider_affinity() 
             qos_aggregation: None,
             hls_cache: None,
             hls_origin_telemetry: None,
+            trusted_proxies: vec![],
         }),
         ..Config::default()
     }));

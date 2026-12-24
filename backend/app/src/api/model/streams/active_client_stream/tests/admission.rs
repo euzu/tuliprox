@@ -45,6 +45,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
             qos_aggregation: None,
             hls_cache: None,
             hls_origin_telemetry: None,
+            trusted_proxies: vec![],
         }),
         user_access_control: true,
         storage_dir: crate::api::model::test_storage_dir(),

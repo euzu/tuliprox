@@ -1223,6 +1223,7 @@ mod tests {
                 }),
                 hls_cache: None,
                 hls_origin_telemetry: None,
+                trusted_proxies: vec![],
             }),
             ..crate::model::Config::default()
         };

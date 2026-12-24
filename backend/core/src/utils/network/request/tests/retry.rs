@@ -111,6 +111,7 @@ async fn send_with_retry_policy_false_does_not_fail_over_provider_urls() {
         qos_aggregation: None,
         hls_cache: None,
         hls_origin_telemetry: None,
+        trusted_proxies: vec![],
     });
     let app_config = make_test_app_config(cfg);
     let client = reqwest::Client::builder()

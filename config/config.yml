@@ -132,6 +132,12 @@ reverse_proxy:
   #   # allow: explicit risk acceptance. Country-based network_access rules
   #   # allow when GeoIP is unavailable; CIDR-only misses still deny.
   #   unavailable_policy: deny
+  # trusted_proxies: # Networks or addresses of reverse proxies in front of Tuliprox. Only their
+  #   # X-Forwarded-For / X-Real-IP headers count as the client address for network_access,
+  #   # GeoIP, proxy_by_network and the sign-in throttle. A plain address trusts that one host.
+  #   # Without this list, local addresses (loopback, private, link-local) count as proxies.
+  #   - "127.0.0.1"
+  #   - "172.18.0.0/16"
   stream:
     shared_burst_buffer_mb: 12 # default 12 MB
     shared_burst_secs: 10 # default 10 s behind live for new shared viewers

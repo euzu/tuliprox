@@ -403,6 +403,7 @@ pub struct ReverseProxyConfig {
     pub qos_aggregation: Option<QosAggregationConfig>,
     pub hls_cache: Option<HlsCacheConfig>,
     pub hls_origin_telemetry: Option<HlsOriginTelemetryConfig>,
+    pub trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 macros::from_impl!(ReverseProxyConfig);
@@ -427,6 +428,21 @@ impl From<&ReverseProxyConfigDto> for ReverseProxyConfig {
             qos_aggregation: dto.qos_aggregation.as_ref().map(Into::into),
             hls_cache: dto.hls_cache.as_ref().map(Into::into),
             hls_origin_telemetry: dto.hls_origin_telemetry.as_ref().map(Into::into),
+            trusted_proxies: dto
+                .trusted_proxies
+                .as_ref()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|entry| match entry.trim().parse::<ipnet::IpNet>() {
+                            Ok(net) => Some(net),
+                            Err(err) => {
+                                log::warn!("Skipping invalid reverse_proxy.trusted_proxies entry '{entry}': {err}");
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -451,6 +467,11 @@ impl From<&ReverseProxyConfig> for ReverseProxyConfigDto {
             qos_aggregation: instance.qos_aggregation.as_ref().map(Into::into),
             hls_cache: instance.hls_cache.as_ref().map(Into::into),
             hls_origin_telemetry: instance.hls_origin_telemetry.as_ref().map(Into::into),
+            trusted_proxies: if instance.trusted_proxies.is_empty() {
+                None
+            } else {
+                Some(instance.trusted_proxies.iter().map(std::string::ToString::to_string).collect())
+            },
         }
     }
 }
@@ -601,5 +622,37 @@ mod tests {
 
         assert_eq!(roundtrip.cache_bytes.as_str(), "1GiB");
         assert_eq!(roundtrip.cache_bytes_per_session.as_str(), "512MB");
+    }
+
+    #[test]
+    fn trusted_proxies_round_trip_through_the_domain_config() {
+        let dto = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            trusted_proxies: Some(vec!["10.0.0.2/32".to_string(), "fd00::/8".to_string()]),
+            ..Default::default()
+        };
+
+        let config = ReverseProxyConfig::from(&dto);
+        assert_eq!(
+            config.trusted_proxies,
+            vec!["10.0.0.2/32".parse::<ipnet::IpNet>().unwrap(), "fd00::/8".parse::<ipnet::IpNet>().unwrap()]
+        );
+
+        let roundtrip = ReverseProxyConfigDto::from(&config);
+        assert_eq!(roundtrip.trusted_proxies, dto.trusted_proxies);
+    }
+
+    #[test]
+    fn trusted_proxies_stay_unset_without_entries() {
+        let dto = ReverseProxyConfigDto {
+            rewrite_secret: "00112233445566778899aabbccddeeff".to_string(),
+            ..Default::default()
+        };
+
+        let config = ReverseProxyConfig::from(&dto);
+        assert_eq!(config.trusted_proxies, [] as [ipnet::IpNet; 0]);
+
+        let roundtrip = ReverseProxyConfigDto::from(&config);
+        assert_eq!(roundtrip.trusted_proxies, None);
     }
 }
