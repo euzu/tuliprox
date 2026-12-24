@@ -184,6 +184,7 @@
     contain-intrinsic-size: auto 260px;
     display: flex;
     flex-direction: column;
+    min-width: 0;
     gap: var(--gap-mini);
     padding: var(--padding-micro);
     margin: 0;
@@ -385,6 +386,10 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--gap-default);
+
+    > * {
+      max-width: 100%;
+    }
   }
 
   &__credits {
@@ -540,6 +545,10 @@
   }
 
   &__episode-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: var(--font-size-base);
     font-weight: 600;
     color: var(--text-color);

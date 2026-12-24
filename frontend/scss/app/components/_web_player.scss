@@ -228,32 +228,96 @@
 // On a phone the picture stays on top, below it the groups in one line and the channels as a list.
 @media (max-width: size.$mobile-breakpoint) {
   .tp__web-live.tp__split-pane {
-    > .tp__split-pane__pane--other,
-    .tp__web-live__watching {
-      display: contents;
-    }
-
-    .tp__web-live__picture {
-      order: -1;
-      flex: 0 1 auto;
-      min-height: 0;
-      gap: var(--gap-small);
-      padding-inline-start: 0;
-    }
-
-    > .tp__web-live__menu {
+    > .tp__split-pane__pane--sized.tp__web-live__menu {
       flex: 0 0 auto;
       flex-flow: row nowrap;
-      gap: var(--gap-small);
+      overflow-x: auto;
+      overflow-y: hidden;
       padding-block: var(--padding-small);
 
       .tp__menu-item {
+        flex: 0 0 auto;
         width: auto;
+        max-width: var(--side-tabs-width);
       }
     }
 
-    .tp__web-live__watching > .tp__web-live__menu {
-      flex: 1 0 8rem;
+    > .tp__split-pane__pane--other {
+      display: flex;
+      flex-flow: column;
+      min-height: 0;
     }
+
+    .tp__web-live__watching {
+      flex: 1 1 auto;
+      min-height: 0;
+
+      > .tp__split-pane__pane--other.tp__web-live__picture {
+        order: -1;
+        flex: 0 0 auto;
+        min-height: 0;
+        overflow: visible;
+        gap: var(--gap-small);
+        padding-inline-start: 0;
+      }
+
+      > .tp__split-pane__pane--sized {
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+    }
+  }
+
+  .tp__web-player-page__title .tp__text-button {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .tp__web-player-stage {
+    &__screen {
+      flex-flow: column;
+      aspect-ratio: auto;
+      overflow: visible;
+      padding: var(--padding-small);
+
+      video {
+        flex: 0 0 auto;
+        width: 100%;
+        height: auto;
+        aspect-ratio: 16 / 9;
+      }
+    }
+
+    // Inside the small picture there is no room for the panel: it stands below the video.
+    &__next-panel {
+      position: static;
+      align-self: stretch;
+    }
+
+    &__toolbar .tp__text-button {
+      flex: 0 1 auto;
+      min-width: 0;
+      min-height: size.$web-player-touch-height;
+      max-width: 100%;
+
+      span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .tp__web-player-stage__shortcuts {
+    display: none;
   }
 }

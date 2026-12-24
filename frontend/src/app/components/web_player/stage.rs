@@ -441,6 +441,7 @@ fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
             <TextButton
                 name="shortcuts-help"
                 icon="Help"
+                class="tp__web-player-stage__shortcuts"
                 title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
                 onclick={on_help}
             />

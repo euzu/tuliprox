@@ -203,6 +203,11 @@ $epg-border-size: 4px;
     border-bottom: $epg-border-size solid var(--background-color);
     border-top: $epg-border-size solid var(--background-color);
     contain: layout style size;
+
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: -2px;
+    }
   }
 
   &__channel-active {
@@ -255,12 +260,20 @@ $epg-border-size: 4px;
     height: 100%;
     contain: layout style;
 
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: -2px;
+    }
+
     &-time {
       color: var(--epg-program-time-color);
       white-space: nowrap;
     }
 
     &-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     &-active {
