@@ -6,6 +6,8 @@
   their guide titles, and a game's event channel gets them as one more stream.
 - Plugins with managed channels can read titles and times from the stored guide of a target (`guide-programmes` in
   `host-v1-4`).
+- **Pause a job queue.** Each queue on the Jobs page can be paused and resumed, also over the API and MCP. Running jobs
+  finish, waiting ones stay. A pause survives a restart, and scheduled runs that fall into it are made up once.
 - **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
   browser has not shown yet.
 - New dark theme Graphite: neutral dark grey without a blue tint.

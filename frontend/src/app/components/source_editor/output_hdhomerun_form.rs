@@ -72,7 +72,7 @@ pub fn HdHomeRunTargetOutputView(props: &HdHomeRunTargetOutputViewProps) -> Html
                     { config_field_child!(translate.t(LABEL_USE_OUTPUT), "OUTPUT_HDHOMERUN_FORM.USE_OUTPUT", {
                         html! {
                             <Select
-                                name={"use_output"}
+                                name={"use_output"} aria_label={Some(translate.t(LABEL_USE_OUTPUT))}
                                 multi_select={false}
                                 on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                     let target_type =

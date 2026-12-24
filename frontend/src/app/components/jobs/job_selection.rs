@@ -213,6 +213,7 @@ mod tests {
         JobLaneDto {
             lane: name.to_string(),
             settings: JobLaneConfigDto::default(),
+            paused: false,
             queued,
             running,
             history: Vec::new(),

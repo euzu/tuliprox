@@ -863,6 +863,7 @@ pub fn MetadataQueueView() -> Html {
     let input_options = Rc::new({
         // The queue can still hold entries of an input that is no longer configured.
         let mut names: BTreeSet<String> = entries.iter().map(|entry| entry.input.clone()).collect();
+        names.extend(stats.pending_inputs.iter().cloned());
         names.extend(filter.input.clone());
         if let Some(config) = services.config.server_config.borrow().as_ref() {
             names.extend(config.sources.inputs.iter().map(|input| input.name.to_string()));
@@ -961,11 +962,11 @@ pub fn MetadataQueueView() -> Html {
             <div class="tp__metadata-queue__filters">
                 <div class="tp__form-field tp__form-field__text">
                     <FieldLabel label={translate.t("LABEL.INPUT")} field_id="METADATA_QUEUE.INPUT" />
-                    <Select name="metadata_queue_input_filter" options={input_options} on_select={on_input_select.clone()} />
+                    <Select name="metadata_queue_input_filter" aria_label={Some(translate.t("LABEL.INPUT"))} options={input_options} on_select={on_input_select.clone()} />
                 </div>
                 <div class="tp__form-field tp__form-field__text">
                     <FieldLabel label={translate.t("LABEL.METADATA_QUEUE_COL_TYPE")} field_id="METADATA_QUEUE.TYPE" />
-                    <Select name="metadata_queue_type_filter" options={type_options} on_select={on_type_select.clone()} />
+                    <Select name="metadata_queue_type_filter" aria_label={Some(translate.t("LABEL.METADATA_QUEUE_COL_TYPE"))} options={type_options} on_select={on_type_select.clone()} />
                 </div>
                 <div class="tp__form-field tp__form-field__bool">
                     <ToggleSwitch value={filter.tmdb} aria_label={Some(translate.t("LABEL.METADATA_QUEUE_TMDB_ONLY"))}

@@ -156,7 +156,7 @@ pub fn StrmTargetOutputView(props: &StrmTargetOutputViewProps) -> Html {
                     { config_field_child!(translate.t(LABEL_EXPORT_STYLE), "OUTPUT_STRM_FORM.EXPORT_STYLE", {
                         html! {
                             <Select
-                                name={"export_style"}
+                                name={"export_style"} aria_label={Some(translate.t(LABEL_EXPORT_STYLE))}
                                 multi_select={false}
                                 on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                     let style =

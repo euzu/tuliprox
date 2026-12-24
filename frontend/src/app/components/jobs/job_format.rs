@@ -284,6 +284,7 @@ pub fn job_rejected_message(translate: impl Fn(&str) -> String, rejected: &JobRe
         JobRejectReason::QueueFull => translate("JOBS.REJECTED.QUEUE_FULL"),
         JobRejectReason::SourceLimit => translate("JOBS.REJECTED.SOURCE_LIMIT"),
         JobRejectReason::Closed => translate("JOBS.REJECTED.CLOSED"),
+        JobRejectReason::Paused => translate("JOBS.REJECTED.PAUSED"),
     }
     .replace("{queued}", &rejected.queued.to_string())
     .replace("{queue_size}", &rejected.queue_size.to_string());
@@ -374,6 +375,7 @@ mod tests {
         JobLaneDto {
             lane: name.to_string(),
             settings: shared::model::JobLaneConfigDto::default(),
+            paused: false,
             queued: (0..queued).map(|_| job(name, JobState::Queued, None)).collect(),
             running: (0..running).map(|_| job(name, JobState::Running, None)).collect(),
             history,

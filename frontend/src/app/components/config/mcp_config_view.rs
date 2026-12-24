@@ -127,7 +127,7 @@ pub fn McpConfigView() -> Html {
                 { config_field_child!(translate.t(LABEL_PLAYER_TOOLS), "MCP_CONFIG.PLAYER_TOOLS", {
                     html! {
                         <Select
-                            name="player_tools"
+                            name="player_tools" aria_label={Some(translate.t(LABEL_PLAYER_TOOLS))}
                             multi_select={false}
                             options={player_tools_options.clone()}
                             on_select={Callback::from(move |(_name, selections): (String, DropDownSelection)| {

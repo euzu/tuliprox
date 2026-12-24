@@ -49,6 +49,11 @@ pub trait LaneHandle: Send + Sync {
     fn reconfigure(&self, settings: LaneSettings);
     /// Starts dispatching on a lane created with [`JobLane::start_paused`].
     fn resume(&self);
+    /// Holds waiting jobs back until told otherwise, also across a restart; running jobs go on.
+    /// [`Self::flush`] waits until the change is stored.
+    fn set_paused(&self, paused: bool);
+    /// Whether [`Self::set_paused`] holds the lane; a startup that is not done yet does not count.
+    fn is_paused(&self) -> bool;
     /// Refuses new jobs and stops starting waiting ones. Running jobs are left to finish.
     fn shutdown(&self);
     /// Waits for pending queue and history writes to finish after [`Self::shutdown`].
@@ -167,12 +172,17 @@ impl<X: JobExecutor> JobLane<X> {
         paused: bool,
     ) -> Self {
         let name = name.into();
-        let persisted = if settings.persist_pending { load(&store, &name).await } else { Some(Vec::new()) };
+        let held = load_paused(&store, &name).await;
+        let persisted = if settings.persist_pending || held { load(&store, &name).await } else { Some(Vec::new()) };
         let executor = Arc::new(executor);
         let history = if settings.persist_history { load_history(&store, &name).await } else { Some(Vec::new()) };
         let sync_pending = persisted.is_some();
         let sync_history = history.is_some();
         let mut state = LaneState::new(name.clone(), settings);
+        if held {
+            log::info!("Lane {name} is still paused; its jobs wait until it is resumed");
+            let _ = state.set_paused(true, Instant::now());
+        }
         if let Some(history) = history {
             state.restore_history(history);
         }
@@ -233,9 +243,32 @@ impl<X: JobExecutor> JobLane<X> {
     /// Like [`Self::submit`], and registers a completion receiver under the state lock so
     /// completion is delivered even when `history_size` is zero or a reused run ends at once.
     pub fn submit_and_wait(&self, request: JobRequest<X::Payload>) -> Result<(JobAccepted, JobWait), JobRejection> {
+        self.submit_waiting(request, false)
+    }
+
+    /// Like [`Self::submit_and_wait`], but a paused lane refuses the request: for callers that
+    /// cannot wait until somebody resumes the lane.
+    pub fn submit_and_wait_unless_paused(
+        &self,
+        request: JobRequest<X::Payload>,
+    ) -> Result<(JobAccepted, JobWait), JobRejection> {
+        self.submit_waiting(request, true)
+    }
+
+    fn submit_waiting(
+        &self,
+        request: JobRequest<X::Payload>,
+        refuse_paused: bool,
+    ) -> Result<(JobAccepted, JobWait), JobRejection> {
         let (result, receiver) = {
             let mut state = self.inner.state();
-            match state.submit(request, Instant::now(), now_ms()) {
+            // Checked under the lock that queues, so a pause cannot slip in between.
+            let submitted = if refuse_paused && state.is_paused() {
+                Err(state.rejection(shared::model::JobRejectReason::Paused))
+            } else {
+                state.submit(request, Instant::now(), now_ms())
+            };
+            match submitted {
                 Ok((accepted, effects)) => {
                     let (sender, receiver) = oneshot::channel();
                     self.inner.waiters().entry(accepted.id.clone()).or_default().push(sender);
@@ -355,6 +388,24 @@ async fn load(store: &Arc<dyn JobStore>, name: &str) -> Option<Vec<crate::Persis
     }
 }
 
+/// Whether the lane starts paused. An unreadable mark counts as paused: the stored jobs are then kept, and
+/// someone can resume the lane.
+async fn load_paused(store: &Arc<dyn JobStore>, name: &str) -> bool {
+    let store = Arc::clone(store);
+    let lane = name.to_string();
+    match tokio::task::spawn_blocking(move || store.load_paused(&lane)).await {
+        Ok(Ok(paused)) => paused,
+        Ok(Err(err)) => {
+            error!("Could not read whether lane {name} is paused; it stays paused until it is resumed: {err}");
+            true
+        }
+        Err(err) => {
+            error!("Reading whether lane {name} is paused panicked; it stays paused until it is resumed: {err}");
+            true
+        }
+    }
+}
+
 async fn load_history(store: &Arc<dyn JobStore>, name: &str) -> Option<Vec<JobDto>> {
     let store = Arc::clone(store);
     let lane = name.to_string();
@@ -449,10 +500,23 @@ fn spawn_job<X: JobExecutor>(inner: &Arc<LaneInner<X>>, start: Start<X::Payload>
 }
 
 async fn save_pending_once<X: JobExecutor>(inner: &LaneInner<X>) {
-    let jobs = inner.state().persisted(|payload| inner.executor.encode(payload));
+    let (jobs, paused) = {
+        let state = inner.state();
+        (state.persisted(|payload| inner.executor.encode(payload)), state.is_paused())
+    };
     let store = Arc::clone(&inner.store);
     let lane = inner.name.clone();
-    match tokio::task::spawn_blocking(move || store.save(&lane, &jobs)).await {
+    // The mark never stands without the jobs it holds: written after them, removed before them.
+    let write = move || {
+        if paused {
+            store.save(&lane, &jobs)?;
+            store.save_paused(&lane, true)
+        } else {
+            let unmarked = store.save_paused(&lane, false);
+            store.save(&lane, &jobs).and(unmarked)
+        }
+    };
+    match tokio::task::spawn_blocking(write).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => warn!("Could not persist the waiting jobs of lane {}: {err}", inner.name),
         Err(err) => warn!("Persisting the waiting jobs of lane {} panicked: {err}", inner.name),
@@ -584,6 +648,13 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
     }
 
     fn resume(&self) { self.inner.dispatch_ready.send_replace(true); }
+
+    fn set_paused(&self, paused: bool) {
+        let effects = self.inner.state().set_paused(paused, Instant::now());
+        self.inner.apply(effects);
+    }
+
+    fn is_paused(&self) -> bool { self.inner.state().is_paused() }
 
     fn shutdown(&self) {
         self.inner.state().close();

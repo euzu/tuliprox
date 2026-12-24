@@ -9,7 +9,9 @@
     <link data-trunk rel="scss" href="scss/main.scss"/>
     <link data-trunk rel="copy-file" href="public/config.json"/>
     <link data-trunk rel="copy-dir" href="public/assets"/>
-    <link data-trunk rel="rust" data-wasm-opt="4"/>
+    <!-- A stripped module no longer names its features, so wasm-opt gets the ones the compiler uses by default. -->
+    <link data-trunk rel="rust" data-wasm-opt="4"
+          data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue"/>
     <title>Tuliprox</title>
 </head>
 <body>

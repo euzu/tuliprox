@@ -183,6 +183,8 @@ pub(crate) struct LaneState<P> {
     lane: String,
     settings: LaneSettings,
     closed: bool,
+    /// Set while an operator holds the lane: waiting jobs stay, and their clocks stand still.
+    paused_since: Option<Instant>,
     next_rank: i64,
     /// Sorted by [`Waiting::order`]: the order jobs start in.
     waiting: Vec<Waiting<P>>,
@@ -200,6 +202,7 @@ impl<P> LaneState<P> {
             lane: lane.into(),
             settings,
             closed: false,
+            paused_since: None,
             next_rank: 0,
             waiting: Vec::new(),
             running: Vec::new(),
@@ -237,16 +240,51 @@ impl<P> LaneState<P> {
         })
     }
 
-    fn rejection(&self, reason: JobRejectReason) -> JobRejection {
+    pub(crate) fn rejection(&self, reason: JobRejectReason) -> JobRejection {
         JobRejection {
             reason,
             queued: u32::try_from(self.waiting.len()).unwrap_or(u32::MAX),
             queue_size: u32::try_from(self.settings.queue_size).unwrap_or(u32::MAX),
-            retry_after: (reason != JobRejectReason::Closed).then(|| self.retry_after()),
+            // Nobody knows when a paused lane is resumed.
+            retry_after: (!matches!(reason, JobRejectReason::Closed | JobRejectReason::Paused))
+                .then(|| self.retry_after()),
         }
     }
 
-    fn persist_flag(&self) -> bool { self.settings.persist_pending }
+    /// Whether waiting jobs belong on disk. A paused lane keeps them there whatever the setting
+    /// says: the pause outlives a restart, so the work that piled up behind it does too.
+    fn persist_flag(&self) -> bool { self.settings.persist_pending || self.is_paused() }
+
+    pub(crate) fn is_paused(&self) -> bool { self.paused_since.is_some() }
+
+    /// Holds waiting jobs back, or lets them start again. Running jobs are not touched.
+    ///
+    /// Jobs neither expire nor raise a wait alert during a pause; resuming moves their clocks on
+    /// by the time they were held.
+    pub(crate) fn set_paused(&mut self, paused: bool, now: Instant) -> Effects {
+        match (self.paused_since, paused) {
+            (None, true) => self.paused_since = Some(now),
+            (Some(since), false) => {
+                self.paused_since = None;
+                for job in &mut self.waiting {
+                    let held = now.saturating_duration_since(job.enqueued.max(since));
+                    job.enqueued += held;
+                    job.enqueued_ms = add_ms(job.enqueued_ms, held);
+                    job.expires = job.expires.and_then(|(at, at_ms)| deadline_at(at, at_ms, held));
+                }
+            }
+            _ => return Effects::default(),
+        }
+        Effects { persist: true, wake: true, ..Effects::default() }
+    }
+
+    fn waiting_dto(&self, index: usize) -> JobDto {
+        let mut dto = self.waiting[index].dto(&self.lane, index);
+        if self.is_paused() {
+            dto.expires_at = None;
+        }
+        dto
+    }
 
     /// Whether a new waiting job from `source` fits the queue and the source's share of it.
     fn admit(&mut self, source: &JobSourceDto) -> Result<(), JobRejection> {
@@ -355,7 +393,7 @@ impl<P> LaneState<P> {
         };
         self.metrics.accepted += 1;
         let index = self.insert_waiting(waiting);
-        let event = self.event(JobChange::Queued, self.waiting[index].dto(&self.lane, index));
+        let event = self.event(JobChange::Queued, self.waiting_dto(index));
         Ok((
             JobAccepted { id, position: u32::try_from(index + 1).unwrap_or(u32::MAX), merged: false },
             Effects { events: vec![event], persist: self.persist_flag(), wake: true },
@@ -382,7 +420,7 @@ impl<P> LaneState<P> {
         job.info.priority = job.info.priority.max(priority);
         let id = job.info.id.clone();
         let new_index = self.insert_waiting(job);
-        let event = self.event(JobChange::Merged, self.waiting[new_index].dto(&self.lane, new_index));
+        let event = self.event(JobChange::Merged, self.waiting_dto(new_index));
         (
             JobAccepted { id, position: u32::try_from(new_index + 1).unwrap_or(u32::MAX), merged: true },
             Effects { events: vec![event], persist: self.persist_flag(), wake: new_index != index },
@@ -434,6 +472,9 @@ impl<P> LaneState<P> {
     /// Drops every waiting job whose expiry has passed.
     pub(crate) fn expire(&mut self, now: Instant, now_ms: i64) -> Effects {
         let mut effects = Effects::default();
+        if self.is_paused() {
+            return effects;
+        }
         let mut index = 0;
         while index < self.waiting.len() {
             if self.waiting[index].expires.is_some_and(|(at, _)| at <= now) {
@@ -468,7 +509,7 @@ impl<P> LaneState<P> {
                 effects.events.push(self.event(JobChange::TimedOut, dto));
             }
         }
-        if let Some(wait_alert) = self.settings.wait_alert {
+        if let Some(wait_alert) = self.settings.wait_alert.filter(|_| !self.is_paused()) {
             for index in 0..self.waiting.len() {
                 let job = &self.waiting[index];
                 let elapsed = now.saturating_duration_since(job.enqueued);
@@ -477,7 +518,7 @@ impl<P> LaneState<P> {
                     continue;
                 }
                 self.waiting[index].alerted = true;
-                let mut dto = self.waiting[index].dto(&self.lane, index);
+                let mut dto = self.waiting_dto(index);
                 dto.wait_ms = Some(duration_ms(elapsed));
                 effects.events.push(self.event(JobChange::Delayed, dto));
             }
@@ -493,7 +534,8 @@ impl<P> LaneState<P> {
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let max_run = self.settings.max_run;
         let wait_alert = self.settings.wait_alert;
-        let waiting = self.waiting.iter().flat_map(|job| {
+        let held = self.is_paused();
+        let waiting = self.waiting.iter().filter(|_| !held).flat_map(|job| {
             let alert = wait_alert
                 .filter(|_| !job.alerted && job.info.attempt <= 1)
                 .and_then(|limit| job.enqueued.checked_add(limit));
@@ -534,7 +576,7 @@ impl<P> LaneState<P> {
     ) -> (Vec<Start<P>>, Effects) {
         let mut starts = Vec::new();
         let mut effects = Effects::default();
-        if self.closed {
+        if self.closed || self.is_paused() {
             return (starts, effects);
         }
         let mut blocked: Vec<JobResources> = self.running.iter().map(|job| job.info.resources.clone()).collect();
@@ -720,7 +762,7 @@ impl<P> LaneState<P> {
             alerted: false,
             payload,
         });
-        let dto = self.waiting[index].dto(&self.lane, index);
+        let dto = self.waiting_dto(index);
         Effects { events: vec![self.event(JobChange::Retrying, dto)], persist: self.persist_flag(), wake: true }
     }
 
@@ -842,7 +884,7 @@ impl<P> LaneState<P> {
                     return Err(JobActionError::NotFound);
                 }
                 if &info.source != owner || info.requested_by.iter().any(|requester| requester != owner) {
-                    return Err(JobActionError::NotCancellable(Box::new(self.waiting[index].dto(&self.lane, index))));
+                    return Err(JobActionError::NotCancellable(Box::new(self.waiting_dto(index))));
                 }
             }
             let job = self.waiting.remove(index);
@@ -907,7 +949,7 @@ impl<P> LaneState<P> {
         job.info.priority = JobPriority::High;
         job.rank = front.min(job.rank) - 1;
         let index = self.insert_waiting(job);
-        let dto = self.waiting[index].dto(&self.lane, index);
+        let dto = self.waiting_dto(index);
         let effects = Effects {
             events: vec![self.event(JobChange::Promoted, dto.clone())],
             persist: self.persist_flag(),
@@ -939,7 +981,7 @@ impl<P> LaneState<P> {
         if let Some(index) = self.waiting.iter().position(|job| job.info.id == id) {
             let added = self.waiting[index].info.add_requester(source);
             let effects = Effects { persist: added && self.persist_flag(), ..Effects::default() };
-            return Some((self.waiting[index].dto(&self.lane, index), effects));
+            return Some((self.waiting_dto(index), effects));
         }
         let job = self.running.iter_mut().find(|job| job.info.id == id)?;
         job.info.add_requester(source);
@@ -980,7 +1022,7 @@ impl<P> LaneState<P> {
 
     pub(crate) fn job(&self, id: &str) -> Option<JobDto> {
         if let Some(index) = self.waiting.iter().position(|job| job.info.id == id) {
-            return Some(self.waiting[index].dto(&self.lane, index));
+            return Some(self.waiting_dto(index));
         }
         if let Some(job) = self.running.iter().find(|job| job.info.id == id) {
             return Some(job.dto(&self.lane));
@@ -992,7 +1034,8 @@ impl<P> LaneState<P> {
         JobLaneDto {
             lane: self.lane.clone(),
             settings: JobLaneConfigDto::from(&self.settings),
-            queued: self.waiting.iter().enumerate().map(|(index, job)| job.dto(&self.lane, index)).collect(),
+            paused: self.is_paused(),
+            queued: (0..self.waiting.len()).map(|index| self.waiting_dto(index)).collect(),
             running: self.running.iter().map(|job| job.dto(&self.lane)).collect(),
             history: self.history.iter().cloned().map(|job| self.mark_retryable(job)).collect(),
             metrics: self.metrics(),
@@ -1005,7 +1048,7 @@ impl<P> LaneState<P> {
 
     /// The waiting jobs to persist, in queue order; a job the executor cannot encode is skipped.
     pub(crate) fn persisted(&self, encode: impl Fn(&P) -> Option<serde_json::Value>) -> Vec<PersistedJob> {
-        if !self.settings.persist_pending {
+        if !self.persist_flag() {
             return Vec::new();
         }
         self.waiting

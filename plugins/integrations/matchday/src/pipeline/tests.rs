@@ -1498,6 +1498,7 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
         ..channel(handle, id, name, "USA", ItemType::Live)
     };
     channels.push(with_guide(2, "20", "ESPN 2", Some("espn2.us")));
+    channels.push(with_guide(5, "05", "ESPN News", Some("espnews.us")));
     channels.push(with_guide(3, "21", "ESPN 3", None));
     channels.push(with_guide(4, "22", "CNN", Some("cnn.us")));
     on_playlist_loaded(&with_linear, "Provider A", &channels).expect("the hook succeeds");
@@ -1508,7 +1509,7 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
         .into_iter()
         .map(|stream| stream.stream_key)
         .collect();
-    assert_eq!(keys, ["10", "11", "20"], "a linear channel needs a guide id and a listed name");
+    assert_eq!(keys, ["05", "10", "11", "20"], "a linear channel needs a guide id and a listed name");
     let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
     assert_eq!(report.streams.len(), 2, "the name of a linear channel is not matched");
 
@@ -1536,4 +1537,10 @@ fn a_linear_channel_joins_the_event_its_guide_shows() {
     crate::state::user::set_correction("Provider A", "20", Some("evt-1")).expect("the correction is stored");
     let pinned = reconcile(&with_linear, &request("Other TV")).expect("the reconcile succeeds");
     assert!(format!("{:?}", pinned.channels).contains("/20.ts"));
+
+    // A pinned channel stays behind the streams that name the game, whatever its key is.
+    crate::state::user::set_correction("Provider A", "05", Some("evt-1")).expect("the correction is stored");
+    let ordered = reconcile(&with_linear, &request("Third TV")).expect("the reconcile succeeds");
+    let first = format!("{:?}", ordered.channels.first());
+    assert!(first.contains("/10.ts") || first.contains("/11.ts"), "{first}");
 }

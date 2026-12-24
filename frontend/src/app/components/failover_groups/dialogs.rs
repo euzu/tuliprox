@@ -250,7 +250,7 @@ pub fn RuleDialog(props: &RuleDialogProps) -> Html {
                 <div class="tp__form-field tp__form-field__text">
                     <FieldLabel label={translate.t("LABEL.FAILOVER_GROUPS_RULE_KIND")}
                         field_id="FAILOVER_RULE.KIND"/>
-                    <Select name="FAILOVER_RULE.KIND" multi_select={false} on_select={on_kind}
+                    <Select name="FAILOVER_RULE.KIND" aria_label={Some(translate.t("LABEL.FAILOVER_GROUPS_RULE_KIND"))} multi_select={false} on_select={on_kind}
                         options={kind_options}/>
                 </div>
                 <div class="tp__form-field tp__form-field__text">

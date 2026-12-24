@@ -14,7 +14,7 @@ use parking_lot::Mutex as ParkingMutex;
 use regex::Regex;
 use shared::model::{PlaylistItemType, XtreamCluster, XtreamPlaylistItem};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -171,6 +171,8 @@ pub struct QueueStatsView {
     pub errors_last_hour: u64,
     pub pending_total: usize,
     pub pending_by_kind: Vec<(QueueTaskKind, usize)>,
+    /// Distinct sorted input names of the pending entries.
+    pub pending_inputs: Vec<String>,
     pub oldest_pending_age_secs: Option<i64>,
     pub pause: QueuePauseView,
 }
@@ -561,10 +563,16 @@ impl MetadataUpdateManager {
         let now_ts = chrono::Utc::now().timestamp();
         let (processed_total, failed_total) = self.queue_stats.totals();
         let mut by_kind: HashMap<QueueTaskKind, usize> = HashMap::new();
+        let mut pending_inputs: BTreeSet<Arc<str>> = BTreeSet::new();
         let mut pending_total = 0_usize;
         let mut oldest_enqueued_at: Option<i64> = None;
         for worker_ref in &self.workers {
+            let mut named = false;
             for entry in worker_ref.pending_tasks.iter() {
+                if !named {
+                    pending_inputs.insert(Arc::clone(worker_ref.key()));
+                    named = true;
+                }
                 let kind = {
                     let task = entry.task.lock();
                     QueueTaskKind::for_task(&task)
@@ -579,6 +587,7 @@ impl MetadataUpdateManager {
         if sampling_count > 0 {
             *by_kind.entry(QueueTaskKind::Sampling).or_insert(0) += sampling_count;
             pending_total += sampling_count;
+            pending_inputs.extend(self.sampling_inputs.iter().map(|entry| Arc::clone(entry.key())));
         }
         let mut pending_by_kind: Vec<(QueueTaskKind, usize)> = by_kind.into_iter().collect();
         pending_by_kind.sort_by_key(|(kind, _)| *kind);
@@ -589,6 +598,7 @@ impl MetadataUpdateManager {
             errors_last_hour: self.queue_stats.errors_last_hour(now_ts),
             pending_total,
             pending_by_kind,
+            pending_inputs: pending_inputs.into_iter().map(|name| name.to_string()).collect(),
             oldest_pending_age_secs: oldest_enqueued_at.map(|ts| now_ts.saturating_sub(ts).max(0)),
             pause: self.queue_pause.snapshot(),
         }

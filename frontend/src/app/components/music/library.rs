@@ -277,7 +277,7 @@ pub fn AlbumsPage(props: &AlbumsPageProps) -> Html {
                 <div class="tp__music-tab__sort">
                     <span id="music-album-sort-label">{ translate.t("LABEL.SORT") }</span>
                     <Select
-                        name="music-album-sort"
+                        name="music-album-sort" aria_label={Some(translate.t("LABEL.SORT"))}
                         options={options}
                         on_select={on_sort_select}
                         aria_describedby={Some("music-album-sort-label".to_string())}

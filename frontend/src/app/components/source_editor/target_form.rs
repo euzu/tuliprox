@@ -735,7 +735,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                         { config_field_child!(translate.t(LABEL_DEDUPLICATE_MATCH_BY), "CONFIG_TARGET_OPTIONS.DEDUPLICATE_MATCH_BY", "TARGET_FORM.DEDUPLICATE_MATCH_BY", {
                             html! {
                                 <Select
-                                    name={"deduplicate_match_by"}
+                                    name={"deduplicate_match_by"} aria_label={Some(translate.t(LABEL_DEDUPLICATE_MATCH_BY))}
                                     multi_select={false}
                                     options={match_by_options}
                                     on_select={on_match_by}
@@ -745,7 +745,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                         { config_field_child!(translate.t(LABEL_DEDUPLICATE_KEEP), "CONFIG_TARGET_OPTIONS.DEDUPLICATE_KEEP", "TARGET_FORM.DEDUPLICATE_KEEP", {
                             html! {
                                 <Select
-                                    name={"deduplicate_keep"}
+                                    name={"deduplicate_keep"} aria_label={Some(translate.t(LABEL_DEDUPLICATE_KEEP))}
                                     multi_select={false}
                                     options={keep_options}
                                     on_select={on_keep}
@@ -1014,7 +1014,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 { config_field_child!(translate.t(LABEL_PROCESSING_ORDER), "TARGET_FORM.PROCESSING_ORDER", {
                        html! {
                            <Select
-                            name={"processing_order"}
+                            name={"processing_order"} aria_label={Some(translate.t(LABEL_PROCESSING_ORDER))}
                             multi_select={false}
                             on_select={Callback::from(move |(_, selections):(String, DropDownSelection)| {
                                 let processing_order =
@@ -1109,7 +1109,7 @@ pub fn ConfigTargetView(props: &ConfigTargetViewProps) -> Html {
                 { config_field_child!(translate.t(LABEL_MAPPING), dto_field_id(&target_form_state.form, "mapping"), "CONFIG_TARGET.MAPPING", {
                 html! {
                 <div class="tp__target-mapping-editor">
-                    <Select name={"mapping_add"} multi_select={false} options={Rc::new(add_options)} on_select={on_add_mapping} />
+                    <Select name={"mapping_add"} aria_label={Some(translate.t(LABEL_MAPPING))} multi_select={false} options={Rc::new(add_options)} on_select={on_add_mapping} />
                     <div class="tp__target-mapping-editor__list">
                     { for chosen.iter().enumerate().map(|(index, id)| {
                         let chosen_len = chosen.len();

@@ -1038,7 +1038,7 @@ pub fn FailoverGroupsView() -> Html {
                 if !names.is_empty() {
                     <div class="tp__failover-groups__target">
                         <FieldLabel label={translate.t("LABEL.TARGET")} field_id="FAILOVER_GROUP_TARGET.TARGET"/>
-                        <Select name="failover_group_target" multi_select={false} on_select={on_target_select} options={options}/>
+                        <Select name="failover_group_target" aria_label={Some(translate.t("LABEL.TARGET"))} multi_select={false} on_select={on_target_select} options={options}/>
                     </div>
                 }
             </PageHeader>

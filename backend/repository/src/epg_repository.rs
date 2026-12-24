@@ -15,6 +15,7 @@ use std::{
     sync::Arc,
 };
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 use tuliprox_core::{
     model::{guide_identity::GuideKeySelection, Config, ConfigTarget, Epg, TargetOutput},
     utils::{canonicalize_output_epg_id, debug_if_enabled, EpgIdOutputCase, FileLockManager, FileReadGuard},
@@ -336,36 +337,54 @@ pub async fn epg_query_channels_by_storage_key(
 
 /// The guides of `ids` in their order. An id without an exact match takes the first key that differs only in ASCII
 /// case: a provider id is written differently from the guide until a target adopts the spelling of the guide.
+///
+/// Dropping the future ends the read early, so a caller that gave up does not hold the lock of the guide.
 pub async fn epg_query_channels_ignoring_case(
     file_locks: &FileLockManager,
     epg_path: &Path,
     ids: Vec<Arc<str>>,
 ) -> Result<Vec<Option<EpgChannel>>, TuliproxError> {
-    with_epg_storage_reader(file_locks, epg_path, move |reader| {
-        let mut rows = ids.iter().map(|id| query_epg_channel(reader, id)).collect::<Result<Vec<_>, _>>()?;
-        let mut spelled: HashMap<String, Option<Arc<str>>> = ids
-            .iter()
-            .zip(&rows)
-            .filter(|(_, row)| row.is_none())
-            .map(|(id, _)| (id.to_ascii_lowercase(), None))
-            .collect();
-        if spelled.is_empty() {
-            return Ok(rows);
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    with_epg_storage_reader(file_locks, epg_path, move |reader| find_guides(reader, &ids, &cancel)).await
+}
+
+fn find_guides(
+    reader: &mut EpgReader,
+    ids: &[Arc<str>],
+    cancel: &CancellationToken,
+) -> Result<Vec<Option<EpgChannel>>, TuliproxError> {
+    let go_on = || {
+        if cancel.is_cancelled() {
+            return Err(TuliproxError::RepositoryEpg("the guide is no longer asked for".to_string()));
         }
-        let keys = reader.keys().collect::<Result<Vec<_>, _>>();
-        for key in keys.map_err(|err| cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err))? {
-            if let Some(found) = spelled.get_mut(&key.to_ascii_lowercase()) {
-                found.get_or_insert(key);
-            }
+        Ok(())
+    };
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        go_on()?;
+        rows.push(query_epg_channel(reader, id)?);
+    }
+    let mut spelled: HashMap<String, Option<Arc<str>>> =
+        ids.iter().zip(&rows).filter(|(_, row)| row.is_none()).map(|(id, _)| (id.to_ascii_lowercase(), None)).collect();
+    if spelled.is_empty() {
+        return Ok(rows);
+    }
+    let path = reader.filepath().to_path_buf();
+    for key in reader.keys() {
+        go_on()?;
+        let key = key.map_err(|err| cant_query_result!(RepositoryEpg, "epg", &path, err))?;
+        if let Some(found) = spelled.get_mut(&key.to_ascii_lowercase()) {
+            found.get_or_insert(key);
         }
-        for (id, row) in ids.iter().zip(&mut rows).filter(|(_, row)| row.is_none()) {
-            if let Some(Some(key)) = spelled.get(&id.to_ascii_lowercase()) {
-                *row = query_epg_channel(reader, key)?;
-            }
+    }
+    for (id, row) in ids.iter().zip(&mut rows).filter(|(_, row)| row.is_none()) {
+        go_on()?;
+        if let Some(Some(key)) = spelled.get(&id.to_ascii_lowercase()) {
+            *row = query_epg_channel(reader, key)?;
         }
-        Ok(rows)
-    })
-    .await
+    }
+    Ok(rows)
 }
 
 pub(crate) fn movie_guide_storage_keys(
@@ -500,6 +519,11 @@ mod tests {
             epg_query_channels_ignoring_case(&FileLockManager::new(), &path, ids).await.expect("the guide reads");
         let found: Vec<_> = rows.iter().map(|row| row.as_ref().map(|channel| channel.id.as_ref())).collect();
         assert_eq!(found, [Some("espn2.us"), Some("cnn.us"), Some("CNN.us"), Some("CNN.us"), None]);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut reader = EpgReader::try_new(&path).expect("the guide opens");
+        assert!(find_guides(&mut reader, &["cnn.us".intern()], &cancel).is_err(), "nobody waits for the answer");
     }
 
     #[tokio::test]

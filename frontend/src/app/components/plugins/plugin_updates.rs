@@ -173,7 +173,7 @@ pub fn render_policy_selector(
     html! {
         <span class="tp__plugins__update-policy">
             <label>{ translate.t("LABEL.PLUGIN_UPDATE_POLICY") }</label>
-            <Select key={format!("{id}-{}", policy_id(policy))} name={format!("update-policy-{id}")}
+            <Select key={format!("{id}-{}", policy_id(policy))} name={format!("update-policy-{id}")} aria_label={Some(translate.t("LABEL.PLUGIN_UPDATE_POLICY"))}
                 options={policy_options(translate, policy)} on_select={on_policy} />
             if busy {
                 <span class="tp__plugins__muted">{ "…" }</span>

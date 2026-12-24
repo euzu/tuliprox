@@ -51,6 +51,17 @@ pub trait JobStore: Send + Sync + 'static {
     fn save(&self, lane: &str, jobs: &[PersistedJob]) -> io::Result<()>;
     fn load(&self, lane: &str) -> io::Result<Vec<PersistedJob>>;
 
+    /// Remembers whether an operator paused the lane.
+    fn save_paused(&self, lane: &str, paused: bool) -> io::Result<()> {
+        let _ = (lane, paused);
+        Ok(())
+    }
+
+    fn load_paused(&self, lane: &str) -> io::Result<bool> {
+        let _ = lane;
+        Ok(false)
+    }
+
     /// Replaces the lane's stored history, newest first. An empty list removes it.
     fn save_history(&self, lane: &str, jobs: &[JobDto]) -> io::Result<()> {
         let _ = (lane, jobs);
@@ -87,6 +98,9 @@ impl FileJobStore {
     fn path(&self, lane: &str) -> PathBuf { self.dir.join(format!("{lane}.json")) }
 
     fn history_path(&self, lane: &str) -> PathBuf { self.dir.join(format!("{lane}.history.json")) }
+
+    /// An empty file that is there while the lane is paused.
+    fn paused_path(&self, lane: &str) -> PathBuf { self.dir.join(format!("{lane}.paused")) }
 
     fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let tmp = path.with_extension("json.tmp");
@@ -158,6 +172,20 @@ impl JobStore for FileJobStore {
     }
 
     fn load(&self, lane: &str) -> io::Result<Vec<PersistedJob>> { self.load_tracked(&self.path(lane)) }
+
+    fn save_paused(&self, lane: &str, paused: bool) -> io::Result<()> {
+        let path = self.paused_path(lane);
+        if paused {
+            std::fs::create_dir_all(&self.dir)?;
+            return std::fs::File::create(path).map(drop);
+        }
+        match std::fs::remove_file(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    fn load_paused(&self, lane: &str) -> io::Result<bool> { self.paused_path(lane).try_exists() }
 
     fn save_history(&self, lane: &str, jobs: &[JobDto]) -> io::Result<()> {
         let path = self.history_path(lane);

@@ -251,13 +251,17 @@ fn run_scheduled_maintenance_job(
         tuliprox_jobs::JobRejection,
     >,
 ) {
-    let (_, completion) = match submit(&app_state.system_jobs, schedule_source(schedule)) {
+    let (accepted, completion) = match submit(&app_state.system_jobs, schedule_source(schedule)) {
         Ok(submitted) => submitted,
         Err(rejection) => {
             log::warn!("Scheduled {lane} ({schedule}) was not queued: {}", rejection.message());
             return;
         }
     };
+    if accepted.merged && accepted.position > 0 {
+        // Folded into a run that still waits; the fire that queued it reports the outcome.
+        return;
+    }
     let app_state = Arc::clone(app_state);
     let schedule = schedule.to_string();
     tokio::spawn(async move {
@@ -304,7 +308,7 @@ fn run_geoip_update(app_state: &Arc<AppState>, schedule: &str) {
         schedule,
         ScheduleTaskType::GeoIpUpdate,
         JOB_LANE_GEOIP_UPDATE,
-        SystemJobs::submit_geoip_update_and_wait,
+        SystemJobs::schedule_geoip_update,
     );
 }
 
@@ -314,7 +318,7 @@ fn run_imdb_ratings_update(app_state: &Arc<AppState>, schedule: &str) {
         schedule,
         ScheduleTaskType::ImdbRatingsUpdate,
         JOB_LANE_IMDB_RATINGS_UPDATE,
-        SystemJobs::submit_imdb_update_and_wait,
+        SystemJobs::schedule_imdb_update,
     );
 }
 
