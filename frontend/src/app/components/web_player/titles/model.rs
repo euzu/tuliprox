@@ -208,8 +208,6 @@ pub struct BackdropCache {
 }
 
 impl BackdropCache {
-    pub fn new() -> Self { Self::default() }
-
     #[cfg(test)]
     pub fn len(&self) -> usize { self.entries.len() }
 
@@ -254,8 +252,6 @@ pub struct BackdropRequestState {
 }
 
 impl BackdropRequestState {
-    pub fn new() -> Self { Self::default() }
-
     pub fn clear_wanted(&mut self) { self.wanted = None; }
 
     pub fn cache_details(&mut self, kind: TitleKind, virtual_id: u32, details: CachedTitleDetails) {
@@ -541,7 +537,7 @@ mod tests {
 
     #[test]
     fn backdrop_cache_caps_at_thirty_and_request_state_serializes_and_drops_late() {
-        let mut cache = BackdropCache::new();
+        let mut cache = BackdropCache::default();
         for id in 1..=35u32 {
             cache.insert(
                 TitleKind::Movies,

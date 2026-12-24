@@ -4,7 +4,7 @@ use crate::{
         loading_indicator::BusyIndicator,
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
-        web_player::WebPlayerLive,
+        web_player::{TitleKind, WebPlayerLive, WebPlayerTitles},
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
         WebsocketStatus,
     },
@@ -17,6 +17,8 @@ use yew::{component, html, platform::spawn_local, use_effect_with, use_state, Ca
 
 const TAB_PLAYLIST: &str = "playlist";
 const TAB_LIVE: &str = "live";
+const TAB_MOVIES: &str = "movies";
+const TAB_SERIES: &str = "series";
 const TAB_MUSIC: &str = "music";
 
 fn tab(id: &str, title: String, icon: &str, content: Html) -> TabItem {
@@ -68,13 +70,14 @@ pub fn ApiUserView() -> Html {
 
     let mut tabs = vec![tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> })];
     if *player_available {
-        // Hidden tabs stay mounted; leaving this one has to end the stream.
-        let live = if *active_tab == TAB_LIVE {
-            html! { <WebPlayerLive /> }
-        } else {
-            Html::default()
-        };
+        // Hidden tabs stay mounted; leaving one of these has to end the stream.
+        let while_open = |id: &str, page: Html| if *active_tab == id { page } else { Html::default() };
+        let live = while_open(TAB_LIVE, html! { <WebPlayerLive /> });
+        let movies = while_open(TAB_MOVIES, html! { <WebPlayerTitles kind={TitleKind::Movies} /> });
+        let series = while_open(TAB_SERIES, html! { <WebPlayerTitles kind={TitleKind::Series} /> });
         tabs.push(tab(TAB_LIVE, translate.t("LABEL.LIVE_TV"), "Live", live));
+        tabs.push(tab(TAB_MOVIES, translate.t("LABEL.WEB_PLAYER_MOVIES"), "Movie", movies));
+        tabs.push(tab(TAB_SERIES, translate.t("LABEL.SERIES"), "Series", series));
     }
     if *music_available {
         tabs.push(tab(TAB_MUSIC, translate.t("LABEL.MUSIC"), "Music", html! { <MusicTab /> }));
