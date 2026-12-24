@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="tuliprox-testkit">
+  <channel id="espn2-us">
+    <display-name>ESPN 2</display-name>
+  </channel>
+  <programme start="{{now_xmltv_plus_hours:8}}" stop="{{now_xmltv_plus_hours:11}}" channel="espn2-us">
+    <title lang="en">Detroit Lions vs Kansas City Chiefs</title>
+    <sub-title lang="en">NFL Football</sub-title>
+    <desc lang="en">Detroit Lions at Kansas City Chiefs</desc>
+  </programme>
+</tv>
