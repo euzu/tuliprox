@@ -1,0 +1,487 @@
+use super::{
+    backdrop::BackdropStage,
+    model::{
+        choose_backdrop, episode_play_title, first_playable_episode, format_rating, BackdropImage, CachedTitleDetails,
+        PlayRequest, RequestGuard,
+    },
+};
+use crate::{
+    app::components::{AppIcon, LoadingIndicator, NoContent, TabItem, TabSet, TextButton},
+    error::Error,
+    hooks::use_key_down,
+    i18n::{use_translation, YewI18n},
+    services::{TitleKind, WebCatalogService},
+};
+use shared::model::{CatalogDetailsDto, CatalogEpisodeDto, CatalogSeriesDetailsDto, CatalogTitleDto};
+use std::rc::Rc;
+use yew::{platform::spawn_local, prelude::*};
+
+#[derive(Debug, Clone, PartialEq)]
+enum DetailLoadState {
+    Loading,
+    Movie(CatalogDetailsDto),
+    Series(CatalogSeriesDetailsDto),
+    NotFound,
+    Error,
+}
+
+#[derive(Properties, Clone, PartialEq)]
+pub struct TitleDetailsProps {
+    pub kind: TitleKind,
+    pub virtual_id: u32,
+    #[prop_or_default]
+    pub initial_title: Option<CatalogTitleDto>,
+    pub on_back: Callback<()>,
+    pub on_play: Callback<PlayRequest>,
+    #[prop_or_default]
+    pub on_backdrop: Option<Callback<Option<BackdropImage>>>,
+    #[prop_or_default]
+    pub on_cache_details: Option<Callback<(TitleKind, u32, CachedTitleDetails)>>,
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct EpisodeCardProps {
+    series_title: String,
+    episode: CatalogEpisodeDto,
+    on_play: Callback<PlayRequest>,
+}
+
+#[component]
+fn EpisodeCard(props: &EpisodeCardProps) -> Html {
+    let translate = use_translation();
+    let still_broken = use_state(|| false);
+    {
+        let still_broken = still_broken.clone();
+        use_effect_with(props.episode.still.clone(), move |_| {
+            still_broken.set(false);
+            || ()
+        });
+    }
+
+    let episode = &props.episode;
+    let play_title = episode_play_title(&props.series_title, episode);
+    let aria_label = translate
+        .t("LABEL.WEB_PLAYER_PLAY_EPISODE")
+        .replace("{episode}", &episode.episode.to_string())
+        .replace("{title}", &episode.title);
+    let onclick = {
+        let on_play = props.on_play.clone();
+        let virtual_id = episode.virtual_id;
+        Callback::from(move |_: MouseEvent| {
+            on_play.emit(PlayRequest { virtual_id, title: play_title.clone() });
+        })
+    };
+    let onerror = {
+        let still_broken = still_broken.clone();
+        Callback::from(move |_: Event| still_broken.set(true))
+    };
+    let still_url = episode.still.as_deref().map(str::trim).filter(|url| !url.is_empty());
+
+    html! {
+        <button type="button" class="tp__web-titles-details__episode" aria-label={aria_label} {onclick}>
+            <div class="tp__web-titles-details__episode-still">
+                if let Some(url) = still_url.filter(|_| !*still_broken) {
+                    <img src={url.to_string()} alt="" loading="lazy" decoding="async" {onerror} />
+                } else {
+                    <div class="tp__web-titles-details__episode-fallback" aria-hidden="true">
+                        <AppIcon name="Play" />
+                    </div>
+                }
+                <span class="tp__web-titles-details__episode-play-badge" aria-hidden="true">
+                    <AppIcon name="Play" />
+                </span>
+            </div>
+            <div class="tp__web-titles-details__episode-body">
+                <div class="tp__web-titles-details__episode-head">
+                    <span class="tp__web-titles-details__episode-title">
+                        { format!("{}. {}", episode.episode, episode.title) }
+                    </span>
+                    if let Some(duration) = episode.duration.as_deref().filter(|d| !d.trim().is_empty()) {
+                        <span class="tp__web-titles-details__episode-duration">{ duration }</span>
+                    }
+                </div>
+                if let Some(plot) = episode.plot.as_deref().filter(|p| !p.trim().is_empty()) {
+                    <p class="tp__web-titles-details__episode-plot">{ plot }</p>
+                }
+            </div>
+        </button>
+    }
+}
+
+fn collect_detail_facts(details: &CatalogDetailsDto) -> Vec<String> {
+    let mut facts = Vec::new();
+    if let Some(year) = details.year {
+        facts.push(year.to_string());
+    }
+    for opt in [&details.duration, &details.genre] {
+        if let Some(value) = opt.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            facts.push(value.to_string());
+        }
+    }
+    for tech in [&details.container_extension, &details.video_codec, &details.audio_codec] {
+        if let Some(value) = tech.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            facts.push(value.to_uppercase());
+        }
+    }
+    facts
+}
+
+fn render_hero_poster(details: &CatalogDetailsDto, poster_broken: bool, onerror: Callback<Event>) -> Html {
+    let poster_url = details.poster.as_deref().map(str::trim).filter(|url| !url.is_empty());
+    html! {
+        <div class="tp__web-titles-details__poster">
+            if let Some(url) = poster_url.filter(|_| !poster_broken) {
+                <img src={url.to_string()} alt="" decoding="async" {onerror} />
+            } else {
+                <div class="tp__web-titles__poster-fallback" aria-hidden="true">
+                    <span>{ &details.title }</span>
+                </div>
+            }
+        </div>
+    }
+}
+
+fn render_details_hero(
+    translate: &YewI18n,
+    details: &CatalogDetailsDto,
+    poster_broken: bool,
+    on_poster_error: Callback<Event>,
+    play_action: Option<(String, Callback<String>)>,
+) -> Html {
+    let facts = collect_detail_facts(details);
+    let rating = format_rating(details.rating);
+    let has_credits = details.director.as_deref().is_some_and(|d| !d.trim().is_empty())
+        || details.cast.as_deref().is_some_and(|c| !c.trim().is_empty());
+
+    html! {
+        <div class="tp__web-titles-details__hero">
+            { render_hero_poster(details, poster_broken, on_poster_error) }
+            <div class="tp__web-titles-details__info">
+                <h1 class="tp__web-titles-details__title">{ &details.title }</h1>
+                if !facts.is_empty() || rating.is_some() {
+                    <div class="tp__web-titles__facts-meta">
+                        { for facts.iter().map(|fact| html! { <span>{ fact }</span> }) }
+                        if let Some(score) = rating {
+                            <span class="tp__web-titles__rating">
+                                <AppIcon name="Star" />
+                                <span>{ score }</span>
+                            </span>
+                        }
+                    </div>
+                }
+                if let Some(plot) = details.plot.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    <p class="tp__web-titles-details__plot">{ plot }</p>
+                }
+                if let Some((label, onclick)) = play_action {
+                    <div class="tp__web-titles-details__actions">
+                        <TextButton
+                            class="primary tp__web-titles-details__play"
+                            name="play-title"
+                            icon="Play"
+                            title={label}
+                            onclick={onclick}
+                        />
+                    </div>
+                }
+                if has_credits {
+                    <dl class="tp__web-titles-details__credits">
+                        if let Some(director) = details.director.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                            <div class="tp__web-titles-details__credit">
+                                <dt>{ translate.t("LABEL.DIRECTOR") }</dt>
+                                <dd>{ director }</dd>
+                            </div>
+                        }
+                        if let Some(cast) = details.cast.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                            <div class="tp__web-titles-details__credit">
+                                <dt>{ translate.t("LABEL.CAST") }</dt>
+                                <dd>{ cast }</dd>
+                            </div>
+                        }
+                    </dl>
+                }
+            </div>
+        </div>
+    }
+}
+
+fn render_series_seasons(
+    translate: &YewI18n,
+    series: &CatalogSeriesDetailsDto,
+    active_season: &UseStateHandle<Option<String>>,
+    on_play: &Callback<PlayRequest>,
+) -> Html {
+    if series.seasons.is_empty() {
+        return html! {
+            <NoContent
+                class="tp__web-titles-details__empty"
+                icon="Series"
+                text={translate.t("LABEL.WEB_PLAYER_NO_EPISODES")}
+            />
+        };
+    }
+
+    let tabs: Vec<TabItem> = series
+        .seasons
+        .iter()
+        .map(|season| {
+            let tab_id = format!("season-{}", season.season);
+            let title = translate.t("LABEL.WEB_PLAYER_SEASON_NUMBER").replace("{season}", &season.season.to_string());
+            let series_title = series.details.title.clone();
+            let children = html! {
+                <div class="tp__web-titles-details__episodes">
+                    { for season.episodes.iter().map(|ep| html! {
+                        <EpisodeCard
+                            key={ep.virtual_id}
+                            series_title={series_title.clone()}
+                            episode={ep.clone()}
+                            on_play={on_play.clone()}
+                        />
+                    }) }
+                </div>
+            };
+            TabItem {
+                id: tab_id,
+                title,
+                icon: String::new(),
+                children,
+                active_class: None,
+                inactive_class: None,
+                badge: Some(season.episodes.len().to_string()),
+            }
+        })
+        .collect();
+
+    let selected = (**active_season).clone().or_else(|| tabs.first().map(|tab| tab.id.clone()));
+    let on_tab_change = {
+        let active_season = active_season.clone();
+        Callback::from(move |id: String| active_season.set(Some(id)))
+    };
+
+    html! {
+        <div class="tp__web-titles-details__seasons">
+            <TabSet
+                tabs={Rc::new(tabs)}
+                active_tab={selected}
+                on_tab_change={Some(on_tab_change)}
+            />
+        </div>
+    }
+}
+
+fn render_detail_body(
+    translate: &YewI18n,
+    kind: TitleKind,
+    state: &DetailLoadState,
+    poster_broken: bool,
+    active_season: &UseStateHandle<Option<String>>,
+    callbacks: (Callback<Event>, &Callback<PlayRequest>, Callback<()>),
+) -> Html {
+    let (on_poster_error, on_play, on_retry) = callbacks;
+    match state {
+        DetailLoadState::Loading => html! {
+            <div class="tp__web-titles-details__status">
+                <LoadingIndicator loading={true} />
+            </div>
+        },
+        DetailLoadState::NotFound => html! {
+            <div class="tp__web-titles-details__status">
+                <NoContent
+                    icon={if kind == TitleKind::Movies { "Movie" } else { "Series" }}
+                    text={translate.t("LABEL.WEB_PLAYER_DETAIL_NOT_FOUND")}
+                />
+            </div>
+        },
+        DetailLoadState::Error => html! {
+            <div class="tp__web-titles-details__status">
+                <NoContent
+                    icon="Error"
+                    text={translate.t("LABEL.WEB_PLAYER_DETAIL_LOAD_FAILED")}
+                    action_label={translate.t("LABEL.RETRY")}
+                    action_icon="Refresh"
+                    onaction={on_retry}
+                />
+            </div>
+        },
+        DetailLoadState::Movie(details) => {
+            let play_cb = {
+                let on_play = on_play.clone();
+                let req = PlayRequest { virtual_id: details.virtual_id, title: details.title.clone() };
+                Callback::from(move |_: String| on_play.emit(req.clone()))
+            };
+            let play_action = Some((translate.t("LABEL.WEB_PLAYER_PLAY"), play_cb));
+            render_details_hero(translate, details, poster_broken, on_poster_error, play_action)
+        }
+        DetailLoadState::Series(series) => {
+            let active_season_num = (**active_season)
+                .as_deref()
+                .and_then(|id| id.strip_prefix("season-"))
+                .and_then(|num| num.parse::<u32>().ok());
+            let play_action = first_playable_episode(&series.seasons, active_season_num).map(|episode| {
+                let on_play = on_play.clone();
+                let req = PlayRequest {
+                    virtual_id: episode.virtual_id,
+                    title: episode_play_title(&series.details.title, episode),
+                };
+                let cb = Callback::from(move |_: String| on_play.emit(req.clone()));
+                (translate.t("LABEL.WEB_PLAYER_PLAY"), cb)
+            });
+            html! {
+                <>
+                    { render_details_hero(translate, &series.details, poster_broken, on_poster_error, play_action) }
+                    { render_series_seasons(translate, series, active_season, on_play) }
+                </>
+            }
+        }
+    }
+}
+
+async fn load_title_details(
+    service: Rc<WebCatalogService>,
+    kind: TitleKind,
+    virtual_id: u32,
+) -> Result<Option<(CatalogDetailsDto, Option<CatalogSeriesDetailsDto>)>, Error> {
+    match kind {
+        TitleKind::Movies => service.get_movie_details(virtual_id, true).await.map(|opt| opt.map(|dto| (dto, None))),
+        TitleKind::Series => service
+            .get_series_details(virtual_id, true)
+            .await
+            .map(|opt| opt.map(|dto| (dto.details.clone(), Some(dto)))),
+    }
+}
+
+#[hook]
+fn use_title_detail_loader(
+    props: &TitleDetailsProps,
+    service: Rc<WebCatalogService>,
+    retry_tick: u64,
+    active_season: UseStateHandle<Option<String>>,
+    poster_broken: UseStateHandle<bool>,
+) -> (UseStateHandle<DetailLoadState>, UseStateHandle<Option<BackdropImage>>) {
+    let state = use_state(|| DetailLoadState::Loading);
+    let standalone_backdrop =
+        use_state(|| props.initial_title.as_ref().and_then(|title| choose_backdrop(&[], title.poster.as_deref())));
+    let request_guard = use_mut_ref(RequestGuard::new);
+
+    let initial_poster = props.initial_title.as_ref().and_then(|t| t.poster.clone());
+    let on_backdrop = props.on_backdrop.clone();
+    let on_cache_details = props.on_cache_details.clone();
+    let state_handle = state.clone();
+    let standalone_handle = standalone_backdrop.clone();
+    use_effect_with((props.kind, props.virtual_id, retry_tick), move |(kind, virtual_id, _)| {
+        let (kind, virtual_id) = (*kind, *virtual_id);
+        let gen = request_guard.borrow_mut().begin();
+        state_handle.set(DetailLoadState::Loading);
+        active_season.set(None);
+        poster_broken.set(false);
+        let initial_bg = choose_backdrop(&[], initial_poster.as_deref());
+        if let Some(cb) = &on_backdrop {
+            if initial_bg.is_some() {
+                cb.emit(initial_bg);
+            }
+        } else {
+            standalone_handle.set(initial_bg);
+        }
+
+        spawn_local(async move {
+            let result = load_title_details(service, kind, virtual_id).await;
+            if !request_guard.borrow().is_current(gen) {
+                return;
+            }
+            match result {
+                Ok(Some((details, series_opt))) => {
+                    let cached = CachedTitleDetails::from_dto(&details, initial_poster.as_deref());
+                    if let Some(cb) = &on_backdrop {
+                        cb.emit(cached.backdrop.clone());
+                    } else {
+                        standalone_handle.set(cached.backdrop.clone());
+                    }
+                    if let Some(cache_cb) = &on_cache_details {
+                        cache_cb.emit((kind, virtual_id, cached));
+                    }
+                    match series_opt {
+                        Some(series) => state_handle.set(DetailLoadState::Series(series)),
+                        None => state_handle.set(DetailLoadState::Movie(details)),
+                    }
+                }
+                Ok(None) | Err(Error::NotFound) => state_handle.set(DetailLoadState::NotFound),
+                Err(_) => state_handle.set(DetailLoadState::Error),
+            }
+        });
+        || ()
+    });
+
+    (state, standalone_backdrop)
+}
+
+/// Full details view for one movie or series, requesting missing provider details with `load=true`.
+#[component]
+pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
+    let translate = use_translation();
+    let service = use_memo((), |()| Rc::new(WebCatalogService::new()));
+    let retry_tick = use_state(|| 0u64);
+    let active_season = use_state(|| None::<String>);
+    let poster_broken = use_state(|| false);
+    let (state, standalone_backdrop) =
+        use_title_detail_loader(props, Rc::clone(&service), *retry_tick, active_season.clone(), poster_broken.clone());
+
+    {
+        let on_back = props.on_back.clone();
+        use_key_down((), move |event: &KeyboardEvent| {
+            if event.key() == "Escape" && !event.default_prevented() {
+                event.prevent_default();
+                on_back.emit(());
+            }
+        });
+    }
+
+    let handle_back = {
+        let on_back = props.on_back.clone();
+        Callback::from(move |_: String| on_back.emit(()))
+    };
+    let handle_retry = {
+        let retry_tick = retry_tick.clone();
+        Callback::from(move |()| retry_tick.set((*retry_tick).wrapping_add(1)))
+    };
+    let handle_poster_error = {
+        let poster_broken = poster_broken.clone();
+        Callback::from(move |_: Event| poster_broken.set(true))
+    };
+
+    let body = render_detail_body(
+        &translate,
+        props.kind,
+        &state,
+        *poster_broken,
+        &active_season,
+        (handle_poster_error, &props.on_play, handle_retry),
+    );
+
+    let content = html! {
+        <div class="tp__web-titles-details">
+            <div class="tp__web-titles-details__topbar">
+                <TextButton
+                    class="tp__web-titles-details__back"
+                    name="back-to-titles"
+                    icon="Back"
+                    title={translate.t("LABEL.BACK")}
+                    onclick={handle_back}
+                />
+            </div>
+            { body }
+        </div>
+    };
+
+    if props.on_backdrop.is_some() {
+        content
+    } else {
+        let fallback_poster = props.initial_title.as_ref().and_then(|title| title.poster.clone());
+        html! {
+            <div class="tp__web-titles">
+                <BackdropStage image={(*standalone_backdrop).clone()} {fallback_poster} detail_mode={true} />
+                <div class="tp__web-titles__foreground">
+                    { content }
+                </div>
+            </div>
+        }
+    }
+}

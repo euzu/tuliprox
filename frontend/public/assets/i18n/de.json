@@ -3584,7 +3584,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Beste Qualität",
     "DEDUPLICATE_KEEP_FIRST": "Erste",
     "TV_CHANNEL_SCHEDULE_MODE": "Abspielmodus",
-    "TV_CHANNEL_SCHEDULE_START": "Startzeit"
+    "TV_CHANNEL_SCHEDULE_START": "Startzeit",
+    "WEB_PLAYER_MOVIES": "Filme",
+    "WEB_PLAYER_SERIES": "Serien",
+    "WEB_PLAYER_PLAY": "Abspielen",
+    "WEB_PLAYER_NO_TITLES": "Keine Titel gefunden",
+    "WEB_PLAYER_LOAD_FAILED": "Katalog konnte nicht geladen werden",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Titel nicht gefunden",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Titeldetails konnten nicht geladen werden",
+    "WEB_PLAYER_NO_EPISODES": "Keine Episoden verfügbar",
+    "WEB_PLAYER_SEASON_NUMBER": "Staffel {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Episode {episode} abspielen: {title}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
