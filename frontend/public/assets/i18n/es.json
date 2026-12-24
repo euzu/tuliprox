@@ -1823,6 +1823,7 @@
     "LIST": "Lista",
     "LIVE": "En directo",
     "LIVE_SHORT": "D",
+    "LIVE_TV": "TV en directo",
     "LIVE_STREAMS": "Streams en directo",
     "LIVE_STREAM_USE_PREFIX": "Usar prefijo",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Sin extensión",
@@ -3579,6 +3580,8 @@
   },
   "MESSAGES": {
     "WEB_PLAYER": {
+      "NO_CHANNELS": "No hay canales disponibles para ti.",
+      "CHOOSE_CHANNEL": "Elige un canal.",
       "FEATURE_DISABLED": "Tu cuenta no puede usar el reproductor web.",
       "NOT_FOUND": "Este título no está disponible.",
       "PLACES_TAKEN": "Todas las plazas del reproductor web están ocupadas. Inténtalo de nuevo en un momento.",

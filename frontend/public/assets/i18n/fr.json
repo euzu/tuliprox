@@ -1834,6 +1834,7 @@
     "LIST": "Liste",
     "LIVE": "Direct",
     "LIVE_SHORT": "D",
+    "LIVE_TV": "TV en direct",
     "LIVE_STREAMS": "Flux en direct",
     "LIVE_STREAM_USE_PREFIX": "Utiliser un préfixe",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Sans ext.",
@@ -3587,6 +3588,8 @@
   },
   "MESSAGES": {
     "WEB_PLAYER": {
+      "NO_CHANNELS": "Aucune chaîne n'est disponible pour vous.",
+      "CHOOSE_CHANNEL": "Choisissez une chaîne.",
       "FEATURE_DISABLED": "Votre compte ne peut pas utiliser le lecteur web.",
       "NOT_FOUND": "Ce titre n'est pas disponible.",
       "PLACES_TAKEN": "Toutes les places du lecteur web sont prises. Réessayez dans un instant.",

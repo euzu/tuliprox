@@ -610,7 +610,7 @@ pub fn index_register_with_path(web_dir_path: &Path, web_ui_path: &str) -> axum:
 
 #[cfg(test)]
 mod tests {
-    use super::{api_user_can_authenticate, api_user_sign_in, index_register_without_path};
+    use super::{api_user_can_authenticate, api_user_sign_in, index_register_without_path, player_policy};
     use crate::{
         api::model::create_test_app_state,
         auth::create_jwt_api_user,
@@ -631,6 +631,13 @@ mod tests {
     };
     use std::{path::Path, sync::Arc};
     use tower::ServiceExt;
+
+    #[test]
+    fn configured_policies_replace_those_of_the_player() {
+        assert_eq!(player_policy(&[]), ["media-src 'self' blob:", "worker-src 'self' blob:"]);
+        let own = ["img-src *; Media-Src https://cdn.example".to_string()];
+        assert_eq!(player_policy(&own), ["worker-src 'self' blob:"]);
+    }
 
     /// Test routers get a loopback peer address, as a real serve loop would provide.
     fn mock_peer() -> axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr> {

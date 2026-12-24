@@ -1041,6 +1041,62 @@ Error responses on `/api/v1/me/live/*` return JSON `{"error":"<code>"}`: `403 fe
 `400 window_exceeds_48_hours`, `500 failed_reading_channels`, `500 failed_reading_epg`. Hidden groups and missing live
 cluster access answer `200` with empty results so hidden items cannot be inferred.
 
+#### Web player sessions
+
+The web player plays a title through a session. The server picks a way the browser can play, without a request to the
+provider, and the session takes one of the places of `web_player.max_streams` until it ends. These routes need
+`player_features.web_player: true`.
+
+##### `POST /api/v1/me/player/sessions`
+
+```json
+{
+  "virtual_id": 1234,
+  "client": {
+    "hls": true,
+    "containers": ["mp4", "webm"],
+    "video": ["h264", "hevc"],
+    "audio": ["aac", "ac3"]
+  },
+  "replaces": "id-of-the-session-before"
+}
+```
+
+`client` says what the browser can play, codecs carry their ffprobe names. `replaces` is optional: that session ends and
+the new one takes over its place. Send it when the user switches titles.
+
+```json
+{
+  "session_id": "5f0c...",
+  "mode": "hls",
+  "url": "/api/v1/player/stream/5f0c.../1234.m3u8",
+  "title": "Channel 1",
+  "is_live": true,
+  "heartbeat_secs": 20
+}
+```
+
+`mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
+token, because a video element cannot send one, so treat the session id like a password.
+
+| Status | `error`                                                              | Meaning                                         |
+|:-------|:---------------------------------------------------------------------|:------------------------------------------------|
+| `403`  | `feature_disabled`                                                   | The user may not use the web player             |
+| `404`  | `not_found`                                                          | Unknown title or hidden for this user           |
+| `422`  | `unsupported_container`, `unsupported_video` or `unsupported_audio`  | The browser cannot play the title               |
+| `503`  | `places_taken`                                                       | All places are in use, `Retry-After` is set     |
+
+Live channels need a source that delivers HLS.
+
+##### `POST /api/v1/me/player/sessions/{id}/heartbeat`
+
+Send it every `heartbeat_secs` while the title is open. A session without heartbeats ends on its own. `404` means that
+the session has ended.
+
+##### `DELETE /api/v1/me/player/sessions/{id}`
+
+Ends the session and its streams and gives the place back.
+
 ### 4.5 Bouquet and categories
 
 These routes are mounted at `{web_ui_path}/api/v1/user` and require Web UI access (`ui_enabled: true` and `user_ui_enabled: true`). They are the

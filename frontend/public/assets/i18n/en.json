@@ -1834,6 +1834,7 @@
     "LIST": "List",
     "LIVE": "Live",
     "LIVE_SHORT": "L",
+    "LIVE_TV": "Live TV",
     "LIVE_STREAMS": "Live streams",
     "LIVE_STREAM_USE_PREFIX": "Use prefix",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Without ext.",
@@ -3587,6 +3588,8 @@
   },
   "MESSAGES": {
     "WEB_PLAYER": {
+      "NO_CHANNELS": "No channels are available to you.",
+      "CHOOSE_CHANNEL": "Choose a channel.",
       "FEATURE_DISABLED": "Your account cannot use the web player.",
       "NOT_FOUND": "This title is not available.",
       "PLACES_TAKEN": "All places of the web player are taken. Try again in a moment.",

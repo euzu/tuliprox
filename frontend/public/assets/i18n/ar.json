@@ -1822,6 +1822,7 @@
     "LIST": "قائمة",
     "LIVE": "مباشر",
     "LIVE_SHORT": "م",
+    "LIVE_TV": "البث المباشر",
     "LIVE_STREAMS": "البث المباشر",
     "LIVE_STREAM_USE_PREFIX": "استخدام بادئة",
     "LIVE_STREAM_WITHOUT_EXTENSION": "بدون امتداد",
@@ -3579,6 +3580,8 @@
   },
   "MESSAGES": {
     "WEB_PLAYER": {
+      "NO_CHANNELS": "لا توجد قنوات متاحة لك.",
+      "CHOOSE_CHANNEL": "اختر قناة.",
       "FEATURE_DISABLED": "لا يمكن لحسابك استخدام مشغل الويب.",
       "NOT_FOUND": "هذا العنوان غير متاح.",
       "PLACES_TAKEN": "جميع أماكن مشغل الويب مشغولة. حاول مرة أخرى بعد قليل.",

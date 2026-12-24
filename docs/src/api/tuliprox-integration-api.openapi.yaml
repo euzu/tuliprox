@@ -493,6 +493,103 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
 
+  /api/v1/me/player/sessions:
+    post:
+      tags:
+        - Player API
+      operationId: startWebPlayerSession
+      summary: Start a title in the web player
+      description: |
+        Picks a way the browser can play and takes one of the places of `web_player.max_streams`.
+        Requires `player_features.web_player`.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebPlayerStartDto'
+      responses:
+        '200':
+          description: The started session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerSessionDto'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Web player feature disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '404':
+          description: Unknown or hidden title.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '422':
+          description: The browser cannot play the title.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+        '503':
+          description: All places are in use; `Retry-After` is set.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebPlayerErrorDto'
+
+  /api/v1/me/player/sessions/{id}:
+    delete:
+      tags:
+        - Player API
+      operationId: stopWebPlayerSession
+      summary: End a web player session
+      description: |
+        Ends the session and its streams. Also succeeds when the session has already ended.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The session is over.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /api/v1/me/player/sessions/{id}/heartbeat:
+    post:
+      tags:
+        - Player API
+      operationId: keepWebPlayerSession
+      summary: Keep a web player session
+      description: |
+        Reports that the title is still open. Send it every `heartbeat_secs`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The session goes on.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          description: The session has ended.
+
   /api/v1/me/live/groups:
     get:
       tags:
@@ -4123,6 +4220,80 @@ components:
         error:
           type: string
           example: feature_disabled
+
+    WebPlayerStartDto:
+      type: object
+      required:
+        - virtual_id
+      properties:
+        virtual_id:
+          type: integer
+          minimum: 1
+        client:
+          type: object
+          description: What the browser can play. Codecs carry their ffprobe names.
+          properties:
+            hls:
+              type: boolean
+              default: false
+            containers:
+              type: array
+              items:
+                type: string
+              example: [mp4, webm]
+            video:
+              type: array
+              items:
+                type: string
+              example: [h264, hevc]
+            audio:
+              type: array
+              items:
+                type: string
+              example: [aac, ac3]
+        replaces:
+          type: string
+          description: Session that ends with this start and hands over its place.
+
+    WebPlayerSessionDto:
+      type: object
+      required:
+        - session_id
+        - mode
+        - url
+        - title
+        - is_live
+        - heartbeat_secs
+      properties:
+        session_id:
+          type: string
+        mode:
+          type: string
+          enum: [direct, hls]
+        url:
+          type: string
+          description: Path on this server. Works without the sign-in token.
+        title:
+          type: string
+        is_live:
+          type: boolean
+        heartbeat_secs:
+          type: integer
+
+    WebPlayerErrorDto:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          enum:
+            - feature_disabled
+            - not_found
+            - places_taken
+            - unsupported_container
+            - unsupported_video
+            - unsupported_audio
 
     UserLiveGroupDto:
       type: object

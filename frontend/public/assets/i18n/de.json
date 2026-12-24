@@ -1829,6 +1829,7 @@
     "LIST": "List",
     "LIVE": "Live",
     "LIVE_SHORT": "L",
+    "LIVE_TV": "Live-TV",
     "LIVE_STREAMS": "Live streams",
     "LIVE_STREAM_USE_PREFIX": "Use prefix",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Without ext.",
@@ -3587,6 +3588,8 @@
   },
   "MESSAGES": {
     "WEB_PLAYER": {
+      "NO_CHANNELS": "Für dich sind keine Sender verfügbar.",
+      "CHOOSE_CHANNEL": "Wähle einen Sender.",
       "FEATURE_DISABLED": "Dein Konto darf den Web-Player nicht nutzen.",
       "NOT_FOUND": "Dieser Titel ist nicht verfügbar.",
       "PLACES_TAKEN": "Alle Plätze des Web-Players sind belegt. Versuche es gleich noch einmal.",

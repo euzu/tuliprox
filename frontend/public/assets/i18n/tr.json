@@ -1829,6 +1829,7 @@
     "LIST": "List",
     "LIVE": "Live",
     "LIVE_SHORT": "L",
+    "LIVE_TV": "Canlı TV",
     "LIVE_STREAMS": "Live streams",
     "LIVE_STREAM_USE_PREFIX": "Use prefix",
     "LIVE_STREAM_WITHOUT_EXTENSION": "Without ext.",
@@ -3587,6 +3588,8 @@
   },
   "MESSAGES": {
     "WEB_PLAYER": {
+      "NO_CHANNELS": "Senin için kullanılabilir kanal yok.",
+      "CHOOSE_CHANNEL": "Bir kanal seç.",
       "FEATURE_DISABLED": "Hesabın web oynatıcıyı kullanamaz.",
       "NOT_FOUND": "Bu içerik kullanılamıyor.",
       "PLACES_TAKEN": "Web oynatıcının tüm yerleri dolu. Birazdan tekrar dene.",
