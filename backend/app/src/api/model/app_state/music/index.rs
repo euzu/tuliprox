@@ -4,12 +4,12 @@ use crate::{
         album_lookups, candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
         plain_album_lookups, resolve_metadata_storage_path, run_musicbrainz_lookups, AlbumLookups, DeezerClient,
         DeezerService, MetadataStorage, MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups,
-        MusicOverrideStore, MusicScanDir,
+        MusicOverrideStore, MusicScanDir, ResolutionPass,
     },
 };
 use log::{debug, error, info, warn};
 use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail, PlaylistUpdateRunId};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +49,12 @@ fn enabled_scan_dirs(config: &tuliprox_core::model::Config) -> Vec<MusicScanDir>
 /// rebuild forever.
 fn deezer_outcome_needs_rebuild(outcome: &crate::library::ResolutionRunOutcome) -> bool {
     outcome.folders.persisted_changed || (outcome.artwork.downloads > 0 && outcome.cache_persisted)
+}
+
+/// A missing file counts as empty, not as damaged.
+async fn has_damaged_facts(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || MusicBrainzFacts::load(&dir).is_err()).await.unwrap_or(false)
 }
 
 /// Whether applying the overrides can turn any entry into a
@@ -474,8 +480,8 @@ impl AppState {
         if storage.initialize().await.is_err() {
             return false;
         }
-        let entries = match storage.load_all_best_effort().await {
-            Ok(entries) => entries,
+        let (entries, catalog_complete) = match storage.load_all_best_effort_with_completeness().await {
+            Ok(loaded) => loaded,
             Err(err) => {
                 error!("Deezer artwork lookup cannot list the catalog storage: {err}");
                 return false;
@@ -530,8 +536,17 @@ impl AppState {
             shutdown_token.is_cancelled()
                 || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.deezer.enabled)
         };
-        let outcome =
-            service.run_with_resolution(&deezer_config, &entries, &scan_dirs, &overrides, now_secs, &cancelled).await;
+        let outcome = service
+            .run_resolution_pass(ResolutionPass {
+                config: &deezer_config,
+                entries: &entries,
+                scan_dirs: &scan_dirs,
+                overrides: &overrides,
+                now_secs,
+                catalog_complete,
+                cancelled: &cancelled,
+            })
+            .await;
         if deezer_outcome_needs_rebuild(&outcome) {
             // The new index starts the next job, which then knows
             // the final artist names.
@@ -615,10 +630,8 @@ impl AppState {
         }
         let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
         let dir = MetadataStorage::new(storage_path.clone()).musicbrainz_dir();
-        let facts_dir = dir.clone();
-        let is_damaged =
-            tokio::task::spawn_blocking(move || MusicBrainzFacts::load(&facts_dir).is_err()).await.unwrap_or(false);
-        let albums = if is_damaged {
+        let was_damaged = has_damaged_facts(&dir).await;
+        let albums = if was_damaged {
             // The kept index still shows what the lost facts filled in, so it has no candidates.
             let Some(albums) = self.plain_album_lookups(&config, storage_path).await else { return };
             albums
@@ -639,7 +652,9 @@ impl AppState {
                 || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.musicbrainz.enabled)
         };
         let summary = run_musicbrainz_lookups(&client, &dir, &settings, albums, now_secs, &interrupted).await;
-        if summary.found > 0 {
+        // The kept index still shows the lost facts. A file that is still damaged could not be replaced,
+        // and as each rebuild starts this job again, a rebuild for it would never end.
+        if summary.found > 0 || (was_damaged && !has_damaged_facts(&dir).await) {
             self.spawn_music_index_rebuild();
         }
     }
@@ -723,7 +738,8 @@ fn library_rescan_action(message: &EventMessage) -> LibraryRescanAction {
 #[cfg(test)]
 mod tests {
     use super::{
-        deezer_outcome_needs_rebuild, library_rescan_action, override_candidates_exist, LibraryRescanAction, StampReset,
+        deezer_outcome_needs_rebuild, has_damaged_facts, library_rescan_action, override_candidates_exist,
+        LibraryRescanAction, StampReset,
     };
     use shared::model::{
         EventMessage, LibraryScanResult, PlaylistUpdateProgressDetail, PlaylistUpdateProgressEvent,
@@ -769,6 +785,14 @@ mod tests {
         outcome.artwork.downloads = 0;
         outcome.cache_persisted = false;
         assert!(!deezer_outcome_needs_rebuild(&outcome), "no committed change needs no rebuild");
+    }
+
+    #[tokio::test]
+    async fn missing_facts_are_not_damaged_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!has_damaged_facts(dir.path()).await);
+        std::fs::write(dir.path().join("albums.db"), b"no database".repeat(64)).expect("write");
+        assert!(has_damaged_facts(dir.path()).await);
     }
 
     #[test]

@@ -53,6 +53,8 @@
 - Fixed: after a damaged MusicBrainz facts file all albums that need year, genre or cover are looked up again.
 - Fixed: a Matchday cache reset that could not be saved is no longer undone when only the failures are cleared
   afterwards.
+- Fixed: after a damaged MusicBrainz facts file the music library is also rebuilt when no album was found again.
+- Fixed: the Deezer artwork run no longer drops the cache of albums whose catalog row could not be read.
 
 - **Members of a failover group can stay visible.** With `keep_members` (in `config.yml` or per target, off by default)
   the members also stay in their own playlist group, beside the group channel.
