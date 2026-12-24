@@ -208,6 +208,12 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `GET`    | `/api/v1/me/capabilities`                    | Feature discovery  |
 | `GET`    | `/api/v1/me/channels`                        | Channels           |
 | `GET`    | `/api/v1/me/epg`                             | EPG                |
+| `GET`    | `/api/v1/me/catalog/movies/groups`           | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/groups`           | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies`                  | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series`                  | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies/{virtual_id}`     | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/{virtual_id}`     | Catalog            |
 | `GET`    | `/api/v1/me/streams`                         | Own streams        |
 | `GET`    | `/api/v1/me/streams/joinable`                | Shared streams     |
 | `DELETE` | `/api/v1/me/streams/{uid}`                   | Own streams        |
@@ -925,6 +931,102 @@ window must be non-empty and at most 48 hours. `start`/`stop` are formatted with
 | `400`  | `window_exceeds_48_hours`                       | Window is longer than 48 hours                  |
 | `404`  | `channel_not_found`                             | Channel is absent, filtered, or no live cluster |
 | `500`  | `failed_reading_channel` / `failed_reading_epg` | Server-side read failure                        |
+
+#### Movie and series catalog
+
+The catalog routes answer from the stored playlist of the caller's target only. No provider is contacted, also when
+no details are stored for a title. They require the `player_features.web_player` right. Only titles pass that the
+caller's cluster rights and content filter allow, in playlist order. A hidden title counts nowhere and answers like an
+absent one. Pictures use the same rewriting as the Xtream API for this user; a target without Xtream output publishes
+no pictures. All routes are `GET` (and `HEAD`) and change no state.
+
+```bash
+curl -s "$BASE_URL/api/v1/me/catalog/movies/groups" -H "Authorization: Bearer $TOKEN" | jq .
+curl -s -G "$BASE_URL/api/v1/me/catalog/movies" \
+    -H "Authorization: Bearer $TOKEN" \
+    --data-urlencode "group=Movies" \
+    --data-urlencode "search=space" \
+    --data-urlencode "offset=0" \
+    --data-urlencode "limit=60" | jq .
+curl -s "$BASE_URL/api/v1/me/catalog/series/301" -H "Authorization: Bearer $TOKEN" | jq .
+```
+
+```json
+[
+  { "group": "Movies", "count": 2 }
+]
+```
+
+```json
+{
+  "items": [
+    {
+      "virtual_id": 201,
+      "title": "Space Movie",
+      "group": "Movies",
+      "poster": "http://localhost:8080/resource/movie/alice/pass/201/logo",
+      "rating": 8.5,
+      "year": 2024,
+      "added": "1700000000"
+    }
+  ],
+  "next_offset": null
+}
+```
+
+The group routes answer the visible groups in playlist order with the number of visible titles; empty groups are
+omitted. The list routes accept these parameters:
+
+| Parameter | Type    | Default | Notes                                                              |
+|:----------|:--------|:--------|:-------------------------------------------------------------------|
+| `group`   | string  | none    | Exact group name; a blank value behaves like none                  |
+| `search`  | string  | none    | Case-insensitive match on name, title, or group                    |
+| `offset`  | integer | `0`     | Number of matching titles to skip                                  |
+| `limit`   | integer | `60`    | Page size, clamped to `1..200`                                     |
+
+`search` works with or without `group`; both filters combine. A list answer carries the matching
+titles in playlist order as `items` and the `offset` of the next page as `next_offset`, which is `null`
+when the page reaches the end. `rating` is the stored rating on a ten-point scale and
+`added` is the stored value as published by the Xtream listing; fields without a stored value are omitted.
+
+The detail routes answer the stored details of one visible title. Fields that are not stored are omitted:
+
+```json
+{
+  "virtual_id": 201,
+  "title": "Space Movie",
+  "year": 2024,
+  "duration": "01:30:00",
+  "genre": "Drama",
+  "rating": 8.5,
+  "plot": "A plot",
+  "director": "A Director",
+  "cast": "Actor One",
+  "poster": "http://localhost:8080/resource/movie/alice/pass/201/logo",
+  "backdrops": ["http://localhost:8080/resource/movie/alice/pass/201/nfo_backdrop_path_0"],
+  "container_extension": "mkv",
+  "video_codec": "h264",
+  "audio_codec": "aac"
+}
+```
+
+`video_codec` and `audio_codec` are the codec names of the stored video and audio information. A series answer carries
+the same fields plus `episodes_loaded` and `seasons`. Each season holds its episodes in stored order; an episode
+carries `virtual_id`, `season`, `episode`, `title`, and the stored `plot`, `duration`, `still`, and
+`container_extension` when present. When the episodes of a series are not stored yet, the answer carries
+`episodes_loaded: false` and an empty `seasons` list.
+
+| Status | Body                         | Meaning                                                      |
+|:-------|:-----------------------------|:-------------------------------------------------------------|
+| `200`  | groups, page, or details     | Visible catalog data                                         |
+| `400`  | `invalid_virtual_id`         | The detail id is `0`                                         |
+| `400`  | framework rejection          | A parameter is not a number (`limit`, `offset`, or the id)   |
+| `403`  | `{"error":"forbidden"}`      | The `web_player` right is missing                            |
+| `404`  | `{"error":"not_found"}`      | The title is absent, filtered, or its cluster is not allowed |
+| `500`  | `failed_reading_catalog`     | The stored target playlist could not be read                 |
+
+Errors answer as JSON `{"error":"<code>"}`. Without the movie or series cluster, the group and list routes answer
+empty (`200`) and the detail routes answer `404`.
 
 ### 4.5 Bouquet and categories
 

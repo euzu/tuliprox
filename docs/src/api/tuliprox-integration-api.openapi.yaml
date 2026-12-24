@@ -493,6 +493,340 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
 
+  /api/v1/me/catalog/movies/groups:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogMovieGroups
+      summary: List visible movie groups with counts
+      description: |
+        Lists the movie groups of the caller's target playlist in playlist order with the number of
+        movies the caller may see. Groups without a visible movie are omitted. Answers from the stored
+        playlist only; no provider is contacted. Requires the `web_player` player feature.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Visible movie groups with title counts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CatalogGroupDto'
+              example:
+                - group: Movies
+                  count: 2
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_catalog`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_catalog
+
+  /api/v1/me/catalog/series/groups:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogSeriesGroups
+      summary: List visible series groups with counts
+      description: |
+        Lists the series groups of the caller's target playlist in playlist order with the number of
+        series the caller may see. Groups without a visible series are omitted. Answers from the stored
+        playlist only; no provider is contacted. Requires the `web_player` player feature.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Visible series groups with title counts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CatalogGroupDto'
+              example:
+                - group: Series
+                  count: 1
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_catalog`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_catalog
+
+  /api/v1/me/catalog/movies:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogMovies
+      summary: List a page of visible movies
+      description: |
+        Lists the movies of the caller's target playlist that pass their content filter, in playlist
+        order. Answers from the stored playlist only; no provider is contacted. Requires the
+        `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group
+          in: query
+          required: false
+          description: Filter by exact group name. A blank value behaves like none.
+          schema:
+            type: string
+          example: Movies
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive search on name, title, or group. Works with or without `group`.
+          schema:
+            type: string
+          example: space
+        - name: offset
+          in: query
+          required: false
+          description: Number of matching titles to skip.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          example: 0
+        - name: limit
+          in: query
+          required: false
+          description: Page size (clamped between 1 and 200, default 60).
+          schema:
+            type: integer
+            default: 60
+            minimum: 1
+            maximum: 200
+          example: 60
+      responses:
+        '200':
+          description: One page of visible movies; `next_offset` is null at the end.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogTitlePageDto'
+              example:
+                items:
+                  - virtual_id: 201
+                    title: Space Movie
+                    group: Movies
+                    poster: http://localhost:8080/resource/movie/alice/pass/201/logo
+                    rating: 8.5
+                    year: 2024
+                    added: "1700000000"
+                next_offset: null
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_catalog`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_catalog
+
+  /api/v1/me/catalog/series:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogSeries
+      summary: List a page of visible series
+      description: |
+        Lists the series of the caller's target playlist that pass their content filter, in playlist
+        order. Answers from the stored playlist only; no provider is contacted. Requires the
+        `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group
+          in: query
+          required: false
+          description: Filter by exact group name. A blank value behaves like none.
+          schema:
+            type: string
+          example: Series
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive search on name, title, or group. Works with or without `group`.
+          schema:
+            type: string
+          example: space
+        - name: offset
+          in: query
+          required: false
+          description: Number of matching titles to skip.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          example: 0
+        - name: limit
+          in: query
+          required: false
+          description: Page size (clamped between 1 and 200, default 60).
+          schema:
+            type: integer
+            default: 60
+            minimum: 1
+            maximum: 200
+          example: 60
+      responses:
+        '200':
+          description: One page of visible series; `next_offset` is null at the end.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogTitlePageDto'
+              example:
+                items:
+                  - virtual_id: 301
+                    title: Space Journey
+                    group: Series
+                    rating: 9.0
+                    year: 2023
+                next_offset: null
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: "`failed_reading_catalog`: the stored target playlist could not be read."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: failed_reading_catalog
+
+  /api/v1/me/catalog/movies/{virtual_id}:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogMovie
+      summary: Stored details of one visible movie
+      description: |
+        Answers the stored details of one visible movie. Fields that are not stored are omitted. No
+        provider is contacted, also when nothing is stored. Requires the `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: virtual_id
+          in: path
+          required: true
+          description: Virtual ID of the movie in the caller's target playlist.
+          schema:
+            type: integer
+            minimum: 1
+          example: 201
+      responses:
+        '200':
+          description: Stored movie details.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogDetailsDto'
+              example:
+                virtual_id: 201
+                title: Space Movie
+                year: 2024
+                duration: "01:30:00"
+                genre: Drama
+                rating: 8.5
+                plot: A plot
+                director: A Director
+                cast: Actor One
+                poster: http://localhost:8080/resource/movie/alice/pass/201/logo
+                backdrops:
+                  - http://localhost:8080/resource/movie/alice/pass/201/nfo_backdrop_path_0
+                container_extension: mkv
+                video_codec: h264
+                audio_codec: aac
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /api/v1/me/catalog/series/{virtual_id}:
+    get:
+      tags:
+        - Player API
+      operationId: getMeCatalogSeriesDetails
+      summary: Stored details of one visible series
+      description: |
+        Answers the stored details of one visible series plus its seasons and episodes. When the
+        episodes are not stored yet, `episodes_loaded` is false and `seasons` is empty. No provider is
+        contacted. Requires the `web_player` player feature.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: virtual_id
+          in: path
+          required: true
+          description: Virtual ID of the series in the caller's target playlist.
+          schema:
+            type: integer
+            minimum: 1
+          example: 301
+      responses:
+        '200':
+          description: Stored series details with seasons and episodes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogSeriesDetailsDto'
+              example:
+                virtual_id: 301
+                title: Space Journey
+                year: 2023
+                genre: Sci-Fi
+                rating: 9.0
+                plot: Series plot
+                episodes_loaded: true
+                seasons:
+                  - season: 1
+                    episodes:
+                      - virtual_id: 901
+                        season: 1
+                        episode: 1
+                        title: Pilot
+                        duration: "00:45:00"
+                        container_extension: mkv
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
   /api/v1/me/streams:
     get:
       tags:
@@ -3954,6 +4288,280 @@ components:
           type: boolean
           description: Whether the broadcast is a new premiere episode.
           example: true
+
+    CatalogGroupDto:
+      type: object
+      description: One visible catalog group with the number of titles the caller may see.
+      required:
+        - group
+        - count
+      properties:
+        group:
+          type: string
+          description: Group name in playlist order.
+          example: Movies
+        count:
+          type: integer
+          description: Number of visible titles in the group.
+          example: 2
+
+    CatalogTitleDto:
+      type: object
+      description: One visible movie or series title of the caller's catalog.
+      required:
+        - virtual_id
+        - title
+        - group
+      properties:
+        virtual_id:
+          type: integer
+          description: Virtual ID in the caller's target playlist.
+          example: 201
+        title:
+          type: string
+          description: Title of the movie or series.
+          example: Space Movie
+        group:
+          type: string
+          description: Group name of the title.
+          example: Movies
+        poster:
+          type: string
+          description: Poster URL rewritten like the Xtream API for this user (omitted when absent, or when the target has no Xtream output).
+          example: http://localhost:8080/resource/movie/alice/pass/201/logo
+        rating:
+          type: number
+          format: double
+          description: Stored rating on a ten-point scale (omitted when absent).
+          example: 8.5
+        year:
+          type: integer
+          description: Release year (omitted when absent).
+          example: 2024
+        added:
+          type: string
+          description: Stored added value as published by the Xtream listing (omitted when absent).
+          example: "1700000000"
+
+    CatalogTitlePageDto:
+      type: object
+      description: One page of catalog titles.
+      required:
+        - items
+        - next_offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogTitleDto'
+        next_offset:
+          type: integer
+          nullable: true
+          description: Offset of the next page, or null at the end.
+          example: null
+
+    CatalogDetailsDto:
+      type: object
+      description: Stored details of one movie or series title. Fields that are not stored are omitted.
+      required:
+        - virtual_id
+        - title
+      properties:
+        virtual_id:
+          type: integer
+          description: Virtual ID in the caller's target playlist.
+          example: 201
+        title:
+          type: string
+          description: Title of the movie or series.
+          example: Space Movie
+        year:
+          type: integer
+          description: Release year (omitted when absent).
+          example: 2024
+        duration:
+          type: string
+          description: Stored duration (omitted when absent).
+          example: "01:30:00"
+        genre:
+          type: string
+          description: Stored genre (omitted when absent).
+          example: Drama
+        rating:
+          type: number
+          format: double
+          description: Stored rating on a ten-point scale (omitted when absent).
+          example: 8.5
+        plot:
+          type: string
+          description: Stored plot or description (omitted when absent).
+          example: A plot
+        director:
+          type: string
+          description: Stored director (omitted when absent).
+          example: A Director
+        cast:
+          type: string
+          description: Stored cast (omitted when absent).
+          example: Actor One
+        poster:
+          type: string
+          description: Poster URL rewritten like the Xtream API for this user (omitted when absent, or when the target has no Xtream output).
+          example: http://localhost:8080/resource/movie/alice/pass/201/logo
+        backdrops:
+          type: array
+          description: Stored backdrop URLs, rewritten like the Xtream API (omitted when none are stored).
+          items:
+            type: string
+          example:
+            - http://localhost:8080/resource/movie/alice/pass/201/nfo_backdrop_path_0
+        container_extension:
+          type: string
+          description: Stored container extension without a dot (omitted when absent).
+          example: mkv
+        video_codec:
+          type: string
+          description: Codec name of the stored video information (omitted when absent).
+          example: h264
+        audio_codec:
+          type: string
+          description: Codec name of the stored audio information (omitted when absent).
+          example: aac
+
+    CatalogEpisodeDto:
+      type: object
+      description: One series episode in the stored series details.
+      required:
+        - virtual_id
+        - season
+        - episode
+        - title
+      properties:
+        virtual_id:
+          type: integer
+          description: Virtual ID of the episode in the caller's target playlist.
+          example: 901
+        season:
+          type: integer
+          description: Season number of the episode.
+          example: 1
+        episode:
+          type: integer
+          description: Episode number within the season.
+          example: 1
+        title:
+          type: string
+          description: Episode title.
+          example: Pilot
+        plot:
+          type: string
+          description: Stored episode plot (omitted when absent).
+          example: Episode plot
+        duration:
+          type: string
+          description: Stored episode duration (omitted when absent).
+          example: "00:45:00"
+        still:
+          type: string
+          description: Episode still picture URL rewritten like the Xtream API for this user (omitted when absent, or when the target has no Xtream output).
+          example: http://localhost:8080/resource/series/alice/pass/301/nfo_ep_1_1_movie_image
+        container_extension:
+          type: string
+          description: Stored container extension without a dot (omitted when absent).
+          example: mkv
+
+    CatalogSeasonDto:
+      type: object
+      description: The episodes of one season of a series, in stored order.
+      required:
+        - season
+        - episodes
+      properties:
+        season:
+          type: integer
+          description: Season number.
+          example: 1
+        episodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogEpisodeDto'
+
+    CatalogSeriesDetailsDto:
+      type: object
+      description: Stored details of one series with its seasons and episodes. The detail fields of CatalogDetailsDto are flattened into this object; fields that are not stored are omitted.
+      required:
+        - virtual_id
+        - title
+        - episodes_loaded
+        - seasons
+      properties:
+        virtual_id:
+          type: integer
+          description: Virtual ID in the caller's target playlist.
+          example: 301
+        title:
+          type: string
+          description: Title of the series.
+          example: Space Journey
+        year:
+          type: integer
+          description: Release year (omitted when absent).
+          example: 2023
+        duration:
+          type: string
+          description: Stored episode run time (omitted when absent).
+          example: 45 min
+        genre:
+          type: string
+          description: Stored genre (omitted when absent).
+          example: Sci-Fi
+        rating:
+          type: number
+          format: double
+          description: Stored rating on a ten-point scale (omitted when absent).
+          example: 9.0
+        plot:
+          type: string
+          description: Stored plot (omitted when absent).
+          example: Series plot
+        director:
+          type: string
+          description: Stored director (omitted when absent).
+          example: Director B
+        cast:
+          type: string
+          description: Stored cast (omitted when absent).
+          example: Cast A
+        poster:
+          type: string
+          description: Poster URL rewritten like the Xtream API for this user (omitted when absent, or when the target has no Xtream output).
+          example: http://localhost:8080/resource/series/alice/pass/301/cover
+        backdrops:
+          type: array
+          description: Stored backdrop URLs, rewritten like the Xtream API (omitted when none are stored).
+          items:
+            type: string
+        container_extension:
+          type: string
+          description: Container extension of the first stored episode (omitted when absent).
+          example: mkv
+        video_codec:
+          type: string
+          description: Codec name of the stored video information (omitted when absent).
+          example: h264
+        audio_codec:
+          type: string
+          description: Codec name of the stored audio information (omitted when absent).
+          example: aac
+        episodes_loaded:
+          type: boolean
+          description: Whether the episodes are stored. False answers carry an empty seasons list.
+          example: true
+        seasons:
+          type: array
+          description: Seasons with their episodes in stored order; empty when the episodes are not loaded.
+          items:
+            $ref: '#/components/schemas/CatalogSeasonDto'
 
     PlaylistItemType:
       type: string

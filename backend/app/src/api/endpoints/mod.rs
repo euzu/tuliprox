@@ -16,6 +16,7 @@ mod maintenance_api;
 pub(in crate::api) mod mcp_api;
 mod mcp_redact;
 mod mcp_tools;
+pub(in crate::api) mod me_catalog_api;
 pub(in crate::api) mod me_events_api;
 pub(in crate::api) mod me_player_api;
 pub(in crate::api) mod me_plugins_rpc_api;
