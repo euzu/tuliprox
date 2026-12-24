@@ -1631,6 +1631,33 @@ async fn a_pause_and_the_jobs_behind_it_survive_a_restart_without_persisted_wait
     third.shutdown_and_flush().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_pause_mark_keeps_the_stored_jobs_until_the_lane_is_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn JobStore> = Arc::new(FileJobStore::new(dir.path().join("jobs")));
+    let settings = LaneSettings { persist_pending: false, ..settings() };
+    let start =
+        || JobLane::start("lane", Counting(0), settings.clone(), Arc::new(Events::default()), Arc::clone(&store));
+
+    let first = start().await;
+    first.set_paused(true);
+    first.submit(request("held", &["x"])).unwrap();
+    first.shutdown_and_flush().await;
+    let mark = dir.path().join("jobs").join("lane.paused");
+    std::fs::remove_file(&mark).unwrap();
+    std::os::unix::fs::symlink(&mark, &mark).unwrap();
+    assert!(store.load_paused("lane").is_err());
+
+    let second = start().await;
+    assert!(second.is_paused());
+    assert_eq!(second.snapshot().queued.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["held"]);
+    second.set_paused(false);
+    let done = tokio::time::timeout(Duration::from_secs(5), second.wait_for("held")).await.expect("runs").expect("dto");
+    assert_eq!(done.state, JobState::Succeeded);
+    second.shutdown_and_flush().await;
+}
+
 #[tokio::test]
 async fn a_running_job_finishes_while_its_lane_is_paused() {
     let (lane, gate, _) = lane(settings()).await;

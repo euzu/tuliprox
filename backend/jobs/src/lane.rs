@@ -388,18 +388,20 @@ async fn load(store: &Arc<dyn JobStore>, name: &str) -> Option<Vec<crate::Persis
     }
 }
 
+/// Whether the lane starts paused. An unreadable mark counts as paused: the stored jobs are then kept, and
+/// someone can resume the lane.
 async fn load_paused(store: &Arc<dyn JobStore>, name: &str) -> bool {
     let store = Arc::clone(store);
     let lane = name.to_string();
     match tokio::task::spawn_blocking(move || store.load_paused(&lane)).await {
         Ok(Ok(paused)) => paused,
         Ok(Err(err)) => {
-            error!("Could not read whether lane {name} is paused; it runs: {err}");
-            false
+            error!("Could not read whether lane {name} is paused; it stays paused until it is resumed: {err}");
+            true
         }
         Err(err) => {
-            error!("Reading whether lane {name} is paused panicked: {err}");
-            false
+            error!("Reading whether lane {name} is paused panicked; it stays paused until it is resumed: {err}");
+            true
         }
     }
 }

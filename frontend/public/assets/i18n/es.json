@@ -2554,10 +2554,10 @@
     "TRAKT_SELECTION_ONLY": "Solo la selección",
     "TRAKT_CATEGORY_NAME": "Nombre de categoría",
     "TRAKT_CHARTS": "Charts",
-    "TRAKT_CHART_KIND": "Tipo de chart",
+    "TRAKT_CHART_KIND": "Contenido del chart",
     "TRAKT_CHART_KIND_MOVIES": "Películas",
     "TRAKT_CHART_KIND_SHOWS": "Series",
-    "TRAKT_CHART_TYPE": "Tipo de chart",
+    "TRAKT_CHART_TYPE": "Métrica del chart",
     "TRAKT_CHART_TYPE_POPULAR": "Popular",
     "TRAKT_CHART_TYPE_TRENDING": "Tendencia",
     "TRAKT_FUZZY_MATCH_THRESHOLD": "Umbral de coincidencia difusa",
@@ -4397,7 +4397,7 @@
     },
     "REJECTED": {
       "QUEUE_FULL": "Cola llena ({queued}/{queue_size}).",
-      "PAUSED": "La cola de trabajos está en pausa. Reanúdala en la página Trabajos para ejecutar esto.",
+      "PAUSED": "La cola de trabajos está en pausa. Reanúdala en la página Tareas para ejecutar esto.",
       "SOURCE_LIMIT": "Esta fuente ya tiene el máximo de tareas en espera ({queued}/{queue_size} en cola).",
       "CLOSED": "La cola de tareas se está cerrando.",
       "RETRY_IN": "Vuelve a intentarlo en ~{secs} s."
