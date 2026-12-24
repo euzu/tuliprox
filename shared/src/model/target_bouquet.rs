@@ -144,7 +144,7 @@ pub struct ChangeBouquetChannelsDto {
 }
 
 /// What the bouquet editor saves. Without `channels` the stored single channels stay. `base` is the bouquet as
-/// loaded: the save is refused when mode or groups changed since. Without `base` there is no such check.
+/// loaded: the save is refused when something changed since that it would overwrite. Without it there is no check.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SaveTargetBouquetDto {

@@ -1020,9 +1020,9 @@ The Bouquet API allows players to inspect and personalize category listings for 
 Administrators change the channels that a target publishes next to its chosen groups:
 
 - `GET /api/v1/target-bouquets/channels?target=<name>` (`playlist.read`): lists the chosen channels as
-  `{"input", "kind", "id", "name", "state"}`. `state` is `active`, `orphaned` (the input no longer has it) or `unknown`
-  (the input has no reliable stored inventory, because nothing is stored for it yet or the inventory could not be
-  read).
+  `{"input", "kind", "id", "name", "state"}`. `state` is `active`, `orphaned` (the input no
+  longer has it, or the target no longer uses the input) or `unknown` (the input has no reliable stored inventory,
+  because nothing is stored for it yet or the inventory could not be read).
 - `POST /api/v1/target-bouquets/channels?target=<name>` (`playlist.write`): adds and removes channels.
 
 ```bash

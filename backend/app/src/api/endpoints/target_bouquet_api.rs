@@ -292,12 +292,15 @@ async fn save_target_bouquet_handler(
     let saved = tuliprox_repository::update_target_bouquet(&app_state.app_config, &target.name, |stored| {
         let SaveTargetBouquetDto { mode, groups, channels, base } = bouquet;
         if let Some(mut base) = base {
-            base.canonicalize();
             if let Ok(stored) = &stored {
                 let mut stored = stored.clone().unwrap_or_default();
                 stored.canonicalize();
-                // This save keeps the stored channels, so only the rest can get lost.
-                if (stored.mode, stored.groups) != (base.mode, base.groups) {
+                if channels.is_none() {
+                    // The stored channels stay, so only the rest can get lost.
+                    base.channels.clone_from(&stored.channels);
+                }
+                base.canonicalize();
+                if stored != base {
                     return Err(BouquetChangeError::Refused(
                         "The bouquet of this target changed since it was loaded. Reload before saving",
                     ));
@@ -766,6 +769,9 @@ mod tests {
         assert_eq!(stored.channels["provider1"].live.keys().collect::<Vec<_>>(), vec!["7", "8"]);
 
         // Another channel since the load is no conflict, the save does not touch the channels.
+        let with_channels = json!({ "mode": "whitelist", "groups": groups.clone(), "channels": {},
+            "base": serde_json::to_value(&loaded).unwrap() });
+        assert_eq!(call(&router, "PUT", "selection", Some(with_channels)).await.0, StatusCode::CONFLICT);
         let fresh = json!({ "mode": "whitelist", "groups": groups, "base": serde_json::to_value(&loaded).unwrap() });
         assert_eq!(call(&router, "PUT", "selection", Some(fresh)).await.0, StatusCode::OK);
         let stored = tuliprox_repository::load_target_bouquet(&app_state.app_config, "living_room")

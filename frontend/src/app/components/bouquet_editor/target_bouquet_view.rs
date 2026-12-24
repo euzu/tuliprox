@@ -113,8 +113,13 @@ fn bouquet_with_mode(
 /// Removal needs a channel list that was loaded successfully.
 fn removal_enabled(can_write: bool, channels_failed: bool) -> bool { can_write && !channels_failed }
 
-/// Without any channel the server reads an empty group list as everything, so the editor loads the groups again.
-fn groups_reload_needed(channels: &[ChosenChannelDto]) -> bool { channels.len() == 1 }
+/// Without any channel and group the server reads the empty lists as everything, so the editor loads them again.
+fn groups_reload_needed(channels: &[ChosenChannelDto], has_groups: bool) -> bool { channels.len() == 1 && !has_groups }
+
+fn has_groups(bouquet: &TargetBouquetDto) -> bool {
+    let groups = &bouquet.groups;
+    [&groups.live, &groups.vod, &groups.series].into_iter().flatten().any(|names| !names.is_empty())
+}
 
 #[derive(Properties, PartialEq)]
 pub struct TargetBouquetViewProps {
@@ -477,18 +482,16 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                             <ChosenChannels
                                 target_name={props.target_name.clone()}
                                 channels={(*channels).clone()}
-                                has_groups={active_bouquet.as_ref().is_some_and(|value| {
-                                    let groups = &value.groups;
-                                    [&groups.live, &groups.vod, &groups.series].into_iter().flatten().any(|names| !names.is_empty())
-                                })}
+                                has_groups={loaded_bouquet.as_ref().is_some_and(has_groups)}
                                 can_write={removal_enabled(can_write, *channels_failed)}
                                 on_changed={{
                                     let nonce = channels_nonce.clone();
                                     let reload = reload_nonce.clone();
                                     let shown = (*channels).clone();
+                                    let has_groups = loaded_bouquet.as_ref().is_some_and(has_groups);
                                     move |()| {
                                         nonce.set(nonce.wrapping_add(1));
-                                        if groups_reload_needed(&shown) {
+                                        if groups_reload_needed(&shown, has_groups) {
                                             reload.set(reload.wrapping_add(1));
                                         }
                                     }
@@ -560,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_channel_reloads_the_groups() {
+    fn only_the_last_channel_without_groups_reloads_the_groups() {
         use shared::model::{OverrideEntryState, OverrideItemKind};
 
         let channel = |id: &str| ChosenChannelDto {
@@ -572,11 +575,12 @@ mod tests {
         };
         assert_eq!(
             (
-                groups_reload_needed(&[channel("7")]),
-                groups_reload_needed(&[channel("7"), channel("8")]),
-                groups_reload_needed(&[]),
+                groups_reload_needed(&[channel("7")], false),
+                groups_reload_needed(&[channel("7")], true),
+                groups_reload_needed(&[channel("7"), channel("8")], false),
+                groups_reload_needed(&[], false),
             ),
-            (true, false, false)
+            (true, false, false, false)
         );
     }
 }
