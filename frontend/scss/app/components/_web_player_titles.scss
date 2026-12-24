@@ -219,17 +219,19 @@
       outline: 2px solid var(--input-focus-border-color);
       outline-offset: -2px;
       background-color: var(--theme-explorer-selected);
+
+      .tp__web-titles__poster {
+        border-color: var(--theme-primary-border);
+      }
     }
 
     @media (hover: hover) and (pointer: fine) {
       &:hover {
         background-color: var(--theme-explorer-row-hover);
-      }
-    }
 
-    &--current {
-      .tp__web-titles__poster {
-        border-color: var(--theme-primary-border);
+        .tp__web-titles__poster {
+          border-color: var(--theme-primary-border);
+        }
       }
     }
   }

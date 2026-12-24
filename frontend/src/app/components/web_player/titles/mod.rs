@@ -1,5 +1,6 @@
 mod backdrop;
 mod model;
+mod preview;
 mod title_details;
 mod titles_view;
 

@@ -1,19 +1,17 @@
 use super::{
-    backdrop::BackdropStage,
     model::{
-        choose_backdrop, format_rating, grid_move_index, search_query_from_request, total_group_count,
-        BackdropFinishOutcome, BackdropImage, BackdropRequestState, BackdropSelectOutcome, CachedTitleDetails,
-        CatalogPagingState, CatalogQueryKey, GridNavKey, PageFinishOutcome, PlayRequest, RequestGuard,
-        CATALOG_PAGE_LIMIT, HOVER_BACKDROP_DELAY_MS,
+        format_rating, grid_move_index, search_query_from_request, total_group_count, BackdropImage,
+        CachedTitleDetails, CatalogPagingState, CatalogQueryKey, GridNavKey, PageFinishOutcome, PlayRequest,
+        RequestGuard, CATALOG_PAGE_LIMIT,
     },
+    preview::{TitlePreviewEvent, TitlePreviewHandle, TitlePreviewStage},
     title_details::TitleDetails,
 };
 use crate::{
     app::components::{AppIcon, LoadingIndicator, NoContent, Search, TextButton},
-    i18n::{use_active_locale, use_translation, YewI18n},
+    i18n::{use_active_locale, use_translation},
     services::{TitleKind, WebCatalogService},
 };
-use gloo_timers::callback::Timeout;
 use shared::model::{CatalogGroupDto, CatalogTitleDto, SearchRequest};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
@@ -26,16 +24,27 @@ pub struct TitlesViewProps {
     pub on_play: Callback<PlayRequest>,
 }
 
-#[derive(Properties, Clone, PartialEq)]
+#[derive(Properties, Clone)]
 struct PosterCardProps {
-    item: CatalogTitleDto,
-    is_current: bool,
+    item: Rc<CatalogTitleDto>,
     index: usize,
-    on_open: Callback<CatalogTitleDto>,
-    on_hover_start: Callback<CatalogTitleDto>,
+    on_open: Callback<Rc<CatalogTitleDto>>,
+    on_hover_start: Callback<Rc<CatalogTitleDto>>,
     on_hover_end: Callback<()>,
-    on_focus: Callback<CatalogTitleDto>,
+    on_focus: Callback<Rc<CatalogTitleDto>>,
     on_keydown: Callback<(usize, KeyboardEvent)>,
+}
+
+impl PartialEq for PosterCardProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.item, &other.item)
+            && self.index == other.index
+            && self.on_open == other.on_open
+            && self.on_hover_start == other.on_hover_start
+            && self.on_hover_end == other.on_hover_end
+            && self.on_focus == other.on_focus
+            && self.on_keydown == other.on_keydown
+    }
 }
 
 #[component]
@@ -55,13 +64,13 @@ fn PosterCard(props: &PosterCardProps) -> Html {
 
     let onclick = {
         let on_open = props.on_open.clone();
-        let item = item.clone();
-        Callback::from(move |_: MouseEvent| on_open.emit(item.clone()))
+        let item = Rc::clone(item);
+        Callback::from(move |_: MouseEvent| on_open.emit(Rc::clone(&item)))
     };
     let onmouseenter = {
         let on_hover_start = props.on_hover_start.clone();
-        let item = item.clone();
-        Callback::from(move |_: MouseEvent| on_hover_start.emit(item.clone()))
+        let item = Rc::clone(item);
+        Callback::from(move |_: MouseEvent| on_hover_start.emit(Rc::clone(&item)))
     };
     let onmouseleave = {
         let on_hover_end = props.on_hover_end.clone();
@@ -69,8 +78,8 @@ fn PosterCard(props: &PosterCardProps) -> Html {
     };
     let onfocus = {
         let on_focus = props.on_focus.clone();
-        let item = item.clone();
-        Callback::from(move |_: FocusEvent| on_focus.emit(item.clone()))
+        let item = Rc::clone(item);
+        Callback::from(move |_: FocusEvent| on_focus.emit(Rc::clone(&item)))
     };
     let onkeydown = {
         let on_keydown = props.on_keydown.clone();
@@ -85,7 +94,7 @@ fn PosterCard(props: &PosterCardProps) -> Html {
     html! {
         <button
             type="button"
-            class={classes!("tp__web-titles__card", props.is_current.then_some("tp__web-titles__card--current"))}
+            class="tp__web-titles__card"
             data-virtual-id={item.virtual_id.to_string()}
             aria-label={item.title.clone()}
             {onclick}
@@ -217,7 +226,7 @@ fn fetch_next_page(
     service: Rc<WebCatalogService>,
     paging: Rc<RefCell<CatalogPagingState>>,
     paging_tick: UseStateHandle<u64>,
-    on_first_page: Callback<Option<CatalogTitleDto>>,
+    on_first_page: Callback<Option<Rc<CatalogTitleDto>>>,
 ) {
     let Some((req_gen, query, offset)) = paging.borrow_mut().begin_next_page() else {
         return;
@@ -245,89 +254,26 @@ fn fetch_next_page(
     });
 }
 
-fn start_backdrop_fetch(
-    service: Rc<WebCatalogService>,
-    backdrop_state: Rc<RefCell<BackdropRequestState>>,
-    active_backdrop: UseStateHandle<Option<BackdropImage>>,
-    current_genre: UseStateHandle<Option<String>>,
-    seq: u64,
-    kind: TitleKind,
-    virtual_id: u32,
-) {
-    spawn_local(async move {
-        let details = match kind {
-            TitleKind::Movies => service
-                .get_movie_details(virtual_id, false)
-                .await
-                .ok()
-                .flatten()
-                .map(|dto| CachedTitleDetails::from_dto(&dto, None)),
-            TitleKind::Series => service
-                .get_series_details(virtual_id, false)
-                .await
-                .ok()
-                .flatten()
-                .map(|dto| CachedTitleDetails::from_dto(&dto.details, None)),
-        };
-
-        let finish = backdrop_state.borrow_mut().finish(seq, kind, virtual_id, details);
-        match finish {
-            BackdropFinishOutcome::Applied(resolved) => {
-                active_backdrop.set(resolved.backdrop);
-                current_genre.set(resolved.genre);
-            }
-            BackdropFinishOutcome::DroppedStartNext { seq: next_seq, kind: next_kind, virtual_id: next_id } => {
-                start_backdrop_fetch(
-                    service,
-                    backdrop_state,
-                    active_backdrop,
-                    current_genre,
-                    next_seq,
-                    next_kind,
-                    next_id,
-                );
-            }
-            BackdropFinishOutcome::Dropped => {}
-        }
-    });
+#[derive(Properties, Clone)]
+struct GroupsRailProps {
+    groups: Rc<Vec<CatalogGroupDto>>,
+    selected_group: Option<String>,
+    on_select: Callback<String>,
 }
 
-fn select_backdrop_title(
-    service: &Rc<WebCatalogService>,
-    backdrop_state: &Rc<RefCell<BackdropRequestState>>,
-    active_backdrop: &UseStateHandle<Option<BackdropImage>>,
-    current_genre: &UseStateHandle<Option<String>>,
-    kind: TitleKind,
-    title: &CatalogTitleDto,
-) {
-    match backdrop_state.borrow_mut().select(kind, title.virtual_id, title.poster.clone()) {
-        BackdropSelectOutcome::Cached(details) => {
-            active_backdrop.set(details.backdrop);
-            current_genre.set(details.genre);
-        }
-        BackdropSelectOutcome::Fetch { seq, kind, virtual_id } => {
-            start_backdrop_fetch(
-                Rc::clone(service),
-                Rc::clone(backdrop_state),
-                active_backdrop.clone(),
-                current_genre.clone(),
-                seq,
-                kind,
-                virtual_id,
-            );
-        }
-        BackdropSelectOutcome::Queued => {}
+impl PartialEq for GroupsRailProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.groups, &other.groups)
+            && self.selected_group == other.selected_group
+            && self.on_select == other.on_select
     }
 }
 
-fn render_groups_rail(
-    translate: &YewI18n,
-    groups: &[CatalogGroupDto],
-    selected_group: &Option<String>,
-    on_select: &Callback<String>,
-) -> Html {
-    let total = total_group_count(groups);
-    let all_active = selected_group.is_none();
+#[component]
+fn GroupsRail(props: &GroupsRailProps) -> Html {
+    let translate = use_translation();
+    let total = total_group_count(&props.groups);
+    let all_active = props.selected_group.is_none();
     html! {
         <nav class="tp__web-titles__groups" aria-label={translate.t("LABEL.GROUPS")}>
             <TextButton
@@ -336,10 +282,10 @@ fn render_groups_rail(
                 title={translate.t("LABEL.ALL")}
                 badge={Some(total.to_string())}
                 aria_pressed={Some(all_active.to_string())}
-                onclick={on_select.clone()}
+                onclick={props.on_select.clone()}
             />
-            { for groups.iter().map(|group| {
-                let is_active = selected_group.as_deref() == Some(group.group.as_str());
+            { for props.groups.iter().map(|group| {
+                let is_active = props.selected_group.as_deref() == Some(group.group.as_str());
                 html! {
                     <TextButton
                         key={group.group.clone()}
@@ -348,7 +294,7 @@ fn render_groups_rail(
                         title={group.group.clone()}
                         badge={Some(group.count.to_string())}
                         aria_pressed={Some(is_active.to_string())}
-                        onclick={on_select.clone()}
+                        onclick={props.on_select.clone()}
                     />
                 }
             }) }
@@ -356,66 +302,41 @@ fn render_groups_rail(
     }
 }
 
-fn render_facts_header(
-    translate: &YewI18n,
-    kind: TitleKind,
-    current_title: Option<&CatalogTitleDto>,
-    current_genre: Option<&str>,
-) -> Html {
-    let fallback_heading = match kind {
-        TitleKind::Movies => translate.t("LABEL.WEB_PLAYER_MOVIES"),
-        TitleKind::Series => translate.t("LABEL.WEB_PLAYER_SERIES"),
-    };
-    let Some(title) = current_title else {
-        return html! {
-            <header class="tp__web-titles__facts">
-                <h1 class="tp__web-titles__facts-title">{ fallback_heading }</h1>
-            </header>
-        };
-    };
-    let rating = format_rating(title.rating);
-    let genre = current_genre.map(str::trim).filter(|g| !g.is_empty());
-
-    html! {
-        <header class="tp__web-titles__facts">
-            <h1 class="tp__web-titles__facts-title">{ &title.title }</h1>
-            if title.year.is_some() || rating.is_some() || genre.is_some() {
-                <div class="tp__web-titles__facts-meta">
-                    if let Some(year) = title.year {
-                        <span>{ year }</span>
-                    }
-                    if let Some(score) = rating {
-                        <span class="tp__web-titles__rating">
-                            <AppIcon name="Star" />
-                            <span>{ score }</span>
-                        </span>
-                    }
-                    if let Some(genre_text) = genre {
-                        <span>{ genre_text }</span>
-                    }
-                </div>
-            }
-        </header>
-    }
-}
-
-#[derive(Properties, Clone, PartialEq)]
+#[derive(Properties, Clone)]
 struct TitlesGridProps {
     kind: TitleKind,
-    items: Vec<CatalogTitleDto>,
-    current_id: Option<u32>,
+    items: Rc<Vec<Rc<CatalogTitleDto>>>,
     is_loading_initial: bool,
     is_loading_more: bool,
     can_load_more: bool,
     has_error: bool,
     grid_ref: NodeRef,
-    on_open: Callback<CatalogTitleDto>,
-    on_hover_start: Callback<CatalogTitleDto>,
+    on_open: Callback<Rc<CatalogTitleDto>>,
+    on_hover_start: Callback<Rc<CatalogTitleDto>>,
     on_hover_end: Callback<()>,
-    on_focus: Callback<CatalogTitleDto>,
+    on_focus: Callback<Rc<CatalogTitleDto>>,
     on_keydown: Callback<(usize, KeyboardEvent)>,
     on_load_more: Callback<()>,
     on_retry: Callback<()>,
+}
+
+impl PartialEq for TitlesGridProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.items, &other.items)
+            && self.kind == other.kind
+            && self.is_loading_initial == other.is_loading_initial
+            && self.is_loading_more == other.is_loading_more
+            && self.can_load_more == other.can_load_more
+            && self.has_error == other.has_error
+            && self.grid_ref == other.grid_ref
+            && self.on_open == other.on_open
+            && self.on_hover_start == other.on_hover_start
+            && self.on_hover_end == other.on_hover_end
+            && self.on_focus == other.on_focus
+            && self.on_keydown == other.on_keydown
+            && self.on_load_more == other.on_load_more
+            && self.on_retry == other.on_retry
+    }
 }
 
 #[component]
@@ -469,8 +390,7 @@ fn TitlesGrid(props: &TitlesGridProps) -> Html {
                 { for props.items.iter().enumerate().map(|(index, item)| html! {
                     <PosterCard
                         key={item.virtual_id}
-                        item={item.clone()}
-                        is_current={props.current_id == Some(item.virtual_id)}
+                        item={Rc::clone(item)}
                         {index}
                         on_open={props.on_open.clone()}
                         on_hover_start={props.on_hover_start.clone()}
@@ -499,6 +419,85 @@ fn TitlesGrid(props: &TitlesGridProps) -> Html {
             if props.can_load_more {
                 <InfiniteScrollTrigger on_reached={props.on_load_more.clone()} />
             }
+        </>
+    }
+}
+
+#[derive(Properties, Clone)]
+struct TitlesMainBodyProps {
+    kind: TitleKind,
+    active_group_heading: String,
+    items: Rc<Vec<Rc<CatalogTitleDto>>>,
+    is_loading_initial: bool,
+    is_loading_more: bool,
+    can_load_more: bool,
+    has_error: bool,
+    grid_scroll_ref: NodeRef,
+    grid_ref: NodeRef,
+    on_search: Callback<SearchRequest>,
+    on_open: Callback<Rc<CatalogTitleDto>>,
+    on_hover_start: Callback<Rc<CatalogTitleDto>>,
+    on_hover_end: Callback<()>,
+    on_focus: Callback<Rc<CatalogTitleDto>>,
+    on_keydown: Callback<(usize, KeyboardEvent)>,
+    on_load_more: Callback<()>,
+    on_retry: Callback<()>,
+}
+
+impl PartialEq for TitlesMainBodyProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.items, &other.items)
+            && self.kind == other.kind
+            && self.active_group_heading == other.active_group_heading
+            && self.is_loading_initial == other.is_loading_initial
+            && self.is_loading_more == other.is_loading_more
+            && self.can_load_more == other.can_load_more
+            && self.has_error == other.has_error
+            && self.grid_scroll_ref == other.grid_scroll_ref
+            && self.grid_ref == other.grid_ref
+            && self.on_search == other.on_search
+            && self.on_open == other.on_open
+            && self.on_hover_start == other.on_hover_start
+            && self.on_hover_end == other.on_hover_end
+            && self.on_focus == other.on_focus
+            && self.on_keydown == other.on_keydown
+            && self.on_load_more == other.on_load_more
+            && self.on_retry == other.on_retry
+    }
+}
+
+#[component]
+fn TitlesMainBody(props: &TitlesMainBodyProps) -> Html {
+    html! {
+        <>
+            <div class="tp__web-titles__toolbar">
+                <h2 class="tp__web-titles__group-heading">{ &props.active_group_heading }</h2>
+                <div class="tp__web-titles__search">
+                    <Search
+                        key={format!("search-{:?}", props.kind)}
+                        min_length={1}
+                        onsearch={Some(props.on_search.clone())}
+                    />
+                </div>
+            </div>
+            <div class="tp__web-titles__grid-scroll" ref={props.grid_scroll_ref.clone()}>
+                <TitlesGrid
+                    kind={props.kind}
+                    items={Rc::clone(&props.items)}
+                    is_loading_initial={props.is_loading_initial}
+                    is_loading_more={props.is_loading_more}
+                    can_load_more={props.can_load_more}
+                    has_error={props.has_error}
+                    grid_ref={props.grid_ref.clone()}
+                    on_open={props.on_open.clone()}
+                    on_hover_start={props.on_hover_start.clone()}
+                    on_hover_end={props.on_hover_end.clone()}
+                    on_focus={props.on_focus.clone()}
+                    on_keydown={props.on_keydown.clone()}
+                    on_load_more={props.on_load_more.clone()}
+                    on_retry={props.on_retry.clone()}
+                />
+            </div>
         </>
     }
 }
@@ -548,26 +547,27 @@ fn use_restore_grid_scroll_and_focus(restore: ScrollFocusRestore) {
 fn use_groups_loader(
     service: Rc<WebCatalogService>,
     kind: TitleKind,
+    preview: &TitlePreviewHandle,
     selected_group: UseStateHandle<Option<String>>,
     search_query: UseStateHandle<Option<String>>,
-    selected_detail: UseStateHandle<Option<CatalogTitleDto>>,
-    hover_timer: Rc<RefCell<Option<Timeout>>>,
-) -> UseStateHandle<Vec<CatalogGroupDto>> {
-    let groups = use_state(Vec::<CatalogGroupDto>::new);
+    selected_detail: UseStateHandle<Option<Rc<CatalogTitleDto>>>,
+) -> UseStateHandle<Rc<Vec<CatalogGroupDto>>> {
+    let groups = use_state(|| Rc::new(Vec::<CatalogGroupDto>::new()));
     let groups_guard = use_mut_ref(RequestGuard::new);
     let groups_handle = groups.clone();
+    let preview = preview.clone();
     use_effect_with(kind, move |kind| {
         let kind = *kind;
         let gen = groups_guard.borrow_mut().begin();
-        *hover_timer.borrow_mut() = None;
+        preview.emit(TitlePreviewEvent::Reset);
         selected_group.set(None);
         search_query.set(None);
         selected_detail.set(None);
-        groups_handle.set(Vec::new());
+        groups_handle.set(Rc::new(Vec::new()));
         spawn_local(async move {
             let loaded = service.get_groups(kind).await.ok().flatten().unwrap_or_default();
             if groups_guard.borrow().is_current(gen) {
-                groups_handle.set(loaded);
+                groups_handle.set(Rc::new(loaded));
             }
         });
         || ()
@@ -576,20 +576,10 @@ fn use_groups_loader(
 }
 
 #[derive(Clone)]
-struct TitlesHandles {
-    catalog_service: Rc<WebCatalogService>,
-    kind: TitleKind,
+struct CardNavHandles {
     is_rtl: bool,
-    selected_group: UseStateHandle<Option<String>>,
-    search_query: UseStateHandle<Option<String>>,
     paging: Rc<RefCell<CatalogPagingState>>,
-    paging_tick: UseStateHandle<u64>,
-    backdrop_state: Rc<RefCell<BackdropRequestState>>,
-    current_title: UseStateHandle<Option<CatalogTitleDto>>,
-    active_backdrop: UseStateHandle<Option<BackdropImage>>,
-    current_genre: UseStateHandle<Option<String>>,
-    hover_timer: Rc<RefCell<Option<Timeout>>>,
-    selected_detail: UseStateHandle<Option<CatalogTitleDto>>,
+    selected_detail: UseStateHandle<Option<Rc<CatalogTitleDto>>>,
     grid_scroll_ref: NodeRef,
     grid_ref: NodeRef,
     saved_scroll_top: Rc<RefCell<i32>>,
@@ -598,112 +588,56 @@ struct TitlesHandles {
 }
 
 #[derive(Clone)]
-struct TitlesCallbacks {
-    on_first_page: Callback<Option<CatalogTitleDto>>,
-    select_group: Callback<String>,
-    search: Callback<SearchRequest>,
-    load_more: Callback<()>,
-    retry: Callback<()>,
-    hover_start: Callback<CatalogTitleDto>,
+struct CardCallbacks {
+    open: Callback<Rc<CatalogTitleDto>>,
+    hover_start: Callback<Rc<CatalogTitleDto>>,
     hover_end: Callback<()>,
-    focus: Callback<CatalogTitleDto>,
-    open_title: Callback<CatalogTitleDto>,
-    card_keydown: Callback<(usize, KeyboardEvent)>,
-    detail_back: Callback<()>,
-    detail_backdrop: Callback<Option<BackdropImage>>,
-    detail_cache: Callback<(TitleKind, u32, CachedTitleDetails)>,
+    focus: Callback<Rc<CatalogTitleDto>>,
+    keydown: Callback<(usize, KeyboardEvent)>,
 }
 
-fn build_first_page_callback(h: &TitlesHandles) -> Callback<Option<CatalogTitleDto>> {
-    let catalog_service = Rc::clone(&h.catalog_service);
-    let backdrop_state = h.backdrop_state.clone();
-    let current_title = h.current_title.clone();
-    let active_backdrop = h.active_backdrop.clone();
-    let current_genre = h.current_genre.clone();
-    let hover_timer = h.hover_timer.clone();
-    let kind = h.kind;
-    Callback::from(move |first: Option<CatalogTitleDto>| {
-        *hover_timer.borrow_mut() = None;
-        current_title.set(first.clone());
-        if let Some(title) = first {
-            select_backdrop_title(&catalog_service, &backdrop_state, &active_backdrop, &current_genre, kind, &title);
-        } else {
-            active_backdrop.set(None);
-            current_genre.set(None);
-        }
-    })
-}
+#[hook]
+fn use_card_callbacks(kind: TitleKind, preview: &TitlePreviewHandle, nav: CardNavHandles) -> CardCallbacks {
+    let is_rtl_ref = use_mut_ref(|| nav.is_rtl);
+    *is_rtl_ref.borrow_mut() = nav.is_rtl;
 
-fn build_hover_and_focus_callbacks(
-    h: &TitlesHandles,
-) -> (Callback<CatalogTitleDto>, Callback<()>, Callback<CatalogTitleDto>) {
     let hover_start = {
-        let catalog_service = Rc::clone(&h.catalog_service);
-        let backdrop_state = h.backdrop_state.clone();
-        let current_title = h.current_title.clone();
-        let active_backdrop = h.active_backdrop.clone();
-        let current_genre = h.current_genre.clone();
-        let hover_timer = h.hover_timer.clone();
-        let kind = h.kind;
-        Callback::from(move |item: CatalogTitleDto| {
-            *hover_timer.borrow_mut() = None;
-            let genre = backdrop_state.borrow_mut().peek_genre(kind, item.virtual_id);
-            current_title.set(Some(item.clone()));
-            current_genre.set(genre);
-            let catalog_service = Rc::clone(&catalog_service);
-            let backdrop_state = backdrop_state.clone();
-            let active_backdrop = active_backdrop.clone();
-            let current_genre = current_genre.clone();
-            let timer = Timeout::new(HOVER_BACKDROP_DELAY_MS, move || {
-                select_backdrop_title(&catalog_service, &backdrop_state, &active_backdrop, &current_genre, kind, &item);
-            });
-            *hover_timer.borrow_mut() = Some(timer);
+        let preview = preview.clone();
+        use_callback(kind, move |item: Rc<CatalogTitleDto>, _| {
+            preview.emit(TitlePreviewEvent::HoverStart(item));
         })
     };
     let hover_end = {
-        let hover_timer = h.hover_timer.clone();
-        Callback::from(move |()| *hover_timer.borrow_mut() = None)
-    };
-    let focus = {
-        let catalog_service = Rc::clone(&h.catalog_service);
-        let backdrop_state = h.backdrop_state.clone();
-        let current_title = h.current_title.clone();
-        let active_backdrop = h.active_backdrop.clone();
-        let current_genre = h.current_genre.clone();
-        let hover_timer = h.hover_timer.clone();
-        let kind = h.kind;
-        Callback::from(move |item: CatalogTitleDto| {
-            *hover_timer.borrow_mut() = None;
-            let genre = backdrop_state.borrow_mut().peek_genre(kind, item.virtual_id);
-            current_title.set(Some(item.clone()));
-            current_genre.set(genre);
-            select_backdrop_title(&catalog_service, &backdrop_state, &active_backdrop, &current_genre, kind, &item);
+        let preview = preview.clone();
+        use_callback(kind, move |(), _| {
+            preview.emit(TitlePreviewEvent::HoverEnd);
         })
     };
-    (hover_start, hover_end, focus)
-}
-
-fn build_navigation_callbacks(h: &TitlesHandles) -> (Callback<CatalogTitleDto>, Callback<(usize, KeyboardEvent)>) {
-    let open_title = {
-        let hover_timer = h.hover_timer.clone();
-        let selected_detail = h.selected_detail.clone();
-        let grid_scroll_ref = h.grid_scroll_ref.clone();
-        let saved_scroll_top = h.saved_scroll_top.clone();
-        let saved_window_scroll_y = h.saved_window_scroll_y.clone();
-        let saved_focus_id = h.saved_focus_id.clone();
-        Callback::from(move |item: CatalogTitleDto| {
-            *hover_timer.borrow_mut() = None;
+    let focus = {
+        let preview = preview.clone();
+        use_callback(kind, move |item: Rc<CatalogTitleDto>, _| {
+            preview.emit(TitlePreviewEvent::Focus(item));
+        })
+    };
+    let open = {
+        let preview = preview.clone();
+        let selected_detail = nav.selected_detail;
+        let grid_scroll_ref = nav.grid_scroll_ref;
+        let saved_scroll_top = nav.saved_scroll_top;
+        let saved_window_scroll_y = nav.saved_window_scroll_y;
+        let saved_focus_id = nav.saved_focus_id;
+        use_callback(kind, move |item: Rc<CatalogTitleDto>, _| {
+            preview.emit(TitlePreviewEvent::OpenDetail(Rc::clone(&item)));
             *saved_scroll_top.borrow_mut() = grid_scroll_ref.cast::<HtmlElement>().map_or(0, |el| el.scroll_top());
             *saved_window_scroll_y.borrow_mut() = window().and_then(|win| win.scroll_y().ok()).unwrap_or(0.0);
             *saved_focus_id.borrow_mut() = Some(item.virtual_id);
             selected_detail.set(Some(item));
         })
     };
-    let card_keydown = {
-        let grid_ref = h.grid_ref.clone();
-        let paging = h.paging.clone();
-        let is_rtl = h.is_rtl;
-        Callback::from(move |(index, event): (usize, KeyboardEvent)| {
+    let keydown = {
+        let grid_ref = nav.grid_ref;
+        let paging = nav.paging;
+        use_callback(kind, move |(index, event): (usize, KeyboardEvent), _| {
             let Some(nav_key) = GridNavKey::from_key(&event.key()) else {
                 return;
             };
@@ -712,6 +646,7 @@ fn build_navigation_callbacks(h: &TitlesHandles) -> (Callback<CatalogTitleDto>, 
             };
             let count = paging.borrow().items.len();
             let cols = measure_grid_columns(&grid);
+            let is_rtl = *is_rtl_ref.borrow();
             if let Some(next_idx) = grid_move_index(index, count, cols, nav_key, is_rtl) {
                 event.prevent_default();
                 if let Some(next_card) = u32::try_from(next_idx)
@@ -724,112 +659,216 @@ fn build_navigation_callbacks(h: &TitlesHandles) -> (Callback<CatalogTitleDto>, 
             }
         })
     };
-    (open_title, card_keydown)
+
+    CardCallbacks { open, hover_start, hover_end, focus, keydown }
 }
 
-fn build_titles_callbacks(h: &TitlesHandles) -> TitlesCallbacks {
-    let on_first_page = build_first_page_callback(h);
-    let (hover_start, hover_end, focus) = build_hover_and_focus_callbacks(h);
-    let (open_title, card_keydown) = build_navigation_callbacks(h);
+#[hook]
+fn use_page_callbacks(
+    kind: TitleKind,
+    service: &Rc<WebCatalogService>,
+    paging: &Rc<RefCell<CatalogPagingState>>,
+    paging_tick: &UseStateHandle<u64>,
+    on_first_page: &Callback<Option<Rc<CatalogTitleDto>>>,
+) -> (Callback<()>, Callback<()>) {
+    let load_more = {
+        let service = Rc::clone(service);
+        let paging = Rc::clone(paging);
+        let paging_tick = paging_tick.clone();
+        let on_first_page = on_first_page.clone();
+        use_callback(kind, move |(), _| {
+            fetch_next_page(Rc::clone(&service), Rc::clone(&paging), paging_tick.clone(), on_first_page.clone());
+        })
+    };
+    let retry = {
+        let service = Rc::clone(service);
+        let paging = Rc::clone(paging);
+        let paging_tick = paging_tick.clone();
+        let on_first_page = on_first_page.clone();
+        use_callback(kind, move |(), _| {
+            if paging.borrow_mut().retry() {
+                fetch_next_page(Rc::clone(&service), Rc::clone(&paging), paging_tick.clone(), on_first_page.clone());
+            }
+        })
+    };
+    (load_more, retry)
+}
+
+#[hook]
+fn use_filter_callbacks(
+    kind: TitleKind,
+    selected_group: &UseStateHandle<Option<String>>,
+    search_query: &UseStateHandle<Option<String>>,
+) -> (Callback<String>, Callback<SearchRequest>) {
+    let selected_group_ref = use_mut_ref(|| (**selected_group).clone());
+    *selected_group_ref.borrow_mut() = (**selected_group).clone();
+    let search_query_ref = use_mut_ref(|| (**search_query).clone());
+    *search_query_ref.borrow_mut() = (**search_query).clone();
+
     let select_group = {
-        let selected_group = h.selected_group.clone();
-        Callback::from(move |name: String| {
+        let selected_group = selected_group.clone();
+        use_callback(kind, move |name: String, _| {
             let next = if name.is_empty() { None } else { Some(name) };
-            if *selected_group != next {
+            if *selected_group_ref.borrow() != next {
                 selected_group.set(next);
             }
         })
     };
     let search = {
-        let search_query = h.search_query.clone();
-        Callback::from(move |request: SearchRequest| {
+        let search_query = search_query.clone();
+        use_callback(kind, move |request: SearchRequest, _| {
             let next = search_query_from_request(&request);
-            if *search_query != next {
+            if *search_query_ref.borrow() != next {
                 search_query.set(next);
             }
         })
     };
-    let load_more = {
-        let service = Rc::clone(&h.catalog_service);
-        let paging = h.paging.clone();
-        let paging_tick = h.paging_tick.clone();
-        let first = on_first_page.clone();
-        Callback::from(move |()| {
-            fetch_next_page(Rc::clone(&service), paging.clone(), paging_tick.clone(), first.clone());
-        })
-    };
-    let retry = {
-        let service = Rc::clone(&h.catalog_service);
-        let paging = h.paging.clone();
-        let paging_tick = h.paging_tick.clone();
-        let first = on_first_page.clone();
-        Callback::from(move |()| {
-            if paging.borrow_mut().retry() {
-                fetch_next_page(Rc::clone(&service), paging.clone(), paging_tick.clone(), first.clone());
-            }
-        })
-    };
-    let detail_back = {
-        let selected_detail = h.selected_detail.clone();
-        Callback::from(move |()| selected_detail.set(None))
-    };
-    let detail_backdrop = {
-        let active_backdrop = h.active_backdrop.clone();
-        Callback::from(move |image: Option<BackdropImage>| active_backdrop.set(image))
-    };
-    let detail_cache = {
-        let backdrop_state = h.backdrop_state.clone();
-        let current_genre = h.current_genre.clone();
-        Callback::from(move |(kind, virtual_id, details): (TitleKind, u32, CachedTitleDetails)| {
-            current_genre.set(details.genre.clone());
-            backdrop_state.borrow_mut().cache_details(kind, virtual_id, details);
-        })
-    };
-    TitlesCallbacks {
-        on_first_page,
-        select_group,
-        search,
-        load_more,
-        retry,
-        hover_start,
-        hover_end,
-        focus,
-        open_title,
-        card_keydown,
-        detail_back,
-        detail_backdrop,
-        detail_cache,
-    }
+    (select_group, search)
+}
+
+#[derive(Clone)]
+struct DetailCallbacks {
+    back: Callback<()>,
+    backdrop: Callback<Option<BackdropImage>>,
+    cache: Callback<(TitleKind, u32, CachedTitleDetails)>,
 }
 
 #[hook]
-fn use_paging_loader(h: &TitlesHandles, on_first_page: Callback<Option<CatalogTitleDto>>) {
-    let catalog_service = Rc::clone(&h.catalog_service);
-    let paging = h.paging.clone();
-    let paging_tick = h.paging_tick.clone();
-    let grid_scroll_ref = h.grid_scroll_ref.clone();
-    let current_title = h.current_title.clone();
-    let active_backdrop = h.active_backdrop.clone();
-    let current_genre = h.current_genre.clone();
-    let hover_timer = h.hover_timer.clone();
-    use_effect_with((h.kind, (*h.selected_group).clone(), (*h.search_query).clone()), move |(kind, group, search)| {
+fn use_detail_callbacks(
+    kind: TitleKind,
+    preview: &TitlePreviewHandle,
+    selected_detail: &UseStateHandle<Option<Rc<CatalogTitleDto>>>,
+) -> DetailCallbacks {
+    let back = {
+        let selected_detail = selected_detail.clone();
+        use_callback(kind, move |(), _| selected_detail.set(None))
+    };
+    let backdrop = {
+        let preview = preview.clone();
+        use_callback(kind, move |image: Option<BackdropImage>, _| {
+            preview.emit(TitlePreviewEvent::DetailBackdrop(image));
+        })
+    };
+    let cache = {
+        let preview = preview.clone();
+        use_callback(kind, move |(detail_kind, virtual_id, details): (TitleKind, u32, CachedTitleDetails), _| {
+            preview.emit(TitlePreviewEvent::DetailCache(detail_kind, virtual_id, details));
+        })
+    };
+    DetailCallbacks { back, backdrop, cache }
+}
+
+#[derive(Clone)]
+struct PagingLoaderArgs {
+    service: Rc<WebCatalogService>,
+    kind: TitleKind,
+    selected_group: Option<String>,
+    search_query: Option<String>,
+    paging: Rc<RefCell<CatalogPagingState>>,
+    paging_tick: UseStateHandle<u64>,
+    grid_scroll_ref: NodeRef,
+    preview: TitlePreviewHandle,
+    on_first_page: Callback<Option<Rc<CatalogTitleDto>>>,
+}
+
+#[hook]
+fn use_paging_loader(args: PagingLoaderArgs) {
+    let service = args.service;
+    let paging = args.paging;
+    let paging_tick = args.paging_tick;
+    let grid_scroll_ref = args.grid_scroll_ref;
+    let preview = args.preview;
+    let on_first_page = args.on_first_page;
+    use_effect_with((args.kind, args.selected_group, args.search_query), move |(kind, group, search)| {
         let query = CatalogQueryKey::new(*kind, group.clone(), search.clone());
         let changed = paging.borrow_mut().reset_query(query);
         let should_load = changed || (paging.borrow().items.is_empty() && paging.borrow().next_offset == Some(0));
         if changed {
-            *hover_timer.borrow_mut() = None;
-            current_title.set(None);
-            active_backdrop.set(None);
-            current_genre.set(None);
+            preview.emit(TitlePreviewEvent::Reset);
             if let Some(scroller) = grid_scroll_ref.cast::<HtmlElement>() {
                 scroller.set_scroll_top(0);
             }
         }
         if should_load {
-            fetch_next_page(Rc::clone(&catalog_service), paging.clone(), paging_tick.clone(), on_first_page);
+            fetch_next_page(Rc::clone(&service), paging.clone(), paging_tick.clone(), on_first_page);
         }
         || ()
     });
+}
+
+struct TitlesViewRender {
+    kind: TitleKind,
+    on_play: Callback<PlayRequest>,
+    preview_handle: TitlePreviewHandle,
+    groups: Rc<Vec<CatalogGroupDto>>,
+    selected_group: Option<String>,
+    active_group_heading: String,
+    selected_detail: Option<Rc<CatalogTitleDto>>,
+    paging: Rc<RefCell<CatalogPagingState>>,
+    grid_scroll_ref: NodeRef,
+    grid_ref: NodeRef,
+    select_group: Callback<String>,
+    search: Callback<SearchRequest>,
+    load_more: Callback<()>,
+    retry: Callback<()>,
+    card_cb: CardCallbacks,
+    detail_cb: DetailCallbacks,
+}
+
+fn render_titles_view(v: TitlesViewRender) -> Html {
+    let snap = v.paging.borrow();
+    let (is_loading_initial, is_loading_more, can_load_more, has_error, items) =
+        (snap.is_loading_initial(), snap.is_loading_more(), snap.can_load_more(), snap.error, Rc::clone(&snap.items));
+    drop(snap);
+
+    let detail_poster = v.selected_detail.as_ref().and_then(|title| title.poster.clone());
+    let sidebar = if v.selected_detail.is_none() {
+        html! { <GroupsRail groups={v.groups} selected_group={v.selected_group} on_select={v.select_group} /> }
+    } else {
+        Html::default()
+    };
+
+    html! {
+        <TitlePreviewStage
+            kind={v.kind}
+            handle={v.preview_handle}
+            detail_mode={v.selected_detail.is_some()}
+            {detail_poster}
+            {sidebar}
+        >
+            if let Some(detail_title) = v.selected_detail.as_ref() {
+                <TitleDetails
+                    kind={v.kind}
+                    virtual_id={detail_title.virtual_id}
+                    initial_title={Some((**detail_title).clone())}
+                    on_back={v.detail_cb.back}
+                    on_play={v.on_play}
+                    on_backdrop={Some(v.detail_cb.backdrop)}
+                    on_cache_details={Some(v.detail_cb.cache)}
+                />
+            } else {
+                <TitlesMainBody
+                    kind={v.kind}
+                    active_group_heading={v.active_group_heading}
+                    {items}
+                    {is_loading_initial}
+                    {is_loading_more}
+                    {can_load_more}
+                    {has_error}
+                    grid_scroll_ref={v.grid_scroll_ref}
+                    grid_ref={v.grid_ref}
+                    on_search={v.search}
+                    on_open={v.card_cb.open}
+                    on_hover_start={v.card_cb.hover_start}
+                    on_hover_end={v.card_cb.hover_end}
+                    on_focus={v.card_cb.focus}
+                    on_keydown={v.card_cb.keydown}
+                    on_load_more={v.load_more}
+                    on_retry={v.retry}
+                />
+            }
+        </TitlePreviewStage>
+    }
 }
 
 /// Movie and series browse page with backdrop preview, group sidebar, search, and paged poster grid.
@@ -838,52 +877,61 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
     let translate = use_translation();
     let locale = use_active_locale();
     let catalog_service = use_memo((), |()| Rc::new(WebCatalogService::new()));
+    let preview_handle = use_memo((), |()| TitlePreviewHandle::new());
     let selected_group = use_state(|| None::<String>);
     let search_query = use_state(|| None::<String>);
     let paging = use_mut_ref(|| CatalogPagingState::new(props.kind));
     let paging_tick = use_state(|| 0u64);
-    let backdrop_state = use_mut_ref(BackdropRequestState::new);
-    let current_title = use_state(|| None::<CatalogTitleDto>);
-    let active_backdrop = use_state(|| None::<BackdropImage>);
-    let current_genre = use_state(|| None::<String>);
-    let hover_timer = use_mut_ref(|| None::<Timeout>);
-    let selected_detail = use_state(|| None::<CatalogTitleDto>);
+    let selected_detail = use_state(|| None::<Rc<CatalogTitleDto>>);
     let grid_scroll_ref = use_node_ref();
     let grid_ref = use_node_ref();
     let saved_scroll_top = use_mut_ref(|| 0i32);
     let saved_window_scroll_y = use_mut_ref(|| 0.0f64);
     let saved_focus_id = use_mut_ref(|| None::<u32>);
 
-    let handles = TitlesHandles {
-        catalog_service: Rc::clone(&catalog_service),
-        kind: props.kind,
-        is_rtl: locale.dir == "rtl",
-        selected_group: selected_group.clone(),
-        search_query,
-        paging: paging.clone(),
-        paging_tick: paging_tick.clone(),
-        backdrop_state,
-        current_title: current_title.clone(),
-        active_backdrop: active_backdrop.clone(),
-        current_genre: current_genre.clone(),
-        hover_timer: hover_timer.clone(),
-        selected_detail: selected_detail.clone(),
-        grid_scroll_ref: grid_scroll_ref.clone(),
-        grid_ref: grid_ref.clone(),
-        saved_scroll_top: saved_scroll_top.clone(),
-        saved_window_scroll_y: saved_window_scroll_y.clone(),
-        saved_focus_id: saved_focus_id.clone(),
-    };
     let groups = use_groups_loader(
         Rc::clone(&catalog_service),
         props.kind,
-        handles.selected_group.clone(),
-        handles.search_query.clone(),
+        &preview_handle,
+        selected_group.clone(),
+        search_query.clone(),
         selected_detail.clone(),
-        hover_timer,
     );
-    let cb = build_titles_callbacks(&handles);
-    use_paging_loader(&handles, cb.on_first_page.clone());
+    let on_first_page = {
+        let preview = (*preview_handle).clone();
+        use_callback(props.kind, move |first: Option<Rc<CatalogTitleDto>>, _| {
+            preview.emit(TitlePreviewEvent::FirstPage(first));
+        })
+    };
+    let card_cb = use_card_callbacks(
+        props.kind,
+        &preview_handle,
+        CardNavHandles {
+            is_rtl: locale.dir == "rtl",
+            paging: paging.clone(),
+            selected_detail: selected_detail.clone(),
+            grid_scroll_ref: grid_scroll_ref.clone(),
+            grid_ref: grid_ref.clone(),
+            saved_scroll_top: saved_scroll_top.clone(),
+            saved_window_scroll_y: saved_window_scroll_y.clone(),
+            saved_focus_id: saved_focus_id.clone(),
+        },
+    );
+    let (load_more, retry) = use_page_callbacks(props.kind, &catalog_service, &paging, &paging_tick, &on_first_page);
+    let (select_group, search) = use_filter_callbacks(props.kind, &selected_group, &search_query);
+    let detail_cb = use_detail_callbacks(props.kind, &preview_handle, &selected_detail);
+
+    use_paging_loader(PagingLoaderArgs {
+        service: Rc::clone(&catalog_service),
+        kind: props.kind,
+        selected_group: (*selected_group).clone(),
+        search_query: (*search_query).clone(),
+        paging: paging.clone(),
+        paging_tick: paging_tick.clone(),
+        grid_scroll_ref: grid_scroll_ref.clone(),
+        preview: (*preview_handle).clone(),
+        on_first_page,
+    });
     use_restore_grid_scroll_and_focus(ScrollFocusRestore {
         detail_open: selected_detail.is_some(),
         grid_scroll_ref: grid_scroll_ref.clone(),
@@ -894,72 +942,122 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
     });
 
     let _tick = *paging_tick;
-    let snap = paging.borrow();
-    let (is_loading_initial, is_loading_more, can_load_more, has_error, items) =
-        (snap.is_loading_initial(), snap.is_loading_more(), snap.can_load_more(), snap.error, snap.items.clone());
-    drop(snap);
-
     let active_group_heading = (*selected_group).clone().unwrap_or_else(|| translate.t("LABEL.ALL"));
-    let current_id = (*current_title).as_ref().map(|item| item.virtual_id);
-    let fallback_poster =
-        (*selected_detail).as_ref().or((*current_title).as_ref()).and_then(|title| title.poster.clone());
-    let detail_mode = selected_detail.is_some();
-    let backdrop_for_stage = (*active_backdrop)
-        .clone()
-        .or_else(|| (*current_title).as_ref().and_then(|title| choose_backdrop(&[], title.poster.as_deref())));
+    render_titles_view(TitlesViewRender {
+        kind: props.kind,
+        on_play: props.on_play.clone(),
+        preview_handle: (*preview_handle).clone(),
+        groups: Rc::clone(&groups),
+        selected_group: (*selected_group).clone(),
+        active_group_heading,
+        selected_detail: (*selected_detail).clone(),
+        paging,
+        grid_scroll_ref,
+        grid_ref,
+        select_group,
+        search,
+        load_more,
+        retry,
+        card_cb,
+        detail_cb,
+    })
+}
 
-    html! {
-        <div class="tp__web-titles">
-            <BackdropStage image={backdrop_for_stage} {fallback_poster} {detail_mode} />
-            <div class="tp__web-titles__foreground">
-                if let Some(detail_title) = (*selected_detail).clone() {
-                    <TitleDetails
-                        kind={props.kind}
-                        virtual_id={detail_title.virtual_id}
-                        initial_title={Some(detail_title)}
-                        on_back={cb.detail_back}
-                        on_play={props.on_play.clone()}
-                        on_backdrop={Some(cb.detail_backdrop)}
-                        on_cache_details={Some(cb.detail_cache)}
-                    />
-                } else {
-                    <div class="tp__web-titles__layout">
-                        { render_groups_rail(&translate, &groups, &selected_group, &cb.select_group) }
-                        <div class="tp__web-titles__main">
-                            { render_facts_header(&translate, props.kind, (*current_title).as_ref(), (*current_genre).as_deref()) }
-                            <div class="tp__web-titles__toolbar">
-                                <h2 class="tp__web-titles__group-heading">{ active_group_heading }</h2>
-                                <div class="tp__web-titles__search">
-                                    <Search
-                                        key={format!("search-{:?}", props.kind)}
-                                        min_length={1}
-                                        onsearch={Some(cb.search)}
-                                    />
-                                </div>
-                            </div>
-                            <div class="tp__web-titles__grid-scroll" ref={grid_scroll_ref}>
-                                <TitlesGrid
-                                    kind={props.kind}
-                                    {items}
-                                    {current_id}
-                                    {is_loading_initial}
-                                    {is_loading_more}
-                                    {can_load_more}
-                                    {has_error}
-                                    grid_ref={grid_ref}
-                                    on_open={cb.open_title}
-                                    on_hover_start={cb.hover_start}
-                                    on_hover_end={cb.hover_end}
-                                    on_focus={cb.focus}
-                                    on_keydown={cb.card_keydown}
-                                    on_load_more={cb.load_more}
-                                    on_retry={cb.retry}
-                                />
-                            </div>
-                        </div>
-                    </div>
-                }
-            </div>
-        </div>
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dto(virtual_id: u32) -> CatalogTitleDto {
+        CatalogTitleDto {
+            virtual_id,
+            title: format!("Title {virtual_id}"),
+            group: "Drama".to_string(),
+            poster: Some(format!("https://img.example/{virtual_id}.jpg")),
+            rating: Some(7.5),
+            year: Some(2024),
+            added: None,
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedCardCallbacks {
+        on_open: Callback<Rc<CatalogTitleDto>>,
+        on_hover_start: Callback<Rc<CatalogTitleDto>>,
+        on_hover_end: Callback<()>,
+        on_focus: Callback<Rc<CatalogTitleDto>>,
+        on_keydown: Callback<(usize, KeyboardEvent)>,
+    }
+
+    impl SharedCardCallbacks {
+        fn new() -> Self {
+            Self {
+                on_open: Callback::noop(),
+                on_hover_start: Callback::noop(),
+                on_hover_end: Callback::noop(),
+                on_focus: Callback::noop(),
+                on_keydown: Callback::noop(),
+            }
+        }
+
+        fn props(&self, item: Rc<CatalogTitleDto>, index: usize) -> PosterCardProps {
+            PosterCardProps {
+                item,
+                index,
+                on_open: self.on_open.clone(),
+                on_hover_start: self.on_hover_start.clone(),
+                on_hover_end: self.on_hover_end.clone(),
+                on_focus: self.on_focus.clone(),
+                on_keydown: self.on_keydown.clone(),
+            }
+        }
+    }
+
+    #[test]
+    fn poster_card_props_compare_item_by_pointer_and_check_index_and_callbacks() {
+        let shared = Rc::new(sample_dto(42));
+        let callbacks = SharedCardCallbacks::new();
+        let base = callbacks.props(Rc::clone(&shared), 0);
+        let same_ptr = callbacks.props(Rc::clone(&shared), 0);
+        assert!(base == same_ptr);
+
+        // Equal DTO payload behind a separate Rc must not compare equal.
+        let different_rc = callbacks.props(Rc::new(sample_dto(42)), 0);
+        assert!(base != different_rc);
+
+        let different_index = callbacks.props(Rc::clone(&shared), 1);
+        assert!(base != different_index);
+
+        let mut different_cb = callbacks.props(Rc::clone(&shared), 0);
+        different_cb.on_open = Callback::from(|_| ());
+        assert!(base != different_cb);
+    }
+
+    #[test]
+    fn titles_grid_props_compare_items_by_pointer() {
+        let list_a = Rc::new(vec![Rc::new(sample_dto(1))]);
+        let list_b = Rc::new(vec![Rc::new(sample_dto(1))]);
+        let grid_ref = NodeRef::default();
+        let callbacks = SharedCardCallbacks::new();
+        let on_load_more = Callback::noop();
+        let on_retry = Callback::noop();
+        let make = |items| TitlesGridProps {
+            kind: TitleKind::Movies,
+            items,
+            is_loading_initial: false,
+            is_loading_more: false,
+            can_load_more: true,
+            has_error: false,
+            grid_ref: grid_ref.clone(),
+            on_open: callbacks.on_open.clone(),
+            on_hover_start: callbacks.on_hover_start.clone(),
+            on_hover_end: callbacks.on_hover_end.clone(),
+            on_focus: callbacks.on_focus.clone(),
+            on_keydown: callbacks.on_keydown.clone(),
+            on_load_more: on_load_more.clone(),
+            on_retry: on_retry.clone(),
+        };
+
+        assert!(make(Rc::clone(&list_a)) == make(Rc::clone(&list_a)));
+        assert!(make(list_a) != make(list_b));
     }
 }

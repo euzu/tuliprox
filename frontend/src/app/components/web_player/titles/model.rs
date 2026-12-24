@@ -3,7 +3,7 @@ use shared::model::{
     CatalogDetailsDto, CatalogEpisodeDto, CatalogGroupDto, CatalogSeasonDto, CatalogTitleDto, CatalogTitlePageDto,
     SearchRequest,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
 pub const CATALOG_PAGE_LIMIT: usize = 60;
 pub const BACKDROP_CACHE_LIMIT: usize = 30;
@@ -65,7 +65,7 @@ pub struct CatalogPagingState {
     generation: u64,
     in_flight: Option<u64>,
     pending_reload: bool,
-    pub items: Vec<CatalogTitleDto>,
+    pub items: Rc<Vec<Rc<CatalogTitleDto>>>,
     pub next_offset: Option<usize>,
     pub error: bool,
 }
@@ -77,7 +77,7 @@ impl CatalogPagingState {
             generation: 1,
             in_flight: None,
             pending_reload: false,
-            items: Vec::new(),
+            items: Rc::new(Vec::new()),
             next_offset: Some(0),
             error: false,
         }
@@ -100,7 +100,7 @@ impl CatalogPagingState {
         }
         self.active_query = query;
         self.generation = self.generation.wrapping_add(1).max(1);
-        self.items.clear();
+        self.items = Rc::new(Vec::new());
         self.next_offset = Some(0);
         self.error = false;
         self.pending_reload = self.in_flight.is_some();
@@ -147,9 +147,9 @@ impl CatalogPagingState {
         if let Some(page) = result {
             let empty_page = page.items.is_empty();
             if req_offset == 0 {
-                self.items = page.items;
-            } else {
-                self.items.extend(page.items);
+                self.items = Rc::new(page.items.into_iter().map(Rc::new).collect());
+            } else if !empty_page {
+                Rc::make_mut(&mut self.items).extend(page.items.into_iter().map(Rc::new));
             }
             self.next_offset = if empty_page && req_offset > 0 { None } else { page.next_offset };
             self.error = false;
@@ -255,6 +255,8 @@ pub struct BackdropRequestState {
 
 impl BackdropRequestState {
     pub fn new() -> Self { Self::default() }
+
+    pub fn clear_wanted(&mut self) { self.wanted = None; }
 
     pub fn cache_details(&mut self, kind: TitleKind, virtual_id: u32, details: CachedTitleDetails) {
         self.cache.insert(kind, virtual_id, details);
@@ -463,7 +465,7 @@ mod tests {
 
         let stale_page = CatalogTitlePageDto { items: vec![sample_title(1)], next_offset: Some(60) };
         assert_eq!(paging.finish_page(gen1, &q1, off1, Some(stale_page)), PageFinishOutcome::DroppedStartPending);
-        assert_eq!(paging.items, Vec::new());
+        assert!(paging.items.is_empty());
 
         let (gen2, q2, off2) = paging.begin_next_page().expect("pending reload starts now");
         assert_eq!(off2, 0);
@@ -497,8 +499,31 @@ mod tests {
         assert_eq!(paging.finish_page(gen2, &q2, off2, Some(page)), PageFinishOutcome::Applied);
 
         assert!(paging.reset_query(CatalogQueryKey::new(TitleKind::Series, None, Some("bridge".to_string()))));
-        assert_eq!(paging.items, Vec::new());
+        assert!(paging.items.is_empty());
         assert_eq!(paging.next_offset, Some(0));
+    }
+
+    #[test]
+    fn paging_state_keeps_item_rc_pointers_across_appended_pages() {
+        let mut paging = CatalogPagingState::new(TitleKind::Movies);
+        let (gen1, q1, off1) = paging.begin_next_page().expect("page 1 starts");
+        let page1 = CatalogTitlePageDto { items: vec![sample_title(1), sample_title(2)], next_offset: Some(2) };
+        assert_eq!(paging.finish_page(gen1, &q1, off1, Some(page1)), PageFinishOutcome::Applied);
+
+        let first_snapshot = Rc::clone(&paging.items);
+        let first_item_ptr = Rc::clone(&first_snapshot[0]);
+        let second_item_ptr = Rc::clone(&first_snapshot[1]);
+
+        let (gen2, q2, off2) = paging.begin_next_page().expect("page 2 starts");
+        let page2 = CatalogTitlePageDto { items: vec![sample_title(3)], next_offset: None };
+        assert_eq!(paging.finish_page(gen2, &q2, off2, Some(page2)), PageFinishOutcome::Applied);
+
+        assert!(!Rc::ptr_eq(&first_snapshot, &paging.items));
+        assert_eq!(first_snapshot.len(), 2);
+        assert_eq!(paging.items.len(), 3);
+        assert!(Rc::ptr_eq(&first_item_ptr, &paging.items[0]));
+        assert!(Rc::ptr_eq(&second_item_ptr, &paging.items[1]));
+        assert_eq!(paging.items[2].virtual_id, 3);
     }
 
     #[test]
