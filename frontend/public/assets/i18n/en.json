@@ -2318,6 +2318,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Weekly timeslot",
     "RECORDING_RULE_SERIES_ID": "Series ID (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Title pattern (optional)",
+    "STREAM_ONE_VIEWER": "1 viewer",
     "STREAM_VIEWERS": "{count} viewers",
     "CATCHUP_DAYS": "{days} days",
     "ADD_RECORDING_RULE": "Add rule",
@@ -3584,7 +3585,29 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Best quality",
     "DEDUPLICATE_KEEP_FIRST": "First",
     "TV_CHANNEL_SCHEDULE_MODE": "Play mode",
-    "TV_CHANNEL_SCHEDULE_START": "Start time"
+    "TV_CHANNEL_SCHEDULE_START": "Start time",
+    "WEB_PLAYER_MOVIES": "Movies",
+    "WEB_PLAYER_SERIES": "Series",
+    "WEB_PLAYER_PLAY": "Play",
+    "WEB_PLAYER_RESUME_FROM": "Resume from {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Play from the beginning",
+    "WEB_PLAYER_NO_TITLES": "No titles found",
+    "WEB_PLAYER_LOAD_FAILED": "Failed to load catalog",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Title not found",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Failed to load title details",
+    "WEB_PLAYER_NO_EPISODES": "No episodes available",
+    "WEB_PLAYER_SEASON_NUMBER": "Season {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Play episode {episode}: {title}",
+    "WEB_PLAYER_HOME": "Home",
+    "WEB_PLAYER_HOME_CONTINUE": "Continue watching",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favourites",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Newest movies",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Newest series",
+    "WEB_PLAYER_HOME_EMPTY": "Nothing here yet. Titles you watch or save will appear here.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "No channels, movies or series match your search.",
+    "WEB_PLAYER_HOME_CHANNELS": "Channels",
+    "WEB_PLAYER_ADD_FAVOURITE": "Add to favourites",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Remove from favourites"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3597,7 +3620,9 @@
       "UNSUPPORTED_VIDEO": "Your browser cannot play the video format of this title.",
       "UNSUPPORTED_AUDIO": "Your browser cannot play the audio format of this title.",
       "SERVER": "The server did not answer. Try again.",
-      "PLAYBACK": "Playback stopped. The source may be offline."
+      "PLAYBACK": "Playback stopped. The source may be offline.",
+      "TOO_MANY_FAVOURITES": "You can save at most 1000 favourites.",
+      "FAVOURITE_UPDATE_FAILED": "Could not update favourites. Try again."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",
@@ -3694,7 +3719,6 @@
       "SELECT_AN_EPG_HINT": "Choose an EPG source above to preview its programme guide.",
       "NO_GROUPS_WITH_EPG": "No playlist group has channels with EPG data.",
       "UPDATE_TARGET_FOR_GROUPS": "Update the target once to use the group view.",
-      "GROUP_TRUNCATED": "This group has more channels than can be shown; only the first 1000 are listed.",
       "NO_SEARCH_MATCHES": "No channel matches the search."
     },
     "RECORDING": {

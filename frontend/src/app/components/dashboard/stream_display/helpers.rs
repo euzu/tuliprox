@@ -6,7 +6,10 @@ use crate::{
 use gloo_utils::window;
 use shared::{
     defaults::default_hls_session_ttl_secs,
-    model::{PlaylistItemType, StreamChannel, StreamInfo, StreamInfoConfigDto, StreamTechnicalInfo},
+    model::{
+        PlaylistItemType, StreamChannel, StreamInfo, StreamInfoConfigDto, StreamInfoFields, StreamInfoFieldsSet,
+        StreamTechnicalInfo,
+    },
     utils::{contains_ascii_case_insensitive, current_time_secs, is_catchup_session_token},
 };
 use std::{collections::HashMap, rc::Rc};
@@ -181,6 +184,101 @@ pub fn build_technical_chips(
     }
 
     chips
+}
+
+/// One column of a viewer row. The menu column never has a heading.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewerColumn {
+    Menu,
+    User,
+    ClientIp,
+    Country,
+    Duration,
+    Bandwidth,
+    Transferred,
+    Player,
+}
+
+impl ViewerColumn {
+    /// Heading and mobile label key, or none for the menu column.
+    #[must_use]
+    pub fn label_key(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Menu => return None,
+            Self::User => "LABEL.USER",
+            Self::ClientIp => "LABEL.CLIENT_IP",
+            Self::Country => "LABEL.COUNTRY",
+            Self::Duration => "LABEL.DURATION",
+            Self::Bandwidth => "LABEL.BANDWIDTH",
+            Self::Transferred => "LABEL.TRANSFERRED",
+            Self::Player => "LABEL.PLAYER",
+        })
+    }
+
+    fn track(self) -> &'static str {
+        match self {
+            Self::Menu => "var(--tp-stream-col-menu)",
+            Self::User => "var(--tp-stream-col-user)",
+            Self::ClientIp => "var(--tp-stream-col-ip)",
+            Self::Country => "var(--tp-stream-col-country)",
+            Self::Duration => "var(--tp-stream-col-duration)",
+            Self::Bandwidth => "var(--tp-stream-col-bandwidth)",
+            Self::Transferred => "var(--tp-stream-col-transferred)",
+            Self::Player => "var(--tp-stream-col-player)",
+        }
+    }
+}
+
+/// Columns of every viewer row, in display order. A hidden field and disabled metrics leave no column.
+#[must_use]
+pub fn viewer_columns(hide: StreamInfoFieldsSet, metrics_enabled: bool) -> Vec<ViewerColumn> {
+    let mut columns = vec![ViewerColumn::Menu, ViewerColumn::User];
+    if !hide.contains(StreamInfoFields::HideIp) {
+        columns.push(ViewerColumn::ClientIp);
+    }
+    if !hide.contains(StreamInfoFields::HideCountry) {
+        columns.push(ViewerColumn::Country);
+    }
+    if !hide.contains(StreamInfoFields::HideDuration) {
+        columns.push(ViewerColumn::Duration);
+    }
+    if metrics_enabled && !hide.contains(StreamInfoFields::HideBandwidth) {
+        columns.push(ViewerColumn::Bandwidth);
+    }
+    if metrics_enabled && !hide.contains(StreamInfoFields::HideTransferred) {
+        columns.push(ViewerColumn::Transferred);
+    }
+    if !hide.contains(StreamInfoFields::HidePlayer) {
+        columns.push(ViewerColumn::Player);
+    }
+    columns
+}
+
+/// Headings stand only over the rows of a card with two or more viewers.
+#[must_use]
+pub fn show_viewer_headings(viewer_count: usize) -> bool { viewer_count >= 2 }
+
+/// Grid tracks for the viewer columns, shared by all cards of the page.
+#[must_use]
+pub fn viewer_columns_template(columns: &[ViewerColumn]) -> String {
+    columns.iter().map(|column| column.track()).collect::<Vec<_>>().join(" ")
+}
+
+/// Icon of the card head for a stream kind. Stream data carries no channel logo.
+#[must_use]
+pub fn cluster_icon(item_type: PlaylistItemType) -> &'static str {
+    match item_type {
+        PlaylistItemType::LiveUnknown
+        | PlaylistItemType::Live
+        | PlaylistItemType::LiveHls
+        | PlaylistItemType::LiveDash => "Live",
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => "Movie",
+        PlaylistItemType::Series
+        | PlaylistItemType::SeriesInfo
+        | PlaylistItemType::LocalSeries
+        | PlaylistItemType::LocalSeriesInfo => "Series",
+        PlaylistItemType::Catchup => "Play",
+    }
 }
 
 pub fn render_cluster(channel: &StreamChannel) -> &'static str {
@@ -411,6 +509,99 @@ mod tests {
                 .unwrap();
         // Unchanged active rows are still playing; only backend preserve/remove events end them.
         assert_eq!(visible.len(), 2);
+    }
+
+    #[test]
+    fn viewer_columns_show_every_field_in_order() {
+        use super::{viewer_columns, ViewerColumn};
+        use shared::model::StreamInfoFieldsSet;
+
+        assert_eq!(
+            viewer_columns(StreamInfoFieldsSet::new(), true),
+            [
+                ViewerColumn::Menu,
+                ViewerColumn::User,
+                ViewerColumn::ClientIp,
+                ViewerColumn::Country,
+                ViewerColumn::Duration,
+                ViewerColumn::Bandwidth,
+                ViewerColumn::Transferred,
+                ViewerColumn::Player,
+            ]
+        );
+    }
+
+    #[test]
+    fn viewer_columns_leave_no_gap_for_hidden_fields() {
+        use super::{viewer_columns, ViewerColumn};
+        use shared::model::{StreamInfoFields, StreamInfoFieldsSet};
+
+        let mut hide = StreamInfoFieldsSet::new();
+        hide.set(StreamInfoFields::HideIp);
+        hide.set(StreamInfoFields::HideDuration);
+        hide.set(StreamInfoFields::HidePlayer);
+        hide.set(StreamInfoFields::HideTransferred);
+
+        assert_eq!(
+            viewer_columns(hide, true),
+            [ViewerColumn::Menu, ViewerColumn::User, ViewerColumn::Country, ViewerColumn::Bandwidth]
+        );
+    }
+
+    #[test]
+    fn viewer_columns_leave_out_metrics_when_disabled() {
+        use super::{viewer_columns, ViewerColumn};
+        use shared::model::StreamInfoFieldsSet;
+
+        assert_eq!(
+            viewer_columns(StreamInfoFieldsSet::new(), false),
+            [
+                ViewerColumn::Menu,
+                ViewerColumn::User,
+                ViewerColumn::ClientIp,
+                ViewerColumn::Country,
+                ViewerColumn::Duration,
+                ViewerColumn::Player,
+            ]
+        );
+    }
+
+    #[test]
+    fn viewer_columns_template_matches_visible_columns() {
+        use super::{viewer_columns, viewer_columns_template};
+        use shared::model::{StreamInfoFields, StreamInfoFieldsSet};
+
+        let mut hide = StreamInfoFieldsSet::new();
+        hide.set(StreamInfoFields::HideCountry);
+
+        assert_eq!(
+            viewer_columns_template(&viewer_columns(hide, true)),
+            "var(--tp-stream-col-menu) var(--tp-stream-col-user) var(--tp-stream-col-ip) \
+             var(--tp-stream-col-duration) var(--tp-stream-col-bandwidth) \
+             var(--tp-stream-col-transferred) var(--tp-stream-col-player)"
+        );
+    }
+
+    #[test]
+    fn viewer_headings_start_at_two_viewers() {
+        use super::show_viewer_headings;
+
+        assert!(!show_viewer_headings(0));
+        assert!(!show_viewer_headings(1));
+        assert!(show_viewer_headings(2));
+        assert!(show_viewer_headings(9));
+    }
+
+    #[test]
+    fn cluster_icon_follows_stream_kind() {
+        use super::cluster_icon;
+        use shared::model::PlaylistItemType;
+
+        assert_eq!(cluster_icon(PlaylistItemType::Live), "Live");
+        assert_eq!(cluster_icon(PlaylistItemType::LiveHls), "Live");
+        assert_eq!(cluster_icon(PlaylistItemType::Video), "Movie");
+        assert_eq!(cluster_icon(PlaylistItemType::LocalSeries), "Series");
+        assert_eq!(cluster_icon(PlaylistItemType::Catchup), "Play");
     }
 
     #[test]

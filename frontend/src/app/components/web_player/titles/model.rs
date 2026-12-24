@@ -1,0 +1,745 @@
+use super::super::progress::{resume_position_secs, PlayProgressTarget};
+use crate::services::TitleKind;
+use shared::model::{
+    CatalogDetailsDto, CatalogEpisodeDto, CatalogGroupDto, CatalogSeasonDto, CatalogTitleDto, CatalogTitlePageDto,
+    SearchRequest, WatchProgressDto,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
+
+pub const CATALOG_PAGE_LIMIT: usize = 60;
+pub const BACKDROP_CACHE_LIMIT: usize = 30;
+pub const HOVER_BACKDROP_DELAY_MS: u32 = 250;
+
+/// Payload emitted when the user starts playback from the catalog or details view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayRequest {
+    pub virtual_id: u32,
+    pub title: String,
+    pub progress: Option<PlayProgressTarget>,
+}
+
+/// Simple generation counter to ignore stale async responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestGuard {
+    generation: u64,
+}
+
+impl RequestGuard {
+    pub const fn new() -> Self { Self { generation: 0 } }
+
+    pub fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    pub const fn is_current(&self, generation: u64) -> bool { generation != 0 && generation == self.generation }
+}
+
+/// Filter triple identifying one paged catalog query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogQueryKey {
+    pub kind: TitleKind,
+    pub group: Option<String>,
+    pub search: Option<String>,
+}
+
+impl CatalogQueryKey {
+    pub fn new(kind: TitleKind, group: Option<String>, search: Option<String>) -> Self {
+        let group = group.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        let search = search.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        Self { kind, group, search }
+    }
+}
+
+/// Result of applying a completed page response to `CatalogPagingState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageFinishOutcome {
+    Applied,
+    Failed,
+    Dropped,
+    DroppedStartPending,
+}
+
+/// Paging state keeping only loaded pages for the active group and search filter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogPagingState {
+    pub active_query: CatalogQueryKey,
+    generation: u64,
+    in_flight: Option<u64>,
+    pending_reload: bool,
+    pub items: Rc<Vec<Rc<CatalogTitleDto>>>,
+    pub next_offset: Option<usize>,
+    pub error: bool,
+}
+
+impl CatalogPagingState {
+    pub fn new(kind: TitleKind) -> Self {
+        Self {
+            active_query: CatalogQueryKey::new(kind, None, None),
+            generation: 1,
+            in_flight: None,
+            pending_reload: false,
+            items: Rc::new(Vec::new()),
+            next_offset: Some(0),
+            error: false,
+        }
+    }
+
+    pub fn is_loading_initial(&self) -> bool {
+        self.items.is_empty() && (self.in_flight.is_some() || self.pending_reload)
+    }
+
+    pub fn is_loading_more(&self) -> bool { !self.items.is_empty() && self.in_flight.is_some() }
+
+    pub fn can_load_more(&self) -> bool {
+        self.next_offset.is_some() && self.in_flight.is_none() && !self.pending_reload && !self.error
+    }
+
+    /// Resets paging for a new group, search, or kind. Returns `true` when the query changed.
+    pub fn reset_query(&mut self, query: CatalogQueryKey) -> bool {
+        if self.active_query == query {
+            return false;
+        }
+        self.active_query = query;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.items = Rc::new(Vec::new());
+        self.next_offset = Some(0);
+        self.error = false;
+        self.pending_reload = self.in_flight.is_some();
+        true
+    }
+
+    /// Clears the failed state so the caller can attempt the next page again.
+    pub fn retry(&mut self) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        self.error = false;
+        self.next_offset.is_some()
+    }
+
+    /// Starts at most one page request at a time for the active query.
+    pub fn begin_next_page(&mut self) -> Option<(u64, CatalogQueryKey, usize)> {
+        if self.in_flight.is_some() || self.error {
+            return None;
+        }
+        let offset = self.next_offset?;
+        self.pending_reload = false;
+        self.in_flight = Some(self.generation);
+        Some((self.generation, self.active_query.clone(), offset))
+    }
+
+    /// Applies one finished page request or drops it if it belongs to an older query.
+    pub fn finish_page(
+        &mut self,
+        req_gen: u64,
+        req_query: &CatalogQueryKey,
+        req_offset: usize,
+        result: Option<CatalogTitlePageDto>,
+    ) -> PageFinishOutcome {
+        self.in_flight = None;
+        if req_gen != self.generation || req_query != &self.active_query {
+            if self.pending_reload {
+                self.pending_reload = false;
+                return PageFinishOutcome::DroppedStartPending;
+            }
+            return PageFinishOutcome::Dropped;
+        }
+        self.pending_reload = false;
+        if let Some(page) = result {
+            let empty_page = page.items.is_empty();
+            if req_offset == 0 {
+                self.items = Rc::new(page.items.into_iter().map(Rc::new).collect());
+            } else if !empty_page {
+                Rc::make_mut(&mut self.items).extend(page.items.into_iter().map(Rc::new));
+            }
+            self.next_offset = if empty_page && req_offset > 0 { None } else { page.next_offset };
+            self.error = false;
+            PageFinishOutcome::Applied
+        } else {
+            self.error = true;
+            PageFinishOutcome::Failed
+        }
+    }
+}
+
+/// Whether the backdrop image is a landscape backdrop or a blurred poster fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropKind {
+    Backdrop,
+    BlurredPoster,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackdropImage {
+    pub url: String,
+    pub kind: BackdropKind,
+}
+
+/// Stored metadata cached from the non-loading details route for grid hover/focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedTitleDetails {
+    pub backdrop: Option<BackdropImage>,
+    pub genre: Option<String>,
+}
+
+impl CachedTitleDetails {
+    pub fn from_dto(dto: &CatalogDetailsDto, fallback_poster: Option<&str>) -> Self {
+        let poster = dto.poster.as_deref().or(fallback_poster);
+        let backdrop = choose_backdrop(&dto.backdrops, poster);
+        let genre = dto.genre.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+        Self { backdrop, genre }
+    }
+}
+
+/// Picks the first non-empty backdrop URL or falls back to a blurred poster.
+pub fn choose_backdrop(backdrops: &[String], poster: Option<&str>) -> Option<BackdropImage> {
+    if let Some(url) = backdrops.iter().map(|entry| entry.trim()).find(|entry| !entry.is_empty()) {
+        return Some(BackdropImage { url: url.to_string(), kind: BackdropKind::Backdrop });
+    }
+    poster
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|url| BackdropImage { url: url.to_string(), kind: BackdropKind::BlurredPoster })
+}
+
+/// Bounded cache keeping at most `BACKDROP_CACHE_LIMIT` (30) resolved detail entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackdropCache {
+    entries: VecDeque<((TitleKind, u32), CachedTitleDetails)>,
+}
+
+impl BackdropCache {
+    #[cfg(test)]
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    pub fn get(&mut self, kind: TitleKind, virtual_id: u32) -> Option<CachedTitleDetails> {
+        let idx = self.entries.iter().position(|(key, _)| *key == (kind, virtual_id))?;
+        let (key, value) = self.entries.remove(idx)?;
+        self.entries.push_back((key, value.clone()));
+        Some(value)
+    }
+
+    pub fn insert(&mut self, kind: TitleKind, virtual_id: u32, details: CachedTitleDetails) {
+        if let Some(idx) = self.entries.iter().position(|(key, _)| *key == (kind, virtual_id)) {
+            self.entries.remove(idx);
+        } else if self.entries.len() >= BACKDROP_CACHE_LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(((kind, virtual_id), details));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackdropSelectOutcome {
+    Cached(CachedTitleDetails),
+    Fetch { seq: u64, kind: TitleKind, virtual_id: u32 },
+    Queued,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackdropFinishOutcome {
+    Applied(CachedTitleDetails),
+    Dropped,
+    DroppedStartNext { seq: u64, kind: TitleKind, virtual_id: u32 },
+}
+
+/// Serializes stored-detail backdrop lookups to one request at a time and drops stale answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackdropRequestState {
+    wanted: Option<(TitleKind, u32, Option<String>)>,
+    in_flight: Option<(u64, TitleKind, u32)>,
+    next_seq: u64,
+    cache: BackdropCache,
+}
+
+impl BackdropRequestState {
+    pub fn clear_wanted(&mut self) { self.wanted = None; }
+
+    pub fn cache_details(&mut self, kind: TitleKind, virtual_id: u32, details: CachedTitleDetails) {
+        self.cache.insert(kind, virtual_id, details);
+    }
+
+    pub fn peek_genre(&mut self, kind: TitleKind, virtual_id: u32) -> Option<String> {
+        self.cache.get(kind, virtual_id).and_then(|entry| entry.genre)
+    }
+
+    pub fn select(&mut self, kind: TitleKind, virtual_id: u32, poster: Option<String>) -> BackdropSelectOutcome {
+        self.wanted = Some((kind, virtual_id, poster));
+        if let Some(cached) = self.cache.get(kind, virtual_id) {
+            return BackdropSelectOutcome::Cached(cached);
+        }
+        if self.in_flight.is_some() {
+            return BackdropSelectOutcome::Queued;
+        }
+        let seq = self.take_seq();
+        self.in_flight = Some((seq, kind, virtual_id));
+        BackdropSelectOutcome::Fetch { seq, kind, virtual_id }
+    }
+
+    pub fn finish(
+        &mut self,
+        seq: u64,
+        kind: TitleKind,
+        virtual_id: u32,
+        result: Option<CachedTitleDetails>,
+    ) -> BackdropFinishOutcome {
+        if self.in_flight.is_some_and(|(active_seq, _, _)| active_seq == seq) {
+            self.in_flight = None;
+        }
+        let Some((wanted_kind, wanted_id, wanted_poster)) = self.wanted.clone() else {
+            return BackdropFinishOutcome::Dropped;
+        };
+        if wanted_kind != kind || wanted_id != virtual_id {
+            if let Some(cached) = self.cache.get(wanted_kind, wanted_id) {
+                return BackdropFinishOutcome::Applied(cached);
+            }
+            if self.in_flight.is_none() {
+                let next_seq = self.take_seq();
+                self.in_flight = Some((next_seq, wanted_kind, wanted_id));
+                return BackdropFinishOutcome::DroppedStartNext {
+                    seq: next_seq,
+                    kind: wanted_kind,
+                    virtual_id: wanted_id,
+                };
+            }
+            return BackdropFinishOutcome::Dropped;
+        }
+        let resolved = match result {
+            Some(details) => {
+                self.cache.insert(kind, virtual_id, details.clone());
+                details
+            }
+            None => CachedTitleDetails { backdrop: choose_backdrop(&[], wanted_poster.as_deref()), genre: None },
+        };
+        BackdropFinishOutcome::Applied(resolved)
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        self.next_seq
+    }
+}
+
+/// Grid navigation keys handled on poster cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridNavKey {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+impl GridNavKey {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "ArrowLeft" => Some(Self::Left),
+            "ArrowRight" => Some(Self::Right),
+            "ArrowUp" => Some(Self::Up),
+            "ArrowDown" => Some(Self::Down),
+            "Home" => Some(Self::Home),
+            "End" => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
+/// Computes the next focused card index in a `cols`-column grid, respecting RTL horizontal movement.
+pub fn grid_move_index(current: usize, count: usize, cols: usize, key: GridNavKey, is_rtl: bool) -> Option<usize> {
+    if count == 0 || current >= count {
+        return None;
+    }
+    let cols = cols.max(1);
+    let forward = |idx: usize| (idx + 1 < count).then_some(idx + 1);
+    let backward = |idx: usize| idx.checked_sub(1);
+    match key {
+        GridNavKey::Left => {
+            if is_rtl {
+                forward(current)
+            } else {
+                backward(current)
+            }
+        }
+        GridNavKey::Right => {
+            if is_rtl {
+                backward(current)
+            } else {
+                forward(current)
+            }
+        }
+        GridNavKey::Up => current.checked_sub(cols),
+        GridNavKey::Down => {
+            let current_row = current / cols;
+            let last_row = (count - 1) / cols;
+            if current_row < last_row {
+                Some((current + cols).min(count - 1))
+            } else {
+                None
+            }
+        }
+        GridNavKey::Home => (current != 0).then_some(0),
+        GridNavKey::End => (current + 1 < count).then_some(count - 1),
+    }
+}
+
+/// Computes the next focused card index inside one sideways row, respecting RTL horizontal movement.
+pub fn row_move_index(current: usize, count: usize, key: GridNavKey, is_rtl: bool) -> Option<usize> {
+    if count == 0 || current >= count {
+        return None;
+    }
+    let forward = |idx: usize| (idx + 1 < count).then_some(idx + 1);
+    let backward = |idx: usize| idx.checked_sub(1);
+    match key {
+        GridNavKey::Left => {
+            if is_rtl {
+                forward(current)
+            } else {
+                backward(current)
+            }
+        }
+        GridNavKey::Right => {
+            if is_rtl {
+                backward(current)
+            } else {
+                forward(current)
+            }
+        }
+        GridNavKey::Up | GridNavKey::Down => None,
+        GridNavKey::Home => (current != 0).then_some(0),
+        GridNavKey::End => (current + 1 < count).then_some(count - 1),
+    }
+}
+
+pub fn search_query_from_request(request: &SearchRequest) -> Option<String> {
+    match request {
+        SearchRequest::Clear => None,
+        SearchRequest::Text(text, _) | SearchRequest::Regexp(text, _) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+}
+
+pub fn format_rating(rating: Option<f64>) -> Option<String> {
+    rating.filter(|value| value.is_finite() && *value > 0.0).map(|value| format!("{value:.1}"))
+}
+
+pub fn total_group_count(groups: &[CatalogGroupDto]) -> usize {
+    groups.iter().fold(0usize, |acc, entry| acc.saturating_add(entry.count))
+}
+
+pub fn episode_play_title(series_title: &str, episode: &CatalogEpisodeDto) -> String {
+    let series_trimmed = series_title.trim();
+    let code = format!("S{:02}E{:02}", episode.season, episode.episode);
+    let ep_trimmed = episode.title.trim();
+    if series_trimmed.is_empty() {
+        if ep_trimmed.is_empty() {
+            code
+        } else {
+            format!("{code} - {ep_trimmed}")
+        }
+    } else if ep_trimmed.is_empty() {
+        format!("{series_trimmed} {code}")
+    } else {
+        format!("{series_trimmed} - {code} {ep_trimmed}")
+    }
+}
+
+pub fn first_playable_episode(seasons: &[CatalogSeasonDto], active_season: Option<u32>) -> Option<&CatalogEpisodeDto> {
+    if let Some(season_num) = active_season {
+        if let Some(ep) = seasons.iter().find(|s| s.season == season_num).and_then(|s| s.episodes.first()) {
+            return Some(ep);
+        }
+    }
+    seasons.iter().find_map(|season| season.episodes.first())
+}
+
+/// Picks the hero episode and its resumable position (or `0` when none can resume).
+pub fn series_hero_episode<'a>(
+    seasons: &'a [CatalogSeasonDto],
+    active_season: Option<u32>,
+    progress_by_episode: &HashMap<u32, WatchProgressDto>,
+) -> Option<(&'a CatalogEpisodeDto, u32)> {
+    let best = seasons
+        .iter()
+        .filter(|season| active_season.is_none_or(|selected| season.season == selected))
+        .flat_map(|season| season.episodes.iter())
+        .filter_map(|episode| {
+            let dto = progress_by_episode.get(&episode.virtual_id)?;
+            let pos = resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched);
+            (pos > 0).then_some((dto.updated_at, episode, pos))
+        })
+        .max_by_key(|(updated_at, _, _)| *updated_at)
+        .map(|(_, episode, pos)| (episode, pos));
+    best.or_else(|| first_playable_episode(seasons, active_season).map(|ep| (ep, 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_title(virtual_id: u32) -> CatalogTitleDto {
+        CatalogTitleDto {
+            virtual_id,
+            title: format!("Title {virtual_id}"),
+            group: "Drama".to_string(),
+            poster: Some(format!("https://img.example/{virtual_id}.jpg")),
+            rating: Some(8.2),
+            year: Some(2025),
+            added: None,
+        }
+    }
+
+    #[test]
+    fn paging_state_loads_sequentially_and_drops_late_answers_from_older_query() {
+        let mut paging = CatalogPagingState::new(TitleKind::Movies);
+        let (gen1, q1, off1) = paging.begin_next_page().expect("initial page starts");
+        assert_eq!(off1, 0);
+        // Never more than one page request at a time.
+        assert!(paging.begin_next_page().is_none());
+
+        // Switching group while page 1 is in flight invalidates gen1 and schedules reload.
+        assert!(paging.reset_query(CatalogQueryKey::new(TitleKind::Movies, Some("Comedy".to_string()), None)));
+        assert!(paging.is_loading_initial());
+        assert!(paging.begin_next_page().is_none());
+
+        let stale_page = CatalogTitlePageDto { items: vec![sample_title(1)], next_offset: Some(60) };
+        assert_eq!(paging.finish_page(gen1, &q1, off1, Some(stale_page)), PageFinishOutcome::DroppedStartPending);
+        assert!(paging.items.is_empty());
+
+        let (gen2, q2, off2) = paging.begin_next_page().expect("pending reload starts now");
+        assert_eq!(off2, 0);
+        assert_eq!(q2.group.as_deref(), Some("Comedy"));
+
+        let page1 = CatalogTitlePageDto { items: vec![sample_title(10)], next_offset: Some(60) };
+        assert_eq!(paging.finish_page(gen2, &q2, off2, Some(page1)), PageFinishOutcome::Applied);
+        assert_eq!(paging.items.len(), 1);
+        assert_eq!(paging.next_offset, Some(60));
+
+        let (gen3, q3, off3) = paging.begin_next_page().expect("next page starts");
+        assert_eq!(off3, 60);
+        let page2 = CatalogTitlePageDto { items: vec![sample_title(11)], next_offset: None };
+        assert_eq!(paging.finish_page(gen3, &q3, off3, Some(page2)), PageFinishOutcome::Applied);
+        assert_eq!(paging.items.len(), 2);
+        assert_eq!(paging.next_offset, None);
+        assert!(!paging.can_load_more());
+    }
+
+    #[test]
+    fn paging_state_search_resets_paging_and_handles_retry() {
+        let mut paging = CatalogPagingState::new(TitleKind::Series);
+        let (gen1, q1, off1) = paging.begin_next_page().expect("first request");
+        assert_eq!(paging.finish_page(gen1, &q1, off1, None), PageFinishOutcome::Failed);
+        assert!(paging.error);
+        assert!(!paging.can_load_more());
+        assert!(paging.retry());
+
+        let (gen2, q2, off2) = paging.begin_next_page().expect("retry request");
+        let page = CatalogTitlePageDto { items: vec![sample_title(20)], next_offset: Some(60) };
+        assert_eq!(paging.finish_page(gen2, &q2, off2, Some(page)), PageFinishOutcome::Applied);
+
+        assert!(paging.reset_query(CatalogQueryKey::new(TitleKind::Series, None, Some("bridge".to_string()))));
+        assert!(paging.items.is_empty());
+        assert_eq!(paging.next_offset, Some(0));
+    }
+
+    #[test]
+    fn paging_state_keeps_item_rc_pointers_across_appended_pages() {
+        let mut paging = CatalogPagingState::new(TitleKind::Movies);
+        let (gen1, q1, off1) = paging.begin_next_page().expect("page 1 starts");
+        let page1 = CatalogTitlePageDto { items: vec![sample_title(1), sample_title(2)], next_offset: Some(2) };
+        assert_eq!(paging.finish_page(gen1, &q1, off1, Some(page1)), PageFinishOutcome::Applied);
+
+        let first_snapshot = Rc::clone(&paging.items);
+        let first_item_ptr = Rc::clone(&first_snapshot[0]);
+        let second_item_ptr = Rc::clone(&first_snapshot[1]);
+
+        let (gen2, q2, off2) = paging.begin_next_page().expect("page 2 starts");
+        let page2 = CatalogTitlePageDto { items: vec![sample_title(3)], next_offset: None };
+        assert_eq!(paging.finish_page(gen2, &q2, off2, Some(page2)), PageFinishOutcome::Applied);
+
+        assert!(!Rc::ptr_eq(&first_snapshot, &paging.items));
+        assert_eq!(first_snapshot.len(), 2);
+        assert_eq!(paging.items.len(), 3);
+        assert!(Rc::ptr_eq(&first_item_ptr, &paging.items[0]));
+        assert!(Rc::ptr_eq(&second_item_ptr, &paging.items[1]));
+        assert_eq!(paging.items[2].virtual_id, 3);
+    }
+
+    #[test]
+    fn choose_backdrop_prefers_first_non_empty_backdrop_then_blurred_poster() {
+        assert_eq!(
+            choose_backdrop(&["  ".to_string(), "https://img/bg.jpg".to_string()], Some("https://img/p.jpg")),
+            Some(BackdropImage { url: "https://img/bg.jpg".to_string(), kind: BackdropKind::Backdrop })
+        );
+        assert_eq!(
+            choose_backdrop(&[String::new()], Some(" https://img/p.jpg ")),
+            Some(BackdropImage { url: "https://img/p.jpg".to_string(), kind: BackdropKind::BlurredPoster })
+        );
+        assert_eq!(choose_backdrop(&[], Some("  ")), None);
+    }
+
+    #[test]
+    fn backdrop_cache_caps_at_thirty_and_request_state_serializes_and_drops_late() {
+        let mut cache = BackdropCache::default();
+        for id in 1..=35u32 {
+            cache.insert(
+                TitleKind::Movies,
+                id,
+                CachedTitleDetails { backdrop: None, genre: Some(format!("Genre {id}")) },
+            );
+        }
+        assert_eq!(cache.len(), BACKDROP_CACHE_LIMIT);
+        assert!(cache.get(TitleKind::Movies, 1).is_none());
+        assert!(cache.get(TitleKind::Movies, 35).is_some());
+
+        let mut state = BackdropRequestState::default();
+        let first = state.select(TitleKind::Movies, 100, Some("https://p/100.jpg".to_string()));
+        let seq1 = match first {
+            BackdropSelectOutcome::Fetch { seq, .. } => seq,
+            other => panic!("expected fetch, got {other:?}"),
+        };
+
+        // Moving to 101 and then 102 while 100 is in flight queues without launching concurrent requests.
+        assert_eq!(
+            state.select(TitleKind::Movies, 101, Some("https://p/101.jpg".to_string())),
+            BackdropSelectOutcome::Queued
+        );
+        assert_eq!(
+            state.select(TitleKind::Movies, 102, Some("https://p/102.jpg".to_string())),
+            BackdropSelectOutcome::Queued
+        );
+
+        // Late answer for 100 is dropped and triggers fetch for 102 (skipping intermediate 101).
+        let finish1 = state.finish(
+            seq1,
+            TitleKind::Movies,
+            100,
+            Some(CachedTitleDetails {
+                backdrop: Some(BackdropImage { url: "https://bg/100.jpg".to_string(), kind: BackdropKind::Backdrop }),
+                genre: Some("Drama".to_string()),
+            }),
+        );
+        let seq2 = match finish1 {
+            BackdropFinishOutcome::DroppedStartNext { seq, virtual_id, .. } => {
+                assert_eq!(virtual_id, 102);
+                seq
+            }
+            other => panic!("expected DroppedStartNext, got {other:?}"),
+        };
+
+        let expected = CachedTitleDetails {
+            backdrop: Some(BackdropImage { url: "https://bg/102.jpg".to_string(), kind: BackdropKind::Backdrop }),
+            genre: Some("Thriller".to_string()),
+        };
+        assert_eq!(
+            state.finish(seq2, TitleKind::Movies, 102, Some(expected.clone())),
+            BackdropFinishOutcome::Applied(expected.clone())
+        );
+
+        // Selecting 102 again hits the cache immediately without fetching.
+        assert_eq!(
+            state.select(TitleKind::Movies, 102, Some("https://p/102.jpg".to_string())),
+            BackdropSelectOutcome::Cached(expected)
+        );
+    }
+
+    #[test]
+    fn grid_move_index_handles_ltr_rtl_and_partial_last_row() {
+        // 8 items in a 3-column grid:
+        // [0, 1, 2]
+        // [3, 4, 5]
+        // [6, 7]
+        assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Left, false), None);
+        assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Right, false), Some(1));
+        assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Down, false), Some(3));
+        assert_eq!(grid_move_index(5, 8, 3, GridNavKey::Down, false), Some(7));
+        assert_eq!(grid_move_index(6, 8, 3, GridNavKey::Down, false), None);
+        assert_eq!(grid_move_index(7, 8, 3, GridNavKey::Up, false), Some(4));
+        assert_eq!(grid_move_index(4, 8, 3, GridNavKey::Home, false), Some(0));
+        assert_eq!(grid_move_index(4, 8, 3, GridNavKey::End, false), Some(7));
+
+        // RTL flips Left/Right horizontally.
+        assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Left, true), Some(1));
+        assert_eq!(grid_move_index(1, 8, 3, GridNavKey::Right, true), Some(0));
+        assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Right, true), None);
+    }
+
+    #[test]
+    fn row_move_index_moves_sideways_only_and_mirrors_rtl() {
+        assert_eq!(row_move_index(0, 5, GridNavKey::Left, false), None);
+        assert_eq!(row_move_index(0, 5, GridNavKey::Right, false), Some(1));
+        assert_eq!(row_move_index(4, 5, GridNavKey::Right, false), None);
+        assert_eq!(row_move_index(4, 5, GridNavKey::Left, false), Some(3));
+        assert_eq!(row_move_index(2, 5, GridNavKey::Up, false), None);
+        assert_eq!(row_move_index(2, 5, GridNavKey::Down, false), None);
+        assert_eq!(row_move_index(2, 5, GridNavKey::Home, false), Some(0));
+        assert_eq!(row_move_index(0, 5, GridNavKey::Home, false), None);
+        assert_eq!(row_move_index(2, 5, GridNavKey::End, false), Some(4));
+        assert_eq!(row_move_index(4, 5, GridNavKey::End, false), None);
+        assert_eq!(row_move_index(0, 0, GridNavKey::Right, false), None);
+        assert_eq!(row_move_index(5, 5, GridNavKey::Right, false), None);
+
+        // RTL flips Left/Right horizontally.
+        assert_eq!(row_move_index(0, 5, GridNavKey::Left, true), Some(1));
+        assert_eq!(row_move_index(1, 5, GridNavKey::Right, true), Some(0));
+        assert_eq!(row_move_index(0, 5, GridNavKey::Right, true), None);
+    }
+
+    #[test]
+    fn series_hero_episode_prefers_newest_resumable_in_scope_and_falls_back_to_first() {
+        use shared::model::WatchProgressKind;
+        let ep = |virtual_id, season, episode| CatalogEpisodeDto {
+            virtual_id,
+            season,
+            episode,
+            title: format!("Ep {virtual_id}"),
+            plot: None,
+            duration: None,
+            still: None,
+            container_extension: None,
+        };
+        let seasons = vec![
+            CatalogSeasonDto { season: 1, episodes: vec![ep(101, 1, 1), ep(102, 1, 2)] },
+            CatalogSeasonDto { season: 2, episodes: vec![ep(201, 2, 1)] },
+        ];
+        let mut map = HashMap::new();
+        assert_eq!(series_hero_episode(&seasons, None, &map).map(|(e, p)| (e.virtual_id, p)), Some((101, 0)));
+
+        map.insert(
+            102,
+            WatchProgressDto {
+                kind: WatchProgressKind::Episode,
+                item_id: 102,
+                position_secs: 180,
+                duration_secs: Some(1200),
+                watched: false,
+                series_id: Some(10),
+                updated_at: 50,
+            },
+        );
+        map.insert(
+            201,
+            WatchProgressDto {
+                kind: WatchProgressKind::Episode,
+                item_id: 201,
+                position_secs: 240,
+                duration_secs: Some(1200),
+                watched: false,
+                series_id: Some(10),
+                updated_at: 90,
+            },
+        );
+        assert_eq!(series_hero_episode(&seasons, None, &map).map(|(e, p)| (e.virtual_id, p)), Some((201, 240)));
+        assert_eq!(series_hero_episode(&seasons, Some(1), &map).map(|(e, p)| (e.virtual_id, p)), Some((102, 180)));
+    }
+}

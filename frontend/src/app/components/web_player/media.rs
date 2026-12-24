@@ -1,8 +1,48 @@
+use super::progress::PlaybackSample;
+use serde::Deserialize;
 use shared::model::{WebPlayerClientDto, WebPlayerErrorDto};
 use wasm_bindgen::prelude::*;
 use web_sys::Element;
 
 type Callback = Closure<dyn FnMut(JsValue)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoEventKind {
+    Metadata,
+    Pause,
+    Seeked,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct VideoProgressPayload {
+    pub kind: VideoEventKind,
+    pub position: u32,
+    pub duration: Option<u32>,
+    pub playing: bool,
+    pub ended: bool,
+}
+
+impl VideoProgressPayload {
+    pub const fn sample(self) -> PlaybackSample {
+        PlaybackSample { position_secs: self.position, duration_secs: self.duration, ended: self.ended }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct VideoSnapshot {
+    pub position: u32,
+    pub duration: Option<u32>,
+    pub playing: bool,
+    pub ended: bool,
+}
+
+impl VideoSnapshot {
+    pub const fn sample(self) -> PlaybackSample {
+        PlaybackSample { position_secs: self.position, duration_secs: self.duration, ended: self.ended }
+    }
+}
 
 #[wasm_bindgen(module = "/src/app/components/web_player/media.js")]
 extern "C" {
@@ -10,12 +50,24 @@ extern "C" {
     #[wasm_bindgen(method)]
     fn detach(this: &Handle);
 
+    type ProgressHandle;
+    #[wasm_bindgen(method)]
+    fn detach(this: &ProgressHandle);
+    #[wasm_bindgen(method)]
+    fn snapshot(this: &ProgressHandle) -> String;
+
     fn capabilities() -> String;
     fn attach(video: &Element, url: &str, is_hls: bool, library: &str, on_failure: &Callback) -> Handle;
     #[wasm_bindgen(js_name = onLeave)]
     fn on_leave(callback: &Callback) -> Handle;
     #[wasm_bindgen(js_name = stopOnLeave)]
     pub fn stop_on_leave(url: &str, token: Option<String>);
+    #[wasm_bindgen(js_name = seekTo)]
+    pub fn seek_to(video: &Element, seconds: f64);
+    #[wasm_bindgen(js_name = saveProgressOnLeave)]
+    pub fn save_progress_on_leave(url: &str, token: Option<String>, body_json: &str);
+    #[wasm_bindgen(js_name = observeProgress)]
+    fn observe_progress(video: &Element, on_event: &Callback) -> ProgressHandle;
 }
 
 /// What this browser plays.
@@ -49,5 +101,28 @@ impl Attached {
 }
 
 impl Drop for Attached {
+    fn drop(&mut self) { self.handle.detach(); }
+}
+
+/// Attached `<video>` progress observer; dropping it calls `detach()` to remove every listener.
+pub struct AttachedProgress {
+    handle: ProgressHandle,
+    _callback: Callback,
+}
+
+impl AttachedProgress {
+    pub fn attach(video: &Element, mut on_event: impl FnMut(VideoProgressPayload) + 'static) -> Self {
+        let callback = Callback::new(move |raw: JsValue| {
+            if let Some(payload) = raw.as_string().and_then(|text| serde_json::from_str(&text).ok()) {
+                on_event(payload);
+            }
+        });
+        Self { handle: observe_progress(video, &callback), _callback: callback }
+    }
+
+    pub fn snapshot(&self) -> Option<VideoSnapshot> { serde_json::from_str(&self.handle.snapshot()).ok() }
+}
+
+impl Drop for AttachedProgress {
     fn drop(&mut self) { self.handle.detach(); }
 }

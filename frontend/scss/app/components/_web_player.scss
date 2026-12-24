@@ -34,6 +34,28 @@
     }
   }
 
+  &__tools {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+    padding-block-end: var(--padding-small);
+    background-color: var(--background-color);
+  }
+
+  // The guide scrolls inside itself in both directions.
+  &__menu--guide {
+    overflow: hidden;
+  }
+
+  &__guide {
+    --epg-channels-width: clamp(8.75rem, 14vw, 12.5rem);
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
   &__count,
   &__number {
     flex: 0 0 auto;
@@ -71,17 +93,27 @@
   &__title {
     display: flex;
     flex-flow: row wrap;
-    align-items: baseline;
+    align-items: center;
     gap: var(--gap-default);
 
     h2 {
       margin: 0;
+      min-width: 0;
     }
 
-    span {
+    > span {
       color: var(--modest-text-color);
     }
+
+    > .tp__web-favourite-button {
+      margin-inline-start: auto;
+    }
   }
+}
+
+.tp__web-favourite-button {
+  flex: 0 0 auto;
+  max-width: 100%;
 }
 
 .tp__web-player-stage {
@@ -104,6 +136,45 @@
   }
 }
 
+.tp__web-player-page {
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+
+  &__catalog,
+  &__watching {
+    display: flex;
+    flex-flow: column nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  &__watching {
+    gap: var(--gap-default);
+  }
+
+  &__title {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+
+    h2 {
+      min-width: 0;
+      margin: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+}
+
 // On a phone the picture stays on top, below it the groups in one line and the channels as a list.
 @media (max-width: size.$mobile-breakpoint) {
   .tp__web-live.tp__split-pane {
@@ -114,7 +185,8 @@
 
     .tp__web-live__picture {
       order: -1;
-      flex: 0 0 auto;
+      flex: 0 1 auto;
+      min-height: 0;
       gap: var(--gap-small);
       padding-inline-start: 0;
     }
@@ -131,7 +203,7 @@
     }
 
     .tp__web-live__watching > .tp__web-live__menu {
-      flex: 1 1 0;
+      flex: 1 0 8rem;
     }
   }
 }

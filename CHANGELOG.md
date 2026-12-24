@@ -2,9 +2,16 @@
 
 ## Unreleased
 
-- **Watch live TV in the Web UI.** Users with `player_features.web_player` get a Live TV page with their groups and
-  channels and a large picture. `web_player.max_streams` limits how many streams run at the same time. Channels
-  without HLS are cut into HLS by the server, and sound the browser cannot play is converted with ffmpeg.
+- **Watch TV, movies and series in the Web UI.** Users with `player_features.web_player` get a player of their own: a
+  home page with what they watched, their favourites and new titles, a search over everything, live TV with groups,
+  channels and an optional programme guide, and movies and series as posters with details. `web_player.max_streams`
+  limits how many streams run at the same time. Channels without HLS are cut into HLS by the server, and sound the
+  browser cannot play is converted with ffmpeg.
+- **Go on where you stopped.** The web player saves the position of movies and episodes for users with `watch_progress`
+  and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
+- **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each
+  other with their address, country, duration, data rate and player in fixed columns. On phones they become blocks.
+- The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.
 - **Matchday finds games on normal channels.** Channels listed under `sources[].linear`, such as ESPN 2, are searched by
   their guide titles, and a game's event channel gets them as one more stream.
 - **The YouTube input can sign in.** With the `yt-dlp` resolver, `ytdlp_cookies_file` names a `cookies.txt` on the server.

@@ -2311,6 +2311,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Weekly timeslot",
     "RECORDING_RULE_SERIES_ID": "Series ID (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Title pattern (optional)",
+    "STREAM_ONE_VIEWER": "1 izleyici",
     "STREAM_VIEWERS": "{count} izleyici",
     "CATCHUP_DAYS": "{days} gün",
     "ADD_RECORDING_RULE": "Kural ekle",
@@ -3584,7 +3585,29 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "En iyi kalite",
     "DEDUPLICATE_KEEP_FIRST": "İlk",
     "TV_CHANNEL_SCHEDULE_MODE": "Oynatma modu",
-    "TV_CHANNEL_SCHEDULE_START": "Başlangıç zamanı"
+    "TV_CHANNEL_SCHEDULE_START": "Başlangıç zamanı",
+    "WEB_PLAYER_MOVIES": "Filmler",
+    "WEB_PLAYER_SERIES": "Diziler",
+    "WEB_PLAYER_PLAY": "Oynat",
+    "WEB_PLAYER_RESUME_FROM": "{time} konumundan devam et",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Baştan oynat",
+    "WEB_PLAYER_NO_TITLES": "Başlık bulunamadı",
+    "WEB_PLAYER_LOAD_FAILED": "Katalog yüklenemedi",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Başlık bulunamadı",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Başlık ayrıntıları yüklenemedi",
+    "WEB_PLAYER_NO_EPISODES": "Kullanılabilir bölüm yok",
+    "WEB_PLAYER_SEASON_NUMBER": "Sezon {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}",
+    "WEB_PLAYER_HOME": "Ana sayfa",
+    "WEB_PLAYER_HOME_CONTINUE": "İzlemeye devam et",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favoriler",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "En yeni filmler",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "En yeni diziler",
+    "WEB_PLAYER_HOME_EMPTY": "Henüz burada bir şey yok. İzlediğiniz veya kaydettiğiniz içerikler burada görünecek.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "Aramanızla eşleşen kanal, film veya dizi yok.",
+    "WEB_PLAYER_HOME_CHANNELS": "Kanallar",
+    "WEB_PLAYER_ADD_FAVOURITE": "Favorilere ekle",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Favorilerden çıkar"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3597,7 +3620,9 @@
       "UNSUPPORTED_VIDEO": "Tarayıcın bu içeriğin video biçimini oynatamıyor.",
       "UNSUPPORTED_AUDIO": "Tarayıcın bu içeriğin ses biçimini oynatamıyor.",
       "SERVER": "Sunucu yanıt vermedi. Tekrar dene.",
-      "PLAYBACK": "Oynatma durdu. Kaynak çevrimdışı olabilir."
+      "PLAYBACK": "Oynatma durdu. Kaynak çevrimdışı olabilir.",
+      "TOO_MANY_FAVOURITES": "En fazla 1000 favori kaydedebilirsin.",
+      "FAVOURITE_UPDATE_FAILED": "Favoriler güncellenemedi. Tekrar dene."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
     "COPIED_TO_CLIPBOARD": "Copied to clipboard.",
@@ -3694,7 +3719,6 @@
       "SELECT_AN_EPG_HINT": "Choose an EPG source above to preview its programme guide.",
       "NO_GROUPS_WITH_EPG": "No playlist group has channels with EPG data.",
       "UPDATE_TARGET_FOR_GROUPS": "Update the target once to use the group view.",
-      "GROUP_TRUNCATED": "This group has more channels than can be shown; only the first 1000 are listed.",
       "NO_SEARCH_MATCHES": "No channel matches the search."
     },
     "RECORDING": {

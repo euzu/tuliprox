@@ -1,6 +1,8 @@
 use super::playlist_mem_cache::PlaylistStorageState;
 use crate::{
-    bplustree::{BPlusTree, BPlusTreeMetadata, BPlusTreeQuery},
+    bplustree::{
+        get_file_path_for_db_index, BPlusTree, BPlusTreeMetadata, BPlusTreeQuery, BPlusTreeUpdate, IndexSnapshot,
+    },
     error_macros::{await_playlist_write, cant_read_result, cant_write_result},
     m3u_playlist_iterator::M3uPlaylistM3uTextIterator,
     playlist_backend::{ensure_storage_path, iter_raw_playlist, M3u, PlaylistBackend},
@@ -784,6 +786,43 @@ pub async fn m3u_get_item_for_stream_id(
         .await
         .map_err(|err| string_to_io_error(format!("Query task failed for {stream_id}: {err}")))?
     }
+}
+
+/// Replaces the stored properties of one item, on disk and in the memory cache.
+/// The rest of the item is read again under the lock, so an update that ran meanwhile stays.
+pub async fn m3u_update_item_properties(
+    app_config: &AppConfig,
+    playlists: &PlaylistStorageState,
+    target: &ConfigTarget,
+    virtual_id: u32,
+    properties: StreamProperties,
+) -> Result<(), TuliproxError> {
+    let target_path = get_target_storage_path(&app_config.config.load(), target.name.as_str())
+        .ok_or_else(|| TuliproxError::RepositoryM3u(format!("Could not find path for target {}", target.name)))?;
+    let m3u_path = m3u_get_file_path_for_db(&target_path);
+    let file_lock = app_config.file_locks.write_lock(&m3u_path).await;
+    let database = m3u_path.clone();
+    let updated = task::spawn_blocking(move || -> Result<Option<M3uPlaylistItem>, Error> {
+        let _guard = file_lock;
+        let mut tree = BPlusTreeUpdate::<u32, M3uPlaylistItem>::try_new_with_backoff(&database)?;
+        let Some(mut item) = tree.query(&virtual_id).map_err(Error::other)? else { return Ok(None) };
+        item.additional_properties = Some(properties);
+        let index_path = get_file_path_for_db_index(&database);
+        let snapshot = IndexSnapshot::<u32, u32>::read(&index_path).ok().flatten();
+        let encoded = BPlusTreeUpdate::<u32, M3uPlaylistItem>::prepare_upsert_batch(&[(&virtual_id, &item)])?;
+        tree.upsert_batch_encoded(encoded)?;
+        if let Some(snapshot) = snapshot {
+            snapshot.write_merged(&index_path, &[])?;
+        }
+        Ok(Some(item))
+    })
+    .await
+    .map_err(|err| TuliproxError::RepositoryM3u(format!("Failed to join M3U database writer: {err}")))?
+    .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path, err))?;
+    if let Some(item) = updated.filter(|_| target.use_memory_cache) {
+        playlists.update_m3u_item(target, item).await;
+    }
+    Ok(())
 }
 
 /// Keep items belonging to `cluster`; keep everything when `None`.

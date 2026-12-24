@@ -3,8 +3,11 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Rows per grid response; the client shows a hint when a group has more channels.
+/// Most rows per grid response. A group with more channels is paged by `offset`/`limit`.
 pub const MAX_EPG_GRID_ROWS: usize = 1000;
+
+/// Rows of one grid request: `limit` clamped to `1..=MAX_EPG_GRID_ROWS`, default the maximum.
+pub fn epg_grid_limit(limit: Option<usize>) -> usize { limit.unwrap_or(MAX_EPG_GRID_ROWS).clamp(1, MAX_EPG_GRID_ROWS) }
 
 /// Channel name filter of the EPG grid search. `Text` matches case-insensitively.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,7 +34,13 @@ pub struct EpgGroupInfo {
 pub struct EpgGridRequest {
     pub target_id: u16,
     pub group: String,
-    /// Only matching channels; applied before `MAX_EPG_GRID_ROWS`.
+    /// Matching channels to skip before the page content, in playlist order.
+    #[serde(default)]
+    pub offset: usize,
+    /// Page size, clamped to `1..=MAX_EPG_GRID_ROWS`; absent means the maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Only matching channels; applied before `offset` and `limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<EpgChannelFilter>,
 }

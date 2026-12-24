@@ -205,6 +205,11 @@ $epg-border-size: 4px;
     contain: layout style size;
   }
 
+  &__channel-active {
+    background-color: var(--epg-program-active-background-color);
+    color: var(--epg-program-active-color);
+  }
+
   &__channel-icon {
     img {
       width: 2.5rem;

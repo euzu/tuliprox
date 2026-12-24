@@ -1,0 +1,631 @@
+use crate::services::SaveProgressOutcome;
+use gloo_timers::future::TimeoutFuture;
+use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
+
+pub const RESUME_MIN_SECS: u32 = 30;
+pub const WATCHED_PERCENT: u64 = 95;
+pub const SAVE_INTERVAL_MS: u32 = 15_000;
+pub const SAVE_MIN_DELTA_SECS: u32 = 5;
+pub const PROGRESS_LIST_LIMIT: usize = 200;
+const SAVE_WAIT_STEP_MS: u32 = 50;
+const SAVE_WAIT_STEPS: usize = 40;
+
+/// Page-visit gate stopping progress requests after the first `403 Forbidden`.
+#[derive(Debug, Clone, Default)]
+pub struct WebProgressGate {
+    forbidden: Rc<Cell<bool>>,
+    saves: Rc<Cell<usize>>,
+}
+
+impl PartialEq for WebProgressGate {
+    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.forbidden, &other.forbidden) }
+}
+
+impl WebProgressGate {
+    pub fn is_forbidden(&self) -> bool { self.forbidden.get() }
+
+    pub fn mark_forbidden(&self) { self.forbidden.set(true); }
+
+    pub fn save_started(&self) { self.saves.set(self.saves.get() + 1); }
+
+    pub fn save_ended(&self) { self.saves.set(self.saves.get().saturating_sub(1)); }
+
+    /// Lets the position of the title just left reach the server before it is read again.
+    pub async fn saves_done(&self) {
+        for _ in 0..SAVE_WAIT_STEPS {
+            if self.saves.get() == 0 {
+                return;
+            }
+            TimeoutFuture::new(SAVE_WAIT_STEP_MS).await;
+        }
+    }
+}
+
+/// Progress coordinates carried by `PlayRequest` for resumable titles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayProgressTarget {
+    pub kind: WatchProgressKind,
+    pub item_id: u32,
+    pub series_id: Option<u32>,
+    /// Known start position (`Some(0)` forces beginning); `None` reads saved progress on start.
+    pub start_secs: Option<u32>,
+}
+
+/// Snapshot read from the `<video>` element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlaybackSample {
+    pub position_secs: u32,
+    pub duration_secs: Option<u32>,
+    pub ended: bool,
+}
+
+/// Queued or in-flight `PUT /api/v1/me/progress/{kind}/{item_id}` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveJob {
+    pub generation: u64,
+    pub kind: WatchProgressKind,
+    pub item_id: u32,
+    pub dto: WatchProgressUpdateDto,
+}
+
+/// Payload sent with `keepalive: true` when the browser page is closing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaveSavePayload {
+    pub kind: WatchProgressKind,
+    pub item_id: u32,
+    pub dto: WatchProgressUpdateDto,
+}
+
+/// Formats playback seconds as `H:MM:SS` (for example `0:42:10`).
+pub fn format_playback_time(seconds: u32) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    format!("{hours}:{minutes:02}:{secs:02}")
+}
+
+/// Whether `position_secs` counts as watched (`ended` or at least 95% of known positive length).
+pub fn is_watched_position(position_secs: u32, duration_secs: Option<u32>, ended: bool) -> bool {
+    if ended {
+        return true;
+    }
+    match duration_secs {
+        Some(duration) if duration > 0 => {
+            u64::from(position_secs).saturating_mul(100) >= u64::from(duration).saturating_mul(WATCHED_PERCENT)
+        }
+        _ => false,
+    }
+}
+
+/// Computes the resume position in seconds, returning `0` when the title should start from the beginning.
+pub fn resume_position_secs(position_secs: u32, duration_secs: Option<u32>, watched: bool) -> u32 {
+    if watched || position_secs < RESUME_MIN_SECS {
+        return 0;
+    }
+    if is_watched_position(position_secs, duration_secs, false) {
+        return 0;
+    }
+    position_secs
+}
+
+/// Watched share in percent clamped to `100`, or `None` when length is missing or zero.
+pub fn progress_percent_clamped(position_secs: u32, duration_secs: Option<u32>) -> Option<u32> {
+    let duration = duration_secs.filter(|&d| d > 0)?;
+    let percent = u64::from(position_secs).saturating_mul(100) / u64::from(duration);
+    Some(u32::try_from(percent.min(100)).unwrap_or(100))
+}
+
+/// Progress bar width percentage for an episode card in the series detail view.
+pub fn episode_progress_percent(progress: &WatchProgressDto) -> Option<u32> {
+    if progress.watched {
+        return Some(100);
+    }
+    if progress.position_secs == 0 {
+        return None;
+    }
+    progress_percent_clamped(progress.position_secs, progress.duration_secs)
+}
+
+pub fn position_changed_enough(previous_secs: Option<u32>, current_secs: u32) -> bool {
+    current_secs.abs_diff(previous_secs.unwrap_or(0)) >= SAVE_MIN_DELTA_SECS
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTitle {
+    kind: WatchProgressKind,
+    item_id: u32,
+    series_id: Option<u32>,
+    last_saved_pos: Option<u32>,
+    last_saved_watched: bool,
+    latest_sample: Option<PlaybackSample>,
+    saved_entry: Option<(u32, Option<u32>, bool)>,
+    video_duration_secs: Option<u32>,
+    resume_applied: bool,
+}
+
+impl ActiveTitle {
+    fn from_target(target: PlayProgressTarget) -> Self {
+        let (last_saved_pos, saved_entry, resume_applied) = match target.start_secs {
+            Some(0) => (Some(0), None, true),
+            Some(pos) => (Some(pos), Some((pos, None, false)), false),
+            None => (None, None, false),
+        };
+        Self {
+            kind: target.kind,
+            item_id: target.item_id,
+            series_id: (target.kind == WatchProgressKind::Episode).then_some(target.series_id).flatten(),
+            last_saved_pos,
+            last_saved_watched: false,
+            latest_sample: None,
+            saved_entry,
+            video_duration_secs: None,
+            resume_applied,
+        }
+    }
+
+    fn resolve_resume_if_ready(&mut self) -> Option<u32> {
+        if self.resume_applied {
+            return None;
+        }
+        let duration = self.video_duration_secs?;
+        let (saved_pos, saved_dur, watched) = self.saved_entry?;
+        self.resume_applied = true;
+        let effective_dur = Some(duration).or(saved_dur);
+        let target = resume_position_secs(saved_pos, effective_dur, watched);
+        self.last_saved_pos = Some(target);
+        (target > 0).then_some(target)
+    }
+
+    fn build_save_job(&self, generation: u64, sample: PlaybackSample) -> Option<SaveJob> {
+        // Until the title went on at its saved position, the picture stands at the start.
+        if self.item_id == 0 || !self.resume_applied {
+            return None;
+        }
+        let watched = is_watched_position(sample.position_secs, sample.duration_secs, sample.ended);
+        let moved_enough = position_changed_enough(self.last_saved_pos, sample.position_secs);
+        let newly_watched = watched && !self.last_saved_watched && (sample.ended || sample.position_secs > 0);
+        if !moved_enough && !newly_watched {
+            return None;
+        }
+        let duration_secs = sample.duration_secs.filter(|&d| d > 0);
+        Some(SaveJob {
+            generation,
+            kind: self.kind,
+            item_id: self.item_id,
+            dto: WatchProgressUpdateDto {
+                position_secs: sample.position_secs,
+                duration_secs,
+                watched: Some(watched),
+                series_id: self.series_id,
+            },
+        })
+    }
+}
+
+/// Pure state machine coordinating resume lookup and serialized progress saves across title switches.
+#[derive(Debug, Default)]
+pub struct ProgressSaveState {
+    generation: u64,
+    active: Option<ActiveTitle>,
+    in_flight: Option<SaveJob>,
+    pending: VecDeque<SaveJob>,
+    forbidden: bool,
+}
+
+impl ProgressSaveState {
+    pub fn set_forbidden(&mut self, forbidden: bool) {
+        if forbidden {
+            self.forbidden = true;
+            self.pending.clear();
+            if let Some(active) = &mut self.active {
+                active.resume_applied = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn is_forbidden(&self) -> bool { self.forbidden }
+
+    pub const fn current_generation(&self) -> u64 { self.generation }
+
+    /// Switches to `target` (or stops when `None`). Returns `true` when `GET /me/progress` should be fetched.
+    pub fn begin_title(&mut self, target: Option<PlayProgressTarget>) -> bool {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.active = target.filter(|t| t.item_id > 0).map(ActiveTitle::from_target);
+        !self.forbidden
+            && self.active.as_ref().is_some_and(|active| active.saved_entry.is_none() && !active.resume_applied)
+    }
+
+    /// Applies the loaded progress record if `generation` is still current.
+    pub fn on_progress_loaded(
+        &mut self,
+        generation: u64,
+        result: Result<Option<WatchProgressDto>, bool>,
+    ) -> Option<u32> {
+        if generation != self.generation {
+            return None;
+        }
+        match result {
+            Err(true) => {
+                self.set_forbidden(true);
+                None
+            }
+            // The stored position is unknown, so nothing may be saved over it.
+            Err(false) => None,
+            Ok(None) => {
+                if let Some(active) = &mut self.active {
+                    active.resume_applied = true;
+                    active.last_saved_pos = Some(0);
+                }
+                None
+            }
+            Ok(Some(dto)) => {
+                let active = self.active.as_mut()?;
+                active.saved_entry = Some((dto.position_secs, dto.duration_secs, dto.watched));
+                active.last_saved_watched = dto.watched;
+                active.resolve_resume_if_ready()
+            }
+        }
+    }
+
+    /// Records the known `<video>` duration and returns a seek target when initial resume should happen now.
+    pub fn on_video_duration(&mut self, duration_secs: Option<u32>) -> Option<u32> {
+        let duration = duration_secs.filter(|&d| d > 0)?;
+        let active = self.active.as_mut()?;
+        active.video_duration_secs = Some(duration);
+        active.resolve_resume_if_ready()
+    }
+
+    /// Records a playback sample (15s tick, pause, seek, end, or title leave) and returns a job to start if idle.
+    pub fn record_sample(&mut self, sample: PlaybackSample) -> Option<SaveJob> {
+        if self.forbidden {
+            return None;
+        }
+        let generation = self.generation;
+        let active = self.active.as_mut()?;
+        active.latest_sample = Some(sample);
+        let job = active.build_save_job(generation, sample)?;
+        self.enqueue_job(job)
+    }
+
+    /// Flushes the active title (using `sample` or the latest known sample) when leaving or switching titles.
+    pub fn flush_active(&mut self, sample: Option<PlaybackSample>) -> Option<SaveJob> {
+        if self.forbidden {
+            return None;
+        }
+        let generation = self.generation;
+        let active = self.active.as_mut()?;
+        let effective = sample.or(active.latest_sample)?;
+        active.latest_sample = Some(effective);
+        let job = active.build_save_job(generation, effective)?;
+        self.enqueue_job(job)
+    }
+
+    /// Builds a `keepalive` payload when the browser page closes and marks the active title as flushed.
+    pub fn prepare_leave_keepalive(&mut self, sample: Option<PlaybackSample>) -> Option<LeaveSavePayload> {
+        if self.forbidden {
+            return None;
+        }
+        let (kind, item_id) = {
+            let active = self.active.as_ref()?;
+            (active.kind, active.item_id)
+        };
+        let queued = self.take_pending_for(kind, item_id);
+        let generation = self.generation;
+        let active = self.active.as_mut()?;
+        let sample_job =
+            sample.or(active.latest_sample).and_then(|effective| active.build_save_job(generation, effective));
+        let chosen = sample_job.or(queued)?;
+        active.last_saved_pos = Some(chosen.dto.position_secs);
+        active.last_saved_watched = chosen.dto.watched.unwrap_or(false);
+        active.latest_sample = None;
+        Some(LeaveSavePayload { kind: chosen.kind, item_id: chosen.item_id, dto: chosen.dto })
+    }
+
+    /// Completes the current in-flight save and returns the next queued job to start, if any.
+    pub fn finish_save(&mut self, completed: &SaveJob, outcome: SaveProgressOutcome) -> Option<SaveJob> {
+        self.in_flight = None;
+        match outcome {
+            SaveProgressOutcome::Forbidden => {
+                self.set_forbidden(true);
+                return None;
+            }
+            SaveProgressOutcome::Saved => {
+                if completed.generation == self.generation {
+                    if let Some(active) = &mut self.active {
+                        active.last_saved_pos = Some(completed.dto.position_secs);
+                        active.last_saved_watched = completed.dto.watched.unwrap_or(false);
+                    }
+                }
+            }
+            SaveProgressOutcome::Failed => {}
+        }
+        while let Some(next) = self.pending.pop_front() {
+            if self.forbidden {
+                self.pending.clear();
+                return None;
+            }
+            if next.generation == self.generation {
+                if let Some(active) = &self.active {
+                    let fake_sample = PlaybackSample {
+                        position_secs: next.dto.position_secs,
+                        duration_secs: next.dto.duration_secs,
+                        ended: next.dto.watched == Some(true),
+                    };
+                    if active.build_save_job(self.generation, fake_sample).is_none() {
+                        continue;
+                    }
+                }
+            }
+            self.in_flight = Some(next.clone());
+            return Some(next);
+        }
+        None
+    }
+
+    fn enqueue_job(&mut self, job: SaveJob) -> Option<SaveJob> {
+        if self.in_flight.is_none() {
+            self.in_flight = Some(job.clone());
+            return Some(job);
+        }
+        if let Some(existing) =
+            self.pending.iter_mut().find(|item| item.kind == job.kind && item.item_id == job.item_id)
+        {
+            *existing = job;
+        } else {
+            self.pending.push_back(job);
+        }
+        None
+    }
+
+    fn take_pending_for(&mut self, kind: WatchProgressKind, item_id: u32) -> Option<SaveJob> {
+        let idx = self.pending.iter().position(|item| item.kind == kind && item.item_id == item_id)?;
+        self.pending.remove(idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn movie_target(item_id: u32, start_secs: Option<u32>) -> PlayProgressTarget {
+        PlayProgressTarget { kind: WatchProgressKind::Movie, item_id, series_id: None, start_secs }
+    }
+
+    fn episode_target(item_id: u32, series_id: u32, start_secs: Option<u32>) -> PlayProgressTarget {
+        PlayProgressTarget { kind: WatchProgressKind::Episode, item_id, series_id: Some(series_id), start_secs }
+    }
+
+    fn sample(position_secs: u32, duration_secs: Option<u32>, ended: bool) -> PlaybackSample {
+        PlaybackSample { position_secs, duration_secs, ended }
+    }
+
+    #[test]
+    fn format_playback_time_formats_h_mm_ss() {
+        assert_eq!(format_playback_time(0), "0:00:00");
+        assert_eq!(format_playback_time(30), "0:00:30");
+        assert_eq!(format_playback_time(2530), "0:42:10");
+        assert_eq!(format_playback_time(3661), "1:01:01");
+        assert_eq!(format_playback_time(36_000), "10:00:00");
+    }
+
+    #[test]
+    fn resume_and_watched_respect_30s_5pct_95pct_and_unknown_length_borders() {
+        // 30s border.
+        assert_eq!(resume_position_secs(29, Some(1000), false), 0);
+        assert_eq!(resume_position_secs(30, Some(1000), false), 30);
+
+        // Last 5% / 95% border on 1000s duration.
+        assert_eq!(resume_position_secs(949, Some(1000), false), 949);
+        assert_eq!(resume_position_secs(950, Some(1000), false), 0);
+        assert!(!is_watched_position(949, Some(1000), false));
+        assert!(is_watched_position(950, Some(1000), false));
+
+        // Watched flag forces start from beginning.
+        assert_eq!(resume_position_secs(300, Some(1000), true), 0);
+
+        // Unknown length: cannot compute 5%/95%, only <30s, watched, or ended apply.
+        assert_eq!(resume_position_secs(29, None, false), 0);
+        assert_eq!(resume_position_secs(30, None, false), 30);
+        assert_eq!(resume_position_secs(500, Some(0), false), 500);
+        assert!(!is_watched_position(500, None, false));
+        assert!(is_watched_position(500, None, true));
+        assert!(is_watched_position(10, Some(0), true));
+    }
+
+    #[test]
+    fn position_change_requires_at_least_five_seconds() {
+        assert!(!position_changed_enough(None, 4));
+        assert!(position_changed_enough(None, 5));
+        assert!(!position_changed_enough(Some(100), 104));
+        assert!(position_changed_enough(Some(100), 105));
+        assert!(!position_changed_enough(Some(100), 96));
+        assert!(position_changed_enough(Some(100), 95));
+    }
+
+    #[test]
+    fn one_save_at_a_time_and_newest_position_wins() {
+        let mut state = ProgressSaveState::default();
+        assert!(!state.begin_title(Some(movie_target(10, Some(0)))));
+
+        // < 5s ignored.
+        assert_eq!(state.record_sample(sample(4, Some(1000), false)), None);
+
+        // First >= 5s starts immediately.
+        let job1 = state.record_sample(sample(15, Some(1000), false)).expect("first save");
+        assert_eq!(job1.dto.position_secs, 15);
+        assert_eq!(job1.dto.watched, Some(false));
+
+        // Subsequent updates while in flight replace each other with newest.
+        assert_eq!(state.record_sample(sample(30, Some(1000), false)), None);
+        assert_eq!(state.record_sample(sample(120, Some(1000), false)), None);
+
+        let job2 = state.finish_save(&job1, SaveProgressOutcome::Saved).expect("newest queued save");
+        assert_eq!(job2.dto.position_secs, 120);
+        assert_eq!(state.finish_save(&job2, SaveProgressOutcome::Saved), None);
+
+        // Subsequent < 5s delta after 120 is skipped.
+        assert_eq!(state.record_sample(sample(124, Some(1000), false)), None);
+        // Reaching 95% marks watched even within 5s of 120? 950 >= 120+5 anyway; test ended right after.
+        let job3 = state.record_sample(sample(950, Some(1000), false)).expect("95% watched");
+        assert_eq!(job3.dto.watched, Some(true));
+        assert_eq!(state.finish_save(&job3, SaveProgressOutcome::Saved), None);
+    }
+
+    #[test]
+    fn failed_save_is_silent_and_retries_on_next_trigger_while_403_stops_all() {
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(episode_target(201, 200, Some(0))));
+
+        let job1 = state.record_sample(sample(15, Some(600), false)).expect("first save");
+        // Transient failure leaves last_saved_pos untouched so next sample retries.
+        assert_eq!(state.finish_save(&job1, SaveProgressOutcome::Failed), None);
+
+        let retry = state.record_sample(sample(15, Some(600), false)).expect("retries after failure");
+        assert_eq!(retry.dto.series_id, Some(200));
+        assert_eq!(state.finish_save(&retry, SaveProgressOutcome::Forbidden), None);
+        assert!(state.is_forbidden());
+
+        // Nothing more sent after 403.
+        assert_eq!(state.record_sample(sample(60, Some(600), false)), None);
+        assert!(!state.begin_title(Some(movie_target(11, None))));
+        assert_eq!(state.prepare_leave_keepalive(Some(sample(90, Some(600), false))), None);
+    }
+
+    #[test]
+    fn title_change_with_pending_save_isolates_new_title_and_flushes_old_title() {
+        let mut state = ProgressSaveState::default();
+        assert!(!state.begin_title(Some(movie_target(10, Some(0)))));
+        let gen1 = state.current_generation();
+
+        // Title 10 starts in-flight save at 30s and queues newer position at 90s.
+        let in_flight = state.record_sample(sample(30, Some(1000), false)).expect("title 10 save");
+        assert_eq!(state.record_sample(sample(90, Some(1000), false)), None);
+
+        // Flush on leaving title 10 updates its queued newest position to 105s.
+        assert_eq!(state.flush_active(Some(sample(105, Some(1000), false))), None);
+
+        // Switch to title 20 (which needs a GET lookup).
+        assert!(state.begin_title(Some(movie_target(20, None))));
+        let gen2 = state.current_generation();
+        assert_ne!(gen1, gen2);
+
+        // Late GET response for title 10 is dropped.
+        let late_dto = WatchProgressDto {
+            kind: WatchProgressKind::Movie,
+            item_id: 10,
+            position_secs: 400,
+            duration_secs: Some(1000),
+            watched: false,
+            series_id: None,
+            updated_at: 1,
+        };
+        assert_eq!(state.on_progress_loaded(gen1, Ok(Some(late_dto))), None);
+
+        // Title 10's in-flight finishes -> starts title 10's queued 105s save, and does NOT set title 20's position.
+        let flushed = state.finish_save(&in_flight, SaveProgressOutcome::Saved).expect("title 10 flushed save");
+        assert_eq!(flushed.item_id, 10);
+        assert_eq!(flushed.dto.position_secs, 105);
+
+        // Title 20 starts at 0 and pauses at 6s (would have been skipped if title 10's 30s leaked into title 20).
+        assert_eq!(state.on_progress_loaded(gen2, Ok(None)), None);
+        assert_eq!(state.record_sample(sample(6, Some(1000), false)), None); // queued behind title 10's flushed save
+        let title20_save = state.finish_save(&flushed, SaveProgressOutcome::Saved).expect("title 20 save");
+        assert_eq!(title20_save.item_id, 20);
+        assert_eq!(title20_save.dto.position_secs, 6);
+    }
+
+    #[test]
+    fn resume_applies_once_regardless_of_metadata_or_lookup_order() {
+        // Case 1: GET arrives before video duration.
+        let mut state = ProgressSaveState::default();
+        assert!(state.begin_title(Some(movie_target(1, None))));
+        let gen = state.current_generation();
+        let dto = WatchProgressDto {
+            kind: WatchProgressKind::Movie,
+            item_id: 1,
+            position_secs: 2530,
+            duration_secs: Some(5000),
+            watched: false,
+            series_id: None,
+            updated_at: 1,
+        };
+        assert_eq!(state.on_progress_loaded(gen, Ok(Some(dto))), None);
+        assert_eq!(state.on_video_duration(Some(5000)), Some(2530));
+        // Second durationchange does not re-seek.
+        assert_eq!(state.on_video_duration(Some(5000)), None);
+
+        // Case 2: Video duration arrives before GET.
+        assert!(state.begin_title(Some(movie_target(2, None))));
+        let gen2 = state.current_generation();
+        assert_eq!(state.on_video_duration(Some(1000)), None);
+        let dto2 = WatchProgressDto {
+            kind: WatchProgressKind::Movie,
+            item_id: 2,
+            position_secs: 950,
+            duration_secs: Some(1000),
+            watched: false,
+            series_id: None,
+            updated_at: 1,
+        };
+        // At 95%, starts from beginning (None = no seek).
+        assert_eq!(state.on_progress_loaded(gen2, Ok(Some(dto2))), None);
+    }
+
+    #[test]
+    fn keepalive_on_leave_flushes_pending_and_prevents_duplicate_save() {
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(episode_target(55, 50, Some(0))));
+        let leave = state.prepare_leave_keepalive(Some(sample(45, Some(1200), false))).expect("keepalive");
+        assert_eq!(leave.kind, WatchProgressKind::Episode);
+        assert_eq!(leave.item_id, 55);
+        assert_eq!(leave.dto.position_secs, 45);
+        assert_eq!(leave.dto.series_id, Some(50));
+        assert_eq!(leave.dto.watched, Some(false));
+        assert_eq!(state.prepare_leave_keepalive(None), None);
+    }
+
+    #[test]
+    fn episode_progress_percent_reflects_watched_and_known_duration() {
+        let dto = |position_secs, duration_secs, watched| WatchProgressDto {
+            kind: WatchProgressKind::Episode,
+            item_id: 1,
+            position_secs,
+            duration_secs,
+            watched,
+            series_id: Some(10),
+            updated_at: 1,
+        };
+        assert_eq!(episode_progress_percent(&dto(0, Some(100), false)), None);
+        assert_eq!(episode_progress_percent(&dto(50, Some(100), false)), Some(50));
+        assert_eq!(episode_progress_percent(&dto(50, None, false)), None);
+        assert_eq!(episode_progress_percent(&dto(10, None, true)), Some(100));
+    }
+
+    #[test]
+    fn a_title_left_before_it_went_on_keeps_its_saved_position() {
+        let mut state = ProgressSaveState::default();
+        let target =
+            PlayProgressTarget { kind: WatchProgressKind::Movie, item_id: 7, series_id: None, start_secs: Some(600) };
+        state.begin_title(Some(target));
+        let start = PlaybackSample { position_secs: 0, duration_secs: None, ended: false };
+        assert_eq!(state.record_sample(start), None);
+        assert_eq!(state.flush_active(Some(start)), None);
+        assert_eq!(state.on_video_duration(Some(5400)), Some(600));
+        let later = PlaybackSample { position_secs: 620, duration_secs: Some(5400), ended: false };
+        assert_eq!(state.record_sample(later).map(|job| job.dto.position_secs), Some(620));
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_stored_position_is_unknown() {
+        let mut state = ProgressSaveState::default();
+        assert!(state.begin_title(Some(movie_target(10, None))));
+        let generation = state.current_generation();
+        assert_eq!(state.on_video_duration(Some(1000)), None);
+        assert_eq!(state.on_progress_loaded(generation, Err(false)), None);
+        assert_eq!(state.record_sample(sample(5, Some(1000), false)), None);
+        assert_eq!(state.flush_active(Some(sample(20, Some(1000), false))), None);
+        assert!(state.prepare_leave_keepalive(Some(sample(25, Some(1000), false))).is_none());
+    }
+}

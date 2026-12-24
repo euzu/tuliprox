@@ -2307,6 +2307,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Franja horaria semanal",
     "RECORDING_RULE_SERIES_ID": "ID de serie (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Patrón de título (opcional)",
+    "STREAM_ONE_VIEWER": "1 espectador",
     "STREAM_VIEWERS": "{count} espectadores",
     "CATCHUP_DAYS": "{days} días",
     "ADD_RECORDING_RULE": "Añadir regla",
@@ -3576,7 +3577,29 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Mejor calidad",
     "DEDUPLICATE_KEEP_FIRST": "Primero",
     "TV_CHANNEL_SCHEDULE_MODE": "Modo de reproducción",
-    "TV_CHANNEL_SCHEDULE_START": "Hora de inicio"
+    "TV_CHANNEL_SCHEDULE_START": "Hora de inicio",
+    "WEB_PLAYER_MOVIES": "Películas",
+    "WEB_PLAYER_SERIES": "Series",
+    "WEB_PLAYER_PLAY": "Reproducir",
+    "WEB_PLAYER_RESUME_FROM": "Reanudar desde {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Reproducir desde el principio",
+    "WEB_PLAYER_NO_TITLES": "No se encontraron títulos",
+    "WEB_PLAYER_LOAD_FAILED": "No se pudo cargar el catálogo",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Título no encontrado",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "No se pudieron cargar los detalles del título",
+    "WEB_PLAYER_NO_EPISODES": "No hay episodios disponibles",
+    "WEB_PLAYER_SEASON_NUMBER": "Temporada {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Reproducir episodio {episode}: {title}",
+    "WEB_PLAYER_HOME": "Inicio",
+    "WEB_PLAYER_HOME_CONTINUE": "Seguir viendo",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favoritos",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Películas más recientes",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Series más recientes",
+    "WEB_PLAYER_HOME_EMPTY": "Aún no hay nada aquí. Los títulos que veas o guardes aparecerán aquí.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "Ningún canal, película o serie coincide con tu búsqueda.",
+    "WEB_PLAYER_HOME_CHANNELS": "Canales",
+    "WEB_PLAYER_ADD_FAVOURITE": "Añadir a favoritos",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Quitar de favoritos"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3589,7 +3612,9 @@
       "UNSUPPORTED_VIDEO": "Tu navegador no puede reproducir el formato de vídeo de este título.",
       "UNSUPPORTED_AUDIO": "Tu navegador no puede reproducir el formato de audio de este título.",
       "SERVER": "El servidor no respondió. Inténtalo de nuevo.",
-      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea."
+      "PLAYBACK": "La reproducción se detuvo. Puede que la fuente esté fuera de línea.",
+      "TOO_MANY_FAVOURITES": "Puedes guardar como máximo 1000 favoritos.",
+      "FAVOURITE_UPDATE_FAILED": "No se pudieron actualizar los favoritos. Inténtalo de nuevo."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
     "COPIED_TO_CLIPBOARD": "Copiado al portapapeles.",
@@ -3686,7 +3711,6 @@
       "SELECT_AN_EPG_HINT": "Elija una fuente EPG arriba para previsualizar su guía de programación.",
       "NO_GROUPS_WITH_EPG": "Ningún grupo de la lista de reproducción tiene canales con datos EPG.",
       "UPDATE_TARGET_FOR_GROUPS": "Actualice el destino una vez para usar la vista por grupos.",
-      "GROUP_TRUNCATED": "Este grupo tiene más canales de los que se pueden mostrar; solo se listan los primeros 1000.",
       "NO_SEARCH_MATCHES": "Ningún canal coincide con la búsqueda."
     },
     "RECORDING": {

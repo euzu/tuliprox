@@ -2729,6 +2729,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "موعد أسبوعي",
     "RECORDING_RULE_SERIES_ID": "معرّف المسلسل (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "نمط العنوان (اختياري)",
+    "STREAM_ONE_VIEWER": "مشاهد واحد",
     "STREAM_VIEWERS": "المشاهدون: {count}",
     "CATCHUP_DAYS": "الأيام: {days}",
     "ADD_RECORDING_RULE": "إضافة قاعدة",
@@ -3576,7 +3577,29 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "أفضل جودة",
     "DEDUPLICATE_KEEP_FIRST": "الأول",
     "TV_CHANNEL_SCHEDULE_MODE": "وضع التشغيل",
-    "TV_CHANNEL_SCHEDULE_START": "وقت البدء"
+    "TV_CHANNEL_SCHEDULE_START": "وقت البدء",
+    "WEB_PLAYER_MOVIES": "أفلام",
+    "WEB_PLAYER_SERIES": "مسلسلات",
+    "WEB_PLAYER_PLAY": "تشغيل",
+    "WEB_PLAYER_RESUME_FROM": "استئناف من {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "التشغيل من البداية",
+    "WEB_PLAYER_NO_TITLES": "لم يتم العثور على عناوين",
+    "WEB_PLAYER_LOAD_FAILED": "فشل تحميل الكتالوج",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "العنوان غير موجود",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "فشل تحميل تفاصيل العنوان",
+    "WEB_PLAYER_NO_EPISODES": "لا توجد حلقات متاحة",
+    "WEB_PLAYER_SEASON_NUMBER": "الموسم {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}",
+    "WEB_PLAYER_HOME": "الرئيسية",
+    "WEB_PLAYER_HOME_CONTINUE": "متابعة المشاهدة",
+    "WEB_PLAYER_HOME_FAVOURITES": "المفضلة",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "أحدث الأفلام",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "أحدث المسلسلات",
+    "WEB_PLAYER_HOME_EMPTY": "لا يوجد شيء هنا بعد. ستظهر هنا العناوين التي تشاهدها أو تحفظها.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "لا توجد قنوات أو أفلام أو مسلسلات مطابقة لبحثك.",
+    "WEB_PLAYER_HOME_CHANNELS": "القنوات",
+    "WEB_PLAYER_ADD_FAVOURITE": "إضافة إلى المفضلة",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "إزالة من المفضلة"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3589,7 +3612,9 @@
       "UNSUPPORTED_VIDEO": "لا يمكن لمتصفحك تشغيل تنسيق الفيديو لهذا العنوان.",
       "UNSUPPORTED_AUDIO": "لا يمكن لمتصفحك تشغيل تنسيق الصوت لهذا العنوان.",
       "SERVER": "لم يستجب الخادم. حاول مرة أخرى.",
-      "PLAYBACK": "توقف التشغيل. قد يكون المصدر غير متصل."
+      "PLAYBACK": "توقف التشغيل. قد يكون المصدر غير متصل.",
+      "TOO_MANY_FAVOURITES": "يمكنك حفظ 1000 مفضلة كحد أقصى.",
+      "FAVOURITE_UPDATE_FAILED": "تعذر تحديث المفضلة. حاول مرة أخرى."
     },
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",
     "COPIED_TO_CLIPBOARD": "تم النسخ إلى الحافظة.",
@@ -3686,7 +3711,6 @@
       "SELECT_AN_EPG_HINT": "اختر مصدر EPG أعلاه لمعاينة دليل برنامجه.",
       "NO_GROUPS_WITH_EPG": "لا توجد مجموعة في قائمة التشغيل تحتوي على قنوات ببيانات EPG.",
       "UPDATE_TARGET_FOR_GROUPS": "حدّث الهدف مرة واحدة لاستخدام عرض المجموعات.",
-      "GROUP_TRUNCATED": "تحتوي هذه المجموعة على قنوات أكثر مما يمكن عرضه؛ يتم سرد أول 1000 فقط.",
       "NO_SEARCH_MATCHES": "لا توجد قناة تطابق البحث."
     },
     "RECORDING": {

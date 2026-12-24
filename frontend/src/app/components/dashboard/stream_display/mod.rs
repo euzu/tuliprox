@@ -5,7 +5,8 @@ mod meter;
 use self::{
     helpers::{
         filter_visible_streams, get_adaptive_session_ttl_secs, is_recording_stream, is_stream_metrics_enabled,
-        refresh_adaptive_last_seen, update_timestamps, ADAPTIVE_STREAM_CLEANUP_INTERVAL_MILLIS,
+        refresh_adaptive_last_seen, update_timestamps, viewer_columns, viewer_columns_template,
+        ADAPTIVE_STREAM_CLEANUP_INTERVAL_MILLIS,
     },
     item::{StreamDisplayItem, StreamViewer},
 };
@@ -25,7 +26,7 @@ use shared::{
     defaults::default_kick_secs,
     model::{
         Permission, PlaylistItemType, PlaylistRequest, PlaylistUrlResolveRequest, ProtocolMessage, StreamInfo,
-        StreamInfoConfigDto, UserCommand, VirtualId,
+        StreamInfoConfigDto, StreamInfoFieldsSet, UserCommand, VirtualId,
     },
 };
 use std::{collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
@@ -306,7 +307,7 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         let set_selected_dto = selected_dto.clone();
         let set_anchor_ref = popup_anchor_ref.clone();
         let set_is_open = popup_is_open.clone();
-        Callback::from(move |(dto, event): (Rc<StreamInfo>, MouseEvent)| {
+        use_callback((), move |(dto, event): (Rc<StreamInfo>, MouseEvent), ()| {
             if let Some(streams) = event.target_dyn_into::<web_sys::Element>() {
                 set_selected_dto.set(Some(dto));
                 set_anchor_ref.set(Some(streams));
@@ -423,6 +424,9 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         })
     };
 
+    let hide_flags = props.stream_info_config.as_ref().map_or_else(StreamInfoFieldsSet::new, |cfg| cfg.get_flags());
+    let viewer_template = viewer_columns_template(&viewer_columns(hide_flags, metrics_enabled));
+
     html! {
         <div class="tp__stream-display">
             <div class="tp__stream-display__header">
@@ -436,7 +440,7 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                     } else {
                         html! {
                             <>
-                                <div class="tp__stream-display__list">
+                                <div class="tp__stream-display__list" style={format!("--tp-viewer-columns:{viewer_template};")}>
                                     { for group_shared_streams(streams).into_iter().filter_map(|group| {
                                         let key = stream_group_key(&group);
                                         let comment = |stream: &StreamInfo| {
@@ -448,20 +452,14 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                             .find(|stream| !is_recording_stream(stream))
                                             .or_else(|| group.first())
                                             .map(Rc::clone)?;
-                                        let user_comment = comment(&stream);
-                                        let viewers = if group.len() > 1 {
-                                            group
-                                                .into_iter()
-                                                .map(|stream| StreamViewer { user_comment: comment(&stream), stream })
-                                                .collect()
-                                        } else {
-                                            Vec::new()
-                                        };
+                                        let viewers: Vec<StreamViewer> = group
+                                            .into_iter()
+                                            .map(|stream| StreamViewer { user_comment: comment(&stream), stream })
+                                            .collect();
                                         Some(html! {
                                             <StreamDisplayItem
                                                 key={key}
                                                 stream={stream}
-                                                user_comment={user_comment}
                                                 metrics_enabled={metrics_enabled}
                                                 stream_info={props.stream_info_config.clone()}
                                                 on_popup_click={handle_popup_onclick.clone()}

@@ -2318,6 +2318,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Créneau hebdomadaire",
     "RECORDING_RULE_SERIES_ID": "ID de série (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Motif de titre (optionnel)",
+    "STREAM_ONE_VIEWER": "1 spectateur",
     "STREAM_VIEWERS": "{count} spectateurs",
     "CATCHUP_DAYS": "{days} jours",
     "ADD_RECORDING_RULE": "Ajouter une règle",
@@ -3584,7 +3585,29 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Meilleure qualité",
     "DEDUPLICATE_KEEP_FIRST": "Premier",
     "TV_CHANNEL_SCHEDULE_MODE": "Mode de lecture",
-    "TV_CHANNEL_SCHEDULE_START": "Heure de début"
+    "TV_CHANNEL_SCHEDULE_START": "Heure de début",
+    "WEB_PLAYER_MOVIES": "Films",
+    "WEB_PLAYER_SERIES": "Séries",
+    "WEB_PLAYER_PLAY": "Lire",
+    "WEB_PLAYER_RESUME_FROM": "Reprendre à {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Lire depuis le début",
+    "WEB_PLAYER_NO_TITLES": "Aucun titre trouvé",
+    "WEB_PLAYER_LOAD_FAILED": "Échec du chargement du catalogue",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Titre introuvable",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Échec du chargement des détails du titre",
+    "WEB_PLAYER_NO_EPISODES": "Aucun épisode disponible",
+    "WEB_PLAYER_SEASON_NUMBER": "Saison {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Lire l'épisode {episode} : {title}",
+    "WEB_PLAYER_HOME": "Accueil",
+    "WEB_PLAYER_HOME_CONTINUE": "Reprendre la lecture",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favoris",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Films récents",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Séries récentes",
+    "WEB_PLAYER_HOME_EMPTY": "Rien ici pour le moment. Les titres que vous regardez ou enregistrez apparaîtront ici.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "Aucune chaîne, aucun film ni aucune série ne correspond à votre recherche.",
+    "WEB_PLAYER_HOME_CHANNELS": "Chaînes",
+    "WEB_PLAYER_ADD_FAVOURITE": "Ajouter aux favoris",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Retirer des favoris"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3597,7 +3620,9 @@
       "UNSUPPORTED_VIDEO": "Votre navigateur ne peut pas lire le format vidéo de ce titre.",
       "UNSUPPORTED_AUDIO": "Votre navigateur ne peut pas lire le format audio de ce titre.",
       "SERVER": "Le serveur n'a pas répondu. Réessayez.",
-      "PLAYBACK": "La lecture s'est arrêtée. La source est peut-être hors ligne."
+      "PLAYBACK": "La lecture s'est arrêtée. La source est peut-être hors ligne.",
+      "TOO_MANY_FAVOURITES": "Vous pouvez enregistrer au maximum 1000 favoris.",
+      "FAVOURITE_UPDATE_FAILED": "Impossible de mettre à jour les favoris. Réessayez."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
     "COPIED_TO_CLIPBOARD": "Copié dans le presse-papiers.",
@@ -3694,7 +3719,6 @@
       "SELECT_AN_EPG_HINT": "Choisissez une source EPG ci-dessus pour prévisualiser son guide des programmes.",
       "NO_GROUPS_WITH_EPG": "Aucun groupe de la playlist ne contient de chaînes avec des données EPG.",
       "UPDATE_TARGET_FOR_GROUPS": "Mettez à jour la cible une fois pour utiliser la vue par groupe.",
-      "GROUP_TRUNCATED": "Ce groupe contient plus de chaînes qu'il n'est possible d'en afficher ; seules les 1000 premières sont listées.",
       "NO_SEARCH_MATCHES": "Aucune chaîne ne correspond à la recherche."
     },
     "RECORDING": {

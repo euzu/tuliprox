@@ -4,7 +4,7 @@ use crate::{
         loading_indicator::BusyIndicator,
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
-        web_player::WebPlayerLive,
+        web_player::{TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerTitles, WebProgressGate},
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
         WebsocketStatus,
     },
@@ -13,10 +13,16 @@ use crate::{
     provider::DialogProvider,
 };
 use std::rc::Rc;
-use yew::{component, html, platform::spawn_local, use_effect_with, use_state, Callback, Html};
+use yew::{
+    component, html, platform::spawn_local, use_callback, use_effect_with, use_memo, use_mut_ref, use_state, Callback,
+    ContextProvider, Html,
+};
 
 const TAB_PLAYLIST: &str = "playlist";
+const TAB_HOME: &str = "home";
 const TAB_LIVE: &str = "live";
+const TAB_MOVIES: &str = "movies";
+const TAB_SERIES: &str = "series";
 const TAB_MUSIC: &str = "music";
 
 fn tab(id: &str, title: String, icon: &str, content: Html) -> TabItem {
@@ -39,15 +45,27 @@ pub fn ApiUserView() -> Html {
     let music_available = use_state(|| false);
     let player_available = use_state(|| false);
     let active_tab = use_state(|| TAB_PLAYLIST.to_string());
+    // The player opens first, unless the user already went somewhere.
+    let tab_chosen = use_mut_ref(|| false);
+    let home_open_movie = use_state(|| None::<u32>);
+    let home_open_series = use_state(|| None::<u32>);
+    let progress_gate = use_memo((), |()| WebProgressGate::default());
 
     {
-        let (music_available, player_available) = (music_available.clone(), player_available.clone());
+        let (music_available, player_available, active_tab) =
+            (music_available.clone(), player_available.clone(), active_tab.setter());
         let music = Rc::clone(&services.music);
+        let tab_chosen = Rc::clone(&tab_chosen);
         use_effect_with((), move |()| {
             spawn_local(async move {
                 if let Ok(Some(capabilities)) = music.get_capabilities().await {
                     music_available.set(capabilities.music);
-                    player_available.set(capabilities.web_player);
+                    if capabilities.web_player {
+                        if !*tab_chosen.borrow() {
+                            active_tab.set(TAB_HOME.to_string());
+                        }
+                        player_available.set(true);
+                    }
                 }
             });
         });
@@ -66,28 +84,78 @@ pub fn ApiUserView() -> Html {
         Callback::from(move |_| services_ctx.auth.logout())
     };
 
-    let mut tabs = vec![tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> })];
+    // A home card opens its title on the movies or series tab through the active tab.
+    let open_movie = {
+        let (set_movie, set_series, set_tab) =
+            (home_open_movie.setter(), home_open_series.setter(), active_tab.setter());
+        use_callback((), move |virtual_id: u32, ()| {
+            set_series.set(None);
+            set_movie.set(Some(virtual_id));
+            set_tab.set(TAB_MOVIES.to_string());
+        })
+    };
+    let open_series = {
+        let (set_movie, set_series, set_tab) =
+            (home_open_movie.setter(), home_open_series.setter(), active_tab.setter());
+        use_callback((), move |virtual_id: u32, ()| {
+            set_movie.set(None);
+            set_series.set(Some(virtual_id));
+            set_tab.set(TAB_SERIES.to_string());
+        })
+    };
+
+    let mut tabs = Vec::new();
     if *player_available {
-        // Hidden tabs stay mounted; leaving this one has to end the stream.
-        let live = if *active_tab == TAB_LIVE {
-            html! { <WebPlayerLive /> }
-        } else {
-            Html::default()
-        };
+        // Hidden tabs stay mounted; leaving one of these has to end the stream.
+        let while_open = |id: &str, page: Html| if *active_tab == id { page } else { Html::default() };
+        let home = while_open(
+            TAB_HOME,
+            html! { <WebPlayerHome on_open_movie={open_movie.clone()} on_open_series={open_series.clone()} /> },
+        );
+        let live = while_open(TAB_LIVE, html! { <WebPlayerLive /> });
+        let movies = while_open(
+            TAB_MOVIES,
+            html! { <WebPlayerTitles kind={TitleKind::Movies} open_virtual_id={*home_open_movie} /> },
+        );
+        let series = while_open(
+            TAB_SERIES,
+            html! { <WebPlayerTitles kind={TitleKind::Series} open_virtual_id={*home_open_series} /> },
+        );
+        tabs.push(tab(TAB_HOME, translate.t("LABEL.WEB_PLAYER_HOME"), "Gallery", home));
         tabs.push(tab(TAB_LIVE, translate.t("LABEL.LIVE_TV"), "Live", live));
+        tabs.push(tab(TAB_MOVIES, translate.t("LABEL.WEB_PLAYER_MOVIES"), "Movie", movies));
+        tabs.push(tab(TAB_SERIES, translate.t("LABEL.SERIES"), "Series", series));
     }
+    tabs.push(tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> }));
     if *music_available {
         tabs.push(tab(TAB_MUSIC, translate.t("LABEL.MUSIC"), "Music", html! { <MusicTab /> }));
     }
 
     let on_tab_change = {
-        let active_tab = active_tab.setter();
-        Callback::from(move |id| active_tab.set(id))
+        let (set_tab, set_movie, set_series) =
+            (active_tab.setter(), home_open_movie.setter(), home_open_series.setter());
+        Callback::from(move |id| {
+            *tab_chosen.borrow_mut() = true;
+            set_movie.set(None);
+            set_series.set(None);
+            set_tab.set(id);
+        })
     };
     let body = if tabs.len() == 1 {
         tabs.swap_remove(0).children
     } else {
-        html! { <TabSet tabs={Rc::new(tabs)} {on_tab_change} /> }
+        html! { <TabSet tabs={Rc::new(tabs)} active_tab={Some((*active_tab).clone())} {on_tab_change} /> }
+    };
+    let body = if *player_available {
+        html! {
+            <ContextProvider<WebProgressGate> context={(*progress_gate).clone()}>
+                <WebFavourites>
+                    { body }
+                </WebFavourites>
+            </ContextProvider<WebProgressGate>>
+        }
+    } else {
+        body
     };
     let body = if *music_available {
         html! {
@@ -135,12 +203,15 @@ pub fn ApiUserView() -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{TAB_LIVE, TAB_MUSIC, TAB_PLAYLIST};
+    use super::{TAB_HOME, TAB_LIVE, TAB_MOVIES, TAB_MUSIC, TAB_PLAYLIST, TAB_SERIES};
 
     #[test]
     fn tab_ids_stay_stable_for_the_tab_switch() {
         assert_eq!(TAB_PLAYLIST, "playlist");
         assert_eq!(TAB_MUSIC, "music");
+        assert_eq!(TAB_HOME, "home");
         assert_eq!(TAB_LIVE, "live");
+        assert_eq!(TAB_MOVIES, "movies");
+        assert_eq!(TAB_SERIES, "series");
     }
 }

@@ -105,3 +105,87 @@ export function stopOnLeave(url, token) {
   fetch(url, { method: 'DELETE', keepalive: true, headers: token ? { Authorization: `Bearer ${token}` } : {} })
     .catch(() => {});
 }
+
+export function seekTo(video, seconds) {
+  if (!video || !Number.isFinite(seconds) || seconds <= 0) return;
+  const duration = video.duration;
+  video.currentTime = Number.isFinite(duration) && duration > 0
+    ? Math.min(seconds, Math.max(0, duration - 1))
+    : seconds;
+}
+
+export function saveProgressOnLeave(url, token, bodyJson) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  fetch(url, { method: 'PUT', keepalive: true, headers, body: bodyJson }).catch(() => {});
+}
+
+// Tracks playback position and lifecycle events for resume/save; detach() removes all listeners.
+export function observeProgress(video, onEvent) {
+  let closed = false;
+  let lastKnownTime = 0;
+  let lastKnownDuration = 0;
+
+  const readState = () => {
+    const ready = video.readyState > 0;
+    const rawTime = ready ? video.currentTime : lastKnownTime;
+    const rawDur = video.duration;
+    const position = Number.isFinite(rawTime) && rawTime >= 0 ? Math.floor(rawTime) : lastKnownTime;
+    let duration = null;
+    if (Number.isFinite(rawDur) && rawDur > 0) {
+      duration = Math.floor(rawDur);
+      lastKnownDuration = duration;
+    } else if (!ready && lastKnownDuration > 0) {
+      duration = lastKnownDuration;
+    }
+    if (ready && Number.isFinite(rawTime) && rawTime >= 0) {
+      lastKnownTime = position;
+    }
+    return {
+      position,
+      duration,
+      playing: !video.paused && !video.ended,
+      ended: Boolean(video.ended),
+    };
+  };
+
+  const emit = kind => {
+    if (closed) return;
+    onEvent(JSON.stringify({ kind, ...readState() }));
+  };
+
+  const onLoadedMetadata = () => emit('metadata');
+  const onDurationChange = () => {
+    if (Number.isFinite(video.duration) && video.duration > 0) emit('metadata');
+  };
+  const onTimeUpdate = () => { readState(); };
+  const onPause = () => {
+    if (!video.ended) emit('pause');
+  };
+  const onSeeked = () => emit('seeked');
+  const onEnded = () => emit('ended');
+
+  video.addEventListener('loadedmetadata', onLoadedMetadata);
+  video.addEventListener('durationchange', onDurationChange);
+  video.addEventListener('timeupdate', onTimeUpdate);
+  video.addEventListener('pause', onPause);
+  video.addEventListener('seeked', onSeeked);
+  video.addEventListener('ended', onEnded);
+
+  if (video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0) {
+    queueMicrotask(() => emit('metadata'));
+  }
+
+  function detach() {
+    if (closed) return;
+    closed = true;
+    video.removeEventListener('loadedmetadata', onLoadedMetadata);
+    video.removeEventListener('durationchange', onDurationChange);
+    video.removeEventListener('timeupdate', onTimeUpdate);
+    video.removeEventListener('pause', onPause);
+    video.removeEventListener('seeked', onSeeked);
+    video.removeEventListener('ended', onEnded);
+  }
+
+  return { detach, snapshot: () => JSON.stringify(readState()) };
+}

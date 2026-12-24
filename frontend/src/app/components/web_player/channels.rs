@@ -1,12 +1,84 @@
-use shared::model::{UserLiveChannelDto, UserLivePageDto};
+use crate::app::components::playlist::{local_offset_secs, EpgGridModel, ModelRef};
+use shared::model::{
+    PlayerFavouritesPageDto, UserLiveChannelDto, UserLiveGroupDto, UserLiveGuideChannelDto, UserLivePageDto,
+};
 use std::rc::Rc;
 use yew::Reducible;
 
+/// Identifies either the user's live favourites list or one named live group.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum LiveGroup {
+    Favourites,
+    Named(Rc<str>),
+}
+
+impl LiveGroup {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Favourites => "__favourites__".to_string(),
+            Self::Named(name) => format!("group:{name}"),
+        }
+    }
+}
+
+pub(super) const fn show_favourites_group(live_favourites_count: usize) -> bool { live_favourites_count > 0 }
+
+pub(super) fn initial_live_group(live_favourites_count: usize, groups: &[UserLiveGroupDto]) -> Option<LiveGroup> {
+    if groups.is_empty() {
+        return None;
+    }
+    if show_favourites_group(live_favourites_count) {
+        Some(LiveGroup::Favourites)
+    } else {
+        groups.first().map(|group| LiveGroup::Named(Rc::from(group.name.as_str())))
+    }
+}
+
+pub(super) fn favourites_page_to_live_page(page: PlayerFavouritesPageDto) -> UserLivePageDto<UserLiveChannelDto> {
+    let items = page
+        .items
+        .into_iter()
+        .map(|item| UserLiveChannelDto {
+            virtual_id: item.virtual_id,
+            name: item.name,
+            channel_no: 0,
+            logo: item.logo,
+            group: item.group,
+            epg_channel_id: None,
+            has_catchup: false,
+        })
+        .collect();
+    UserLivePageDto { items, next_offset: page.next_offset }
+}
+
+/// Unix seconds of the first and last moment the guide shows.
+pub(super) type GuideWindow = (i64, i64);
+
+/// The channels of the open group with their programmes, as the guide grid draws them.
+#[derive(Clone, PartialEq)]
+pub(super) struct Guide {
+    pub model: ModelRef,
+    pub visible: Rc<Vec<usize>>,
+}
+
+impl Guide {
+    fn new((from, to): GuideWindow) -> Self {
+        Self { model: ModelRef(Rc::new(EpgGridModel::for_window(from, to))), visible: Rc::default() }
+    }
+
+    fn with_page(&self, page: &[UserLiveGuideChannelDto]) -> Self {
+        let model = self.model.0.with_page(page, local_offset_secs);
+        Self { visible: Rc::new((0..model.channels.len()).collect()), model: ModelRef(Rc::new(model)) }
+    }
+}
+
 /// The channels of the open group, as far as they are loaded. At most one page is on its way.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct ChannelList {
-    pub group: Option<Rc<str>>,
+    pub group: Option<LiveGroup>,
     pub items: Vec<Rc<UserLiveChannelDto>>,
+    /// Set while the group is open with its programmes.
+    pub guide: Option<Guide>,
     next_offset: Option<usize>,
     /// Offset of the page on its way.
     loading: Option<usize>,
@@ -19,30 +91,65 @@ pub(super) struct ChannelList {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PageRequest {
     pub serial: u32,
-    pub group: Rc<str>,
+    pub group: LiveGroup,
     pub offset: usize,
+    pub window: Option<GuideWindow>,
+}
+
+pub(super) enum Page {
+    Channels(UserLivePageDto<UserLiveChannelDto>),
+    Guide(UserLivePageDto<UserLiveGuideChannelDto>),
 }
 
 pub(super) enum ChannelAction {
-    Open(Rc<str>),
+    /// Opens a group, with programmes when there is a window for them.
+    Open(LiveGroup, Option<GuideWindow>),
     /// The end of the list is in view.
     More,
     /// Asks again after a failure.
     Retry,
-    Loaded(u32, UserLivePageDto<UserLiveChannelDto>),
+    Loaded(u32, Page),
     Failed(u32),
+}
+
+fn channel_of(row: UserLiveGuideChannelDto) -> UserLiveChannelDto {
+    UserLiveChannelDto {
+        virtual_id: row.virtual_id,
+        name: row.name,
+        channel_no: row.channel_no,
+        logo: row.logo,
+        group: row.group,
+        epg_channel_id: row.epg_channel_id,
+        has_catchup: row.has_catchup,
+    }
 }
 
 impl ChannelList {
     pub fn request(&self) -> Option<PageRequest> {
         let (group, offset) = self.group.clone().zip(self.loading)?;
-        Some(PageRequest { serial: self.serial, group, offset })
+        let window = self.guide.as_ref().map(|guide| (guide.model.0.start, guide.model.0.stop));
+        Some(PageRequest { serial: self.serial, group, offset, window })
     }
 
     pub const fn is_loading(&self) -> bool { self.loading.is_some() }
 
     /// Offset of the next page while it can be asked for.
     pub fn more(&self) -> Option<usize> { self.next_offset.filter(|_| self.loading.is_none() && !self.failed) }
+
+    fn add(&mut self, page: Page) {
+        self.loading = None;
+        match page {
+            Page::Channels(page) => {
+                self.items.extend(page.items.into_iter().map(Rc::new));
+                self.next_offset = page.next_offset;
+            }
+            Page::Guide(page) => {
+                self.guide = self.guide.as_ref().map(|guide| guide.with_page(&page.items));
+                self.items.extend(page.items.into_iter().map(channel_of).map(Rc::new));
+                self.next_offset = page.next_offset;
+            }
+        }
+    }
 }
 
 impl Reducible for ChannelList {
@@ -50,12 +157,12 @@ impl Reducible for ChannelList {
 
     fn reduce(self: Rc<Self>, action: Self::Action) -> Rc<Self> {
         match action {
-            ChannelAction::Open(group) => {
-                if self.group.as_ref() == Some(&group) {
+            ChannelAction::Open(group, window) => {
+                if self.group.as_ref() == Some(&group) && self.guide.is_some() == window.is_some() {
                     return self;
                 }
-                let serial = self.serial.wrapping_add(1);
-                Rc::new(Self { group: Some(group), loading: Some(0), serial, ..Self::default() })
+                let (serial, guide) = (self.serial.wrapping_add(1), window.map(Guide::new));
+                Rc::new(Self { group: Some(group), guide, loading: Some(0), serial, ..Self::default() })
             }
             ChannelAction::More => match self.more() {
                 Some(offset) => Rc::new(Self { loading: Some(offset), ..(*self).clone() }),
@@ -67,9 +174,7 @@ impl Reducible for ChannelList {
             }
             ChannelAction::Loaded(serial, page) if serial == self.serial => {
                 let mut list = (*self).clone();
-                list.items.extend(page.items.into_iter().map(Rc::new));
-                list.next_offset = page.next_offset;
-                list.loading = None;
+                list.add(page);
                 Rc::new(list)
             }
             ChannelAction::Failed(serial) if serial == self.serial => {
@@ -83,8 +188,11 @@ impl Reducible for ChannelList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::{PlayerFavouriteItemDto, PlayerFavouriteKind};
 
-    fn page(ids: std::ops::Range<u32>, next_offset: Option<usize>) -> UserLivePageDto<UserLiveChannelDto> {
+    fn named(name: &str) -> LiveGroup { LiveGroup::Named(name.into()) }
+
+    fn page(ids: std::ops::Range<u32>, next_offset: Option<usize>) -> Page {
         let channel = |virtual_id: u32| UserLiveChannelDto {
             virtual_id,
             name: format!("Channel {virtual_id}"),
@@ -94,7 +202,7 @@ mod tests {
             epg_channel_id: None,
             has_catchup: false,
         };
-        UserLivePageDto { items: ids.map(channel).collect(), next_offset }
+        Page::Channels(UserLivePageDto { items: ids.map(channel).collect(), next_offset })
     }
 
     fn after(list: ChannelList, actions: Vec<ChannelAction>) -> ChannelList {
@@ -105,8 +213,8 @@ mod tests {
 
     #[test]
     fn pages_follow_each_other_one_at_a_time() {
-        let list = after(ChannelList::default(), vec![ChannelAction::Open("News".into()), ChannelAction::More]);
-        assert_eq!(list.request(), Some(PageRequest { serial: 1, group: "News".into(), offset: 0 }));
+        let list = after(ChannelList::default(), vec![ChannelAction::Open(named("News"), None), ChannelAction::More]);
+        assert_eq!(list.request(), Some(PageRequest { serial: 1, group: named("News"), offset: 0, window: None }));
 
         let list = after(list, vec![ChannelAction::Loaded(1, page(1..3, Some(2)))]);
         assert_eq!((list.request(), list.more()), (None, Some(2)));
@@ -123,14 +231,14 @@ mod tests {
         let list = after(
             ChannelList::default(),
             vec![
-                ChannelAction::Open("News".into()),
-                ChannelAction::Open("Sport".into()),
+                ChannelAction::Open(named("News"), None),
+                ChannelAction::Open(named("Sport"), None),
                 ChannelAction::Loaded(1, page(1..3, None)),
                 ChannelAction::Failed(1),
             ],
         );
         assert_eq!((ids(&list), list.failed), (vec![], false));
-        assert_eq!(list.request(), Some(PageRequest { serial: 2, group: "Sport".into(), offset: 0 }));
+        assert_eq!(list.request(), Some(PageRequest { serial: 2, group: named("Sport"), offset: 0, window: None }));
     }
 
     #[test]
@@ -138,7 +246,7 @@ mod tests {
         let list = after(
             ChannelList::default(),
             vec![
-                ChannelAction::Open("News".into()),
+                ChannelAction::Open(named("News"), None),
                 ChannelAction::Loaded(1, page(1..3, Some(2))),
                 ChannelAction::More,
                 ChannelAction::Failed(1),
@@ -156,11 +264,93 @@ mod tests {
         let list = after(
             ChannelList::default(),
             vec![
-                ChannelAction::Open("News".into()),
+                ChannelAction::Open(named("News"), None),
                 ChannelAction::Loaded(1, page(1..3, None)),
-                ChannelAction::Open("News".into()),
+                ChannelAction::Open(named("News"), None),
             ],
         );
         assert_eq!((ids(&list), list.request()), (vec![1, 2], None));
+    }
+
+    #[test]
+    fn the_guide_grows_page_by_page_and_opens_the_group_again() {
+        let row = |virtual_id: u32| {
+            UserLiveGuideChannelDto::from_channel(
+                UserLiveChannelDto {
+                    virtual_id,
+                    name: format!("Channel {virtual_id}"),
+                    channel_no: virtual_id,
+                    logo: String::new(),
+                    group: "News".to_string(),
+                    epg_channel_id: None,
+                    has_catchup: false,
+                },
+                Vec::new(),
+            )
+        };
+        let rows = |ids: std::ops::Range<u32>, next_offset| {
+            Page::Guide(UserLivePageDto { items: ids.map(row).collect(), next_offset })
+        };
+        let list = after(
+            ChannelList::default(),
+            vec![
+                ChannelAction::Open(named("News"), None),
+                ChannelAction::Loaded(1, page(1..3, None)),
+                ChannelAction::Open(named("News"), Some((0, 7200))),
+            ],
+        );
+        assert_eq!((ids(&list), list.request().map(|request| request.window)), (vec![], Some(Some((0, 7200)))));
+
+        let list = after(
+            list,
+            vec![
+                ChannelAction::Loaded(2, rows(1..3, Some(2))),
+                ChannelAction::More,
+                ChannelAction::Loaded(2, rows(3..4, None)),
+            ],
+        );
+        let guide = list.guide.as_ref().expect("guide");
+        assert_eq!((ids(&list), guide.model.0.channels.len(), guide.visible.len()), (vec![1, 2, 3], 3, 3));
+    }
+
+    #[test]
+    fn favourites_group_entry_stays_distinct_from_named_group_and_pages_like_a_group() {
+        let named_favourites = LiveGroup::Named("Favourites".into());
+        assert_ne!(LiveGroup::Favourites.key(), named_favourites.key());
+
+        let list = after(ChannelList::default(), vec![ChannelAction::Open(LiveGroup::Favourites, None)]);
+        assert_eq!(
+            list.request(),
+            Some(PageRequest { serial: 1, group: LiveGroup::Favourites, offset: 0, window: None })
+        );
+
+        let shelf_page = PlayerFavouritesPageDto {
+            items: vec![PlayerFavouriteItemDto {
+                kind: PlayerFavouriteKind::Live,
+                virtual_id: 42,
+                name: "Channel 42".to_string(),
+                logo: "/logo.png".to_string(),
+                group: "News".to_string(),
+                added_at: 100,
+            }],
+            next_offset: Some(1),
+        };
+        let list =
+            after(list, vec![ChannelAction::Loaded(1, Page::Channels(favourites_page_to_live_page(shelf_page)))]);
+        assert_eq!(ids(&list), vec![42]);
+        assert_eq!(list.more(), Some(1));
+
+        let list = after(list, vec![ChannelAction::Open(named_favourites.clone(), None)]);
+        assert_eq!(list.request(), Some(PageRequest { serial: 2, group: named_favourites, offset: 0, window: None }));
+    }
+
+    #[test]
+    fn favourites_group_entry_visibility_and_initial_selection_follow_count() {
+        let groups = vec![UserLiveGroupDto { name: "News".to_string(), channel_count: 5 }];
+        assert!(!show_favourites_group(0));
+        assert!(show_favourites_group(1));
+        assert_eq!(initial_live_group(0, &groups), Some(LiveGroup::Named("News".into())));
+        assert_eq!(initial_live_group(2, &groups), Some(LiveGroup::Favourites));
+        assert_eq!(initial_live_group(2, &[]), None);
     }
 }

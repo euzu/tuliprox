@@ -2729,6 +2729,7 @@
     "RECORDING_RULE_KIND_WEEKLY": "Еженедельное время",
     "RECORDING_RULE_SERIES_ID": "ID серии (EPG)",
     "RECORDING_RULE_TITLE_PATTERN": "Шаблон названия (необязательно)",
+    "STREAM_ONE_VIEWER": "1 зритель",
     "STREAM_VIEWERS": "Зрителей: {count}",
     "CATCHUP_DAYS": "дней: {days}",
     "ADD_RECORDING_RULE": "Добавить правило",
@@ -3576,7 +3577,29 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Лучшее качество",
     "DEDUPLICATE_KEEP_FIRST": "Первый",
     "TV_CHANNEL_SCHEDULE_MODE": "Режим воспроизведения",
-    "TV_CHANNEL_SCHEDULE_START": "Время начала"
+    "TV_CHANNEL_SCHEDULE_START": "Время начала",
+    "WEB_PLAYER_MOVIES": "Фильмы",
+    "WEB_PLAYER_SERIES": "Сериалы",
+    "WEB_PLAYER_PLAY": "Воспроизвести",
+    "WEB_PLAYER_RESUME_FROM": "Продолжить с {time}",
+    "WEB_PLAYER_PLAY_FROM_BEGINNING": "Воспроизвести с начала",
+    "WEB_PLAYER_NO_TITLES": "Записи не найдены",
+    "WEB_PLAYER_LOAD_FAILED": "Не удалось загрузить каталог",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Запись не найдена",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Не удалось загрузить сведения о записи",
+    "WEB_PLAYER_NO_EPISODES": "Нет доступных эпизодов",
+    "WEB_PLAYER_SEASON_NUMBER": "Сезон {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Воспроизвести эпизод {episode}: {title}",
+    "WEB_PLAYER_HOME": "Главная",
+    "WEB_PLAYER_HOME_CONTINUE": "Продолжить просмотр",
+    "WEB_PLAYER_HOME_FAVOURITES": "Избранное",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Новые фильмы",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Новые сериалы",
+    "WEB_PLAYER_HOME_EMPTY": "Здесь пока ничего нет. Здесь будут появляться названия, которые вы смотрите или сохраняете.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "По вашему запросу нет каналов, фильмов или сериалов.",
+    "WEB_PLAYER_HOME_CHANNELS": "Каналы",
+    "WEB_PLAYER_ADD_FAVOURITE": "Добавить в избранное",
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Удалить из избранного"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
@@ -3589,7 +3612,9 @@
       "UNSUPPORTED_VIDEO": "Ваш браузер не может воспроизвести видеоформат этого названия.",
       "UNSUPPORTED_AUDIO": "Ваш браузер не может воспроизвести аудиоформат этого названия.",
       "SERVER": "Сервер не ответил. Повторите попытку.",
-      "PLAYBACK": "Воспроизведение остановлено. Возможно, источник недоступен."
+      "PLAYBACK": "Воспроизведение остановлено. Возможно, источник недоступен.",
+      "TOO_MANY_FAVOURITES": "Можно сохранить не более 1000 элементов в избранном.",
+      "FAVOURITE_UPDATE_FAILED": "Не удалось обновить избранное. Повторите попытку."
     },
     "CLIPBOARD_NOT_SUPPORTED": "Буфер обмена не поддерживается.\nВаш браузер или текущий контекст не позволяют доступ к буферу обмена.\nПожалуйста, используйте HTTPS или localhost.",
     "COPIED_TO_CLIPBOARD": "Скопировано в буфер обмена.",
@@ -3686,7 +3711,6 @@
       "SELECT_AN_EPG_HINT": "Выберите источник EPG выше, чтобы просмотреть его телепрограмму.",
       "NO_GROUPS_WITH_EPG": "Ни в одной группе плейлиста нет каналов с данными EPG.",
       "UPDATE_TARGET_FOR_GROUPS": "Обновите цель один раз, чтобы использовать просмотр по группам.",
-      "GROUP_TRUNCATED": "В этой группе больше каналов, чем можно показать; отображаются только первые 1000.",
       "NO_SEARCH_MATCHES": "Ни один канал не соответствует поиску."
     },
     "RECORDING": {

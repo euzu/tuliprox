@@ -1804,6 +1804,14 @@ subsonic:
 Configures concurrency limits for the web player page. When the section is omitted, the defaults apply. Users also need
 `player_features.web_player: true` (see [api-proxy](./api-proxy.md)).
 
+The player has these pages:
+
+* **Home**: titles to continue, favourites and the newest movies and series. A source without dates shows its first
+  titles instead. *Continue watching* needs `player_features.watch_progress: true`. The search covers channels, movies
+  and series.
+* **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
+* **Movies** and **Series**: groups and posters, with details and episodes for a selected title.
+
 ```yaml
 web_player:
   max_streams: 10

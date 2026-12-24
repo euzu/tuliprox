@@ -868,9 +868,12 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
             .route("/events", axum::routing::get(super::me_events_api::get_me_events))
             .nest("/music", super::music::me::me_music_api_router())
             .merge(super::me_live_api::me_live_api_router())
+            .merge(super::me_shelf_api::me_shelf_api_router())
             .route("/plugins/{id}/rpc/{method}", super::me_plugins_rpc_api::player_plugin_rpc_route())
             .merge(super::me_playback_api::me_playback_api_router())
             .merge(super::me_progress_api::me_progress_api_router())
+            .merge(super::me_catalog_api::me_catalog_api_router())
+            .merge(super::me_search_api::me_search_api_router())
             .nest("/sync", sync_router),
     )
 }
