@@ -2,11 +2,12 @@ use super::{MetadataUpdateConfigDto, DEFAULT_FFPROBE_TIMEOUT_SECS, MIN_DURATION_
 use crate::{
     defaults::{
         default_deezer_cache_days, default_deezer_rate_limit_per_sec, default_imdb_min_votes, default_imdb_url,
-        default_metadata_ffprobe_analyze_duration, default_metadata_ffprobe_live_analyze_duration,
-        default_metadata_ffprobe_live_probe_size, default_metadata_ffprobe_probe_size, default_metadata_tmdb_cooldown,
-        default_musicbrainz_cache_days, default_tmdb_api_key, default_tmdb_cache_duration_days, default_tmdb_language,
-        default_tmdb_match_threshold, default_tmdb_rate_limit_ms, is_default_deezer_cache_days,
-        is_default_deezer_rate_limit_per_sec, is_default_imdb_min_votes, is_default_imdb_url,
+        default_lastfm_cache_days, default_lastfm_language, default_metadata_ffprobe_analyze_duration,
+        default_metadata_ffprobe_live_analyze_duration, default_metadata_ffprobe_live_probe_size,
+        default_metadata_ffprobe_probe_size, default_metadata_tmdb_cooldown, default_musicbrainz_cache_days,
+        default_tmdb_api_key, default_tmdb_cache_duration_days, default_tmdb_language, default_tmdb_match_threshold,
+        default_tmdb_rate_limit_ms, is_default_deezer_cache_days, is_default_deezer_rate_limit_per_sec,
+        is_default_imdb_min_votes, is_default_imdb_url, is_default_lastfm_cache_days, is_default_lastfm_language,
         is_default_metadata_ffprobe_analyze_duration, is_default_metadata_ffprobe_live_analyze_duration,
         is_default_metadata_ffprobe_live_probe_size, is_default_metadata_ffprobe_probe_size,
         is_default_metadata_tmdb_cooldown, is_default_musicbrainz_cache_days, is_default_tmdb_cache_duration_days,
@@ -343,6 +344,49 @@ impl Default for MusicBrainzConfigDto {
 
 impl MusicBrainzConfigDto {
     pub fn is_empty(&self) -> bool { *self == Self::default() }
+}
+
+/// Opt-in artist biography and similar artists from Last.fm. The job uses
+/// the API key of the scrobbling settings, also while scrobbling is off;
+/// only artist names leave the server.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LastFmInfoConfigDto {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_lastfm_cache_days", skip_serializing_if = "is_default_lastfm_cache_days")]
+    pub cache_days: u32,
+    #[serde(default = "default_lastfm_language", skip_serializing_if = "is_default_lastfm_language")]
+    pub language: String,
+}
+
+impl Default for LastFmInfoConfigDto {
+    fn default() -> Self {
+        Self { enabled: false, cache_days: default_lastfm_cache_days(), language: default_lastfm_language() }
+    }
+}
+
+impl LastFmInfoConfigDto {
+    pub fn is_empty(&self) -> bool {
+        !self.enabled && self.cache_days == default_lastfm_cache_days() && is_default_lastfm_language(&self.language)
+    }
+
+    pub(super) fn clean(&mut self) {
+        let language = self.language.trim().to_ascii_lowercase();
+        self.language = if language.is_empty() { default_lastfm_language() } else { language };
+    }
+
+    pub(super) fn prepare(&mut self) -> Result<(), TuliproxError> {
+        self.clean();
+        let valid = self.language.len() == 2 && self.language.bytes().all(|byte| byte.is_ascii_alphabetic());
+        if !valid {
+            return Err(TuliproxError::ConfigMetadataUpdate(format!(
+                "Invalid language for `metadata_update.lastfm.language`: {}",
+                self.language
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]

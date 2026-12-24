@@ -1008,6 +1008,11 @@
       "ENABLED": "Albümlerin eksik yıl, tür ve kapaklarını MusicBrainz ve Cover Art Archive'dan tamamlar.\n\nEtiketler ve mevcut kapaklar asla değiştirilmez. Yalnızca sanatçı ve albüm adları gönderilir, anahtar gerekmez.",
       "CACHE_DAYS": "Hâlâ eksiği olan bir albümün yeniden aranmasına kadar geçen gün sayısı."
     },
+    "LASTFM_CONFIG": {
+      "ENABLED": "Last.fm'de ayrıca sanatçı biyografileri ve benzer sanatçılar arar.\n\nOynatıcılar biyografiyi, Last.fm bağlantısını ve benzer sanatçıları gösterir. Yalnızca sanatçı adları gönderilir.",
+      "CACHE_DAYS": "Bir Last.fm sorgusunun tekrarlanmadan önce saklandığı günler.\n\nYalnızca sanatçı adları gönderilir; API anahtarı müzik API ayarlarında kalır.",
+      "LANGUAGE": "Biyografinin iki harfli dili, örneğin en veya de.\n\nLast.fm varsa bu dilde yanıt verir."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "IMDb puan dizinini etkinleştirir.\n\nKapalıyken hiçbir veri kümesi yüklenmez ve bellek kullanılmaz.",
       "URL": "IMDb puan veri kümesinin indirme kaynağı.\n\nBoş değer varsayılan URL'yi kullanır: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -3209,6 +3214,7 @@
     "LISTENBRAINZ_TOKEN": "ListenBrainz jetonu",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Last.fm API anahtarı",
+    "LASTFM_API_KEY_HINT": "Müzik API ayarlarındaki Last.fm API anahtarını kullanır (Subsonic scrobbling). Buraya anahtar kaydedilmez.",
     "LASTFM_API_SECRET": "Last.fm API gizli anahtarı",
     "LASTFM_USERNAME": "Last.fm kullanıcı adı",
     "MUSIC_SCROBBLING": "Müzik scrobbling",

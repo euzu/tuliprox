@@ -221,6 +221,34 @@ Records and covers live in the `musicbrainz` directory below the metadata cache 
 the library is removed together with its cover. The dashboard credits dialog names both sources while the lookup is
 enabled.
 
+## 4c. Last.fm Artist Info (`lastfm`)
+
+Opt-in artist biographies and similar artists from [Last.fm](https://www.last.fm) for the Subsonic music API. The job
+uses the API key of `subsonic.scrobbling.lastfm` (see [Music API](./music-api.md)), also while scrobbling itself is off.
+The key is not part of this block. Without it the job sends nothing and warns once per run.
+
+```yaml
+metadata_update:
+  lastfm:
+    enabled: false
+    cache_days: 30
+    language: en
+```
+
+| Parameter    | Type   | Default | Description                                                                           |
+|:-------------|:-------|:--------|:--------------------------------------------------------------------------------------|
+| `enabled`    | Bool   | `false` | Global switch for the Last.fm lookup. No requests run while disabled.                 |
+| `cache_days` | Int    | `30`    | Days a stored answer is kept before it is asked again (at least one day).             |
+| `language`   | String | `"en"`  | Two-letter language (`en`, `de`, ...) of the biography. Invalid values are rejected.  |
+
+After a library scan, behind the Deezer job, a background job asks Last.fm for every artist without a fresh record:
+at most two requests per artist, and only the artist name leaves the server. The biography (plain text, at most
+8 KiB), the Last.fm link and up to 50 similar artists are stored below the metadata cache path in the `lastfm`
+directory, one file per language, and read per request; the music index is not rebuilt for them. Rate limit, offline and invalid-key answers
+stop the run until the next one. An artist Last.fm does not know is stored as a miss for `cache_days`. With
+`enabled: false` the stored records are not used. Players use the answers in `getArtistInfo`, `getArtistInfo2` and
+`getSimilarSongs`, see [Music API](./music-api.md).
+
 ## 5. IMDb Ratings (`imdb`)
 
 Downloads the official IMDb ratings dataset into a local index and exposes the rating and the vote count to filters.

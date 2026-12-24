@@ -1,5 +1,6 @@
 mod classifier;
 mod deezer;
+mod lastfm;
 mod lookup_store;
 mod metadata;
 mod metadata_iterator;
@@ -18,6 +19,7 @@ mod tmdb_client;
 
 pub use classifier::*;
 pub use deezer::*;
+pub use lastfm::*;
 pub use metadata::*;
 pub use metadata_iterator::*;
 pub use metadata_resolver::*;

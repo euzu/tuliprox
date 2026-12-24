@@ -203,6 +203,11 @@ library:
 #  musicbrainz:
 #    enabled: false
 #    cache_days: 90
+# Optional Last.fm lookup: artist biographies and similar artists for the music API. Uses the Last.fm API key of the scrobbling settings below.
+#  lastfm:
+#    enabled: false
+#    cache_days: 30
+#    language: en
 
 # WebAssembly plugins (experimental). Each plugin is a folder <directory>/<id>/
 # holding manifest.yml and plugin.wasm. A relative directory resolves against

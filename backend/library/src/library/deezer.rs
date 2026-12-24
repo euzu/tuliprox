@@ -715,7 +715,7 @@ pub(super) async fn read_json(request: reqwest::RequestBuilder) -> Result<serde_
     let mut response = timeout_at(deadline, send)
         .await
         .map_err(|_| DeezerError::Timeout)?
-        .map_err(|err| DeezerError::Transport(err.to_string()))?;
+        .map_err(|err| DeezerError::Transport(err.without_url().to_string()))?;
     let status = response.status().as_u16();
     if status == 429 {
         return Err(DeezerError::RateLimited);
@@ -735,7 +735,7 @@ pub(super) async fn read_json(request: reqwest::RequestBuilder) -> Result<serde_
         let chunk = timeout(remaining, response.chunk())
             .await
             .map_err(|_| DeezerError::Timeout)?
-            .map_err(|err| DeezerError::Transport(err.to_string()))?;
+            .map_err(|err| DeezerError::Transport(err.without_url().to_string()))?;
         let Some(chunk) = chunk else { break };
         if bytes.len() + chunk.len() > MAX_JSON_BYTES {
             return Err(DeezerError::Transport(format!("JSON response exceeds {MAX_JSON_BYTES} bytes")));

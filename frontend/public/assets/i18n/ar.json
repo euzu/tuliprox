@@ -1007,6 +1007,11 @@
       "ENABLED": "يكمل السنوات والأنواع والأغلفة الناقصة للألبومات من MusicBrainz و Cover Art Archive.\n\nلا يتم استبدال الوسوم والأغلفة الموجودة أبدا. تُرسل أسماء الفنانين والألبومات فقط، ولا حاجة إلى مفتاح.",
       "CACHE_DAYS": "عدد الأيام قبل البحث مجددا عن ألبوم ما زال ينقصه شيء."
     },
+    "LASTFM_CONFIG": {
+      "ENABLED": "يبحث أيضًا عن سير الفنانين والفنانين المشابهين على Last.fm.\n\nتعرض المشغلات السيرة ورابط Last.fm والفنانين المشابهين. تُرسل أسماء الفنانين فقط.",
+      "CACHE_DAYS": "الأيام التي يبقى فيها استعلام Last.fm محفوظًا قبل تكراره.\n\nتُرسل أسماء الفنانين فقط؛ ويبقى مفتاح API في إعدادات Music API.",
+      "LANGUAGE": "لغة السيرة من حرفين، على سبيل المثال en أو de.\n\nيرد Last.fm بهذه اللغة عند توفرها."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "يُفعّل فهرس تقييمات IMDb.\n\nعند التعطيل لا تُحمَّل أي بيانات ولا تُستهلك ذاكرة.",
       "URL": "مصدر تنزيل مجموعة بيانات تقييمات IMDb.\n\nتستخدم القيمة الفارغة عنوان URL الافتراضي: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -3201,6 +3206,7 @@
     "LISTENBRAINZ_TOKEN": "رمز ListenBrainz",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "مفتاح واجهة Last.fm",
+    "LASTFM_API_KEY_HINT": "يستخدم مفتاح Last.fm API من إعدادات Music API (Subsonic scrobbling). لا يُحفظ أي مفتاح هنا.",
     "LASTFM_API_SECRET": "سر واجهة Last.fm",
     "LASTFM_USERNAME": "اسم مستخدم Last.fm",
     "MUSIC_SCROBBLING": "تسجيل استماع الموسيقى",

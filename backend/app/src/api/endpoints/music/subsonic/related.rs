@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use tuliprox_library::library::{
-    music_index::MusicArtist, normalize_match_text, normalized_titles_match, read_artist_relations,
-    resolve_metadata_storage_path, ArtistRelations, MetadataStorage,
+    merged_similar_names, music_index::MusicArtist, normalize_match_text, normalized_titles_match, read_artist_info,
+    read_artist_relations, resolve_metadata_storage_path, ArtistInfoRecord, ArtistRelations, MetadataStorage,
 };
 
 const SIMILAR_ARTISTS_DEFAULT: usize = 20;
@@ -36,6 +36,28 @@ async fn relations_of(req: &SubsonicRequest, artist: &str) -> ArtistRelations {
     let dir = MetadataStorage::new(storage).deezer_dir();
     let artist = artist.to_string();
     tokio::task::spawn_blocking(move || read_artist_relations(&dir, &artist)).await.ok().flatten().unwrap_or_default()
+}
+
+/// The stored Last.fm info of one artist, empty while the lookup is off.
+/// A damaged or missing file reads as empty.
+async fn lastfm_of(req: &SubsonicRequest, artist: &str) -> ArtistInfoRecord {
+    let config = req.state.app_config.config.load_full();
+    let Some(language) = config
+        .metadata_update
+        .as_ref()
+        .filter(|update| update.lastfm.enabled)
+        .map(|update| update.lastfm.language.clone())
+    else {
+        return ArtistInfoRecord::default();
+    };
+    let storage = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+    let dir = MetadataStorage::new(storage).lastfm_dir();
+    let artist = artist.to_string();
+    tokio::task::spawn_blocking(move || read_artist_info(&dir, &language, &artist))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// The artist behind an artist, album or song id.
@@ -72,22 +94,31 @@ fn visible_artists_named(req: &SubsonicRequest, names: &[String]) -> Vec<usize> 
 
 struct ArtistFacts<'a> {
     music_brainz_id: Option<String>,
+    biography: Option<String>,
+    last_fm_url: Option<String>,
     similar: Vec<&'a MusicArtist>,
 }
 
 async fn artist_facts(req: &SubsonicRequest) -> SubsonicResult<ArtistFacts<'_>> {
     let Some(position) = artist_position_of(req, required_param(req, "id")?)? else {
-        return Ok(ArtistFacts { music_brainz_id: None, similar: Vec::new() });
+        return Ok(ArtistFacts { music_brainz_id: None, biography: None, last_fm_url: None, similar: Vec::new() });
     };
     let artist = &req.index.artists()[position];
     let relations = relations_of(req, &artist.name).await;
-    let similar = visible_artists_named(req, &relations.similar)
+    let info = lastfm_of(req, &artist.name).await;
+    let names = merged_similar_names(&info.similar, &relations.similar);
+    let similar = visible_artists_named(req, &names)
         .into_iter()
         .filter(|similar| *similar != position)
         .filter_map(|similar| req.view.artist_by_index(similar))
         .take(opt_count(req, "count", SIMILAR_ARTISTS_DEFAULT).min(PAGE_CAP))
         .collect();
-    Ok(ArtistFacts { music_brainz_id: artist.mb_artist_id.as_ref().map(ToString::to_string), similar })
+    Ok(ArtistFacts {
+        music_brainz_id: artist.mb_artist_id.as_ref().map(ToString::to_string),
+        biography: info.biography,
+        last_fm_url: info.url,
+        similar,
+    })
 }
 
 #[derive(Serialize)]
@@ -103,7 +134,13 @@ pub async fn get_artist_info(req: SubsonicRequest) -> SubsonicResult<Value> {
     })
     .await?;
     payload(ArtistInfoPayload {
-        info: ArtistInfo { music_brainz_id: facts.music_brainz_id, similar_artist, ..ArtistInfo::default() },
+        info: ArtistInfo {
+            biography: facts.biography,
+            music_brainz_id: facts.music_brainz_id,
+            last_fm_url: facts.last_fm_url,
+            similar_artist,
+            ..ArtistInfo::default()
+        },
     })
 }
 
@@ -120,7 +157,13 @@ pub async fn get_artist_info2(req: SubsonicRequest) -> SubsonicResult<Value> {
     })
     .await?;
     payload(ArtistInfo2Payload {
-        info: ArtistInfo2 { music_brainz_id: facts.music_brainz_id, similar_artist, ..ArtistInfo2::default() },
+        info: ArtistInfo2 {
+            biography: facts.biography,
+            music_brainz_id: facts.music_brainz_id,
+            last_fm_url: facts.last_fm_url,
+            similar_artist,
+            ..ArtistInfo2::default()
+        },
     })
 }
 
@@ -162,8 +205,10 @@ async fn similar_song_positions(req: &SubsonicRequest) -> SubsonicResult<Vec<usi
     let count = opt_count(req, "count", SONGS_DEFAULT).min(PAGE_CAP);
     let Some(position) = artist_position_of(req, id)? else { return Ok(Vec::new()) };
     let relations = relations_of(req, &req.index.artists()[position].name).await;
+    let info = lastfm_of(req, &req.index.artists()[position].name).await;
+    let names = merged_similar_names(&info.similar, &relations.similar);
     let mut ranks = HashMap::from([(position, 0)]);
-    for similar in visible_artists_named(req, &relations.similar) {
+    for similar in visible_artists_named(req, &names) {
         let next = ranks.len();
         ranks.entry(similar).or_insert(next);
     }

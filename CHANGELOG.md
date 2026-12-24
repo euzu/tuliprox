@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Artist biographies and similar artists from Last.fm for `getArtistInfo` and `getArtistInfo2` (`metadata_update.lastfm`, uses the scrobbling API key).
 - The Jobs page can select waiting and running jobs and cancel them together after one confirmation.
 - Fixed: a failover group whose representative has no catch-up but a member does now shows catch-up in the Playlist Explorer.
 - Fixed: the update page shows a target only after a published update, and a failed run no longer moves its time.

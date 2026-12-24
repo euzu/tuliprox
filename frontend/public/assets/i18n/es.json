@@ -1007,6 +1007,11 @@
       "ENABLED": "Completa los años, géneros y portadas que faltan en los álbumes desde MusicBrainz y Cover Art Archive.\n\nLas etiquetas y las portadas existentes nunca se reemplazan. Solo se envían nombres de artistas y álbumes; no se necesita clave.",
       "CACHE_DAYS": "Días hasta que se vuelve a consultar un álbum al que aún le falta algo."
     },
+    "LASTFM_CONFIG": {
+      "ENABLED": "Busca además biografías de artistas y artistas similares en Last.fm.\n\nLos reproductores muestran la biografía, el enlace de Last.fm y los artistas similares. Solo se envían nombres de artista.",
+      "CACHE_DAYS": "Días que una consulta a Last.fm permanece guardada antes de repetirse.\n\nSolo se envían nombres de artista; la clave API permanece en los ajustes de la API de música.",
+      "LANGUAGE": "Idioma de dos letras de la biografía, por ejemplo en o de.\n\nLast.fm responde en este idioma cuando lo tiene."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "Habilita el índice de valoraciones de IMDb.\n\nSi se desactiva, no se carga ningún conjunto de datos ni se usa memoria.",
       "URL": "Origen de descarga del conjunto de datos de valoraciones de IMDb.\n\nUn valor vacío usa la URL predeterminada: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -3201,6 +3206,7 @@
     "LISTENBRAINZ_TOKEN": "Token de ListenBrainz",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Clave de API de Last.fm",
+    "LASTFM_API_KEY_HINT": "Usa la clave API de Last.fm de los ajustes de la API de música (scrobbling de Subsonic). Aquí no se guarda ninguna clave.",
     "LASTFM_API_SECRET": "Secreto de API de Last.fm",
     "LASTFM_USERNAME": "Nombre de usuario de Last.fm",
     "MUSIC_SCROBBLING": "Scrobbling de música",

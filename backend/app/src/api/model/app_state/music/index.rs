@@ -2,9 +2,9 @@ use crate::{
     api::model::app_state::AppState,
     library::{
         album_lookups, candidates_from_scan_dirs, folder_clusters_from_entries, load_artwork as load_deezer_artwork,
-        plain_album_lookups, resolve_metadata_storage_path, run_musicbrainz_lookups, AlbumLookups, DeezerClient,
-        DeezerService, MetadataStorage, MusicBrainzClient, MusicBrainzFacts, MusicIndex, MusicLookups,
-        MusicOverrideStore, MusicScanDir, ResolutionPass,
+        plain_album_lookups, resolve_metadata_storage_path, run_lastfm_lookups, run_musicbrainz_lookups, AlbumLookups,
+        DeezerClient, DeezerService, LastfmClient, MetadataStorage, MusicBrainzClient, MusicBrainzFacts, MusicIndex,
+        MusicLookups, MusicOverrideStore, MusicScanDir, ResolutionPass,
     },
 };
 use log::{debug, error, info, warn};
@@ -444,6 +444,7 @@ impl AppState {
                 if let Err(err) = tokio::spawn(async move {
                     // A rebuild starts the next job with the new names.
                     if !job_state.run_deezer_artwork_job().await {
+                        job_state.run_lastfm_job().await;
                         job_state.run_musicbrainz_job().await;
                     }
                 })
@@ -571,6 +572,45 @@ impl AppState {
         };
         service.run_relations(&deezer_config, artists, now_secs, drop_gone, &interrupted).await;
         false
+    }
+
+    /// Looks up biographies and similar artists at Last.fm for the
+    /// artists of the published index. The answers read the stored
+    /// records per request, so the index is not rebuilt for this job.
+    /// Without an API key the run does nothing and warns once.
+    async fn run_lastfm_job(self: &Arc<Self>) {
+        let config = self.app_config.config.load_full();
+        let Some(settings) = config.metadata_update.as_ref().map(|update| update.lastfm.clone()) else {
+            return;
+        };
+        if !settings.enabled {
+            return;
+        }
+        // The key belongs to the scrobbling settings and also serves
+        // this lookup while scrobbling itself is off.
+        let api_key = config
+            .subsonic
+            .as_ref()
+            .and_then(|subsonic| subsonic.scrobbling.lastfm.api_key.clone())
+            .filter(|key| !key.trim().is_empty() && !key.contains("${env:"));
+        let http = self.http_clients.default.load_full().as_ref().clone();
+        let client = LastfmClient::new(http, api_key);
+        let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        let dir = MetadataStorage::new(storage_path).lastfm_dir();
+        let index = self.music_index.load();
+        let artists: Vec<String> = index.artists().iter().map(|artist| artist.name.to_string()).collect();
+        let drop_gone = !index.is_partial();
+        drop(index);
+        let now_secs = chrono::Utc::now().timestamp();
+        let music_index = Arc::clone(&self.music_index);
+        let shutdown_token = self.cancel_tokens.load_full().subsonic.clone();
+        let app_config = self.app_config.clone();
+        let interrupted = move || {
+            shutdown_token.is_cancelled()
+                || music_index.deezer_job_requested()
+                || app_config.config.load().metadata_update.as_ref().is_none_or(|update| !update.lastfm.enabled)
+        };
+        run_lastfm_lookups(&client, &dir, &settings, artists, now_secs, drop_gone, &interrupted).await;
     }
 
     /// The lookup candidates of the catalog without any stored facts.

@@ -1015,6 +1015,11 @@
       "ENABLED": "Fills missing years, genres and covers of albums from MusicBrainz and the Cover Art Archive.\n\nTags and existing covers are never replaced. Only artist and album names are sent; no key is needed.",
       "CACHE_DAYS": "Days until an album that still misses something is looked up again."
     },
+    "LASTFM_CONFIG": {
+      "ENABLED": "Also looks up artist biographies and similar artists at Last.fm.\n\nPlayers show the biography, the Last.fm link and the similar artists. Only artist names are sent.",
+      "CACHE_DAYS": "Days a Last.fm lookup stays stored before it is asked again.\n\nOnly artist names are sent; the API key stays in the music API settings.",
+      "LANGUAGE": "Two-letter language of the biography, for example en or de.\n\nLast.fm answers in this language when it has one."
+    },
     "IMDB_CONFIG": {
       "ENABLED": "Enables the IMDb ratings index.\n\nWhen disabled, no dataset is loaded and no memory is used.",
       "URL": "Download source of the IMDb ratings dataset.\n\nAn empty value uses the default URL: `https://datasets.imdbws.com/title.ratings.tsv.gz`.",
@@ -3209,6 +3214,7 @@
     "LISTENBRAINZ_TOKEN": "ListenBrainz token",
     "LASTFM": "Last.fm",
     "LASTFM_API_KEY": "Last.fm API key",
+    "LASTFM_API_KEY_HINT": "Uses the Last.fm API key from the music API settings (Subsonic scrobbling). No key is stored here.",
     "LASTFM_API_SECRET": "Last.fm API secret",
     "LASTFM_USERNAME": "Last.fm username",
     "MUSIC_SCROBBLING": "Music scrobbling",

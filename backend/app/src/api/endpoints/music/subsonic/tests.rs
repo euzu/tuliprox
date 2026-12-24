@@ -1448,6 +1448,70 @@ async fn artist_info_leaves_hidden_artists_out() {
     assert_eq!(listed(&info["similarArtist"], "name"), ["Artist B"]);
 }
 
+/// Stores Last.fm info for The Echoes and sets the lookup switches.
+fn store_echoes_lastfm(state: &Arc<crate::api::model::AppState>, lastfm_enabled: bool, similar: &[&str]) {
+    let mut config = state.app_config.config.load().as_ref().clone();
+    let deezer = config.metadata_update.as_ref().map(|update| update.deezer.clone()).unwrap_or_default();
+    config.metadata_update = Some(tuliprox_core::model::MetadataUpdateConfig {
+        deezer,
+        lastfm: tuliprox_core::model::LastFmInfoConfig { enabled: lastfm_enabled, ..Default::default() },
+        ..Default::default()
+    });
+    let storage =
+        tuliprox_library::library::resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+    let dir = tuliprox_library::library::MetadataStorage::new(storage).lastfm_dir();
+    std::fs::create_dir_all(&dir).expect("lastfm dir");
+    let mut tree = tuliprox_btree::BPlusTree::new();
+    tree.insert(
+        "the echoes".to_string(),
+        tuliprox_library::library::ArtistInfoRecord {
+            updated_at: 1,
+            biography: Some("Echoes bio.".to_string()),
+            url: Some("https://www.last.fm/music/The+Echoes".to_string()),
+            similar: similar.iter().map(ToString::to_string).collect(),
+        },
+    );
+    tree.store(&dir.join(tuliprox_library::library::lastfm_file("en"))).expect("lastfm store");
+    state.app_config.config.store(Arc::new(config));
+}
+
+#[tokio::test]
+async fn artist_info_merges_lastfm_order_before_deezer_and_answers_biography() {
+    let (state, fixture) = state_with_fixture();
+    store_echoes_relations(&state);
+    store_echoes_lastfm(&state, true, &["Artist B", "Beatrice"]);
+    let echoes = fixture.artist_id("The Echoes");
+    let info = json_call(&state, &format!("getArtistInfo2?id={echoes}")).await["artistInfo2"].clone();
+    assert_eq!(info["biography"], "Echoes bio.");
+    assert_eq!(info["lastFmUrl"], "https://www.last.fm/music/The+Echoes");
+    assert_eq!(listed(&info["similarArtist"], "name"), ["Artist B", "Béatrice"]);
+    let info = json_call(&state, &format!("getArtistInfo?id={echoes}")).await["artistInfo"].clone();
+    assert_eq!(info["biography"], "Echoes bio.");
+    assert_eq!(listed(&info["similarArtist"], "name"), ["Artist B", "Béatrice"]);
+}
+
+#[tokio::test]
+async fn artist_info_leaves_hidden_artists_out_of_the_lastfm_list() {
+    let (state, fixture) = state_with_fixture();
+    store_echoes_lastfm(&state, true, &["Beatrice", "Artist B"]);
+    write_target_tracks(&state, "main", &[fixture.track_id("Zoo Song"), fixture.track_id("Beta Song")]);
+    let echoes = fixture.artist_id("The Echoes");
+    let info = json_call(&state, &format!("getArtistInfo2?id={echoes}")).await["artistInfo2"].clone();
+    assert_eq!(listed(&info["similarArtist"], "name"), ["Artist B"]);
+    assert_eq!(info["biography"], "Echoes bio.");
+}
+
+#[tokio::test]
+async fn artist_info_ignores_stored_lastfm_records_while_disabled() {
+    let (state, fixture) = state_with_fixture();
+    store_echoes_lastfm(&state, false, &["Artist B"]);
+    let echoes = fixture.artist_id("The Echoes");
+    let info = json_call(&state, &format!("getArtistInfo2?id={echoes}")).await["artistInfo2"].clone();
+    assert_eq!(info.get("biography"), None);
+    assert_eq!(info.get("lastFmUrl"), None);
+    assert_eq!(listed(&info["similarArtist"], "name"), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn top_songs_follow_the_stored_order_and_skip_missing_titles() {
     let (state, fixture) = state_with_fixture();
