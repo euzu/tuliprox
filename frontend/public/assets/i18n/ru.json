@@ -3586,7 +3586,15 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Не удалось загрузить сведения о записи",
     "WEB_PLAYER_NO_EPISODES": "Нет доступных эпизодов",
     "WEB_PLAYER_SEASON_NUMBER": "Сезон {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "Воспроизвести эпизод {episode}: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "Воспроизвести эпизод {episode}: {title}",
+    "WEB_PLAYER_HOME": "Главная",
+    "WEB_PLAYER_HOME_CONTINUE": "Продолжить просмотр",
+    "WEB_PLAYER_HOME_FAVOURITES": "Избранное",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Новые фильмы",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Новые сериалы",
+    "WEB_PLAYER_HOME_EMPTY": "Здесь пока ничего нет. Здесь будут появляться названия, которые вы смотрите или сохраняете.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "По вашему запросу нет каналов, фильмов или сериалов.",
+    "WEB_PLAYER_HOME_CHANNELS": "Каналы"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

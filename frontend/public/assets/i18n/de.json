@@ -3594,7 +3594,15 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Titeldetails konnten nicht geladen werden",
     "WEB_PLAYER_NO_EPISODES": "Keine Episoden verfügbar",
     "WEB_PLAYER_SEASON_NUMBER": "Staffel {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "Episode {episode} abspielen: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "Episode {episode} abspielen: {title}",
+    "WEB_PLAYER_HOME": "Startseite",
+    "WEB_PLAYER_HOME_CONTINUE": "Weiter schauen",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favoriten",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Neueste Filme",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Neueste Serien",
+    "WEB_PLAYER_HOME_EMPTY": "Noch nichts hier. Titel, die du ansiehst oder speicherst, erscheinen hier.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "Keine Kanäle, Filme oder Serien entsprechen deiner Suche.",
+    "WEB_PLAYER_HOME_CHANNELS": "Kanäle"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

@@ -1,16 +1,18 @@
-use super::{PlayRequest, TitlesView, WebPlayerStage};
-use crate::{app::components::TextButton, i18n::use_translation, services::TitleKind};
+use super::{PlayRequest, TitlesView, WebPlayerWatching};
+use crate::services::TitleKind;
 use yew::prelude::*;
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct WebPlayerTitlesProps {
     pub kind: TitleKind,
+    /// Title whose details open first, by virtual id alone.
+    #[prop_or_default]
+    pub open_virtual_id: Option<u32>,
 }
 
 /// Movies or series of the web player. A started title covers the catalog, which keeps its place underneath.
 #[component]
 pub fn WebPlayerTitles(props: &WebPlayerTitlesProps) -> Html {
-    let translate = use_translation();
     let playing = use_state(|| None::<PlayRequest>);
     let on_play = {
         let playing = playing.setter();
@@ -18,21 +20,15 @@ pub fn WebPlayerTitles(props: &WebPlayerTitlesProps) -> Html {
     };
     let on_back = {
         let playing = playing.setter();
-        Callback::from(move |_| playing.set(None))
+        Callback::from(move |()| playing.set(None))
     };
     html! {
         <div class="tp__web-player-page">
             <div class="tp__web-player-page__catalog" hidden={playing.is_some()}>
-                <TitlesView kind={props.kind} {on_play} />
+                <TitlesView kind={props.kind} {on_play} open_virtual_id={props.open_virtual_id} />
             </div>
             if let Some(request) = &*playing {
-                <div class="tp__web-player-page__watching">
-                    <div class="tp__web-player-page__title">
-                        <TextButton name="back" icon="Back" title={translate.t("LABEL.BACK")} autofocus={true} onclick={on_back} />
-                        <h2>{ &request.title }</h2>
-                    </div>
-                    <WebPlayerStage virtual_id={request.virtual_id} />
-                </div>
+                <WebPlayerWatching request={request.clone()} {on_back} />
             }
         </div>
     }

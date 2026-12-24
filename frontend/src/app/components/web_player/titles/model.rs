@@ -382,6 +382,34 @@ pub fn grid_move_index(current: usize, count: usize, cols: usize, key: GridNavKe
     }
 }
 
+/// Computes the next focused card index inside one sideways row, respecting RTL horizontal movement.
+pub fn row_move_index(current: usize, count: usize, key: GridNavKey, is_rtl: bool) -> Option<usize> {
+    if count == 0 || current >= count {
+        return None;
+    }
+    let forward = |idx: usize| (idx + 1 < count).then_some(idx + 1);
+    let backward = |idx: usize| idx.checked_sub(1);
+    match key {
+        GridNavKey::Left => {
+            if is_rtl {
+                forward(current)
+            } else {
+                backward(current)
+            }
+        }
+        GridNavKey::Right => {
+            if is_rtl {
+                backward(current)
+            } else {
+                forward(current)
+            }
+        }
+        GridNavKey::Up | GridNavKey::Down => None,
+        GridNavKey::Home => (current != 0).then_some(0),
+        GridNavKey::End => (current + 1 < count).then_some(count - 1),
+    }
+}
+
 pub fn search_query_from_request(request: &SearchRequest) -> Option<String> {
     match request {
         SearchRequest::Clear => None,
@@ -619,5 +647,26 @@ mod tests {
         assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Left, true), Some(1));
         assert_eq!(grid_move_index(1, 8, 3, GridNavKey::Right, true), Some(0));
         assert_eq!(grid_move_index(0, 8, 3, GridNavKey::Right, true), None);
+    }
+
+    #[test]
+    fn row_move_index_moves_sideways_only_and_mirrors_rtl() {
+        assert_eq!(row_move_index(0, 5, GridNavKey::Left, false), None);
+        assert_eq!(row_move_index(0, 5, GridNavKey::Right, false), Some(1));
+        assert_eq!(row_move_index(4, 5, GridNavKey::Right, false), None);
+        assert_eq!(row_move_index(4, 5, GridNavKey::Left, false), Some(3));
+        assert_eq!(row_move_index(2, 5, GridNavKey::Up, false), None);
+        assert_eq!(row_move_index(2, 5, GridNavKey::Down, false), None);
+        assert_eq!(row_move_index(2, 5, GridNavKey::Home, false), Some(0));
+        assert_eq!(row_move_index(0, 5, GridNavKey::Home, false), None);
+        assert_eq!(row_move_index(2, 5, GridNavKey::End, false), Some(4));
+        assert_eq!(row_move_index(4, 5, GridNavKey::End, false), None);
+        assert_eq!(row_move_index(0, 0, GridNavKey::Right, false), None);
+        assert_eq!(row_move_index(5, 5, GridNavKey::Right, false), None);
+
+        // RTL flips Left/Right horizontally.
+        assert_eq!(row_move_index(0, 5, GridNavKey::Left, true), Some(1));
+        assert_eq!(row_move_index(1, 5, GridNavKey::Right, true), Some(0));
+        assert_eq!(row_move_index(0, 5, GridNavKey::Right, true), None);
     }
 }

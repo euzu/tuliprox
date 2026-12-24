@@ -3586,7 +3586,15 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "فشل تحميل تفاصيل العنوان",
     "WEB_PLAYER_NO_EPISODES": "لا توجد حلقات متاحة",
     "WEB_PLAYER_SEASON_NUMBER": "الموسم {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}",
+    "WEB_PLAYER_HOME": "الرئيسية",
+    "WEB_PLAYER_HOME_CONTINUE": "متابعة المشاهدة",
+    "WEB_PLAYER_HOME_FAVOURITES": "المفضلة",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "أحدث الأفلام",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "أحدث المسلسلات",
+    "WEB_PLAYER_HOME_EMPTY": "لا يوجد شيء هنا بعد. ستظهر هنا العناوين التي تشاهدها أو تحفظها.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "لا توجد قنوات أو أفلام أو مسلسلات مطابقة لبحثك.",
+    "WEB_PLAYER_HOME_CHANNELS": "القنوات"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
