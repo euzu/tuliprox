@@ -48,23 +48,35 @@ where
 pub async fn stop_update_threads() { UPDATE_THREADS.stop().await; }
 
 /// Started with the first update and kept: tasks an update leaves behind go on running here.
-struct UpdateThreads(Mutex<Option<Runtime>>);
+struct UpdateThreads(Mutex<Threads>);
+
+enum Threads {
+    Idle,
+    Running(Runtime),
+    /// For good: nothing would wait for threads that start after the stop.
+    Stopped,
+}
 
 impl UpdateThreads {
-    const fn new() -> Self { Self(Mutex::new(None)) }
+    const fn new() -> Self { Self(Mutex::new(Threads::Idle)) }
 
+    /// None when the work has to run on the threads of the caller.
     fn handle(&self) -> Option<Handle> {
-        let mut runtime = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if runtime.is_none() {
-            *runtime = Builder::new_multi_thread()
+        let mut threads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*threads, Threads::Idle) {
+            let runtime = Builder::new_multi_thread()
                 .thread_name("playlist-update")
                 .on_thread_start(lower_thread_priority)
                 .enable_all()
                 .build()
                 .inspect_err(|err| warn!("Playlist updates share the threads of the server: {err}"))
-                .ok();
+                .ok()?;
+            *threads = Threads::Running(runtime);
         }
-        runtime.as_ref().map(|runtime| runtime.handle().clone())
+        match &*threads {
+            Threads::Running(runtime) => Some(runtime.handle().clone()),
+            Threads::Idle | Threads::Stopped => None,
+        }
     }
 
     async fn run<F>(&self, work: F) -> F::Output
@@ -77,9 +89,9 @@ impl UpdateThreads {
     }
 
     async fn stop(&self) {
-        let runtime = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let threads = std::mem::replace(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner), Threads::Stopped);
         // Dropping a runtime waits for its blocking threads, which an async thread must not do.
-        if let Err(err) = tokio::task::spawn_blocking(move || drop(runtime)).await {
+        if let Err(err) = tokio::task::spawn_blocking(move || drop(threads)).await {
             debug!("Update threads did not end cleanly: {err}");
         }
     }
@@ -165,6 +177,16 @@ mod tests {
             } => {}
         }
         assert!(written.load(std::sync::atomic::Ordering::SeqCst), "the write is finished");
+    }
+
+    #[tokio::test]
+    async fn work_after_the_stop_runs_on_the_threads_of_the_caller() {
+        let threads = UpdateThreads::new();
+        let caller = Handle::current().id();
+        assert_ne!(threads.run(async { Handle::current().id() }).await, caller);
+        threads.stop().await;
+        assert_eq!(threads.run(async { Handle::current().id() }).await, caller);
+        assert!(matches!(*threads.0.lock().unwrap(), Threads::Stopped));
     }
 
     #[tokio::test]
