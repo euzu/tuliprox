@@ -4,6 +4,7 @@ use crate::{
     services::DialogService,
     utils::{get_local_storage_item, set_local_storage_item},
 };
+use gloo_events::EventListener;
 use std::collections::HashSet;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -37,6 +38,18 @@ pub fn WhatsNewActionCard() -> Html {
     let translate = use_translation();
     let dialog = use_context::<DialogService>();
     let seen = use_state(|| get_local_storage_item(SEEN_KEY).unwrap_or_default());
+    {
+        // Another tab of this browser showed the headlines.
+        let seen = seen.clone();
+        use_effect_with((), move |()| {
+            let listener = web_sys::window().map(|window| {
+                EventListener::new(&window, "storage", move |_| {
+                    seen.set(get_local_storage_item(SEEN_KEY).unwrap_or_default());
+                })
+            });
+            move || drop(listener)
+        });
+    }
     let entries = mark_new(HEADLINES, &seen);
     let new_count = entries.iter().filter(|(_, is_new)| *is_new).count();
     let new_label = translate.t("LABEL.NEW");

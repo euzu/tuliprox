@@ -117,6 +117,8 @@ fn removal_enabled(can_write: bool, channels_failed: bool) -> bool { can_write &
 fn groups_reload_needed(channels: &[ChosenChannelDto], has_groups: bool) -> bool { channels.len() == 1 && !has_groups }
 
 /// A full reload drops the pending group choice, so it runs only without unsaved edits.
+/// The loaded bouquet stays the base of the next save then, so the server still refuses it when somebody else
+/// changed the groups meanwhile.
 fn full_reload_needed(channels: &[ChosenChannelDto], has_groups: bool, has_unsaved_changes: bool) -> bool {
     groups_reload_needed(channels, has_groups) && !has_unsaved_changes
 }
@@ -495,41 +497,10 @@ pub fn TargetBouquetView(props: &TargetBouquetViewProps) -> Html {
                                     let unsaved = *has_unsaved_changes;
                                     let shown = (*channels).clone();
                                     let has_groups = loaded_bouquet.as_ref().is_some_and(has_groups);
-                                    let loaded_bouquet = loaded_bouquet.clone();
-                                    let request_generation = request_generation.clone();
-                                    let generation = *request_generation.borrow();
-                                    let target_name = props.target_name.clone();
-                                    let services = services.clone();
                                     move |()| {
                                         nonce.set(nonce.wrapping_add(1));
                                         if full_reload_needed(&shown, has_groups, unsaved) {
                                             reload.set(reload.wrapping_add(1));
-                                        } else if groups_reload_needed(&shown, has_groups) {
-                                            // Refresh only the loaded selection. The pending group choice stays.
-                                            let loaded_bouquet = loaded_bouquet.clone();
-                                            let request_generation = request_generation.clone();
-                                            let services = services.clone();
-                                            let target_name = target_name.clone();
-                                            spawn_local(async move {
-                                                let mut selection = None;
-                                                let result = TargetBouquetService::fetch_target_bouquet_stream(
-                                                    &target_name,
-                                                    None,
-                                                    |event| {
-                                                        if let TargetBouquetStreamEventDto::Selection { bouquet } = event {
-                                                            selection = bouquet;
-                                                        }
-                                                    },
-                                                )
-                                                .await;
-                                                if *request_generation.borrow() != generation {
-                                                    return;
-                                                }
-                                                match result {
-                                                    Ok(()) => loaded_bouquet.set(selection),
-                                                    Err(err) => services.toastr.error(format!("Failed to load target bouquet: {err}")),
-                                                }
-                                            });
                                         }
                                     }
                                 }}

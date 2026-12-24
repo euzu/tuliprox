@@ -5,6 +5,9 @@
 }
 
 .tp__whats-new {
+  min-height: 0;
+  overflow-y: auto;
+
   &__list {
     display: flex;
     flex-flow: column;

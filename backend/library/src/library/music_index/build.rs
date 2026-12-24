@@ -823,7 +823,7 @@ fn finalize_artists(
                 }
             }
             let mb_artist_id = build.mb_artist_id.clone().or_else(|| {
-                let mut names = build.album_builds.iter().map(|index| albums[*index].name.as_ref());
+                let mut names = album_ids.iter().map(|index| albums[*index].name.as_ref());
                 names.find_map(|album| lookups.facts.album(&build.name, album)?.artist_id.as_deref()).map(Arc::from)
             });
             let cover = cover.or_else(|| {
