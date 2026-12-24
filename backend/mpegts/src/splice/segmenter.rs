@@ -15,6 +15,14 @@ pub struct TsSegment {
     pub discontinuity: bool,
 }
 
+/// A place to cut, with the playing time up to there.
+#[derive(Debug, Clone, Copy)]
+struct CutPoint {
+    position: u64,
+    elapsed: Duration,
+    after_jump: Duration,
+}
+
 /// Cuts a live MPEG-TS stream at its keyframes into segments for HLS.
 ///
 /// Every segment starts at the PAT before a keyframe, so nothing is decoded or rewritten. A stream without
@@ -38,7 +46,7 @@ pub struct TsSegmenter {
     /// Position of the last clock value before a jump whose cut is still due.
     jump: Option<u64>,
     last_clock_position: u64,
-    newest_start: Option<u64>,
+    newest_start: Option<CutPoint>,
     /// Bytes before the first start point are of no use to a player.
     started: bool,
     next_is_discontinuous: bool,
@@ -87,7 +95,7 @@ impl TsSegmenter {
 
     /// The remainder at the end of the stream.
     pub fn finish(&mut self) -> Option<TsSegment> {
-        let end = self.position();
+        let end = self.cut_point(self.position());
         (self.started && !self.open.is_empty()).then(|| self.cut(end))
     }
 
@@ -101,12 +109,14 @@ impl TsSegmenter {
 
     fn position(&self) -> u64 { self.open_start + self.open.len() as u64 }
 
+    fn cut_point(&self, position: u64) -> CutPoint {
+        CutPoint { position, elapsed: self.elapsed, after_jump: self.after_jump }
+    }
+
     fn push_packet(&mut self, packet: &[u8], segments: &mut Vec<TsSegment>) {
         let position = self.position();
         self.open.extend_from_slice(packet);
-        if let Some(start) = self.scanner.observe(packet) {
-            self.newest_start = Some(start);
-        }
+        let found = self.scanner.observe(packet);
         match self.clock.observe(TsPacket(packet)) {
             PcrProgress::Advance { delta, .. } => {
                 if self.jump.is_some() {
@@ -123,18 +133,21 @@ impl TsSegmenter {
             }
             PcrProgress::None => {}
         }
+        if let Some(position) = found {
+            self.newest_start = Some(self.cut_point(position));
+        }
         if let Some(start) = self.newest_start {
             if !self.started {
-                self.begin_at(start);
-            } else if start > self.open_start
-                && (self.elapsed >= self.shortest || self.jump.is_some_and(|jump| start > jump))
+                self.begin_at(start.position);
+            } else if start.position > self.open_start
+                && (self.elapsed >= self.shortest || self.jump.is_some_and(|jump| start.position > jump))
             {
                 segments.push(self.cut(start));
             }
         }
         if self.elapsed + self.after_jump >= self.longest || self.open.len() >= self.max_bytes {
             self.started = true;
-            let end = self.position();
+            let end = self.cut_point(self.position());
             segments.push(self.cut(end));
         }
     }
@@ -155,19 +168,22 @@ impl TsSegmenter {
         std::mem::replace(&mut self.open, rest)
     }
 
-    fn cut(&mut self, position: u64) -> TsSegment {
-        let data = Bytes::from(self.drain_to(position));
+    /// Ends the open segment at `point`. The time played since then belongs to the next one.
+    fn cut(&mut self, point: CutPoint) -> TsSegment {
+        let data = Bytes::from(self.drain_to(point.position));
         // A start point before the jump leaves the jump to the next cut.
-        let crosses = self.jump.is_some_and(|jump| position > jump);
-        let mut duration = std::mem::take(&mut self.elapsed);
-        if crosses {
-            duration += std::mem::take(&mut self.after_jump);
-        }
-        let discontinuity = std::mem::replace(&mut self.next_is_discontinuous, crosses);
-        if crosses {
+        let crosses = self.jump.is_some_and(|jump| point.position > jump);
+        let duration = if crosses {
             self.jump = None;
-            self.last_clock_position = position;
-        }
+            self.last_clock_position = point.position;
+            let before_jump = std::mem::take(&mut self.elapsed);
+            self.elapsed = std::mem::take(&mut self.after_jump).saturating_sub(point.after_jump);
+            before_jump + point.after_jump
+        } else {
+            self.elapsed = self.elapsed.saturating_sub(point.elapsed);
+            point.elapsed
+        };
+        let discontinuity = std::mem::replace(&mut self.next_is_discontinuous, crosses);
         TsSegment { data, duration, discontinuity }
     }
 }

@@ -68,6 +68,11 @@ struct Wish {
     starting: bool,
 }
 
+impl Wish {
+    /// Whether `session` is what plays now. Once the next title is asked for, the end of the one before says nothing.
+    fn plays(&self, session: &str) -> bool { !self.starting && self.session.as_deref() == Some(session) }
+}
+
 fn nothing(problem: Option<Problem>) -> Shown { problem.map_or(Shown::Idle, Shown::Failed) }
 
 struct Player {
@@ -140,7 +145,8 @@ impl Player {
     }
 
     fn fail(self: &Rc<Self>, session: &str, problem: Problem) {
-        if self.wish.borrow().session.as_deref() == Some(session) {
+        let plays = self.wish.borrow().plays(session);
+        if plays {
             self.change(None, Some(problem));
         }
     }
@@ -254,6 +260,15 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_of_the_title_before_does_not_stop_the_next_one() {
+        let mut wish = Wish { session: Some("a".to_string()), ..Wish::default() };
+        assert!(wish.plays("a"));
+        assert!(!wish.plays("b"));
+        wish.starting = true;
+        assert!(!wish.plays("a"));
+    }
 
     #[test]
     fn only_passing_problems_offer_another_try() {

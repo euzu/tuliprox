@@ -366,11 +366,21 @@ fn session_owner(
     {
         return None;
     }
-    // The browser cannot follow a redirect to the provider, whatever the playlist address of the user does.
+    // The browser cannot follow a redirect to the provider, whatever the user or the target asks for.
     let mut player_user = ProxyUserCredentials::clone(&user);
     player_user.proxy = ProxyType::Reverse(None);
     player_user.proxy_by_network.clear();
-    Some((Arc::new(player_user), target))
+    Some((Arc::new(player_user), without_redirect(target)))
+}
+
+/// The target as the web player uses it, where every title goes through the server.
+fn without_redirect(mut target: Arc<ConfigTarget>) -> Arc<ConfigTarget> {
+    if target.options.as_ref().is_some_and(|options| options.force_redirect.is_some()) {
+        if let Some(options) = Arc::make_mut(&mut target).options.as_mut() {
+            options.force_redirect = None;
+        }
+    }
+    target
 }
 
 fn stream_context(item_type: PlaylistItemType) -> ApiStreamContext {
@@ -464,6 +474,20 @@ async fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirecting_target_does_not_redirect_the_web_player() {
+        let options = shared::model::ConfigTargetOptions {
+            force_redirect: Some(shared::model::ClusterFlags::all()),
+            ..Default::default()
+        };
+        let mut target = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        target.options = Some(options);
+        let target = Arc::new(target);
+        assert!(target.is_force_redirect(PlaylistItemType::Live));
+        assert!(!without_redirect(Arc::clone(&target)).is_force_redirect(PlaylistItemType::Live));
+        assert!(target.is_force_redirect(PlaylistItemType::Live));
+    }
 
     fn client() -> WebPlayerClientDto {
         let list = |names: &[&str]| names.iter().map(ToString::to_string).collect();
