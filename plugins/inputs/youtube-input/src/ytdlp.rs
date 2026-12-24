@@ -53,12 +53,23 @@ pub fn find_ytdlp(custom_path: Option<&str>) -> Result<(String, String), Vec<Str
 ///
 /// Cache hits are retrieved from the KV store first. Missing videos are resolved in
 /// a single batch execution with `--no-warnings --no-playlist --print`.
+/// A non-empty `cookies_file` adds `--cookies <file>` before the video addresses; the
+/// path itself is never logged or returned in an error.
 pub fn resolve_streams(
     program: &str,
+    cookies_file: Option<&str>,
     video_ids: &[&str],
     ttl_minutes: u32,
     deadline: i64,
 ) -> Result<HashMap<String, ResolvedStream>, String> {
+    let cookies = cookies_file.map(str::trim).filter(|path| !path.is_empty());
+    if let Some(path) = cookies {
+        if path.starts_with('-') {
+            return Err(
+                "invalid ytdlp_cookies_file: the value must be a file path and must not start with '-'".to_string()
+            );
+        }
+    }
     let valid_instances = ["yt-dlp".to_string()];
     let mut results = HashMap::new();
     let mut missing_ids = Vec::new();
@@ -93,6 +104,10 @@ pub fn resolve_streams(
         .arg("%(id)s\t%(is_live)s\t%(url)s\t%(manifest_url)s")
         .timeout_secs(timeout_secs);
 
+    if let Some(path) = cookies {
+        cmd = cmd.arg("--cookies").arg(path);
+    }
+
     for id in &missing_ids {
         cmd = cmd.arg(format!("https://www.youtube.com/watch?v={id}"));
     }
@@ -102,7 +117,12 @@ pub fn resolve_streams(
     // status alone says nothing about the others: read stdout first and fail only when nothing resolved.
     let first_error = || {
         let stderr_str = String::from_utf8_lossy(&output.stderr);
-        stderr_str.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("yt-dlp process failed").to_string()
+        let line = stderr_str.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("yt-dlp process failed");
+        // yt-dlp may name the cookies file in its error; the path must not reach a log line.
+        match cookies {
+            Some(path) => line.replace(path, "<cookies file>"),
+            None => line.to_string(),
+        }
     };
     let resolved_before = results.len();
 
@@ -138,11 +158,23 @@ pub fn resolve_streams(
 
     if !output.success() {
         if results.len() == resolved_before {
-            return Err(first_error());
+            return Err(with_cookies_hint(&first_error(), cookies.is_some()));
         }
         warn!("yt-dlp resolved only part of the batch: {}", first_error());
     }
     Ok(results)
+}
+
+/// Adds a cookies hint to the bot-check error, keeping the original message verbatim.
+fn with_cookies_hint(message: &str, cookies_set: bool) -> String {
+    if !message.contains("Sign in to confirm") {
+        return message.to_string();
+    }
+    if cookies_set {
+        format!("{message} Hint: renew ytdlp_cookies_file - export cookies.txt again, because cookies expire.")
+    } else {
+        format!("{message} Hint: set ytdlp_cookies_file to a cookies.txt exported from a signed-in browser session.")
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -221,7 +253,7 @@ incomplete\tonly_two_parts\n\
 ";
         mock::process_respond("/app/bin/yt-dlp", ok_process(stdout));
 
-        let results = resolve_streams("/app/bin/yt-dlp", &["vid1", "vid2"], 120, 1_030).expect("resolves");
+        let results = resolve_streams("/app/bin/yt-dlp", None, &["vid1", "vid2"], 120, 1_030).expect("resolves");
         assert_eq!(results.len(), 2);
         assert_eq!(
             results.get("vid1"),
@@ -233,7 +265,7 @@ incomplete\tonly_two_parts\n\
         );
 
         // Cached items are reused on subsequent call without running yt-dlp
-        let cached_results = resolve_streams("/app/bin/yt-dlp", &["vid1"], 120, 1_030).expect("cached");
+        let cached_results = resolve_streams("/app/bin/yt-dlp", None, &["vid1"], 120, 1_030).expect("cached");
         assert_eq!(cached_results.len(), 1);
         assert_eq!(mock::process_runs().len(), 1); // no new process run
     }
@@ -246,7 +278,7 @@ incomplete\tonly_two_parts\n\
         let stderr = "\n\nERROR: [youtube] vid1: Video unavailable\nTraceback (most recent call last):\n";
         mock::process_respond("yt-dlp", err_process(1, stderr));
 
-        let err = resolve_streams("yt-dlp", &["vid1"], 120, 1_030).expect_err("fails");
+        let err = resolve_streams("yt-dlp", None, &["vid1"], 120, 1_030).expect_err("fails");
         assert_eq!(err, "ERROR: [youtube] vid1: Video unavailable");
     }
 
@@ -262,12 +294,12 @@ incomplete\tonly_two_parts\n\
                 stderr: b"ERROR: [youtube] vid2: Private video\n".to_vec(),
             }),
         );
-        let resolved = resolve_streams("yt-dlp", &["vid1", "vid2"], 120, 1_030).expect("vid1 resolves");
+        let resolved = resolve_streams("yt-dlp", None, &["vid1", "vid2"], 120, 1_030).expect("vid1 resolves");
         assert_eq!(resolved.len(), 1);
         assert!(resolved.contains_key("vid1"));
 
         mock::process_respond("yt-dlp", err_process(1, "ERROR: [youtube] vid3: Private video\n"));
-        let err = resolve_streams("yt-dlp", &["vid3"], 120, 1_030).expect_err("nothing resolved");
+        let err = resolve_streams("yt-dlp", None, &["vid3"], 120, 1_030).expect_err("nothing resolved");
         assert_eq!(err, "ERROR: [youtube] vid3: Private video");
     }
 
@@ -282,8 +314,119 @@ incomplete\tonly_two_parts\n\
                 "vid2\tFalse\thttps://stream.example/vid2.mp4\tNA\n",
             )),
         );
-        let resolved = resolve_streams("yt-dlp", &["vid1", "vid2"], 120, 1_030).expect("both resolve");
+        let resolved = resolve_streams("yt-dlp", None, &["vid1", "vid2"], 120, 1_030).expect("both resolve");
         assert_eq!(resolved["vid1"].url, "https://manifest.example/master.m3u8");
         assert_eq!(resolved["vid2"].url, "https://stream.example/vid2.mp4");
+    }
+
+    #[test]
+    fn cookies_file_is_passed_as_two_arguments_before_the_video_addresses() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond("yt-dlp", ok_process("vid1\tFalse\thttps://stream.example/vid1.mp4\n"));
+
+        let resolved = resolve_streams("yt-dlp", Some("/config/cookies.txt"), &["vid1"], 120, 1_030).expect("resolves");
+        assert_eq!(resolved.len(), 1);
+
+        let runs = mock::process_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].args,
+            vec![
+                "--no-warnings",
+                "--no-playlist",
+                "-f",
+                "best[protocol^=m3u8]/best[ext=mp4][protocol^=http]/best/bestvideo*[protocol^=m3u8]",
+                "--print",
+                "%(id)s\t%(is_live)s\t%(url)s\t%(manifest_url)s",
+                "--cookies",
+                "/config/cookies.txt",
+                "https://www.youtube.com/watch?v=vid1",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_blank_cookies_file_passes_no_argument() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond("yt-dlp", ok_process("vid1\tFalse\thttps://stream.example/vid1.mp4\n"));
+
+        resolve_streams("yt-dlp", Some("   "), &["vid1"], 120, 1_030).expect("resolves");
+
+        let runs = mock::process_runs();
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].args.iter().any(|arg| arg == "--cookies"), "{:?}", runs[0].args);
+    }
+
+    #[test]
+    fn a_cookies_value_starting_with_a_dash_is_refused_without_a_run() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond("yt-dlp", ok_process("vid1\tFalse\thttps://stream.example/vid1.mp4\n"));
+
+        let err = resolve_streams("yt-dlp", Some("-x"), &["vid1"], 120, 1_030).expect_err("refused");
+        assert_eq!(err, "invalid ytdlp_cookies_file: the value must be a file path and must not start with '-'");
+        assert!(!err.contains("-x"), "{err}");
+        assert!(mock::process_runs().is_empty());
+    }
+
+    #[test]
+    fn the_bot_check_error_gains_a_hint_to_set_a_cookies_file() {
+        mock::reset();
+        mock::set_now(1_000);
+        let stderr = "ERROR: [youtube] vid1: Sign in to confirm you're not a bot. Use --cookies.\n";
+        mock::process_respond("yt-dlp", err_process(1, stderr));
+
+        let err = resolve_streams("yt-dlp", None, &["vid1"], 120, 1_030).expect_err("bot check");
+        assert_eq!(
+            err,
+            "ERROR: [youtube] vid1: Sign in to confirm you're not a bot. Use --cookies. \
+             Hint: set ytdlp_cookies_file to a cookies.txt exported from a signed-in browser session."
+        );
+    }
+
+    #[test]
+    fn the_bot_check_error_with_a_cookies_file_gains_a_renew_hint_without_the_path() {
+        mock::reset();
+        mock::set_now(1_000);
+        let stderr = "ERROR: [youtube] vid1: Sign in to confirm you're not a bot. Use --cookies.\n";
+        mock::process_respond("yt-dlp", err_process(1, stderr));
+
+        let err = resolve_streams("yt-dlp", Some("/config/cookies.txt"), &["vid1"], 120, 1_030).expect_err("bot check");
+        assert_eq!(
+            err,
+            "ERROR: [youtube] vid1: Sign in to confirm you're not a bot. Use --cookies. \
+             Hint: renew ytdlp_cookies_file - export cookies.txt again, because cookies expire."
+        );
+        assert!(!err.contains("/config/cookies.txt"), "{err}");
+
+        let runs = mock::process_runs();
+        assert_eq!(runs.len(), 1);
+        assert!(
+            runs[0].args.windows(2).any(|pair| pair[0] == "--cookies" && pair[1] == "/config/cookies.txt"),
+            "{:?}",
+            runs[0].args
+        );
+    }
+
+    #[test]
+    fn an_error_line_naming_the_cookies_path_is_scrubbed() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond("yt-dlp", err_process(1, "ERROR: unable to load cookies from /config/cookies.txt\n"));
+
+        let err = resolve_streams("yt-dlp", Some("/config/cookies.txt"), &["vid1"], 120, 1_030).expect_err("fails");
+        assert_eq!(err, "ERROR: unable to load cookies from <cookies file>");
+    }
+
+    #[test]
+    fn other_errors_gain_no_cookies_hint() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::process_respond("yt-dlp", err_process(1, "ERROR: [youtube] vid1: Video unavailable\n"));
+
+        let err = resolve_streams("yt-dlp", Some("/config/cookies.txt"), &["vid1"], 120, 1_030).expect_err("fails");
+        assert_eq!(err, "ERROR: [youtube] vid1: Video unavailable");
     }
 }

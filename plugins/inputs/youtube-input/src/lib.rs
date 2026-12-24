@@ -28,6 +28,8 @@ mod plugin {
         pub resolver: String,
         #[serde(default)]
         pub ytdlp_path: String,
+        #[serde(default)]
+        pub ytdlp_cookies_file: String,
         #[serde(default = "default_mode")]
         pub mode: String,
         #[serde(default = "default_max_uploads")]
@@ -50,6 +52,7 @@ mod plugin {
     pub(super) struct InputOverrides {
         pub(super) resolver: Option<String>,
         pub(super) ytdlp_path: Option<String>,
+        pub(super) ytdlp_cookies_file: Option<String>,
         pub(super) mode: Option<String>,
         pub(super) max_uploads: Option<u32>,
         pub(super) cache_ttl_minutes: Option<u32>,
@@ -79,6 +82,7 @@ mod plugin {
             match key.as_str() {
                 "resolver" => overrides.resolver = Some(value.to_string()),
                 "ytdlp_path" => overrides.ytdlp_path = Some(value.to_string()),
+                "ytdlp_cookies_file" => overrides.ytdlp_cookies_file = Some(value.to_string()),
                 "mode" => overrides.mode = Some(value.to_string()),
                 "max_uploads" => match value.parse::<u32>() {
                     Ok(limit) => overrides.max_uploads = Some(limit),
@@ -112,7 +116,7 @@ mod plugin {
 
     enum StreamResolver<'a> {
         Invidious { instances: &'a [String], active_cursor: &'a mut usize },
-        YtDlp { program: String },
+        YtDlp { program: String, cookies_file: Option<String> },
     }
 
     impl<'a> StreamResolver<'a> {
@@ -128,8 +132,9 @@ mod plugin {
                 Self::Invidious { instances, active_cursor } => {
                     resolver::resolve_stream(video_id, instances, active_cursor, ttl_minutes, deadline)
                 }
-                Self::YtDlp { program } => {
-                    let mut map = ytdlp::resolve_streams(program, &[video_id], ttl_minutes, deadline)?;
+                Self::YtDlp { program, cookies_file } => {
+                    let mut map =
+                        ytdlp::resolve_streams(program, cookies_file.as_deref(), &[video_id], ttl_minutes, deadline)?;
                     map.remove(video_id).ok_or_else(|| format!("failed to resolve stream for video {video_id}"))
                 }
             }
@@ -166,7 +171,9 @@ mod plugin {
                     }
                     Ok(results)
                 }
-                Self::YtDlp { program } => ytdlp::resolve_streams(program, video_ids, ttl_minutes, deadline),
+                Self::YtDlp { program, cookies_file } => {
+                    ytdlp::resolve_streams(program, cookies_file.as_deref(), video_ids, ttl_minutes, deadline)
+                }
             }
         }
     }
@@ -268,7 +275,15 @@ mod plugin {
                     .or_else(|| (!settings.ytdlp_path.is_empty()).then_some(settings.ytdlp_path.as_str()));
                 let (program, _version) =
                     ytdlp::find_ytdlp(custom_path).map_err(|tried| ytdlp::not_found_error(&tried))?;
-                StreamResolver::YtDlp { program }
+                // The cookies path is a credential location: it stays out of every log line and error.
+                let cookies_file = overrides
+                    .ytdlp_cookies_file
+                    .as_deref()
+                    .or_else(|| {
+                        (!settings.ytdlp_cookies_file.trim().is_empty()).then_some(settings.ytdlp_cookies_file.trim())
+                    })
+                    .map(str::to_string);
+                StreamResolver::YtDlp { program, cookies_file }
             } else {
                 StreamResolver::Invidious { instances, active_cursor: &mut active_cursor }
             };
@@ -743,6 +758,7 @@ mod tests {
         let overrides = plugin::input_overrides(&request(&[
             ("resolver", "yt-dlp"),
             ("ytdlp_path", "/custom/bin/yt-dlp"),
+            ("ytdlp_cookies_file", "/input/cookies.txt"),
             ("mode", "live_only"),
             ("max_uploads", "5"),
             ("cache_ttl_minutes", "30"),
@@ -751,6 +767,7 @@ mod tests {
         ]));
         assert_eq!(overrides.resolver.as_deref(), Some("yt-dlp"));
         assert_eq!(overrides.ytdlp_path.as_deref(), Some("/custom/bin/yt-dlp"));
+        assert_eq!(overrides.ytdlp_cookies_file.as_deref(), Some("/input/cookies.txt"));
         assert_eq!(overrides.mode.as_deref(), Some("live_only"));
         assert_eq!(overrides.max_uploads, Some(5));
         assert_eq!(overrides.cache_ttl_minutes, Some(30));
@@ -1365,8 +1382,8 @@ mod tests {
         let runs = mock::process_runs();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].args, vec!["--version"]);
-        assert!(runs[1].args.contains(&"https://www.youtube.com/watch?v=vid1".to_string()));
-        assert!(runs[1].args.contains(&"https://www.youtube.com/watch?v=vid2".to_string()));
+        assert!(runs[1].args.iter().any(|arg| arg == "https://www.youtube.com/watch?v=vid1"));
+        assert!(runs[1].args.iter().any(|arg| arg == "https://www.youtube.com/watch?v=vid2"));
     }
 
     #[test]
@@ -1385,5 +1402,125 @@ mod tests {
         let err = plugin::YoutubeInputPlugin::fetch_playlist(&req).unwrap_err();
         assert!(err.contains("yt-dlp not found (tried /app/bin/yt-dlp, yt-dlp)"), "{err}");
         assert!(err.contains("see the youtube-input documentation"), "{err}");
+    }
+
+    fn ytdlp_version_and_batch(stdout: &str) {
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: b"2024.11.04\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+    }
+
+    #[test]
+    fn an_input_override_cookies_file_wins_over_the_plugin_setting() {
+        let _settings = lock_settings();
+        mock::reset();
+        mock::set_now(1_000);
+        mock::set_config(r#"{"resolver": "yt-dlp", "ytdlp_cookies_file": "/settings/cookies.txt"}"#);
+        assert!(plugin::Settings::reload().is_ok());
+
+        ytdlp_version_and_batch("dQw4w9WgXcQ\tFalse\thttps://stream.example/rick.mp4\n");
+        let mut req = request(&[("ytdlp_cookies_file", "/input/cookies.txt")]);
+        req.url = "dQw4w9WgXcQ".to_string();
+        let channels = plugin::YoutubeInputPlugin::fetch_playlist(&req).expect("yt-dlp resolves");
+        assert_eq!(channels.len(), 1);
+
+        // Without the override the plugin setting is used again, for another video.
+        ytdlp_version_and_batch("abc12345678\tFalse\thttps://stream.example/other.mp4\n");
+        let mut req = request(&[]);
+        req.url = "abc12345678".to_string();
+        let channels = plugin::YoutubeInputPlugin::fetch_playlist(&req).expect("setting resolves");
+        assert_eq!(channels.len(), 1);
+
+        let runs = mock::process_runs();
+        assert_eq!(runs.len(), 4, "version probe and batch run per fetch");
+        let first_batch = &runs[1].args;
+        assert!(
+            first_batch.windows(2).any(|pair| pair[0] == "--cookies" && pair[1] == "/input/cookies.txt"),
+            "{first_batch:?}"
+        );
+        assert!(!first_batch.iter().any(|arg| arg == "/settings/cookies.txt"), "{first_batch:?}");
+        let second_batch = &runs[3].args;
+        assert!(
+            second_batch.windows(2).any(|pair| pair[0] == "--cookies" && pair[1] == "/settings/cookies.txt"),
+            "{second_batch:?}"
+        );
+    }
+
+    #[test]
+    fn a_bot_check_error_names_the_cookies_hint_for_the_input() {
+        let _settings = lock_settings();
+        mock::reset();
+        mock::set_now(1_000);
+        mock::set_config("{}");
+        assert!(plugin::Settings::reload().is_ok());
+
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: b"2024.11.04\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(1),
+                stdout: Vec::new(),
+                stderr: b"ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot. Use --cookies.\n".to_vec(),
+            }),
+        );
+
+        let mut req = request(&[("resolver", "yt-dlp")]);
+        req.url = "dQw4w9WgXcQ".to_string();
+        let err = plugin::YoutubeInputPlugin::fetch_playlist(&req).unwrap_err();
+        assert!(err.contains("Sign in to confirm you're not a bot"), "{err}");
+        assert!(err.contains("Hint: set ytdlp_cookies_file"), "{err}");
+    }
+
+    #[test]
+    fn a_bot_check_error_with_a_cookies_file_asks_to_renew_it_without_the_path() {
+        let _settings = lock_settings();
+        mock::reset();
+        mock::set_now(1_000);
+        mock::set_config("{}");
+        assert!(plugin::Settings::reload().is_ok());
+
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: b"2024.11.04\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(1),
+                stdout: Vec::new(),
+                stderr: b"ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot. Use --cookies.\n".to_vec(),
+            }),
+        );
+
+        let mut req = request(&[("resolver", "yt-dlp"), ("ytdlp_cookies_file", "/input/cookies.txt")]);
+        req.url = "dQw4w9WgXcQ".to_string();
+        let err = plugin::YoutubeInputPlugin::fetch_playlist(&req).unwrap_err();
+        assert!(err.contains("Sign in to confirm you're not a bot"), "{err}");
+        assert!(err.contains("Hint: renew ytdlp_cookies_file"), "{err}");
+        assert!(!err.contains("/input/cookies.txt"), "the path stays out of the input error: {err}");
     }
 }
