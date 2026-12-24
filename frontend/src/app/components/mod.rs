@@ -74,6 +74,8 @@ mod toastr;
 mod toggle_switch;
 pub mod tv_channels;
 mod userlist;
+#[allow(dead_code, unused_imports)] // web player titles components are not linked from any page yet
+pub mod web_player;
 mod websocket_status;
 
 mod cluster_flags_input;

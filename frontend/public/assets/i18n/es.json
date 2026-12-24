@@ -3575,7 +3575,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Mejor calidad",
     "DEDUPLICATE_KEEP_FIRST": "Primero",
     "TV_CHANNEL_SCHEDULE_MODE": "Modo de reproducción",
-    "TV_CHANNEL_SCHEDULE_START": "Hora de inicio"
+    "TV_CHANNEL_SCHEDULE_START": "Hora de inicio",
+    "WEB_PLAYER_MOVIES": "Películas",
+    "WEB_PLAYER_SERIES": "Series",
+    "WEB_PLAYER_PLAY": "Reproducir",
+    "WEB_PLAYER_NO_TITLES": "No se encontraron títulos",
+    "WEB_PLAYER_LOAD_FAILED": "No se pudo cargar el catálogo",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Título no encontrado",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "No se pudieron cargar los detalles del título",
+    "WEB_PLAYER_NO_EPISODES": "No hay episodios disponibles",
+    "WEB_PLAYER_SEASON_NUMBER": "Temporada {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Reproducir episodio {episode}: {title}"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",

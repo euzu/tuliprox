@@ -3583,7 +3583,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Best quality",
     "DEDUPLICATE_KEEP_FIRST": "First",
     "TV_CHANNEL_SCHEDULE_MODE": "Play mode",
-    "TV_CHANNEL_SCHEDULE_START": "Start time"
+    "TV_CHANNEL_SCHEDULE_START": "Start time",
+    "WEB_PLAYER_MOVIES": "Movies",
+    "WEB_PLAYER_SERIES": "Series",
+    "WEB_PLAYER_PLAY": "Play",
+    "WEB_PLAYER_NO_TITLES": "No titles found",
+    "WEB_PLAYER_LOAD_FAILED": "Failed to load catalog",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Title not found",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Failed to load title details",
+    "WEB_PLAYER_NO_EPISODES": "No episodes available",
+    "WEB_PLAYER_SEASON_NUMBER": "Season {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Play episode {episode}: {title}"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",

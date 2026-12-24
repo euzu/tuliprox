@@ -3575,7 +3575,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "أفضل جودة",
     "DEDUPLICATE_KEEP_FIRST": "الأول",
     "TV_CHANNEL_SCHEDULE_MODE": "وضع التشغيل",
-    "TV_CHANNEL_SCHEDULE_START": "وقت البدء"
+    "TV_CHANNEL_SCHEDULE_START": "وقت البدء",
+    "WEB_PLAYER_MOVIES": "أفلام",
+    "WEB_PLAYER_SERIES": "مسلسلات",
+    "WEB_PLAYER_PLAY": "تشغيل",
+    "WEB_PLAYER_NO_TITLES": "لم يتم العثور على عناوين",
+    "WEB_PLAYER_LOAD_FAILED": "فشل تحميل الكتالوج",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "العنوان غير موجود",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "فشل تحميل تفاصيل العنوان",
+    "WEB_PLAYER_NO_EPISODES": "لا توجد حلقات متاحة",
+    "WEB_PLAYER_SEASON_NUMBER": "الموسم {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",

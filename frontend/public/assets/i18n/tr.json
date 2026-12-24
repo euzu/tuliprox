@@ -3583,7 +3583,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "En iyi kalite",
     "DEDUPLICATE_KEEP_FIRST": "İlk",
     "TV_CHANNEL_SCHEDULE_MODE": "Oynatma modu",
-    "TV_CHANNEL_SCHEDULE_START": "Başlangıç zamanı"
+    "TV_CHANNEL_SCHEDULE_START": "Başlangıç zamanı",
+    "WEB_PLAYER_MOVIES": "Filmler",
+    "WEB_PLAYER_SERIES": "Diziler",
+    "WEB_PLAYER_PLAY": "Oynat",
+    "WEB_PLAYER_NO_TITLES": "Başlık bulunamadı",
+    "WEB_PLAYER_LOAD_FAILED": "Katalog yüklenemedi",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Başlık bulunamadı",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Başlık ayrıntıları yüklenemedi",
+    "WEB_PLAYER_NO_EPISODES": "Kullanılabilir bölüm yok",
+    "WEB_PLAYER_SEASON_NUMBER": "Sezon {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",

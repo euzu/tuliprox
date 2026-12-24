@@ -3575,7 +3575,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Лучшее качество",
     "DEDUPLICATE_KEEP_FIRST": "Первый",
     "TV_CHANNEL_SCHEDULE_MODE": "Режим воспроизведения",
-    "TV_CHANNEL_SCHEDULE_START": "Время начала"
+    "TV_CHANNEL_SCHEDULE_START": "Время начала",
+    "WEB_PLAYER_MOVIES": "Фильмы",
+    "WEB_PLAYER_SERIES": "Сериалы",
+    "WEB_PLAYER_PLAY": "Воспроизвести",
+    "WEB_PLAYER_NO_TITLES": "Записи не найдены",
+    "WEB_PLAYER_LOAD_FAILED": "Не удалось загрузить каталог",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Запись не найдена",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Не удалось загрузить сведения о записи",
+    "WEB_PLAYER_NO_EPISODES": "Нет доступных эпизодов",
+    "WEB_PLAYER_SEASON_NUMBER": "Сезон {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Воспроизвести эпизод {episode}: {title}"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Буфер обмена не поддерживается.\nВаш браузер или текущий контекст не позволяют доступ к буферу обмена.\nПожалуйста, используйте HTTPS или localhost.",

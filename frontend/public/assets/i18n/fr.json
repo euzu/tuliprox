@@ -3583,7 +3583,17 @@
     "DEDUPLICATE_KEEP_BEST_QUALITY": "Meilleure qualité",
     "DEDUPLICATE_KEEP_FIRST": "Premier",
     "TV_CHANNEL_SCHEDULE_MODE": "Mode de lecture",
-    "TV_CHANNEL_SCHEDULE_START": "Heure de début"
+    "TV_CHANNEL_SCHEDULE_START": "Heure de début",
+    "WEB_PLAYER_MOVIES": "Films",
+    "WEB_PLAYER_SERIES": "Séries",
+    "WEB_PLAYER_PLAY": "Lire",
+    "WEB_PLAYER_NO_TITLES": "Aucun titre trouvé",
+    "WEB_PLAYER_LOAD_FAILED": "Échec du chargement du catalogue",
+    "WEB_PLAYER_DETAIL_NOT_FOUND": "Titre introuvable",
+    "WEB_PLAYER_DETAIL_LOAD_FAILED": "Échec du chargement des détails du titre",
+    "WEB_PLAYER_NO_EPISODES": "Aucun épisode disponible",
+    "WEB_PLAYER_SEASON_NUMBER": "Saison {season}",
+    "WEB_PLAYER_PLAY_EPISODE": "Lire l'épisode {episode} : {title}"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
