@@ -560,9 +560,22 @@ fn use_title_detail_loader(
     (state, standalone_backdrop)
 }
 
+/// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
+const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
+
+/// Notes a user without the right to save positions; every other error leaves them unknown.
+fn forbidden(gate: &WebProgressGate, err: &Error) -> bool {
+    let forbidden = is_forbidden_error(err);
+    if forbidden {
+        gate.mark_forbidden();
+    }
+    forbidden
+}
+
 struct ProgressLoaderOut {
     movie: Option<WatchProgressDto>,
     episodes: Rc<HashMap<u32, WatchProgressDto>>,
+    /// A title without an entry was never watched.
     loaded: bool,
 }
 
@@ -593,16 +606,19 @@ fn use_title_progress_loader(
             let (movie_h, episodes_h, loaded_h) = (movie_h.clone(), episodes_h.clone(), loaded_h.clone());
             spawn_local(async move {
                 gate.saves_done().await;
-                match kind {
+                // Only a full answer proves that nothing is stored. Without one the player asks again at the start.
+                let complete = match kind {
                     TitleKind::Movies => {
                         let res = service.get_one(WatchProgressKind::Movie, virtual_id).await;
                         if !guard.borrow().is_current(gen) {
                             return;
                         }
                         match res {
-                            Ok(dto) => movie_h.set(dto),
-                            Err(err) if is_forbidden_error(&err) => gate.mark_forbidden(),
-                            Err(_) => {}
+                            Ok(dto) => {
+                                movie_h.set(dto);
+                                true
+                            }
+                            Err(err) => forbidden(&gate, &err),
                         }
                     }
                     TitleKind::Series => {
@@ -612,19 +628,20 @@ fn use_title_progress_loader(
                         }
                         match res {
                             Ok(items) => {
+                                let complete = progress_list_complete(items.len());
                                 let map = items
                                     .into_iter()
                                     .filter(|item| item.series_id.is_none_or(|sid| sid == virtual_id))
                                     .map(|item| (item.item_id, item))
                                     .collect::<HashMap<u32, WatchProgressDto>>();
                                 episodes_h.set(Rc::new(map));
+                                complete
                             }
-                            Err(err) if is_forbidden_error(&err) => gate.mark_forbidden(),
-                            Err(_) => {}
+                            Err(err) => forbidden(&gate, &err),
                         }
                     }
-                }
-                loaded_h.set(true);
+                };
+                loaded_h.set(complete);
             });
         }
         || ()
@@ -718,5 +735,26 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
                 </div>
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_page_of_positions_does_not_prove_a_missing_one() {
+        assert!(progress_list_complete(0));
+        assert!(progress_list_complete(PROGRESS_LIST_LIMIT - 1));
+        assert!(!progress_list_complete(PROGRESS_LIST_LIMIT));
+    }
+
+    #[test]
+    fn only_a_refused_read_counts_as_an_answer() {
+        let gate = WebProgressGate::default();
+        assert!(!forbidden(&gate, &Error::NotFound));
+        assert!(!gate.is_forbidden());
+        assert!(forbidden(&gate, &Error::Forbidden(String::new())));
+        assert!(gate.is_forbidden());
     }
 }
