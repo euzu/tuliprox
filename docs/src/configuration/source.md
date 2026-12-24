@@ -846,7 +846,8 @@ one entry, and each `auto` becomes an entry with its former input. Priorities, o
 references stay, and the old `source.yml` is kept in the backup directory. If the file has a layout that cannot be
 changed in place, it is written new without its comments. A file with `${env:...}` in a number or a switch, for example
 `max_connections: ${env:MAX}`, can not be moved. The start logs a warning, and the old form keeps working. A
-guide whose address is a variable that contains `auto` also stays in its input.
+guide whose whole address is one variable, for example `url: ${env:GUIDE}`, also stays in its input, because the
+variable can mean `auto` or a real address.
 
 With `auto_write_config_files: false` the file is not touched. The old form keeps working, and the Source Editor converts
 it when you save there.

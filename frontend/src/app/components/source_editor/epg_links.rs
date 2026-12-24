@@ -134,7 +134,7 @@ pub(crate) fn move_epg_sources(blocks: &mut [Block], named: Option<Vec<NamedEpgS
         inputs: inputs.iter().map(|input| input.as_ref().clone()).collect(),
         ..SourcesConfigDto::default()
     };
-    if sources.move_epg_sources(|url| url.eq_ignore_ascii_case("auto")) {
+    if sources.move_epg_sources() {
         for (input, moved) in inputs.iter_mut().zip(sources.inputs) {
             **input = Rc::new(moved);
         }

@@ -65,7 +65,11 @@ fn checked_source(form: &NamedEpgSourceDto, taken: &[String]) -> Result<NamedEpg
     if source.url.is_empty() {
         return Err("MESSAGES.EPG_SOURCE_URL_REQUIRED");
     }
-    let is_auto = source.source_type == EpgSourceTypeDto::Xmltv && source.url.eq_ignore_ascii_case(AUTO_URL);
+    let is_auto = source.url.eq_ignore_ascii_case(AUTO_URL);
+    // A calendar has no account that could deliver it.
+    if is_auto && source.source_type == EpgSourceTypeDto::Ics {
+        return Err("MESSAGES.EPG_SOURCE_URL_REQUIRED");
+    }
     if is_auto && source.input.is_none() {
         return Err("MESSAGES.EPG_SOURCE_INPUT_REQUIRED");
     }
@@ -145,6 +149,10 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
                     Some(TYPE_ICS) => EpgSourceTypeDto::Ics,
                     _ => EpgSourceTypeDto::Xmltv,
                 };
+                if source_type == EpgSourceTypeDto::Ics && form_state.form.input.is_some() {
+                    form_state.dispatch(NamedEpgSourceFormAction::Account(None));
+                    form_state.dispatch(NamedEpgSourceFormAction::Url(String::new()));
+                }
                 form_state.dispatch(NamedEpgSourceFormAction::SourceType(source_type));
             })
         };
@@ -283,7 +291,8 @@ mod tests {
         assert_eq!(account(&form).as_deref(), Some("main"));
         assert_eq!(account(&NamedEpgSourceDto { url: "/data/x.xml".into(), ..form.clone() }), None);
         let calendar = NamedEpgSourceDto { source_type: EpgSourceTypeDto::Ics, channel_id: Some("f1".into()), ..form };
-        assert_eq!(account(&calendar), None);
+        assert_eq!(checked_source(&calendar, &[]).unwrap_err(), "MESSAGES.EPG_SOURCE_URL_REQUIRED");
+        assert_eq!(account(&NamedEpgSourceDto { url: "/data/f1.ics".into(), ..calendar }), None);
     }
 
     #[test]

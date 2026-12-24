@@ -8,9 +8,9 @@ impl SourcesConfigDto {
     /// Gives every EPG source that is defined in an input a name in `epg_sources`. Inputs with the same source share
     /// one entry, an `auto` source keeps its input as account. Returns whether anything was moved.
     ///
-    /// `is_auto` tells whether an address means `auto`. An env reference that means `auto` stays in its input: moved,
-    /// it would need an account that is wrong as soon as the variable names a real address.
-    pub fn move_epg_sources(&mut self, is_auto: impl Fn(&str) -> bool) -> bool {
+    /// An address that is only a variable stays in its input: its value can be a real address today and `auto`
+    /// tomorrow, and only the second one may name an account.
+    pub fn move_epg_sources(&mut self) -> bool {
         let mut named = self.epg_sources.take().unwrap_or_default();
         let mut is_moved = false;
         // Libraries have no guide, their epg block is ignored.
@@ -20,13 +20,11 @@ impl SourcesConfigDto {
             // The same source twice in one input is loaded once, so both get the same link.
             let mut moved: Vec<(String, String)> = Vec::new();
             for source in sources.iter_mut() {
-                if source.link_name().is_some() || source.url.trim().is_empty() {
+                let url = source.url.trim();
+                if source.link_name().is_some() || url.is_empty() || is_variable(url) {
                     continue;
                 }
-                let is_auto = is_auto(source.url.trim());
-                if is_auto && !source.url.trim().eq_ignore_ascii_case(AUTO_URL) {
-                    continue;
-                }
+                let is_auto = url.eq_ignore_ascii_case(AUTO_URL);
                 let account =
                     (source.source_type == EpgSourceTypeDto::Xmltv && is_auto).then(|| input.name.trim().to_string());
                 let entry = named_source(source, account);
@@ -101,13 +99,17 @@ fn name_from_url(url: &str) -> String {
     if name.is_empty() || name.contains("${") { "epg" } else { name }.to_string()
 }
 
+fn is_variable(url: &str) -> bool {
+    url.strip_prefix("${env:").and_then(|rest| rest.strip_suffix('}')).is_some_and(|name| !name.contains('}'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn moved(yaml: &str) -> (SourcesConfigDto, bool) {
         let mut sources: SourcesConfigDto = crate::utils::yaml_from_str(yaml).expect("sources");
-        let is_moved = sources.move_epg_sources(|url| url.eq_ignore_ascii_case("auto") || url == "${env:AUTO}");
+        let is_moved = sources.move_epg_sources();
         (sources, is_moved)
     }
 
@@ -138,6 +140,7 @@ inputs:
         - {url: "http://user:secret@guide.invalid:8080/x.xml?token=t", priority: 3}
         - {url: "http://user:secret@guide.invalid:8080/x.xml?token=t", cache_duration: 1h}
         - {url: "${env:GUIDE}"}
+        - {url: "${env:HOST}/${env:FILE}"}
         - {source: guide.invalid}
 sources: []
 "#,
@@ -150,6 +153,7 @@ sources: []
                 ("-", 0, false),
                 ("guide.invalid_2", 3, false),
                 ("guide.invalid_2", 0, false),
+                ("-", 0, false),
                 ("epg", 0, false),
                 ("guide.invalid", 0, false)
             ]
@@ -162,11 +166,11 @@ sources: []
                 ("guide.invalid", "http://other.invalid/x.xml", None),
                 ("a_epg", "auto", Some("a")),
                 ("guide.invalid_2", "http://user:secret@guide.invalid:8080/x.xml?token=t", None),
-                ("epg", "${env:GUIDE}", None),
+                ("epg", "${env:HOST}/${env:FILE}", None),
             ]
         );
         let mut again = sources.clone();
-        assert!(!again.move_epg_sources(|url| url.eq_ignore_ascii_case("auto") || url == "${env:AUTO}"));
+        assert!(!again.move_epg_sources());
         assert_eq!(again, sources);
     }
 

@@ -13,10 +13,7 @@ use shared::{
     model::{ConfigDto, EpgSourceDto, NamedEpgSourceDto, SourcesConfigDto},
 };
 use std::{collections::HashSet, ops::Range, path::Path};
-use tuliprox_core::{
-    model::Config,
-    utils::{resolve_env_var, EnvResolvingReader},
-};
+use tuliprox_core::{model::Config, utils::EnvResolvingReader};
 
 #[derive(serde::Deserialize)]
 struct Document {
@@ -96,7 +93,7 @@ async fn moved_text(text: &str) -> Result<Option<String>, TuliproxError> {
     };
     let before: SourcesConfigDto = shared::utils::yaml_from_str(text).map_err(|err| parse_error(&err))?;
     let mut after = before.clone();
-    if !after.move_epg_sources(|url| resolve_env_var(url).trim().eq_ignore_ascii_case("auto")) {
+    if !after.move_epg_sources() {
         return Ok(None);
     }
     let edited = edited_text(text, &before, &after)
@@ -157,6 +154,17 @@ fn edited_text(text: &str, before: &SourcesConfigDto, after: &SourcesConfigDto) 
     apply_scalar_edits(text, edits)
 }
 
+/// The comment of a line, without a `#` that belongs to a quoted text.
+fn line_comment(line: &str) -> Option<&str> {
+    let is_comment = |position: usize| {
+        let before = &line[..position];
+        (before.is_empty() || before.ends_with([' ', '\t']))
+            && before.matches('"').count() % 2 == 0
+            && before.matches('\'').count() % 2 == 0
+    };
+    line.match_indices('#').find(|(position, _)| is_comment(*position)).map(|(position, _)| line[position..].trim_end())
+}
+
 /// Replaces the source that owns `url` with `link`. Priority, logo choice and comments of a block item stay.
 fn link_edit(text: &str, url: &Range<usize>, link: &EpgSourceDto) -> Result<TextEdit, TuliproxError> {
     let name = quoted(link.link_name().unwrap_or_default())?;
@@ -172,7 +180,20 @@ fn link_edit(text: &str, url: &Range<usize>, link: &EpgSourceDto) -> Result<Text
             .ok_or_else(|| refused("an EPG source is not closed"))?;
         let priority = if link.priority == 0 { String::new() } else { format!(", priority: {}", link.priority) };
         let logo = if link.logo_override { ", logo_override: true" } else { "" };
-        let replacement = format!("{{source: {name}{priority}{logo}}}");
+        let mut replacement = format!("{{source: {name}{priority}{logo}");
+        let comments: Vec<_> = text[start..end].lines().filter_map(line_comment).collect();
+        if !comments.is_empty() {
+            let newline = detect_newline(text);
+            let line_start = text[..start].rfind('\n').map_or(0, |found| found + 1);
+            let indent = " ".repeat(text[line_start..start].chars().count() + 2);
+            let line_break = format!("{newline}{indent}");
+            for comment in comments {
+                replacement.push_str(&line_break);
+                replacement.push_str(comment);
+            }
+            replacement.push_str(&line_break);
+        }
+        replacement.push('}');
         return Ok(TextEdit { range: start..end, replacement });
     }
 
@@ -340,6 +361,47 @@ inputs:
 # routing
 sources: []
 "#;
+
+    #[tokio::test]
+    async fn comments_inside_a_flow_mapping_stay() {
+        let text = r"inputs:
+  - name: a
+    type: m3u
+    url: http://a.invalid/list.m3u
+    epg:
+      sources:
+        - {
+            # the good one
+            url: 'http://guide.invalid/x.xml#part', # all channels
+            priority: 3
+          }
+        - {url: '${env:GUIDE}'}
+sources: []
+";
+        let expected = r#"epg_sources:
+  - name: guide.invalid
+    type: xmltv
+    url: http://guide.invalid/x.xml#part
+
+inputs:
+  - name: a
+    type: m3u
+    url: http://a.invalid/list.m3u
+    epg:
+      sources:
+        - {source: "guide.invalid", priority: 3
+            # the good one
+            # all channels
+            }
+        - {url: '${env:GUIDE}'}
+sources: []
+"#;
+        let before = shared::utils::yaml_from_str(text).expect("sources");
+        let mut after: SourcesConfigDto = Clone::clone(&before);
+        assert!(after.move_epg_sources());
+        assert_eq!(edited_text(text, &before, &after).expect("edited"), expected);
+        parse_and_validate_patched_text(expected, &after).expect("same configuration");
+    }
 
     #[tokio::test]
     async fn the_move_keeps_comments_references_and_guides() {
