@@ -1805,10 +1805,11 @@ pub(super) fn merged_catchup_members(groups: &[tuliprox_repository::PendingFailo
     members.len().saturating_sub(published)
 }
 
-/// Whether a successful run counts as a new publication. STRM and plugin outputs do not report what they wrote, so a
-/// target with one of them always counts.
-fn publishes(target: &ConfigTarget, lineup_written: bool) -> bool {
-    lineup_written || target.has_output(TargetType::Strm) || target.has_output(TargetType::Plugin)
+/// Whether a successful run counts as a new publication. STRM, plugin and Subsonic outputs do not report what they
+/// wrote, so a target with one of them always counts.
+pub(super) fn publishes(target: &ConfigTarget, lineup_written: bool) -> bool {
+    lineup_written
+        || [TargetType::Strm, TargetType::Plugin, TargetType::Subsonic].iter().any(|kind| target.has_output(*kind))
 }
 
 #[allow(clippy::too_many_lines)]

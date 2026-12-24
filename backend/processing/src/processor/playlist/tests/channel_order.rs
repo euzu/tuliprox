@@ -2,7 +2,7 @@
 //! channels first in saved order, unlisted channels keep their planned order behind them, and
 //! the group order computed before it does not move.
 
-use super::target::{finalize_playlist_view, PlaylistViewKind};
+use super::target::{finalize_playlist_view, publishes, PlaylistViewKind};
 use crate::processor::{playlist::overrides::ChannelOrderSet, sort::sort_playlist};
 use shared::{
     model::{
@@ -334,4 +334,15 @@ async fn the_saved_order_is_the_same_in_the_base_and_the_xtream_view() {
     let expected = vec![("c".to_string(), 1), ("a".to_string(), 2), ("b".to_string(), 3), ("d".to_string(), 4)];
     assert_eq!(summary(&base), expected);
     assert_eq!(summary(&xtream), expected);
+}
+
+#[test]
+fn an_output_without_a_write_report_always_counts_as_published() {
+    let target = |outputs: &str| target_from_yaml(&format!("name: Main\noutput: [{outputs}]\n"));
+    let m3u = target("{type: m3u}");
+
+    assert!(!publishes(&m3u, false));
+    assert!(publishes(&m3u, true));
+    assert!(publishes(&target("{type: m3u}, {type: subsonic}"), false));
+    assert!(publishes(&target("{type: m3u}, {type: strm, directory: strm, style: kodi}"), false));
 }
