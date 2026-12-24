@@ -1,5 +1,9 @@
 //! Keyboard actions of the player and the next-episode countdown, as pure logic.
 
+use super::media;
+use crate::hooks::is_interactive_target;
+use web_sys::KeyboardEvent;
+
 /// Seconds the panel waits before the next episode starts on its own.
 pub const NEXT_EPISODE_COUNTDOWN_SECS: u32 = 10;
 
@@ -38,10 +42,28 @@ pub(super) struct KeyGuard {
 }
 
 impl KeyGuard {
+    /// The guard of a press that reached the window. An open dialog keeps the keys for itself.
+    pub fn of(event: &KeyboardEvent, is_live: bool, pip_enabled: bool) -> Self {
+        Self {
+            ctrl: event.ctrl_key(),
+            alt: event.alt_key(),
+            meta: event.meta_key(),
+            default_prevented: event.default_prevented(),
+            target_blocked: is_interactive_target(event) || media::dialog_open(),
+            is_live,
+            pip_enabled,
+        }
+    }
+
     /// Whether the press is free for the player to claim.
     const fn free(self) -> bool {
         !self.ctrl && !self.alt && !self.meta && !self.default_prevented && !self.target_blocked
     }
+}
+
+impl PlayerAction {
+    /// Whether a held key does it again and again. The others would switch back and forth.
+    pub const fn repeats(self) -> bool { matches!(self, Self::SeekBy(_)) }
 }
 
 /// The action for `key`, or `None` when the press belongs to someone else.

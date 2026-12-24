@@ -182,6 +182,11 @@
     .tp__web-player-stage__screen {
       flex: 1 1 auto;
       aspect-ratio: auto;
+
+      video {
+        height: 100%;
+        aspect-ratio: auto;
+      }
     }
   }
 }

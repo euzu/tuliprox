@@ -12,7 +12,7 @@ use crate::{
         menu_item::MenuItem, music::library::InfiniteScrollTrigger, playlist::EpgGrid, LoadingIndicator, NoContent,
         SplitPane, TextButton,
     },
-    hooks::{is_interactive_target, use_key_down},
+    hooks::use_key_down,
     i18n::use_translation,
     services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
@@ -330,21 +330,16 @@ pub fn WebPlayerLive() -> Html {
         let list_len = items.len();
         let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
         use_key_down((current, list_len, group_key), move |event: &KeyboardEvent| {
-            let guard = KeyGuard {
-                ctrl: event.ctrl_key(),
-                alt: event.alt_key(),
-                meta: event.meta_key(),
-                default_prevented: event.default_prevented(),
-                target_blocked: is_interactive_target(event),
-                is_live: true,
-                pip_enabled: false,
-            };
+            let guard = KeyGuard::of(event, true, false);
             let step = match action_for_key(&event.key(), guard) {
                 Some(PlayerAction::ChannelUp) => ChannelStep::Up,
                 Some(PlayerAction::ChannelDown) => ChannelStep::Down,
                 _ => return,
             };
             event.prevent_default();
+            if event.repeat() {
+                return;
+            }
             if let Some(channel) = channel_stepped(&items, current, step) {
                 on_select_key.emit(channel);
             }

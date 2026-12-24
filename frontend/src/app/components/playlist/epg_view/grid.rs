@@ -6,7 +6,7 @@ use super::{
         ZOOM_EQUALITY_TOLERANCE,
     },
     model::{visible_programme_range, EpgGridModel, ModelRef},
-    row::EpgRow,
+    row::{channel_cell_id, EpgRow},
 };
 use crate::{
     i18n::{use_active_locale, use_translation},
@@ -315,7 +315,8 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
     let key_name = event.key();
     let activate = key_name == "Enter" || key_name == " " || key_name == "Spacebar";
     let grid_key = GridKey::from_key_name(&key_name);
-    if !activate && grid_key.is_none() {
+    let combined = event.ctrl_key() || event.alt_key() || event.meta_key();
+    if combined || event.default_prevented() || (!activate && grid_key.is_none()) {
         return;
     }
     let Some(target) = event_target_pos(&event) else { return };
@@ -1145,7 +1146,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                                  class={classes!("tp__epg__channel", (props.active == Some(ch.key)).then_some("tp__epg__channel-active"))}
                                  title={concat_string!(&ch.title, " (", &ch.epg_id, ")")}
                                  style={channel_style.clone()}
-                                 tabindex={tabindex.to_string()} role="rowheader" aria-label={ch.title.to_string()}
+                                 tabindex={tabindex.to_string()} role="rowheader" id={channel_cell_id(row_pos)} aria-label={ch.title.to_string()}
                                  aria-rowindex={(row_pos + 1).to_string()} aria-colindex="1"
                                  data-epg-row={row_pos.to_string()} data-epg-prog="-1"
                                  onclick={{

@@ -14,6 +14,9 @@ const RECORD_BUTTON_RIGHT_INSET: i64 = 24;
 /// never starts before the programme it records.
 const RECORD_BUTTON_LEFT_INSET: i64 = 4;
 
+/// Element id of the channel cell of a row. The channels stand in a column of their own, so the row points at it.
+pub(super) fn channel_cell_id(row: usize) -> String { format!("epg-channel-{row}") }
+
 #[derive(Properties)]
 pub(super) struct EpgRowProps {
     pub channel: Rc<EpgGridChannel>,
@@ -111,6 +114,7 @@ pub(super) fn EpgRow(props: &EpgRowProps) -> Html {
             }
         });
     html! {
-        <div class="tp__epg__channel-programs" style={props.row_style.clone()}>{ for programmes }</div>
+        <div class="tp__epg__channel-programs" style={props.row_style.clone()} role="row"
+             aria-rowindex={(props.row_index + 1).to_string()} aria-owns={channel_cell_id(props.row_index)}>{ for programmes }</div>
     }
 }
