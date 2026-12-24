@@ -8,6 +8,8 @@
 //! * `POST   /jobs/{lane}/{id}/promote` move a waiting job to the front
 //! * `POST   /jobs/{lane}/{id}/retry`   queue a failed, partial, expired or cancelled job again
 //! * `DELETE /jobs/{lane}/history`      forget the lane's finished jobs
+//! * `POST   /jobs/{lane}/pause`        start no further job until resumed, also across a restart
+//! * `POST   /jobs/{lane}/resume`       start the waiting jobs again
 //!
 //! Reading a lane takes [`job_lane_read_permission`], changing it
 //! [`job_lane_write_permission`]. With web auth on, the routes require a login
@@ -103,14 +105,14 @@ fn action_error(lane: &str, error: JobActionError, what: &str) -> Response {
     }
 }
 
-/// `409` for a full queue, `429` for a used-up source share, `503` while the lane shuts down.
+/// `409` for a full queue or a paused lane, `429` for a used-up source share, `503` while the lane shuts down.
 ///
 /// The body is a `JobRejectedDto`, whose `error` field keeps clients that only
 /// read that working; `Retry-After` carries the retry hint.
 pub(in crate::api) fn job_rejection_response(lane: &str, rejection: &tuliprox_jobs::JobRejection) -> Response {
     use shared::model::JobRejectReason;
     let status = match rejection.reason {
-        JobRejectReason::QueueFull => StatusCode::CONFLICT,
+        JobRejectReason::QueueFull | JobRejectReason::Paused => StatusCode::CONFLICT,
         JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
         JobRejectReason::Closed => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -206,6 +208,27 @@ async fn clear_history(State(app_state): State<Arc<AppState>>, claims: Claims, P
     }
 }
 
+/// Answers after the change was written, so a confirmed pause is still there after a restart. A
+/// failed write is logged; the pause then holds until the server stops.
+async fn set_lane_paused(app_state: &Arc<AppState>, claims: &Claims, lane: &str, paused: bool) -> Response {
+    match writable_lane(app_state, claims, lane) {
+        Ok(handle) => {
+            handle.set_paused(paused);
+            handle.flush().await;
+            Json(json!({"lane": lane, "paused": handle.is_paused()})).into_response()
+        }
+        Err(response) => *response,
+    }
+}
+
+async fn pause_lane(State(app_state): State<Arc<AppState>>, claims: Claims, Path(lane): Path<String>) -> Response {
+    set_lane_paused(&app_state, &claims, &lane, true).await
+}
+
+async fn resume_lane(State(app_state): State<Arc<AppState>>, claims: Claims, Path(lane): Path<String>) -> Response {
+    set_lane_paused(&app_state, &claims, &lane, false).await
+}
+
 fn read_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/jobs", axum::routing::get(list_jobs))
@@ -220,6 +243,8 @@ fn write_routes() -> axum::Router<Arc<AppState>> {
         .route("/jobs/{lane}/{id}/promote", axum::routing::post(promote_job))
         .route("/jobs/{lane}/{id}/retry", axum::routing::post(retry_job))
         .route("/jobs/{lane}/history", axum::routing::delete(clear_history))
+        .route("/jobs/{lane}/pause", axum::routing::post(pause_lane))
+        .route("/jobs/{lane}/resume", axum::routing::post(resume_lane))
 }
 
 pub(in crate::api::endpoints) fn jobs_api_register_with_permissions(
@@ -235,4 +260,44 @@ pub(in crate::api::endpoints) fn jobs_api_register_with_permissions(
 
 pub(in crate::api::endpoints) fn jobs_api_register_unprotected() -> axum::Router<Arc<AppState>> {
     read_routes().merge(write_routes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::model::create_test_app_state_with_system_jobs, model::Config};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    async fn post(app_state: &Arc<AppState>, path: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder().method("POST").uri(path).body(Body::empty()).expect("request");
+        let response =
+            jobs_api_register_unprotected().with_state(Arc::clone(app_state)).oneshot(request).await.expect("response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn pausing_a_lane_is_confirmed_on_disk_and_ends_with_resume() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+        let app_state = create_test_app_state_with_system_jobs(config).await;
+        let mark = dir.path().join("jobs/geoip_update.paused");
+
+        let paused = post(&app_state, "/jobs/geoip_update/pause").await;
+        assert_eq!(paused, (StatusCode::OK, json!({"lane": "geoip_update", "paused": true})));
+        assert!(mark.exists());
+
+        let source = shared::model::JobSourceDto::new(shared::model::JobSourceKind::Api);
+        let rejection = app_state.system_jobs.submit_geoip_update_and_wait(source).err().expect("refused while paused");
+        let response = job_rejection_response("geoip_update", &rejection);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key(axum::http::header::RETRY_AFTER));
+
+        let resumed = post(&app_state, "/jobs/geoip_update/resume").await;
+        assert_eq!(resumed, (StatusCode::OK, json!({"lane": "geoip_update", "paused": false})));
+        assert!(!mark.exists());
+        assert_eq!(post(&app_state, "/jobs/unknown/pause").await.0, StatusCode::NOT_FOUND);
+    }
 }

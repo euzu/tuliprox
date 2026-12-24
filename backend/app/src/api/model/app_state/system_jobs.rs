@@ -25,7 +25,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use tuliprox_jobs::{
     JobAccepted, JobContext, JobExecutor, JobLane, JobOutcome, JobRegistry, JobRejection, JobRequest, JobResources,
-    JobSubmitOutcome,
+    JobSubmitOutcome, LaneHandle,
 };
 
 /// The server state a job runs against, handed over once it exists.
@@ -359,11 +359,13 @@ fn submit<X: JobExecutor>(
     lane.map_or_else(|| Err(closed()), |lane| lane.submit(request))
 }
 
-fn submit_and_wait<X: JobExecutor>(
+/// For a client that is answered once the job ended. A paused lane refuses it: the job would
+/// not end before somebody resumes the lane.
+fn submit_for_client<X: JobExecutor>(
     lane: Option<&JobLane<X>>,
     request: JobRequest<X::Payload>,
 ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
-    lane.map_or_else(|| Err(closed()), |lane| lane.submit_and_wait(request))
+    lane.ok_or_else(closed)?.submit_and_wait_unless_paused(request)
 }
 
 fn wait<X: JobExecutor>(lane: Option<&JobLane<X>>, id: &str) -> JobCompletion {
@@ -514,7 +516,12 @@ impl SystemJobs {
         &self,
         source: JobSourceDto,
     ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
-        submit_and_wait(self.geoip_update.as_ref(), geoip_update_request(source))
+        submit_for_client(self.geoip_update.as_ref(), geoip_update_request(source))
+    }
+
+    /// Queues a scheduled `GeoIp` database download; on a paused lane it waits there.
+    pub fn schedule_geoip_update(&self, source: JobSourceDto) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        self.geoip_update.as_ref().ok_or_else(closed)?.submit_and_wait(geoip_update_request(source))
     }
 
     /// Queues an `IMDb` ratings download; a waiting or running one answers it too.
@@ -527,7 +534,12 @@ impl SystemJobs {
         &self,
         source: JobSourceDto,
     ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
-        submit_and_wait(self.imdb_ratings_update.as_ref(), imdb_update_request(source))
+        submit_for_client(self.imdb_ratings_update.as_ref(), imdb_update_request(source))
+    }
+
+    /// Queues a scheduled `IMDb` ratings download; on a paused lane it waits there.
+    pub fn schedule_imdb_update(&self, source: JobSourceDto) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        self.imdb_ratings_update.as_ref().ok_or_else(closed)?.submit_and_wait(imdb_update_request(source))
     }
 
     /// Queues a run of a plugin task.
@@ -565,7 +577,7 @@ impl SystemJobs {
         source: JobSourceDto,
         job: PluginTaskJob,
     ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
-        submit_and_wait(self.plugin_task.as_ref(), plugin_task_request(source, job))
+        submit_for_client(self.plugin_task.as_ref(), plugin_task_request(source, job))
     }
 
     /// Resolves once the job with this id in the named lane finished.
@@ -626,6 +638,36 @@ mod tests {
         assert!(matches!(imdb_job_result(Some(&finished(JobState::Expired))), Err(ImdbUpdateError::Expired)));
         assert!(matches!(imdb_job_result(Some(&finished(JobState::Failed))), Err(ImdbUpdateError::ProcessFailed(_))));
         assert!(matches!(imdb_job_result(None), Err(ImdbUpdateError::ProcessFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn a_paused_lane_refuses_a_client_that_waits_for_the_end_but_queues_the_others() {
+        use tuliprox_jobs::LaneHandle;
+        struct Done;
+        impl JobExecutor for Done {
+            type Payload = ();
+            fn run(&self, (): (), _ctx: JobContext) -> impl std::future::Future<Output = JobOutcome> + Send {
+                std::future::ready(JobOutcome::succeeded())
+            }
+        }
+        let lane = JobLane::start(
+            "lane",
+            Done,
+            tuliprox_jobs::LaneSettings::default(),
+            Arc::new(tuliprox_jobs::NoJobEvents),
+            Arc::new(tuliprox_jobs::NoJobStore),
+        )
+        .await;
+        let request = || JobRequest::new((), JobSourceDto::new(shared::model::JobSourceKind::Api), "run");
+        lane.set_paused(true);
+        let refused = submit_for_client(Some(&lane), request()).err().map(|rejection| rejection.reason);
+        assert_eq!(refused, Some(shared::model::JobRejectReason::Paused));
+        assert!(submit(Some(&lane), request()).is_ok());
+        let (_, scheduled) = lane.submit_and_wait(request()).expect("a scheduled run waits on the paused lane");
+        lane.set_paused(false);
+        assert!(submit_for_client(Some(&lane), request()).is_ok());
+        assert_eq!(scheduled.await.map(|job| job.state), Some(JobState::Succeeded));
+        lane.shutdown();
     }
 
     #[test]

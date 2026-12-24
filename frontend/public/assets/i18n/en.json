@@ -4326,6 +4326,11 @@
       "WAIT": "Wait",
       "RUN": "Run",
       "LOAD_FAILED": "The job queue could not be loaded.",
+      "PAUSE": "Pause",
+      "RESUME": "Resume",
+      "PAUSED": "Paused",
+      "PAUSE_DONE": "Queue paused. Running jobs finish, waiting ones stay.",
+      "RESUME_DONE": "Queue resumed.",
       "CANCEL_RUNNING_CONFIRM": "Stop the running job \"{summary}\"?",
       "CANCEL_REQUESTED": "Stop requested. The job ends shortly.",
       "CANCELLED": "Job cancelled.",
@@ -4392,6 +4397,7 @@
     },
     "REJECTED": {
       "QUEUE_FULL": "Queue full ({queued}/{queue_size}).",
+      "PAUSED": "The job queue is paused. Resume it on the Jobs page to run this.",
       "SOURCE_LIMIT": "This source already has its maximum of waiting jobs ({queued}/{queue_size} queued).",
       "CLOSED": "The job queue is shutting down.",
       "RETRY_IN": "Retry in ~{secs} s."

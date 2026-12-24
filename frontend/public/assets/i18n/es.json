@@ -4326,6 +4326,11 @@
       "WAIT": "Espera",
       "RUN": "Ejecución",
       "LOAD_FAILED": "No se pudo cargar la cola de tareas.",
+      "PAUSE": "Pausar",
+      "RESUME": "Reanudar",
+      "PAUSED": "En pausa",
+      "PAUSE_DONE": "Cola en pausa. Los trabajos en curso terminan y los que esperan se quedan.",
+      "RESUME_DONE": "Cola reanudada.",
       "CANCEL_RUNNING_CONFIRM": "¿Detener la tarea en ejecución «{summary}»?",
       "CANCEL_REQUESTED": "Detención solicitada. La tarea terminará en breve.",
       "CANCELLED": "Tarea cancelada.",
@@ -4392,6 +4397,7 @@
     },
     "REJECTED": {
       "QUEUE_FULL": "Cola llena ({queued}/{queue_size}).",
+      "PAUSED": "La cola de trabajos está en pausa. Reanúdala en la página Trabajos para ejecutar esto.",
       "SOURCE_LIMIT": "Esta fuente ya tiene el máximo de tareas en espera ({queued}/{queue_size} en cola).",
       "CLOSED": "La cola de tareas se está cerrando.",
       "RETRY_IN": "Vuelve a intentarlo en ~{secs} s."

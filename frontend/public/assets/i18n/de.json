@@ -4326,6 +4326,11 @@
       "WAIT": "Wartezeit",
       "RUN": "Laufzeit",
       "LOAD_FAILED": "Die Job-Warteschlange konnte nicht geladen werden.",
+      "PAUSE": "Pausieren",
+      "RESUME": "Fortsetzen",
+      "PAUSED": "Pausiert",
+      "PAUSE_DONE": "Warteschlange pausiert. Laufende Jobs werden fertig, wartende bleiben stehen.",
+      "RESUME_DONE": "Warteschlange läuft wieder.",
       "CANCEL_RUNNING_CONFIRM": "Den laufenden Job „{summary}“ stoppen?",
       "CANCEL_REQUESTED": "Stopp angefordert. Der Job endet in Kürze.",
       "CANCELLED": "Job abgebrochen.",
@@ -4392,6 +4397,7 @@
     },
     "REJECTED": {
       "QUEUE_FULL": "Warteschlange voll ({queued}/{queue_size}).",
+      "PAUSED": "Die Job-Warteschlange ist pausiert. Auf der Seite Jobs fortsetzen, um dies auszuführen.",
       "SOURCE_LIMIT": "Diese Quelle hat bereits die maximale Zahl wartender Jobs ({queued}/{queue_size} wartend).",
       "CLOSED": "Die Job-Warteschlange wird heruntergefahren.",
       "RETRY_IN": "Erneut versuchen in ~{secs} s."

@@ -4326,6 +4326,11 @@
       "WAIT": "Bekleme",
       "RUN": "Çalışma",
       "LOAD_FAILED": "İş kuyruğu yüklenemedi.",
+      "PAUSE": "Duraklat",
+      "RESUME": "Devam ettir",
+      "PAUSED": "Duraklatıldı",
+      "PAUSE_DONE": "Kuyruk duraklatıldı. Çalışan işler biter, bekleyenler kalır.",
+      "RESUME_DONE": "Kuyruk devam ediyor.",
       "CANCEL_RUNNING_CONFIRM": "Çalışan \"{summary}\" işi durdurulsun mu?",
       "CANCEL_REQUESTED": "Durdurma istendi. İş birazdan sona erecek.",
       "CANCELLED": "İş iptal edildi.",
@@ -4392,6 +4397,7 @@
     },
     "REJECTED": {
       "QUEUE_FULL": "Kuyruk dolu ({queued}/{queue_size}).",
+      "PAUSED": "İş kuyruğu duraklatıldı. Bunu çalıştırmak için İşler sayfasında devam ettirin.",
       "SOURCE_LIMIT": "Bu kaynağın zaten en fazla sayıda bekleyen işi var ({queued}/{queue_size} kuyrukta).",
       "CLOSED": "İş kuyruğu kapanıyor.",
       "RETRY_IN": "~{secs} sn sonra yeniden deneyin."

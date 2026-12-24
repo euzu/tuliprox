@@ -1563,3 +1563,86 @@ fn a_flush_is_satisfied_by_the_wanted_or_a_newer_saved_generation() {
     assert!(reached(0, u64::MAX), "generations wrap");
     assert!(!reached(u64::MAX, 0));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_paused_lane_starts_nothing_and_stops_the_clocks_of_its_waiting_jobs() {
+    let t0 = Instant::now();
+    let mut lane = state(LaneSettings { pending_ttl: Some(secs(20)), wait_alert: Some(secs(10)), ..settings() });
+    let _ = lane.submit(request("before", &["a"]), t0, 0).unwrap();
+    let _ = lane.set_paused(true, t0 + secs(5));
+    let _ = lane.submit(request("during", &["b"]), t0 + secs(100), 100_000).unwrap();
+
+    let resumed = t0 + secs(1_000);
+    assert_eq!(lane.expire(resumed, 1_000_000).events, []);
+    assert_eq!(lane.check_deadlines(resumed).events, []);
+    assert_eq!(lane.next_deadline(resumed), None);
+    assert_eq!(lane.take_startable(resumed, 1_000_000, &mut |_| None).0.len(), 0);
+    let snapshot = lane.snapshot();
+    assert!(snapshot.paused);
+    assert_eq!(snapshot.queued.iter().map(|job| job.expires_at).collect::<Vec<_>>(), [None, None]);
+
+    // "before" waited 5 s of its 20 s, "during" none.
+    let _ = lane.set_paused(false, resumed);
+    let expiries: Vec<_> = lane.snapshot().queued.iter().map(|job| job.expires_at).collect();
+    assert_eq!(expiries, [Some(1_015_000), Some(1_020_000)]);
+    assert_eq!(lane.next_deadline(resumed), Some(resumed + secs(5)), "the wait alert of the older job");
+    assert_eq!(started(&mut lane), ["before"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_scheduled_runs_during_a_pause_are_made_up_once() {
+    let mut lane = state(settings());
+    let _ = lane.set_paused(true, Instant::now());
+    for fire in 0..5 {
+        submit(&mut lane, request(&format!("fire-{fire}"), &["a"]).with_dedupe_key("nightly"));
+    }
+    let _ = lane.set_paused(false, Instant::now());
+    assert_eq!(started(&mut lane), ["fire-0"]);
+    assert_eq!(lane.snapshot().queued.len(), 0);
+}
+
+#[tokio::test]
+async fn a_pause_and_the_jobs_behind_it_survive_a_restart_without_persisted_waiting_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn JobStore> = Arc::new(FileJobStore::new(dir.path().join("jobs")));
+    let settings = LaneSettings { persist_pending: false, ..settings() };
+    let start =
+        || JobLane::start("lane", Counting(0), settings.clone(), Arc::new(Events::default()), Arc::clone(&store));
+
+    let first = start().await;
+    first.set_paused(true);
+    first.submit(request("held", &["x"])).unwrap();
+    first.shutdown_and_flush().await;
+
+    let second = start().await;
+    assert!(second.is_paused());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(second.snapshot().queued.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["held"]);
+    second.set_paused(false);
+    let done = tokio::time::timeout(Duration::from_secs(5), second.wait_for("held")).await.expect("runs").expect("dto");
+    assert_eq!(done.state, JobState::Succeeded);
+    second.shutdown_and_flush().await;
+
+    assert!(!store.load_paused("lane").unwrap());
+    assert_eq!(store.load("lane").unwrap(), []);
+    let third = start().await;
+    assert!(!third.is_paused());
+    assert_eq!(third.snapshot().queued.len(), 0);
+    third.shutdown_and_flush().await;
+}
+
+#[tokio::test]
+async fn a_running_job_finishes_while_its_lane_is_paused() {
+    let (lane, gate, _) = lane(settings()).await;
+    lane.submit(request("a", &["a"])).unwrap();
+    lane.submit(request("b", &["b"])).unwrap();
+    until("one running", || lane.metrics().running == 1).await;
+    lane.set_paused(true);
+    gate.add_permits(2);
+    until("the running job is done", || lane.metrics().succeeded == 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!((lane.metrics().running, lane.metrics().queued), (0, 1));
+    lane.set_paused(false);
+    until("both done", || lane.metrics().succeeded == 2).await;
+    lane.shutdown();
+}
