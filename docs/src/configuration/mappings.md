@@ -130,9 +130,9 @@ texts come from `GET /api/v1/config/mapping-files` (`list_mapping_files` over MC
 - Undoing leaves a file alone when it was edited again; the answer is then `500`. The backups are
   copied before the first change, an edit made after that is not in them. New files have no backup.
 - Saves and renames happen in one step on Linux. On other systems, and on file systems that cannot do that (some
-  network mounts), the name is free for a moment. If the server stops right then, the file is missing. Look for a hidden
-  file that ends in `.tmp` in the same directory first, it holds the latest content. Otherwise copy the file back from
-  the backup directory.
+  network mounts), the name is free or the file is empty for a moment. If the server stops right then, look for hidden
+  files that end in `.tmp` in the same directory. One can hold the new text of the save, another one the file from
+  before it. Compare them with the backup before you decide which one to put back.
 
 When the mapping files change elsewhere (another tab, a save through the API, a hand edit), the page reloads
 the list if nothing is unsaved. With unsaved text it only shows a hint; the reload button there discards the

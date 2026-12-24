@@ -402,14 +402,6 @@ mod tests {
         assert!(has_external_write(&locks, &paths).await);
         locks.mark_internal_write_content(&external, &tokio::fs::read(&external).await?).await;
         assert!(!has_external_write(&locks, &paths).await);
-
-        tokio::fs::remove_file(&external).await?;
-        locks.mark_internal_removal(&external).await;
-        assert!(!has_external_write(&locks, &paths).await, "the server removed the file");
-        tokio::fs::write(&external, "back").await?;
-        assert!(has_external_write(&locks, &paths).await, "somebody created it again");
-        tokio::fs::remove_file(&external).await?;
-        assert!(has_external_write(&locks, &paths).await, "and removed it");
         Ok(())
     }
 }

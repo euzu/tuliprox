@@ -1475,6 +1475,7 @@ async fn apply_mutations(mutations: &[FileMutation]) -> (Vec<&FileMutation>, Res
     (applied, Ok(()))
 }
 
+/// Removed files are not recorded: the watcher then reloads once more, which also covers a file that came back meanwhile.
 async fn mark_template_writes(app_state: &AppState, mutations: &[FileMutation]) {
     for mutation in mutations {
         match mutation {
@@ -1484,13 +1485,10 @@ async fn mark_template_writes(app_state: &AppState, mutations: &[FileMutation]) 
             FileMutation::Save { write_path, text, .. } => {
                 app_state.app_config.file_locks.mark_internal_write_content(write_path, text.as_bytes()).await;
             }
-            FileMutation::Rename { from_path, to_path, bytes } => {
-                app_state.app_config.file_locks.mark_internal_removal(from_path).await;
+            FileMutation::Rename { to_path, bytes, .. } => {
                 app_state.app_config.file_locks.mark_internal_write_content(to_path, bytes).await;
             }
-            FileMutation::Delete { path, .. } => {
-                app_state.app_config.file_locks.mark_internal_removal(path).await;
-            }
+            FileMutation::Delete { .. } => {}
         }
     }
 }

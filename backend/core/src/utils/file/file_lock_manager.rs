@@ -21,7 +21,7 @@ enum LockKey {
 #[derive(Clone)]
 pub struct FileLockManager {
     locks: Arc<Mutex<HashMap<LockKey, Weak<RwLock<u64>>>>>,
-    internal_write_revisions: Arc<Mutex<HashMap<PathBuf, Option<blake3::Hash>>>>,
+    internal_write_revisions: Arc<Mutex<HashMap<PathBuf, blake3::Hash>>>,
 }
 
 impl FileLockManager {
@@ -77,33 +77,20 @@ impl FileLockManager {
     /// Records a loaded snapshot only while the file still contains those bytes.
     pub async fn record_loaded_revision(&self, path: &Path, revision: blake3::Hash) {
         if tokio::fs::read(path).await.is_ok_and(|content| blake3::hash(&content) == revision) {
-            self.internal_write_revisions.lock().await.insert(normalize_path(path), Some(revision));
+            self.internal_write_revisions.lock().await.insert(normalize_path(path), revision);
         } else {
             self.internal_write_revisions.lock().await.remove(&normalize_path(path));
         }
     }
 
     pub async fn mark_internal_write_content(&self, path: &Path, content: &[u8]) {
-        self.internal_write_revisions.lock().await.insert(normalize_path(path), Some(blake3::hash(content)));
-    }
-
-    /// Records that the server itself removed the file, so its watcher event is no foreign change.
-    pub async fn mark_internal_removal(&self, path: &Path) {
-        self.internal_write_revisions.lock().await.insert(normalize_path(path), None);
+        self.internal_write_revisions.lock().await.insert(normalize_path(path), blake3::hash(content));
     }
 
     pub async fn is_internal_write_revision(&self, path: &Path) -> bool {
-        let content = match tokio::fs::read(path).await {
-            Ok(content) => content,
-            Err(err) => {
-                let normalized = normalize_path(path);
-                let mut revisions = self.internal_write_revisions.lock().await;
-                if err.kind() == std::io::ErrorKind::NotFound && revisions.get(&normalized) == Some(&None) {
-                    return true;
-                }
-                revisions.remove(&normalized);
-                return false;
-            }
+        let Ok(content) = tokio::fs::read(path).await else {
+            self.internal_write_revisions.lock().await.remove(&normalize_path(path));
+            return false;
         };
         self.is_internal_revision_hash(path, &blake3::hash(&content)).await
     }
@@ -112,7 +99,7 @@ impl FileLockManager {
     pub async fn is_internal_revision_hash(&self, path: &Path, revision: &blake3::Hash) -> bool {
         let normalized = normalize_path(path);
         let mut revisions = self.internal_write_revisions.lock().await;
-        if revisions.get(&normalized) == Some(&Some(*revision)) {
+        if revisions.get(&normalized) == Some(revision) {
             true
         } else {
             revisions.remove(&normalized);
