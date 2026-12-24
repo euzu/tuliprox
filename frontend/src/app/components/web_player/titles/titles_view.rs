@@ -22,6 +22,22 @@ use yew::{platform::spawn_local, prelude::*};
 pub struct TitlesViewProps {
     pub kind: TitleKind,
     pub on_play: Callback<PlayRequest>,
+    /// Title whose details open first, by virtual id alone. The details load it without a list entry.
+    #[prop_or_default]
+    pub open_virtual_id: Option<u32>,
+}
+
+/// Placeholder list entry carrying only the id, until the details answer.
+fn stub_title(virtual_id: u32) -> Rc<CatalogTitleDto> {
+    Rc::new(CatalogTitleDto {
+        virtual_id,
+        title: String::new(),
+        group: String::new(),
+        poster: None,
+        rating: None,
+        year: None,
+        added: None,
+    })
 }
 
 #[derive(Properties, Clone)]
@@ -882,7 +898,7 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
     let search_query = use_state(|| None::<String>);
     let paging = use_mut_ref(|| CatalogPagingState::new(props.kind));
     let paging_tick = use_state(|| 0u64);
-    let selected_detail = use_state(|| None::<Rc<CatalogTitleDto>>);
+    let selected_detail = use_state(|| props.open_virtual_id.map(stub_title));
     let grid_scroll_ref = use_node_ref();
     let grid_ref = use_node_ref();
     let saved_scroll_top = use_mut_ref(|| 0i32);
@@ -897,6 +913,14 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
         search_query.clone(),
         selected_detail.clone(),
     );
+    // After the groups loader, which clears the detail on a kind change: an id to open wins on mount.
+    {
+        let set_detail = selected_detail.setter();
+        use_effect_with(props.open_virtual_id, move |open_virtual_id| {
+            set_detail.set((*open_virtual_id).map(stub_title));
+            || ()
+        });
+    }
     let on_first_page = {
         let preview = (*preview_handle).clone();
         use_callback(props.kind, move |first: Option<Rc<CatalogTitleDto>>, _| {

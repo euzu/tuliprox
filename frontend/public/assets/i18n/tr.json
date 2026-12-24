@@ -3594,7 +3594,15 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Başlık ayrıntıları yüklenemedi",
     "WEB_PLAYER_NO_EPISODES": "Kullanılabilir bölüm yok",
     "WEB_PLAYER_SEASON_NUMBER": "Sezon {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}",
+    "WEB_PLAYER_HOME": "Ana sayfa",
+    "WEB_PLAYER_HOME_CONTINUE": "İzlemeye devam et",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favoriler",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "En yeni filmler",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "En yeni diziler",
+    "WEB_PLAYER_HOME_EMPTY": "Henüz burada bir şey yok. İzlediğiniz veya kaydettiğiniz içerikler burada görünecek.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "Aramanızla eşleşen kanal, film veya dizi yok.",
+    "WEB_PLAYER_HOME_CHANNELS": "Kanallar"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

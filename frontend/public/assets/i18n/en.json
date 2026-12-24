@@ -3594,7 +3594,15 @@
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Failed to load title details",
     "WEB_PLAYER_NO_EPISODES": "No episodes available",
     "WEB_PLAYER_SEASON_NUMBER": "Season {season}",
-    "WEB_PLAYER_PLAY_EPISODE": "Play episode {episode}: {title}"
+    "WEB_PLAYER_PLAY_EPISODE": "Play episode {episode}: {title}",
+    "WEB_PLAYER_HOME": "Home",
+    "WEB_PLAYER_HOME_CONTINUE": "Continue watching",
+    "WEB_PLAYER_HOME_FAVOURITES": "Favourites",
+    "WEB_PLAYER_HOME_NEWEST_MOVIES": "Newest movies",
+    "WEB_PLAYER_HOME_NEWEST_SERIES": "Newest series",
+    "WEB_PLAYER_HOME_EMPTY": "Nothing here yet. Titles you watch or save will appear here.",
+    "WEB_PLAYER_HOME_SEARCH_EMPTY": "No channels, movies or series match your search.",
+    "WEB_PLAYER_HOME_CHANNELS": "Channels"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
