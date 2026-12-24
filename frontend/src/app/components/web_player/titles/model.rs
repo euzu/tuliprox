@@ -549,7 +549,7 @@ mod tests {
         assert!(cache.get(TitleKind::Movies, 1).is_none());
         assert!(cache.get(TitleKind::Movies, 35).is_some());
 
-        let mut state = BackdropRequestState::new();
+        let mut state = BackdropRequestState::default();
         let first = state.select(TitleKind::Movies, 100, Some("https://p/100.jpg".to_string()));
         let seq1 = match first {
             BackdropSelectOutcome::Fetch { seq, .. } => seq,

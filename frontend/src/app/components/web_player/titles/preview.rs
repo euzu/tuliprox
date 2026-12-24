@@ -242,7 +242,7 @@ pub struct TitlePreviewStageProps {
 pub fn TitlePreviewStage(props: &TitlePreviewStageProps) -> Html {
     let translate = use_translation();
     let catalog_service = use_memo((), |()| Rc::new(WebCatalogService::new()));
-    let backdrop_state = use_mut_ref(BackdropRequestState::new);
+    let backdrop_state = use_mut_ref(BackdropRequestState::default);
     let current_title = use_state(|| None::<Rc<CatalogTitleDto>>);
     let active_backdrop = use_state(|| None::<BackdropImage>);
     let current_genre = use_state(|| None::<String>);
