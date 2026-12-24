@@ -77,19 +77,22 @@ impl CatalogKind {
         }
     }
 
-    const fn flag(self) -> ClusterFlags {
-        match self {
-            Self::Movies => ClusterFlags::Vod,
-            Self::Series => ClusterFlags::Series,
-        }
-    }
-
     pub(super) fn accepts(self, item_type: PlaylistItemType) -> bool {
         match self {
             Self::Movies => item_type.is_video(),
             Self::Series => item_type.is_series_info(),
         }
     }
+}
+
+/// Whether every input of the target leaves `cluster` out.
+pub(super) fn target_skips_cluster(app_state: &AppState, target_name: &str, cluster: XtreamCluster) -> bool {
+    let flag = match cluster {
+        XtreamCluster::Live => ClusterFlags::Live,
+        XtreamCluster::Video => ClusterFlags::Vod,
+        XtreamCluster::Series => ClusterFlags::Series,
+    };
+    app_state.app_config.skipped_playlist_clusters(target_name).contains(flag)
 }
 
 /// Groups the caller chose for `cluster` of the output the catalog is read from, `None` for all.
@@ -120,11 +123,10 @@ pub(super) struct CatalogAccess<'a> {
 
 impl<'a> CatalogAccess<'a> {
     pub(super) async fn new(app_state: &AppState, api_user: &'a ApiUserContext, kind: CatalogKind) -> Self {
-        let skipped = app_state.app_config.skipped_playlist_clusters(&api_user.target.name);
         Self {
             user: &api_user.user,
             kind,
-            target_skips: skipped.contains(kind.flag()),
+            target_skips: target_skips_cluster(app_state, &api_user.target.name, kind.cluster()),
             groups: chosen_groups(app_state, api_user, kind.cluster()).await,
             film_sources: (kind == CatalogKind::Movies)
                 .then(|| app_state.app_config.vod_catalogue_sources(&api_user.target.name)),

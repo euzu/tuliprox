@@ -7,7 +7,10 @@
 use crate::{
     api::{
         auth_middleware::ApiUserContext,
-        endpoints::{hls_api::user_allows_entry_filter, xmltv_api::rewrite_epg_resource_icon},
+        endpoints::{
+            hls_api::user_allows_entry_filter, me_catalog_api::target_skips_cluster,
+            xmltv_api::rewrite_epg_resource_icon,
+        },
         model::AppState,
     },
     model::{ConfigTarget, ProxyUserCredentials},
@@ -21,9 +24,9 @@ use axum::{
 };
 use shared::{
     model::{
-        ClusterFlags, ContinueWatchingItemDto, M3uPlaylistItem, PlayerFavouriteItemDto, PlayerFavouriteKind,
-        PlayerFavouritesPageDto, PlaylistItemType, StreamProperties, TargetType, UserLiveErrorDto, VirtualId,
-        WatchProgressKind, XtreamCluster, XtreamPlaylistItem,
+        ContinueWatchingItemDto, M3uPlaylistItem, PlayerFavouriteItemDto, PlayerFavouriteKind, PlayerFavouritesPageDto,
+        PlaylistItemType, StreamProperties, TargetType, UserLiveErrorDto, VirtualId, WatchProgressKind, XtreamCluster,
+        XtreamPlaylistItem,
     },
     utils::concat_path_leading_slash,
 };
@@ -242,13 +245,12 @@ impl<'a> ShelfItemResolver<'a> {
         self.vod_sources.get_or_insert_with(|| self.app_state.app_config.vod_catalogue_sources(&self.target.name))
     }
 
+    fn target_skips(&self, cluster: XtreamCluster) -> bool {
+        target_skips_cluster(self.app_state, &self.target.name, cluster)
+    }
+
     fn xtream_cluster_allowed(&mut self, cluster: XtreamCluster) -> bool {
-        if !self.user.allows_cluster(cluster) {
-            return false;
-        }
-        if cluster == XtreamCluster::Live
-            && self.app_state.app_config.skipped_playlist_clusters(&self.target.name).contains(ClusterFlags::Live)
-        {
+        if !self.user.allows_cluster(cluster) || self.target_skips(cluster) {
             return false;
         }
         if cluster == XtreamCluster::Video && self.vod_sources().is_empty() {
@@ -335,6 +337,9 @@ impl<'a> ShelfItemResolver<'a> {
         kind: PlayerFavouriteKind,
         virtual_id: u32,
     ) -> Option<ResolvedDisplayItem> {
+        if self.target_skips(favourite_kind_cluster(kind)) {
+            return None;
+        }
         let item = self.m3u_lookup().await?.get(virtual_id).await?;
         if !item_type_matches_favourite_kind(item.item_type, kind) {
             return None;
@@ -403,7 +408,7 @@ impl<'a> ShelfItemResolver<'a> {
         if self.target.has_output(TargetType::Xtream) {
             return self.resolve_xtream_episode(episode_vid, parent_vid, series_virtual_id).await;
         }
-        if self.target.has_output(TargetType::M3u) {
+        if self.target.has_output(TargetType::M3u) && !self.target_skips(XtreamCluster::Series) {
             let item = self.m3u_lookup().await?.get(episode_vid).await?;
             if !item.item_type.is_series() {
                 return None;
