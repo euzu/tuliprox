@@ -4033,6 +4033,7 @@
     "TV_CHANNEL_RESTARTED": "Redémarrage de la chaîne TV demandé",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "Chaîne TV enregistrée, mais la configuration mise à jour n'a pas pu être rechargée. Réessayez pour charger la dernière révision avant de modifier à nouveau.",
     "RADIO_STATION_REQUIRED": "Ajoutez au moins une station radio avant d'appliquer.",
+    "INPUT_NAME_REQUIRED": "Saisissez un nom pour l'entrée.",
     "EPG_SOURCE_NAME_REQUIRED": "Saisissez un nom pour la source EPG.",
     "EPG_SOURCE_NAME_TAKEN": "Ce nom est déjà utilisé par une autre source EPG.",
     "EPG_SOURCE_URL_REQUIRED": "Saisissez l'URL de la source EPG.",

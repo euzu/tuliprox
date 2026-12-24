@@ -8,7 +8,8 @@ impl SourcesConfigDto {
     /// Gives every EPG source that is defined in an input a name in `epg_sources`. Inputs with the same source share
     /// one entry, an `auto` source keeps its input as account. Returns whether anything was moved.
     ///
-    /// `is_auto` tells whether an address means `auto`, also when it is written as an env reference.
+    /// `is_auto` tells whether an address means `auto`. An env reference that means `auto` stays in its input: moved,
+    /// it would need an account that is wrong as soon as the variable names a real address.
     pub fn move_epg_sources(&mut self, is_auto: impl Fn(&str) -> bool) -> bool {
         let mut named = self.epg_sources.take().unwrap_or_default();
         let mut is_moved = false;
@@ -22,8 +23,12 @@ impl SourcesConfigDto {
                 if source.link_name().is_some() || source.url.trim().is_empty() {
                     continue;
                 }
-                let account = (source.source_type == EpgSourceTypeDto::Xmltv && is_auto(source.url.trim()))
-                    .then(|| input.name.trim().to_string());
+                let is_auto = is_auto(source.url.trim());
+                if is_auto && !source.url.trim().eq_ignore_ascii_case(AUTO_URL) {
+                    continue;
+                }
+                let account =
+                    (source.source_type == EpgSourceTypeDto::Xmltv && is_auto).then(|| input.name.trim().to_string());
                 let entry = named_source(source, account);
                 let identity = EpgSourceDto { url: entry.url.clone(), ..source.clone() }.source_identity();
                 let known = moved.iter().find(|(moved, _)| *moved == identity).map(|(_, name)| name.clone());
@@ -88,9 +93,11 @@ fn name_from_url(url: &str) -> String {
         let host = authority.rsplit('@').next().unwrap_or_default();
         host.split(':').next().unwrap_or_default()
     } else {
-        url.rsplit(['/', '\\']).next().unwrap_or_default()
+        // The value behind an env reference can be the start of an address, the rest then holds its credentials.
+        let path = if url.contains("${") { "" } else { url };
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        path.rsplit(['/', '\\']).next().unwrap_or_default()
     };
-    // The value behind an env reference can be a whole address with a password.
     if name.is_empty() || name.contains("${") { "epg" } else { name }.to_string()
 }
 
@@ -140,7 +147,7 @@ sources: []
         assert_eq!(
             links(&sources, 1),
             [
-                ("b_epg", 0, false),
+                ("-", 0, false),
                 ("guide.invalid_2", 3, false),
                 ("guide.invalid_2", 0, false),
                 ("epg", 0, false),
@@ -155,13 +162,26 @@ sources: []
                 ("guide.invalid", "http://other.invalid/x.xml", None),
                 ("a_epg", "auto", Some("a")),
                 ("guide.invalid_2", "http://user:secret@guide.invalid:8080/x.xml?token=t", None),
-                ("b_epg", "auto", Some("b")),
                 ("epg", "${env:GUIDE}", None),
             ]
         );
         let mut again = sources.clone();
-        assert!(!again.move_epg_sources(|url| url.eq_ignore_ascii_case("auto")));
+        assert!(!again.move_epg_sources(|url| url.eq_ignore_ascii_case("auto") || url == "${env:AUTO}"));
         assert_eq!(again, sources);
+    }
+
+    #[test]
+    fn a_name_never_holds_a_part_of_the_credentials() {
+        for (url, name) in [
+            ("${env:BASE}/xmltv.php?username=user&password=secret", "epg"),
+            ("${env:BASE}/user/secret", "epg"),
+            ("http://${env:HOST}/x.xml?token=secret", "epg"),
+            ("portal.invalid/xmltv.php?username=user&password=secret", "xmltv.php"),
+            ("http://user:secret@portal.invalid:80/x.xml", "portal.invalid"),
+            ("file:///data/guide.xml", "guide.xml"),
+        ] {
+            assert_eq!(name_from_url(url), name, "{url}");
+        }
     }
 
     #[test]

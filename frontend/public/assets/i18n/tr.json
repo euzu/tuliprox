@@ -4033,6 +4033,7 @@
     "TV_CHANNEL_RESTARTED": "TV kanalı yeniden başlatma istendi",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "TV kanalı kaydedildi ancak güncellenen yapılandırma yeniden yüklenemedi. Yeniden düzenlemeden önce en son sürümü yüklemek için tekrar deneyin.",
     "RADIO_STATION_REQUIRED": "Uygulamadan önce en az bir radyo istasyonu ekleyin.",
+    "INPUT_NAME_REQUIRED": "Giriş için bir ad girin.",
     "EPG_SOURCE_NAME_REQUIRED": "EPG kaynağı için bir ad girin.",
     "EPG_SOURCE_NAME_TAKEN": "Bu ad başka bir EPG kaynağı tarafından kullanılıyor.",
     "EPG_SOURCE_URL_REQUIRED": "EPG kaynağının URL'sini girin.",

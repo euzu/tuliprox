@@ -152,10 +152,11 @@ pub fn EpgSourceView(props: &EpgSourceViewProps) -> Html {
             let form_state = form_state.clone();
             Callback::from(move |(_, selection): (String, DropDownSelection)| {
                 let account = selection_first(&selection).filter(|name| !name.is_empty()).map(ToString::to_string);
-                // The address of an own URL starts empty, `auto` means nothing without an input.
-                if account.is_some() != form_state.form.input.is_some() {
-                    let url = if account.is_some() { AUTO_URL } else { "" };
-                    form_state.dispatch(NamedEpgSourceFormAction::Url(url.to_string()));
+                // An account only works with `auto`. The address of an own URL starts empty.
+                if account.is_some() {
+                    form_state.dispatch(NamedEpgSourceFormAction::Url(AUTO_URL.to_string()));
+                } else if form_state.form.input.is_some() {
+                    form_state.dispatch(NamedEpgSourceFormAction::Url(String::new()));
                 }
                 form_state.dispatch(NamedEpgSourceFormAction::Account(account));
             })

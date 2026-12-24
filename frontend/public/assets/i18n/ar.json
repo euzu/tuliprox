@@ -4025,6 +4025,7 @@
     "TV_CHANNEL_RESTARTED": "تم طلب إعادة تشغيل القناة التلفزيونية",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "تم حفظ القناة التلفزيونية، لكن تعذّر إعادة تحميل الإعدادات المحدثة. أعد المحاولة لتحميل أحدث مراجعة قبل التحرير مرة أخرى.",
     "RADIO_STATION_REQUIRED": "أضف محطة راديو واحدة على الأقل قبل التطبيق.",
+    "INPUT_NAME_REQUIRED": "أدخل اسمًا للمدخل.",
     "EPG_SOURCE_NAME_REQUIRED": "أدخل اسمًا لمصدر EPG.",
     "EPG_SOURCE_NAME_TAKEN": "هذا الاسم مستخدم لمصدر EPG آخر.",
     "EPG_SOURCE_URL_REQUIRED": "أدخل رابط مصدر EPG.",

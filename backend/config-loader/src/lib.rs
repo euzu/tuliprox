@@ -2902,7 +2902,7 @@ inputs:
     url: "batch://{}"
 sources: []
 "#,
-            path.display()
+            path.display().to_string().replace('\\', "/")
         );
         let mut sources: SourcesConfigDto = shared::utils::yaml_from_str(&yaml).expect("sources");
         let written = sources.clone();

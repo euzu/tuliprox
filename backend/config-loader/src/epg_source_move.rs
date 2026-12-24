@@ -53,7 +53,7 @@ fn refused(reason: &str) -> TuliproxError { TuliproxError::Config(format!("sourc
 
 /// Moves the EPG sources in the file. A failure leaves the file as it is, the old form keeps working.
 /// Returns whether the file was changed.
-pub async fn move_epg_sources_in_file(config: &ConfigDto, sources_file: &str) -> bool {
+pub async fn move_epg_sources_in_file(config: &ConfigDto, home_path: &str, sources_file: &str) -> bool {
     let Ok(content) = tokio::fs::read(sources_file).await else { return false };
     let revision = blake3::hash(&content);
     let Ok(text) = String::from_utf8(content) else { return false };
@@ -69,7 +69,8 @@ pub async fn move_epg_sources_in_file(config: &ConfigDto, sources_file: &str) ->
         warn!("auto_write_config_files is off, the EPG sources of the inputs were not moved to epg_sources");
         return false;
     }
-    let runtime = Config::from(config);
+    let mut runtime = Config::from(config);
+    runtime.prepare_directories(home_path);
     let backup_dir = runtime.get_backup_dir();
     match crate::write_config_text_file(sources_file, &backup_dir, &moved, "source.yml", Some(revision)).await {
         Ok(is_written) => {
@@ -294,13 +295,13 @@ fn quoted(name: &str) -> Result<String, TuliproxError> {
 }
 
 /// Moves the EPG sources of `sources_file` when `config_file` allows automatic writes.
-pub async fn move_epg_sources_at_start(config_file: &str, sources_file: &str) {
+pub async fn move_epg_sources_at_start(config_file: &str, home_path: &str, sources_file: &str) {
     if !Path::new(sources_file).is_file() {
         return;
     }
     // A broken config is reported by the start that follows.
     if let Ok(config) = crate::read_config_file(config_file, true, false) {
-        move_epg_sources_in_file(&config, sources_file).await;
+        move_epg_sources_in_file(&config, home_path, sources_file).await;
     }
 }
 
@@ -442,26 +443,25 @@ sources: []
     async fn the_file_is_only_written_when_automatic_writes_are_on_and_a_copy_is_kept() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("source.yml");
-        let backup = dir.path().join("backup");
+        let home = dir.path().to_string_lossy().into_owned();
+        // The default backup directory is below the storage directory, like after the start.
+        let backup = dir.path().join("data").join("backup");
         std::fs::write(&path, SOURCES).expect("write");
         let file = path.to_string_lossy().into_owned();
-        let mut config = ConfigDto {
-            backup_dir: Some(backup.to_string_lossy().into_owned()),
-            auto_write_config_files: false,
-            ..ConfigDto::default()
-        };
+        let mut config =
+            ConfigDto { storage_dir: Some("data".to_string()), auto_write_config_files: false, ..ConfigDto::default() };
 
-        assert!(!move_epg_sources_in_file(&config, &file).await);
+        assert!(!move_epg_sources_in_file(&config, &home, &file).await);
         assert_eq!(std::fs::read_to_string(&path).expect("read"), SOURCES);
         assert!(!backup.exists());
 
         config.auto_write_config_files = true;
-        assert!(move_epg_sources_in_file(&config, &file).await);
+        assert!(move_epg_sources_in_file(&config, &home, &file).await);
         assert_ne!(std::fs::read_to_string(&path).expect("read"), SOURCES);
         let copies: Vec<_> =
             std::fs::read_dir(&backup).expect("backup").map(|entry| entry.expect("entry").path()).collect();
         assert_eq!(copies.len(), 1);
         assert_eq!(std::fs::read_to_string(&copies[0]).expect("copy"), SOURCES);
-        assert!(!move_epg_sources_in_file(&config, &file).await, "the second start changes nothing");
+        assert!(!move_epg_sources_in_file(&config, &home, &file).await, "the second start changes nothing");
     }
 }

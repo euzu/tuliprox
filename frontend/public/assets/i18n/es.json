@@ -4025,6 +4025,7 @@
     "TV_CHANNEL_RESTARTED": "Reinicio del canal de TV solicitado",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "Canal de TV guardado, pero no se pudo recargar la configuración actualizada. Reintenta para cargar la revisión más reciente antes de editar de nuevo.",
     "RADIO_STATION_REQUIRED": "Añade al menos una estación de radio antes de aplicar.",
+    "INPUT_NAME_REQUIRED": "Introduce un nombre para la entrada.",
     "EPG_SOURCE_NAME_REQUIRED": "Introduce un nombre para la fuente EPG.",
     "EPG_SOURCE_NAME_TAKEN": "Otra fuente EPG ya usa este nombre.",
     "EPG_SOURCE_URL_REQUIRED": "Introduce la URL de la fuente EPG.",

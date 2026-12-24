@@ -4033,6 +4033,7 @@
     "TV_CHANNEL_RESTARTED": "TV channel restart requested",
     "TV_CHANNEL_SAVE_RELOAD_FAILED": "TV channel saved, but the updated config could not be reloaded. Retry to load the latest revision before editing again.",
     "RADIO_STATION_REQUIRED": "Add at least one radio station before applying.",
+    "INPUT_NAME_REQUIRED": "Enter a name for the input.",
     "EPG_SOURCE_NAME_REQUIRED": "Enter a name for the EPG source.",
     "EPG_SOURCE_NAME_TAKEN": "This name is already used by another EPG source.",
     "EPG_SOURCE_URL_REQUIRED": "Enter the URL of the EPG source.",
