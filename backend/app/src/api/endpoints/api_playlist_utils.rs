@@ -4,9 +4,14 @@ use crate::{
             empty_json_list_response, json_or_bin_response, stream_json_or_bin_response_stream,
             stream_json_or_bin_response_try_stream,
         },
-        endpoints::v1_api_playlist::{
-            epg_status::{apply_overlay_input, apply_overlay_target, override_key_of_ui_item},
-            items::{hidden_overlay_rows_for_explorer, override_kind_name, stored_item_key, visible_in_target_listing},
+        endpoints::{
+            v1_api_playlist::{
+                epg_status::{apply_overlay_input, apply_overlay_target, override_key_of_ui_item},
+                items::{
+                    hidden_overlay_rows_for_explorer, override_kind_name, stored_item_key, visible_in_target_listing,
+                },
+            },
+            xtream_api::{clear_explorer_catchup, props_support_archive, target_explorer_item},
         },
         model::AppState,
     },
@@ -138,7 +143,18 @@ async fn merge_target_hidden_explorer_items(
         for header in hidden_rows.iter() {
             if let Some(key) = stored_item_key(header, &aliases) {
                 if !existing_keys.contains(&key) {
-                    items.push(hidden_header_to_explorer_item(header, encrypt_secret, resource_url, imdb_config));
+                    let mut ui_item = hidden_header_to_explorer_item(header, encrypt_secret, resource_url, imdb_config);
+                    if target.has_output(TargetType::Xtream)
+                        && !props_support_archive(
+                            app_state,
+                            &header.input_name,
+                            &header.url,
+                            header.additional_properties.as_ref(),
+                        )
+                    {
+                        clear_explorer_catchup(&mut ui_item);
+                    }
+                    items.push(ui_item);
                 }
             }
         }
@@ -173,7 +189,7 @@ pub(in crate::api::endpoints) async fn get_playlist_for_target(
                             Some(rewrite_resource_url(
                                 &encrypt_secret,
                                 &resource_url,
-                                apply_raw_item_effective_rating(UiPlaylistItem::from_xtream(item, true), imdb_config),
+                                apply_raw_item_effective_rating(target_explorer_item(app_state, item), imdb_config),
                             ))
                         } else {
                             None

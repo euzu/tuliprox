@@ -487,6 +487,7 @@
 
     > div { min-width: 0; }
     dt { font-size: 12px; line-height: 18px; margin-block-end: 2px; overflow-wrap: anywhere; }
+    .tp__field-label label { font-size: inherit; font-weight: normal; white-space: normal; }
     dd { font-size: 20px; line-height: 28px; font-variant-numeric: tabular-nums; }
   }
 
@@ -577,6 +578,48 @@
 
   &__last-update {
     color: var(--text-color);
+  }
+
+  &__published {
+    margin-block-end: var(--gap-large);
+  }
+
+  &__published-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-small);
+
+    h3 { margin: 0; font-size: var(--font-size-md); }
+  }
+
+  &__published-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 26rem), 1fr));
+    column-gap: var(--gap-large);
+    list-style: none;
+    margin-block: var(--gap-small) 0;
+    margin-inline: 0;
+    padding: 0;
+  }
+
+  &__published-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--gap-mini) var(--gap-default);
+    padding-block: var(--gap-small);
+    border-block-start: 1px solid var(--border-color);
+    min-width: 0;
+  }
+
+  &__published-name { font-weight: bold; overflow-wrap: anywhere; min-width: 0; }
+  &__published-counts { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+  &__published-time {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    margin-inline-start: auto;
   }
 }
 

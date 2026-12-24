@@ -633,6 +633,31 @@ async fn health_falls_back_to_stored_probe_without_runtime_probe() {
 }
 
 #[tokio::test]
+async fn health_drops_stored_picture_size_and_fps_for_runtime_probe_in_same_resolution_class() {
+    let env = env();
+    let mut stored = group_member("p1", "1", "ZDF HD", 101, 4101);
+    stored.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        video: Some(r#"{"codec_name":"h264","width":1920,"height":1080,"avg_frame_rate":"50/1"}"#.into()),
+        bitrate: 4_500_000,
+        ..LiveStreamProperties::default()
+    })));
+    let stored_member = stored.clone();
+    let plain = group_member("p2", "1", "ZDF", 201, 4102);
+    publish(&env, &[group_record(4100, "zdf", vec![stored, plain])], &FailoverGroupMeta::default());
+
+    let key = tuliprox_session::failover_group::member_key(&stored_member);
+    env.state.member_health.set_member_keys(std::collections::HashSet::from([key.clone()]));
+    env.state.member_health.patch_probe(&key, Some(r#"{"codec_name":"h264","width":1920,"height":1080}"#), 3_000);
+
+    let report: FailoverGroupHealthDto = get_json(&router(&env), "/failover/health?target=Main&group=4100").await;
+    let probed = report.members.iter().find(|m| m.member_vid == VirtualId::new(4101)).expect("probed member");
+    assert_eq!(probed.resolution, Some(VideoResolution::P1080));
+    assert_eq!(probed.codec, Some(VideoCodec::H264));
+    assert_eq!(probed.bitrate_kbps, Some(3_000));
+    assert_eq!((probed.picture_size.as_deref(), probed.fps.as_deref()), (None, None));
+}
+
+#[tokio::test]
 async fn health_of_unknown_group_is_not_found() {
     let env = seeded_env();
     let (status, _) = call(&router(&env), "GET", "/failover/health?target=Main&group=4242", None).await;

@@ -332,6 +332,7 @@ async fn finalize<P: PluginHost>(
         &mut PluginRunReport::default(),
         None,
         None,
+        &[],
     )
     .await
     .expect("no plugin aborts")
