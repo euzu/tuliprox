@@ -2,10 +2,13 @@ pub use super::explorer::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{can_show_failover_group_actions, can_show_record_action, failover_group_target, ChannelSelection};
+    use super::{
+        can_show_failover_group_actions, can_show_play_action, can_show_record_action, failover_group_target,
+        play_target_for_selection, ChannelSelection,
+    };
     use shared::model::{
-        ConfigSourceDto, ConfigTargetDto, ConfigTargetOptions, FailoverGroupsTargetConfig, PlaylistRequest,
-        PluginChannelContextDto, SourcesConfigDto, VirtualId, XtreamCluster,
+        ConfigSourceDto, ConfigTargetDto, ConfigTargetOptions, FailoverGroupsTargetConfig, PlaylistItemType,
+        PlaylistRequest, PluginChannelContextDto, SourcesConfigDto, VirtualId, XtreamCluster,
     };
 
     fn plugin_context() -> PluginChannelContextDto {
@@ -25,6 +28,7 @@ mod tests {
         let live = ChannelSelection {
             virtual_id: VirtualId::default(),
             cluster: XtreamCluster::Live,
+            item_type: PlaylistItemType::Live,
             downloadable: false,
             url: String::new(),
             title: "Live".to_string(),
@@ -35,6 +39,7 @@ mod tests {
         let vod = ChannelSelection {
             virtual_id: VirtualId::default(),
             cluster: XtreamCluster::Video,
+            item_type: PlaylistItemType::Video,
             downloadable: true,
             url: String::new(),
             title: "VOD".to_string(),
@@ -45,6 +50,7 @@ mod tests {
         let series_container = ChannelSelection {
             virtual_id: VirtualId::default(),
             cluster: XtreamCluster::Series,
+            item_type: PlaylistItemType::SeriesInfo,
             downloadable: false,
             url: String::new(),
             title: "Series".to_string(),
@@ -55,6 +61,7 @@ mod tests {
         let episode = ChannelSelection {
             virtual_id: VirtualId::default(),
             cluster: XtreamCluster::Series,
+            item_type: PlaylistItemType::Series,
             downloadable: true,
             url: String::new(),
             title: "Episode".to_string(),
@@ -75,6 +82,7 @@ mod tests {
         ChannelSelection {
             virtual_id: VirtualId::default(),
             cluster,
+            item_type: PlaylistItemType::from(cluster),
             downloadable: cluster == XtreamCluster::Video,
             url: String::new(),
             title: "Channel".to_string(),
@@ -126,5 +134,30 @@ mod tests {
         assert!(failover_group_target(Some(&input), Some(&enabled), "input-a").is_none(), "only target playlists");
         assert!(failover_group_target(Some(&target), None, "input-a").is_none());
         assert!(failover_group_target(None, Some(&enabled), "input-a").is_none());
+    }
+
+    #[test]
+    fn play_action_only_for_playable_target_entries_with_read_permission() {
+        let mut live = selection(XtreamCluster::Live, "42");
+        live.virtual_id = VirtualId::new(42);
+        let mut container = selection(XtreamCluster::Series, "42");
+        container.virtual_id = VirtualId::new(42);
+        let mut episode = selection(XtreamCluster::Series, "42");
+        episode.virtual_id = VirtualId::new(43);
+        episode.item_type = PlaylistItemType::Series;
+
+        assert!(can_show_play_action(true, Some(7), Some(&live)));
+        assert!(!can_show_play_action(false, Some(7), Some(&live)), "the resolve route needs playlist read");
+        assert!(!can_show_play_action(true, None, Some(&live)), "playing needs a target");
+        assert!(!can_show_play_action(true, Some(7), Some(&container)), "a series container only lists episodes");
+        assert!(can_show_play_action(true, Some(7), Some(&episode)));
+        assert!(!can_show_play_action(true, Some(7), None));
+
+        let target = play_target_for_selection(&episode, 7, Some("rev-1".to_string())).expect("episode target");
+        assert_eq!(target.target_id, 7);
+        assert_eq!(target.virtual_id, 43);
+        assert_eq!(target.cluster, XtreamCluster::Series);
+        assert_eq!(target.revision.as_deref(), Some("rev-1"));
+        assert_eq!(target.title, "Channel");
     }
 }

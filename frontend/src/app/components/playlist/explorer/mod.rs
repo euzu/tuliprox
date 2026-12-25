@@ -23,8 +23,9 @@ use crate::{
                 ensure_recording_available, target_for_id, target_name_for_id, PaddingBounds, RecordingForm,
                 RecordingFormPrefill,
             },
-            DropDownOption, DropDownSelection, IconButton, NoContent, PluginActionDialog, PluginActionMenuItems,
-            PluginActionRequest, PluginSlot, Search, Select, SplitButton, SplitPane, TextButton,
+            DropDownOption, DropDownSelection, IconButton, NoContent, PlayPreviewDialog, PlayTarget,
+            PluginActionDialog, PluginActionMenuItems, PluginActionRequest, PluginSlot, Search, Select, SplitButton,
+            SplitPane, TextButton, PLAY_PERMISSION,
         },
         context::{ConfigContext, FailoverGroupsNavigation, PlaylistContext, PlaylistExplorerContext},
     },
@@ -59,9 +60,9 @@ use shared::{
     error::TuliproxError,
     model::{
         recording::RecordingVisibility, ChannelMemberRefDto, ItemPatchDto, OverrideScopeDto, Permission,
-        PlaylistRequest, PlaylistUrlResolveRequest, PluginChannelContextDto, PluginSlotDto, SearchRequest,
-        SeriesStreamDetailEpisodeProperties, SeriesStreamProperties, SourcesConfigDto, UiPlaylistCategories,
-        UiPlaylistGroup, UiPlaylistItem, VirtualId, XtreamCluster,
+        PlaylistItemType, PlaylistRequest, PlaylistUrlResolveRequest, PluginChannelContextDto, PluginSlotDto,
+        SearchRequest, SeriesStreamDetailEpisodeProperties, SeriesStreamProperties, SourcesConfigDto,
+        UiPlaylistCategories, UiPlaylistGroup, UiPlaylistItem, VirtualId, XtreamCluster,
     },
     utils::format_float_localized,
 };
@@ -81,6 +82,7 @@ const COPY_LINK_TULIPROX_VIRTUAL_ID: &str = "copy_link_tuliprox_virtual_id";
 const COPY_LINK_TULIPROX_WEBPLAYER_URL: &str = "copy_link_tuliprox_webplayer_url";
 const COPY_LINK_PROVIDER_URL: &str = "copy_link_provider_url";
 const RECORD_ITEM: &str = "record_item";
+const PLAY_ITEM: &str = "play_item";
 const OPEN_FAILOVER_GROUP: &str = "open_failover_group";
 const ADD_TO_FAILOVER_GROUP: &str = "add_to_failover_group";
 const TP_EXPLORER_SEARCH_FIELDS_KEY: &str = "tp-explorer-search-fields";
@@ -89,6 +91,7 @@ const TP_EXPLORER_SEARCH_FIELDS_KEY: &str = "tp-explorer-search-fields";
 pub struct ChannelSelection {
     pub virtual_id: VirtualId,
     pub cluster: XtreamCluster,
+    pub item_type: PlaylistItemType,
     pub downloadable: bool,
     pub url: String,
     pub title: String,
@@ -115,6 +118,7 @@ pub fn plugin_channel_context(item: &UiPlaylistItem) -> PluginChannelContextDto 
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ExplorerAction {
+    Play,
     CopyLinkTuliproxVirtualId,
     CopyLinkTuliproxWebPlayerUrl,
     CopyLinkProviderUrl,
@@ -129,6 +133,7 @@ impl Display for ExplorerAction {
             f,
             "{}",
             match self {
+                Self::Play => PLAY_ITEM,
                 Self::CopyLinkTuliproxVirtualId => COPY_LINK_TULIPROX_VIRTUAL_ID,
                 Self::CopyLinkTuliproxWebPlayerUrl => COPY_LINK_TULIPROX_WEBPLAYER_URL,
                 Self::CopyLinkProviderUrl => COPY_LINK_PROVIDER_URL,
@@ -144,7 +149,9 @@ impl FromStr for ExplorerAction {
     type Err = TuliproxError;
 
     fn from_str(s: &str) -> Result<Self, TuliproxError> {
-        if s.eq(COPY_LINK_TULIPROX_VIRTUAL_ID) {
+        if s.eq(PLAY_ITEM) {
+            Ok(Self::Play)
+        } else if s.eq(COPY_LINK_TULIPROX_VIRTUAL_ID) {
             Ok(Self::CopyLinkTuliproxVirtualId)
         } else if s.eq(COPY_LINK_TULIPROX_WEBPLAYER_URL) {
             Ok(Self::CopyLinkTuliproxWebPlayerUrl)
@@ -166,6 +173,45 @@ impl FromStr for ExplorerAction {
 pub fn can_show_record_action(can_write_recordings: bool, selected_channel: Option<&ChannelSelection>) -> bool {
     can_write_recordings
         && selected_channel.is_some_and(|item| item.cluster == XtreamCluster::Live || item.downloadable)
+}
+
+/// The entry to preview for a selection, or `None` when it cannot be played
+/// in the browser. Playing needs a target: the webplayer address names one.
+#[must_use]
+pub fn play_target_for_selection(
+    selected_channel: &ChannelSelection,
+    target_id: u16,
+    revision: Option<String>,
+) -> Option<PlayTarget> {
+    let title = if selected_channel.title.trim().is_empty() {
+        &selected_channel.plugin_context.name
+    } else {
+        &selected_channel.title
+    };
+    PlayTarget::new(
+        title,
+        target_id,
+        selected_channel.virtual_id.get(),
+        selected_channel.cluster,
+        selected_channel.item_type,
+        &selected_channel.url,
+        revision,
+    )
+}
+
+/// Whether the menu offers playing: the account may ask for a webplayer
+/// address (the playlist read permission), a target is browsed, and the
+/// selected entry can be played at all.
+#[must_use]
+pub fn can_show_play_action(
+    can_read_playlist: bool,
+    target_id: Option<u16>,
+    selected_channel: Option<&ChannelSelection>,
+) -> bool {
+    can_read_playlist
+        && target_id.is_some_and(|id| {
+            selected_channel.is_some_and(|selection| play_target_for_selection(selection, id, None).is_some())
+        })
 }
 
 /// Name of the browsed target when it has failover groups enabled.
@@ -635,6 +681,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
     let can_write = service_ctx.auth.has_permission(Permission::PlaylistWrite);
     let can_write_sources = service_ctx.auth.has_permission(Permission::SourceWrite);
     let can_write_recordings = service_ctx.auth.has_permission(Permission::RecordingCreate);
+    let can_read_playlist = service_ctx.auth.has_permission(PLAY_PERMISSION);
     let is_admin_role = service_ctx.auth.is_admin();
 
     let (target_id, target_name) = match context.playlist_request.as_ref() {
@@ -845,6 +892,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
 
     // Context popup & selection
     let selected_channel = use_state(|| None::<ChannelSelection>);
+    let play_target = use_state(|| None::<PlayTarget>);
     // The plugin action being shown in its dialog, with the context it was opened with.
     let plugin_action = use_state(|| None::<(PluginActionRequest, Value)>);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
@@ -921,6 +969,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let set_selected_channel = selected_channel.clone();
         let set_popup_anchor_ref = popup_anchor_ref.clone();
         let set_channel_reorder_open = channel_reorder_open.clone();
+        let set_play_target = play_target.clone();
         let pending_clusters = pending_group_order_clusters.clone();
         let latest_incoming = latest_incoming_playlist.clone();
         let current_source_catalog = current_source_catalog.clone();
@@ -941,6 +990,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 set_bulk_edit_open.set(false);
                 set_channel_reorder_open.set(false);
                 set_popup_is_open.set(false);
+                set_play_target.set(None);
                 set_selected_channel.set(None);
                 set_popup_anchor_ref.set(None);
                 pending_clusters.set(HashSet::new());
@@ -1290,6 +1340,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             ChannelSelection {
                 virtual_id: VirtualId::new(dto.virtual_id),
                 cluster: dto.xtream_cluster,
+                item_type: dto.item_type,
                 downloadable: dto.xtream_cluster == XtreamCluster::Video,
                 url: dto.url.to_string(),
                 title: dto.title.to_string(),
@@ -1308,6 +1359,11 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         })
     };
 
+    let handle_play_close = {
+        let play_target = play_target.clone();
+        Callback::from(move |()| play_target.set(None))
+    };
+
     let handle_menu_click = {
         let services = service_ctx.clone();
         let dialog = dialog.clone();
@@ -1319,6 +1375,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
         let config = config_ctx.config.clone();
         let failover_navigation = failover_navigation.clone();
         let popup_scope = (*popup_scope).clone();
+        let play_target = play_target.clone();
 
         Callback::from(move |(name, _): (String, _)| {
             if !menu_open {
@@ -1326,6 +1383,19 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
             }
             if let Ok(action) = ExplorerAction::from_str(&name) {
                 match action {
+                    ExplorerAction::Play => {
+                        if can_read_playlist {
+                            if let Some(PlaylistRequest::Target(target_id)) = playlist_ctx.playlist_request.as_ref() {
+                                if let Some(dto) = &*selected_channel {
+                                    if let Some(target) =
+                                        play_target_for_selection(dto, *target_id, popup_scope.clone())
+                                    {
+                                        play_target.set(Some(target));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ExplorerAction::OpenFailoverGroup | ExplorerAction::AddToFailoverGroup => {
                         let (Some(navigation), Some(dto)) = (failover_navigation.as_ref(), selected_channel.as_ref())
                         else {
@@ -2145,6 +2215,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 let channel_select = ChannelSelection {
                     virtual_id: VirtualId::new(chan.id),
                     cluster: XtreamCluster::Series,
+                    item_type: PlaylistItemType::Series,
                     downloadable: true,
                     url: chan.direct_source.to_string(),
                     title: chan.title.to_string(),
@@ -2818,6 +2889,19 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 {
                     html_if!(context.playlist_request.as_ref().is_some_and(|r| matches!(r, PlaylistRequest::Target(_))), {
                         <>
+                            {
+                                html_if!(
+                                    can_show_play_action(can_read_playlist, target_id, selected_channel.as_ref()),
+                                    {
+                                        <MenuItem
+                                            icon="Play"
+                                            name={ExplorerAction::Play.to_string()}
+                                            label={translate.t("LABEL.WEB_PLAYER_PLAY")}
+                                            onclick={&handle_menu_click}
+                                        />
+                                    }
+                                )
+                            }
                             <MenuItem
                                 icon="Clipboard"
                                 name={ExplorerAction::CopyLinkTuliproxVirtualId.to_string()}
@@ -2884,6 +2968,15 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                 }
                 <PluginActionMenuItems onselect={handle_plugin_action} />
             </PopupMenu>
+
+            // PLAY PREVIEW DIALOG
+            {
+                if let Some(target) = (*play_target).as_ref() {
+                    html! { <PlayPreviewDialog target={target.clone()} on_close={handle_play_close.clone()} /> }
+                } else {
+                    Html::default()
+                }
+            }
 
             // PLUGIN ACTION DIALOG
             {

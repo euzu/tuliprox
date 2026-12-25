@@ -3677,6 +3677,7 @@
     "SWITCH_FAILOVER_MEMBER_FAILED": "فشل في تبديل المصدر النشط",
     "FAILED_TO_RETRIEVE_PROVIDER_URL": "فشل استرداد عنوان URL للمزود",
     "FAILED_TO_RETRIEVE_WEBPLAYER_URL": "فشل استرداد عنوان URL لمشغل الويب",
+    "PLAY_PREVIEW_PROVIDER_CONNECTION": "قد يستخدم التشغيل اتصال المزود.",
     "INVALID_FILETYPE": "نوع ملف غير صالح",
     "INVALID_REGEXP": "تعبير منتظم غير صالح",
     "LIBRARY_UPDATE": {

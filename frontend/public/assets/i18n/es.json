@@ -3677,6 +3677,7 @@
     "SWITCH_FAILOVER_MEMBER_FAILED": "Error al cambiar la fuente activa",
     "FAILED_TO_RETRIEVE_PROVIDER_URL": "No se pudo obtener la URL del proveedor",
     "FAILED_TO_RETRIEVE_WEBPLAYER_URL": "No se pudo obtener la URL del reproductor web",
+    "PLAY_PREVIEW_PROVIDER_CONNECTION": "La reproducción puede usar una conexión del proveedor.",
     "INVALID_FILETYPE": "Tipo de archivo inválido",
     "INVALID_REGEXP": "Expresión regular inválida",
     "LIBRARY_UPDATE": {

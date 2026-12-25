@@ -3685,6 +3685,7 @@
     "SWITCH_FAILOVER_MEMBER_FAILED": "Échec du basculement de la source active",
     "FAILED_TO_RETRIEVE_PROVIDER_URL": "Échec de la récupération de l'URL du fournisseur",
     "FAILED_TO_RETRIEVE_WEBPLAYER_URL": "Échec de la récupération de l'URL du lecteur Web",
+    "PLAY_PREVIEW_PROVIDER_CONNECTION": "La lecture peut utiliser une connexion au fournisseur.",
     "INVALID_FILETYPE": "Type de fichier invalide",
     "INVALID_REGEXP": "Expression régulière invalide",
     "LIBRARY_UPDATE": {

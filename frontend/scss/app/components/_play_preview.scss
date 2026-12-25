@@ -1,0 +1,48 @@
+@use '../../size';
+
+.tp__play-preview-dialog {
+  box-sizing: border-box;
+  width: min(94vw, var(--max-view-width));
+  max-height: 90vh;
+  padding: var(--padding-default);
+  gap: var(--gap-default);
+
+  h2 {
+    margin: 0;
+    overflow-wrap: anywhere;
+    font-size: var(--font-size-lg);
+    line-height: 1.3;
+  }
+
+  &__note {
+    margin: 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    line-height: 1.4;
+  }
+
+  &__screen {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 0;
+    aspect-ratio: 16 / 9;
+    max-height: 62vh;
+    overflow: hidden;
+    border-radius: var(--border-radius);
+    background-color: var(--card-background-color);
+
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+
+  @media (max-width: size.$mobile-breakpoint) {
+    width: 94vw;
+    padding: var(--padding-small);
+  }
+}

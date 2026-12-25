@@ -3685,6 +3685,7 @@
     "SWITCH_FAILOVER_MEMBER_FAILED": "Failed to switch active source",
     "FAILED_TO_RETRIEVE_PROVIDER_URL": "Failed to retrieve provider URL",
     "FAILED_TO_RETRIEVE_WEBPLAYER_URL": "Failed to retrieve webplayer URL",
+    "PLAY_PREVIEW_PROVIDER_CONNECTION": "Playing can use a provider connection.",
     "INVALID_FILETYPE": "Invalid filetype",
     "INVALID_REGEXP": "Invalid regexp",
     "LIBRARY_UPDATE": {

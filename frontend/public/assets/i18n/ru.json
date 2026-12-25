@@ -3677,6 +3677,7 @@
     "SWITCH_FAILOVER_MEMBER_FAILED": "Не удалось переключить активный источник",
     "FAILED_TO_RETRIEVE_PROVIDER_URL": "Не удалось получить URL провайдера",
     "FAILED_TO_RETRIEVE_WEBPLAYER_URL": "Не удалось получить URL веб-плеера",
+    "PLAY_PREVIEW_PROVIDER_CONNECTION": "Воспроизведение может использовать подключение провайдера.",
     "INVALID_FILETYPE": "Неверный тип файла",
     "INVALID_REGEXP": "Неверное регулярное выражение",
     "LIBRARY_UPDATE": {

@@ -5,7 +5,7 @@ mod controls;
 mod favourites;
 mod home;
 mod live;
-mod media;
+pub(crate) mod media;
 mod position_bar;
 mod progress;
 mod recordings;
