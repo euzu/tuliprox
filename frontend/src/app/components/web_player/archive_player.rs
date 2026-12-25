@@ -172,6 +172,13 @@ fn fetch_live_guide(
     });
 }
 
+/// Makes every answer that is still under way a late one.
+fn next_serial(serial: &RefCell<u32>) -> u32 {
+    let mut serial = serial.borrow_mut();
+    *serial = serial.wrapping_add(1);
+    *serial
+}
+
 /// The guide of one live channel over about a day, refreshed when the running programme ends.
 /// A late answer of an earlier channel is dropped by the serial.
 #[hook]
@@ -184,8 +191,7 @@ fn use_live_guide(virtual_id: Option<u32>) -> UseStateHandle<Option<Rc<UserLiveG
         let (guide, serial, refresh_at, service) =
             (guide.clone(), serial.clone(), refresh_at.clone(), Rc::clone(&service));
         use_effect_with(virtual_id, move |virtual_id| {
-            *serial.borrow_mut() = serial.borrow().wrapping_add(1);
-            let mine = *serial.borrow();
+            let mine = next_serial(&serial);
             guide.set(None);
             *refresh_at.borrow_mut() = None;
             if let Some(id) = *virtual_id {
@@ -203,7 +209,7 @@ fn use_live_guide(virtual_id: Option<u32>) -> UseStateHandle<Option<Rc<UserLiveG
             });
             move || {
                 drop(interval);
-                *serial.borrow_mut() = serial.borrow().wrapping_add(1);
+                next_serial(&serial);
             }
         });
     }
@@ -349,6 +355,12 @@ mod tests {
             WebPlayerTitleDto::Archive(part) => (part.start_ts - START, part.duration_secs),
             other => panic!("no archive: {other:?}"),
         }
+    }
+
+    #[test]
+    fn every_guide_request_gets_its_own_number() {
+        let serial = RefCell::new(u32::MAX);
+        assert_eq!((next_serial(&serial), next_serial(&serial)), (0, 1));
     }
 
     #[test]
