@@ -1,8 +1,10 @@
 use crate::{
-    catalog::MediaServerCatalogSnapshot, operation::MediaServerOperation, redaction::redact_media_server_text,
-    MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerImageRef, MediaServerLibrary,
-    MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason,
-    MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
+    catalog::{MediaServerCatalogRefreshPolicy, MediaServerCatalogSnapshot},
+    operation::MediaServerOperation,
+    redaction::redact_media_server_text,
+    MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerGroupAssignment, MediaServerImageRef,
+    MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest,
+    MediaServerSeason, MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
 };
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -42,6 +44,17 @@ pub trait MediaServerCatalogClient: Send + Sync {
         library: &MediaServerLibraryRef,
         page: MediaServerPageRequest,
     ) -> Result<MediaServerPage<MediaServerEpisode>, MediaServerError>;
+
+    /// Movies and series of `library` that go into another playlist group than the one of
+    /// their library, for example the members of a server-side collection. Servers without
+    /// such a grouping return nothing.
+    async fn list_group_assignments(
+        &self,
+        _library: &MediaServerLibrary,
+        _policy: MediaServerCatalogRefreshPolicy,
+    ) -> Result<Vec<MediaServerGroupAssignment>, MediaServerError> {
+        Ok(Vec::new())
+    }
 
     async fn open_stream(
         &self,

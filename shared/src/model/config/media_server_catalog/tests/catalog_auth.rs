@@ -321,3 +321,101 @@ fn prepare_type_does_not_validate_media_server_config() {
     let err = prepare_dto(&mut dto).expect_err("full prepare should validate missing media_server block");
     assert!(err.to_string().contains("media_server configuration is mandatory"));
 }
+
+fn plex_dto_with_collection_groups(collection_groups: Vec<MediaServerCollectionGroupDto>) -> ConfigInputDto {
+    ConfigInputDto {
+        name: "plex_media_server".intern(),
+        input_type: InputType::Plex,
+        url: "https://plex.example.invalid".to_string(),
+        media_server: Some(MediaServerInputConfigDto {
+            token: Some("token".to_string()),
+            collection_groups,
+            ..media_server_config_with_library()
+        }),
+        ..ConfigInputDto::default()
+    }
+}
+
+#[test]
+fn collection_groups_deserialize_trim_and_stay_out_of_the_default_serialization() {
+    let media_server = serde_json::from_str::<MediaServerInputConfigDto>(
+        r#"{"libraries":["Movies"],"collection_groups":[{"pattern":" ^(Netflix|Crave) Movies$ ","group":" $1 "},{"pattern":"^Apple TV"}]}"#,
+    )
+    .expect("collection_groups should deserialize");
+    let mut dto = plex_dto_with_collection_groups(media_server.collection_groups);
+
+    prepare_dto(&mut dto).expect("valid collection_groups should prepare");
+
+    let media_server = dto.media_server.as_ref().expect("media_server block");
+    assert_eq!(
+        media_server.collection_groups,
+        vec![
+            MediaServerCollectionGroupDto {
+                pattern: "^(Netflix|Crave) Movies$".to_string(),
+                group: Some("$1".to_string())
+            },
+            MediaServerCollectionGroupDto { pattern: "^Apple TV".to_string(), group: None },
+        ]
+    );
+    let json = serde_json::to_string(&media_server.collection_groups[1]).expect("rule serializes");
+    assert_eq!(json, r#"{"pattern":"^Apple TV"}"#);
+    let json = serde_json::to_string(&media_server_config_with_library()).expect("media_server serializes");
+    assert!(!json.contains("collection_groups"), "{json}");
+
+    let err = serde_json::from_str::<MediaServerInputConfigDto>(
+        r#"{"libraries":["Movies"],"collection_groups":[{"pattern":"^Netflix","name":"Netflix"}]}"#,
+    )
+    .expect_err("unknown rule keys must be rejected");
+    assert!(err.to_string().contains("unknown field `name`"), "{err}");
+}
+
+#[test]
+fn collection_group_resolves_captures_and_falls_back_to_the_collection_title() {
+    let rule = |pattern: &str, group: Option<&str>| MediaServerCollectionGroupDto {
+        pattern: pattern.to_string(),
+        group: group.map(str::to_string),
+    };
+
+    let captured = rule(r"^(?P<provider>Netflix|Crave) (Movies|Shows)$", Some("$1"));
+    assert_eq!(captured.resolve_group("Netflix Movies").as_deref(), Some("Netflix"));
+    assert_eq!(captured.resolve_group("Crave Shows").as_deref(), Some("Crave"));
+    assert_eq!(captured.resolve_group("Action Movies"), None);
+    assert_eq!(
+        rule(r"^(?P<provider>Netflix) Movies$", Some("${provider} (Plex)")).resolve_group("Netflix Movies").as_deref(),
+        Some("Netflix (Plex)")
+    );
+    assert_eq!(rule("^Netflix", Some("Streaming")).resolve_group("Netflix Movies").as_deref(), Some("Streaming"));
+    assert_eq!(rule("^Netflix", None).resolve_group("Netflix Movies").as_deref(), Some("Netflix Movies"));
+    // A capture that did not take part leaves a blank name, which assigns no group.
+    assert_eq!(rule("^Netflix( .+)?$", Some("$1")).resolve_group("Netflix"), None);
+}
+
+#[test]
+fn prepare_rejects_invalid_collection_groups() {
+    for (pattern, expected) in [("  ", "pattern must not be empty"), ("^(Netflix", "not a valid regular expression")] {
+        let mut dto = plex_dto_with_collection_groups(vec![MediaServerCollectionGroupDto {
+            pattern: pattern.to_string(),
+            group: None,
+        }]);
+
+        let err = prepare_dto(&mut dto).expect_err("invalid collection_groups pattern must be rejected");
+
+        assert!(err.to_string().contains(expected), "{pattern}: {err}");
+        assert!(err.to_string().contains("plex_media_server"), "{err}");
+    }
+}
+
+#[test]
+fn prepare_rejects_collection_groups_for_other_media_servers() {
+    for input_type in [InputType::Emby, InputType::Jellyfin, InputType::Silo] {
+        let mut dto = plex_dto_with_collection_groups(vec![MediaServerCollectionGroupDto {
+            pattern: "^Netflix".to_string(),
+            group: None,
+        }]);
+        dto.input_type = input_type;
+
+        let err = prepare_dto(&mut dto).expect_err("collection_groups are Plex only");
+
+        assert!(err.to_string().contains("collection_groups is only supported for input type plex"), "{err}");
+    }
+}

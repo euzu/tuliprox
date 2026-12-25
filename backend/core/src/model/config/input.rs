@@ -11,13 +11,13 @@ use shared::{
     model::{
         AccountDisableReason, ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto,
         ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, FlussonicHlsCatchup, InputFetchMethod,
-        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
-        MediaServerLibrarySelector, NamedEpgSourceDto, PluginHook, PluginHost, ProviderAccountIdentity,
-        ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto,
-        RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, TvChannelDto,
-        TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto,
-        TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
+        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerCollectionGroupDto,
+        MediaServerInputConfigDto, MediaServerLibrarySelector, NamedEpgSourceDto, PluginHook, PluginHost,
+        ProviderAccountIdentity, ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder,
+        RadioStationDto, RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType,
+        StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        TvChannelDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto,
+        TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -239,6 +239,7 @@ static DEFAULT_CONFIG_INPUT_OPTIONS: LazyLock<ConfigInputOptions> =
 pub struct MediaServerInputConfig {
     pub libraries: Vec<MediaServerLibrarySelector>,
     pub catalog: MediaServerCatalogConfigDto,
+    pub collection_groups: Vec<MediaServerCollectionGroupDto>,
     pub token: Option<String>,
     pub api_key: Option<String>,
     pub user_id: Option<String>,
@@ -263,6 +264,7 @@ impl MediaServerInputConfig {
             prefer_https: self.prefer_https,
             allow_relay: self.allow_relay,
             libraries: self.libraries.clone(),
+            collection_groups: self.collection_groups.clone(),
         }
     }
 }
@@ -476,6 +478,7 @@ impl From<&MediaServerInputConfigDto> for MediaServerInputConfig {
         Self {
             libraries: normalized.libraries,
             catalog: normalized.catalog,
+            collection_groups: normalized.collection_groups,
             token: normalized.token,
             api_key: normalized.api_key,
             user_id: normalized.user_id,
@@ -2105,6 +2108,26 @@ mod tests {
             assert_eq!(err.provider, Some(provider));
             assert!(err.to_string().contains("media-server input is missing media_server configuration"), "{err}");
         }
+    }
+
+    #[test]
+    fn plex_client_settings_copies_collection_groups() {
+        let collection_groups = vec![shared::model::MediaServerCollectionGroupDto {
+            pattern: "^(Netflix|Crave) Movies$".to_string(),
+            group: Some("$1".to_string()),
+        }];
+        let media_server = MediaServerInputConfig::from(&MediaServerInputConfigDto {
+            libraries: vec![MediaServerLibrarySelector::Name("Movies".to_string())],
+            token: Some("token".to_string()),
+            collection_groups: collection_groups.clone(),
+            ..MediaServerInputConfigDto::default()
+        });
+
+        let settings = media_server.plex_client_settings();
+
+        assert_eq!(settings.collection_groups, collection_groups);
+        assert_eq!(settings.libraries, media_server.libraries);
+        assert_eq!(media_server_config_with_library().plex_client_settings().collection_groups, Vec::new());
     }
 
     #[test]

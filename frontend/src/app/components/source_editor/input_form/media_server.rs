@@ -114,6 +114,7 @@ pub fn clear_foreign_media_server_fields(media_server: &mut MediaServerInputConf
         media_server.server_name = None;
         media_server.prefer_https = true;
         media_server.allow_relay = false;
+        media_server.collection_groups.clear();
     }
 }
 
@@ -552,6 +553,10 @@ mod tests {
         ms_mut.server_name = Some("Living Room".to_string());
         ms_mut.prefer_https = false;
         ms_mut.allow_relay = true;
+        ms_mut.collection_groups = vec![shared::model::MediaServerCollectionGroupDto {
+            pattern: "^Netflix".to_string(),
+            group: Some("Netflix".to_string()),
+        }];
 
         switch_media_server_flavor(&mut input, InputType::Silo);
 
@@ -563,6 +568,7 @@ mod tests {
         assert_eq!(ms_silo.server_name, None);
         assert!(ms_silo.prefer_https);
         assert!(!ms_silo.allow_relay);
+        assert_eq!(ms_silo.collection_groups, Vec::new());
         // Shared fields kept
         assert_eq!(ms_silo.token.as_deref(), Some("my-token"));
         assert_eq!(ms_silo.libraries.len(), 1);

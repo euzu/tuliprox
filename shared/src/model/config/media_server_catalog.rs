@@ -116,6 +116,56 @@ impl MediaServerLibrarySelector {
     }
 }
 
+/// Places the members of matching media server collections into their own playlist group
+/// instead of the group of their library.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaServerCollectionGroupDto {
+    /// Regular expression matched against the collection title.
+    pub pattern: String,
+    /// Group name for the members. `$1`, `$2` and `${name}` refer to captures of `pattern`.
+    /// Without it the collection title is the group name.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub group: Option<String>,
+}
+
+impl MediaServerCollectionGroupDto {
+    fn normalize(&mut self) {
+        self.pattern = self.pattern.trim().to_string();
+        self.group = get_trimmed_string(self.group.as_deref());
+    }
+
+    fn validate(&self, input_name: &Arc<str>) -> Result<(), TuliproxError> {
+        if self.pattern.is_empty() {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media_server collection_groups pattern must not be empty (input: {input_name})"
+            )));
+        }
+        if let Err(err) = crate::model::REGEX_CACHE.get_or_compile(&self.pattern) {
+            return Err(TuliproxError::ConfigInput(format!(
+                "media_server collection_groups pattern is not a valid regular expression: {err} (input: {input_name})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The group name for a collection titled `title`, or `None` when the title does not
+    /// match `pattern` or the resolved name is blank.
+    pub fn resolve_group(&self, title: &str) -> Option<String> {
+        let regex = crate::model::REGEX_CACHE.get_or_compile(&self.pattern).ok()?;
+        let captures = regex.captures(title)?;
+        let group = match self.group.as_deref() {
+            Some(template) => {
+                let mut expanded = String::new();
+                captures.expand(template, &mut expanded);
+                expanded
+            }
+            None => title.to_string(),
+        };
+        get_trimmed_string(Some(group.as_str()))
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MediaServerInputConfigDto {
@@ -123,6 +173,10 @@ pub struct MediaServerInputConfigDto {
     pub libraries: Vec<MediaServerLibrarySelector>,
     #[serde(default, skip_serializing_if = "MediaServerCatalogConfigDto::is_default")]
     pub catalog: MediaServerCatalogConfigDto,
+    /// Plex only: collections whose members get their own playlist group. The first matching
+    /// rule in list order decides the group of an item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_groups: Vec<MediaServerCollectionGroupDto>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
@@ -146,6 +200,7 @@ impl Default for MediaServerInputConfigDto {
         Self {
             libraries: Vec::new(),
             catalog: MediaServerCatalogConfigDto::default(),
+            collection_groups: Vec::new(),
             token: None,
             api_key: None,
             user_id: None,
@@ -170,11 +225,17 @@ impl MediaServerInputConfigDto {
         for library in &mut self.libraries {
             library.prepare();
         }
+        for rule in &mut self.collection_groups {
+            rule.normalize();
+        }
     }
 
     pub fn prepare(&mut self, input_name: &Arc<str>) -> Result<(), TuliproxError> {
         self.normalize();
         self.catalog.prepare(input_name)?;
+        for rule in &self.collection_groups {
+            rule.validate(input_name)?;
+        }
 
         if self.libraries.iter().any(MediaServerLibrarySelector::is_empty) {
             return Err(TuliproxError::ConfigInput(format!(

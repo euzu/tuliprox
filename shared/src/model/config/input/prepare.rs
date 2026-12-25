@@ -111,6 +111,12 @@ impl ConfigInputDto {
 
         match self.input_type {
             InputType::Emby | InputType::Jellyfin | InputType::Silo => {
+                if !media_server.collection_groups.is_empty() {
+                    return Err(TuliproxError::ConfigInput(format!(
+                        "media_server.collection_groups is only supported for input type plex (input: {})",
+                        self.name
+                    )));
+                }
                 if trimmed_url.is_empty() {
                     return Err(TuliproxError::ConfigInput(format!(
                         "url is mandatory for input type {} (input: {})",

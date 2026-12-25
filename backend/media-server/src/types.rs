@@ -72,6 +72,16 @@ pub struct MediaServerLibrary {
     pub kind: MediaServerLibraryKind,
 }
 
+/// Places one movie or series into the playlist group `group` instead of the group of its
+/// library. Episodes follow the assignment of their series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaServerGroupAssignment {
+    pub server_id: Arc<str>,
+    pub library_id: Arc<str>,
+    pub item_id: Arc<str>,
+    pub group: Arc<str>,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct MediaServerPageRequest {
     pub start: usize,

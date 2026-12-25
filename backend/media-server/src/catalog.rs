@@ -1,6 +1,7 @@
 use crate::{
-    MediaServerCatalogClient, MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerLibrary,
-    MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason, MediaServerSeries,
+    MediaServerCatalogClient, MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerGroupAssignment,
+    MediaServerLibrary, MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason,
+    MediaServerSeries,
 };
 use shared::model::MediaServerLibraryKind;
 use std::time::Duration;
@@ -50,6 +51,8 @@ pub struct MediaServerCatalogSnapshot {
     pub seasons: Vec<MediaServerSeason>,
     pub episodes: Vec<MediaServerEpisode>,
     pub unsupported_libraries: Vec<MediaServerLibrary>,
+    /// Items that leave the group of their library. The first assignment of an item wins.
+    pub group_assignments: Vec<MediaServerGroupAssignment>,
 }
 
 impl MediaServerCatalogSnapshot {
@@ -76,6 +79,9 @@ where
         MediaServerCatalogSnapshot { libraries: libraries.clone(), ..MediaServerCatalogSnapshot::default() };
 
     for library in libraries {
+        if matches!(library.kind, MediaServerLibraryKind::Movies | MediaServerLibraryKind::TvShows) {
+            snapshot.group_assignments.extend(client.list_group_assignments(&library, policy).await?);
+        }
         match library.kind {
             MediaServerLibraryKind::Movies => {
                 let mut page_request = MediaServerPageRequest::new(0, policy.page_size);
@@ -131,7 +137,7 @@ where
     Ok(snapshot)
 }
 
-async fn wait_before_next_catalog_page(policy: MediaServerCatalogRefreshPolicy) {
+pub(crate) async fn wait_before_next_catalog_page(policy: MediaServerCatalogRefreshPolicy) {
     if policy.request_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(policy.request_delay_ms)).await;
     }
@@ -152,9 +158,9 @@ fn validate_page_progress<T>(library: &MediaServerLibrary, page: &MediaServerPag
 mod tests {
     use super::*;
     use crate::{
-        MediaServerDescriptiveFacts, MediaServerImageRef, MediaServerKind, MediaServerLibraryRef,
-        MediaServerProviderIdHint, MediaServerSeason, MediaServerSeries, MediaServerStatus, MediaServerStreamRef,
-        MediaServerStreamResponse,
+        MediaServerDescriptiveFacts, MediaServerGroupAssignment, MediaServerImageRef, MediaServerKind,
+        MediaServerLibraryRef, MediaServerProviderIdHint, MediaServerSeason, MediaServerSeries, MediaServerStatus,
+        MediaServerStreamRef, MediaServerStreamResponse,
     };
     use bytes::Bytes;
     use futures::{stream, StreamExt};
@@ -171,6 +177,8 @@ mod tests {
         series_pages: Mutex<Vec<Result<MediaServerPage<MediaServerSeries>, MediaServerError>>>,
         season_pages: Mutex<Vec<Result<MediaServerPage<MediaServerSeason>, MediaServerError>>>,
         episode_pages: Mutex<Vec<Result<MediaServerPage<MediaServerEpisode>, MediaServerError>>>,
+        group_assignments: Vec<MediaServerGroupAssignment>,
+        group_assignment_calls: Mutex<Vec<Arc<str>>>,
         libraries: Vec<MediaServerLibrary>,
     }
 
@@ -232,6 +240,21 @@ mod tests {
             _page: MediaServerPageRequest,
         ) -> impl std::future::Future<Output = Result<MediaServerPage<MediaServerEpisode>, MediaServerError>> {
             std::future::ready(self.episode_pages.lock().expect("lock").remove(0))
+        }
+
+        fn list_group_assignments(
+            &self,
+            library: &MediaServerLibrary,
+            _policy: MediaServerCatalogRefreshPolicy,
+        ) -> impl std::future::Future<Output = Result<Vec<MediaServerGroupAssignment>, MediaServerError>> {
+            self.group_assignment_calls.lock().expect("lock").push(Arc::clone(&library.reference.library_id));
+            let assignments = self
+                .group_assignments
+                .iter()
+                .filter(|assignment| assignment.library_id == library.reference.library_id)
+                .cloned()
+                .collect();
+            std::future::ready(Ok(assignments))
         }
 
         fn open_stream(
@@ -392,6 +415,50 @@ mod tests {
         assert_eq!(snapshot.movies.len(), 2);
         assert_eq!(call_times.len(), 2);
         assert!(call_times[1].duration_since(call_times[0]).as_millis() >= 15);
+    }
+
+    #[tokio::test]
+    async fn refresh_collects_group_assignments_of_movie_and_tv_libraries() {
+        let assignment = |library_id: &str, item_id: &str| MediaServerGroupAssignment {
+            server_id: "server".into(),
+            library_id: library_id.into(),
+            item_id: item_id.into(),
+            group: "Netflix".into(),
+        };
+        let client = MockMediaServerCatalogClient {
+            group_assignments: vec![assignment("movies", "movie-1"), assignment("shows", "series")],
+            ..MockMediaServerCatalogClient::with_libraries(vec![movie_library(), tv_library(), unsupported_library()])
+        };
+        client.movie_pages.lock().expect("lock").push(Ok(MediaServerPage::new(
+            MediaServerPageRequest::new(0, 100),
+            Some(1),
+            vec![movie("movie-1")],
+        )));
+        client.series_pages.lock().expect("lock").push(Ok(MediaServerPage::new(
+            MediaServerPageRequest::new(0, 100),
+            Some(1),
+            vec![series("series")],
+        )));
+        client.season_pages.lock().expect("lock").push(Ok(MediaServerPage::new(
+            MediaServerPageRequest::new(0, 100),
+            Some(0),
+            vec![],
+        )));
+        client.episode_pages.lock().expect("lock").push(Ok(MediaServerPage::new(
+            MediaServerPageRequest::new(0, 100),
+            Some(0),
+            vec![],
+        )));
+
+        let snapshot =
+            refresh_media_server_catalog_complete_before_publish(&client, MediaServerCatalogRefreshPolicy::default())
+                .await
+                .expect("catalog refresh succeeds");
+
+        assert_eq!(snapshot.group_assignments, vec![assignment("movies", "movie-1"), assignment("shows", "series")]);
+        // The unsupported library shares the id of the movie library in this fixture and is not asked.
+        let calls = client.group_assignment_calls.lock().expect("lock");
+        assert_eq!(calls.iter().map(AsRef::as_ref).collect::<Vec<&str>>(), ["movies", "shows"]);
     }
 
     #[tokio::test]

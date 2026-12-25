@@ -1702,6 +1702,7 @@ Unknown keys inside `media_server` are rejected while loading the configuration.
 | `server_name`                   | String | No             |         | Plex only: friendly name of the server, used like `server_id`.                                                                                                        |
 | `prefer_https`                  | Bool   | No             | `true`  | Plex only: with account discovery, try `https` connections before `http` ones.                                                                                        |
 | `allow_relay`                   | Bool   | No             | `false` | Plex only: with account discovery, allow plex.tv relay connections (tried last).                                                                                      |
+| `collection_groups`             | List   | No             |         | Plex only: collections whose members get their own playlist group (see [Collection groups](#collection-groups)).                                                      |
 | `catalog.page_size`             | Int    | No             | `100`   | Items requested per page. Must be greater than `0`.                                                                                                                   |
 | `catalog.request_delay_ms`      | Int    | No             | `250`   | Pause in milliseconds between two catalog page requests, to keep the load on the server low.                                                                          |
 | `catalog.include_media_sources` | Bool   | No             | `true`  | Emby/Jellyfin/Silo: request `MediaSources` to pick the file to play and to fill container, codec, bitrate and duration. See [Playback](#media-server-playback).       |
@@ -1796,6 +1797,50 @@ Only libraries of the types **movies** (`movies` on Emby/Jellyfin, `movie` on Pl
 skipped and nothing is imported from it. Emby/Jellyfin collections (BoxSets) are not imported as collections; their
 members appear through their own library.
 
+#### Collection groups
+
+Plex only. By default every item is published in the group of its library. `collection_groups` moves the members of
+Plex collections into groups of their own, for example one group per streaming service when a tool such as Kometa
+maintains a collection for each service:
+
+```yaml
+inputs:
+  - name: plex_home
+    type: plex
+    url: http://192.0.2.20:32400
+    media_server:
+      token: YOUR_PMS_TOKEN
+      libraries:
+        - Movies
+        - TV Shows
+      collection_groups:
+        - pattern: '^(Netflix|Disney\+|Prime Video) (Movies|Shows)$'
+          group: '$1'
+        - pattern: '^Staff Picks$'
+```
+
+| Field     | Type   | Required | Description                                                                                                            |
+|:----------|:-------|:---------|:-----------------------------------------------------------------------------------------------------------------------|
+| `pattern` | String | Yes      | Regular expression matched against the collection title. It is not anchored; use `^` and `$` to match the whole title. |
+| `group`   | String | No       | Name of the playlist group. `$1`, `$2` and `${name}` insert captures of `pattern`. Default: the collection title.      |
+
+* Collections are read from every selected library. Normal and smart collections both work.
+* In a movie library the movies of a matching collection are moved, in a TV library its shows. The episodes of a show
+  follow the show. Collections of seasons or single episodes move nothing.
+* An item in several matching collections goes into the group of the first rule in list order that matches one of
+  them. Within one rule the order of the collections on the server decides.
+* Items in no matching collection stay in the group of their library.
+* The same group name may be used for movies and shows; it then appears once in the VOD and once in the series
+  categories.
+* A rule whose group name resolves to an empty text, for example `$1` for a capture that did not take part in the
+  match, moves nothing.
+* The groups are assigned while the input is read, before `filter`, `rename`, `mapping` and `sort` of a target run,
+  so those see the new group names.
+
+Each update asks the server for the collections of every selected library and for the members of every matching
+collection. These requests are paged by `catalog.page_size` and paused by `catalog.request_delay_ms` like the other
+catalog requests. An error in one of them fails the input update.
+
 #### What is imported
 
 For Emby and Jellyfin the import reads, per selected library:
@@ -1811,7 +1856,8 @@ For Emby and Jellyfin the import reads, per selected library:
 * Every library becomes its own playlist group named after the library (for example `Movies 1`, `Movies 2`), so it
   appears as a separate category in Xtream, M3U and all other outputs. Libraries with the same name on one input are
   merged into one group. Items of libraries not present in the catalog fall back to `Media Server Movies` /
-  `Media Server Series`.
+  `Media Server Series`. On Plex, `collection_groups` can move the members of collections into other groups (see
+  [Collection groups](#collection-groups)).
 
 Items are skipped or marked as follows:
 

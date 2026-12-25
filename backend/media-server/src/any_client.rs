@@ -1,8 +1,9 @@
 use crate::{
     emby::EmbyCatalogClient, jellyfin::JellyfinCatalogClient, plex::client::PlexCatalogClient, silo::SiloCatalogClient,
-    MediaServerCatalogClient, MediaServerEpisode, MediaServerError, MediaServerImageRef, MediaServerLibrary,
-    MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason,
-    MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
+    MediaServerCatalogClient, MediaServerCatalogRefreshPolicy, MediaServerEpisode, MediaServerError,
+    MediaServerGroupAssignment, MediaServerImageRef, MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie,
+    MediaServerPage, MediaServerPageRequest, MediaServerSeason, MediaServerSeries, MediaServerStatus,
+    MediaServerStreamRef, MediaServerStreamResponse,
 };
 
 /// Statically dispatched catalog client for any supported media-server kind.
@@ -69,6 +70,14 @@ impl MediaServerCatalogClient for AnyMediaServerCatalogClient {
         page: MediaServerPageRequest,
     ) -> Result<MediaServerPage<MediaServerEpisode>, MediaServerError> {
         dispatch!(self, list_episodes(library, page))
+    }
+
+    async fn list_group_assignments(
+        &self,
+        library: &MediaServerLibrary,
+        policy: MediaServerCatalogRefreshPolicy,
+    ) -> Result<Vec<MediaServerGroupAssignment>, MediaServerError> {
+        dispatch!(self, list_group_assignments(library, policy))
     }
 
     async fn open_stream(
