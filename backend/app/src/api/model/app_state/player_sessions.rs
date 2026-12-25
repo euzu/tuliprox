@@ -36,8 +36,15 @@ pub struct PlayerItem {
     pub item_type: PlaylistItemType,
     /// Extension the title is requested with, without the dot.
     pub extension: String,
-    /// Minutes and start of a past programme, as other players write them in the address.
-    pub archive: Option<String>,
+    pub archive: Option<PlayerArchive>,
+}
+
+/// A past programme of a channel: its minutes and start as they stand in the address of an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerArchive {
+    /// Start on the clock of the guide, as other players of the user write it.
+    pub path: String,
+    pub utc_path: String,
 }
 
 struct Entry {

@@ -35,6 +35,7 @@ struct ArchivePlayback {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ArchiveChange {
     Seek(u32),
+    SeekBy(i32),
     Preview(Option<u32>),
     Played(WebPlayerTitleDto, PlaybackSample),
 }
@@ -119,6 +120,7 @@ impl Reducible for ArchivePlace {
                 let mut next = self.of(beginning);
                 match change {
                     ArchiveChange::Seek(secs) => next.seek(secs),
+                    ArchiveChange::SeekBy(delta) => next.seek(next.position_secs.saturating_add_signed(delta)),
                     ArchiveChange::Preview(secs) => next.preview_secs = secs,
                     // A report of the part before says nothing about the new one.
                     ArchiveChange::Played(title, sample) if title == next.title() => next.played(sample),
@@ -213,6 +215,7 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
             on_change.emit(ArchiveChange::Played(report.title, report.sample));
         })
     };
+    let on_seek_by = on_change.reform(ArchiveChange::SeekBy);
     let on_beginning = on_change.reform(|_: String| ArchiveChange::Seek(0));
     let tools = html! {
         <>
@@ -230,7 +233,13 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
     let position = playback.map(|playback| html! { <ArchiveBar {playback} {on_change} /> });
     let item = playback.map_or(WebPlayerTitleDto::VirtualId(props.virtual_id), |playback| playback.title());
     html! {
-        <WebPlayerStage {item} {tools} {position} on_playback={playback.map(|_| on_playback)} />
+        <WebPlayerStage
+            {item}
+            {tools}
+            {position}
+            on_playback={playback.map(|_| on_playback)}
+            on_seek_by={playback.filter(|playback| playback.from_secs > 0).map(|_| on_seek_by)}
+        />
     }
 }
 
@@ -325,6 +334,15 @@ mod tests {
         assert_eq!(jumped.of(second), second);
         assert_eq!(jumped.of(first).from_secs, 1800);
         assert_eq!(jumped.reduce(ArchiveAction::Leave).of(first), first);
+    }
+
+    #[test]
+    fn a_key_goes_back_behind_the_start_of_the_part() {
+        let first = playback();
+        let jumped = change(&Rc::default(), first, ArchiveChange::Seek(1800));
+        let back = change(&jumped, first, ArchiveChange::SeekBy(-10)).of(first);
+        assert_eq!((back.position_secs, part(&back).0), (1790, 1790));
+        assert_eq!(change(&Rc::default(), first, ArchiveChange::SeekBy(-10)).of(first).position_secs, 0);
     }
 
     #[test]

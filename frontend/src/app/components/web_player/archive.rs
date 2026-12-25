@@ -42,6 +42,9 @@ pub(super) fn guide_day_window(now_ts: i64, day: i64) -> GuideWindow {
     (now_ts - GUIDE_BEFORE_SECS + shift, now_ts + GUIDE_AFTER_SECS + shift)
 }
 
+/// The server plays no longer part of an archive.
+const MAX_PROGRAMME_SECS: i64 = DAY_SECS;
+
 /// Whether a programme can be told as playable from the archive: the channel has an archive,
 /// the programme is over, and its start is not older than the archive reaches when that is known.
 pub fn is_playable_past(
@@ -51,7 +54,7 @@ pub fn is_playable_past(
     stop_ts: i64,
     now_ts: i64,
 ) -> bool {
-    if !has_catchup || stop_ts <= start_ts || start_ts >= now_ts || stop_ts > now_ts {
+    if !has_catchup || !(1..=MAX_PROGRAMME_SECS).contains(&stop_ts.saturating_sub(start_ts)) || stop_ts > now_ts {
         return false;
     }
     catchup_days.is_none_or(|days| now_ts.saturating_sub(start_ts) <= i64::from(days).saturating_mul(DAY_SECS))
@@ -104,6 +107,8 @@ mod tests {
         assert!(!is_playable_past(true, Some(7), NOW + 600, NOW + 7200, NOW), "future");
         assert!(!is_playable_past(true, Some(7), NOW, NOW + 3600, NOW), "begins now");
         assert!(!is_playable_past(true, Some(7), stop, start, NOW), "stop before start");
+        assert!(is_playable_past(true, None, NOW - DAY_SECS, NOW, NOW), "a whole day");
+        assert!(!is_playable_past(true, None, NOW - DAY_SECS - 1, NOW, NOW), "more than the server plays");
     }
 
     #[test]
