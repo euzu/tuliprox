@@ -55,6 +55,20 @@ pub fn create_jwt_api_user(
     create_jwt(web_auth_config, username, RoleSet::API_USER, PermissionSet::new(), 0, Some(subject_id))
 }
 
+/// A token of an API user for the administrator who opens the web player as that user.
+pub fn create_jwt_opened_by(
+    web_auth_config: &WebAuthConfig,
+    username: &str,
+    admin: &str,
+    admin_pwd_version: u32,
+) -> Result<String, std::io::Error> {
+    let subject_id = Some(UserId::api(username));
+    let mut claims =
+        new_claims(web_auth_config, username, RoleSet::API_USER, PermissionSet::new(), admin_pwd_version, subject_id);
+    claims.opened_by = Some(admin.to_string());
+    sign(web_auth_config, &claims)
+}
+
 /// `subject_id` is [`UserId::web`] of the configured username.
 pub fn create_jwt_web_user(
     web_auth_config: &WebAuthConfig,
@@ -74,26 +88,37 @@ fn create_jwt(
     pwd_version: u32,
     subject_id: Option<UserId>,
 ) -> Result<String, std::io::Error> {
-    let mut header = Header::new(Algorithm::HS256);
-    header.typ = Some("JWT".to_string());
+    sign(web_auth_config, &new_claims(web_auth_config, username, roles, permissions, pwd_version, subject_id))
+}
+
+fn new_claims(
+    web_auth_config: &WebAuthConfig,
+    username: &str,
+    roles: RoleSet,
+    permissions: PermissionSet,
+    pwd_version: u32,
+    subject_id: Option<UserId>,
+) -> Claims {
     let now = Local::now();
-    let iat = now.timestamp();
-    let exp = (now + Duration::minutes(i64::from(effective_ttl_mins(web_auth_config.token_ttl_mins)))).timestamp();
-    let claims = Claims {
+    let ttl = Duration::minutes(i64::from(effective_ttl_mins(web_auth_config.token_ttl_mins)));
+    Claims {
         username: username.to_string(),
         iss: web_auth_config.issuer.clone(),
-        iat,
-        exp,
+        iat: now.timestamp(),
+        exp: (now + ttl).timestamp(),
         roles,
         permissions,
         pwd_version,
         subject_id,
         permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
-    };
-    match encode(&header, &claims, &EncodingKey::from_secret(web_auth_config.secret.as_bytes())) {
-        Ok(jwt) => Ok(jwt),
-        Err(err) => Err(to_io_error(err)),
+        opened_by: None,
     }
+}
+
+fn sign(web_auth_config: &WebAuthConfig, claims: &Claims) -> Result<String, std::io::Error> {
+    let mut header = Header::new(Algorithm::HS256);
+    header.typ = Some("JWT".to_string());
+    encode(&header, claims, &EncodingKey::from_secret(web_auth_config.secret.as_bytes())).map_err(to_io_error)
 }
 
 /// Verify a token's signature, expiry **and issuer**.
@@ -213,6 +238,16 @@ pub fn validate_password_version(claims: &Claims, current_pwd_version: u32) -> R
         return Err(AuthError::PasswordChanged);
     }
     Ok(())
+}
+
+/// A web player opened by an administrator ends with their account, their admin group and their password.
+pub fn validate_opener(web_auth_config: &WebAuthConfig, claims: &Claims) -> Result<(), AuthError> {
+    let Some(admin) = &claims.opened_by else { return Ok(()) };
+    if !web_auth_config.is_admin(admin) {
+        return Err(AuthError::InvalidToken);
+    }
+    let current = web_auth_config.pwd_version_for(admin).ok_or(AuthError::InvalidToken)?;
+    validate_password_version(claims, current)
 }
 
 #[cfg(test)]
@@ -407,6 +442,7 @@ mod tests {
             pwd_version: 7,
             subject_id: Some(UserId::from("web:alice")),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         };
         let json = serde_json::to_string(&claims).expect("serialize");
         let restored: Claims = serde_json::from_str(&json).expect("deserialize");

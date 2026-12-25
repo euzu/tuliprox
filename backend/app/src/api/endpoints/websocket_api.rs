@@ -123,6 +123,7 @@ fn websocket_claims(mem: &ProtocolHandlerMemory) -> Option<Claims> {
         pwd_version: 0,
         subject_id: Some(subject_id),
         permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     })
 }
 
@@ -1155,6 +1156,7 @@ mod tests {
             pwd_version: 0,
             subject_id,
             permission_schema_version,
+            opened_by: None,
         }
     }
 

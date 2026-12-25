@@ -7,7 +7,10 @@
 
 use crate::{
     api::model::AppState,
-    auth::{validate_password_version, validate_token_claims, verify_token, AuthBearer, AuthError, Fingerprint},
+    auth::{
+        validate_opener, validate_password_version, validate_token_claims, verify_token, AuthBearer, AuthError,
+        Fingerprint,
+    },
     model::{ConfigTarget, ProxyUserCredentials},
 };
 use axum::{
@@ -218,6 +221,9 @@ pub(crate) fn validate_api_user_account(
     }
     let user = app_state.app_config.get_user_credentials(&claims.username).ok_or(AuthError::InvalidToken)?;
     let config = app_state.app_config.config.load();
+    if let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) {
+        validate_opener(web_auth, claims)?;
+    }
     if !can_api_user_access(config.web_ui.as_ref(), &user, access) {
         return Err(AuthError::Forbidden);
     }
@@ -668,6 +674,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::api("alice")),
             pwd_version: 0,
+            opened_by: None,
         };
 
         (app_state, claims)
@@ -805,6 +812,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::api("unknown")),
             pwd_version: 0,
+            opened_by: None,
         };
         assert_eq!(effective_permissions(&app_state, &claims), PermissionSet::new());
     }
@@ -825,6 +833,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::api("bob")),
             pwd_version: 0,
+            opened_by: None,
         };
         assert_eq!(effective_permissions(&app_state, &claims), PermissionSet::new());
     }
@@ -854,6 +863,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::web("admin")),
             pwd_version: 1,
+            opened_by: None,
         };
 
         assert_eq!(effective_permissions(&app_state, &claims), Permission::ConfigRead | Permission::ConfigWrite);

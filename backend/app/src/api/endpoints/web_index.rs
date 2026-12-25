@@ -5,8 +5,8 @@ use crate::{
         model::AppState,
     },
     auth::{
-        create_jwt_admin, create_jwt_api_user, create_jwt_web_user, validate_password_version, verify_password,
-        verify_token, AuthBearer,
+        create_jwt_admin, create_jwt_api_user, create_jwt_opened_by, create_jwt_web_user, validate_opener,
+        validate_password_version, verify_password, verify_token, AuthBearer,
     },
     model::{AppConfig, ProxyUserCredentials, WebAuthConfig},
 };
@@ -292,7 +292,14 @@ async fn token_refresh(
                     if app_state.check_network_access(&user, &fingerprint).is_err() {
                         return axum::http::StatusCode::FORBIDDEN.into_response();
                     }
-                    if let Ok(token) = create_jwt_api_user(web_auth, username, UserId::api(&user.username)) {
+                    if validate_opener(web_auth, &claims).is_err() {
+                        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let renewed = match &claims.opened_by {
+                        Some(admin) => create_jwt_opened_by(web_auth, &user.username, admin, claims.pwd_version),
+                        None => create_jwt_api_user(web_auth, username, UserId::api(&user.username)),
+                    };
+                    if let Ok(token) = renewed {
                         return axum::Json(TokenResponse { token, username: claims.username }).into_response();
                     }
                     return axum::http::StatusCode::UNAUTHORIZED.into_response();

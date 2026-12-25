@@ -56,6 +56,10 @@ pub struct Claims {
     /// token-refresh-required response.
     #[serde(default)]
     pub permission_schema_version: u16,
+    /// The administrator who opened the web player as this user. `pwd_version` is then the one of the
+    /// administrator, and the token ends with their account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<String>,
 }
 
 impl Claims {
@@ -158,6 +162,7 @@ mod tests {
             pwd_version: 99,
             subject_id: Some(UserId::from("web:bob-uuid")),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         };
         let json = serde_json::to_string(&claims).expect("serialize failed");
         let deserialized: Claims = serde_json::from_str(&json).expect("deserialize failed");
@@ -201,6 +206,7 @@ mod tests {
             pwd_version: 0,
             subject_id: None,
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         };
         let json = serde_json::to_string(&claims).expect("serialize");
         assert!(!json.contains("subject_id"), "no subject_id key in: {json}");

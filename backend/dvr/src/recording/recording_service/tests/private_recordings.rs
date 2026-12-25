@@ -11,6 +11,7 @@ fn api_claims(user: &str) -> shared::model::Claims {
         pwd_version: 0,
         subject_id: Some(UserId::from(format!("api:{user}"))),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 

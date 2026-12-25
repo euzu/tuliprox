@@ -8,7 +8,7 @@ use crate::{
         auth_middleware::{can_api_user_access, permission_layer, validator_admin, ApiUserAccess, VerifiedClaims},
         model::AppState,
     },
-    auth::{create_jwt_api_user, Fingerprint},
+    auth::{create_jwt_opened_by, Fingerprint},
     model::ProxyUserCredentials,
 };
 use axum::{
@@ -19,7 +19,7 @@ use axum::{
     Router,
 };
 use log::{error, info};
-use shared::model::{Permission, TokenResponse, UserId, WebPlayerOpenDto, WebPlayerUserDto};
+use shared::model::{Permission, TokenResponse, WebPlayerOpenDto, WebPlayerUserDto};
 use std::sync::Arc;
 
 fn may_play(app_state: &AppState, user: &ProxyUserCredentials) -> bool {
@@ -61,7 +61,7 @@ async fn open_web_player(
     let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match create_jwt_api_user(web_auth, &user.username, UserId::api(&user.username)) {
+    match create_jwt_opened_by(web_auth, &user.username, &admin.username, admin.pwd_version) {
         Ok(token) => {
             info!("'{}' opened the web player as '{}'", admin.username, user.username);
             Json(TokenResponse { token, username: user.username.clone() }).into_response()
@@ -266,6 +266,50 @@ mod tests {
         let (status, capabilities) = call(player, "GET", "/api/v1/me/capabilities", token, "").await;
         assert_eq!((status, &capabilities["web_player"]), (StatusCode::OK, &serde_json::json!(true)));
         assert_eq!(call(app(), "GET", "/web-player/users", token, "").await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_open_player_ends_with_the_account_of_the_admin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = state(dir.path());
+        let config = app_state.app_config.config.load().as_ref().clone();
+        let auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).expect("auth");
+        let admin = create_jwt_admin(auth, "admin", crate::model::WebAuthConfig::pwd_version_from_hash(""));
+        let admin = admin.expect("token");
+        let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
+        let opened = call(app, "POST", "/web-player/users", &admin, r#"{"username":"Alice"}"#).await.1;
+        let auth_routes = || {
+            crate::api::endpoints::web_index::index_register_without_path(dir.path())
+                .layer(peer)
+                .with_state(Arc::clone(&app_state))
+        };
+        let (status, renewed) =
+            call(auth_routes(), "POST", "/auth/refresh", opened["token"].as_str().expect("token"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        let own = create_jwt_api_user(auth, "Alice", UserId::api("Alice")).expect("token");
+
+        let new_password =
+            crate::model::WebUiUser { password_hash: "new".to_string(), ..web_user("admin", &["admin"]) };
+        for (users, expected) in [
+            (vec![web_user("admin", &["admin"])], StatusCode::OK),
+            (vec![web_user("admin", &[])], StatusCode::UNAUTHORIZED),
+            (vec![new_password], StatusCode::UNAUTHORIZED),
+            (Vec::new(), StatusCode::UNAUTHORIZED),
+        ] {
+            let mut config = config.clone();
+            config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).expect("auth").t_users = Some(users);
+            app_state.app_config.config.store(Arc::new(config));
+            for token in [&opened["token"], &renewed["token"]] {
+                let token = token.as_str().expect("token");
+                let player = me_player_api_register("").layer(peer).with_state(Arc::clone(&app_state));
+                assert_eq!(call(player, "GET", "/api/v1/me/capabilities", token, "").await.0, expected);
+                assert_eq!(call(auth_routes(), "POST", "/auth/refresh", token, "").await.0, expected);
+            }
+            let player = me_player_api_register("").layer(peer).with_state(Arc::clone(&app_state));
+            let status = call(player, "GET", "/api/v1/me/capabilities", &own, "").await.0;
+            assert_eq!(status, StatusCode::OK, "the user keeps the own sign-in");
+        }
     }
 
     #[tokio::test]

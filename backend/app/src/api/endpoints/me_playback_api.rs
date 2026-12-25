@@ -909,6 +909,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::from("ann")),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         };
 
         let titled = plan_recording(&state, claims.clone(), "news.mp4", &client()).await.expect("planned");

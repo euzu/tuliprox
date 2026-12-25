@@ -123,11 +123,10 @@ impl TokenRevocations {
         if state.global > 0 && claims.iat <= state.global {
             return true;
         }
-        claims
-            .subject_id
-            .as_ref()
-            .and_then(|subject| state.by_subject.get(&subject.0))
-            .is_some_and(|watermark| claims.iat <= *watermark)
+        // A web player that an administrator opened as a user ends with the tokens of either of them.
+        let opener = claims.opened_by.as_deref().map(UserId::web);
+        let is_revoked = |subject: &UserId| state.by_subject.get(&subject.0).is_some_and(|at| claims.iat <= *at);
+        claims.subject_id.as_ref().is_some_and(is_revoked) || opener.as_ref().is_some_and(is_revoked)
     }
 
     async fn write(path: &Path, state: &PersistedRevocations) -> Result<(), io::Error> {
@@ -159,6 +158,7 @@ mod tests {
             pwd_version: 1,
             subject_id: Some(UserId::from(subject)),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         }
     }
 
@@ -241,5 +241,14 @@ mod tests {
         // Reading it as "nothing is revoked" would silently reinstate every
         // revoked session.
         assert!(TokenRevocations::load(path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_opened_player_is_revoked_with_the_admin() {
+        let store = TokenRevocations::empty(PathBuf::new());
+        let claims = Claims { opened_by: Some("bob".to_string()), ..claims_for("api:alice", 1_000) };
+        store.revoke_subject(&UserId::web("bob"), 1_000).await.expect("revoke");
+        assert!(store.is_revoked(&claims).await);
+        assert!(!store.is_revoked(&claims_for("api:alice", 1_000)).await);
     }
 }

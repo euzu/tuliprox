@@ -3,7 +3,7 @@ use crate::{
         auth_middleware::{api_user_context, authenticate, can_api_user_access, ApiUserAccess, ApiUserContext},
         model::{AppState, UserPlayerEvent},
     },
-    auth::{AuthBearer, AuthError, Fingerprint},
+    auth::{validate_opener, AuthBearer, AuthError, Fingerprint},
     model::ProxyUserCredentials,
 };
 use axum::{
@@ -287,6 +287,11 @@ async fn handle_socket(
 /// opened, so everything that can be withdrawn since is checked again.
 async fn live_user(app_state: &AppState, claims: &Claims) -> Result<Arc<ProxyUserCredentials>, &'static str> {
     if app_state.auth.token_revocations.is_revoked(claims).await {
+        return Err("Unauthorized");
+    }
+    let config = app_state.app_config.config.load();
+    let web_auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref());
+    if web_auth.is_some_and(|web_auth| validate_opener(web_auth, claims).is_err()) {
         return Err("Unauthorized");
     }
     let live_user = app_state.app_config.get_user_credentials(&claims.username);
