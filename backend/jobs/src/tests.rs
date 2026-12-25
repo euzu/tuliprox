@@ -1645,7 +1645,7 @@ impl JobStore for FlakyStore {
             let mut left = self.failures_left.lock().unwrap();
             if *left > 0 {
                 *left -= 1;
-                return Err(std::io::Error::new(std::io::ErrorKind::Other, "pause mark write failed"));
+                return Err(std::io::Error::other("pause mark write failed"));
             }
         }
         self.inner.save_paused(lane, paused)

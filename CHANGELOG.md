@@ -27,6 +27,8 @@
 - **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so
   a running stream comes first. On servers with one or two cores, streams could stutter during large updates.
 - The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.
+- A scheduled run that joins a job already waiting in the queue now sends its failure message too. A pause of a job
+  queue that cannot be stored is reported and written again later.
 - **Movie and series details no longer wait for the background update.** While the server resolved details of an input,
   a client that asked for the details of one title had to wait until the current batch was stored. With a delay between
   the requests this took minutes. The input file can now be written during that delay.

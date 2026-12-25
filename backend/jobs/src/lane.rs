@@ -587,14 +587,14 @@ async fn store_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, kind: StoreKind, m
             }
             saved.send_replace(Written { generation, error });
         }
-        let changed = changes.changed();
+        let next = changes.changed();
         let open = if failed {
             let pause = retry;
             retry = (retry * 2).min(LONGEST_RETRY);
-            tokio::time::timeout(pause, changed).await.unwrap_or(Ok(()))
+            tokio::time::timeout(pause, next).await.unwrap_or(Ok(()))
         } else {
             retry = FIRST_RETRY;
-            changed.await
+            next.await
         };
         if open.is_err() {
             return;
