@@ -2,7 +2,7 @@ use super::super::progress::{resume_position_secs, PlayProgressTarget};
 use crate::services::TitleKind;
 use shared::model::{
     CatalogDetailsDto, CatalogEpisodeDto, CatalogGroupDto, CatalogSeasonDto, CatalogTitleDto, CatalogTitlePageDto,
-    SearchRequest, WatchProgressDto,
+    SearchRequest, WatchProgressDto, WatchProgressKind,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,6 +19,20 @@ pub struct PlayRequest {
     pub virtual_id: u32,
     pub title: String,
     pub progress: Option<PlayProgressTarget>,
+    /// The episode after this one in the order the details page showed, already built to play.
+    pub next_episode: Option<Rc<PlayRequest>>,
+}
+
+impl PlayRequest {
+    pub fn new(virtual_id: u32, title: String, progress: Option<PlayProgressTarget>) -> Self {
+        Self { virtual_id, title, progress, next_episode: None }
+    }
+
+    /// The same request with `next_episode` attached.
+    pub fn with_next_episode(mut self, next_episode: Option<Rc<PlayRequest>>) -> Self {
+        self.next_episode = next_episode;
+        self
+    }
 }
 
 /// Simple generation counter to ignore stale async responses.
@@ -437,10 +451,20 @@ pub fn total_group_count(groups: &[CatalogGroupDto]) -> usize {
     groups.iter().fold(0usize, |acc, entry| acc.saturating_add(entry.count))
 }
 
+/// The name of an episode without the `S01E02` and the series name many sources put before it.
+pub fn episode_name(episode: &CatalogEpisodeDto) -> &str {
+    let title = episode.title.trim();
+    let code = format!("s{:02}e{:02}", episode.season, episode.episode);
+    // Only ASCII letters change, so the position fits the original too.
+    title.to_ascii_lowercase().find(&code).map_or(title, |at| {
+        title[at + code.len()..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '.' | '|'))
+    })
+}
+
 pub fn episode_play_title(series_title: &str, episode: &CatalogEpisodeDto) -> String {
     let series_trimmed = series_title.trim();
     let code = format!("S{:02}E{:02}", episode.season, episode.episode);
-    let ep_trimmed = episode.title.trim();
+    let ep_trimmed = episode_name(episode);
     if series_trimmed.is_empty() {
         if ep_trimmed.is_empty() {
             code
@@ -461,6 +485,52 @@ pub fn first_playable_episode(seasons: &[CatalogSeasonDto], active_season: Optio
         }
     }
     seasons.iter().find_map(|season| season.episodes.first())
+}
+
+/// Start position of one episode under the rules of the details page.
+pub fn episode_start_secs(
+    progress_by_episode: &HashMap<u32, WatchProgressDto>,
+    progress_loaded: bool,
+    episode: &CatalogEpisodeDto,
+) -> Option<u32> {
+    progress_by_episode.get(&episode.virtual_id).map_or_else(
+        || progress_loaded.then_some(0),
+        |dto| Some(resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched)),
+    )
+}
+
+/// Play requests of all episodes in listed order, each linked to its successor.
+pub fn episode_play_requests(
+    series_title: &str,
+    series_id: u32,
+    seasons: &[CatalogSeasonDto],
+    progress_by_episode: &HashMap<u32, WatchProgressDto>,
+    progress_loaded: bool,
+) -> Vec<Rc<PlayRequest>> {
+    // Built back to front so each request already holds its successor, then turned around.
+    let mut requests: Vec<Rc<PlayRequest>> = Vec::new();
+    let mut next: Option<Rc<PlayRequest>> = None;
+    for season in seasons.iter().rev() {
+        for episode in season.episodes.iter().rev() {
+            let request = Rc::new(
+                PlayRequest::new(
+                    episode.virtual_id,
+                    episode_play_title(series_title, episode),
+                    Some(PlayProgressTarget {
+                        kind: WatchProgressKind::Episode,
+                        item_id: episode.virtual_id,
+                        series_id: Some(series_id),
+                        start_secs: episode_start_secs(progress_by_episode, progress_loaded, episode),
+                    }),
+                )
+                .with_next_episode(next.take()),
+            );
+            next = Some(Rc::clone(&request));
+            requests.push(request);
+        }
+    }
+    requests.reverse();
+    requests
 }
 
 /// Picks the hero episode and its resumable position (or `0` when none can resume).
@@ -741,5 +811,88 @@ mod tests {
         );
         assert_eq!(series_hero_episode(&seasons, None, &map).map(|(e, p)| (e.virtual_id, p)), Some((201, 240)));
         assert_eq!(series_hero_episode(&seasons, Some(1), &map).map(|(e, p)| (e.virtual_id, p)), Some((102, 180)));
+    }
+
+    fn sample_episode(virtual_id: u32, season: u32, episode: u32) -> CatalogEpisodeDto {
+        CatalogEpisodeDto {
+            virtual_id,
+            season,
+            episode,
+            title: format!("Ep {virtual_id}"),
+            plot: None,
+            duration: None,
+            still: None,
+            container_extension: None,
+        }
+    }
+
+    #[test]
+    fn the_code_of_an_episode_stands_once_in_its_title() {
+        let mut episode = sample_episode(1, 1, 2);
+        for (title, name) in [
+            ("Part 2", "Part 2"),
+            ("S01E02 - Part 2", "Part 2"),
+            ("Show - s01e02: Part 2", "Part 2"),
+            ("\u{130}stanbul S01E02 Kap\u{131}", "Kap\u{131}"),
+            ("Show S01E02", ""),
+            ("S01E03 - Other", "S01E03 - Other"),
+        ] {
+            episode.title = title.to_string();
+            assert_eq!(episode_name(&episode), name, "{title}");
+        }
+        episode.title = "S01E02 - Part 2".to_string();
+        assert_eq!(episode_play_title("Show", &episode), "Show - S01E02 Part 2");
+    }
+
+    #[test]
+    fn the_next_episode_follows_the_listed_order_over_gaps_and_unordered_numbers() {
+        let seasons = vec![
+            CatalogSeasonDto {
+                season: 2,
+                episodes: vec![sample_episode(30, 2, 7), sample_episode(31, 2, 3), sample_episode(32, 2, 9)],
+            },
+            CatalogSeasonDto { season: 1, episodes: vec![sample_episode(11, 1, 5), sample_episode(12, 1, 1)] },
+        ];
+        let requests = episode_play_requests("Show", 10, &seasons, &HashMap::new(), true);
+        let pairs: Vec<_> =
+            requests.iter().map(|r| (r.virtual_id, r.next_episode.as_ref().map(|next| next.virtual_id))).collect();
+        assert_eq!(pairs, [(30, Some(31)), (31, Some(32)), (32, Some(11)), (11, Some(12)), (12, None)]);
+    }
+
+    #[test]
+    fn episode_requests_chain_to_the_last_episode_with_saved_positions() {
+        use shared::model::WatchProgressKind;
+        let seasons = vec![
+            CatalogSeasonDto { season: 1, episodes: vec![sample_episode(101, 1, 1), sample_episode(102, 1, 2)] },
+            CatalogSeasonDto { season: 3, episodes: vec![sample_episode(301, 3, 1)] },
+        ];
+        let mut progress = HashMap::new();
+        progress.insert(
+            301,
+            WatchProgressDto {
+                kind: WatchProgressKind::Episode,
+                item_id: 301,
+                position_secs: 240,
+                duration_secs: Some(1200),
+                watched: false,
+                series_id: Some(10),
+                updated_at: 7,
+            },
+        );
+        let requests = episode_play_requests("Show", 10, &seasons, &progress, true);
+        assert_eq!(requests.iter().map(|r| r.virtual_id).collect::<Vec<_>>(), vec![101, 102, 301]);
+        let first = &requests[0];
+        assert_eq!(first.next_episode.as_ref().map(|r| r.virtual_id), Some(102));
+        assert_eq!(first.next_episode.as_ref().and_then(|r| r.next_episode.as_ref()).map(|r| r.virtual_id), Some(301));
+        let last = first.next_episode.clone().and_then(|r| r.next_episode.clone()).unwrap_or(first.clone());
+        assert_eq!(last.next_episode, None);
+        assert_eq!(
+            last.progress.map(|p| (p.kind, p.item_id, p.series_id, p.start_secs)),
+            Some((WatchProgressKind::Episode, 301, Some(10), Some(240)))
+        );
+        assert_eq!(first.progress.map(|p| p.start_secs), Some(Some(0)));
+        let unloaded = episode_play_requests("Show", 10, &seasons, &HashMap::new(), false);
+        assert_eq!(unloaded[0].progress.map(|p| p.start_secs), Some(None));
+        assert_eq!(episode_play_requests("Show", 10, &[], &progress, true), Vec::new());
     }
 }

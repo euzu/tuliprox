@@ -1,4 +1,5 @@
 mod channels;
+mod controls;
 mod favourites;
 mod home;
 mod live;

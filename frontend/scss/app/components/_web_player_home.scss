@@ -190,6 +190,11 @@
   .tp__web-player-home {
     &__search {
       padding: var(--padding-small) var(--padding-default) var(--padding-micro);
+
+      .tp__search {
+        max-width: 100%;
+        min-width: 0;
+      }
     }
 
     &__scroll {
@@ -205,8 +210,8 @@
       width: calc(size.$music-card-width * 0.72);
 
       &--landscape {
-        flex-basis: calc(size.$music-card-width * 1.15);
-        width: calc(size.$music-card-width * 1.15);
+        flex-basis: calc(size.$music-card-width * 0.85);
+        width: calc(size.$music-card-width * 0.85);
       }
     }
   }

@@ -40,9 +40,15 @@
     z-index: 1;
     display: flex;
     flex: 0 0 auto;
+    flex-flow: row wrap;
+    gap: var(--gap-default);
     justify-content: flex-end;
     padding-block-end: var(--padding-small);
     background-color: var(--background-color);
+  }
+
+  &__channel-wrap {
+    display: block;
   }
 
   // The guide scrolls inside itself in both directions.
@@ -117,22 +123,71 @@
 }
 
 .tp__web-player-stage {
-  position: relative;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-flow: column nowrap;
   flex: 0 1 auto;
   width: 100%;
   min-height: 0;
-  aspect-ratio: 16 / 9;
-  overflow: hidden;
-  border-radius: var(--border-radius);
-  background-color: var(--card-background-color);
 
-  video {
+  &__screen {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     width: 100%;
+    min-height: 0;
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: var(--border-radius);
+    background-color: var(--card-background-color);
+
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+
+  &__toolbar {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    padding-block-start: var(--padding-small);
+  }
+
+  &__next-panel {
+    position: absolute;
+    inset-inline-end: var(--padding-default);
+    bottom: var(--padding-larger);
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    padding: var(--padding-default);
+    border-radius: var(--border-radius);
+    background-color: var(--background-color);
+    color: var(--text-color);
+  }
+
+  &__help {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: var(--gap-small) var(--gap-large);
+  }
+
+  &:fullscreen {
     height: 100%;
-    object-fit: contain;
+    background-color: var(--background-color);
+
+    .tp__web-player-stage__screen {
+      flex: 1 1 auto;
+      aspect-ratio: auto;
+
+      video {
+        height: 100%;
+        aspect-ratio: auto;
+      }
+    }
   }
 }
 
@@ -178,32 +233,101 @@
 // On a phone the picture stays on top, below it the groups in one line and the channels as a list.
 @media (max-width: size.$mobile-breakpoint) {
   .tp__web-live.tp__split-pane {
-    > .tp__split-pane__pane--other,
-    .tp__web-live__watching {
-      display: contents;
-    }
-
-    .tp__web-live__picture {
-      order: -1;
-      flex: 0 1 auto;
-      min-height: 0;
-      gap: var(--gap-small);
-      padding-inline-start: 0;
-    }
-
-    > .tp__web-live__menu {
+    > .tp__split-pane__pane--sized.tp__web-live__menu {
       flex: 0 0 auto;
       flex-flow: row nowrap;
-      gap: var(--gap-small);
+      overflow-x: auto;
+      overflow-y: hidden;
       padding-block: var(--padding-small);
 
       .tp__menu-item {
+        flex: 0 0 auto;
         width: auto;
+        max-width: var(--side-tabs-width);
       }
     }
 
-    .tp__web-live__watching > .tp__web-live__menu {
-      flex: 1 0 8rem;
+    > .tp__split-pane__pane--other {
+      display: flex;
+      flex-flow: column;
+      min-height: 0;
     }
+
+    .tp__web-live__watching {
+      flex: 1 1 auto;
+      min-height: 0;
+
+      > .tp__split-pane__pane--other.tp__web-live__picture {
+        order: -1;
+        flex: 0 0 auto;
+        min-height: 0;
+        overflow: visible;
+        gap: var(--gap-small);
+        padding-inline-start: 0;
+      }
+
+      > .tp__split-pane__pane--sized {
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+    }
+  }
+
+  .tp__web-live__tools {
+    padding-block-start: var(--padding-small);
+  }
+
+  .tp__web-player-page__title .tp__text-button {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .tp__web-player-stage {
+    &__screen {
+      box-sizing: border-box;
+      flex-flow: column;
+      aspect-ratio: auto;
+      overflow: visible;
+      padding: var(--padding-small);
+
+      video {
+        flex: 0 0 auto;
+        width: 100%;
+        height: auto;
+        aspect-ratio: 16 / 9;
+      }
+    }
+
+    // Inside the small picture there is no room for the panel: it stands below the video.
+    &__next-panel {
+      position: static;
+      align-self: stretch;
+    }
+
+    &__toolbar .tp__text-button {
+      flex: 0 1 auto;
+      min-width: 0;
+      min-height: size.$web-player-touch-height;
+      max-width: 100%;
+
+      span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .tp__web-player-stage__shortcuts {
+    display: none;
   }
 }

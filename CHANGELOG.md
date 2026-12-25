@@ -9,6 +9,10 @@
   browser cannot play is converted with ffmpeg.
 - **Go on where you stopped.** The web player saves the position of movies and episodes for users with `watch_progress`
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
+- The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
+  and starts the next episode when one ends.
+- The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
+  with the arrow keys, `Home`, `End` and `Enter`.
 - **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each
   other with their address, country, duration, data rate and player in fixed columns. On phones they become blocks.
 - **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so

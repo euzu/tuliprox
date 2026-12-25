@@ -149,9 +149,7 @@ pub enum HomeAction {
 
 pub fn action_for_favourite(item: &PlayerFavouriteItemDto) -> HomeAction {
     match item.kind {
-        PlayerFavouriteKind::Live => {
-            HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone(), progress: None })
-        }
+        PlayerFavouriteKind::Live => HomeAction::Play(PlayRequest::new(item.virtual_id, item.name.clone(), None)),
         PlayerFavouriteKind::Movie => HomeAction::OpenTitle { kind: TitleKind::Movies, virtual_id: item.virtual_id },
         PlayerFavouriteKind::Series => HomeAction::OpenTitle { kind: TitleKind::Series, virtual_id: item.virtual_id },
     }
@@ -166,7 +164,7 @@ pub fn action_for_continue(item: &ContinueWatchingItemDto) -> HomeAction {
             series_id: (item.kind == WatchProgressKind::Episode).then_some(item.series_virtual_id).flatten(),
             start_secs: Some(item.position_secs),
         });
-    HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone(), progress })
+    HomeAction::Play(PlayRequest::new(item.virtual_id, item.name.clone(), progress))
 }
 
 pub fn action_for_catalog(kind: TitleKind, item: &CatalogTitleDto) -> HomeAction {
@@ -174,7 +172,7 @@ pub fn action_for_catalog(kind: TitleKind, item: &CatalogTitleDto) -> HomeAction
 }
 
 pub fn action_for_search_channel(item: &SearchChannelDto) -> HomeAction {
-    HomeAction::Play(PlayRequest { virtual_id: item.virtual_id, title: item.name.clone(), progress: None })
+    HomeAction::Play(PlayRequest::new(item.virtual_id, item.name.clone(), None))
 }
 
 /// Watched share of a continue watching item in percent, clamped to `100`.
@@ -573,10 +571,7 @@ mod tests {
     fn favourite_click_plays_live_and_opens_movie_or_series_details() {
         use crate::app::components::web_player::PlayRequest;
         let live = favourite(PlayerFavouriteKind::Live, 11);
-        assert_eq!(
-            action_for_favourite(&live),
-            HomeAction::Play(PlayRequest { virtual_id: 11, title: "Fav 11".to_string(), progress: None })
-        );
+        assert_eq!(action_for_favourite(&live), HomeAction::Play(PlayRequest::new(11, "Fav 11".to_string(), None)));
         assert_eq!(
             action_for_favourite(&favourite(PlayerFavouriteKind::Movie, 12)),
             HomeAction::OpenTitle { kind: TitleKind::Movies, virtual_id: 12 }
@@ -592,31 +587,31 @@ mod tests {
         use crate::app::components::web_player::{PlayProgressTarget, PlayRequest};
         assert_eq!(
             action_for_continue(&continue_item(WatchProgressKind::Movie, 21)),
-            HomeAction::Play(PlayRequest {
-                virtual_id: 21,
-                title: "Continue 21".to_string(),
-                progress: Some(PlayProgressTarget {
+            HomeAction::Play(PlayRequest::new(
+                21,
+                "Continue 21".to_string(),
+                Some(PlayProgressTarget {
                     kind: WatchProgressKind::Movie,
                     item_id: 21,
                     series_id: None,
                     start_secs: Some(600),
                 }),
-            })
+            ))
         );
         let mut ep = continue_item(WatchProgressKind::Episode, 22);
         ep.series_virtual_id = Some(200);
         assert_eq!(
             action_for_continue(&ep),
-            HomeAction::Play(PlayRequest {
-                virtual_id: 22,
-                title: "Continue 22".to_string(),
-                progress: Some(PlayProgressTarget {
+            HomeAction::Play(PlayRequest::new(
+                22,
+                "Continue 22".to_string(),
+                Some(PlayProgressTarget {
                     kind: WatchProgressKind::Episode,
                     item_id: 22,
                     series_id: Some(200),
                     start_secs: Some(600),
                 }),
-            })
+            ))
         );
         assert_eq!(
             action_for_catalog(TitleKind::Movies, &title(23)),
@@ -628,7 +623,7 @@ mod tests {
         );
         assert_eq!(
             action_for_search_channel(&channel(25)),
-            HomeAction::Play(PlayRequest { virtual_id: 25, title: "Channel 25".to_string(), progress: None })
+            HomeAction::Play(PlayRequest::new(25, "Channel 25".to_string(), None))
         );
     }
 

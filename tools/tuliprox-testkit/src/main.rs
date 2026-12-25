@@ -6847,7 +6847,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_segment_body_paces_profiled_hls_delivery() -> Result<(), TestkitError> {
         let mut state = test_origin_state("hls-profile-slow-run");
         state.hls_profile = Some(Arc::new(tuliprox_testkit::hls_probe::HlsOriginProfile {
@@ -6864,7 +6864,7 @@ mod tests {
             )
             .unwrap();
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let fast_response = hls(
             Path("17/0.ts".to_owned()),
             Query(HashMap::from([
@@ -6881,9 +6881,9 @@ mod tests {
             .await
             .map_err(|error| TestkitError::Protocol(error.to_string()))?;
         let fast_elapsed = started.elapsed();
-        assert!(fast_elapsed < Duration::from_millis(250));
+        assert_eq!(fast_elapsed, Duration::ZERO, "only the named account is slowed down");
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let slow_response = hls(
             Path("17/0.ts".to_owned()),
             Query(HashMap::from([

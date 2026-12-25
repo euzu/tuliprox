@@ -1,0 +1,226 @@
+//! Keyboard actions of the player and the next-episode countdown, as pure logic.
+
+use super::media;
+use crate::hooks::is_interactive_target;
+use web_sys::KeyboardEvent;
+
+/// Seconds the panel waits before the next episode starts on its own.
+pub const NEXT_EPISODE_COUNTDOWN_SECS: u32 = 10;
+
+/// Seconds a seek key moves the picture.
+pub const SEEK_STEP_SECS: i32 = 10;
+
+/// What a key press asks the player to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlayerAction {
+    TogglePlay,
+    ToggleFullscreen,
+    ToggleMute,
+    /// Relative seek in seconds; never offered for live.
+    SeekBy(i32),
+    TogglePictureInPicture,
+    /// Previous channel of the loaded group.
+    ChannelUp,
+    /// Next channel of the loaded group.
+    ChannelDown,
+}
+
+/// Facts about one key press that decide whether it may act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct KeyGuard {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+    /// A handler earlier in the chain already claimed the press.
+    pub default_prevented: bool,
+    /// Focus sits on an input, textarea, select, button or editable element.
+    pub target_blocked: bool,
+    /// A live channel plays, so seeking is off and channel keys are on.
+    pub is_live: bool,
+    /// The browser offers picture in picture.
+    pub pip_enabled: bool,
+}
+
+impl KeyGuard {
+    /// The guard of a press that reached the window. An open dialog keeps the keys for itself.
+    pub fn of(event: &KeyboardEvent, is_live: bool, pip_enabled: bool) -> Self {
+        Self {
+            ctrl: event.ctrl_key(),
+            alt: event.alt_key(),
+            meta: event.meta_key(),
+            default_prevented: event.default_prevented(),
+            target_blocked: is_interactive_target(event) || media::dialog_open(),
+            is_live,
+            pip_enabled,
+        }
+    }
+
+    /// Whether the press is free for the player to claim.
+    const fn free(self) -> bool {
+        !self.ctrl && !self.alt && !self.meta && !self.default_prevented && !self.target_blocked
+    }
+}
+
+impl PlayerAction {
+    /// Whether a held key does it again and again. The others would switch back and forth.
+    pub const fn repeats(self) -> bool { matches!(self, Self::SeekBy(_)) }
+}
+
+/// The action for `key`, or `None` when the press belongs to someone else.
+///
+/// Escape is never claimed here: the browser leaves full screen with it and
+/// the page handles going back itself.
+pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction> {
+    if !guard.free() {
+        return None;
+    }
+    match key {
+        " " | "Spacebar" | "k" | "K" => Some(PlayerAction::TogglePlay),
+        "f" | "F" => Some(PlayerAction::ToggleFullscreen),
+        "m" | "M" => Some(PlayerAction::ToggleMute),
+        "p" | "P" if guard.pip_enabled => Some(PlayerAction::TogglePictureInPicture),
+        "ArrowLeft" if !guard.is_live => Some(PlayerAction::SeekBy(-SEEK_STEP_SECS)),
+        "ArrowRight" if !guard.is_live => Some(PlayerAction::SeekBy(SEEK_STEP_SECS)),
+        "PageUp" if guard.is_live => Some(PlayerAction::ChannelUp),
+        "PageDown" if guard.is_live => Some(PlayerAction::ChannelDown),
+        _ => None,
+    }
+}
+
+/// One shortcut row of the help dialog: the keys and the i18n key of the action.
+pub(super) const SHORTCUT_HELP: [(&str, &str); 7] = [
+    ("Space, K", "LABEL.WEB_PLAYER_KEY_PAUSE"),
+    ("F", "LABEL.WEB_PLAYER_FULLSCREEN"),
+    ("M", "LABEL.WEB_PLAYER_KEY_MUTE"),
+    ("\u{2190} \u{2192}", "LABEL.WEB_PLAYER_KEY_SEEK"),
+    ("P", "LABEL.WEB_PLAYER_PICTURE_IN_PICTURE"),
+    ("PageUp, PageDown", "LABEL.WEB_PLAYER_KEY_CHANNEL"),
+    ("Esc", "LABEL.WEB_PLAYER_KEY_ESCAPE"),
+];
+
+/// Countdown to the next episode. Ticking is driven by the view, one step per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct AutoplayCountdown {
+    remaining_secs: u32,
+    active: bool,
+}
+
+impl AutoplayCountdown {
+    /// Starts (or restarts) the countdown at `secs` seconds.
+    pub const fn start(secs: u32) -> Self { Self { remaining_secs: secs, active: secs > 0 } }
+
+    pub const fn remaining(self) -> u32 { self.remaining_secs }
+
+    /// Stops the countdown; later ticks do nothing.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.remaining_secs = 0;
+    }
+
+    /// Advances one second. Returns `true` once, when the time is up.
+    pub fn tick(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.remaining_secs <= 1 {
+            self.cancel();
+            return true;
+        }
+        self.remaining_secs -= 1;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guard() -> KeyGuard { KeyGuard::default() }
+
+    #[test]
+    fn keys_map_to_actions_in_vod_state() {
+        assert_eq!(action_for_key(" ", guard()), Some(PlayerAction::TogglePlay));
+        assert_eq!(action_for_key("k", guard()), Some(PlayerAction::TogglePlay));
+        assert_eq!(action_for_key("K", guard()), Some(PlayerAction::TogglePlay));
+        assert_eq!(action_for_key("f", guard()), Some(PlayerAction::ToggleFullscreen));
+        assert_eq!(action_for_key("m", guard()), Some(PlayerAction::ToggleMute));
+        assert_eq!(action_for_key("ArrowLeft", guard()), Some(PlayerAction::SeekBy(-10)));
+        assert_eq!(action_for_key("ArrowRight", guard()), Some(PlayerAction::SeekBy(10)));
+        assert_eq!(action_for_key("PageDown", guard()), None);
+        assert_eq!(action_for_key("x", guard()), None);
+        assert_eq!(action_for_key("Escape", guard()), None);
+    }
+
+    #[test]
+    fn keys_map_to_actions_in_live_state_without_seek() {
+        let live = KeyGuard { is_live: true, ..guard() };
+        assert_eq!(action_for_key("PageUp", live), Some(PlayerAction::ChannelUp));
+        assert_eq!(action_for_key("PageDown", live), Some(PlayerAction::ChannelDown));
+        assert_eq!(action_for_key("ArrowLeft", live), None);
+        assert_eq!(action_for_key("ArrowRight", live), None);
+        assert_eq!(action_for_key(" ", live), Some(PlayerAction::TogglePlay));
+        assert_eq!(action_for_key("m", live), Some(PlayerAction::ToggleMute));
+    }
+
+    #[test]
+    fn picture_in_picture_key_needs_browser_support() {
+        assert_eq!(action_for_key("p", guard()), None);
+        let pip = KeyGuard { pip_enabled: true, ..guard() };
+        assert_eq!(action_for_key("p", pip), Some(PlayerAction::TogglePictureInPicture));
+        assert_eq!(action_for_key("P", pip), Some(PlayerAction::TogglePictureInPicture));
+    }
+
+    #[test]
+    fn modifiers_prevented_and_blocked_targets_claim_no_key() {
+        for blocked in [
+            KeyGuard { ctrl: true, ..guard() },
+            KeyGuard { alt: true, ..guard() },
+            KeyGuard { meta: true, ..guard() },
+            KeyGuard { default_prevented: true, ..guard() },
+            KeyGuard { target_blocked: true, ..guard() },
+        ] {
+            for key in [" ", "k", "f", "m", "p", "ArrowRight"] {
+                let pip = KeyGuard { pip_enabled: true, ..blocked };
+                assert_eq!(action_for_key(key, pip), None, "{key} with {blocked:?}");
+            }
+            let live = KeyGuard { is_live: true, ..blocked };
+            assert_eq!(action_for_key("PageDown", live), None);
+            assert_eq!(action_for_key("Escape", live), None);
+        }
+    }
+
+    #[test]
+    fn countdown_fires_once_at_zero() {
+        let mut countdown = AutoplayCountdown::start(3);
+        assert_eq!(countdown.remaining(), 3);
+        assert!(!countdown.tick());
+        assert_eq!(countdown.remaining(), 2);
+        assert!(!countdown.tick());
+        assert_eq!(countdown.remaining(), 1);
+        assert!(countdown.tick());
+        assert_eq!(countdown.remaining(), 0);
+        assert!(!countdown.tick());
+    }
+
+    #[test]
+    fn countdown_cancel_stops_it_and_start_restarts_it() {
+        let mut countdown = AutoplayCountdown::start(10);
+        assert!(!countdown.tick());
+        countdown.cancel();
+        assert_eq!(countdown.remaining(), 0);
+        for _ in 0..12 {
+            assert!(!countdown.tick());
+        }
+
+        let mut restarted = AutoplayCountdown::start(10);
+        assert!(!restarted.tick());
+        restarted = AutoplayCountdown::start(2);
+        assert_eq!(restarted.remaining(), 2);
+        assert!(!restarted.tick());
+        assert!(restarted.tick());
+
+        let mut inert = AutoplayCountdown::start(0);
+        assert_eq!(inert.remaining(), 0);
+        assert!(!inert.tick());
+    }
+}

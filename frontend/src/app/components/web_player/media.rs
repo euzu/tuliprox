@@ -13,6 +13,7 @@ pub enum VideoEventKind {
     Pause,
     Seeked,
     Ended,
+    Play,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -64,6 +65,24 @@ extern "C" {
     pub fn stop_on_leave(url: &str, token: Option<String>);
     #[wasm_bindgen(js_name = seekTo)]
     pub fn seek_to(video: &Element, seconds: f64);
+    #[wasm_bindgen(js_name = togglePlay)]
+    pub fn toggle_play(video: &Element);
+    #[wasm_bindgen(js_name = toggleMute)]
+    pub fn toggle_mute(video: &Element);
+    #[wasm_bindgen(js_name = seekBy)]
+    pub fn seek_by(video: &Element, delta_seconds: f64);
+    #[wasm_bindgen(js_name = toggleFullscreen)]
+    pub fn toggle_fullscreen(element: &Element);
+    #[wasm_bindgen(js_name = isFullscreen)]
+    pub fn is_fullscreen() -> bool;
+    #[wasm_bindgen(js_name = togglePictureInPicture)]
+    pub fn toggle_picture_in_picture(video: &Element);
+    #[wasm_bindgen(js_name = pictureInPictureEnabled)]
+    pub fn picture_in_picture_enabled() -> bool;
+    #[wasm_bindgen(js_name = dialogOpen)]
+    pub fn dialog_open() -> bool;
+    #[wasm_bindgen(js_name = scrollChannelIntoView)]
+    pub fn scroll_channel_into_view(virtual_id: u32);
     #[wasm_bindgen(js_name = saveProgressOnLeave)]
     pub fn save_progress_on_leave(url: &str, token: Option<String>, body_json: &str);
     #[wasm_bindgen(js_name = observeProgress)]
