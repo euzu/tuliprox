@@ -269,7 +269,8 @@ pub fn set_token(token: Option<&str>) {
     if is_playing_as_user() {
         match token {
             Some(token) => set_session_storage_item(PLAYER_TOKEN_KEY, token),
-            None => remove_session_storage_item(PLAYER_TOKEN_KEY),
+            // Expired, or the user may no longer sign in: back to the administration, not on with its token.
+            None => stop_playing_as_user(),
         }
         return;
     }

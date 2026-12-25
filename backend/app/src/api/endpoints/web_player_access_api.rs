@@ -5,7 +5,7 @@
 
 use crate::{
     api::{
-        auth_middleware::{can_api_user_access, validator_admin, ApiUserAccess, VerifiedClaims},
+        auth_middleware::{can_api_user_access, permission_layer, validator_admin, ApiUserAccess, VerifiedClaims},
         model::AppState,
     },
     auth::{create_jwt_api_user, Fingerprint},
@@ -19,7 +19,7 @@ use axum::{
     Router,
 };
 use log::{error, info};
-use shared::model::{TokenResponse, UserId, WebPlayerOpenDto, WebPlayerUserDto};
+use shared::model::{Permission, TokenResponse, UserId, WebPlayerOpenDto, WebPlayerUserDto};
 use std::sync::Arc;
 
 fn may_play(app_state: &AppState, user: &ProxyUserCredentials) -> bool {
@@ -74,10 +74,13 @@ async fn open_web_player(
 }
 
 /// Only with web authentication: without it there are no tokens a player call could carry.
+///
+/// The role stands in the token, the permission is read live: whoever lost the admin group is refused at once.
 pub fn web_player_access_api_register(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/web-player/users", get(list_web_player_users).post(open_web_player))
         .layer(axum::middleware::from_fn_with_state(Arc::clone(app_state), validator_admin))
+        .layer(permission_layer!(app_state, Permission::UserWrite))
 }
 
 #[cfg(test)]
@@ -249,5 +252,29 @@ mod tests {
         let (status, capabilities) = call(player, "GET", "/api/v1/me/capabilities", token, "").await;
         assert_eq!((status, &capabilities["web_player"]), (StatusCode::OK, &serde_json::json!(true)));
         assert_eq!(call(app(), "GET", "/web-player/users", token, "").await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_former_admin_is_refused_with_the_old_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = state(dir.path());
+        let mut config = app_state.app_config.config.load().as_ref().clone();
+        let auth = config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).expect("auth");
+        let password_hash = "bob-hash".to_string();
+        let version = crate::model::WebAuthConfig::pwd_version_from_hash(&password_hash);
+        let token = create_jwt_admin(auth, "bob", version).expect("token");
+        let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        for (groups, expected) in [(vec!["admin".to_string()], StatusCode::OK), (Vec::new(), StatusCode::FORBIDDEN)] {
+            let auth = config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).expect("auth");
+            auth.t_users = Some(vec![crate::model::WebUiUser {
+                username: "bob".to_string(),
+                password_hash: password_hash.clone(),
+                groups,
+            }]);
+            app_state.app_config.config.store(Arc::new(config.clone()));
+            let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
+            let body = r#"{"username":"Alice"}"#;
+            assert_eq!(call(app, "POST", "/web-player/users", &token, body).await.0, expected);
+        }
     }
 }
