@@ -22,6 +22,8 @@
     -webkit-overflow-scrolling: touch;
 
     &-container {
+      // A long preview must not squeeze the closed panel.
+      min-height: 3rem;
       border: 1px solid var(--border-color);
       border-radius: var(--border-radius);
     }

@@ -117,6 +117,9 @@ pub struct TextEditorProps {
     /// Colour bare filter lines instead of YAML and mapper lines.
     #[prop_or_default]
     pub filter_highlight: bool,
+    /// Break long lines instead of scrolling sideways. For short text without a gutter only: all of it is coloured.
+    #[prop_or_default]
+    pub wrap_lines: bool,
     /// The 1-based error line to mark in the gutter, if any.
     #[prop_or_default]
     pub error_line: Option<usize>,
@@ -178,10 +181,17 @@ impl Default for ColorWindow {
 }
 
 /// Moves the coloured text along with the textarea and returns the window to render.
-fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize) -> ColorWindow {
+fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize, wrap_lines: bool) -> ColorWindow {
     if let Some(colors) = colors.cast::<web_sys::HtmlElement>() {
+        if wrap_lines {
+            // Lines only break at the same places when a scrollbar takes its width from both.
+            let _ = colors.style().set_property("width", &format!("{}px", textarea.client_width()));
+        }
         let shift = format!("translate({}px, {}px)", -textarea.scroll_left(), -textarea.scroll_top());
         let _ = colors.style().set_property("transform", &shift);
+    }
+    if wrap_lines {
+        return ColorWindow { first: 0, lines: usize::MAX, offset: 0.0 };
     }
     let padding = web_sys::window()
         .and_then(|window| window.get_computed_style(textarea).ok().flatten())
@@ -305,13 +315,14 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
     };
 
     let lines = line_count(&props.value);
+    let wrap_lines = props.wrap_lines;
     {
         let textarea_ref = textarea_ref.clone();
         let colors_ref = colors_ref.clone();
         let window = window.clone();
         use_effect_with(props.value.clone(), move |_| {
             if let Some(textarea) = textarea_ref.cast::<HtmlTextAreaElement>() {
-                window.set(sync_colors(&textarea, &colors_ref, lines));
+                window.set(sync_colors(&textarea, &colors_ref, lines, wrap_lines));
             }
             || ()
         });
@@ -328,7 +339,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
                 let textarea = textarea.clone();
                 move || {
                     if let Some(textarea) = &textarea {
-                        window.set(sync_colors(textarea, &colors_ref, lines));
+                        window.set(sync_colors(textarea, &colors_ref, lines, wrap_lines));
                     }
                 }
             };
@@ -356,7 +367,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
                 if let Some(gutter) = gutter_ref.cast::<web_sys::HtmlElement>() {
                     gutter.set_scroll_top(textarea.scroll_top());
                 }
-                window.set(sync_colors(&textarea, &colors_ref, lines));
+                window.set(sync_colors(&textarea, &colors_ref, lines, wrap_lines));
             }
         })
     };
@@ -384,7 +395,8 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
     };
     let filter_highlight = props.filter_highlight;
     html! {
-        <div class={classes!("tp__mappings-editor", props.class.clone(), if props.disabled { Some("tp__mappings-editor--disabled") } else { None })}>
+        <div class={classes!("tp__mappings-editor", props.class.clone(), props.disabled.then_some("tp__mappings-editor--disabled"),
+            wrap_lines.then_some("tp__mappings-editor--wrap"))}>
             { gutter_html }
             <div class="tp__mappings-editor__code">
             <pre class="tp__mappings-editor__colors" ref={colors_ref} dir="ltr" aria-hidden="true">
@@ -398,7 +410,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
                 readonly={props.readonly}
                 disabled={props.disabled}
                 dir="ltr"
-                wrap="off"
+                wrap={if wrap_lines { "soft" } else { "off" }}
                 spellcheck={false.to_string()}
                 autocapitalize="off"
                 oninput={handle_input}

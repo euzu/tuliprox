@@ -163,6 +163,7 @@ pub fn FilterEditor(props: &FilterEditorProps) -> Html {
                 show_gutter={false}
                 tab_indent={false}
                 filter_highlight={true}
+                wrap_lines={true}
                 on_change={handle_filter_input}
             />
             <div class="tp__filter-editor__preview">
