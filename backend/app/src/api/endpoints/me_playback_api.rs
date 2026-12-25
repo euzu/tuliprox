@@ -540,6 +540,16 @@ async fn start_session(
     start_for(&app_state, viewer, fingerprint, headers, request).await
 }
 
+/// The second a repacked film really starts at: a keyframe, often some seconds before the asked one.
+async fn real_start(app_state: &Arc<AppState>, session_id: &str, asked: u32) -> u32 {
+    let Some(segments) = app_state.player_sessions.segments(session_id).filter(|_| asked > 0) else {
+        return asked;
+    };
+    // The page waits for this segment anyway. A failure reaches it with the playlist.
+    let _ = timeout(LENGTH_PATIENCE, segments.ready()).await;
+    segments.start_clock().and_then(|clock| u32::try_from(clock.as_secs()).ok()).unwrap_or(asked)
+}
+
 /// Plays an entry of a target for an administrator, who needs no user of that target.
 pub(super) async fn start_playlist_session(
     fingerprint: Fingerprint,
@@ -624,6 +634,7 @@ async fn start_for(
                 Some(known) => Some(known),
                 None => timeout(LENGTH_PATIENCE, told_length).await.ok().and_then(Result::ok),
             };
+            let offset_secs = real_start(app_state, &session_id, offset_secs).await;
             part = Some(WebPlayerPartDto { offset_secs, duration_secs });
         }
         None => {}

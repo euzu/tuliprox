@@ -62,6 +62,29 @@ impl HomeRowKind {
     }
 }
 
+/// One generation guard per row. A newer load makes older answers of its own row stale, the others stay current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HomeRowGuards {
+    guards: [RequestGuard; 6],
+}
+
+impl HomeRowGuards {
+    /// Begins a load of `kind` and returns the generation its answer belongs to.
+    pub fn begin(&mut self, kind: HomeRowKind) -> u64 { self.guards[kind.index()].begin() }
+
+    /// Whether `generation` still belongs to the newest load of `kind`.
+    pub const fn is_current(&self, kind: HomeRowKind, generation: u64) -> bool {
+        self.guards[kind.index()].is_current(generation)
+    }
+
+    /// Makes every open answer stale.
+    pub fn invalidate_all(&mut self) {
+        for kind in HomeRowKind::ORDER {
+            self.begin(kind);
+        }
+    }
+}
+
 /// Loading state of one row. `Hidden` is for rows the user may not see:
 /// continue watching without the progress right, recordings without the feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +120,18 @@ impl ShelfRow {
     /// The programmes of `guide` that run at `now`.
     pub fn on_now(guide: Rc<OnNowGuide>, now: i64) -> Self {
         let entries = guide.channels.iter().filter_map(|channel| on_now_entry(channel, now)).map(Rc::new).collect();
+        Self { guide: Some(guide), ..Self::loaded(HomeRowKind::OnNow.title_key(), Rc::new(entries)) }
+    }
+
+    /// A kept guide after a failed refresh: programmes that still run keep their line, every other channel
+    /// shows plainly, so the row stays until the next beat reads the guide again.
+    pub fn on_now_kept(guide: Rc<OnNowGuide>, now: i64) -> Self {
+        let entries = guide
+            .channels
+            .iter()
+            .map(|channel| on_now_entry(channel, now).unwrap_or_else(|| channel_entry(channel)))
+            .map(Rc::new)
+            .collect();
         Self { guide: Some(guide), ..Self::loaded(HomeRowKind::OnNow.title_key(), Rc::new(entries)) }
     }
 
@@ -285,6 +320,18 @@ impl HomeCardData {
         }
     }
 
+    /// A channel without a programme line.
+    pub fn from_channel(channel: &UserLiveGuideChannelDto) -> Self {
+        Self {
+            title: channel.name.clone(),
+            subtitle: None,
+            image_url: image_from(&channel.logo),
+            landscape: true,
+            channel: true,
+            progress_percent: None,
+        }
+    }
+
     pub fn from_recording(task: &RecordingTaskDto, dto: Option<&WatchProgressDto>) -> Self {
         Self {
             title: headline(task),
@@ -337,6 +384,16 @@ pub fn search_channel_entry(item: &SearchChannelDto) -> HomeCardEntry {
     HomeCardEntry::new(HomeCardData::from_search_channel(item), action_for_search_channel(item))
 }
 
+/// Playing `channel` at once.
+fn play_channel(channel: &UserLiveGuideChannelDto) -> HomeAction {
+    HomeAction::Play(PlayRequest::new(channel.virtual_id, channel.name.clone(), None))
+}
+
+/// One plain channel card, without a programme line.
+pub fn channel_entry(channel: &UserLiveGuideChannelDto) -> HomeCardEntry {
+    HomeCardEntry::new(HomeCardData::from_channel(channel), play_channel(channel))
+}
+
 /// One on-now card, or `None` when no programme runs on the channel at `now`
 /// or the running programme has no title to show.
 pub fn on_now_entry(channel: &UserLiveGuideChannelDto, now: i64) -> Option<HomeCardEntry> {
@@ -344,8 +401,7 @@ pub fn on_now_entry(channel: &UserLiveGuideChannelDto, now: i64) -> Option<HomeC
     if programme.title.trim().is_empty() {
         return None;
     }
-    let action = HomeAction::Play(PlayRequest::new(channel.virtual_id, channel.name.clone(), None));
-    Some(HomeCardEntry::new(HomeCardData::from_on_now(channel, programme, now), action))
+    Some(HomeCardEntry::new(HomeCardData::from_on_now(channel, programme, now), play_channel(channel)))
 }
 
 /// One recording card: the same play request the recordings page sends.
@@ -499,7 +555,8 @@ mod tests {
         action_for_catalog, action_for_continue, action_for_favourite, action_for_search_channel, active_search_query,
         continue_entry, favourite_entry, is_forbidden_error, newest_recording_entries, on_now_entry,
         programme_progress_percent, progress_percent, running_programme, search_has_results, search_result_cards,
-        search_sections, HomeAction, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate, ShelfRow,
+        search_sections, HomeAction, HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState, RowStatus, RowUpdate,
+        ShelfRow,
     };
     use crate::{error::Error, services::TitleKind};
     use shared::model::{
@@ -934,6 +991,55 @@ mod tests {
         assert_eq!(shown(180), [("News".to_string(), Some(80))], "moves on without another read");
         assert_eq!(shown(250), [("Later".to_string(), Some(50))], "the next programme follows");
         assert_eq!(shown(500), [("Later".to_string(), Some(0))], "a channel comes back after a gap");
+    }
+
+    #[test]
+    fn a_kept_guide_after_a_failed_refresh_shows_every_channel_plainly() {
+        use crate::app::components::web_player::PlayRequest;
+
+        let running = guide_channel(41, vec![programme("News", 100, 200)]);
+        let idle = guide_channel(42, vec![programme("Later", 500, 600)]);
+        let guide = Rc::new(super::OnNowGuide { channels: vec![running, idle], until: 200 });
+
+        let kept = ShelfRow::on_now_kept(Rc::clone(&guide), 250);
+        assert_eq!(kept.status, RowStatus::Loaded(2), "the row stays instead of counting zero");
+        assert!(kept.guide.is_some(), "the kept guide is read again with the next beat");
+        let shown: Vec<_> = kept
+            .items
+            .iter()
+            .map(|entry| (entry.data.title.clone(), entry.data.subtitle.clone(), entry.data.progress_percent))
+            .collect();
+        assert_eq!(
+            shown,
+            [("Channel 41".to_string(), None, None), ("Channel 42".to_string(), None, None),],
+            "channels without a running programme show no programme line"
+        );
+        assert_eq!(kept.items[0].action, HomeAction::Play(PlayRequest::new(41, "Channel 41".to_string(), None)));
+
+        let still_running = ShelfRow::on_now_kept(Rc::clone(&guide), 150);
+        assert_eq!(still_running.items[0].data.title, "News", "a programme that still runs keeps its line");
+        assert_eq!(still_running.items[0].data.subtitle.as_deref(), Some("Channel 41"));
+        assert_eq!(still_running.items[1].data.title, "Channel 42");
+    }
+
+    #[test]
+    fn a_newer_load_only_makes_older_answers_of_its_row_stale() {
+        use HomeRowKind::{ContinueWatching, OnNow};
+
+        let mut guards = HomeRowGuards::default();
+        let on_now_first = guards.begin(OnNow);
+        assert!(guards.is_current(OnNow, on_now_first));
+        let continue_gen = guards.begin(ContinueWatching);
+        assert!(guards.is_current(OnNow, on_now_first), "a load of another row keeps this answer current");
+        assert!(guards.is_current(ContinueWatching, continue_gen));
+        let on_now_second = guards.begin(OnNow);
+        assert!(!guards.is_current(OnNow, on_now_first), "a slow older answer must not overwrite the newer one");
+        assert!(guards.is_current(OnNow, on_now_second));
+        assert!(guards.is_current(ContinueWatching, continue_gen));
+        assert!(!guards.is_current(OnNow, 0));
+        guards.invalidate_all();
+        assert!(!guards.is_current(OnNow, on_now_second));
+        assert!(!guards.is_current(ContinueWatching, continue_gen));
     }
 
     fn recording(id: &str, status: TransferStatusDto, completed_at: Option<i64>) -> RecordingTaskDto {

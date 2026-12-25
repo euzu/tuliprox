@@ -23,7 +23,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tuliprox_mpegts::{
     codecs::{ts_codecs, TsCodecs},
-    splice::{TsSegment, TsSegmenter},
+    splice::{first_clock, TsSegment, TsSegmenter},
 };
 
 const SHORTEST_SEGMENT: Duration = Duration::from_secs(2);
@@ -67,6 +67,8 @@ struct Window {
     passed_discontinuities: u64,
     /// Whole seconds of the longest segment so far; a playlist may not lower it.
     target_secs: u64,
+    /// The clock of the source where the first segment begins.
+    start_clock: Option<Duration>,
     ended: bool,
 }
 
@@ -233,6 +235,9 @@ impl PlayerSegments {
         }
     }
 
+    /// The clock of the source at the first segment, once that is there.
+    pub fn start_clock(&self) -> Option<Duration> { lock(&self.window).start_clock }
+
     /// Ends the reader, also while somebody still waits for a segment.
     pub fn end(&self) { self.stop.cancel(); }
 
@@ -324,6 +329,7 @@ where
         };
         if let Some(first) = segments.first().filter(|_| !checked) {
             checked = true;
+            lock(&output.window).start_clock = first_clock(&first.data);
             let codecs = ts_codecs(&first.data).unwrap_or_default();
             match plan(&codecs, &client, &sound).await {
                 Ok(None) => {}
@@ -639,6 +645,25 @@ mod tests {
         let segments = start(async { Ok((ok, sound(0))) });
         assert_eq!(segments.ready().await, Ok(()));
         assert!(segments.segment("seg-0.ts").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_clock_of_the_source_tells_where_the_first_segment_begins() {
+        let mut film = short_ts(0x1B, 0x0F);
+        for second in [24_u32, 25] {
+            let mut clock = vec![0x47, 0x01, 0x00, 0x20, 183, 0x10];
+            clock.extend((second * 90_000 / 2).to_be_bytes());
+            clock.extend([0x7E, 0]);
+            clock.resize(188, 0xFF);
+            film.extend(clock);
+        }
+        let segments = start(async { Ok((Body::from(film), sound(0))) });
+        assert_eq!(segments.ready().await, Ok(()));
+        assert_eq!(segments.start_clock(), Some(Duration::from_secs(24)));
+
+        let without_clock = start(async { Ok((Body::from(short_ts(0x1B, 0x0F)), sound(0))) });
+        assert_eq!(without_clock.ready().await, Ok(()));
+        assert_eq!(without_clock.start_clock(), None);
     }
 
     #[tokio::test]

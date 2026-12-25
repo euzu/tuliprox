@@ -2,14 +2,14 @@ use super::{
     super::{
         progress::WebProgressGate,
         recordings::{use_recording_progress, use_recordings_feed},
-        titles::{search_query_from_request, PlayRequest, RequestGuard},
+        titles::{search_query_from_request, PlayRequest},
         WebPlayerWatching,
     },
     model::{
         active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error,
         newest_recording_entries, search_has_results, search_result_cards, search_sections, HomeAction, HomeCardEntry,
-        HomePageState, HomeRowKind, HomeSearchState, OnNowGuide, RowStatus, RowUpdate, SearchResultCards,
-        SearchSectionKind, ShelfRow,
+        HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState, OnNowGuide, RowStatus, RowUpdate,
+        SearchResultCards, SearchSectionKind, ShelfRow,
     },
     row::HomeRow,
 };
@@ -214,11 +214,11 @@ async fn load_row(
     live: &WebLiveService,
     gate: &WebProgressGate,
     page: &UseReducerDispatcher<HomePageState>,
-    continue_guard: &std::cell::RefCell<RequestGuard>,
+    guards: &std::cell::RefCell<HomeRowGuards>,
     kind: HomeRowKind,
-    generation: Option<u64>,
+    generation: u64,
 ) {
-    let is_current = || generation.is_none_or(|gen| continue_guard.borrow().is_current(gen));
+    let is_current = || guards.borrow().is_current(kind, generation);
     let fetched = fetch_row(service, live, gate, kind).await;
     if !is_current() {
         return;
@@ -365,14 +365,14 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
         })
     };
 
-    let continue_guard = use_mut_ref(RequestGuard::new);
+    let row_guards = use_mut_ref(HomeRowGuards::default);
     let on_load = {
-        let (service, live, gate, page, continue_guard, ask_for_recordings) = (
+        let (service, live, gate, page, row_guards, ask_for_recordings) = (
             Rc::clone(&service),
             Rc::clone(&live_service),
             progress_gate.clone(),
             page.dispatcher(),
-            continue_guard.clone(),
+            row_guards.clone(),
             recordings_feed.on_retry.clone(),
         );
         use_callback((), move |kind: HomeRowKind, ()| {
@@ -380,29 +380,30 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                 // They come with the snapshots of the feed.
                 return ask_for_recordings.emit(());
             }
-            let (service, live, gate, page, continue_guard) =
-                (Rc::clone(&service), Rc::clone(&live), gate.clone(), page.clone(), continue_guard.clone());
-            let generation = (kind == HomeRowKind::ContinueWatching).then(|| continue_guard.borrow_mut().begin());
+            let (service, live, gate, page, guards) =
+                (Rc::clone(&service), Rc::clone(&live), gate.clone(), page.clone(), row_guards.clone());
+            let generation = guards.borrow_mut().begin(kind);
             page.dispatch(RowUpdate::Set(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
-                load_row(&service, &live, &gate, &page, &continue_guard, kind, generation).await;
+                load_row(&service, &live, &gate, &page, &guards, kind, generation).await;
             });
         })
     };
     {
-        let (on_load, continue_guard) = (on_load.clone(), continue_guard.clone());
+        let (on_load, row_guards) = (on_load.clone(), row_guards.clone());
         use_effect_with((), move |()| {
             let fetched = HomeRowKind::ORDER.into_iter().filter(|kind| *kind != HomeRowKind::Recordings);
             fetched.for_each(|kind| on_load.emit(kind));
             move || {
-                continue_guard.borrow_mut().begin();
+                row_guards.borrow_mut().invalidate_all();
             }
         });
     }
     {
         // Moves the running programmes on every minute and reads the next hour when this one is over.
         let guide = page.row(HomeRowKind::OnNow).guide.clone();
-        let (live, page, tick) = (Rc::clone(&live_service), page.dispatcher(), on_now_tick.clone());
+        let (live, page, tick, guards) =
+            (Rc::clone(&live_service), page.dispatcher(), on_now_tick.clone(), row_guards.clone());
         use_effect_with((guide.is_some(), covered, *on_now_tick), move |(_, covered, _)| {
             let guide = guide.filter(|_| !*covered);
             let timer = guide.is_some().then(|| Timeout::new(ON_NOW_TICK_MS, move || tick.set(tick.wrapping_add(1))));
@@ -411,10 +412,14 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                 if now < guide.until {
                     page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, ShelfRow::on_now(guide, now)));
                 } else {
+                    let generation = guards.borrow_mut().begin(HomeRowKind::OnNow);
+                    let guards = guards.clone();
                     spawn_local(async move {
-                        // Without an answer the old programmes stay until the next minute asks again.
-                        let row = fetch_on_now(&live).await.unwrap_or_else(|_| ShelfRow::on_now(guide, now));
-                        page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, row));
+                        // Without an answer the kept guide shows its channels plainly until the next minute asks again.
+                        let row = fetch_on_now(&live).await.unwrap_or_else(|_| ShelfRow::on_now_kept(guide, now));
+                        if guards.borrow().is_current(HomeRowKind::OnNow, generation) {
+                            page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, row));
+                        }
                     });
                 }
             }
@@ -423,12 +428,12 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     }
     {
         // Another device may have gone on with a title while this page was in the background.
-        let (service, live, gate, dispatcher, continue_guard) = (
+        let (service, live, gate, dispatcher, row_guards) = (
             Rc::clone(&service),
             Rc::clone(&live_service),
             progress_gate.clone(),
             page.dispatcher(),
-            continue_guard.clone(),
+            row_guards.clone(),
         );
         use_effect_with((), move |()| {
             let away_since = Cell::new(document_hidden().then(js_sys::Date::now));
@@ -445,11 +450,16 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                         return;
                     }
                     let (service, live, gate) = (Rc::clone(&service), Rc::clone(&live), gate.clone());
-                    let (page, continue_guard) = (dispatcher.clone(), continue_guard.clone());
-                    let generation = continue_guard.borrow_mut().begin();
+                    let (page, guards) = (dispatcher.clone(), row_guards.clone());
+                    let generation = guards.borrow_mut().begin(HomeRowKind::ContinueWatching);
                     spawn_local(async move {
+                        // Positions saved just before hiding must reach the server first.
+                        gate.when_saves_done().await;
+                        if !guards.borrow().is_current(HomeRowKind::ContinueWatching, generation) {
+                            return;
+                        }
                         let fetched = fetch_row(&service, &live, &gate, HomeRowKind::ContinueWatching).await;
-                        if continue_guard.borrow().is_current(generation) {
+                        if guards.borrow().is_current(HomeRowKind::ContinueWatching, generation) {
                             page.dispatch(match fetched {
                                 Ok((row, _)) => RowUpdate::Set(HomeRowKind::ContinueWatching, row),
                                 Err(_) => RowUpdate::NoAnswer(HomeRowKind::ContinueWatching),

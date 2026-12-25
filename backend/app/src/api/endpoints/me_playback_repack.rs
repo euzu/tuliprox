@@ -151,8 +151,8 @@ fn repack_args(url: &str, offset_secs: u32, copies_sound: bool) -> Vec<String> {
     args.extend(["-reconnect", "1", "-reconnect_delay_max", "5"]);
     let offset = offset_secs.to_string();
     if offset_secs > 0 {
-        // The picture begins with the keyframe before, the sound shall do so too.
-        args.extend(["-noaccurate_seek", "-ss", &offset]);
+        // The picture begins with the keyframe before, the sound shall do so too. The clock of the film tells where.
+        args.extend(["-noaccurate_seek", "-ss", &offset, "-copyts", "-start_at_zero"]);
     }
     args.extend(["-i", url, "-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-map_metadata", "-1", "-c:v", "copy"]);
     args.extend(if copies_sound {
@@ -279,7 +279,7 @@ mod tests {
         assert!(!args.contains("-ss"), "{args}");
         assert!(args.contains("-c:v copy -c:a copy"), "{args}");
         let args = repack_args("http://127.0.0.1:1/x", 90, false).join(" ");
-        assert!(args.contains("-noaccurate_seek -ss 90 -i http://127.0.0.1:1/x"), "{args}");
+        assert!(args.contains("-noaccurate_seek -ss 90 -copyts -start_at_zero -i http://127.0.0.1:1/x"), "{args}");
         assert!(args.contains("-c:v copy -c:a aac"), "{args}");
     }
 

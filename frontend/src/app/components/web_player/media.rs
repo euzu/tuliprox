@@ -11,7 +11,7 @@ type Callback = Closure<dyn FnMut(JsValue)>;
 pub enum VideoEventKind {
     Metadata,
     Pause,
-    Seeked,
+    Seeking,
     Ended,
     Play,
 }
@@ -91,7 +91,7 @@ extern "C" {
     fn choose_subtitle(this: &TracksHandle, id: Option<&str>);
 
     fn capabilities() -> String;
-    fn attach(video: &Element, url: &str, is_hls: bool, library: &str, on_failure: &Callback) -> Handle;
+    fn attach(video: &Element, url: &str, is_hls: bool, library: &str, begin_at: u32, on_failure: &Callback) -> Handle;
     #[wasm_bindgen(js_name = onLeave)]
     fn on_leave(callback: &Callback) -> Handle;
     #[wasm_bindgen(js_name = stopOnLeave)]
@@ -188,12 +188,13 @@ impl Attached {
         url: &str,
         is_hls: bool,
         library: &str,
+        begin_at: u32,
         mut on_failure: impl FnMut(TitleFailure) + 'static,
     ) -> Self {
         let callback = Callback::new(move |answer: JsValue| {
             on_failure(TitleFailure::parse(answer.as_string().as_deref()));
         });
-        Self { handle: attach(video, url, is_hls, library, &callback), _callback: callback }
+        Self { handle: attach(video, url, is_hls, library, begin_at, &callback), _callback: callback }
     }
 
     pub fn page_leave(mut on_leave_page: impl FnMut() + 'static) -> Self {

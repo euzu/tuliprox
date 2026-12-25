@@ -637,11 +637,20 @@
   }
 }
 
-// On a narrow screen the list stands under the picture and takes the whole width.
+// On a narrow portrait screen the list lies over the picture, which keeps its size.
 @media (max-width: size.$mobile-breakpoint) and (orientation: portrait) {
   .tp__web-player-stage:fullscreen .tp__web-player-stage__channels {
-    width: 100%;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    inset-inline-end: 0;
+    // Under the bar, which lies over the lower end of the list.
+    z-index: 1;
+    width: min(20rem, 100%);
     box-sizing: border-box;
+    background-color: color-mix(in srgb, var(--background-color) 88%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
   }
 }
 

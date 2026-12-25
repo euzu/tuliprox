@@ -238,11 +238,12 @@
     box-shadow: var(--card-shadow);
     box-sizing: border-box;
 
+    // The card keeps its portrait height, every picture stays complete inside it.
     img {
       display: block;
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
     }
   }
 

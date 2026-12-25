@@ -228,6 +228,7 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
                     &session.url,
                     session.mode == WebPlayerModeDto::Hls,
                     runner.service.library_path(),
+                    0,
                     move |failure| failing.fail(&failed, &failed_target, failure),
                 );
                 let heartbeat = Interval::new(session.heartbeat_secs.max(1) * 1000, move || {

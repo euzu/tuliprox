@@ -104,6 +104,8 @@ pub struct PlaybackSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartEnd {
     Over,
+    /// The length is not known, so this may be the end or a source that broke off.
+    Unclear,
     /// The source gave up, for example during a long pause. It is opened again at this second.
     GoOn(u32),
     /// It gave up right away, so another try would do the same.
@@ -126,7 +128,9 @@ impl PlaybackSample {
     /// `self` is what the video shows, without the seconds before the part.
     pub fn part_end(self, part: WebPlayerPartDto) -> PartEnd {
         let film = self.in_film(Some(part));
-        if part.duration_secs.is_none() || is_watched_position(film.position_secs, film.duration_secs, false) {
+        if part.duration_secs.is_none() {
+            PartEnd::Unclear
+        } else if is_watched_position(film.position_secs, film.duration_secs, false) {
             PartEnd::Over
         } else if self.position_secs >= PLAYED_FOR_RESTART_SECS {
             PartEnd::GoOn(film.position_secs)
@@ -631,7 +635,7 @@ mod tests {
         assert_eq!(sample(90, None, true).part_end(part), PartEnd::GoOn(690));
         assert_eq!(sample(89, None, true).part_end(part), PartEnd::Failed);
         let unknown = WebPlayerPartDto { duration_secs: None, ..part };
-        assert_eq!(sample(10, None, true).part_end(unknown), PartEnd::Over);
+        assert_eq!(sample(10, None, true).part_end(unknown), PartEnd::Unclear);
     }
 
     #[test]

@@ -145,11 +145,33 @@ impl Wish {
         self.plays(&session.session_id) && self.title.as_ref() == Some(title)
     }
 
+    /// What an early end at `secs` leads to. `gone` tells that the server no longer keeps `session`.
+    fn early_end(&self, session: &str, secs: u32, gone: bool) -> EarlyEnd {
+        if !self.plays(session) {
+            EarlyEnd::MovedOn
+        } else if gone {
+            EarlyEnd::Stop
+        } else {
+            EarlyEnd::GoOn(secs)
+        }
+    }
+
     /// Notes that the browser cannot play `source`. `false` when nothing is left to try.
     fn give_up(&mut self, source: Option<u32>) -> bool {
         let Some(source) = source.filter(|source| !self.failed_sources.contains(source)) else { return false };
         self.failed_sources.push(source);
         self.failed_sources.len() <= MAX_FAILED_SOURCES
+    }
+
+    /// Seconds from the start of `part` to the wanted place: a part begins with the keyframe before it.
+    fn begin_at(&self, part: Option<WebPlayerPartDto>) -> u32 {
+        let ahead = part.zip(self.start_secs).map_or(0, |(part, secs)| secs.saturating_sub(part.offset_secs));
+        // More than that is no keyframe, the server began somewhere else on purpose.
+        if ahead < MAX_KEYFRAME_SECS {
+            ahead
+        } else {
+            0
+        }
     }
 
     fn request(&self) -> Option<WebPlayerStartDto> {
@@ -164,7 +186,21 @@ impl Wish {
     }
 }
 
+/// No film has keyframes further apart.
+const MAX_KEYFRAME_SECS: u32 = 60;
+
 fn nothing(problem: Option<Problem>) -> Shown { problem.map_or(Shown::Idle, Shown::Failed) }
+
+/// What an early end of the picture leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EarlyEnd {
+    /// Open the film again at this second.
+    GoOn(u32),
+    /// The server ended the session, so the page stops and the viewer starts again by hand.
+    Stop,
+    /// Another session plays or is being started already.
+    MovedOn,
+}
 
 struct ProgressObserver {
     attached: AttachedProgress,
@@ -321,18 +357,23 @@ impl ProgressRunner {
                 self.record(sample);
             }
             // A jump alone saves nothing; 5s must play at the new place first.
-            VideoEventKind::Seeked => self.state.borrow_mut().note_seek(sample.position_secs),
+            VideoEventKind::Seeking => self.state.borrow_mut().note_seek(sample.position_secs),
             VideoEventKind::Ended => match part.map_or(PartEnd::Over, |part| payload.sample().part_end(part)) {
                 PartEnd::Over => {
                     self.record(sample);
                     self.emit_paused(true);
                     self.emit_ended(true);
                 }
+                // Neither watched nor a reason for the next episode. The place stays saved and play goes on by hand.
+                PartEnd::Unclear => {
+                    self.record(PlaybackSample { ended: false, ..sample });
+                    self.emit_paused(true);
+                }
                 early => {
                     self.record(PlaybackSample { ended: false, ..sample });
                     if let Some(player) = self.player.upgrade() {
                         if let PartEnd::GoOn(secs) = early {
-                            player.jump(secs);
+                            player.go_on(secs);
                         } else {
                             player.change(None, None, Some(Problem::Playback));
                         }
@@ -409,11 +450,9 @@ impl ProgressRunner {
                         current = runner.state.borrow_mut().finish_save(&job, outcome);
                     }
                     Either::Right(((), save)) => {
+                        // Taken back, so that it cannot overwrite the newer place of the next save.
+                        drop(save);
                         current = runner.state.borrow_mut().expire_stuck_save(&job);
-                        // The request may still reach the server, its answer no longer counts.
-                        spawn_local(async move {
-                            save.await;
-                        });
                     }
                 }
             }
@@ -487,6 +526,24 @@ impl Player {
         } else {
             media::seek_by(video, f64::from(delta_secs));
         }
+    }
+
+    /// Goes on at `secs` after an early end, unless the server ended the session meanwhile.
+    /// Only a clear refusal of the heartbeat counts as gone; a failed request goes on as a source break.
+    fn go_on(self: &Rc<Self>, secs: u32) {
+        let Some(session_id) = self.wish.borrow().session.clone() else {
+            return;
+        };
+        let player = Rc::clone(self);
+        spawn_local(async move {
+            let gone = matches!(player.service.heartbeat(&session_id).await, Ok(false));
+            let decision = player.wish.borrow().early_end(&session_id, secs, gone);
+            match decision {
+                EarlyEnd::GoOn(secs) => player.jump(secs),
+                EarlyEnd::Stop => player.fail(&session_id, Problem::Playback),
+                EarlyEnd::MovedOn => {}
+            }
+        });
     }
 
     /// Asks for the film from `secs` on.
@@ -1131,6 +1188,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     &session.url,
                     session.mode == WebPlayerModeDto::Hls,
                     player.service.library_path(),
+                    player.wish.borrow().begin_at(session.part),
                     move |failure| {
                         let (player, session) = &failing;
                         player.ended_early(session, failure);
@@ -1609,12 +1667,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_part_begins_at_the_wanted_second_not_at_its_keyframe() {
+        let wish = |start_secs| Wish { start_secs, ..Wish::default() };
+        let part = |offset_secs| Some(WebPlayerPartDto { offset_secs, duration_secs: Some(6000) });
+        assert_eq!(wish(Some(30)).begin_at(part(24)), 6);
+        assert_eq!(wish(Some(30)).begin_at(part(30)), 0);
+        assert_eq!(wish(Some(30)).begin_at(part(31)), 0, "a clock that is slightly ahead");
+        assert_eq!(wish(Some(7000)).begin_at(part(0)), 0, "the server began the film again");
+        assert_eq!(wish(None).begin_at(part(0)), 0);
+        assert_eq!(wish(Some(30)).begin_at(None), 0, "a file finds the place by itself");
+    }
+
+    #[test]
     fn the_end_of_the_title_before_does_not_stop_the_next_one() {
         let mut wish = Wish { session: Some("a".to_string()), ..Wish::default() };
         assert!(wish.plays("a"));
         assert!(!wish.plays("b"));
         wish.starting = true;
         assert!(!wish.plays("a"));
+    }
+
+    #[test]
+    fn an_early_end_goes_on_only_when_the_server_still_keeps_the_session() {
+        let mut wish = Wish { session: Some("a".to_string()), ..Wish::default() };
+        assert_eq!(wish.early_end("a", 690, false), EarlyEnd::GoOn(690), "the source merely broke off");
+        assert_eq!(wish.early_end("a", 690, true), EarlyEnd::Stop, "the server ended the session");
+        assert_eq!(wish.early_end("b", 690, false), EarlyEnd::MovedOn, "another session plays already");
+        wish.starting = true;
+        assert_eq!(wish.early_end("a", 690, false), EarlyEnd::MovedOn, "the next start is already running");
     }
 
     #[test]
