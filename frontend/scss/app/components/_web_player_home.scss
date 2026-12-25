@@ -117,6 +117,14 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+
+    &-subtitle {
+      font-size: var(--font-size-sm);
+      color: var(--modest-text-color);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   }
 
   &__image {

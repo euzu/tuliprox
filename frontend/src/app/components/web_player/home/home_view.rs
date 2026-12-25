@@ -1,22 +1,29 @@
 use super::{
     super::{
         progress::WebProgressGate,
+        recordings::{use_recording_progress, use_recordings_feed},
         titles::{search_query_from_request, PlayRequest, RequestGuard},
         WebPlayerWatching,
     },
     model::{
-        active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error, search_has_results,
-        search_result_cards, search_sections, HomeAction, HomeCardEntry, HomePageState, HomeRowKind, HomeSearchState,
-        RowStatus, RowUpdate, SearchResultCards, SearchSectionKind, ShelfRow,
+        active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error,
+        newest_recording_entries, on_now_entries, search_has_results, search_result_cards, search_sections, HomeAction,
+        HomeCardEntry, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate, SearchResultCards,
+        SearchSectionKind, ShelfRow,
     },
     row::HomeRow,
 };
 use crate::{
     app::components::{LoadingIndicator, NoContent, Search},
     error::Error,
+    hooks::use_service_context,
     i18n::{use_active_locale, use_translation, YewI18n},
-    services::{TitleKind, WebCatalogService, WebHomeService, HOME_ROW_LIMIT, HOME_SEARCH_LIMIT},
+    services::{
+        TitleKind, WebCatalogService, WebHomeService, WebLiveService, WebProgressService, HOME_ROW_LIMIT,
+        HOME_SEARCH_LIMIT,
+    },
 };
+use gloo_timers::callback::Timeout;
 use shared::model::{CatalogTitleDto, ContinueWatchingItemDto, PlayerFavouritesPageDto, SearchRequest};
 use std::{cell::RefCell, rc::Rc};
 use yew::{platform::spawn_local, prelude::*};
@@ -143,8 +150,33 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
     Ok(ShelfRow::loaded(plain, page.map(|page| catalog_entries(kind, &page.items)).unwrap_or_default()))
 }
 
+/// How soon a hidden page looks again whether it is seen.
+const ON_NOW_HIDDEN_SECS: u32 = 60;
+/// A timer of the browser holds less than 25 days.
+const ON_NOW_LONGEST_WAIT_SECS: u32 = 3600;
+
+fn document_hidden() -> bool { web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden()) }
+
+/// The first live group and its first page of channels with the programmes of
+/// the next hour; one card per channel with a programme running now.
+async fn fetch_on_now(live: &WebLiveService) -> Result<ShelfRow, Error> {
+    let groups = live.groups().await?.unwrap_or_default();
+    let Some(first) = groups.first() else {
+        return Ok(ShelfRow::loaded(HomeRowKind::OnNow.title_key(), Rc::default()));
+    };
+    let started = chrono::Utc::now().timestamp();
+    let page = live.guide(&first.name, 0, (started, started + 3600)).await?;
+    let channels: Vec<_> = page.map(|page| page.items).unwrap_or_default().into_iter().take(HOME_ROW_LIMIT).collect();
+    let now = chrono::Utc::now().timestamp();
+    let (entries, refresh_at) = on_now_entries(&channels, now);
+    let mut row = ShelfRow::loaded(HomeRowKind::OnNow.title_key(), entries);
+    row.refresh_at = refresh_at;
+    Ok(row)
+}
+
 async fn fetch_row(
     service: &WebHomeService,
+    live: &WebLiveService,
     gate: &WebProgressGate,
     kind: HomeRowKind,
 ) -> Result<(ShelfRow, bool), Error> {
@@ -168,12 +200,16 @@ async fn fetch_row(
         }
         HomeRowKind::NewestMovies => return fetch_titles(service, TitleKind::Movies).await.map(|row| (row, true)),
         HomeRowKind::NewestSeries => return fetch_titles(service, TitleKind::Series).await.map(|row| (row, true)),
+        HomeRowKind::OnNow => return fetch_on_now(live).await.map(|row| (row, true)),
+        // Recordings arrive through the snapshot feed, never through a fetch.
+        HomeRowKind::Recordings => return Ok((ShelfRow::empty(kind, RowStatus::Hidden), true)),
     };
     Ok((ShelfRow::loaded(kind.title_key(), items), complete))
 }
 
 async fn load_row(
     service: &WebHomeService,
+    live: &WebLiveService,
     gate: &WebProgressGate,
     page: &UseReducerDispatcher<HomePageState>,
     continue_guard: &std::cell::RefCell<RequestGuard>,
@@ -181,7 +217,7 @@ async fn load_row(
     generation: Option<u64>,
 ) {
     let is_current = || generation.is_none_or(|gen| continue_guard.borrow().is_current(gen));
-    let fetched = fetch_row(service, gate, kind).await;
+    let fetched = fetch_row(service, live, gate, kind).await;
     if !is_current() {
         return;
     }
@@ -197,7 +233,7 @@ async fn load_row(
     if !is_current() {
         return;
     }
-    if let Ok((refreshed, _)) = fetch_row(service, gate, kind).await {
+    if let Ok((refreshed, _)) = fetch_row(service, live, gate, kind).await {
         if is_current() {
             page.dispatch(RowUpdate(kind, refreshed));
         }
@@ -281,6 +317,37 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     let search_input = use_state(|| None::<String>);
     let search_state = use_mut_ref(HomeSearchState::default);
     let search_render_tick = use_state(|| 0u64);
+    let live_service = use_memo((), |()| Rc::new(WebLiveService::new()));
+    let services = use_service_context();
+    let on_now_tick = use_state(|| 0u64);
+    let covered = (*playing).is_some();
+    let recordings_feed = use_recordings_feed(&services, 0, covered);
+    let progress_service = use_memo((), |()| Rc::new(WebProgressService::new()));
+    let recordings_progress = use_recording_progress(covered, 0, Rc::clone(&progress_service), progress_gate.clone());
+
+    {
+        let page = page.dispatcher();
+        let tasks = recordings_feed.tasks.clone();
+        let positions = Rc::clone(&recordings_progress.positions);
+        let state = recordings_progress.state;
+        let (failed, unavailable) = (recordings_feed.failed, recordings_feed.unavailable);
+        use_effect_with((recordings_feed.version, Rc::clone(&positions), state, failed, unavailable), move |_| {
+            let row = if unavailable {
+                ShelfRow::empty(HomeRowKind::Recordings, RowStatus::Hidden)
+            } else if let Some(tasks) = &tasks {
+                ShelfRow::loaded(
+                    HomeRowKind::Recordings.title_key(),
+                    newest_recording_entries(tasks, &positions, state, HOME_ROW_LIMIT),
+                )
+            } else if failed {
+                ShelfRow::empty(HomeRowKind::Recordings, RowStatus::Failed)
+            } else {
+                ShelfRow::empty(HomeRowKind::Recordings, RowStatus::Loading)
+            };
+            page.dispatch(RowUpdate(HomeRowKind::Recordings, row));
+            || ()
+        });
+    }
 
     let search_input_ref = use_mut_ref(|| (*search_input).clone());
     *search_input_ref.borrow_mut() = (*search_input).clone();
@@ -298,25 +365,63 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
 
     let continue_guard = use_mut_ref(RequestGuard::new);
     let on_load = {
-        let (service, gate, page, continue_guard) =
-            (Rc::clone(&service), progress_gate.clone(), page.dispatcher(), continue_guard.clone());
+        let (service, live, gate, page, continue_guard, ask_for_recordings) = (
+            Rc::clone(&service),
+            Rc::clone(&live_service),
+            progress_gate.clone(),
+            page.dispatcher(),
+            continue_guard.clone(),
+            recordings_feed.on_retry.clone(),
+        );
         use_callback((), move |kind: HomeRowKind, ()| {
-            let (service, gate, page, continue_guard) =
-                (Rc::clone(&service), gate.clone(), page.clone(), continue_guard.clone());
+            if kind == HomeRowKind::Recordings {
+                // They come with the snapshots of the feed.
+                return ask_for_recordings.emit(());
+            }
+            let (service, live, gate, page, continue_guard) =
+                (Rc::clone(&service), Rc::clone(&live), gate.clone(), page.clone(), continue_guard.clone());
             let generation = (kind == HomeRowKind::ContinueWatching).then(|| continue_guard.borrow_mut().begin());
             page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
-                load_row(&service, &gate, &page, &continue_guard, kind, generation).await;
+                load_row(&service, &live, &gate, &page, &continue_guard, kind, generation).await;
             });
         })
     };
     {
         let (on_load, continue_guard) = (on_load.clone(), continue_guard.clone());
         use_effect_with((), move |()| {
-            HomeRowKind::ORDER.into_iter().for_each(|kind| on_load.emit(kind));
+            let fetched = HomeRowKind::ORDER.into_iter().filter(|kind| *kind != HomeRowKind::Recordings);
+            fetched.for_each(|kind| on_load.emit(kind));
             move || {
                 continue_guard.borrow_mut().begin();
             }
+        });
+    }
+    {
+        // Reads the running programmes again when the first of them ends. The cards stay meanwhile.
+        let due = page.row(HomeRowKind::OnNow).refresh_at;
+        let (live, page, tick) = (Rc::clone(&live_service), page.dispatcher(), on_now_tick.clone());
+        use_effect_with((due, covered, *on_now_tick), move |(due, covered, _)| {
+            let wait = due.filter(|_| !*covered).map(|due| {
+                let left = u32::try_from(due - chrono::Utc::now().timestamp()).unwrap_or_default();
+                if left == 0 && document_hidden() {
+                    ON_NOW_HIDDEN_SECS
+                } else {
+                    left.min(ON_NOW_LONGEST_WAIT_SECS)
+                }
+            });
+            let timer = wait
+                .filter(|secs| *secs > 0)
+                .map(|secs| Timeout::new(secs * 1000, move || tick.set(tick.wrapping_add(1))));
+            if wait == Some(0) {
+                spawn_local(async move {
+                    let row = fetch_on_now(&live)
+                        .await
+                        .unwrap_or_else(|_| ShelfRow::empty(HomeRowKind::OnNow, RowStatus::Failed));
+                    page.dispatch(RowUpdate(HomeRowKind::OnNow, row));
+                });
+            }
+            move || drop(timer)
         });
     }
     let retry_search = {

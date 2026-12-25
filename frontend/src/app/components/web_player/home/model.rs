@@ -1,13 +1,18 @@
 use super::super::{
     progress::{progress_percent_clamped, PlayProgressTarget},
+    recordings::model::{
+        channel_label, headline, partition_recordings, recording_play_request, recording_progress_percent,
+        RecordingFilter, RecordingProgressState,
+    },
     titles::{PlayRequest, RequestGuard},
 };
 use crate::{error::Error, services::TitleKind};
 use shared::model::{
     CatalogTitleDto, ContinueWatchingItemDto, MeSearchDto, PlayerFavouriteItemDto, PlayerFavouriteKind,
-    SearchChannelDto, WatchProgressKind,
+    RecordingTaskDto, SearchChannelDto, UserLiveGuideChannelDto, UserLiveGuideProgrammeDto, WatchProgressDto,
+    WatchProgressKind,
 };
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 use yew::Reducible;
 
 /// Shortest trimmed query the unified search accepts.
@@ -18,24 +23,47 @@ pub const SEARCH_MIN_CHARS: usize = 2;
 pub enum HomeRowKind {
     ContinueWatching,
     Favourites,
+    OnNow,
     NewestMovies,
     NewestSeries,
+    Recordings,
 }
 
 impl HomeRowKind {
-    pub const ORDER: [Self; 4] = [Self::ContinueWatching, Self::Favourites, Self::NewestMovies, Self::NewestSeries];
+    pub const ORDER: [Self; 6] = [
+        Self::ContinueWatching,
+        Self::Favourites,
+        Self::OnNow,
+        Self::NewestMovies,
+        Self::NewestSeries,
+        Self::Recordings,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ContinueWatching => 0,
+            Self::Favourites => 1,
+            Self::OnNow => 2,
+            Self::NewestMovies => 3,
+            Self::NewestSeries => 4,
+            Self::Recordings => 5,
+        }
+    }
 
     pub const fn title_key(self) -> &'static str {
         match self {
             Self::ContinueWatching => "LABEL.WEB_PLAYER_HOME_CONTINUE",
             Self::Favourites => "LABEL.WEB_PLAYER_HOME_FAVOURITES",
+            Self::OnNow => "LABEL.WEB_PLAYER_HOME_ON_NOW",
             Self::NewestMovies => "LABEL.WEB_PLAYER_HOME_NEWEST_MOVIES",
             Self::NewestSeries => "LABEL.WEB_PLAYER_HOME_NEWEST_SERIES",
+            Self::Recordings => "LABEL.WEB_PLAYER_RECORDINGS",
         }
     }
 }
 
-/// Loading state of one row. `Hidden` is only for continue watching without the progress right.
+/// Loading state of one row. `Hidden` is for rows the user may not see:
+/// continue watching without the progress right, recordings without the feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStatus {
     Loading,
@@ -44,63 +72,40 @@ pub enum RowStatus {
     Hidden,
 }
 
-/// One shelf: its heading, its status and the cards it holds.
+/// One shelf: its heading, its status, the cards it holds and when it is read again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShelfRow {
     pub title_key: &'static str,
     pub status: RowStatus,
     pub items: Rc<Vec<Rc<HomeCardEntry>>>,
+    /// Next automatic read in unix seconds, only for the on-now row.
+    pub refresh_at: Option<i64>,
 }
 
 impl ShelfRow {
     pub fn loaded(title_key: &'static str, items: Rc<Vec<Rc<HomeCardEntry>>>) -> Self {
-        Self { title_key, status: RowStatus::Loaded(items.len()), items }
+        Self { title_key, status: RowStatus::Loaded(items.len()), items, refresh_at: None }
     }
 
     pub fn empty(kind: HomeRowKind, status: RowStatus) -> Self {
-        Self { title_key: kind.title_key(), status, items: Rc::default() }
+        Self { title_key: kind.title_key(), status, items: Rc::default(), refresh_at: None }
     }
 }
 
-/// The four home shelves, each loaded on its own.
+/// The home shelves by kind, each loaded on its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HomePageState {
-    pub continue_watching: ShelfRow,
-    pub favourites: ShelfRow,
-    pub newest_movies: ShelfRow,
-    pub newest_series: ShelfRow,
+    rows: [ShelfRow; 6],
 }
 
 impl Default for HomePageState {
-    fn default() -> Self {
-        let loading = |kind| ShelfRow::empty(kind, RowStatus::Loading);
-        Self {
-            continue_watching: loading(HomeRowKind::ContinueWatching),
-            favourites: loading(HomeRowKind::Favourites),
-            newest_movies: loading(HomeRowKind::NewestMovies),
-            newest_series: loading(HomeRowKind::NewestSeries),
-        }
-    }
+    fn default() -> Self { Self { rows: HomeRowKind::ORDER.map(|kind| ShelfRow::empty(kind, RowStatus::Loading)) } }
 }
 
 impl HomePageState {
-    pub fn row(&self, kind: HomeRowKind) -> &ShelfRow {
-        match kind {
-            HomeRowKind::ContinueWatching => &self.continue_watching,
-            HomeRowKind::Favourites => &self.favourites,
-            HomeRowKind::NewestMovies => &self.newest_movies,
-            HomeRowKind::NewestSeries => &self.newest_series,
-        }
-    }
+    pub fn row(&self, kind: HomeRowKind) -> &ShelfRow { &self.rows[kind.index()] }
 
-    pub fn row_mut(&mut self, kind: HomeRowKind) -> &mut ShelfRow {
-        match kind {
-            HomeRowKind::ContinueWatching => &mut self.continue_watching,
-            HomeRowKind::Favourites => &mut self.favourites,
-            HomeRowKind::NewestMovies => &mut self.newest_movies,
-            HomeRowKind::NewestSeries => &mut self.newest_series,
-        }
-    }
+    pub fn row_mut(&mut self, kind: HomeRowKind) -> &mut ShelfRow { &mut self.rows[kind.index()] }
 
     /// Rows worth a place on the page, in page order. Empty and hidden rows stay out.
     pub fn visible_rows(&self) -> Vec<HomeRowKind> {
@@ -184,6 +189,7 @@ pub fn progress_percent(position_secs: u32, duration_secs: Option<u32>) -> Optio
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeCardData {
     pub title: String,
+    pub subtitle: Option<String>,
     pub image_url: Option<String>,
     pub landscape: bool,
     pub channel: bool,
@@ -201,6 +207,7 @@ impl HomeCardData {
     pub fn from_catalog_title(item: &CatalogTitleDto) -> Self {
         Self {
             title: item.title.clone(),
+            subtitle: None,
             image_url: image_from_option(item.poster.as_deref()),
             landscape: false,
             channel: false,
@@ -211,6 +218,7 @@ impl HomeCardData {
     pub fn from_favourite(item: &PlayerFavouriteItemDto) -> Self {
         Self {
             title: item.name.clone(),
+            subtitle: None,
             image_url: image_from(&item.logo),
             landscape: item.kind == PlayerFavouriteKind::Live,
             channel: item.kind == PlayerFavouriteKind::Live,
@@ -221,6 +229,7 @@ impl HomeCardData {
     pub fn from_continue(item: &ContinueWatchingItemDto) -> Self {
         Self {
             title: item.name.clone(),
+            subtitle: None,
             image_url: image_from(&item.logo),
             landscape: true,
             channel: false,
@@ -231,12 +240,57 @@ impl HomeCardData {
     pub fn from_search_channel(item: &SearchChannelDto) -> Self {
         Self {
             title: item.name.clone(),
+            subtitle: None,
             image_url: image_from_option(item.logo.as_deref()),
             landscape: true,
             channel: true,
             progress_percent: None,
         }
     }
+
+    pub fn from_on_now(channel: &UserLiveGuideChannelDto, programme: &UserLiveGuideProgrammeDto, now: i64) -> Self {
+        Self {
+            title: programme.title.trim().to_string(),
+            subtitle: image_from(&channel.name),
+            image_url: image_from(&channel.logo),
+            landscape: true,
+            channel: true,
+            progress_percent: programme_progress_percent(now, programme.start_ts, programme.stop_ts),
+        }
+    }
+
+    pub fn from_recording(task: &RecordingTaskDto, dto: Option<&WatchProgressDto>) -> Self {
+        Self {
+            title: headline(task),
+            subtitle: channel_label(task),
+            image_url: None,
+            landscape: true,
+            channel: false,
+            progress_percent: dto.and_then(recording_progress_percent),
+        }
+    }
+}
+
+/// The programme running at `now`: started, not yet ended. A programme that
+/// ends exactly at `now` is over, one that begins exactly at `now` has begun.
+pub fn running_programme<'a>(
+    programmes: &'a [UserLiveGuideProgrammeDto],
+    now: i64,
+) -> Option<&'a UserLiveGuideProgrammeDto> {
+    programmes.iter().find(|programme| programme.start_ts <= now && now < programme.stop_ts)
+}
+
+/// Share of a programme that has passed at `now`, in percent clamped to `100`.
+/// `None` for a window that does not run forward.
+pub fn programme_progress_percent(now: i64, start: i64, stop: i64) -> Option<u32> {
+    let span = stop.checked_sub(start).filter(|span| *span > 0)?;
+    u32::try_from((now.clamp(start, stop) - start).saturating_mul(100) / span).ok()
+}
+
+/// Earliest programme end among `stops`, but never sooner than one minute from
+/// `now`, so the row is read at most once per minute. `None` without an end.
+pub fn next_on_now_refresh(now: i64, stops: impl IntoIterator<Item = i64>) -> Option<i64> {
+    stops.into_iter().min().map(|earliest| earliest.max(now.saturating_add(60)))
 }
 
 /// One home card: what it shows and what activating it does.
@@ -264,6 +318,65 @@ pub fn catalog_entry(kind: TitleKind, item: &CatalogTitleDto) -> HomeCardEntry {
 
 pub fn search_channel_entry(item: &SearchChannelDto) -> HomeCardEntry {
     HomeCardEntry::new(HomeCardData::from_search_channel(item), action_for_search_channel(item))
+}
+
+/// One on-now card, or `None` when no programme runs on the channel at `now`
+/// or the running programme has no title to show.
+pub fn on_now_entry(channel: &UserLiveGuideChannelDto, now: i64) -> Option<HomeCardEntry> {
+    let programme = running_programme(&channel.programmes, now)?;
+    if programme.title.trim().is_empty() {
+        return None;
+    }
+    let action = HomeAction::Play(PlayRequest::new(channel.virtual_id, channel.name.clone(), None));
+    Some(HomeCardEntry::new(HomeCardData::from_on_now(channel, programme, now), action))
+}
+
+/// The on-now cards of a guide page, in page order, with the end of the first
+/// programme to finish.
+pub fn on_now_entries(channels: &[UserLiveGuideChannelDto], now: i64) -> (Rc<Vec<Rc<HomeCardEntry>>>, Option<i64>) {
+    let mut entries = Vec::new();
+    let mut stops = Vec::new();
+    for channel in channels {
+        if let Some(entry) = on_now_entry(channel, now) {
+            if let Some(programme) = running_programme(&channel.programmes, now) {
+                stops.push(programme.stop_ts);
+            }
+            entries.push(Rc::new(entry));
+        }
+    }
+    (Rc::new(entries), next_on_now_refresh(now, stops))
+}
+
+/// One recording card: the same play request the recordings page sends.
+pub fn recording_entry(
+    task: &RecordingTaskDto,
+    dto: Option<&WatchProgressDto>,
+    state: RecordingProgressState,
+) -> HomeCardEntry {
+    let action = HomeAction::Play(recording_play_request(task, dto, state, false));
+    HomeCardEntry::new(HomeCardData::from_recording(task, dto), action)
+}
+
+/// The newest finished recordings, at most `limit`, each with the watch
+/// position the recordings page would resume from.
+pub fn newest_recording_entries(
+    tasks: &[Rc<RecordingTaskDto>],
+    progress: &HashMap<u32, Rc<WatchProgressDto>>,
+    state: RecordingProgressState,
+    limit: usize,
+) -> Rc<Vec<Rc<HomeCardEntry>>> {
+    let sections = partition_recordings(tasks, RecordingFilter::All, "");
+    Rc::new(
+        sections
+            .finished
+            .iter()
+            .take(limit)
+            .map(|task| {
+                let dto = task.vod_id.and_then(|id| progress.get(&id)).map(Rc::as_ref);
+                Rc::new(recording_entry(task, dto, state))
+            })
+            .collect(),
+    )
 }
 
 /// Trimmed query worth a unified search, or `None` below the minimum length.
@@ -383,15 +496,19 @@ impl HomeSearchState {
 mod tests {
     use super::{
         action_for_catalog, action_for_continue, action_for_favourite, action_for_search_channel, active_search_query,
-        continue_entry, favourite_entry, is_forbidden_error, progress_percent, search_has_results, search_result_cards,
-        search_sections, HomeAction, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate, ShelfRow,
+        continue_entry, favourite_entry, is_forbidden_error, newest_recording_entries, next_on_now_refresh,
+        on_now_entries, on_now_entry, programme_progress_percent, progress_percent, running_programme,
+        search_has_results, search_result_cards, search_sections, HomeAction, HomePageState, HomeRowKind,
+        HomeSearchState, RowStatus, RowUpdate, ShelfRow,
     };
     use crate::{error::Error, services::TitleKind};
     use shared::model::{
         CatalogTitleDto, ContinueWatchingItemDto, MeSearchDto, PlayerFavouriteItemDto, PlayerFavouriteKind,
-        SearchChannelDto, WatchProgressKind,
+        RecordingAllowedActions, RecordingKind, RecordingTaskDto, RecordingVisibility, SearchChannelDto,
+        TaskPriorityDto, TransferStatusDto, UserLiveGuideChannelDto, UserLiveGuideProgrammeDto, WatchProgressDto,
+        WatchProgressKind,
     };
-    use std::rc::Rc;
+    use std::{collections::HashMap, rc::Rc};
     use yew::Reducible;
 
     #[test]
@@ -452,7 +569,7 @@ mod tests {
         }
     }
 
-    fn state_with(statuses: [RowStatus; 4]) -> HomePageState {
+    fn state_with(statuses: [RowStatus; 6]) -> HomePageState {
         let mut state = HomePageState::default();
         for (kind, status) in HomeRowKind::ORDER.into_iter().zip(statuses) {
             state.row_mut(kind).status = status;
@@ -462,27 +579,66 @@ mod tests {
 
     #[test]
     fn visible_rows_keep_page_order_and_leave_out_empty_and_hidden() {
-        let state = state_with([RowStatus::Loaded(3), RowStatus::Loaded(0), RowStatus::Hidden, RowStatus::Loaded(1)]);
-        assert_eq!(state.visible_rows(), vec![HomeRowKind::ContinueWatching, HomeRowKind::NewestSeries]);
+        assert_eq!(
+            HomeRowKind::ORDER,
+            [
+                HomeRowKind::ContinueWatching,
+                HomeRowKind::Favourites,
+                HomeRowKind::OnNow,
+                HomeRowKind::NewestMovies,
+                HomeRowKind::NewestSeries,
+                HomeRowKind::Recordings,
+            ]
+        );
+        assert_eq!(HomeRowKind::OnNow.title_key(), "LABEL.WEB_PLAYER_HOME_ON_NOW");
+        assert_eq!(HomeRowKind::Recordings.title_key(), "LABEL.WEB_PLAYER_RECORDINGS");
 
-        let state = state_with([RowStatus::Loading, RowStatus::Failed, RowStatus::Loaded(2), RowStatus::Hidden]);
+        let state = state_with([
+            RowStatus::Loaded(3),
+            RowStatus::Loaded(0),
+            RowStatus::Loaded(2),
+            RowStatus::Hidden,
+            RowStatus::Loaded(1),
+            RowStatus::Hidden,
+        ]);
         assert_eq!(
             state.visible_rows(),
-            vec![HomeRowKind::ContinueWatching, HomeRowKind::Favourites, HomeRowKind::NewestMovies]
+            vec![HomeRowKind::ContinueWatching, HomeRowKind::OnNow, HomeRowKind::NewestSeries]
         );
 
-        let state = state_with([RowStatus::Hidden, RowStatus::Loaded(0), RowStatus::Loaded(0), RowStatus::Loaded(0)]);
+        let state = state_with([
+            RowStatus::Loading,
+            RowStatus::Failed,
+            RowStatus::Loaded(1),
+            RowStatus::Loaded(2),
+            RowStatus::Hidden,
+            RowStatus::Loaded(0),
+        ]);
+        assert_eq!(
+            state.visible_rows(),
+            vec![HomeRowKind::ContinueWatching, HomeRowKind::Favourites, HomeRowKind::OnNow, HomeRowKind::NewestMovies,]
+        );
+
+        let state = state_with([
+            RowStatus::Hidden,
+            RowStatus::Loaded(0),
+            RowStatus::Loaded(0),
+            RowStatus::Loaded(0),
+            RowStatus::Loaded(0),
+            RowStatus::Hidden,
+        ]);
         assert_eq!(state.visible_rows(), Vec::<HomeRowKind>::new());
     }
 
     #[test]
     fn empty_state_needs_every_row_settled_empty_or_hidden() {
         let empty = RowStatus::Loaded(0);
-        assert!(state_with([RowStatus::Hidden, empty, empty, empty]).shows_empty_state());
-        assert!(state_with([empty, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([RowStatus::Loading, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([RowStatus::Failed, empty, empty, empty]).shows_empty_state());
-        assert!(!state_with([RowStatus::Loaded(1), empty, empty, empty]).shows_empty_state());
+        assert!(state_with([RowStatus::Hidden, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(state_with([empty, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([RowStatus::Loading, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([RowStatus::Failed, empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([RowStatus::Loaded(1), empty, empty, empty, empty, empty]).shows_empty_state());
+        assert!(!state_with([empty, empty, empty, empty, empty, RowStatus::Loading]).shows_empty_state());
         assert!(!HomePageState::default().shows_empty_state());
     }
 
@@ -663,5 +819,199 @@ mod tests {
         let entry = super::catalog_entry(TitleKind::Movies, &no_poster);
         assert_eq!(entry.data.image_url, None);
         assert!(!entry.data.landscape);
+    }
+
+    fn programme(title: &str, start_ts: i64, stop_ts: i64) -> UserLiveGuideProgrammeDto {
+        UserLiveGuideProgrammeDto {
+            start: String::new(),
+            start_ts,
+            stop: String::new(),
+            stop_ts,
+            title: title.to_string(),
+        }
+    }
+
+    fn guide_channel(virtual_id: u32, programmes: Vec<UserLiveGuideProgrammeDto>) -> UserLiveGuideChannelDto {
+        UserLiveGuideChannelDto {
+            virtual_id,
+            name: format!("Channel {virtual_id}"),
+            channel_no: virtual_id,
+            logo: format!("https://img.example/ch-{virtual_id}.png"),
+            group: "News".to_string(),
+            epg_channel_id: None,
+            has_catchup: false,
+            catchup_days: None,
+            programmes,
+        }
+    }
+
+    #[test]
+    fn running_programme_covers_start_end_gap_and_empty_guide() {
+        let programmes =
+            vec![programme("Earlier", 100, 200), programme("Gap show", 300, 400), programme("Later", 500, 600)];
+        assert_eq!(running_programme(&programmes, 99).map(|p| p.title.as_str()), None, "before the first");
+        assert_eq!(running_programme(&programmes, 100).map(|p| p.title.as_str()), Some("Earlier"), "at the start");
+        assert_eq!(running_programme(&programmes, 199).map(|p| p.title.as_str()), Some("Earlier"));
+        assert_eq!(running_programme(&programmes, 200).map(|p| p.title.as_str()), None, "at the end it is over");
+        assert_eq!(running_programme(&programmes, 250).map(|p| p.title.as_str()), None, "in the gap");
+        assert_eq!(running_programme(&programmes, 300).map(|p| p.title.as_str()), Some("Gap show"));
+        assert_eq!(running_programme(&programmes, 600).map(|p| p.title.as_str()), None, "after the last");
+        assert_eq!(running_programme(&[], 300), None, "no programme at all");
+        let backwards = vec![programme("Broken", 400, 100)];
+        assert_eq!(running_programme(&backwards, 250), None, "a window that runs backwards never runs");
+    }
+
+    #[test]
+    fn programme_progress_share_clamps_at_both_borders() {
+        assert_eq!(programme_progress_percent(0, 100, 200), Some(0), "before the start");
+        assert_eq!(programme_progress_percent(100, 100, 200), Some(0), "at the start");
+        assert_eq!(programme_progress_percent(150, 100, 200), Some(50));
+        assert_eq!(programme_progress_percent(199, 100, 200), Some(99));
+        assert_eq!(programme_progress_percent(200, 100, 200), Some(100), "at the end");
+        assert_eq!(programme_progress_percent(300, 100, 200), Some(100), "after the end");
+        assert_eq!(programme_progress_percent(150, 100, 100), None, "a window without length");
+        assert_eq!(programme_progress_percent(150, 200, 100), None, "a backwards window");
+    }
+
+    #[test]
+    fn next_on_now_refresh_waits_for_the_first_end_but_one_minute() {
+        assert_eq!(next_on_now_refresh(1000, []), None);
+        assert_eq!(next_on_now_refresh(1000, [1010]), Some(1060), "not inside the same minute");
+        assert_eq!(next_on_now_refresh(1000, [1060]), Some(1060));
+        assert_eq!(next_on_now_refresh(1000, [1300]), Some(1300), "at the programme end");
+        assert_eq!(next_on_now_refresh(1000, [1300, 1200, 1500]), Some(1200), "the first end wins");
+        assert_eq!(next_on_now_refresh(1000, [900]), Some(1060), "an end already past waits a minute");
+    }
+
+    #[test]
+    fn on_now_cards_show_programme_and_channel_and_play_the_channel() {
+        use crate::app::components::web_player::PlayRequest;
+
+        let running = guide_channel(41, vec![programme(" News ", 100, 200), programme("Later", 200, 300)]);
+        let entry = on_now_entry(&running, 150).expect("a programme runs");
+        assert_eq!(entry.data.title, "News");
+        assert_eq!(entry.data.subtitle.as_deref(), Some("Channel 41"));
+        assert_eq!(entry.data.image_url.as_deref(), Some("https://img.example/ch-41.png"));
+        assert!(entry.data.landscape);
+        assert!(entry.data.channel);
+        assert_eq!(entry.data.progress_percent, Some(50));
+        assert_eq!(entry.action, HomeAction::Play(PlayRequest::new(41, "Channel 41".to_string(), None)));
+
+        let idle = guide_channel(42, vec![programme("Later", 500, 600)]);
+        assert_eq!(on_now_entry(&idle, 150), None, "no running programme, no card");
+
+        let untitled = guide_channel(43, vec![programme("  ", 100, 200)]);
+        assert_eq!(on_now_entry(&untitled, 150), None, "a running programme without a title shows nothing");
+
+        let (entries, refresh_at) = on_now_entries(&[running, idle], 150);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data.title, "News");
+        assert_eq!(refresh_at, Some(210), "first end at 200, one minute after 150 wins");
+
+        let (entries, refresh_at) = on_now_entries(&[guide_channel(44, vec![programme("Show", 500, 600)])], 150);
+        assert!(entries.is_empty());
+        assert_eq!(refresh_at, None);
+    }
+
+    fn recording(id: &str, status: TransferStatusDto, completed_at: Option<i64>) -> RecordingTaskDto {
+        RecordingTaskDto {
+            id: id.to_string(),
+            title: format!("Task {id}"),
+            kind: RecordingKind::Vod,
+            priority: TaskPriorityDto::Normal,
+            status,
+            retry_attempts: 0,
+            transferred_bytes: 10,
+            total_bytes: None,
+            next_retry_at: None,
+            error: None,
+            restart_from_beginning_required: false,
+            owner_id: None,
+            visibility: RecordingVisibility::Private,
+            channel_id: None,
+            channel_name: Some("HBO".to_string()),
+            program_title: Some(format!("Show {id}")),
+            program_start: None,
+            program_end: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            pre_roll_secs: 0,
+            post_roll_secs: 0,
+            completed_at,
+            filename: None,
+            vod_id: Some(7),
+            epg: None,
+            rule_id: None,
+            occurrence_key: None,
+            allowed_actions: RecordingAllowedActions::default(),
+        }
+    }
+
+    fn recording_progress(position_secs: u32) -> WatchProgressDto {
+        WatchProgressDto {
+            kind: WatchProgressKind::Recording,
+            item_id: 7,
+            position_secs,
+            duration_secs: Some(1200),
+            watched: false,
+            series_id: None,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn newest_recordings_take_finished_first_and_resume_like_the_recordings_page() {
+        use crate::app::components::web_player::{
+            recordings::model::RecordingProgressState, PlayProgressTarget, PlayRequest,
+        };
+
+        let running = recording("running", TransferStatusDto::Running, Some(9000));
+        let failed = recording("failed", TransferStatusDto::Failed, Some(8000));
+        let oldest = recording("oldest", TransferStatusDto::Completed, Some(100));
+        let newest = recording("newest", TransferStatusDto::Completed, Some(300));
+        let middle = recording("middle", TransferStatusDto::Completed, Some(200));
+        let tasks: Vec<Rc<RecordingTaskDto>> =
+            vec![running, failed, oldest, newest, middle].into_iter().map(Rc::new).collect();
+
+        let mut progress = HashMap::new();
+        progress.insert(7, Rc::new(recording_progress(600)));
+        let entries = newest_recording_entries(&tasks, &progress, RecordingProgressState::Complete, 2);
+        let titles: Vec<&str> = entries.iter().map(|entry| entry.data.title.as_str()).collect();
+        assert_eq!(titles, ["Show newest", "Show middle"], "newest finished first, capped at the limit");
+        assert_eq!(entries[0].data.subtitle.as_deref(), Some("HBO"));
+        assert_eq!(entries[0].data.progress_percent, Some(50));
+        assert!(entries[0].data.landscape);
+        assert!(!entries[0].data.channel);
+        assert_eq!(entries[0].data.image_url, None);
+        assert_eq!(
+            entries[0].action,
+            HomeAction::Play(PlayRequest::recording(
+                "newest".to_string(),
+                "Show newest".to_string(),
+                Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Recording,
+                    item_id: 7,
+                    series_id: None,
+                    start_secs: Some(600),
+                }),
+            ))
+        );
+
+        let unloaded = newest_recording_entries(&tasks, &HashMap::new(), RecordingProgressState::Loading, 20);
+        assert_eq!(unloaded.len(), 3, "running and failed recordings stay out");
+        assert_eq!(unloaded[0].data.progress_percent, None);
+        assert_eq!(
+            unloaded[0].action,
+            HomeAction::Play(PlayRequest::recording(
+                "newest".to_string(),
+                "Show newest".to_string(),
+                Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Recording,
+                    item_id: 7,
+                    series_id: None,
+                    start_secs: None,
+                }),
+            ))
+        );
     }
 }

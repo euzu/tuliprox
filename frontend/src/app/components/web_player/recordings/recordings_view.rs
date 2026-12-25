@@ -311,28 +311,37 @@ fn filter_options(translate: &YewI18n, active: RecordingFilter) -> Rc<Vec<DropDo
     ])
 }
 
-struct RecordingsFeed {
-    tasks: Option<Rc<Vec<Rc<RecordingTaskDto>>>>,
-    version: u64,
-    failed: bool,
-    on_retry: Callback<()>,
+pub(crate) struct RecordingsFeed {
+    pub(crate) tasks: Option<Rc<Vec<Rc<RecordingTaskDto>>>>,
+    pub(crate) version: u64,
+    pub(crate) failed: bool,
+    /// The server refused the recordings: the feature is off or the user
+    /// may not read recordings. Callers hide the list instead of failing it.
+    pub(crate) unavailable: bool,
+    pub(crate) on_retry: Callback<()>,
 }
 
 /// The snapshot feed: subscribes once, asks for a fresh snapshot on mount,
 /// on reconnect and whenever the refresh tick moves, and drops answers
 /// older than the newest revision seen.
 #[hook]
-fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64, covered: bool) -> RecordingsFeed {
+pub(crate) fn use_recordings_feed(
+    services: &Rc<crate::hooks::Services>,
+    refresh_tick: u64,
+    covered: bool,
+) -> RecordingsFeed {
     let tasks = use_state(|| None::<Rc<Vec<Rc<RecordingTaskDto>>>>);
     // Newest list, for the subscription that lives longer than the render it was made in.
     let latest = use_mut_ref(|| (0u64, Rc::new(Vec::<Rc<RecordingTaskDto>>::new())));
     let failed = use_state(|| false);
+    let unavailable = use_state(|| false);
     let guard = use_mut_ref(SnapshotGuard::new);
 
     {
         let tasks = tasks.clone();
         let latest = Rc::clone(&latest);
         let failed = failed.clone();
+        let unavailable = unavailable.clone();
         let guard = guard.clone();
         let (websocket, auth) = (Rc::clone(&services.websocket), Rc::clone(&services.auth));
         let event = Rc::clone(&services.event);
@@ -349,19 +358,24 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
             let sub_id = event.subscribe(move |msg| match msg {
                 EventMessage::RecordingSnapshot { revision, available, tasks: incoming, .. } => {
                     if !available {
+                        unavailable.set(true);
                         failed.set(true);
                         return;
                     }
                     if !guard.borrow_mut().accept(revision) {
                         return;
                     }
+                    unavailable.set(false);
                     failed.set(false);
                     let mut latest = latest.borrow_mut();
                     latest.1 = Rc::new(merge_tasks(&latest.1, &incoming));
                     latest.0 = latest.0.wrapping_add(1);
                     tasks.set(Some(Rc::clone(&latest.1)));
                 }
-                EventMessage::RecordingUnavailable { .. } => failed.set(true),
+                EventMessage::RecordingUnavailable { .. } => {
+                    unavailable.set(true);
+                    failed.set(true);
+                }
                 EventMessage::WebSocketStatus(true) => {
                     // A restarted server counts its revisions anew.
                     reconnect_guard.borrow_mut().reset();
@@ -379,10 +393,12 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
         let websocket = Rc::clone(&services.websocket);
         let guard = guard.clone();
         let failed = failed.clone();
+        let unavailable = unavailable.clone();
         use_effect_with((refresh_tick, covered), move |(_, covered)| {
             if !*covered {
                 guard.borrow_mut().reset();
                 failed.set(false);
+                unavailable.set(false);
                 let _ = websocket.send_message(ProtocolMessage::RecordingSnapshotRequest);
             }
             || ()
@@ -393,27 +409,29 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
         let websocket = Rc::clone(&services.websocket);
         let guard = guard.clone();
         let failed = failed.clone();
+        let unavailable = unavailable.clone();
         use_callback((), move |(), ()| {
             guard.borrow_mut().reset();
             failed.set(false);
+            unavailable.set(false);
             let _ = websocket.send_message(ProtocolMessage::RecordingSnapshotRequest);
         })
     };
 
     let version = latest.borrow().0;
-    RecordingsFeed { tasks: (*tasks).clone(), version, failed: *failed, on_retry }
+    RecordingsFeed { tasks: (*tasks).clone(), version, failed: *failed, unavailable: *unavailable, on_retry }
 }
 
-struct RecordingProgress {
-    positions: Rc<HashMap<u32, Rc<WatchProgressDto>>>,
-    state: RecordingProgressState,
+pub(crate) struct RecordingProgress {
+    pub(crate) positions: Rc<HashMap<u32, Rc<WatchProgressDto>>>,
+    pub(crate) state: RecordingProgressState,
 }
 
 /// Loads every recording position in one request on mount, on a refresh tick
 /// and whenever a playing recording closes (`covered` back to false). The
 /// last save of the closed recording lands first; late answers are dropped.
 #[hook]
-fn use_recording_progress(
+pub(crate) fn use_recording_progress(
     covered: bool,
     refresh_tick: u64,
     service: Rc<WebProgressService>,
