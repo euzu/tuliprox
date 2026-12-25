@@ -36,6 +36,8 @@
 - **Watch MKV films in the Web UI.** Films and episodes the browser cannot open, or whose sound it cannot play, are put
   into HLS with ffmpeg while they play. The picture is never converted, so this needs little CPU. The bar below the
   picture jumps to any point of the film.
+- When the browser cannot play the source of a failover group, for example a 4K picture, the web player goes on with the
+  next source it can play. Users with `source_switch` can also choose the source of a channel from a menu in the player.
 - The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.

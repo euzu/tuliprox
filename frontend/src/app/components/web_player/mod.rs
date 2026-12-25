@@ -10,6 +10,7 @@ mod media;
 mod position_bar;
 mod progress;
 mod recordings;
+mod sources;
 mod stage;
 mod titles;
 mod titles_page;

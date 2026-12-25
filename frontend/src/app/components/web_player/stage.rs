@@ -6,12 +6,14 @@ use super::{
     },
     home::is_forbidden_error,
     media::{
-        self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoTracksPayload,
+        self, Attached, AttachedProgress, AttachedTracks, TitleFailure, VideoEventKind, VideoProgressPayload,
+        VideoTracksPayload,
     },
     position_bar::FilmBar,
     progress::{
         PartEnd, PlayProgressTarget, PlaybackSample, ProgressSaveState, SaveJob, SAVE_INTERVAL_MS, STUCK_SAVE_MS,
     },
+    sources::WebPlayerSources,
     tracks::{
         store_audio_preference, store_subtitle_off, store_subtitle_preference, StoredChoice, StoredTrackPreferences,
         WebPlayerTracks,
@@ -31,8 +33,8 @@ use gloo_timers::{
     future::TimeoutFuture,
 };
 use shared::model::{
-    WatchProgressDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
-    WebPlayerTitleDto,
+    UserFailoverMemberDto, WatchProgressDto, WebPlayerClientDto, WebPlayerModeDto, WebPlayerPartDto,
+    WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -43,6 +45,8 @@ use web_sys::{window, Element, FocusEvent, MouseEvent, PointerEvent};
 use yew::{platform::spawn_local, prelude::*};
 
 const REPORT_INTERVAL_MS: u32 = 1000;
+/// How many sources of a group the browser may fail at, the server takes no more.
+const MAX_FAILED_SOURCES: usize = 64;
 /// Waits between the tries to read a stored position.
 const LOAD_RETRY_MS: [u32; 3] = [500, 1_500, 4_000];
 /// Height of the strip at the lower edge of the picture where the browser controls live.
@@ -107,6 +111,10 @@ struct Wish {
     title: Option<WebPlayerTitleDto>,
     /// Second of a film to begin with.
     start_secs: Option<u32>,
+    /// Member of a failover group the viewer picked instead of the group itself.
+    picked: Option<u32>,
+    /// What the browser could not play of the group.
+    failed_sources: Vec<u32>,
     /// What stays on the page when nothing shall play.
     problem: Option<Problem>,
     /// Grows with every wish, also for the same title again.
@@ -118,6 +126,24 @@ struct Wish {
 impl Wish {
     /// Whether `session` is what plays now. Once the next title is asked for, the end of the one before says nothing.
     fn plays(&self, session: &str) -> bool { !self.starting && self.session.as_deref() == Some(session) }
+
+    /// Notes that the browser cannot play `source`. `false` when nothing is left to try.
+    fn give_up(&mut self, source: Option<u32>) -> bool {
+        let Some(source) = source.filter(|source| !self.failed_sources.contains(source)) else { return false };
+        self.failed_sources.push(source);
+        self.failed_sources.len() <= MAX_FAILED_SOURCES
+    }
+
+    fn request(&self) -> Option<WebPlayerStartDto> {
+        let title = self.picked.map(WebPlayerTitleDto::VirtualId).or_else(|| self.title.clone());
+        Some(WebPlayerStartDto {
+            title: self.title.as_ref().and(title)?,
+            client: WebPlayerClientDto::default(),
+            replaces: self.session.clone(),
+            start_secs: self.start_secs,
+            failed_sources: self.failed_sources.clone(),
+        })
+    }
 }
 
 fn nothing(problem: Option<Problem>) -> Shown { problem.map_or(Shown::Idle, Shown::Failed) }
@@ -393,7 +419,21 @@ impl Player {
     fn play(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, progress: Option<PlayProgressTarget>) {
         self.progress.start_title(title.as_ref().and(progress));
         self.part.set(None);
+        self.choose(None);
         self.change(title, progress.and_then(|progress| progress.start_secs), None);
+    }
+
+    /// The next start asks for this member of the group, and for every one the browser failed at before again.
+    fn choose(&self, picked: Option<u32>) {
+        let mut wish = self.wish.borrow_mut();
+        wish.picked = picked;
+        wish.failed_sources.clear();
+    }
+
+    /// Plays another member of the failover group on stage.
+    fn play_source(self: &Rc<Self>, title: WebPlayerTitleDto, member_vid: u32) {
+        self.choose(Some(member_vid));
+        self.change(Some(title), None, None);
     }
 
     /// Plays the title again after a problem, where it stopped.
@@ -459,12 +499,12 @@ impl Player {
 
     async fn run(&self) {
         loop {
-            let (title, start_secs, problem, number, previous) = {
+            let (request, problem, number, previous) = {
                 let wish = self.wish.borrow();
-                (wish.title.clone(), wish.start_secs, wish.problem, wish.number, wish.session.clone())
+                (wish.request(), wish.problem, wish.number, wish.session.clone())
             };
-            let shown = if let Some(title) = title {
-                self.start(title, start_secs, previous).await
+            let shown = if let Some(request) = request {
+                self.start(WebPlayerStartDto { client: media::client(), ..request }).await
             } else {
                 self.stop(previous).await;
                 nothing(problem)
@@ -482,8 +522,7 @@ impl Player {
         }
     }
 
-    async fn start(&self, title: WebPlayerTitleDto, start_secs: Option<u32>, previous: Option<String>) -> Shown {
-        let request = WebPlayerStartDto { title, client: media::client(), replaces: previous.clone(), start_secs };
+    async fn start(&self, request: WebPlayerStartDto) -> Shown {
         match self.service.start(&request).await {
             Ok(Some(session)) => {
                 self.wish.borrow_mut().session = Some(session.session_id.clone());
@@ -492,7 +531,7 @@ impl Player {
             Ok(None) => Shown::Failed(Problem::Server),
             Err(failure) => {
                 // The page shows no title now, so the one before gives its place back.
-                self.stop(previous).await;
+                self.stop(request.replaces).await;
                 Shown::Failed(failure.body.map_or(Problem::Server, |body| Problem::Refused(body.error)))
             }
         }
@@ -509,6 +548,22 @@ impl Player {
         let plays = self.wish.borrow().plays(session);
         if plays {
             self.change(None, None, Some(problem));
+        }
+    }
+
+    /// The browser cannot play `session`: the next member of its failover group gets a try.
+    fn undecodable(self: &Rc<Self>, session: &WebPlayerSessionDto) {
+        let title = {
+            let mut wish = self.wish.borrow_mut();
+            if !wish.plays(&session.session_id) {
+                return;
+            }
+            wish.title.clone().filter(|_| wish.give_up(session.source))
+        };
+        if title.is_some() {
+            self.change(title, None, None);
+        } else {
+            self.fail(&session.session_id, Problem::Playback);
         }
     }
 
@@ -790,6 +845,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let osd_shown = use_state_eq(|| None::<String>);
     // The session the programme line over the picture was shown for.
     let osd_guard = use_mut_ref(|| None::<String>);
+    let known_sources = use_mut_ref(|| None::<(WebPlayerTitleDto, Vec<UserFailoverMemberDto>)>);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
         // The runner lives in the memo above; the mirror always holds the newest setters.
@@ -1048,16 +1104,21 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let paused = paused.clone();
         use_effect_with(session.clone(), move |session| {
             let running = session.as_ref().zip(video.cast::<Element>()).map(|(session, video)| {
-                let failing = (Rc::clone(&player), session.session_id.clone());
+                let failing = (Rc::clone(&player), Rc::clone(session));
                 let title = Attached::title(
                     &video,
                     &session.url,
                     session.mode == WebPlayerModeDto::Hls,
                     player.service.library_path(),
-                    move |answer| {
-                        failing
-                            .0
-                            .fail(&failing.1, answer.map_or(Problem::Playback, |body| Problem::Refused(body.error)));
+                    move |failure| {
+                        let (player, session) = &failing;
+                        match failure {
+                            TitleFailure::Undecodable => player.undecodable(session),
+                            TitleFailure::Ended(answer) => player.fail(
+                                &session.session_id,
+                                answer.map_or(Problem::Playback, |body| Problem::Refused(body.error)),
+                            ),
+                        }
                     },
                 );
                 let (heartbeat_player, id) = (Rc::clone(&player), session.session_id.clone());
@@ -1408,6 +1469,18 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     } else {
         Html::default()
     };
+    // The members stay on offer while another one starts and after a problem.
+    let sources = {
+        let mut known = known_sources.borrow_mut();
+        if let Some(session) = &session {
+            *known = Some((props.item.clone(), session.sources.clone()));
+        }
+        known.as_ref().filter(|(title, _)| *title == props.item).map(|(_, sources)| sources.clone()).unwrap_or_default()
+    };
+    let on_source = {
+        let (player, item) = (Rc::clone(&player), props.item.clone());
+        Callback::from(move |member_vid: u32| player.play_source(item.clone(), member_vid))
+    };
     let on_channels = {
         let channels_open = channels_open.clone();
         Callback::from(move |_: String| channels_open.set(!*channels_open))
@@ -1506,6 +1579,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                         Html::default()
                     }
                 }
+                <WebPlayerSources {sources} {on_source} />
                 { toolbar }
                 </div>
             </div>
@@ -1525,6 +1599,22 @@ mod tests {
         assert!(!wish.plays("b"));
         wish.starting = true;
         assert!(!wish.plays("a"));
+    }
+
+    #[test]
+    fn a_group_goes_on_with_what_the_browser_has_not_failed_at() {
+        let mut wish = Wish { title: Some(WebPlayerTitleDto::VirtualId(7)), ..Wish::default() };
+        assert!(!wish.give_up(None), "a plain channel has no other source");
+        assert!(wish.give_up(Some(7)));
+        assert!(wish.give_up(Some(8)));
+        assert!(!wish.give_up(Some(8)), "a source that failed twice ends the search");
+        let request = wish.request().expect("request");
+        assert_eq!((request.title, request.failed_sources), (WebPlayerTitleDto::VirtualId(7), vec![7, 8]));
+
+        wish.picked = Some(9);
+        assert_eq!(wish.request().map(|request| request.title), Some(WebPlayerTitleDto::VirtualId(9)));
+        wish.title = None;
+        assert_eq!(wish.request(), None);
     }
 
     #[test]

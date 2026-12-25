@@ -47,10 +47,13 @@ export function capabilities() {
 // The first playlist of a channel can take as long as the server waits for the source.
 const MANIFEST_WAIT = 30000;
 
+const UNDECODABLE = 'undecodable';
+
 // Every title gets a new video element, which would start at full volume.
 let sound;
 
-// onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one.
+// onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one,
+// or with UNDECODABLE when the browser cannot show the picture or play the sound.
 export function attach(video, url, isHls, librarySrc, onFailure) {
   let hls;
   let closed = false;
@@ -63,7 +66,7 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
   let skip = 0;
   let goOnAt;
   const onError = () => {
-    if (!hls) { fail(); return; }
+    if (!hls) { fail([3, 4].includes(video.error?.code) ? UNDECODABLE : undefined); return; }
     const at = video.currentTime;
     skip = Math.abs(at - brokenAt) < 10 ? skip + 3 : 0;
     brokenAt = at;
@@ -122,7 +125,9 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
         if (!data.fatal) return;
         const now = Date.now();
         recoveries = [...recoveries.filter(at => now - at < 30000), now];
-        if (recoveries.length <= 3 && data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        const undecodable = data.type === Hls.ErrorTypes.MEDIA_ERROR;
+        if (recoveries.length <= 3 && undecodable) hls.recoverMediaError();
+        else if (undecodable) fail(UNDECODABLE);
         else fail(answerText(data.networkDetails));
       });
       hls.loadSource(url);
