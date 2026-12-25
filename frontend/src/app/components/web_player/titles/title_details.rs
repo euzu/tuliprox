@@ -2,8 +2,8 @@ use super::{
     super::{
         home::is_forbidden_error,
         progress::{
-            episode_progress_percent, format_playback_time, resume_position_secs, PlayProgressTarget,
-            PROGRESS_LIST_LIMIT,
+            episode_progress_percent, format_playback_time, progress_list_complete, resume_position_secs,
+            PlayProgressTarget, PROGRESS_LIST_LIMIT,
         },
         WebProgressGate,
     },
@@ -618,8 +618,10 @@ fn use_title_detail_loader(
     (state, standalone_backdrop)
 }
 
-/// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
-const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
+/// Whether an episode position list covers every episode: all saves ended before it was read and it was not capped.
+const fn episode_list_complete(saves_finished: bool, received: usize) -> bool {
+    saves_finished && progress_list_complete(received)
+}
 
 /// Notes a user without the right to save positions; every other error leaves them unknown.
 fn forbidden(gate: &WebProgressGate, err: &Error) -> bool {
@@ -663,7 +665,10 @@ fn use_title_progress_loader(
             let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
             let (movie_h, episodes_h, loaded_h) = (movie_h.clone(), episodes_h.clone(), loaded_h.clone());
             spawn_local(async move {
-                gate.saves_done().await;
+                let saves_finished = gate.saves_done().await;
+                if !guard.borrow().is_current(gen) {
+                    return;
+                }
                 // Only a full answer proves that nothing is stored. Without one the player asks again at the start.
                 let complete = match kind {
                     TitleKind::Movies => {
@@ -686,7 +691,7 @@ fn use_title_progress_loader(
                         }
                         match res {
                             Ok(items) => {
-                                let complete = progress_list_complete(items.len());
+                                let complete = episode_list_complete(saves_finished, items.len());
                                 let map = items
                                     .into_iter()
                                     .filter(|item| item.series_id.is_none_or(|sid| sid == virtual_id))
@@ -801,10 +806,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_page_of_positions_does_not_prove_a_missing_one() {
-        assert!(progress_list_complete(0));
-        assert!(progress_list_complete(PROGRESS_LIST_LIMIT - 1));
-        assert!(!progress_list_complete(PROGRESS_LIST_LIMIT));
+    fn a_full_page_or_open_save_does_not_prove_a_missing_episode() {
+        assert!(episode_list_complete(true, 0));
+        assert!(episode_list_complete(true, PROGRESS_LIST_LIMIT - 1));
+        assert!(!episode_list_complete(true, PROGRESS_LIST_LIMIT));
+        assert!(!episode_list_complete(false, 0));
+        assert!(!episode_list_complete(false, PROGRESS_LIST_LIMIT - 1));
     }
 
     #[test]
