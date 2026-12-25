@@ -111,7 +111,7 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
           default: { ...policy, maxTimeToFirstByteMs: MANIFEST_WAIT, maxLoadTimeMs: MANIFEST_WAIT },
         },
       });
-      hls.on(Hls.Events.MANIFEST_PARSED, play);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => { if (wanted) play(); });
       // After an error the library attaches the video again, but leaves it paused.
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         if (goOnAt !== undefined) hls.startLoad(goOnAt);

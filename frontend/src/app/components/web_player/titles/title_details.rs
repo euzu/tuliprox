@@ -599,8 +599,9 @@ fn use_title_detail_loader(
                     return;
                 }
                 let (details, series) = match (result, shown.take()) {
-                    (Ok(Some(answer)), _) | (Ok(None) | Err(_), Some(answer)) => answer,
-                    (Ok(None) | Err(Error::NotFound), None) => return state_handle.set(DetailLoadState::NotFound),
+                    (Ok(Some(answer)), _) => answer,
+                    (Ok(None) | Err(Error::NotFound), _) => return state_handle.set(DetailLoadState::NotFound),
+                    (Err(_), Some(answer)) => answer,
                     (Err(_), None) => return state_handle.set(DetailLoadState::Error),
                 };
                 let complete = load || series.as_ref().is_some_and(|series| series.episodes_loaded);
