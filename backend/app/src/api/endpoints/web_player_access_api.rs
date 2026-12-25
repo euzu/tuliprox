@@ -120,7 +120,11 @@ mod tests {
             username: username.to_string(),
             password: "pass".to_string(),
             ui_enabled: true,
-            player_features: Some(PlayerFeaturesDto { web_player: Some(web_player), ..Default::default() }),
+            player_features: Some(PlayerFeaturesDto {
+                web_player: Some(web_player),
+                source_switch: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -272,6 +276,15 @@ mod tests {
         let (status, capabilities) = call(player, "GET", "/api/v1/me/capabilities", token, "").await;
         assert_eq!((status, &capabilities["web_player"]), (StatusCode::OK, &serde_json::json!(true)));
         assert_eq!(call(app(), "GET", "/web-player/users", token, "").await.0, StatusCode::FORBIDDEN);
+
+        // Splitting a stream answers with the password of the user, so only the user may do it.
+        assert_eq!(capabilities["source_switch"], true);
+        assert_eq!(capabilities["stream_split"], false);
+        let own = create_jwt_api_user(auth, "Alice", UserId::api("Alice")).expect("token");
+        for (token, expected) in [(token, StatusCode::FORBIDDEN), (own.as_str(), StatusCode::NOT_FOUND)] {
+            let player = me_player_api_register("").layer(peer).with_state(Arc::clone(&app_state));
+            assert_eq!(call(player, "POST", "/api/v1/me/streams/1/split", token, "").await.0, expected);
+        }
     }
 
     #[tokio::test]

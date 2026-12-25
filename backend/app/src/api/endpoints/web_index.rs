@@ -219,8 +219,10 @@ async fn revoke_user_tokens(
             auth.t_users
                 .as_ref()
                 .and_then(|users| users.iter().find(|user| user.username.eq_ignore_ascii_case(&username)))
-                .map(|user| UserId::web(&user.username))
+                .map(|user| (UserId::web(&user.username), auth.is_admin(&user.username)))
         });
+    let is_admin = web_user.as_ref().is_some_and(|(_, is_admin)| *is_admin);
+    let web_user = web_user.map(|(subject, _)| subject);
     let api_user = app_state.app_config.get_user_credentials(&username).map(|user| UserId::api(&user.username));
     let subjects: Vec<_> = [web_user, api_user].into_iter().flatten().collect();
 
@@ -228,7 +230,13 @@ async fn revoke_user_tokens(
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
 
-    if let Err(err) = app_state.auth.token_revocations.revoke_subjects_now(&subjects).await {
+    let revocations = &app_state.auth.token_revocations;
+    let revoked = if is_admin {
+        revocations.revoke_administrator_now(subjects).await
+    } else {
+        revocations.revoke_subjects_now(&subjects).await
+    };
+    if let Err(err) = revoked {
         error!("Cannot persist token revocation for '{username}': {err}");
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }

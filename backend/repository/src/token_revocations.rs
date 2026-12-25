@@ -54,16 +54,8 @@ pub struct PersistedRevocations {
 impl PersistedRevocations {
     /// Moves the watermark of `subject` forward to `at`.
     fn raise(&mut self, subject: &UserId, at: i64) {
-        let mut raise = |key: &str| {
-            let watermark = self.by_subject.entry(key.to_string()).or_insert(at);
-            *watermark = (*watermark).max(at);
-        };
-        raise(&subject.0);
-        // Older servers know administrators only by the subject they share and overlook the name. After a
-        // return to such a version all of them have to sign in again, which is better than a revoked one coming back.
-        if subject.0.starts_with(UserId::web("").0.as_str()) {
-            raise(UserId::BUILTIN_ADMIN_NAMESPACE);
-        }
+        let watermark = self.by_subject.entry(subject.0.clone()).or_insert(at);
+        *watermark = (*watermark).max(at);
     }
 
     /// `true` when this token has been revoked.
@@ -76,7 +68,7 @@ impl PersistedRevocations {
             return true;
         }
         let subject = claims.subject_id.as_ref();
-        // The watermark of the shared subject is only there for older versions, see `raise`.
+        // The watermark of the shared subject is only there for older versions, see `revoke_administrator_now`.
         let own = subject.filter(|subject| !subject.is_builtin_admin());
         if own.and_then(|subject| self.by_subject.get(&subject.0)).is_some_and(|at| claims.iat <= *at) {
             return true;
@@ -161,6 +153,15 @@ impl TokenRevocations {
             }
         })
         .await
+    }
+
+    /// Revoke every token issued for `subjects`, one of which is an administrator, up to this moment.
+    ///
+    /// Older servers know administrators only by the subject they share and overlook the name. After a return to such
+    /// a version all of them have to sign in again, which is better than a revoked one coming back.
+    pub async fn revoke_administrator_now(&self, mut subjects: Vec<UserId>) -> Result<(), io::Error> {
+        subjects.push(UserId::builtin_admin());
+        self.revoke_subjects_now(&subjects).await
     }
 
     /// Revoke every token for every subject issued up to this moment.
@@ -326,13 +327,15 @@ mod tests {
     #[tokio::test]
     async fn an_older_server_refuses_a_revoked_administrator_too() {
         let store = TokenRevocations::empty(PathBuf::new());
-        store.revoke_subject(&UserId::api("zoe"), 1_000).await.expect("revoke");
         let shared = UserId::BUILTIN_ADMIN_NAMESPACE;
-        assert_eq!(store.state.read().await.by_subject.get(shared), None, "a proxy user is no administrator");
-        store.revoke_subject(&UserId::web("bob"), 1_000).await.expect("revoke");
+        store.revoke_subjects_now(&[UserId::web("zoe")]).await.expect("revoke");
+        assert_eq!(store.state.read().await.by_subject.get(shared), None, "zoe is no administrator");
+        store.revoke_administrator_now(vec![UserId::web("bob")]).await.expect("revoke");
         // All an older server compares for the token of an administrator.
-        assert_eq!(store.state.read().await.by_subject.get(shared), Some(&1_000));
+        assert!(store.state.read().await.by_subject.contains_key(shared));
         assert!(!store.is_revoked(&claims_for(shared, 1_000)).await, "alice is not signed out by this version");
+        let bob = Claims { username: "bob".to_string(), ..claims_for(shared, 1_000) };
+        assert!(store.is_revoked(&bob).await);
     }
 
     #[tokio::test]
