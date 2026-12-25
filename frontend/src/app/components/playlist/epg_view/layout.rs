@@ -208,15 +208,20 @@ fn nearest_programme(times: &[(i64, i64)], current: (i64, i64)) -> usize {
     best
 }
 
+/// Indices of the programmes a row can draw. One outside the loaded time is cut down to nothing.
+fn drawn_programmes(times: &[(i64, i64)]) -> Vec<usize> {
+    times.iter().enumerate().filter(|(_, (start, stop))| stop > start).map(|(index, _)| index).collect()
+}
+
 /// Where `key` moves the focus in a grid of `rows` rows. `times` gives the `(start, stop)` minutes of
-/// one row; only the rows the key touches are asked for. From
-/// the channel cell the focus enters the row at `from_min`, the first minute in view. Out-of-range positions clamp to the nearest cell.
+/// one row; only the rows the key touches are asked for. The focus only lands on cells that exist. From
+/// the channel cell the focus enters the row at `from_min`, the first minute in view. Programmes stand from left
+/// to right in every language, so Right always leads to the next one. Out-of-range positions clamp to the nearest cell.
 pub(super) fn move_focus(
     rows: usize,
     times: impl Fn(usize) -> Vec<(i64, i64)>,
     pos: GridPos,
     key: GridKey,
-    rtl: bool,
     from_min: i64,
 ) -> GridPos {
     if rows == 0 {
@@ -226,31 +231,21 @@ pub(super) fn move_focus(
     let programmes = times(row);
     let programme = pos.programme.filter(|&index| index < programmes.len());
     let here = GridPos { row, programme };
-    let key = if rtl {
-        match key {
-            GridKey::Left => GridKey::Right,
-            GridKey::Right => GridKey::Left,
-            other => other,
-        }
-    } else {
-        key
-    };
+    let existing = drawn_programmes(&programmes);
     match key {
         GridKey::Right => match programme {
-            None if !programmes.is_empty() => {
-                let in_view = programmes.iter().position(|programme| programme.1 > from_min);
-                GridPos { row, programme: in_view.or(Some(programmes.len() - 1)) }
+            None => {
+                let in_view = existing.iter().copied().find(|&index| programmes[index].1 > from_min);
+                GridPos { row, programme: in_view.or_else(|| existing.last().copied()) }
             }
-            Some(index) if index + 1 < programmes.len() => GridPos { row, programme: Some(index + 1) },
-            _ => here,
+            Some(index) => GridPos { row, programme: existing.iter().copied().find(|&i| i > index).or(programme) },
         },
         GridKey::Left => match programme {
-            Some(0) => GridPos { row, programme: None },
-            Some(index) => GridPos { row, programme: Some(index - 1) },
             None => here,
+            Some(index) => GridPos { row, programme: existing.iter().copied().rev().find(|&i| i < index) },
         },
-        GridKey::Home => GridPos { row, programme: (!programmes.is_empty()).then_some(0) },
-        GridKey::End => GridPos { row, programme: programmes.len().checked_sub(1) },
+        GridKey::Home => GridPos { row, programme: existing.first().copied() },
+        GridKey::End => GridPos { row, programme: existing.last().copied() },
         GridKey::Up | GridKey::Down => {
             let target = if key == GridKey::Up { row.saturating_sub(1) } else { (row + 1).min(rows - 1) };
             if target == row {
@@ -260,12 +255,14 @@ pub(super) fn move_focus(
                 None => GridPos { row: target, programme: None },
                 Some(index) => {
                     let target_programmes = times(target);
-                    if target_programmes.is_empty() {
+                    let target_existing = drawn_programmes(&target_programmes);
+                    if target_existing.is_empty() {
                         GridPos { row: target, programme: None }
                     } else {
+                        let shown: Vec<(i64, i64)> = target_existing.iter().map(|&i| target_programmes[i]).collect();
                         GridPos {
                             row: target,
-                            programme: Some(nearest_programme(&target_programmes, programmes[index])),
+                            programme: Some(target_existing[nearest_programme(&shown, programmes[index])]),
                         }
                     }
                 }
@@ -459,29 +456,29 @@ mod tests {
 
     fn pos(row: usize, programme: Option<usize>) -> GridPos { GridPos { row, programme } }
 
-    fn moved(rows: &[Vec<(i64, i64)>], pos: GridPos, key: GridKey, rtl: bool) -> GridPos {
-        move_focus(rows.len(), |row| rows[row].clone(), pos, key, rtl, 0)
+    fn moved(rows: &[Vec<(i64, i64)>], pos: GridPos, key: GridKey) -> GridPos {
+        move_focus(rows.len(), |row| rows[row].clone(), pos, key, 0)
     }
 
     #[test]
     fn focus_moves_across_programmes_and_the_channel_cell() {
         let rows = vec![vec![(0, 30), (30, 60), (90, 120)]];
-        assert_eq!(moved(&rows, pos(0, None), GridKey::Right, false), pos(0, Some(0)));
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right, false), pos(0, Some(1)));
-        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left, false), pos(0, Some(0)));
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Left, false), pos(0, None));
-        assert_eq!(moved(&rows, pos(0, None), GridKey::Left, false), pos(0, None));
-        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Home, false), pos(0, Some(0)));
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::End, false), pos(0, Some(2)));
-        assert_eq!(moved(&rows, pos(0, None), GridKey::End, false), pos(0, Some(2)));
-        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Right, false), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Right), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Left), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Left), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Home), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::End), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::End), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Right), pos(0, Some(2)));
     }
 
     #[test]
     fn focus_enters_a_row_at_the_first_programme_in_view() {
         let rows = [vec![(0, 30), (30, 60), (90, 120)]];
         let enter = |from_min| {
-            move_focus(rows.len(), |row| rows[row].clone(), pos(0, None), GridKey::Right, false, from_min).programme
+            move_focus(rows.len(), |row| rows[row].clone(), pos(0, None), GridKey::Right, from_min).programme
         };
         assert_eq!(enter(0), Some(0));
         assert_eq!(enter(30), Some(1), "a programme that ends at the edge is out of view");
@@ -490,49 +487,64 @@ mod tests {
     }
 
     #[test]
+    fn focus_skips_programmes_that_are_cut_down_to_nothing() {
+        let rows = vec![vec![(0, 0), (0, 30), (30, 60), (90, 90)], vec![(0, 0), (90, 90)]];
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Right), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Right), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, Some(2)), GridKey::Home), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::End), pos(0, Some(2)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Down), pos(1, None));
+    }
+
+    #[test]
     fn focus_stays_at_first_and_last_row() {
         let rows = vec![vec![(0, 30)], vec![(0, 30)]];
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Up, false), pos(0, Some(0)));
-        assert_eq!(moved(&rows, pos(0, None), GridKey::Up, false), pos(0, None));
-        assert_eq!(moved(&rows, pos(1, Some(0)), GridKey::Down, false), pos(1, Some(0)));
-        assert_eq!(moved(&rows, pos(1, None), GridKey::Down, false), pos(1, None));
-        assert_eq!(moved(&rows, pos(9, None), GridKey::Down, false), pos(1, None));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Up), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Up), pos(0, None));
+        assert_eq!(moved(&rows, pos(1, Some(0)), GridKey::Down), pos(1, Some(0)));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Down), pos(1, None));
+        assert_eq!(moved(&rows, pos(9, None), GridKey::Down), pos(1, None));
     }
 
     #[test]
     fn focus_handles_rows_without_programmes() {
         let rows = vec![vec![(0, 30), (30, 60)], vec![], vec![(10, 40)]];
-        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Down, false), pos(1, None));
-        assert_eq!(moved(&rows, pos(1, None), GridKey::Down, false), pos(2, None));
-        assert_eq!(moved(&rows, pos(1, None), GridKey::Right, false), pos(1, None));
-        assert_eq!(moved(&rows, pos(1, None), GridKey::Home, false), pos(1, None));
-        assert_eq!(moved(&rows, pos(2, None), GridKey::Right, false), pos(2, Some(0)));
-        assert_eq!(moved(&rows, pos(2, Some(0)), GridKey::Up, false), pos(1, None));
-        assert_eq!(moved(&[], pos(5, Some(2)), GridKey::Down, false), pos(5, Some(2)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Down), pos(1, None));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Down), pos(2, None));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Right), pos(1, None));
+        assert_eq!(moved(&rows, pos(1, None), GridKey::Home), pos(1, None));
+        assert_eq!(moved(&rows, pos(2, None), GridKey::Right), pos(2, Some(0)));
+        assert_eq!(moved(&rows, pos(2, Some(0)), GridKey::Up), pos(1, None));
+        assert_eq!(moved(&[], pos(5, Some(2)), GridKey::Down), pos(5, Some(2)));
     }
 
     #[test]
     fn focus_matches_programmes_with_differing_times_and_gaps() {
         // Overlap wins: (150, 250) overlaps (100, 200) by 50, (0, 90) by none.
         let rows = vec![vec![(100, 200)], vec![(0, 90), (150, 250)]];
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down), pos(1, Some(1)));
         // Largest overlap: 50 against 20.
         let rows = vec![vec![(100, 200)], vec![(0, 150), (180, 300)]];
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down), pos(1, Some(0)));
         // Gap before: (0, 50) is 50 away, (200, 300) is 80 away.
         let rows = vec![vec![(100, 120)], vec![(0, 50), (200, 300)]];
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down), pos(1, Some(0)));
         // Gap after: (130, 300) starts 10 past the end.
         let rows = vec![vec![(100, 120)], vec![(0, 50), (130, 300)]];
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down, false), pos(1, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down), pos(1, Some(1)));
     }
 
     #[test]
-    fn focus_swaps_left_and_right_in_rtl() {
+    fn arrow_right_follows_the_next_programme_in_every_language() {
+        // Programme boxes sit at growing offsets from the left in every language,
+        // so Right points at the visually next programme and Left at the previous one.
         let rows = vec![vec![(0, 30), (30, 60)]];
-        assert_eq!(moved(&rows, pos(0, None), GridKey::Left, true), pos(0, Some(0)));
-        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right, true), pos(0, None));
-        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Right, true), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Right), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Left), pos(0, None));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left), pos(0, Some(0)));
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Left), pos(0, None));
     }
 
     #[test]

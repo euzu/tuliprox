@@ -568,6 +568,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let ended = use_state(|| false);
     let panel_cancelled = use_state(|| false);
     let countdown = use_state(AutoplayCountdown::default);
+    // The running countdown timer, so Cancel can stop it before the next render.
+    let countdown_interval = use_mut_ref(|| None::<Interval>);
     let help_open = use_state(|| false);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
@@ -595,8 +597,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     {
         let (countdown, next_episode, on_next_episode) =
             (countdown.clone(), props.next_episode.clone(), props.on_next_episode.clone());
+        let interval_ref = countdown_interval.clone();
         use_effect_with(panel_active, move |active| {
-            let mut interval = None;
             if *active {
                 // The state handle keeps the value of its render, so the timer counts on its own.
                 let mut current = AutoplayCountdown::start(NEXT_EPISODE_COUNTDOWN_SECS);
@@ -609,9 +611,10 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                         on_next_episode.emit((**next).clone());
                     }
                 };
-                interval = Some(Interval::new(1000, tick));
+                *interval_ref.borrow_mut() = Some(Interval::new(1000, tick));
             }
-            move || drop(interval)
+            let taken_ref = interval_ref.clone();
+            move || drop(taken_ref.borrow_mut().take())
         });
     }
     {
@@ -823,7 +826,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_play_next = {
         let (next, on_next, ended, countdown) =
             (props.next_episode.clone(), props.on_next_episode.clone(), ended.clone(), countdown.clone());
+        let interval_ref = countdown_interval.clone();
         Callback::from(move |_: String| {
+            drop(interval_ref.borrow_mut().take());
             countdown.set(AutoplayCountdown::default());
             ended.set(false);
             if let Some(next) = &next {
@@ -833,7 +838,10 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     };
     let on_cancel_next = {
         let (panel_cancelled, countdown) = (panel_cancelled.clone(), countdown.clone());
+        let interval_ref = countdown_interval.clone();
         Callback::from(move |_: String| {
+            // Stop the timer now: its own count would otherwise fire until the cleanup runs.
+            drop(interval_ref.borrow_mut().take());
             panel_cancelled.set(true);
             countdown.set(AutoplayCountdown::default());
         })

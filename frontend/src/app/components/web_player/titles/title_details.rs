@@ -98,6 +98,7 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
 
     let episode = &props.episode;
     let play_title = episode_play_title(&props.series_title, episode);
+    let heading = format!("{}. {}", episode.episode, episode_name(episode));
     let aria_label = translate
         .t("LABEL.WEB_PLAYER_PLAY_EPISODE")
         .replace("{episode}", &episode.episode.to_string())
@@ -151,9 +152,7 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
             </div>
             <div class="tp__web-titles-details__episode-body">
                 <div class="tp__web-titles-details__episode-head">
-                    <span class="tp__web-titles-details__episode-title">
-                        { format!("{}. {}", episode.episode, episode_name(episode)) }
-                    </span>
+                    <span class="tp__web-titles-details__episode-title" title={heading.clone()}>{ heading }</span>
                     if let Some(duration) = episode.duration.as_deref().filter(|d| !d.trim().is_empty()) {
                         <span class="tp__web-titles-details__episode-duration">{ duration }</span>
                     }
