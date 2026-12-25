@@ -1,8 +1,9 @@
 use super::{
-    common::CommonInputForm, libraries_from_text, libraries_to_text, mutate_media_server, ConfigInputFormAction,
-    ConfigInputFormState, LABEL_ACCOUNT_TOKEN, LABEL_ALLOW_RELAY, LABEL_API_KEY, LABEL_CATALOG_OPTIONS,
-    LABEL_INCLUDE_MEDIA_SOURCES, LABEL_LIBRARIES, LABEL_MEDIA_SERVER, LABEL_PAGE_SIZE, LABEL_PREFER_HTTPS,
-    LABEL_REQUEST_DELAY_MS, LABEL_SERVER_ID, LABEL_SERVER_NAME, LABEL_TOKEN, LABEL_USER_ID,
+    collection_groups::CollectionGroupsEditor, common::CommonInputForm, libraries_from_text, libraries_to_text,
+    mutate_media_server, ConfigInputFormAction, ConfigInputFormState, LABEL_ACCOUNT_TOKEN, LABEL_ALLOW_RELAY,
+    LABEL_API_KEY, LABEL_CATALOG_OPTIONS, LABEL_COLLECTION_GROUPS, LABEL_INCLUDE_MEDIA_SOURCES, LABEL_LIBRARIES,
+    LABEL_MEDIA_SERVER, LABEL_PAGE_SIZE, LABEL_PREFER_HTTPS, LABEL_REQUEST_DELAY_MS, LABEL_SERVER_ID,
+    LABEL_SERVER_NAME, LABEL_TOKEN, LABEL_USER_ID,
 };
 use crate::{
     app::components::{
@@ -12,7 +13,7 @@ use crate::{
     config_field_child,
     i18n::{use_translation, YewI18n},
 };
-use shared::model::{ConfigInputDto, InputType, MediaServerInputConfigDto};
+use shared::model::{ConfigInputDto, InputType, MediaServerCollectionGroupDto, MediaServerInputConfigDto};
 use std::rc::Rc;
 use yew::{component, html, Callback, Html, Properties, UseReducerHandle};
 
@@ -242,6 +243,7 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
     let server_id = media_server.server_id.clone().unwrap_or_default();
     let server_name = media_server.server_name.clone().unwrap_or_default();
     let libraries = libraries_to_text(&media_server.libraries);
+    let collection_groups = Rc::new(media_server.collection_groups.clone());
     let page_size = media_server.catalog.page_size;
     let request_delay_ms = media_server.catalog.request_delay_ms;
     let include_media_sources = media_server.catalog.include_media_sources;
@@ -301,6 +303,11 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
                         </TitledCard>
                     </Card>
                 }
+                <Card class="tp__config-view__card">
+                    { config_field_child!(translate.t(LABEL_COLLECTION_GROUPS), "MEDIA_SERVER.COLLECTION_GROUPS", {
+                        html! { <CollectionGroupsEditor rules={collection_groups} readonly={true} /> }
+                    })}
+                </Card>
             </>
         };
     }
@@ -326,6 +333,14 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
             let media_server = mutate_media_server(&state.form.media_server, |config| {
                 config.libraries = libraries_from_text(&value, &config.libraries);
             });
+            state.dispatch(ConfigInputFormAction::MediaServer(media_server));
+        })
+    };
+
+    let on_collection_groups = {
+        let state = state.clone();
+        Callback::from(move |rules: Vec<MediaServerCollectionGroupDto>| {
+            let media_server = mutate_media_server(&state.form.media_server, |config| config.collection_groups = rules);
             state.dispatch(ConfigInputFormAction::MediaServer(media_server));
         })
     };
@@ -428,6 +443,11 @@ pub(super) fn MediaServerSettingsForm(props: &MediaServerSettingsFormProps) -> H
                     </TitledCard>
                 </Card>
             }
+            <Card class="tp__config-view__card">
+                { config_field_child!(translate.t(LABEL_COLLECTION_GROUPS), "MEDIA_SERVER.COLLECTION_GROUPS", {
+                    html! { <CollectionGroupsEditor rules={collection_groups} on_change={on_collection_groups} /> }
+                })}
+            </Card>
         </>
     }
 }

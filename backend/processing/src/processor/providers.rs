@@ -155,7 +155,9 @@ async fn download_media_server_playlist(
         request_delay_ms: media_server.catalog.request_delay_ms,
     };
 
-    match refresh_media_server_catalog_complete_before_publish(&catalog_client, policy).await {
+    let refresh =
+        refresh_media_server_catalog_complete_before_publish(&catalog_client, policy, &media_server.collection_groups);
+    match refresh.await {
         Ok(snapshot) => (media_server_catalog_snapshot_to_playlist(&snapshot), vec![]),
         Err(error) => (vec![], vec![TuliproxError::Download(error.to_string())]),
     }

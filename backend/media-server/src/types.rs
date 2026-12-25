@@ -198,6 +198,13 @@ impl MediaServerTechnicalFacts {
     pub fn is_empty(&self) -> bool { self == &Self::default() }
 }
 
+/// A collection of a media server, called box set on Emby, Jellyfin and Silo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaServerCollection {
+    pub collection_id: Arc<str>,
+    pub title: Arc<str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaServerMovie {
     pub input_name: Arc<str>,
