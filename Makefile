@@ -17,7 +17,7 @@ WASM_BINDGEN ?= $(call resolve_tool,wasm-bindgen)
 CARGO_SET_VERSION ?= $(call resolve_tool,cargo-set-version)
 CARGO_MACHETE ?= $(call resolve_tool,cargo-machete)
 MDBOOK ?= $(call resolve_tool,mdbook)
-PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-01
+PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-24
 NIGHTLY_TOOLCHAIN ?= $(shell \
 	if $(RUSTUP) toolchain list 2>/dev/null | grep -q '^$(PINNED_NIGHTLY_TOOLCHAIN)'; then \
 		echo $(PINNED_NIGHTLY_TOOLCHAIN); \
