@@ -1,4 +1,7 @@
+use crate::model::UserFailoverMemberDto;
 use serde::{Deserialize, Serialize};
+
+const MAX_FAILED_SOURCES: usize = 64;
 
 /// What the browser can play, tested once by the page. Codecs carry their ffprobe names (`h264`, `eac3`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,9 @@ pub struct WebPlayerStartDto {
     /// Second of a film to begin with. Only counts when the server repacks the film, any other one can jump itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_secs: Option<u32>,
+    /// Member virtual ids that the browser could not play.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_sources: Vec<u32>,
 }
 
 /// The stream is a film from some second on. The page adds `offset_secs` to its position, and starts again with
@@ -67,20 +73,26 @@ struct WebPlayerStartFields {
     client: WebPlayerClientDto,
     replaces: Option<String>,
     start_secs: Option<u32>,
+    #[serde(default)]
+    failed_sources: Vec<u32>,
 }
 
 impl TryFrom<WebPlayerStartFields> for WebPlayerStartDto {
     type Error = &'static str;
 
     fn try_from(fields: WebPlayerStartFields) -> Result<Self, Self::Error> {
-        let WebPlayerStartFields { virtual_id, recording_id, archive, client, replaces, start_secs } = fields;
+        let WebPlayerStartFields { virtual_id, recording_id, archive, client, replaces, start_secs, failed_sources } =
+            fields;
+        if failed_sources.len() > MAX_FAILED_SOURCES {
+            return Err("too many failed sources");
+        }
         let title = match (virtual_id, recording_id, archive) {
             (Some(id), None, None) => WebPlayerTitleDto::VirtualId(id),
             (None, Some(id), None) => WebPlayerTitleDto::RecordingId(id),
             (None, None, Some(archive)) => WebPlayerTitleDto::Archive(archive),
             _ => return Err("exactly one of virtual_id, recording_id and archive is needed"),
         };
-        Ok(Self { title, client, replaces, start_secs })
+        Ok(Self { title, client, replaces, start_secs, failed_sources })
     }
 }
 
@@ -105,6 +117,12 @@ pub struct WebPlayerSessionDto {
     pub heartbeat_secs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<WebPlayerPartDto>,
+    /// Planned member virtual id for a failover group or member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<u32>,
+    /// Redacted failover group members in order, when source switching is allowed and multiple members exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<UserFailoverMemberDto>,
 }
 
 /// Why a title does not start.
@@ -162,6 +180,42 @@ mod tests {
         let null_replaces: WebPlayerStartDto =
             serde_json::from_str(r#"{"replaces":null,"recording_id":"a"}"#).expect("null replaces");
         assert_eq!(null_replaces.replaces, None);
+        assert_eq!(null_replaces.failed_sources, Vec::<u32>::new());
+        let serialized = serde_json::to_value(&null_replaces).expect("json");
+        assert!(serialized.get("failed_sources").is_none());
+    }
+
+    #[test]
+    fn failed_sources_round_trip_and_respect_limit() {
+        let within: Vec<u32> = (1..=64).collect();
+        let json = serde_json::json!({"virtual_id": 7, "failed_sources": within}).to_string();
+        let parsed: WebPlayerStartDto = serde_json::from_str(&json).expect("64 failed sources");
+        assert_eq!(parsed.failed_sources, (1..=64).collect::<Vec<u32>>());
+        let round_trip = serde_json::to_value(&parsed).expect("json");
+        assert_eq!(round_trip["failed_sources"].as_array().map(Vec::len), Some(64));
+
+        let too_many: Vec<u32> = (1..=65).collect();
+        let over_limit = serde_json::json!({"virtual_id": 7, "failed_sources": too_many}).to_string();
+        assert!(serde_json::from_str::<WebPlayerStartDto>(&over_limit).is_err());
+    }
+
+    #[test]
+    fn session_omits_empty_source_fields() {
+        let session = WebPlayerSessionDto {
+            session_id: "s1".to_string(),
+            mode: WebPlayerModeDto::Hls,
+            url: "/api/v1/player/stream/s1/7.m3u8".to_string(),
+            title: "Channel".to_string(),
+            is_live: true,
+            heartbeat_secs: 20,
+            part: None,
+            source: None,
+            sources: Vec::new(),
+        };
+        let value = serde_json::to_value(&session).expect("json");
+        assert!(value.get("source").is_none());
+        assert!(value.get("sources").is_none());
+        assert_eq!(serde_json::from_value::<WebPlayerSessionDto>(value).expect("session"), session);
     }
 
     #[test]

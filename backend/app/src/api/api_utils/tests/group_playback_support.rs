@@ -555,6 +555,7 @@ impl GroupPlaybackEnv {
             member_archives: Vec::new(),
             member_catchup_modes: Vec::new(),
             member_catchup_disabled: Vec::new(),
+            member_video_codecs: Vec::new(),
             published_group_catchup: false,
             epg: None,
             epg_channel_id: None,
@@ -897,6 +898,7 @@ pub(crate) struct GroupPlaybackEnvBuilder {
     member_archives: Vec<Option<i32>>,
     member_catchup_modes: Vec<Option<String>>,
     member_catchup_disabled: Vec<bool>,
+    member_video_codecs: Vec<Option<String>>,
     published_group_catchup: bool,
     epg: Option<Epg>,
     epg_channel_id: Option<String>,
@@ -1057,6 +1059,11 @@ impl GroupPlaybackEnvBuilder {
 
     pub fn with_member_catchup_disabled(mut self, disabled: &[bool]) -> Self {
         self.member_catchup_disabled = disabled.to_vec();
+        self
+    }
+
+    pub fn with_member_video_codecs(mut self, codecs: &[Option<&str>]) -> Self {
+        self.member_video_codecs = codecs.iter().map(|c| c.map(ToString::to_string)).collect();
         self
     }
 
@@ -1441,8 +1448,13 @@ impl GroupPlaybackEnvBuilder {
                     ..Default::default()
                 })
             });
-            let member_additional_props = member_archive.map(|dur| {
-                StreamProperties::Live(Box::new(LiveStreamProperties {
+            let member_video = self
+                .member_video_codecs
+                .get(idx)
+                .and_then(Clone::clone)
+                .map(|codec| Arc::from(format!(r#"{{"codec_name":"{codec}"}}"#)));
+            let member_additional_props = if member_archive.is_some() || member_video.is_some() {
+                Some(StreamProperties::Live(Box::new(LiveStreamProperties {
                     name: format!("ZDF HD ({input_name})").intern(),
                     category_id: 1,
                     stream_id: 0,
@@ -1452,14 +1464,17 @@ impl GroupPlaybackEnvBuilder {
                     added: None,
                     stream_type: None,
                     epg_channel_id: group_epg.clone(),
-                    tv_archive: Some(1),
-                    tv_archive_duration: Some(dur),
+                    tv_archive: member_archive.map(|_| 1),
+                    tv_archive_duration: member_archive,
                     catchup: member_catchup,
                     catchup_disabled: self.member_catchup_disabled.get(idx).copied().unwrap_or(false),
+                    video: member_video,
                     is_adult: 0,
                     ..Default::default()
-                }))
-            });
+                })))
+            } else {
+                None
+            };
             let member = PlaylistItem {
                 header: PlaylistItemHeader {
                     uuid: UUIDType::from_valid_uuid(&format!("00000000-0000-4000-8000-0000000000{:02x}", idx + 10)),

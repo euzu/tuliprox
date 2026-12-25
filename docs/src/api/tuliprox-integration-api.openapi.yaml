@@ -5066,6 +5066,12 @@ components:
           minimum: 0
           description: >-
             Second a film or an episode begins with. Only counts for titles whose answer has a `part`.
+        failed_sources:
+          type: array
+          maxItems: 64
+          description: Member virtual IDs that the browser could not play (at most 64 entries).
+          items:
+            type: integer
 
     WebPlayerSessionDto:
       type: object
@@ -5104,6 +5110,16 @@ components:
             duration_secs:
               type: integer
               description: Length of the whole film. Missing when nobody knows.
+        source:
+          type: integer
+          description: Planned member virtual ID when playing a failover group or one of its members.
+        sources:
+          type: array
+          description: >-
+            Failover group members in order. Present only when `player_features.source_switch` is enabled and the group
+            has more than one member.
+          items:
+            $ref: '#/components/schemas/UserFailoverMemberDto'
 
     WebPlayerErrorDto:
       type: object

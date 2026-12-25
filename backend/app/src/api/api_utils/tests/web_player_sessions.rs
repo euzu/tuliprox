@@ -78,16 +78,56 @@ impl PlayerEnv {
         self.router.clone().oneshot(request).await.expect("response")
     }
 
+    fn update_viewer(&self, mut mutator: impl FnMut(&mut crate::model::ProxyUserCredentials)) {
+        let mut api_proxy: ApiProxyConfig =
+            self.env.app_state.app_config.api_proxy.load().as_ref().expect("api proxy").as_ref().clone();
+        for user in api_proxy.user.iter_mut().flat_map(|target| target.credentials.iter_mut()) {
+            mutator(Arc::make_mut(user));
+        }
+        self.env.app_state.app_config.set_api_proxy(api_proxy).expect("api proxy");
+    }
+
     async fn start(&self, virtual_id: u32, replaces: Option<&str>) -> Response {
-        let replaces = serde_json::to_string(&replaces).expect("json");
-        let body = format!(r#"{{"virtual_id":{virtual_id},"client":{CLIENT},"replaces":{replaces}}}"#);
+        self.start_with_failed_sources(virtual_id, replaces, &[]).await
+    }
+
+    async fn start_with_failed_sources(
+        &self,
+        virtual_id: u32,
+        replaces: Option<&str>,
+        failed_sources: &[u32],
+    ) -> Response {
+        let body = if failed_sources.is_empty() {
+            let replaces = serde_json::to_string(&replaces).expect("json");
+            format!(r#"{{"virtual_id":{virtual_id},"client":{CLIENT},"replaces":{replaces}}}"#)
+        } else {
+            serde_json::json!({
+                "virtual_id": virtual_id,
+                "client": serde_json::from_str::<serde_json::Value>(CLIENT).expect("client"),
+                "replaces": replaces,
+                "failed_sources": failed_sources,
+            })
+            .to_string()
+        };
         self.send("POST", "/api/v1/me/player/sessions", body).await
     }
 
     async fn started(&self, virtual_id: u32, replaces: Option<&str>) -> WebPlayerSessionDto {
-        let response = self.start(virtual_id, replaces).await;
+        self.started_with_failed_sources(virtual_id, replaces, &[]).await.0
+    }
+
+    async fn started_with_failed_sources(
+        &self,
+        virtual_id: u32,
+        replaces: Option<&str>,
+        failed_sources: &[u32],
+    ) -> (WebPlayerSessionDto, serde_json::Value) {
+        let response = self.start_with_failed_sources(virtual_id, replaces, failed_sources).await;
         assert_eq!(response.status(), StatusCode::OK);
-        serde_json::from_str(&GroupPlaybackEnv::response_text(response).await).expect("session")
+        let text = GroupPlaybackEnv::response_text(response).await;
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let dto: WebPlayerSessionDto = serde_json::from_str(&text).expect("session");
+        (dto, json)
     }
 
     async fn stop(&self, session: &WebPlayerSessionDto) -> StatusCode {
@@ -262,4 +302,140 @@ async fn the_next_channel_does_not_wait_for_a_silent_one() {
     assert_eq!(ended.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(player.stop(&next).await, StatusCode::NO_CONTENT);
     player.wait_for_free_slots().await;
+}
+
+#[tokio::test]
+async fn failover_group_picks_first_supported_member_and_reports_source() {
+    let env =
+        GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[Some("hevc"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let session = player.started(player.env.group_vid, None).await;
+    assert!(session.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", session.url);
+    assert_eq!(session.source, Some(xandar_vid));
+    assert_eq!(session.title, "ZDF HD");
+    assert_eq!(player.env.origin_hits("solis"), 0);
+    assert_eq!(player.env.origin_hits("xandar"), 0);
+    assert_eq!(player.beat(&session).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn failover_group_keeps_group_id_for_unknown_first_member_until_failed() {
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[None, Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let first = player.started(player.env.group_vid, None).await;
+    assert!(first.url.ends_with(&format!("/{}.m3u8", player.env.group_vid)), "url={}", first.url);
+    assert_eq!(first.source, Some(solis_vid));
+
+    let (second, _) =
+        player.started_with_failed_sources(player.env.group_vid, Some(&first.session_id), &[solis_vid]).await;
+    assert!(second.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", second.url);
+    assert_eq!(second.source, Some(xandar_vid));
+    assert_eq!(second.title, "ZDF HD");
+    assert_eq!(player.env.origin_hits("solis"), 0);
+    assert_eq!(player.env.origin_hits("xandar"), 0);
+}
+
+#[tokio::test]
+async fn failover_group_with_all_members_failed_returns_unsupported_video() {
+    let env =
+        GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[Some("h264"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let response = player.start_with_failed_sources(player.env.group_vid, None, &[solis_vid, xandar_vid]).await;
+    assert_eq!(refusal(response).await, (StatusCode::UNPROCESSABLE_ENTITY, WebPlayerRefusalDto::UnsupportedVideo));
+
+    // When only the first member failed and the remaining member is refused, its refusal is returned.
+    let no_hls_client = r#"{"hls":false,"containers":["mp4"],"video":["h264"],"audio":["aac"]}"#;
+    let body = serde_json::json!({
+        "virtual_id": player.env.group_vid,
+        "client": serde_json::from_str::<serde_json::Value>(no_hls_client).expect("client"),
+        "failed_sources": [solis_vid],
+    })
+    .to_string();
+    let refused = player.send("POST", "/api/v1/me/player/sessions", body).await;
+    assert_eq!(refusal(refused).await, (StatusCode::UNPROCESSABLE_ENTITY, WebPlayerRefusalDto::UnsupportedContainer));
+
+    let over_limit: Vec<u32> = (1..=65).collect();
+    let invalid = player.start_with_failed_sources(player.env.group_vid, None, &over_limit).await;
+    assert!(invalid.status().is_client_error(), "unexpected status {}", invalid.status());
+}
+
+#[tokio::test]
+async fn direct_member_request_is_not_replaced_on_unsupported_codec() {
+    let env =
+        GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[Some("hevc"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let refused = refusal(player.start(solis_vid, None).await).await;
+    assert_eq!(refused, (StatusCode::UNPROCESSABLE_ENTITY, WebPlayerRefusalDto::UnsupportedVideo));
+
+    let chosen = player.started(xandar_vid, None).await;
+    assert!(chosen.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", chosen.url);
+    assert_eq!(chosen.source, Some(xandar_vid));
+}
+
+#[tokio::test]
+async fn session_sources_depend_on_source_switch_and_group_size() {
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"]).hls();
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let (without_switch, without_json) = player.started_with_failed_sources(player.env.group_vid, None, &[]).await;
+    assert_eq!(without_switch.sources, Vec::new());
+    assert!(without_json.get("sources").is_none());
+
+    player.update_viewer(|user| user.player_features.source_switch = true);
+    let (with_switch, with_json) =
+        player.started_with_failed_sources(player.env.group_vid, Some(&without_switch.session_id), &[]).await;
+    assert_eq!(with_switch.sources.len(), 2);
+    assert!(with_json.get("sources").is_some());
+    assert_eq!(with_switch.sources[0].member_vid, solis_vid);
+    assert!(with_switch.sources[0].current);
+    assert_eq!(with_switch.sources[1].member_vid, xandar_vid);
+    assert!(!with_switch.sources[1].current);
+
+    let (plain, plain_json) =
+        player.started_with_failed_sources(player.env.plain_vid, Some(&with_switch.session_id), &[]).await;
+    assert_eq!(plain.source, None);
+    assert_eq!(plain.sources, Vec::new());
+    assert!(plain_json.get("source").is_none());
+    assert!(plain_json.get("sources").is_none());
+
+    let single_env = GroupPlaybackEnv::builder(&["solis"]).hls();
+    let single_player = PlayerEnv::new(single_env.build().await, 2, true);
+    single_player.update_viewer(|user| user.player_features.source_switch = true);
+    let single_solis_vid = single_player.env.member_vid("solis");
+    let (single, single_json) = single_player.started_with_failed_sources(single_player.env.group_vid, None, &[]).await;
+    assert_eq!(single.source, Some(single_solis_vid));
+    assert_eq!(single.sources, Vec::new());
+    assert!(single_json.get("sources").is_none());
+}
+
+#[tokio::test]
+async fn hidden_group_returns_not_found_for_group_and_members() {
+    let env =
+        GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[Some("h264"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let filter = Arc::new(shared::foundation::get_filter(r#"Group != "General""#, None).expect("valid filter"));
+    player.update_viewer(|user| user.t_filter = Some(Arc::clone(&filter)));
+
+    for vid in [player.env.group_vid, solis_vid, xandar_vid] {
+        assert_eq!(
+            refusal(player.start(vid, None).await).await,
+            (StatusCode::NOT_FOUND, WebPlayerRefusalDto::NotFound)
+        );
+    }
 }

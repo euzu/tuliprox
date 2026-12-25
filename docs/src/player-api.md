@@ -1078,7 +1078,8 @@ and the session takes one of the places of `web_player.max_streams` until it end
     "video": ["h264", "hevc"],
     "audio": ["aac", "ac3"]
   },
-  "replaces": "id-of-the-session-before"
+  "replaces": "id-of-the-session-before",
+  "failed_sources": [2001]
 }
 ```
 
@@ -1091,7 +1092,14 @@ Instead of `virtual_id`, a request can name one of these:
 
 `client` says what the browser can play, codecs carry their ffprobe names. `start_secs` is optional and names the second
 a film or an episode shall begin with. It only counts when the answer has a `part`. `replaces` is optional: that session ends and
-the new one takes over its place. Send it when the user switches titles.
+the new one takes over its place. Send it when the user switches titles. `failed_sources` is optional and lists up to 64 member
+virtual ids that the browser could not decode (more than 64 entries is rejected as an invalid request body).
+
+For a live channel without archive whose id is a failover group, the server checks its members in order, skips ids listed in
+`failed_sources`, and plans the first member the browser can play. It keeps the group id when it picks the first member with
+`failed_sources` empty, and uses the chosen member virtual id otherwise; the returned `title` stays the group name. If no member
+is accepted, it returns the refusal of the first checked member, or `unsupported_video` when every member is in `failed_sources`.
+Requesting a member virtual id directly plans that member without replacing it.
 
 ```json
 {
@@ -1109,6 +1117,11 @@ the new one takes over its place. Send it when the user switches titles.
 second `offset_secs` of the film, which lasts `duration_secs`. That field is missing when nobody knows the length. The
 stream begins with the picture group around that second. It cannot be searched beyond what has been loaded: to jump,
 start a new session with another `start_secs` and `replaces`.
+
+`source` (integer, omitted otherwise) names the planned member virtual id when playing a failover group or one of its members,
+so the page can pass it in `failed_sources` if browser decoding fails. `sources` (array, omitted when empty) lists the group's
+redacted failover members in order (same shape as `members` in `GET /api/v1/me/channels/{vid}/failover-members`) when
+`player_features.source_switch` is enabled and the group has more than one member.
 
 `mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
 token, because a video element cannot send one, so treat the session id like a password.
