@@ -193,11 +193,9 @@ pub fn FilterInput(props: &FilterInputProps) -> Html {
                                     validate_on_server={props.validate_on_server}
                                     disabled={*validating}
                                     on_filter_change={{
-                                        let editor_filter_state = editor_filter_state.clone();
                                         let latest_filter = latest_filter.clone();
                                         Callback::from(move |flt: Option<String>| {
-                                            latest_filter.replace(flt.clone());
-                                            editor_filter_state.set(flt);
+                                            latest_filter.replace(flt);
                                         })
                                     }}
                                     on_valid_change={{
