@@ -1410,6 +1410,73 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 &|k| translate.t(k),
             ) }
             { render_player_feature_field(
+                translate.t("LABEL.WEB_PLAYER"),
+                plan_feature_hint(
+                    plan_features.and_then(|f| f.web_player),
+                    user_features.and_then(|f| f.web_player),
+                    |v| translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" }),
+                ),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_WEB_PLAYER",
+                    name: "player_web_player",
+                    options: web_player_options.clone(),
+                    on_select: on_select_web_player.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.WATCH_PROGRESS"),
+                plan_feature_hint(plan_features.and_then(|f| f.watch_progress), user_features.and_then(|f| f.watch_progress), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_WATCH_PROGRESS",
+                    name: "player_watch_progress",
+                    options: watch_progress_options.clone(),
+                    on_select: on_select_watch_progress.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.SYNC"),
+                plan_feature_hint(plan_features.and_then(|f| f.sync), user_features.and_then(|f| f.sync), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_SYNC",
+                    name: "player_sync",
+                    options: sync_options.clone(),
+                    on_select: on_select_sync.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.EVENT_STREAM"),
+                plan_feature_hint(plan_features.and_then(|f| f.event_stream), user_features.and_then(|f| f.event_stream), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_EVENT_STREAM",
+                    name: "player_event_stream",
+                    options: event_stream_options.clone(),
+                    on_select: on_select_event_stream.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.PLUGIN_RPC"),
+                plan_feature_hint(plan_features.and_then(|f| f.plugin_rpc), user_features.and_then(|f| f.plugin_rpc), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_PLUGIN_RPC",
+                    name: "player_plugin_rpc",
+                    options: plugin_rpc_options.clone(),
+                    on_select: on_select_plugin_rpc.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
                 translate.t("LABEL.SOURCE_SWITCH"),
                 plan_feature_hint(plan_features.and_then(|f| f.source_switch), user_features.and_then(|f| f.source_switch), |v| {
                     translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
@@ -1432,6 +1499,32 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                     name: "player_joinable_streams",
                     options: joinable_streams_options.clone(),
                     on_select: on_select_joinable_streams.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.FREE_SHARED_JOINS"),
+                plan_feature_hint(plan_features.and_then(|f| f.free_shared_joins), user_features.and_then(|f| f.free_shared_joins), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_FREE_SHARED_JOINS",
+                    name: "player_free_shared_joins",
+                    options: free_shared_joins_options.clone(),
+                    on_select: on_select_free_shared_joins.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.MAX_FREE_SHARED_JOINS"),
+                plan_feature_hint(plan_features.and_then(|f| f.max_free_shared_joins), user_features.and_then(|f| f.max_free_shared_joins), |v| v.to_string()),
+                PlayerFeatureControl::Input {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_MAX_FREE_SHARED_JOINS",
+                    name: "player_max_free_shared_joins",
+                    value: user_features.and_then(|f| f.max_free_shared_joins).map_or_else(String::new, |v| v.to_string()),
+                    error: field_errors.max_free_shared_joins.clone(),
+                    on_change: on_change_max_free_joins.clone(),
+                    input_type: None,
                 },
                 &|k| translate.t(k),
             ) }
@@ -1507,84 +1600,6 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 &|k| translate.t(k),
             ) }
             { render_player_feature_field(
-                translate.t("LABEL.FREE_SHARED_JOINS"),
-                plan_feature_hint(plan_features.and_then(|f| f.free_shared_joins), user_features.and_then(|f| f.free_shared_joins), |v| {
-                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
-                }),
-                PlayerFeatureControl::Select {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_FREE_SHARED_JOINS",
-                    name: "player_free_shared_joins",
-                    options: free_shared_joins_options.clone(),
-                    on_select: on_select_free_shared_joins.clone(),
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
-                translate.t("LABEL.MAX_FREE_SHARED_JOINS"),
-                plan_feature_hint(plan_features.and_then(|f| f.max_free_shared_joins), user_features.and_then(|f| f.max_free_shared_joins), |v| v.to_string()),
-                PlayerFeatureControl::Input {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_MAX_FREE_SHARED_JOINS",
-                    name: "player_max_free_shared_joins",
-                    value: user_features.and_then(|f| f.max_free_shared_joins).map_or_else(String::new, |v| v.to_string()),
-                    error: field_errors.max_free_shared_joins.clone(),
-                    on_change: on_change_max_free_joins.clone(),
-                    input_type: None,
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
-                translate.t("LABEL.WATCH_PROGRESS"),
-                plan_feature_hint(plan_features.and_then(|f| f.watch_progress), user_features.and_then(|f| f.watch_progress), |v| {
-                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
-                }),
-                PlayerFeatureControl::Select {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_WATCH_PROGRESS",
-                    name: "player_watch_progress",
-                    options: watch_progress_options.clone(),
-                    on_select: on_select_watch_progress.clone(),
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
-                translate.t("LABEL.EVENT_STREAM"),
-                plan_feature_hint(plan_features.and_then(|f| f.event_stream), user_features.and_then(|f| f.event_stream), |v| {
-                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
-                }),
-                PlayerFeatureControl::Select {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_EVENT_STREAM",
-                    name: "player_event_stream",
-                    options: event_stream_options.clone(),
-                    on_select: on_select_event_stream.clone(),
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
-                translate.t("LABEL.PLUGIN_RPC"),
-                plan_feature_hint(plan_features.and_then(|f| f.plugin_rpc), user_features.and_then(|f| f.plugin_rpc), |v| {
-                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
-                }),
-                PlayerFeatureControl::Select {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_PLUGIN_RPC",
-                    name: "player_plugin_rpc",
-                    options: plugin_rpc_options.clone(),
-                    on_select: on_select_plugin_rpc.clone(),
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
-                translate.t("LABEL.SYNC"),
-                plan_feature_hint(plan_features.and_then(|f| f.sync), user_features.and_then(|f| f.sync), |v| {
-                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
-                }),
-                PlayerFeatureControl::Select {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_SYNC",
-                    name: "player_sync",
-                    options: sync_options.clone(),
-                    on_select: on_select_sync.clone(),
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
                 translate.t("LABEL.MUSIC"),
                 plan_feature_hint(plan_features.and_then(|f| f.music), user_features.and_then(|f| f.music), |v| {
                     translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
@@ -1594,21 +1609,6 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                     name: "player_music",
                     options: music_options.clone(),
                     on_select: on_select_music.clone(),
-                },
-                &|k| translate.t(k),
-            ) }
-            { render_player_feature_field(
-                translate.t("LABEL.WEB_PLAYER"),
-                plan_feature_hint(
-                    plan_features.and_then(|f| f.web_player),
-                    user_features.and_then(|f| f.web_player),
-                    |v| translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" }),
-                ),
-                PlayerFeatureControl::Select {
-                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_WEB_PLAYER",
-                    name: "player_web_player",
-                    options: web_player_options.clone(),
-                    on_select: on_select_web_player.clone(),
                 },
                 &|k| translate.t(k),
             ) }

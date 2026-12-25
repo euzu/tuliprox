@@ -104,7 +104,7 @@ pub(super) fn CollectionGroupsEditor(props: &CollectionGroupsEditorProps) -> Htm
                 <span class="tp__collection-groups__empty">{ translate.t("LABEL.COLLECTION_GROUPS_EMPTY") }</span>
             }
             if !readonly {
-                <TextButton class="secondary" name="add_collection_group" icon="Add"
+                <TextButton class="primary" name="add_collection_group" icon="Add"
                     title={translate.t("LABEL.ADD_COLLECTION_GROUP")} onclick={add} />
             }
         </div>
