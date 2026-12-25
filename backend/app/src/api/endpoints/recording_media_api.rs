@@ -172,6 +172,32 @@ pub(crate) struct ResolvedMedia {
     clip: Option<tuliprox_repository::recording_repository::RecordingClip>,
 }
 
+impl ResolvedMedia {
+    pub(crate) fn path(&self) -> &Path { &self.abs_path }
+
+    /// The bytes of the file that belong to the recording.
+    pub(crate) fn stretch(&self) -> std::ops::Range<u64> {
+        match self.clip.as_ref().map(|clip| (clip.start_offset, clip.end_offset)) {
+            Some((Some(start), Some(end))) => start..end,
+            _ => 0..self.size,
+        }
+    }
+
+    /// Whether the path still leads to the same amount of data below the recording root. The file of a clip may grow.
+    pub(crate) async fn is_unchanged(&self) -> bool {
+        if no_follow_path_in_root(&self.recording_root, &self.abs_path).await.is_none() {
+            return false;
+        }
+        tokio::fs::metadata(&self.abs_path).await.is_ok_and(|file| {
+            if self.clip.is_some() {
+                file.len() >= self.stretch().end
+            } else {
+                file.len() == self.size
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RangeSpec {
     /// Open-ended suffix: `bytes=-N` (last N bytes)

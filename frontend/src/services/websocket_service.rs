@@ -203,6 +203,9 @@ impl WebSocketService {
         self.connection_context().is_same_live_connection(context)
     }
 
+    /// Whether the signed-in user needs the connection, open or not.
+    pub fn is_wanted(&self) -> bool { self.enabled.get() }
+
     pub fn connect_ws_with_backoff(&self) {
         if !self.enabled.replace(true) {
             self.invalidate_http_status();

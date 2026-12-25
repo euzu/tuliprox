@@ -3620,7 +3620,16 @@
     "WEB_PLAYER_HOME_SEARCH_EMPTY": "Aucune chaîne, aucun film ni aucune série ne correspond à votre recherche.",
     "WEB_PLAYER_HOME_CHANNELS": "Chaînes",
     "WEB_PLAYER_ADD_FAVOURITE": "Ajouter aux favoris",
-    "WEB_PLAYER_REMOVE_FAVOURITE": "Retirer des favoris"
+    "WEB_PLAYER_REMOVE_FAVOURITE": "Retirer des favoris",
+    "WEB_PLAYER_RECORDINGS": "Enregistrements",
+    "WEB_PLAYER_RECORDING_RUNNING": "En cours",
+    "WEB_PLAYER_RECORDINGS_EMPTY": "Aucun enregistrement pour le moment",
+    "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "Aucun enregistrement trouvé",
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Échec du chargement des enregistrements",
+    "WEB_PLAYER_AUDIO_TRACK": "Son",
+    "WEB_PLAYER_SUBTITLES": "Sous-titres",
+    "WEB_PLAYER_SUBTITLES_OFF": "Désactivés",
+    "WEB_PLAYER_TRACK_NUMBER": "Piste {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

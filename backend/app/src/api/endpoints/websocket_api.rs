@@ -141,6 +141,15 @@ fn websocket_can_receive_runtime_events(mem: &ProtocolHandlerMemory, event: &Eve
         && mem.permissions.contains_any(&source_view_permissions())
 }
 
+/// The token of an API user names no permissions, so they are looked up in the current config.
+fn api_user_can_receive(app_state: &Arc<AppState>, mem: &ProtocolHandlerMemory, event: &EventMessage) -> bool {
+    websocket_claims(mem).is_some_and(|claims| {
+        claims.subject_id.as_ref().is_some_and(UserId::is_api)
+            && crate::api::auth_middleware::effective_permissions(app_state, &claims)
+                .contains(event.required_permission())
+    })
+}
+
 /// The payload itself, cloned only if this session is not the last holder.
 ///
 /// The bus keeps the large payloads behind `Arc` so that subscribers who do
@@ -613,7 +622,7 @@ async fn handle_event_message(
     let ProtocolHandler::Default(mem) = handler else {
         return Ok(());
     };
-    if !websocket_can_receive_runtime_events(mem, &event) {
+    if !websocket_can_receive_runtime_events(mem, &event) && !api_user_can_receive(app_state, mem, &event) {
         return Ok(());
     }
 
@@ -1311,8 +1320,12 @@ mod tests {
         .await;
         assert!(matches!(auth_res, Some(ProtocolMessage::Authorized)));
 
+        assert!(super::api_user_can_receive(&state, &mem_api, &EventMessage::RecordingChanged));
+        assert!(!super::api_user_can_receive(&state, &mem_alice, &EventMessage::RecordingChanged), "not an API user");
+
         // Withdraw recording permission in live config
         state.app_config.set_api_proxy(make_api_proxy(shared::model::PlayerRecordingLevel::None)).unwrap();
+        assert!(!super::api_user_can_receive(&state, &mem_api, &EventMessage::RecordingChanged));
 
         let snapshot_res = handle_protocol_message(
             Message::Binary(ProtocolMessage::RecordingSnapshotRequest.to_bytes()?),

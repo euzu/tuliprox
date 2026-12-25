@@ -11,6 +11,10 @@
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
   and starts the next episode when one ends.
+- **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport
+  stream files can be watched from any position, and sound the browser cannot play is converted. With watch progress
+  switched on for the user, a recording goes on where it was left, also in another player of the same user.
+- The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.
 - **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each

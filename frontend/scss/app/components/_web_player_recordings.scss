@@ -1,0 +1,183 @@
+@use '../../size' as size;
+
+.tp__web-player-recordings {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+  background-color: var(--theme-page);
+  color: var(--text-color);
+
+  &__toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    padding: var(--padding-default) var(--padding-larger) 0;
+  }
+
+  &__heading {
+    margin: 0;
+    font-size: var(--font-size-lg);
+    color: var(--text-color);
+  }
+
+  &__search {
+    flex: 1 1 14rem;
+    min-width: 0;
+    max-width: 18rem;
+    margin-inline-start: auto;
+  }
+
+  &__filter {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  &__scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-bottom: var(--padding-larger);
+  }
+
+  &__group-heading {
+    margin: 0;
+    padding: var(--padding-default) var(--padding-larger) 0;
+    font-size: var(--font-size-norm);
+    color: var(--text-color);
+  }
+
+  &__grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(size.$web-player-recording-width, 100%), 1fr));
+    gap: var(--gap-large);
+    padding: var(--padding-micro) var(--padding-larger);
+  }
+
+  &__card {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 11rem;
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-mini);
+    min-width: 0;
+    padding: var(--padding-mini);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius);
+    background-color: color-mix(in srgb, var(--card-background-color) 78%, transparent);
+    color: var(--text-color);
+    text-align: start;
+    box-sizing: border-box;
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        background-color: var(--theme-explorer-row-hover);
+      }
+    }
+  }
+
+  &__badge {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: var(--gap-micro);
+    padding: var(--tag-padding);
+    border-radius: var(--tag-border-radius);
+    background-color: var(--epg-program-active-background-color);
+    color: var(--epg-program-active-color);
+    font-size: var(--font-size-xs);
+    font-weight: 600;
+    white-space: nowrap;
+
+    .svg-icon {
+      width: 0.9rem;
+      height: 0.9rem;
+      fill: currentColor;
+    }
+  }
+
+  &__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--gap-micro) var(--gap-default);
+    min-width: 0;
+    font-size: var(--font-size-xs);
+    color: var(--modest-text-color);
+
+    span {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  &__progress {
+    height: var(--gap-mini);
+    background-color: var(--spinner-color);
+
+    &-fill {
+      height: 100%;
+      background-color: var(--theme-primary-spinner);
+    }
+  }
+
+  &__actions {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--gap-small);
+    margin-top: auto;
+    padding-top: var(--padding-mini);
+  }
+
+  &__status {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--padding-larger) var(--padding-default);
+  }
+}
+
+@media (max-width: size.$mobile-breakpoint) {
+  .tp__web-player-recordings {
+    height: auto;
+    min-height: 100%;
+    overflow: visible;
+
+    &__toolbar {
+      padding: var(--padding-small) var(--padding-small) 0;
+    }
+
+    &__search {
+      flex: 1 1 100%;
+      max-width: none;
+      margin-inline-start: 0;
+    }
+
+    &__filter {
+      flex: 1 1 100%;
+    }
+
+    &__scroll {
+      overflow: visible;
+      padding-bottom: var(--padding-small);
+    }
+
+    &__group-heading {
+      padding: var(--padding-default) var(--padding-small) 0;
+    }
+
+    &__grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--gap-default);
+      padding: var(--padding-mini) var(--padding-small);
+    }
+  }
+}

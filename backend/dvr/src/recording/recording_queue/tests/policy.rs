@@ -101,6 +101,15 @@ fn bulk_transfers_stay_serial_while_live_tasks_promote_in_parallel() {
 }
 
 #[test]
+fn the_dto_names_the_vod_number_once_there_is_one() {
+    let mut recording = task("t", RecordingKind::Live, RecordingTaskState::Completed);
+    recording.vod_id = 0;
+    assert_eq!(recording.to_view(true).vod_id, None);
+    recording.vod_id = 1_000_000_007;
+    assert_eq!(recording.to_view(true).vod_id, Some(1_000_000_007));
+}
+
+#[test]
 fn the_dto_offers_exactly_what_the_transition_graph_permits() {
     // The frontend renders its buttons straight from this set, so a
     // mismatch here is a button that errors when pressed.

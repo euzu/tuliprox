@@ -11,10 +11,20 @@ pub struct WebPlayerClientDto {
     pub audio: Vec<String>,
 }
 
+/// What the page wants to play.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebPlayerTitleDto {
+    /// An entry of the playlist.
+    VirtualId(u32),
+    RecordingId(String),
+}
+
 /// Body of `POST /api/v1/me/player/sessions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebPlayerStartDto {
-    pub virtual_id: u32,
+    #[serde(flatten)]
+    pub title: WebPlayerTitleDto,
     #[serde(default)]
     pub client: WebPlayerClientDto,
     /// Session that ends with this start, usually the title played before.
@@ -61,4 +71,23 @@ pub enum WebPlayerRefusalDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebPlayerErrorDto {
     pub error: WebPlayerRefusalDto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_names_a_title_or_a_recording() {
+        for (json, title) in [
+            (r#"{"virtual_id":7}"#, WebPlayerTitleDto::VirtualId(7)),
+            (r#"{"recording_id":"a"}"#, WebPlayerTitleDto::RecordingId("a".to_string())),
+        ] {
+            let start: WebPlayerStartDto = serde_json::from_str(json).expect("start");
+            assert_eq!(start.title, title);
+            let sent = serde_json::to_value(&start).expect("json");
+            assert_eq!(serde_json::from_value::<WebPlayerStartDto>(sent).expect("start"), start);
+        }
+        assert!(serde_json::from_str::<WebPlayerStartDto>("{}").is_err());
+    }
 }

@@ -352,7 +352,7 @@ fn render_series_seasons(
     let successors: HashMap<u32, Option<Rc<PlayRequest>>> =
         episode_play_requests(&series.details.title, series_id, &series.seasons, episode_progress, progress_loaded)
             .into_iter()
-            .map(|request| (request.virtual_id, request.next_episode.clone()))
+            .filter_map(|request| Some((request.virtual_id()?, request.next_episode.clone())))
             .collect();
     let tabs: Vec<TabItem> = series
         .seasons
@@ -497,7 +497,7 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
                         args.progress_loaded,
                     )
                     .into_iter()
-                    .find(|request| request.virtual_id == ep.virtual_id)
+                    .find(|request| request.virtual_id() == Some(ep.virtual_id))
                     .and_then(|request| request.next_episode.clone());
                     build_hero_play_action(
                         args.translate,

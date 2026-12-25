@@ -4,13 +4,17 @@ use crate::{
         loading_indicator::BusyIndicator,
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
-        web_player::{TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerTitles, WebProgressGate},
+        web_player::{
+            TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerRecordings, WebPlayerTitles,
+            WebProgressGate,
+        },
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
         WebsocketStatus,
     },
     hooks::use_service_context,
     i18n::use_translation,
     provider::DialogProvider,
+    services::RecordingService,
 };
 use std::rc::Rc;
 use yew::{
@@ -23,6 +27,7 @@ const TAB_HOME: &str = "home";
 const TAB_LIVE: &str = "live";
 const TAB_MOVIES: &str = "movies";
 const TAB_SERIES: &str = "series";
+const TAB_RECORDINGS: &str = "recordings";
 const TAB_MUSIC: &str = "music";
 
 fn tab(id: &str, title: String, icon: &str, content: Html) -> TabItem {
@@ -44,6 +49,7 @@ pub fn ApiUserView() -> Html {
     let theme = use_state(Theme::get_current_theme);
     let music_available = use_state(|| false);
     let player_available = use_state(|| false);
+    let recordings_available = use_state(|| false);
     let active_tab = use_state(|| TAB_PLAYLIST.to_string());
     // The player opens first, unless the user already went somewhere.
     let tab_chosen = use_mut_ref(|| false);
@@ -52,8 +58,8 @@ pub fn ApiUserView() -> Html {
     let progress_gate = use_memo((), |()| WebProgressGate::default());
 
     {
-        let (music_available, player_available, active_tab) =
-            (music_available.clone(), player_available.clone(), active_tab.setter());
+        let (music_available, player_available, recordings_available, active_tab) =
+            (music_available.clone(), player_available.clone(), recordings_available.clone(), active_tab.setter());
         let music = Rc::clone(&services.music);
         let tab_chosen = Rc::clone(&tab_chosen);
         use_effect_with((), move |()| {
@@ -65,6 +71,13 @@ pub fn ApiUserView() -> Html {
                             active_tab.set(TAB_HOME.to_string());
                         }
                         player_available.set(true);
+                    }
+                    // The recordings tab needs the read permission and a
+                    // running DVR, checked like the admin preflight does.
+                    let may_read = capabilities.recording_enabled
+                        && capabilities.effective_permissions.iter().any(|name| name == "recording.read");
+                    if may_read && RecordingService::new().ensure_available().await.is_ok() {
+                        recordings_available.set(true);
                     }
                 }
             });
@@ -125,6 +138,10 @@ pub fn ApiUserView() -> Html {
         tabs.push(tab(TAB_LIVE, translate.t("LABEL.LIVE_TV"), "Live", live));
         tabs.push(tab(TAB_MOVIES, translate.t("LABEL.WEB_PLAYER_MOVIES"), "Movie", movies));
         tabs.push(tab(TAB_SERIES, translate.t("LABEL.SERIES"), "Series", series));
+        if *recordings_available {
+            let recordings = while_open(TAB_RECORDINGS, html! { <WebPlayerRecordings /> });
+            tabs.push(tab(TAB_RECORDINGS, translate.t("LABEL.WEB_PLAYER_RECORDINGS"), "Record", recordings));
+        }
     }
     tabs.push(tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> }));
     if *music_available {
@@ -203,7 +220,7 @@ pub fn ApiUserView() -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{TAB_HOME, TAB_LIVE, TAB_MOVIES, TAB_MUSIC, TAB_PLAYLIST, TAB_SERIES};
+    use super::{TAB_HOME, TAB_LIVE, TAB_MOVIES, TAB_MUSIC, TAB_PLAYLIST, TAB_RECORDINGS, TAB_SERIES};
 
     #[test]
     fn tab_ids_stay_stable_for_the_tab_switch() {
@@ -213,5 +230,6 @@ mod tests {
         assert_eq!(TAB_LIVE, "live");
         assert_eq!(TAB_MOVIES, "movies");
         assert_eq!(TAB_SERIES, "series");
+        assert_eq!(TAB_RECORDINGS, "recordings");
     }
 }

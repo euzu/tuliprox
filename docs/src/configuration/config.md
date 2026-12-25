@@ -1811,6 +1811,9 @@ The player has these pages:
   and series.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title.
+* **Recordings**: the finished recordings the user may watch, for users whose `recording` level is `read` or higher.
+  Transport stream files can be watched from any position. MP4, M4V, MOV and WebM files are played as they are, other
+  files such as MKV cannot be played here. With watch progress switched on, a recording goes on where it was left.
 
 When an episode ends, the next one starts after 10 seconds unless it is cancelled. The next episode is known when the
 series was opened from its details page, not from *Continue watching*.
@@ -1824,6 +1827,9 @@ series was opened from its details page, not from *Continue watching*.
 | `P`                      | Picture in picture, if the browser has it |
 | `Page Up`, `Page Down`   | Previous or next channel of the list      |
 | `Esc`                    | Leave full screen, then go back           |
+
+When a stream has several sound tracks or subtitles, they can be chosen below the picture. The browser remembers the
+languages and chooses them again for the next stream that has them. Sound tracks inside a single file are not offered.
 
 In the programme guide the arrow keys move from programme to programme and from channel to channel, `Home` and `End` go
 to the first and last programme of a channel, and `Enter` or `Space` opens the selected one.

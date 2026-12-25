@@ -1086,6 +1086,7 @@ mod tests {
             post_roll_secs: 0,
             completed_at: None,
             filename: None,
+            vod_id: None,
             epg: None,
             rule_id: None,
             occurrence_key: None,

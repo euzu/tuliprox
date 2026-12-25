@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::watch,
 };
@@ -215,7 +215,7 @@ fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGME
 fn has(list: &[String], name: &str) -> bool { list.iter().any(|entry| entry.eq_ignore_ascii_case(name)) }
 
 /// Browsers take the first MPEG audio track they find and fail on layer 2, so that one decides alone.
-fn sound_fits(audio: &[&str], client: &WebPlayerClientDto) -> bool {
+pub fn sound_fits(audio: &[&str], client: &WebPlayerClientDto) -> bool {
     match audio.first() {
         None => true,
         Some(&"mp2") => false,
@@ -294,6 +294,30 @@ fn spawn_converter() -> std::io::Result<Child> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
+}
+
+/// Converts the sound of one finished part.
+pub async fn convert_sound(part: impl AsyncRead) -> std::io::Result<Vec<u8>> {
+    let mut child = spawn_converter()?;
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(std::io::Error::other("no pipes to ffmpeg"));
+    };
+    let feed = async move {
+        tokio::pin!(part);
+        // The end of `stdin` tells the converter that the part is complete.
+        tokio::io::copy(&mut part, &mut stdin).await
+    };
+    let mut converted = Vec::new();
+    let work = async {
+        tokio::try_join!(feed, stdout.read_to_end(&mut converted))?;
+        child.wait().await
+    };
+    let status = tokio::time::timeout(CONVERTER_PATIENCE, work).await??;
+    if status.success() && !converted.is_empty() {
+        Ok(converted)
+    } else {
+        Err(std::io::Error::other(format!("ffmpeg ended with {status}")))
+    }
 }
 
 async fn convert(start: Vec<u8>, mut body: BodyDataStream, output: Output, _permit: TranscodePermit) {

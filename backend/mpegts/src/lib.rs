@@ -11,6 +11,7 @@
 //! repository.
 
 pub mod codecs;
+pub mod file_parts;
 pub mod packet;
 pub mod splice;
 pub mod transport_stream_buffer;

@@ -247,16 +247,13 @@
       }
     }
 
-    > .tp__split-pane__pane--other {
-      display: flex;
-      flex-flow: column;
-      min-height: 0;
+    // Groups, channels and picture share one column, so the picture can stand above the groups.
+    > .tp__split-pane__pane--other,
+    .tp__web-live__watching {
+      display: contents;
     }
 
     .tp__web-live__watching {
-      flex: 1 1 auto;
-      min-height: 0;
-
       > .tp__split-pane__pane--other.tp__web-live__picture {
         order: -1;
         flex: 0 0 auto;
@@ -329,5 +326,17 @@
 @media (hover: none) and (pointer: coarse) {
   .tp__web-player-stage__shortcuts {
     display: none;
+  }
+}
+
+// The track menus are portals in the body, so their items are not under the stage.
+.tp__web-player-tracks {
+  &__anchor {
+    display: inline-flex;
+  }
+
+  &__item.active {
+    background-color: var(--menu-item-hover-background-color);
+    color: var(--menu-item-hover-color);
   }
 }

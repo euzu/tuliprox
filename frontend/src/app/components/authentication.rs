@@ -33,7 +33,7 @@ fn sync_websocket_connection(services: &Services, success: bool) {
         success,
         services.config.ui_config.setup_mode,
         services.auth.has_permission(Permission::SystemRead),
-        services.auth.has_permission(Permission::RecordingRead),
+        services.auth.follows_recordings(),
         services.auth.has_any_permissions(source_view_permissions()),
     ) {
         services.websocket.connect_ws_with_backoff();

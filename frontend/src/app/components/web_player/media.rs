@@ -45,6 +45,31 @@ impl VideoSnapshot {
     }
 }
 
+/// One sound or subtitle track of the title that plays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct VideoTrack {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(rename = "default", default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub forced: bool,
+}
+
+/// The sound and subtitle tracks of the title that plays, as reported by `observeTracks`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct VideoTracksPayload {
+    #[serde(default)]
+    pub audio: Vec<VideoTrack>,
+    #[serde(default)]
+    pub subtitles: Vec<VideoTrack>,
+}
+
 #[wasm_bindgen(module = "/src/app/components/web_player/media.js")]
 extern "C" {
     type Handle;
@@ -56,6 +81,14 @@ extern "C" {
     fn detach(this: &ProgressHandle);
     #[wasm_bindgen(method)]
     fn snapshot(this: &ProgressHandle) -> String;
+
+    type TracksHandle;
+    #[wasm_bindgen(method)]
+    fn detach(this: &TracksHandle);
+    #[wasm_bindgen(method, js_name = chooseAudio)]
+    fn choose_audio(this: &TracksHandle, id: &str);
+    #[wasm_bindgen(method, js_name = chooseSubtitle)]
+    fn choose_subtitle(this: &TracksHandle, id: Option<&str>);
 
     fn capabilities() -> String;
     fn attach(video: &Element, url: &str, is_hls: bool, library: &str, on_failure: &Callback) -> Handle;
@@ -87,6 +120,10 @@ extern "C" {
     pub fn save_progress_on_leave(url: &str, token: Option<String>, body_json: &str);
     #[wasm_bindgen(js_name = observeProgress)]
     fn observe_progress(video: &Element, on_event: &Callback) -> ProgressHandle;
+    #[wasm_bindgen(js_name = observeTracks)]
+    fn observe_tracks(video: &Element, on_change: &Callback) -> TracksHandle;
+    #[wasm_bindgen(js_name = languageName)]
+    fn language_name_js(code: &str, locale: &str) -> String;
 }
 
 /// What this browser plays.
@@ -143,5 +180,40 @@ impl AttachedProgress {
 }
 
 impl Drop for AttachedProgress {
+    fn drop(&mut self) { self.handle.detach(); }
+}
+
+/// The name of `code` in `locale`, or `None` when the browser does not know the code.
+pub fn language_name(code: &str, locale: &str) -> Option<String> {
+    if code.trim().is_empty() {
+        return None;
+    }
+    let name = language_name_js(code, locale);
+    (!name.trim().is_empty()).then_some(name)
+}
+
+/// Attached track observer of a `<video>` element; dropping it calls `detach()` and removes every listener.
+pub struct AttachedTracks {
+    handle: TracksHandle,
+    _callback: Callback,
+}
+
+impl AttachedTracks {
+    pub fn attach(video: &Element, mut on_change: impl FnMut(VideoTracksPayload) + 'static) -> Self {
+        let callback = Callback::new(move |raw: JsValue| {
+            if let Some(payload) = raw.as_string().and_then(|text| serde_json::from_str(&text).ok()) {
+                on_change(payload);
+            }
+        });
+        Self { handle: observe_tracks(video, &callback), _callback: callback }
+    }
+
+    pub fn choose_audio(&self, id: &str) { self.handle.choose_audio(id); }
+
+    /// `None` turns the subtitles off.
+    pub fn choose_subtitle(&self, id: Option<&str>) { self.handle.choose_subtitle(id); }
+}
+
+impl Drop for AttachedTracks {
     fn drop(&mut self) { self.handle.detach(); }
 }

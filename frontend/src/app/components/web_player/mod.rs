@@ -5,15 +5,18 @@ mod home;
 mod live;
 mod media;
 mod progress;
+mod recordings;
 mod stage;
 mod titles;
 mod titles_page;
+mod tracks;
 mod watching;
 
 pub use favourites::*;
 pub use home::*;
 pub use live::*;
 pub use progress::*;
+pub use recordings::*;
 pub use stage::*;
 pub use titles::*;
 pub use titles_page::*;
