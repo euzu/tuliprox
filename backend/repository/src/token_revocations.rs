@@ -52,6 +52,17 @@ pub struct PersistedRevocations {
 }
 
 impl PersistedRevocations {
+    /// The watermark that counts for `subject`.
+    ///
+    /// The one of the subject all administrators share is left out when it only repeats the revocation of a named one
+    /// for older versions, see `revoke_administrator_now`. Without such a name it means all of them.
+    fn watermark(&self, subject: &UserId) -> Option<i64> {
+        let at = *self.by_subject.get(&subject.0)?;
+        let repeats_a_name =
+            || self.by_subject.iter().any(|(revoked, named)| revoked.starts_with(&UserId::web("").0) && *named >= at);
+        (!subject.is_builtin_admin() || !repeats_a_name()).then_some(at)
+    }
+
     /// Moves the watermark of `subject` forward to `at`.
     fn raise(&mut self, subject: &UserId, at: i64) {
         let watermark = self.by_subject.entry(subject.0.clone()).or_insert(at);
@@ -68,9 +79,7 @@ impl PersistedRevocations {
             return true;
         }
         let subject = claims.subject_id.as_ref();
-        // The watermark of the shared subject is only there for older versions, see `revoke_administrator_now`.
-        let own = subject.filter(|subject| !subject.is_builtin_admin());
-        if own.and_then(|subject| self.by_subject.get(&subject.0)).is_some_and(|at| claims.iat <= *at) {
+        if subject.and_then(|subject| self.watermark(subject)).is_some_and(|at| claims.iat <= at) {
             return true;
         }
         // All administrators share one subject, so theirs are found by name. A web player that an administrator opened
@@ -336,6 +345,11 @@ mod tests {
         assert!(!store.is_revoked(&claims_for(shared, 1_000)).await, "alice is not signed out by this version");
         let bob = Claims { username: "bob".to_string(), ..claims_for(shared, 1_000) };
         assert!(store.is_revoked(&bob).await);
+
+        let store = TokenRevocations::empty(PathBuf::new());
+        store.revoke_subject(&UserId::builtin_admin(), 2_000).await.expect("revoke");
+        assert!(store.is_revoked(&claims_for(shared, 2_000)).await, "without a name all administrators are meant");
+        assert!(!store.is_revoked(&claims_for(shared, 2_001)).await);
     }
 
     #[tokio::test]
