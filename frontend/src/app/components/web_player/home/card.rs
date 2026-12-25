@@ -90,6 +90,9 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
                 }
             </div>
             <span class="tp__web-player-home__card-title" aria-hidden="true">{ &data.title }</span>
+            if let Some(subtitle) = data.subtitle.as_deref() {
+                <span class="tp__web-player-home__card-subtitle" aria-hidden="true">{ subtitle }</span>
+            }
         </button>
     }
 }
