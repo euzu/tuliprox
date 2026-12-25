@@ -659,8 +659,15 @@
       align-items: flex-start;
     }
 
+    // The hero is a column here, a flex basis would set the height.
     &__poster {
+      flex: none;
       width: size.$music-card-width;
+    }
+
+    &__info {
+      flex: none;
+      max-width: 100%;
     }
 
     &__episodes {
