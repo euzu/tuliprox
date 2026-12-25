@@ -331,3 +331,15 @@
     display: none;
   }
 }
+
+// The track menus are portals in the body, so their items are not under the stage.
+.tp__web-player-tracks {
+  &__anchor {
+    display: inline-flex;
+  }
+
+  &__item.active {
+    background-color: var(--menu-item-hover-background-color);
+    color: var(--menu-item-hover-color);
+  }
+}

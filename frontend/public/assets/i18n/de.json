@@ -3625,7 +3625,11 @@
     "WEB_PLAYER_RECORDING_RUNNING": "Aufnahme läuft",
     "WEB_PLAYER_RECORDINGS_EMPTY": "Noch keine Aufzeichnungen",
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "Keine Aufzeichnungen gefunden",
-    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Aufzeichnungen konnten nicht geladen werden"
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Aufzeichnungen konnten nicht geladen werden",
+    "WEB_PLAYER_AUDIO_TRACK": "Ton",
+    "WEB_PLAYER_SUBTITLES": "Untertitel",
+    "WEB_PLAYER_SUBTITLES_OFF": "Aus",
+    "WEB_PLAYER_TRACK_NUMBER": "Spur {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

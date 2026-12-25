@@ -3617,7 +3617,11 @@
     "WEB_PLAYER_RECORDING_RUNNING": "Grabando",
     "WEB_PLAYER_RECORDINGS_EMPTY": "Aún no hay grabaciones",
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "No se encontraron grabaciones",
-    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "No se pudieron cargar las grabaciones"
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "No se pudieron cargar las grabaciones",
+    "WEB_PLAYER_AUDIO_TRACK": "Sonido",
+    "WEB_PLAYER_SUBTITLES": "Subtítulos",
+    "WEB_PLAYER_SUBTITLES_OFF": "Desactivados",
+    "WEB_PLAYER_TRACK_NUMBER": "Pista {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

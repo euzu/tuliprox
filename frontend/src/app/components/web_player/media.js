@@ -1,6 +1,15 @@
 // Attaches a title to a video element. hls.js is loaded with the first title that needs it.
 let library;
 
+// The hls.js instance of a video element, for the track observer below.
+const hlsByVideo = new WeakMap();
+// Track observers waiting for (or holding) the hls.js instance of a video element.
+const trackBinders = new WeakMap();
+
+function notifyTrackBinders(video, hls, events) {
+  trackBinders.get(video)?.forEach(bind => bind(hls, events));
+}
+
 function loadLibrary(src) {
   library ??= new Promise((resolve, reject) => {
     const script = document.createElement('script');
@@ -53,6 +62,9 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
     if (closed) return;
     closed = true;
     video.removeEventListener('error', onError);
+    hlsByVideo.delete(video);
+    notifyTrackBinders(video, null);
+    trackBinders.delete(video);
     hls?.destroy();
     video.removeAttribute('src');
     video.load();
@@ -84,6 +96,8 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
       });
       hls.loadSource(url);
       hls.attachMedia(video);
+      hlsByVideo.set(video, { hls, events: Hls.Events });
+      notifyTrackBinders(video, hls, Hls.Events);
     }, () => fail());
   }
   return { detach };
@@ -242,4 +256,196 @@ export function scrollChannelIntoView(virtualId) {
   const byId = document.querySelector(`[data-web-channel-id="${virtualId}"]`);
   const active = byId ?? document.querySelector('.tp__epg__channel-active');
   active?.scrollIntoView({ block: 'nearest' });
+}
+
+// The name of a language in another language, or '' when the browser does not know the code.
+export function languageName(code, locale) {
+  if (!code) return '';
+  try {
+    const name = new Intl.DisplayNames([locale || undefined], { type: 'language' }).of(code);
+    return name && name.toLowerCase() !== code.toLowerCase() ? name : '';
+  } catch {
+    return '';
+  }
+}
+
+const TEXT_KINDS = ['subtitles', 'captions'];
+
+// Reports the sound and subtitle tracks of the attached title and calls back when they change.
+// With hls.js the tracks come from it; its subtitle tracks also appear in `video.textTracks`,
+// so a text track that hls.js already lists is not reported twice. Closed captions and the
+// text tracks of MP4 files or Safari only live in `textTracks` and are reported from there.
+// Which subtitle is on at the start is up to hls.js and the browser: one the stream marks as default, or none.
+// Without hls.js the sound tracks come from `video.audioTracks` where the browser has it.
+export function observeTracks(video, onChange) {
+  let closed = false;
+  let emitting = false;
+  let repeat = false;
+  let session = null;
+
+  const textList = video.textTracks;
+  const audioList = video.audioTracks;
+  const trackKey = (language, label) => `${(language ?? '').toLowerCase()}|${(label ?? '').toLowerCase()}`;
+
+  const readTextTracks = () => [...(textList ?? [])]
+    .map((track, index) => ({ track, index }))
+    .filter(({ track }) => TEXT_KINDS.includes(track.kind));
+
+  // The entries as the caller sees them; hls.js entries win over their textTrack doubles.
+  function readEntries() {
+    const hlsAudio = session?.hls.audioTracks ?? [];
+    const audio = hlsAudio.length
+      ? hlsAudio.map((track, index) => ({
+          id: `hls-audio-${track.id ?? index}`,
+          name: track.name ?? '',
+          language: track.lang ?? '',
+          selected: session.hls.audioTrack === index,
+          default: Boolean(track.default),
+          forced: false,
+          source: 'hls',
+          index,
+        }))
+      : [...(audioList ?? [])].map((track, index) => ({
+          id: `native-audio-${track.id || index}`,
+          name: track.label ?? '',
+          language: track.language ?? '',
+          selected: Boolean(track.enabled),
+          default: false,
+          forced: false,
+          source: 'native',
+          index,
+        }));
+
+    const hlsSubtitles = session?.hls.subtitleTracks ?? [];
+    const seen = new Set(hlsSubtitles.map(track => trackKey(track.lang, track.name)));
+    const subtitles = hlsSubtitles.map((track, index) => ({
+      id: `hls-subtitle-${track.id ?? index}`,
+      name: track.name ?? '',
+      language: track.lang ?? '',
+      selected: session.hls.subtitleTrack === index,
+      default: Boolean(track.default),
+      forced: Boolean(track.forced),
+      source: 'hls',
+      index,
+    }));
+    for (const { track, index } of readTextTracks()) {
+      if (seen.has(trackKey(track.language, track.label))) continue;
+      subtitles.push({
+        id: `text-${index}`,
+        name: track.label ?? '',
+        language: track.language ?? '',
+        selected: track.mode === 'showing',
+        default: false,
+        forced: false,
+        source: 'text',
+        index,
+      });
+    }
+    return { audio, subtitles };
+  }
+
+  const payloadOf = entries => JSON.stringify({
+    audio: entries.audio.map(({ source, index, ...entry }) => entry),
+    subtitles: entries.subtitles.map(({ source, index, ...entry }) => entry),
+  });
+
+  function turnSubtitlesOff() {
+    if (session?.hls.subtitleTracks?.length) session.hls.subtitleTrack = -1;
+    for (const { track } of readTextTracks()) {
+      if (track.mode === 'showing') track.mode = 'hidden';
+    }
+  }
+
+  function emit() {
+    if (closed) return;
+    // The receiver may choose a track at once; what follows from that is reported afterwards.
+    if (emitting) { repeat = true; return; }
+    emitting = true;
+    try {
+      onChange(payloadOf(readEntries()));
+    } finally {
+      emitting = false;
+      if (repeat) { repeat = false; queueMicrotask(emit); }
+    }
+  }
+
+  function chooseAudio(id) {
+    if (closed || !id) return;
+    const entry = readEntries().audio.find(item => item.id === id);
+    if (!entry) return;
+    if (entry.source === 'hls') session.hls.audioTrack = entry.index;
+    else [...audioList].forEach((track, index) => { track.enabled = index === entry.index; });
+    emit();
+  }
+
+  function chooseSubtitle(id) {
+    if (closed) return;
+    const entry = id && readEntries().subtitles.find(item => item.id === id);
+    if (id && !entry) return;
+    turnSubtitlesOff();
+    if (entry) {
+      if (entry.source === 'hls') {
+        session.hls.subtitleTrack = entry.index;
+      } else {
+        textList[entry.index].mode = 'showing';
+      }
+    }
+    emit();
+  }
+
+  function unbind() {
+    if (!session) return;
+    for (const name of session.names) session.hls.off(name, emit);
+    session = null;
+  }
+
+  function bindHls(hls, events) {
+    if (closed || session?.hls === hls) return;
+    unbind();
+    if (!hls) return;
+    const names = [
+      events.AUDIO_TRACKS_UPDATED,
+      events.AUDIO_TRACK_SWITCHED,
+      events.SUBTITLE_TRACKS_UPDATED,
+      events.SUBTITLE_TRACK_SWITCH,
+    ];
+    for (const name of names) hls.on(name, emit);
+    session = { hls, names };
+    emit();
+  }
+
+  let binders = trackBinders.get(video);
+  if (!binders) {
+    binders = new Set();
+    trackBinders.set(video, binders);
+  }
+  binders.add(bindHls);
+  const known = hlsByVideo.get(video);
+  if (known) bindHls(known.hls, known.events);
+
+  textList?.addEventListener('addtrack', emit);
+  textList?.addEventListener('removetrack', emit);
+  textList?.addEventListener('change', emit);
+  audioList?.addEventListener('addtrack', emit);
+  audioList?.addEventListener('removetrack', emit);
+  audioList?.addEventListener('change', emit);
+
+  queueMicrotask(emit);
+
+  return {
+    chooseAudio: id => chooseAudio(id),
+    chooseSubtitle: id => chooseSubtitle(id || null),
+    detach() {
+      if (closed) return;
+      closed = true;
+      binders.delete(bindHls);
+      unbind();
+      textList?.removeEventListener('addtrack', emit);
+      textList?.removeEventListener('removetrack', emit);
+      textList?.removeEventListener('change', emit);
+      audioList?.removeEventListener('addtrack', emit);
+      audioList?.removeEventListener('removetrack', emit);
+      audioList?.removeEventListener('change', emit);
+    },
+  };
 }

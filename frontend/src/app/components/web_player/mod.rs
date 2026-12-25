@@ -9,6 +9,7 @@ mod recordings;
 mod stage;
 mod titles;
 mod titles_page;
+mod tracks;
 mod watching;
 
 pub use favourites::*;

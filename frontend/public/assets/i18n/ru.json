@@ -3617,7 +3617,11 @@
     "WEB_PLAYER_RECORDING_RUNNING": "Идёт запись",
     "WEB_PLAYER_RECORDINGS_EMPTY": "Записей пока нет",
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "Записи не найдены",
-    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Не удалось загрузить записи"
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Не удалось загрузить записи",
+    "WEB_PLAYER_AUDIO_TRACK": "Звук",
+    "WEB_PLAYER_SUBTITLES": "Субтитры",
+    "WEB_PLAYER_SUBTITLES_OFF": "Выключены",
+    "WEB_PLAYER_TRACK_NUMBER": "Дорожка {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

@@ -1,14 +1,21 @@
 use super::{
     controls::{action_for_key, AutoplayCountdown, KeyGuard, PlayerAction, NEXT_EPISODE_COUNTDOWN_SECS, SHORTCUT_HELP},
     home::is_forbidden_error,
-    media::{self, Attached, AttachedProgress, VideoEventKind, VideoProgressPayload, VideoSnapshot},
+    media::{
+        self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoSnapshot,
+        VideoTracksPayload,
+    },
     progress::{PlayProgressTarget, ProgressSaveState, SAVE_INTERVAL_MS},
-    PlayRequest, WebProgressGate,
+    tracks::{
+        store_audio_preference, store_subtitle_off, store_subtitle_preference, StoredChoice, StoredTrackPreferences,
+        WebPlayerTracks,
+    },
+    PlayRequest, RequestGuard, WebProgressGate,
 };
 use crate::{
     app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton},
     hooks::use_key_down,
-    i18n::{use_translation, YewI18n},
+    i18n::{use_active_locale, use_translation, YewI18n},
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
 use gloo_timers::{callback::Interval, future::TimeoutFuture};
@@ -505,6 +512,10 @@ fn shortcuts_dialog(args: ShortcutsDialogArgs<'_>) -> Html {
 #[component]
 pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let translate = use_translation();
+    let locale = use_active_locale();
+    let tracks = use_state(|| Rc::new(VideoTracksPayload::default()));
+    let tracks_holder = use_memo((), |()| Rc::new(RefCell::new(None::<AttachedTracks>)));
+    let tracks_guard = use_memo((), |()| Rc::new(RefCell::new(RequestGuard::new())));
     let shown = use_state(|| Shown::Idle);
     let video = use_node_ref();
     let fallback_gate = use_memo((), |()| WebProgressGate::default());
@@ -644,6 +655,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     {
         let player = Rc::clone(&player);
         let video = video.clone();
+        let (tracks_holder, tracks_guard, tracks_state) =
+            ((*tracks_holder).clone(), (*tracks_guard).clone(), tracks.clone());
         use_effect_with(session.clone(), move |session| {
             let running = session.as_ref().zip(video.cast::<Element>()).map(|(session, video)| {
                 let failing = (Rc::clone(&player), session.session_id.clone());
@@ -669,10 +682,38 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     });
                 });
                 let observer = player.progress.attach_session(&video, progress_enabled);
-                (title, heartbeat, observer, Rc::clone(&player.progress))
+                let holder = Rc::clone(&tracks_holder);
+                let guard = Rc::clone(&tracks_guard);
+                let generation = guard.borrow_mut().begin();
+                tracks_state.set(Rc::new(VideoTracksPayload::default()));
+                let (callback_holder, callback_guard, callback_state) =
+                    (Rc::clone(&holder), Rc::clone(&guard), tracks_state.clone());
+                let (mut stored_audio, mut stored_subtitles) = (StoredChoice::default(), StoredChoice::default());
+                let attached_tracks = AttachedTracks::attach(&video, move |payload: VideoTracksPayload| {
+                    if !callback_guard.borrow().is_current(generation) {
+                        return;
+                    }
+                    let stored = StoredTrackPreferences::load();
+                    let audio_choice = stored_audio.for_tracks(&payload.audio, &stored.audio);
+                    let subtitle_choice = stored_subtitles.for_tracks(&payload.subtitles, &stored.subtitles);
+                    callback_state.set(Rc::new(payload));
+                    if let Some(Some(id)) = audio_choice {
+                        if let Some(handle) = callback_holder.borrow().as_ref() {
+                            handle.choose_audio(&id);
+                        }
+                    }
+                    if let Some(choice) = subtitle_choice {
+                        if let Some(handle) = callback_holder.borrow().as_ref() {
+                            handle.choose_subtitle(choice.as_deref());
+                        }
+                    }
+                });
+                *holder.borrow_mut() = Some(attached_tracks);
+                (title, heartbeat, observer, Rc::clone(&player.progress), holder)
             });
             move || {
-                if let Some((title, heartbeat, observer, progress)) = running {
+                if let Some((title, heartbeat, observer, progress, holder)) = running {
+                    *holder.borrow_mut() = None;
                     if let Some((session_gen, obs)) = observer {
                         progress.detach_session(session_gen, obs);
                     }
@@ -682,6 +723,36 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             }
         });
     }
+
+    let on_choose_audio = {
+        let holder = (*tracks_holder).clone();
+        let payload = (*tracks).clone();
+        use_callback(payload.clone(), move |id: String, _| {
+            if let Some(track) = payload.audio.iter().find(|track| track.id == id) {
+                store_audio_preference(track);
+            }
+            if let Some(handle) = holder.borrow().as_ref() {
+                handle.choose_audio(&id);
+            }
+        })
+    };
+    let on_choose_subtitle = {
+        let holder = (*tracks_holder).clone();
+        let payload = (*tracks).clone();
+        use_callback(payload.clone(), move |choice: Option<String>, _| {
+            match &choice {
+                Some(id) => {
+                    if let Some(track) = payload.subtitles.iter().find(|track| track.id == *id) {
+                        store_subtitle_preference(track);
+                    }
+                }
+                None => store_subtitle_off(),
+            }
+            if let Some(handle) = holder.borrow().as_ref() {
+                handle.choose_subtitle(choice.as_deref());
+            }
+        })
+    };
 
     let retry = {
         let (player, item, progress) = (Rc::clone(&player), props.item.clone(), props.progress);
@@ -789,6 +860,20 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             </div>
             <div class="tp__web-player-stage__toolbar">
                 { props.tools.clone() }
+                {
+                    if session.is_some() {
+                        html! {
+                            <WebPlayerTracks
+                                tracks={(*tracks).clone()}
+                                locale={locale.code.clone()}
+                                on_choose_audio={on_choose_audio}
+                                on_choose_subtitle={on_choose_subtitle}
+                            />
+                        }
+                    } else {
+                        Html::default()
+                    }
+                }
                 { toolbar }
             </div>
             { help_dialog }

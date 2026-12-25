@@ -3625,7 +3625,11 @@
     "WEB_PLAYER_RECORDING_RUNNING": "Kaydediliyor",
     "WEB_PLAYER_RECORDINGS_EMPTY": "Henüz kayıt yok",
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "Kayıt bulunamadı",
-    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Kayıtlar yüklenemedi"
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Kayıtlar yüklenemedi",
+    "WEB_PLAYER_AUDIO_TRACK": "Ses",
+    "WEB_PLAYER_SUBTITLES": "Altyazılar",
+    "WEB_PLAYER_SUBTITLES_OFF": "Kapalı",
+    "WEB_PLAYER_TRACK_NUMBER": "Parça {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

@@ -3625,7 +3625,11 @@
     "WEB_PLAYER_RECORDING_RUNNING": "Recording",
     "WEB_PLAYER_RECORDINGS_EMPTY": "No recordings yet",
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "No recordings found",
-    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Failed to load recordings"
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Failed to load recordings",
+    "WEB_PLAYER_AUDIO_TRACK": "Sound",
+    "WEB_PLAYER_SUBTITLES": "Subtitles",
+    "WEB_PLAYER_SUBTITLES_OFF": "Off",
+    "WEB_PLAYER_TRACK_NUMBER": "Track {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {

@@ -3617,7 +3617,11 @@
     "WEB_PLAYER_RECORDING_RUNNING": "جارٍ التسجيل",
     "WEB_PLAYER_RECORDINGS_EMPTY": "لا توجد تسجيلات بعد",
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "لم يتم العثور على تسجيلات",
-    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "فشل تحميل التسجيلات"
+    "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "فشل تحميل التسجيلات",
+    "WEB_PLAYER_AUDIO_TRACK": "الصوت",
+    "WEB_PLAYER_SUBTITLES": "الترجمة",
+    "WEB_PLAYER_SUBTITLES_OFF": "إيقاف",
+    "WEB_PLAYER_TRACK_NUMBER": "المسار {number}"
   },
   "MESSAGES": {
     "WEB_PLAYER": {
