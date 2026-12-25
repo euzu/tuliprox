@@ -315,6 +315,9 @@ async fn process_immediate_vod_info<E: EventSink + Clone + 'static, M: MetadataU
                         // Resolve delay for inline execution to prevent flooding provider
                         // Only delay if we actually did something (reason is not empty) - logic implies we did
                         if resolve_options.resolve_delay > 0 {
+                            // Others may write the file during the pause.
+                            db_query_holder = None;
+                            _db_lock_holder = None;
                             tokio::time::sleep(Duration::from_secs(u64::from(resolve_options.resolve_delay))).await;
                         }
                     }

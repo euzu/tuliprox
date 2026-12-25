@@ -39,6 +39,7 @@ pub(super) async fn resolve_timeshift_movie(
     published_live: Option<&XtreamPlaylistItem>,
     resolved: &ResolvedStreamTarget,
     action_path: &str,
+    own_archive: Option<&str>,
 ) -> Result<Option<XtreamPlaylistItem>, StatusCode> {
     let Some(channels) = target.vod_catchup_channels() else {
         return Ok(None);
@@ -102,8 +103,12 @@ pub(super) async fn resolve_timeshift_movie(
     if !duration.parse::<u32>().is_ok_and(|n| n > 0) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let start =
-        parse_replay_start(start, &parse_timeshift(user.epg_timeshift.as_deref())).ok_or(StatusCode::BAD_REQUEST)?;
+    // An own archive carries its start in UTC, so the repeated guide hour stays readable.
+    let (start, shift) = match own_archive.and_then(|own| own.split_once('/').map(|(_, utc_start)| utc_start)) {
+        Some(utc_start) => (utc_start, EpgTimeShift::None),
+        None => (start, parse_timeshift(user.epg_timeshift.as_deref())),
+    };
+    let start = parse_replay_start(start, &shift).ok_or(StatusCode::BAD_REQUEST)?;
     let path = get_epg_path_for_target_by_type(&app.app_config.config.load(), target, TargetType::Xtream)
         .ok_or(StatusCode::NOT_FOUND)?;
     let guide = query_epg_channel_or_log(app, &path, &channel.guide_id).await.ok_or(StatusCode::NOT_FOUND)?;
@@ -119,7 +124,7 @@ pub(super) async fn resolve_timeshift_movie(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_replay_start, parse_timeshift, ReplayStart};
+    use super::{parse_replay_start, parse_timeshift, EpgTimeShift, ReplayStart};
 
     #[test]
     fn vod_catchup_wall_clock_respects_dst_and_rejects_ambiguous_hours() {
@@ -128,5 +133,10 @@ mod tests {
         assert_eq!(parse_replay_start("2024-03-31 02:30:00", &madrid), None);
         assert_eq!(parse_replay_start("2024-10-27:02-30", &madrid), None);
         assert_eq!(parse_replay_start("1729992600", &madrid), Some(ReplayStart::Second(1_729_992_600)));
+        assert_eq!(
+            parse_replay_start("2024-10-27:01-30", &EpgTimeShift::None),
+            Some(ReplayStart::Minute(1_729_992_600)),
+            "the same moment as UTC"
+        );
     }
 }

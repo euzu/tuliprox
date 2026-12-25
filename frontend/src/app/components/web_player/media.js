@@ -335,7 +335,8 @@ export function observeTracks(video, onChange) {
       index,
     }));
     for (const { track, index } of readTextTracks()) {
-      if (track.kind === 'subtitles' && seen.has(trackKey(track.language, track.label))) continue;
+      // hls.js also makes a captions track for a subtitle rendition with spoken-dialog characteristics.
+      if (TEXT_KINDS.includes(track.kind) && seen.has(trackKey(track.language, track.label))) continue;
       subtitles.push({
         id: `text-${index}`,
         name: track.label ?? '',

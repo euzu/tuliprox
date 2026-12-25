@@ -431,6 +431,9 @@ async fn process_immediate_series_info<E: EventSink + Clone + 'static, M: Metada
 
                             processed_count += 1;
                             if resolve_options.resolve_delay > 0 {
+                                // Others may write the file during the pause.
+                                db_query_holder = None;
+                                _db_lock_holder = None;
                                 tokio::time::sleep(Duration::from_secs(u64::from(resolve_options.resolve_delay))).await;
                             }
                         }

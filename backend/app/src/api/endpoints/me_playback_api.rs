@@ -13,7 +13,7 @@ use crate::{
             m3u_api::m3u_api_stream,
             me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
-            xtream_api::{xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
+            xtream_api::{m3u_timeshift_resolves_to_hls, xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
         model::{
             AppState, Pace, PlayerArchive, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion,
@@ -38,6 +38,7 @@ use shared::{
         archive_info, Claims, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties,
         TargetType, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto,
         WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
+        XtreamPlaylistItem,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
@@ -261,6 +262,25 @@ async fn plan_item(
     };
     let facts = title_facts(app_state, &item);
     let way = decide(&facts, client)?;
+    // The cutter needs a transport stream: an archive template that leads to a playlist
+    // can be refused here, before a running session is replaced.
+    if way == Way::Segments {
+        if let Some(player_archive) = &archive {
+            let resolved =
+                classify_virtual_id(&app_state.app_config, &app_state.playlists, target, VirtualId::new(virtual_id))
+                    .await;
+            if resolved.group().is_none() {
+                let xtream_item = XtreamPlaylistItem::from(&item);
+                if app_state
+                    .app_config
+                    .get_input_by_name(&item.header.input_name)
+                    .is_some_and(|input| m3u_timeshift_resolves_to_hls(&input, &xtream_item, &player_archive.utc_path))
+                {
+                    return Err(WebPlayerRefusalDto::UnsupportedContainer);
+                }
+            }
+        }
+    }
     let (mode, extension) = match way {
         Way::Direct => (WebPlayerModeDto::Direct, facts.container.unwrap_or_default()),
         Way::SourceHls => (WebPlayerModeDto::Hls, HLS_EXT.trim_start_matches('.').to_string()),
@@ -530,7 +550,7 @@ async fn open_title(
 }
 
 /// The first playlist waits for a segment. Its error is that of a refused start.
-async fn segment_response(segments: &PlayerSegments, file: &str) -> Response {
+async fn segment_response(segments: &PlayerSegments, file: &str, is_head: bool) -> Response {
     let private = (header::CACHE_CONTROL, "private, no-store");
     if file.ends_with(HLS_EXT) {
         if let Err(refusal) = segments.ready().await {
@@ -538,6 +558,21 @@ async fn segment_response(segments: &PlayerSegments, file: &str) -> Response {
         }
         return ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), private], segments.playlist())
             .into_response();
+    }
+    if is_head {
+        // A HEAD request hands no data out, so it must not count as taken.
+        return segments.peek_segment(file).map_or_else(
+            || StatusCode::NOT_FOUND.into_response(),
+            |data| {
+                let mut response = Body::empty().into_response();
+                response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+                if let Ok(length) = HeaderValue::from_str(&data.len().to_string()) {
+                    response.headers_mut().insert(header::CONTENT_LENGTH, length);
+                }
+                response
+            },
+        );
     }
     segments.segment(file).map_or_else(
         || StatusCode::NOT_FOUND.into_response(),
@@ -576,7 +611,7 @@ async fn play(
                 return StatusCode::FORBIDDEN.into_response();
             }
             match (title, segments) {
-                (_, Some(segments)) => segment_response(&segments, &file).await,
+                (_, Some(segments)) => segment_response(&segments, &file, is_head).await,
                 (PlayerTitle::Recording(recording), None) => {
                     if !recording.may_be_watched(&app_state).await {
                         return StatusCode::NOT_FOUND.into_response();

@@ -230,3 +230,45 @@ async fn vod_catchup_published_guide_and_timeshift_agree() {
         }
     }
 }
+
+#[tokio::test]
+async fn own_archive_utc_start_reads_the_repeated_guide_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let (app, target, vid) = publish(dir.path(), &[(now - 7200, now - 3600, "movie/1356670")]).await;
+    let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:12345".parse().unwrap());
+    let mut user = ProxyUserCredentials::default();
+    user.t_is_api_user = true;
+    user.output_clusters = ClusterFlags::all();
+    user.epg_timeshift = Some("Europe/Madrid".into());
+    let user = Arc::new(user);
+    let action_path = "60/2024-10-27:02-30";
+    let stream_id = format!("{vid}.ts");
+    let mut own = ApiStreamRequest::from(ApiStreamContext::Timeshift, "", "", &stream_id, action_path);
+    own.own_archive = Some("60/2024-10-27:01-30");
+    let response = xtream_player_api_stream(
+        &fp,
+        &HeaderMap::new(),
+        &app,
+        &UserApiRequest::default(),
+        own,
+        Some((user.clone(), target.clone())),
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "the UTC start is known, the old programme is gone");
+    let provider = ApiStreamRequest::from(ApiStreamContext::Timeshift, "", "", &stream_id, action_path);
+    let response = xtream_player_api_stream(
+        &fp,
+        &HeaderMap::new(),
+        &app,
+        &UserApiRequest::default(),
+        provider,
+        Some((user, target)),
+        false,
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "without an own archive the repeated hour stays unreadable");
+}

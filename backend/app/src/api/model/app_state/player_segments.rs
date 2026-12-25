@@ -138,9 +138,15 @@ impl Window {
         text
     }
 
-    fn take(&mut self, number: u64) -> Option<Bytes> {
+    fn peek(&self, number: u64) -> Option<Bytes> {
         let index = usize::try_from(number.checked_sub(self.first)?).ok()?;
-        let data = self.segments.get(index)?.data.clone();
+        self.segments.get(index).map(|segment| segment.data.clone())
+    }
+
+    fn take(&mut self, number: u64) -> Option<Bytes> {
+        let data = self.peek(number)?;
+        // A jump ahead counts the skipped segments too, or the reader waits
+        // for segments nobody will ask for.
         self.taken = self.taken.max(number + 1);
         if self.pace == Pace::Viewer {
             self.trim();
@@ -232,13 +238,18 @@ impl PlayerSegments {
 
     pub fn playlist(&self) -> String { lock(&self.window).playlist() }
 
-    /// The segment behind a file name of the playlist.
+    fn segment_number(file: &str) -> Option<u64> { file.strip_prefix("seg-")?.strip_suffix(".ts")?.parse().ok() }
+
+    /// The segment behind a file name of the playlist. Only this hands data out
+    /// and counts as taken by the viewer.
     pub fn segment(&self, file: &str) -> Option<Bytes> {
-        let number = file.strip_prefix("seg-")?.strip_suffix(".ts")?.parse().ok()?;
-        let data = lock(&self.window).take(number);
+        let data = lock(&self.window).take(Self::segment_number(file)?);
         self.was_taken.notify_one();
         data
     }
+
+    /// The segment behind a file name, without counting it as taken. For a HEAD request.
+    pub fn peek_segment(&self, file: &str) -> Option<Bytes> { lock(&self.window).peek(Self::segment_number(file)?) }
 }
 
 /// The writing side of a window. Dropping it marks the end of the stream.
@@ -484,6 +495,34 @@ mod tests {
             assert!(window.take(number).is_some());
         }
         assert_eq!((window.first, window.segments.len() as u64), (40 - READ_SEGMENTS, READ_SEGMENTS));
+    }
+
+    #[test]
+    fn a_head_peek_does_not_move_taken_but_a_jump_ahead_does() {
+        let mut window = Window { pace: Pace::Viewer, ..Window::default() };
+        for _ in 0..6 {
+            window.push(segment(2000, 188, false));
+        }
+        assert!(!window.has_room(), "six wait for the viewer");
+        assert!(window.peek(0).is_some());
+        assert_eq!(window.taken, 0, "a HEAD look must not count");
+        assert!(!window.has_room(), "the reader still waits");
+        // A jump ahead counts the skipped segments, or the reader waits for
+        // segments nobody will ask for.
+        assert!(window.take(5).is_some());
+        assert_eq!(window.taken, 6);
+        assert!(window.has_room());
+    }
+
+    #[tokio::test]
+    async fn a_head_request_does_not_take_a_segment() {
+        let ok = Body::from(short_ts(0x1B, 0x0F));
+        let segments = start(async { Ok((ok, sound(0))) });
+        assert_eq!(segments.ready().await, Ok(()));
+        assert!(segments.peek_segment("seg-0.ts").is_some());
+        assert_eq!(lock(&segments.window).taken, 0);
+        assert!(segments.segment("seg-0.ts").is_some());
+        assert_eq!(lock(&segments.window).taken, 1);
     }
 
     #[test]
