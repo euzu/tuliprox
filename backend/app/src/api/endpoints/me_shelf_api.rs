@@ -2,10 +2,11 @@
 //! - `GET /favourites`: paged visible favourites of the caller, newest first
 //! - `PUT /favourites/{kind}/{virtual_id}`: add one favourite
 //! - `DELETE /favourites/{kind}/{virtual_id}`: remove one favourite
-//! - `GET /continue`: unfinished movies and episodes from watch progress, newest first
+//! - `GET /continue`: unfinished titles and next episodes from watch progress, newest first
 
 use crate::{
     api::{
+        api_utils::{recording_vod_applies, visible_recording_entries},
         auth_middleware::ApiUserContext,
         endpoints::{
             hls_api::user_allows_entry_filter, me_catalog_api::target_skips_cluster,
@@ -25,13 +26,18 @@ use axum::{
 use shared::{
     model::{
         ContinueWatchingItemDto, M3uPlaylistItem, PlayerFavouriteItemDto, PlayerFavouriteKind, PlayerFavouritesPageDto,
-        PlaylistItemType, StreamProperties, TargetType, UserLiveErrorDto, VirtualId, WatchProgressKind, XtreamCluster,
-        XtreamPlaylistItem,
+        PlaylistItemType, SeriesStreamDetailEpisodeProperties, StreamProperties, TargetType, UserLiveErrorDto,
+        VirtualId, WatchProgressDto, WatchProgressKind, XtreamCluster, XtreamPlaylistItem,
     },
     utils::concat_path_leading_slash,
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 use tuliprox_core::model::VodCatalogueSources;
+use tuliprox_dvr::recording::recording_queue::RecordingVodEntry;
 use tuliprox_repository::{
     get_target_id_mapping_file, get_target_storage_path,
     player_favourites_repository::{
@@ -143,6 +149,56 @@ struct ResolvedDisplayItem {
     series_virtual_id: Option<u32>,
 }
 
+struct NextEpisode {
+    virtual_id: u32,
+    title: String,
+    logo: String,
+    duration_secs: Option<u32>,
+}
+
+struct ResolvedEpisode {
+    display: ResolvedDisplayItem,
+    next: Option<NextEpisode>,
+}
+
+/// What the caller did with the episodes so far.
+#[derive(Default)]
+struct EpisodeHistory {
+    watched: HashSet<u32>,
+    /// Position and length of episodes that were not watched to the end.
+    started: HashMap<u32, (u32, Option<u32>)>,
+}
+
+impl EpisodeHistory {
+    fn new(entries: &[WatchProgressDto]) -> Self {
+        let mut history = Self::default();
+        for entry in entries.iter().filter(|entry| entry.kind == WatchProgressKind::Episode) {
+            if entry.watched {
+                history.watched.insert(entry.item_id);
+            } else {
+                history.started.insert(entry.item_id, (entry.position_secs, entry.duration_secs));
+            }
+        }
+        history
+    }
+}
+
+fn continue_item(entry: &WatchProgressDto, display: ResolvedDisplayItem) -> ContinueWatchingItemDto {
+    ContinueWatchingItemDto {
+        kind: entry.kind,
+        virtual_id: entry.item_id,
+        name: display.name,
+        logo: display.logo,
+        group: display.group,
+        position_secs: entry.position_secs,
+        duration_secs: entry.duration_secs,
+        updated_at: entry.updated_at,
+        series_virtual_id: display.series_virtual_id,
+        next: false,
+        recording_id: None,
+    }
+}
+
 struct ShelfItemResolver<'a> {
     app_state: &'a AppState,
     user: &'a ProxyUserCredentials,
@@ -153,6 +209,7 @@ struct ShelfItemResolver<'a> {
     m3u_lookup: Option<M3uUserItemLookup<'a>>,
     xtream_bouquet_filters: HashMap<XtreamCluster, Option<UserBouquetFilter>>,
     vod_sources: Option<VodCatalogueSources>,
+    recordings: Option<HashMap<u32, RecordingVodEntry>>,
 }
 
 impl<'a> ShelfItemResolver<'a> {
@@ -172,6 +229,7 @@ impl<'a> ShelfItemResolver<'a> {
             m3u_lookup: None,
             xtream_bouquet_filters: HashMap::new(),
             vod_sources: None,
+            recordings: None,
         }
     }
 
@@ -381,39 +439,108 @@ impl<'a> ShelfItemResolver<'a> {
         .ok()?
     }
 
-    async fn resolve_continue_item(
+    /// The first episode after `episode_vid` that was not watched. Specials never follow a regular season.
+    fn next_episode(
+        &self,
+        props: Option<&StreamProperties>,
+        episode_vid: u32,
+        watched: &HashSet<u32>,
+    ) -> Option<NextEpisode> {
+        let Some(StreamProperties::Series(series)) = props else {
+            return None;
+        };
+        let episodes = series.details.as_ref()?.episodes.as_ref()?;
+        let current = episodes.iter().find(|ep| ep.id == episode_vid)?;
+        let place = |ep: &SeriesStreamDetailEpisodeProperties| (ep.season, ep.episode_num);
+        episodes
+            .iter()
+            .filter(|ep| ep.id != 0 && place(ep) > place(current) && (current.season > 0 || ep.season == 0))
+            .filter(|ep| !watched.contains(&ep.id))
+            .min_by_key(|ep| place(ep))
+            .map(|ep| NextEpisode {
+                virtual_id: ep.id,
+                title: ep.title.to_string(),
+                logo: self.rewrite_logo(&ep.movie_image, ""),
+                duration_secs: (ep.duration_secs > 0).then_some(ep.duration_secs),
+            })
+    }
+
+    /// The card of an episode: the episode itself, or the next one after a watched one.
+    async fn continue_episode(
         &mut self,
-        kind: WatchProgressKind,
-        virtual_id: u32,
-        stored_series_id: Option<u32>,
-    ) -> Option<ResolvedDisplayItem> {
-        match kind {
-            WatchProgressKind::Movie => {
-                let mut item = self.resolve_favourite(PlayerFavouriteKind::Movie, virtual_id).await?;
-                item.series_virtual_id = None;
-                Some(item)
-            }
-            WatchProgressKind::Episode => self.resolve_episode(virtual_id, stored_series_id).await,
-            WatchProgressKind::Recording => None,
+        entry: &WatchProgressDto,
+        history: &EpisodeHistory,
+    ) -> Option<ContinueWatchingItemDto> {
+        let episode = self.resolve_episode(entry.item_id, entry.series_id, &history.watched).await?;
+        if !entry.watched {
+            return Some(continue_item(entry, episode.display));
         }
+        let next = episode.next?;
+        let mut display = episode.display;
+        if !next.title.is_empty() {
+            display.name = next.title;
+        }
+        if !next.logo.is_empty() {
+            display.logo = next.logo;
+        }
+        let mut item = continue_item(entry, display);
+        item.virtual_id = next.virtual_id;
+        if let Some((position_secs, duration_secs)) = history.started.get(&next.virtual_id) {
+            item.position_secs = *position_secs;
+            item.duration_secs = duration_secs.or(next.duration_secs);
+        } else {
+            item.position_secs = 0;
+            item.duration_secs = next.duration_secs;
+            item.next = true;
+        }
+        Some(item)
+    }
+
+    /// Completed recordings the caller can play, by their play id. Read once per request.
+    async fn recording(&mut self, virtual_id: u32) -> Option<&RecordingVodEntry> {
+        if self.recordings.is_none() {
+            let entries = if recording_vod_applies(self.app_state, self.user, self.target) {
+                visible_recording_entries(self.app_state, self.user, self.target).await
+            } else {
+                Vec::new()
+            };
+            self.recordings = Some(entries.into_iter().map(|entry| (entry.vod_id, entry)).collect());
+        }
+        self.recordings.as_ref()?.get(&virtual_id)
+    }
+
+    async fn continue_recording(&mut self, entry: &WatchProgressDto) -> Option<ContinueWatchingItemDto> {
+        let recording = self.recording(entry.item_id).await?;
+        let display = ResolvedDisplayItem {
+            name: recording.title.clone(),
+            logo: String::new(),
+            group: recording.recording.channel_name.clone().unwrap_or_default(),
+            series_virtual_id: None,
+        };
+        let recording_id = Some(recording.uuid.clone());
+        Some(ContinueWatchingItemDto { recording_id, ..continue_item(entry, display) })
     }
 
     async fn resolve_episode(
         &mut self,
         episode_vid: u32,
         stored_series_id: Option<u32>,
-    ) -> Option<ResolvedDisplayItem> {
+        watched: &HashSet<u32>,
+    ) -> Option<ResolvedEpisode> {
         let parent_vid = self.lookup_episode_parent_vid(episode_vid).await;
         let series_virtual_id = parent_vid.or_else(|| stored_series_id.filter(|&id| id > 0));
         if self.target.has_output(TargetType::Xtream) {
-            return self.resolve_xtream_episode(episode_vid, parent_vid, series_virtual_id).await;
+            return self.resolve_xtream_episode(episode_vid, parent_vid, series_virtual_id, watched).await;
         }
         if self.target.has_output(TargetType::M3u) && !self.target_skips(XtreamCluster::Series) {
             let item = self.m3u_lookup().await?.get(episode_vid).await?;
             if !item.item_type.is_series() {
                 return None;
             }
-            return Some(self.display_from_m3u_episode(&item, episode_vid, series_virtual_id));
+            return Some(ResolvedEpisode {
+                display: self.display_from_m3u_episode(&item, episode_vid, series_virtual_id),
+                next: self.next_episode(item.additional_properties.as_ref(), episode_vid, watched),
+            });
         }
         None
     }
@@ -423,7 +550,8 @@ impl<'a> ShelfItemResolver<'a> {
         episode_vid: u32,
         parent_vid: Option<u32>,
         series_virtual_id: Option<u32>,
-    ) -> Option<ResolvedDisplayItem> {
+        watched: &HashSet<u32>,
+    ) -> Option<ResolvedEpisode> {
         if !self.xtream_cluster_allowed(XtreamCluster::Series) {
             return None;
         }
@@ -435,7 +563,10 @@ impl<'a> ShelfItemResolver<'a> {
         if !self.xtream_item_visible(XtreamCluster::Series, &item, bouquet.as_ref()) {
             return None;
         }
-        Some(self.display_from_xtream_episode(&item, episode_vid, series_virtual_id))
+        Some(ResolvedEpisode {
+            display: self.display_from_xtream_episode(&item, episode_vid, series_virtual_id),
+            next: self.next_episode(item.additional_properties.as_ref(), episode_vid, watched),
+        })
     }
 
     async fn load_xtream_episode_item(&self, episode_vid: u32, parent_vid: Option<u32>) -> Option<XtreamPlaylistItem> {
@@ -672,9 +803,6 @@ pub async fn get_me_shelf_continue(
     api_user: ApiUserContext,
     Query(params): Query<Params>,
 ) -> Response {
-    if let Err((status, code)) = ensure_web_player_enabled(&api_user) {
-        return error_response(status, code);
-    }
     if !api_user.user.player_features.watch_progress {
         return error_response(StatusCode::FORBIDDEN, "feature_disabled");
     }
@@ -689,14 +817,9 @@ pub async fn get_me_shelf_continue(
             Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_progress"),
         }
     };
-    let Ok(progress_entries) = get_progress_list(
-        &progress_path,
-        &app_state.app_config.file_locks,
-        None,
-        Some(false),
-        MAX_PROGRESS_ENTRIES_PER_USER,
-    )
-    .await
+    let Ok(progress_entries) =
+        get_progress_list(&progress_path, &app_state.app_config.file_locks, None, None, MAX_PROGRESS_ENTRIES_PER_USER)
+            .await
     else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_progress");
     };
@@ -704,24 +827,29 @@ pub async fn get_me_shelf_continue(
     let mut resolver = ShelfItemResolver::new(&app_state, &api_user);
     let mut items = Vec::with_capacity(limit);
 
-    for entry in progress_entries {
-        if !matches!(entry.kind, WatchProgressKind::Movie | WatchProgressKind::Episode) {
+    let history = EpisodeHistory::new(&progress_entries);
+    let mut series_done = HashSet::new();
+    for entry in &progress_entries {
+        // Only the episode of a series that was played last decides how it goes on.
+        if entry.series_id.is_some_and(|series_id| series_done.contains(&series_id)) {
             continue;
         }
-        let Some(display) = resolver.resolve_continue_item(entry.kind, entry.item_id, entry.series_id).await else {
+        let item = match entry.kind {
+            WatchProgressKind::Movie if !entry.watched => resolver
+                .resolve_favourite(PlayerFavouriteKind::Movie, entry.item_id)
+                .await
+                .map(|display| continue_item(entry, display)),
+            WatchProgressKind::Recording if !entry.watched => resolver.continue_recording(entry).await,
+            WatchProgressKind::Episode => resolver.continue_episode(entry, &history).await,
+            WatchProgressKind::Movie | WatchProgressKind::Recording => None,
+        };
+        let found_series = item.as_ref().and_then(|item| item.series_virtual_id);
+        let repeated = found_series.is_some_and(|series_id| series_done.contains(&series_id));
+        series_done.extend(entry.series_id.into_iter().chain(found_series));
+        let Some(item) = item.filter(|_| !repeated) else {
             continue;
         };
-        items.push(ContinueWatchingItemDto {
-            kind: entry.kind,
-            virtual_id: entry.item_id,
-            name: display.name,
-            logo: display.logo,
-            group: display.group,
-            position_secs: entry.position_secs,
-            duration_secs: entry.duration_secs,
-            updated_at: entry.updated_at,
-            series_virtual_id: display.series_virtual_id,
-        });
+        items.push(item);
         if items.len() >= limit {
             break;
         }
@@ -1271,6 +1399,7 @@ mod tests {
                 duration_secs: Some(100),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             3000,
             || true,
@@ -1287,6 +1416,7 @@ mod tests {
                 duration_secs: Some(100),
                 watched: Some(true),
                 series_id: None,
+                age_secs: None,
             },
             2500,
             || true,
@@ -1303,6 +1433,7 @@ mod tests {
                 duration_secs: Some(100),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             2400,
             || true,
@@ -1319,6 +1450,7 @@ mod tests {
                 duration_secs: Some(120),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             1000,
             || true,
@@ -1335,6 +1467,7 @@ mod tests {
                 duration_secs: Some(2400),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             2000,
             || true,
@@ -1353,6 +1486,7 @@ mod tests {
                 duration_secs: Some(2400),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             2000,
             || true,
@@ -1398,6 +1532,102 @@ mod tests {
         let one: Vec<ContinueWatchingItemDto> = serde_json::from_slice(&bl).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].virtual_id, 201);
+    }
+
+    fn series_with_episodes(virtual_id: u32, episodes: &[(u32, u32, u32)]) -> XtreamPlaylistItem {
+        let episodes = episodes.iter().map(|&(id, season, episode_num)| SeriesStreamDetailEpisodeProperties {
+            id,
+            season,
+            episode_num,
+            title: format!("S{season}E{episode_num}").intern(),
+            duration_secs: 2400,
+            ..Default::default()
+        });
+        let details = SeriesStreamDetailProperties::new(None, Vec::new(), Some(episodes.collect()));
+        let props =
+            StreamProperties::Series(Box::new(SeriesStreamProperties { details: Some(details), ..Default::default() }));
+        xtream_item(
+            virtual_id,
+            XtreamCluster::Series,
+            PlaylistItemType::SeriesInfo,
+            "Drama",
+            "Show",
+            "http://cdn.example/show.png",
+            Some(props),
+        )
+    }
+
+    /// Reports an episode of series 200 and returns `(id, position, next)` of the whole list.
+    async fn after_episode(
+        env: &ShelfTestEnv,
+        app: &Router,
+        token: &str,
+        (episode, position_secs, watched): (u32, u32, bool),
+        now: u64,
+    ) -> Vec<(u32, u32, bool)> {
+        update_progress(
+            &watch_progress_path(env.dir.path(), "alice").unwrap(),
+            &env.app_state.app_config.file_locks,
+            WatchProgressKind::Episode,
+            episode,
+            WatchProgressUpdateDto {
+                position_secs,
+                duration_secs: Some(2400),
+                watched: Some(watched),
+                series_id: Some(200),
+                age_secs: None,
+            },
+            now,
+            || true,
+        )
+        .await
+        .unwrap();
+        let (status, _, body) = call(app, Method::GET, "/api/v1/me/shelf/continue", token).await;
+        assert_eq!(status, StatusCode::OK);
+        let items: Vec<ContinueWatchingItemDto> = serde_json::from_slice(&body).unwrap();
+        items.iter().map(|item| (item.virtual_id, item.position_secs, item.next)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_series_goes_on_with_the_next_episode_without_the_web_player() {
+        let users = vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![user_dto("alice", false, true, None, None)],
+        }];
+        let env = setup_env(vec![make_target("main", 1, vec![xtream_output()], false)], users);
+        let cfg = env.app_state.app_config.config.load_full();
+        // Not in order, with a special and a gap in the numbers.
+        let episodes = [(211, 2, 1), (290, 0, 1), (203, 1, 4), (201, 1, 1), (202, 1, 2)];
+        store_xtream(&cfg, "main", XtreamCluster::Series, vec![series_with_episodes(200, &episodes)]);
+        let records = episodes.iter().map(|&(id, _, _)| {
+            VirtualIdRecord::new(
+                id,
+                VirtualId::new(id),
+                PlaylistItemType::Series,
+                VirtualId::new(200),
+                UUIDType::default(),
+            )
+        });
+        store_id_mapping(&cfg, "main", records.collect());
+        let app = router(&env.app_state);
+        let alice = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+
+        assert_eq!(after_episode(&env, &app, &alice, (201, 600, false), 1000).await, [(201, 600, false)]);
+        assert_eq!(after_episode(&env, &app, &alice, (201, 2400, true), 1001).await, [(202, 0, true)]);
+        // Started, then the first one was watched again: the second one keeps its position.
+        assert_eq!(after_episode(&env, &app, &alice, (202, 300, false), 1002).await, [(202, 300, false)]);
+        assert_eq!(after_episode(&env, &app, &alice, (201, 2400, true), 1003).await, [(202, 300, false)]);
+        // The one after it was watched already.
+        assert_eq!(after_episode(&env, &app, &alice, (203, 2400, true), 1004).await, [(211, 0, true)]);
+        assert_eq!(after_episode(&env, &app, &alice, (202, 2400, true), 1005).await, [(211, 0, true)]);
+        // The last one ends the series, also with an episode that was never finished.
+        assert_eq!(after_episode(&env, &app, &alice, (201, 700, false), 1006).await, [(201, 700, false)]);
+        assert_eq!(after_episode(&env, &app, &alice, (211, 2400, true), 1007).await, []);
+        // Nothing follows a special but another special.
+        assert_eq!(after_episode(&env, &app, &alice, (290, 2400, true), 1008).await, []);
+
+        let (favourites, _, _) = call(&app, Method::GET, "/api/v1/me/shelf/favourites", &alice).await;
+        assert_eq!(favourites, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1459,7 +1689,13 @@ mod tests {
             &env.app_state.app_config.file_locks,
             WatchProgressKind::Episode,
             31,
-            WatchProgressUpdateDto { position_secs: 60, duration_secs: Some(600), watched: None, series_id: Some(30) },
+            WatchProgressUpdateDto {
+                position_secs: 60,
+                duration_secs: Some(600),
+                watched: None,
+                series_id: Some(30),
+                age_secs: None,
+            },
             1500,
             || true,
         )
@@ -1502,20 +1738,25 @@ mod tests {
         let target = make_target("main", 1, vec![xtream_output()], false);
         let users = vec![TargetUserDto {
             target: "main".to_string(),
-            credentials: vec![user_dto("no_web", false, true, None, None), user_dto("ok", true, true, None, None)],
+            credentials: vec![
+                user_dto("no_web", false, true, None, None),
+                user_dto("no_progress", true, false, None, None),
+                user_dto("ok", true, true, None, None),
+            ],
         }];
         let env = setup_env(vec![target], users);
         let app = router(&env.app_state);
         let no_web = create_jwt_api_user(&env.web_auth, "no_web", UserId::api("no_web")).unwrap();
+        let no_progress = create_jwt_api_user(&env.web_auth, "no_progress", UserId::api("no_progress")).unwrap();
         let ok = create_jwt_api_user(&env.web_auth, "ok", UserId::api("ok")).unwrap();
 
-        for (method, uri) in [
-            (Method::GET, "/api/v1/me/shelf/favourites"),
-            (Method::PUT, "/api/v1/me/shelf/favourites/live/1"),
-            (Method::DELETE, "/api/v1/me/shelf/favourites/live/1"),
-            (Method::GET, "/api/v1/me/shelf/continue"),
+        for (method, uri, user) in [
+            (Method::GET, "/api/v1/me/shelf/favourites", &no_web),
+            (Method::PUT, "/api/v1/me/shelf/favourites/live/1", &no_web),
+            (Method::DELETE, "/api/v1/me/shelf/favourites/live/1", &no_web),
+            (Method::GET, "/api/v1/me/shelf/continue", &no_progress),
         ] {
-            let (st, _, body) = call(&app, method, uri, &no_web).await;
+            let (st, _, body) = call(&app, method, uri, user).await;
             assert_eq!(st, StatusCode::FORBIDDEN, "{uri}");
             assert_eq!(serde_json::from_slice::<UserLiveErrorDto>(&body).unwrap().error, "feature_disabled");
         }

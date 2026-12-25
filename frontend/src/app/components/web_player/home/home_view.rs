@@ -23,9 +23,13 @@ use crate::{
         HOME_SEARCH_LIMIT,
     },
 };
+use gloo_events::EventListener;
 use gloo_timers::callback::Timeout;
 use shared::model::{CatalogTitleDto, ContinueWatchingItemDto, PlayerFavouritesPageDto, SearchRequest};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use yew::{platform::spawn_local, prelude::*};
 
 #[derive(Properties, Clone, PartialEq)]
@@ -153,6 +157,8 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
 /// How far ahead the programmes of the on-now row are read.
 const ON_NOW_GUIDE_SECS: i64 = 3600;
 const ON_NOW_TICK_MS: u32 = 60_000;
+/// Time in the background after which the continue row is read again.
+const REFRESH_AFTER_AWAY_MS: f64 = 30_000.0;
 
 fn document_hidden() -> bool { web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden()) }
 
@@ -413,6 +419,45 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                 }
             }
             move || drop(timer)
+        });
+    }
+    {
+        // Another device may have gone on with a title while this page was in the background.
+        let (service, live, gate, dispatcher, continue_guard) = (
+            Rc::clone(&service),
+            Rc::clone(&live_service),
+            progress_gate.clone(),
+            page.dispatcher(),
+            continue_guard.clone(),
+        );
+        use_effect_with((), move |()| {
+            let away_since = Cell::new(None::<f64>);
+            let document = web_sys::window().and_then(|window| window.document());
+            let listener = document.map(|document| {
+                EventListener::new(&document, "visibilitychange", move |_| {
+                    let now = js_sys::Date::now();
+                    if document_hidden() {
+                        away_since.set(Some(now));
+                        return;
+                    }
+                    let away_ms = away_since.take().map_or(0.0, |since| now - since);
+                    if away_ms < REFRESH_AFTER_AWAY_MS || gate.is_forbidden() {
+                        return;
+                    }
+                    let (service, live, gate) = (Rc::clone(&service), Rc::clone(&live), gate.clone());
+                    let (page, continue_guard) = (dispatcher.clone(), continue_guard.clone());
+                    let generation = continue_guard.borrow_mut().begin();
+                    spawn_local(async move {
+                        // Without an answer the row stays as it is.
+                        if let Ok((row, _)) = fetch_row(&service, &live, &gate, HomeRowKind::ContinueWatching).await {
+                            if continue_guard.borrow().is_current(generation) {
+                                page.dispatch(RowUpdate(HomeRowKind::ContinueWatching, row));
+                            }
+                        }
+                    });
+                })
+            });
+            move || drop(listener)
         });
     }
     let retry_search = {

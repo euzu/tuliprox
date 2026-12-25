@@ -173,16 +173,18 @@ pub fn action_for_favourite(item: &PlayerFavouriteItemDto) -> HomeAction {
     }
 }
 
-/// Movies and episodes from continue watching play at once.
+/// Titles from continue watching play at once.
 pub fn action_for_continue(item: &ContinueWatchingItemDto) -> HomeAction {
-    let progress =
-        matches!(item.kind, WatchProgressKind::Movie | WatchProgressKind::Episode).then_some(PlayProgressTarget {
-            kind: item.kind,
-            item_id: item.virtual_id,
-            series_id: (item.kind == WatchProgressKind::Episode).then_some(item.series_virtual_id).flatten(),
-            start_secs: Some(item.position_secs),
-        });
-    HomeAction::Play(PlayRequest::new(item.virtual_id, item.name.clone(), progress))
+    let progress = Some(PlayProgressTarget {
+        kind: item.kind,
+        item_id: item.virtual_id,
+        series_id: (item.kind == WatchProgressKind::Episode).then_some(item.series_virtual_id).flatten(),
+        start_secs: Some(item.position_secs),
+    });
+    HomeAction::Play(match &item.recording_id {
+        Some(id) => PlayRequest::recording(id.clone(), item.name.clone(), progress),
+        None => PlayRequest::new(item.virtual_id, item.name.clone(), progress),
+    })
 }
 
 pub fn action_for_catalog(kind: TitleKind, item: &CatalogTitleDto) -> HomeAction {
@@ -541,6 +543,8 @@ mod tests {
             duration_secs: Some(1200),
             updated_at: 2,
             series_virtual_id: None,
+            next: false,
+            recording_id: None,
         }
     }
 
@@ -752,6 +756,21 @@ mod tests {
                     kind: WatchProgressKind::Episode,
                     item_id: 22,
                     series_id: Some(200),
+                    start_secs: Some(600),
+                }),
+            ))
+        );
+        let mut recording = continue_item(WatchProgressKind::Recording, 24);
+        recording.recording_id = Some("rec-24".to_string());
+        assert_eq!(
+            action_for_continue(&recording),
+            HomeAction::Play(PlayRequest::recording(
+                "rec-24".to_string(),
+                "Continue 24".to_string(),
+                Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Recording,
+                    item_id: 24,
+                    series_id: None,
                     start_secs: Some(600),
                 }),
             ))

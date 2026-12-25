@@ -2717,7 +2717,7 @@ mod recording_vod {
     fn recording_bytes() -> Vec<u8> { (0..=255u8).collect() }
 
     struct RecordingVodEnv {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         app_state: Arc<AppState>,
         target: Arc<ConfigTarget>,
         vod_id: u32,
@@ -2911,7 +2911,7 @@ mod recording_vod {
         .await;
         let vod_id = app_state.recording.queue.finished.read().await[0].vod_id;
 
-        RecordingVodEnv { _dir: dir, app_state, target, vod_id }
+        RecordingVodEnv { dir, app_state, target, vod_id }
     }
 
     async fn env(recording: PlayerRecordingLevel) -> RecordingVodEnv { env_inner(recording, None, false).await }
@@ -2923,6 +2923,62 @@ mod recording_vod {
             action: action.to_string(),
             ..UserApiRequest::default()
         }
+    }
+
+    /// Reports the recording of the environment as half watched and reads the continue list of `username`.
+    async fn continue_list(env: &RecordingVodEnv, username: &str) -> Vec<shared::model::ContinueWatchingItemDto> {
+        use crate::api::{auth_middleware::ApiUserContext, endpoints::me_shelf_api::get_me_shelf_continue};
+        use tuliprox_repository::watch_progress_repository::{update_progress, watch_progress_path};
+
+        let (user, target) = env.app_state.app_config.get_target_for_username(username).expect("user");
+        let mut user = (*user).clone();
+        user.player_features.watch_progress = true;
+        let config_path = env.app_state.app_config.paths.load().config_path.clone();
+        update_progress(
+            &watch_progress_path(std::path::Path::new(&config_path), username).expect("path"),
+            &env.app_state.app_config.file_locks,
+            shared::model::WatchProgressKind::Recording,
+            env.vod_id,
+            shared::model::WatchProgressUpdateDto {
+                position_secs: 60,
+                duration_secs: Some(600),
+                watched: None,
+                series_id: None,
+                age_secs: None,
+            },
+            1000,
+            || true,
+        )
+        .await
+        .expect("saved");
+        let claims = tuliprox_core::model::api_user_claims(&user);
+        let context = ApiUserContext { claims, user: Arc::new(user), target };
+        let response = get_me_shelf_continue(
+            axum::extract::State(Arc::clone(&env.app_state)),
+            context,
+            axum::extract::Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        serde_json::from_slice(&body).expect("items")
+    }
+
+    #[tokio::test]
+    async fn a_started_recording_is_in_the_continue_list_of_those_who_see_it() {
+        let env = env(PlayerRecordingLevel::Private).await;
+        let mut paths = (**env.app_state.app_config.paths.load()).clone();
+        paths.config_path = env.dir.path().to_string_lossy().into_owned();
+        env.app_state.app_config.paths.store(Arc::new(paths));
+
+        let items = continue_list(&env, "alice").await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, shared::model::WatchProgressKind::Recording);
+        assert_eq!((items[0].virtual_id, items[0].position_secs), (env.vod_id, 60));
+        assert_eq!((items[0].name.as_str(), items[0].recording_id.as_deref()), ("Film", Some("alice-film")));
+        // A private recording of somebody else, and no right to recordings.
+        assert_eq!(continue_list(&env, "bob").await, []);
+        assert_eq!(continue_list(&env, "carol").await, []);
     }
 
     /// Caches a movie so the playlist iterator publishes it for the target.

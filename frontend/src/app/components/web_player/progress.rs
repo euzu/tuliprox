@@ -300,6 +300,7 @@ impl ActiveTitle {
                 duration_secs,
                 watched: Some(watched),
                 series_id: self.series_id,
+                age_secs: None,
             },
         })
     }

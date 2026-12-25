@@ -1157,9 +1157,18 @@ original `added_at`). Returns `404 {"error":"not_found"}` when missing or hidden
 
 `DELETE /api/v1/me/shelf/favourites/{kind}/{virtual_id}` removes an entry (`204 No Content`, also when absent or hidden).
 
-`GET /api/v1/me/shelf/continue?limit=N` (default `20`, clamped to `1..50`) returns unfinished visible movies and episodes
-from stored watch progress, newest `updated_at` first. Also requires `player_features.watch_progress: true`, otherwise
-answers `403 {"error":"feature_disabled"}`. Episodes include `series_virtual_id` when known.
+`GET /api/v1/me/shelf/continue?limit=N` (default `20`, clamped to `1..50`) returns what the user can go on with, newest
+`updated_at` first. It needs `player_features.watch_progress: true`, otherwise it answers
+`403 {"error":"feature_disabled"}`; unlike the favourites it does not need `web_player`, so an app can use it as well. It
+holds titles the user may see:
+
+- movies, episodes and recordings that were started and not watched to the end. Recordings need the right to read
+  recordings and a target with Xtream output; they carry `recording_id`, their id in the recordings API;
+- the next episode of a series whose last played episode was watched to the end. It has `next: true` and position `0`
+  when it was not started yet. Episodes that were watched already are skipped, and a special (season 0) never follows a
+  regular season. The next episode comes from stored details, the provider is not asked.
+
+A series is listed once, with the episode played last. Episodes include `series_virtual_id` when known.
 
 ```json
 {
@@ -2035,11 +2044,18 @@ curl -s -X PUT "$BASE_URL/api/v1/me/progress/episode/4711" \
 | `duration_secs` | int  | no       | Total length; enables the automatic `watched` calculation |
 | `watched`       | bool | no       | Explicit override; wins over the automatic calculation    |
 | `series_id`     | int  | no       | Series id, so a client can group episodes                 |
+| `age_secs`      | int  | no       | How long ago the position was reached, for late reports   |
 
 Success is `204 No Content`. The request body limit is 4 KiB (`413` above it). A missing JSON content type answers `415`,
 malformed JSON `400`, and a well-formed body with the wrong field types `422`. If the user was deleted while the request
 was being processed, the answer is `401`. Omitted `duration_secs` and `series_id` keep the stored values; omit them to
 update only the position.
+
+**Late reports.** The last report wins. A client that could not reach the server keeps the last position of each title
+and sends it later with `age_secs`, the seconds that passed since. The server works out the time from it, so the clock of
+the device does not matter. When a newer position is stored, for example from the living room TV, the report is dropped
+and the answer is `409 Conflict` with the stored record; use that one. A deleted record leaves no trace, so a late report
+creates it again.
 
 `watched` is derived when the client does not send it:
 
@@ -2068,30 +2084,45 @@ curl -s "$BASE_URL/api/v1/me/progress?kind=episode&watched=false&limit=20" \
 ```
 
 The list returns an array of the same objects, newest `updated_at` first. Query parameters: `kind` (filter), `watched`
-(`true`/`false` filter), and `limit` (default `50`, clamped to `1..=200`). A single unknown item answers `404` with an
+(`true`/`false` filter), and `limit` (default `50`, clamped to `1..=500`). A single unknown item answers `404` with an
 empty body.
+
+The list carries an `ETag`. Send it back in `If-None-Match`; as long as nothing changed the answer is `304 Not Modified`
+without a body.
 
 #### Delete progress
 
 `DELETE /api/v1/me/progress/{kind}/{item_id}` removes one entry; `DELETE /api/v1/me/progress` removes all entries of
 the caller. Both answer `204 No Content`, also when nothing existed.
 
+#### Changes from other devices
+
+Clients of the [player event stream](#412-player-event-stream) get `progress_changed` with the whole record, and
+`progress_removed`, right after the change was stored. Without the event stream, read the list with `If-None-Match` when
+the app starts and when it comes back to the front.
+
 #### Storage and limits
 
 Progress is stored per user in `{config_path}/user_settings/api/<encoded-username>.json`, written atomically under the
 file lock. It is capped at 500 entries per user and 180 days of retention; the oldest entries are dropped first. The
 file is removed together with the user, like the user settings; deleting a playlist user also deletes all of their
-recording rules. There is no server-side merge across devices beyond last-write-wins per item.
+recording rules.
 
 #### Recommended client flow: resume watching
 
-1. On start, request `GET /api/v1/me/capabilities`; continue only when `watch_progress` is `true`.
+1. On start, request `GET /api/v1/me/capabilities`; continue only when `watch_progress` is `true`. Show
+   `GET /api/v1/me/shelf/continue` as the first row of the app.
 2. When the user opens a movie, episode, or recording, call `GET /api/v1/me/progress/{kind}/{item_id}`; on `404` start
    at `0`.
 3. Seek to `position_secs` (offer "resume" when it is below `duration_secs - 60`).
-4. Send `PUT` every ~30 seconds and once when playback pauses or ends. Include `duration_secs` so the server can set
-   `watched` automatically.
-5. Wipe an item with `DELETE .../{kind}/{item_id}` when the user chooses "start over"; use the collection `DELETE` for
+4. Send `PUT` every ~30 seconds and once when playback pauses, stops or ends, also when the app goes to the
+   background. Include `duration_secs` so the server can set `watched` automatically, and `series_id` for episodes. Do
+   not report before the title went on at its saved position, or the start overwrites it.
+5. Keep the last position on the device when a `PUT` fails for lack of a network, and send it with `age_secs` once the
+   server answers again. On `409` take the record of the answer.
+6. On `progress_changed` update the bars in the lists, but do not move a title that is playing on this device. The device
+   that sent the report gets the event too. Drop an event whose `updated_at` is older than the record you have.
+7. Wipe an item with `DELETE .../{kind}/{item_id}` when the user chooses "start over"; use the collection `DELETE` for
    a logout-repair action.
 
 ### 4.12 Player event stream
@@ -2141,6 +2172,8 @@ Every frame is JSON text with a `type` tag. The first frame is always:
 | `failover_member_switched` | `{"type":"failover_member_switched","group_virtual_id":9001,"from_member_vid":2001,"to_member_vid":2002}` |
 | `recording_finished`       | `{"type":"recording_finished","id":"3f6a1e0c-...","state":"completed"}`                                   |
 | `connection_denied`        | `{"type":"connection_denied","max_connections":2}`                                                        |
+| `progress_changed`         | `{"type":"progress_changed","kind":"movie","item_id":20,"position_secs":90,...}`                          |
+| `progress_removed`         | `{"type":"progress_removed","kind":"movie","item_id":20}`                                                 |
 | `resync_required`          | `{"type":"resync_required"}`                                                                              |
 | `error`                    | `{"type":"error","code":"unauthorized"}`                                                                  |
 
@@ -2148,6 +2181,10 @@ Every frame is JSON text with a `type` tag. The first frame is always:
   (higher priority or capacity), or `stopped` (the caller ended it with `DELETE /api/v1/me/streams/{uid}`).
 - `failover_member_switched`: an own active stream on a failover group moved to another member. Only target virtual ids
   are sent. Requires `source_switch`.
+- `progress_changed`: a watch position of the user was stored, by any device. The frame holds the record as in
+  `GET /api/v1/me/progress/{kind}/{item_id}`. Requires `watch_progress`.
+- `progress_removed`: a watch position was removed. Without `kind` and `item_id` all of them were. Requires
+  `watch_progress`.
 - `recording_finished`: a recording of the caller or a visible shared recording reached `completed` or `failed`.
   Requires recording level `read` or higher; the visibility rule is the same as for the recording snapshot.
 - `connection_denied`: one of the caller's connection attempts was refused; `max_connections` is the limit that applied.

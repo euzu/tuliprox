@@ -108,13 +108,13 @@ where
 {
     mutate_user_json_entries(path, locks, "favourites", check_user_exists, move |entries: &mut Vec<FavouriteEntry>| {
         if entries.iter().any(|e| e.kind == kind && e.virtual_id == virtual_id) {
-            return Ok(false);
+            return Ok((false, ()));
         }
         if entries.len() >= MAX_FAVOURITES_PER_USER {
             return Err(FavouritesError::TooManyFavourites);
         }
         entries.push(FavouriteEntry { kind, virtual_id, added_at: server_now_secs });
-        Ok(true)
+        Ok((true, ()))
     })
     .await
     .map_err(FavouritesError::from)
@@ -134,7 +134,7 @@ where
     mutate_user_json_entries(path, locks, "favourites", check_user_exists, move |entries: &mut Vec<FavouriteEntry>| {
         let prev_len = entries.len();
         entries.retain(|e| !(e.kind == kind && e.virtual_id == virtual_id));
-        Ok::<bool, FavouritesError>(entries.len() != prev_len)
+        Ok::<_, FavouritesError>((entries.len() != prev_len, ()))
     })
     .await
     .map_err(FavouritesError::from)
