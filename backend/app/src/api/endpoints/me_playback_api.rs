@@ -543,7 +543,10 @@ async fn real_start(app_state: &Arc<AppState>, session_id: &str, asked: u32) -> 
     };
     // The page waits for this segment anyway. A failure reaches it with the playlist.
     let _ = timeout(LENGTH_PATIENCE, segments.ready()).await;
-    segments.start_clock().and_then(|clock| u32::try_from((clock + Duration::from_millis(500)).as_secs()).ok()).unwrap_or(asked)
+    segments
+        .start_clock()
+        .and_then(|clock| u32::try_from((clock + Duration::from_millis(500)).as_secs()).ok())
+        .unwrap_or(asked)
 }
 
 /// The name in the token, empty without web authentication.
