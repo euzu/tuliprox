@@ -134,11 +134,7 @@ pub(super) struct StoredChoice {
 
 impl StoredChoice {
     /// Like [`desired_choice`], but only for a list that differs from the last one.
-    pub(super) fn for_tracks(
-        &mut self,
-        tracks: &[VideoTrack],
-        preference: &TrackPreference,
-    ) -> Option<Option<String>> {
+    pub(super) fn for_tracks(&mut self, tracks: &[VideoTrack], preference: &TrackPreference) -> Option<Option<String>> {
         if self.seen.iter().eq(tracks.iter().map(|track| &track.id)) {
             return None;
         }

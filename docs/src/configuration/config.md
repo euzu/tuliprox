@@ -1828,6 +1828,9 @@ series was opened from its details page, not from *Continue watching*.
 | `Page Up`, `Page Down`   | Previous or next channel of the list      |
 | `Esc`                    | Leave full screen, then go back           |
 
+When a stream has several sound tracks or subtitles, they can be chosen below the picture. The browser remembers the
+languages and chooses them again for the next stream that has them. Sound tracks inside a single file are not offered.
+
 In the programme guide the arrow keys move from programme to programme and from channel to channel, `Home` and `End` go
 to the first and last programme of a channel, and `Enter` or `Space` opens the selected one.
 

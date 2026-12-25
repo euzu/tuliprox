@@ -279,8 +279,7 @@ const TEXT_KINDS = ['subtitles', 'captions'];
 // Without hls.js the sound tracks come from `video.audioTracks` where the browser has it.
 export function observeTracks(video, onChange) {
   let closed = false;
-  let emitting = false;
-  let repeat = false;
+  let pending = false;
   let session = null;
 
   const textList = video.textTracks;
@@ -356,17 +355,15 @@ export function observeTracks(video, onChange) {
     }
   }
 
+  // Reports once after everything that happens now. hls.js makes its own first choice after its
+  // events, so a choice made by the receiver has to come later.
   function emit() {
-    if (closed) return;
-    // The receiver may choose a track at once; what follows from that is reported afterwards.
-    if (emitting) { repeat = true; return; }
-    emitting = true;
-    try {
-      onChange(payloadOf(readEntries()));
-    } finally {
-      emitting = false;
-      if (repeat) { repeat = false; queueMicrotask(emit); }
-    }
+    if (closed || pending) return;
+    pending = true;
+    queueMicrotask(() => {
+      pending = false;
+      if (!closed) onChange(payloadOf(readEntries()));
+    });
   }
 
   function chooseAudio(id) {
@@ -430,7 +427,7 @@ export function observeTracks(video, onChange) {
   audioList?.addEventListener('removetrack', emit);
   audioList?.addEventListener('change', emit);
 
-  queueMicrotask(emit);
+  emit();
 
   return {
     chooseAudio: id => chooseAudio(id),
