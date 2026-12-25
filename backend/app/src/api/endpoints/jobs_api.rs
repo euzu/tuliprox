@@ -315,6 +315,10 @@ mod tests {
         let jobs_dir = dir.path().join("jobs");
         std::fs::create_dir_all(&jobs_dir).expect("jobs dir");
         std::fs::set_permissions(&jobs_dir, std::fs::Permissions::from_mode(0o555)).expect("read-only jobs dir");
+        if std::fs::write(jobs_dir.join("probe"), b"x").is_ok() {
+            // Root writes anywhere, so nothing can fail here.
+            return;
+        }
         let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
         let app_state = create_test_app_state_with_system_jobs(config).await;
 

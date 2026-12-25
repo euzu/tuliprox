@@ -393,12 +393,10 @@ pub(crate) fn use_recordings_feed(
         let websocket = Rc::clone(&services.websocket);
         let guard = guard.clone();
         let failed = failed.clone();
-        let unavailable = unavailable.clone();
         use_effect_with((refresh_tick, covered), move |(_, covered)| {
             if !*covered {
                 guard.borrow_mut().reset();
                 failed.set(false);
-                unavailable.set(false);
                 let _ = websocket.send_message(ProtocolMessage::RecordingSnapshotRequest);
             }
             || ()
@@ -409,11 +407,9 @@ pub(crate) fn use_recordings_feed(
         let websocket = Rc::clone(&services.websocket);
         let guard = guard.clone();
         let failed = failed.clone();
-        let unavailable = unavailable.clone();
         use_callback((), move |(), ()| {
             guard.borrow_mut().reset();
             failed.set(false);
-            unavailable.set(false);
             let _ = websocket.send_message(ProtocolMessage::RecordingSnapshotRequest);
         })
     };

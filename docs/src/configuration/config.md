@@ -1808,8 +1808,8 @@ The player has these pages:
 
 * **Home**: titles to continue, favourites and the newest movies and series. A source without dates shows its first
   titles instead. *Continue watching* needs `player_features.watch_progress: true`. *On TV now* shows the first
-  twenty channels of the first group with the programme running at the moment and is read again when a programme
-  ends. *Recordings* shows the twenty newest finished recordings. The search covers channels, movies
+  twenty channels of the first group with the programme running at the moment and moves on every minute.
+  *Recordings* shows the twenty newest finished recordings. The search covers channels, movies
   and series.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from

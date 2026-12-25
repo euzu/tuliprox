@@ -72,23 +72,36 @@ pub enum RowStatus {
     Hidden,
 }
 
-/// One shelf: its heading, its status, the cards it holds and when it is read again.
+/// Channels with their programmes up to `until`, in unix seconds.
+#[derive(Debug, PartialEq)]
+pub struct OnNowGuide {
+    pub channels: Vec<UserLiveGuideChannelDto>,
+    pub until: i64,
+}
+
+/// One shelf: its heading, its status and the cards it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShelfRow {
     pub title_key: &'static str,
     pub status: RowStatus,
     pub items: Rc<Vec<Rc<HomeCardEntry>>>,
-    /// Next automatic read in unix seconds, only for the on-now row.
-    pub refresh_at: Option<i64>,
+    /// What the cards of the on-now row are made of.
+    pub guide: Option<Rc<OnNowGuide>>,
 }
 
 impl ShelfRow {
     pub fn loaded(title_key: &'static str, items: Rc<Vec<Rc<HomeCardEntry>>>) -> Self {
-        Self { title_key, status: RowStatus::Loaded(items.len()), items, refresh_at: None }
+        Self { title_key, status: RowStatus::Loaded(items.len()), items, guide: None }
+    }
+
+    /// The programmes of `guide` that run at `now`.
+    pub fn on_now(guide: Rc<OnNowGuide>, now: i64) -> Self {
+        let entries = guide.channels.iter().filter_map(|channel| on_now_entry(channel, now)).map(Rc::new).collect();
+        Self { guide: Some(guide), ..Self::loaded(HomeRowKind::OnNow.title_key(), Rc::new(entries)) }
     }
 
     pub fn empty(kind: HomeRowKind, status: RowStatus) -> Self {
-        Self { title_key: kind.title_key(), status, items: Rc::default(), refresh_at: None }
+        Self { title_key: kind.title_key(), status, items: Rc::default(), guide: None }
     }
 }
 
@@ -284,12 +297,6 @@ pub fn programme_progress_percent(now: i64, start: i64, stop: i64) -> Option<u32
     u32::try_from((now.clamp(start, stop) - start).saturating_mul(100) / span).ok()
 }
 
-/// Earliest programme end among `stops`, but never sooner than one minute from
-/// `now`, so the row is read at most once per minute. `None` without an end.
-pub fn next_on_now_refresh(now: i64, stops: impl IntoIterator<Item = i64>) -> Option<i64> {
-    stops.into_iter().min().map(|earliest| earliest.max(now.saturating_add(60)))
-}
-
 /// One home card: what it shows and what activating it does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeCardEntry {
@@ -326,22 +333,6 @@ pub fn on_now_entry(channel: &UserLiveGuideChannelDto, now: i64) -> Option<HomeC
     }
     let action = HomeAction::Play(PlayRequest::new(channel.virtual_id, channel.name.clone(), None));
     Some(HomeCardEntry::new(HomeCardData::from_on_now(channel, programme, now), action))
-}
-
-/// The on-now cards of a guide page, in page order, with the end of the first
-/// programme to finish.
-pub fn on_now_entries(channels: &[UserLiveGuideChannelDto], now: i64) -> (Rc<Vec<Rc<HomeCardEntry>>>, Option<i64>) {
-    let mut entries = Vec::new();
-    let mut stops = Vec::new();
-    for channel in channels {
-        if let Some(entry) = on_now_entry(channel, now) {
-            if let Some(programme) = running_programme(&channel.programmes, now) {
-                stops.push(programme.stop_ts);
-            }
-            entries.push(Rc::new(entry));
-        }
-    }
-    (Rc::new(entries), next_on_now_refresh(now, stops))
 }
 
 /// One recording card: the same play request the recordings page sends.
@@ -493,10 +484,9 @@ impl HomeSearchState {
 mod tests {
     use super::{
         action_for_catalog, action_for_continue, action_for_favourite, action_for_search_channel, active_search_query,
-        continue_entry, favourite_entry, is_forbidden_error, newest_recording_entries, next_on_now_refresh,
-        on_now_entries, on_now_entry, programme_progress_percent, progress_percent, running_programme,
-        search_has_results, search_result_cards, search_sections, HomeAction, HomePageState, HomeRowKind,
-        HomeSearchState, RowStatus, RowUpdate, ShelfRow,
+        continue_entry, favourite_entry, is_forbidden_error, newest_recording_entries, on_now_entry,
+        programme_progress_percent, progress_percent, running_programme, search_has_results, search_result_cards,
+        search_sections, HomeAction, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate, ShelfRow,
     };
     use crate::{error::Error, services::TitleKind};
     use shared::model::{
@@ -871,16 +861,6 @@ mod tests {
     }
 
     #[test]
-    fn next_on_now_refresh_waits_for_the_first_end_but_one_minute() {
-        assert_eq!(next_on_now_refresh(1000, []), None);
-        assert_eq!(next_on_now_refresh(1000, [1010]), Some(1060), "not inside the same minute");
-        assert_eq!(next_on_now_refresh(1000, [1060]), Some(1060));
-        assert_eq!(next_on_now_refresh(1000, [1300]), Some(1300), "at the programme end");
-        assert_eq!(next_on_now_refresh(1000, [1300, 1200, 1500]), Some(1200), "the first end wins");
-        assert_eq!(next_on_now_refresh(1000, [900]), Some(1060), "an end already past waits a minute");
-    }
-
-    #[test]
     fn on_now_cards_show_programme_and_channel_and_play_the_channel() {
         use crate::app::components::web_player::PlayRequest;
 
@@ -900,14 +880,16 @@ mod tests {
         let untitled = guide_channel(43, vec![programme("  ", 100, 200)]);
         assert_eq!(on_now_entry(&untitled, 150), None, "a running programme without a title shows nothing");
 
-        let (entries, refresh_at) = on_now_entries(&[running, idle], 150);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].data.title, "News");
-        assert_eq!(refresh_at, Some(210), "first end at 200, one minute after 150 wins");
-
-        let (entries, refresh_at) = on_now_entries(&[guide_channel(44, vec![programme("Show", 500, 600)])], 150);
-        assert!(entries.is_empty());
-        assert_eq!(refresh_at, None);
+        let guide = Rc::new(super::OnNowGuide { channels: vec![running, idle], until: 3600 });
+        let shown = |now| {
+            let row = ShelfRow::on_now(Rc::clone(&guide), now);
+            row.items.iter().map(|entry| (entry.data.title.clone(), entry.data.progress_percent)).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(50), []);
+        assert_eq!(shown(150), [("News".to_string(), Some(50))]);
+        assert_eq!(shown(180), [("News".to_string(), Some(80))], "moves on without another read");
+        assert_eq!(shown(250), [("Later".to_string(), Some(50))], "the next programme follows");
+        assert_eq!(shown(500), [("Later".to_string(), Some(0))], "a channel comes back after a gap");
     }
 
     fn recording(id: &str, status: TransferStatusDto, completed_at: Option<i64>) -> RecordingTaskDto {

@@ -33,6 +33,8 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
     }
 
     let data = &props.entry.data;
+    let label =
+        data.subtitle.as_ref().map_or_else(|| data.title.clone(), |subtitle| format!("{}, {subtitle}", data.title));
     let onclick = {
         let on_activate = props.on_activate.clone();
         let action = props.entry.action.clone();
@@ -73,7 +75,7 @@ pub fn HomeCard(props: &HomeCardProps) -> Html {
         <button
             type="button"
             class={card_class}
-            aria-label={data.title.clone()}
+            aria-label={label}
             {onclick}
             {onkeydown}
         >

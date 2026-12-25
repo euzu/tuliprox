@@ -1323,6 +1323,7 @@ fn DurationField(props: &DurationFieldProps) -> Html {
             })
             .collect::<Vec<_>>(),
     );
+    let unit_label = format!("{}, {}", props.field.label(), translate.t(current_unit.label_key()));
     let on_unit = {
         let unit = unit.clone();
         let on_change = props.on_change.clone();
@@ -1347,7 +1348,7 @@ fn DurationField(props: &DurationFieldProps) -> Html {
                     placeholder={props.field.placeholder.clone().unwrap_or_default()}
                     readonly={props.readonly}
                     on_change={on_amount} />
-                <Select name={format!("{field_id}_unit")} aria_label={Some(props.field.label().to_owned())} options={options} readonly={props.readonly} on_select={on_unit} />
+                <Select name={format!("{field_id}_unit")} aria_label={Some(unit_label)} options={options} readonly={props.readonly} on_select={on_unit} />
             </div>
             { render_errors(&props.errors) }
         </div>
