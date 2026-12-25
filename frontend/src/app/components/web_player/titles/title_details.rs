@@ -592,7 +592,7 @@ fn use_title_detail_loader(
         let closing = request_guard.clone();
         spawn_local(async move {
             // What is stored shows at once; asking the provider for the rest may take long.
-            let mut shown = None;
+            let mut shown: Option<(CatalogDetailsDto, Option<CatalogSeriesDetailsDto>)> = None;
             for load in [false, true] {
                 let result = load_title_details(&service, kind, virtual_id, load).await;
                 if !request_guard.borrow().is_current(gen) {
@@ -601,8 +601,13 @@ fn use_title_detail_loader(
                 let (details, series) = match (result, shown.take()) {
                     (Ok(Some(answer)), _) => answer,
                     (Ok(None) | Err(Error::NotFound), _) => return state_handle.set(DetailLoadState::NotFound),
-                    (Err(_), Some(answer)) => answer,
-                    (Err(_), None) => return state_handle.set(DetailLoadState::Error),
+                    // A series without episodes has nothing to offer but another try.
+                    (Err(_), Some((details, series)))
+                        if series.as_ref().is_none_or(|series| !series.seasons.is_empty()) =>
+                    {
+                        (details, series)
+                    }
+                    (Err(_), _) => return state_handle.set(DetailLoadState::Error),
                 };
                 let complete = load || series.as_ref().is_some_and(|series| series.episodes_loaded);
                 let cached = CachedTitleDetails::from_dto(&details, initial_poster.as_deref());

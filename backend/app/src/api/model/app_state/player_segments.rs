@@ -297,9 +297,11 @@ fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGME
 
 fn has(list: &[String], name: &str) -> bool { list.iter().any(|entry| entry.eq_ignore_ascii_case(name)) }
 
-/// Browsers take the first audio track they find, so that one decides alone.
+/// The player takes the first audio track, so that one decides alone. Only AC-3 is passed over when the browser
+/// cannot play it.
 pub fn sound_fits(audio: &[&str], client: &WebPlayerClientDto) -> bool {
-    audio.first().is_none_or(|name| has(&client.audio, name))
+    let plays = |name: &&str| has(&client.audio, name);
+    audio.is_empty() || audio.iter().find(|name| **name != "ac3" || plays(name)).is_some_and(plays)
 }
 
 async fn read<S>(source: S, client: WebPlayerClientDto, output: Output)
@@ -578,6 +580,7 @@ mod tests {
             |video: &'static str, audio: &[&'static str]| TsCodecs { video: vec![video], audio: audio.to_vec() };
         assert!(matches!(plan(&codecs("h264", &["aac"]), &client(), &sound(0)).await, Ok(None)));
         assert!(matches!(plan(&codecs("h264", &["aac", "ac3"]), &client(), &sound(0)).await, Ok(None)));
+        assert!(matches!(plan(&codecs("h264", &["ac3", "aac"]), &client(), &sound(0)).await, Ok(None)));
         assert!(matches!(plan(&codecs("h264", &[]), &client(), &sound(0)).await, Ok(None)));
         let with_eac3 = WebPlayerClientDto { audio: vec!["aac".into(), "eac3".into()], ..client() };
         assert!(matches!(plan(&codecs("h264", &["eac3", "aac"]), &with_eac3, &sound(0)).await, Ok(None)));
@@ -585,7 +588,7 @@ mod tests {
             plan(&codecs("hevc", &["aac"]), &client(), &sound(1)).await,
             Err(WebPlayerRefusalDto::UnsupportedVideo)
         ));
-        for audio in [&["ac3"][..], &["ac3", "aac"][..], &["eac3", "aac"][..], &["mp2", "aac"][..]] {
+        for audio in [&["ac3"][..], &["ac3", "eac3", "aac"][..], &["eac3", "aac"][..], &["mp2", "aac"][..]] {
             let audio = codecs("h264", audio);
             assert!(matches!(plan(&audio, &client(), &sound(0)).await, Err(WebPlayerRefusalDto::UnsupportedAudio)));
             let one = sound(1);

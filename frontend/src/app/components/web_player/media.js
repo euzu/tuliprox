@@ -319,6 +319,12 @@ export function languageName(code, locale) {
 
 const TEXT_KINDS = ['subtitles', 'captions'];
 
+// The kind of text track that hls.js makes for a subtitle rendition. Captions inside the picture are tracks of their own.
+const renditionKind = track => {
+  const traits = track.characteristics ?? '';
+  return /transcribes-spoken-dialog/i.test(traits) && /describes-music-and-sound/i.test(traits) ? 'captions' : 'subtitles';
+};
+
 // Reports the sound and subtitle tracks of the attached title and calls back when they change.
 // With hls.js the tracks come from it; its subtitle tracks also appear in `video.textTracks`,
 // so a text track that hls.js already lists is not reported twice. Closed captions and the
@@ -367,7 +373,7 @@ export function observeTracks(video, onChange) {
         }));
 
     const hlsSubtitles = session?.hls.subtitleTracks ?? [];
-    const seen = new Set(hlsSubtitles.map(track => trackKey(track.lang, track.name)));
+    const seen = new Set(hlsSubtitles.map(track => renditionKind(track) + trackKey(track.lang, track.name)));
     const subtitles = hlsSubtitles.map((track, index) => ({
       id: hlsTrackId('hls-subtitle', track, index),
       name: track.name ?? '',
@@ -379,8 +385,7 @@ export function observeTracks(video, onChange) {
       index,
     }));
     for (const { track, index } of readTextTracks()) {
-      // hls.js also makes a captions track for a subtitle rendition with spoken-dialog characteristics.
-      if (TEXT_KINDS.includes(track.kind) && seen.has(trackKey(track.language, track.label))) continue;
+      if (seen.has(track.kind + trackKey(track.language, track.label))) continue;
       subtitles.push({
         id: `text-${index}`,
         name: track.label ?? '',
