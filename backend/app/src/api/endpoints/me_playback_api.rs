@@ -35,9 +35,10 @@ use log::debug;
 use shared::{
     defaults::HLS_EXT,
     model::{
-        archive_info, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties, TargetType,
-        VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto, WebPlayerPartDto,
-        WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
+        archive_info, Claims, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties,
+        TargetType, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto,
+        WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
+        XtreamCluster,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
@@ -331,6 +332,23 @@ fn copies_sound(audio: Option<&str>, client: &WebPlayerClientDto) -> bool {
     audio.is_some_and(|name| matches!(name, "aac" | "ac3" | "eac3") && supports(&client.audio, Some(name)))
 }
 
+async fn plan_recording(
+    app_state: &AppState,
+    claims: Claims,
+    id: &str,
+    client: &WebPlayerClientDto,
+) -> Result<Planned, WebPlayerRefusalDto> {
+    let recording = RecordedTitle::open(app_state, claims, id, client).await?;
+    Ok(Planned {
+        mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
+        file: recording.entry_file(),
+        name: recording.title().to_string(),
+        is_live: false,
+        made: None,
+        title: PlayerTitle::Recording(Arc::new(recording)),
+    })
+}
+
 async fn start_session(
     fingerprint: Fingerprint,
     State(app_state): State<Arc<AppState>>,
@@ -350,16 +368,7 @@ async fn start_session(
             plan_item(&app_state, user, &api_user.target, archive.virtual_id, Some(archive), &request.client).await
         }
         WebPlayerTitleDto::RecordingId(id) => {
-            RecordedTitle::open(&app_state, api_user.claims.clone(), id, &request.client).await.map(|recording| {
-                Planned {
-                    mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
-                    file: recording.entry_file(),
-                    name: String::new(),
-                    is_live: false,
-                    made: None,
-                    title: PlayerTitle::Recording(Arc::new(recording)),
-                }
-            })
+            plan_recording(&app_state, api_user.claims.clone(), id, &request.client).await
         }
     };
     let Planned { title, mode, file, name, is_live, made } = match planned {
@@ -785,5 +794,76 @@ mod tests {
             assert_eq!(codec_name(Some(&Arc::from(unusable))), None, "{unusable}");
         }
         assert_eq!(codec_name(None), None);
+    }
+
+    #[tokio::test]
+    async fn a_recording_session_carries_the_recording_title() {
+        use crate::{
+            api::model::{create_test_app_state, RecordingTask},
+            model::{Config, RecordingConfig, VideoConfig},
+        };
+        use shared::model::{
+            Permission, RecordingConfigDto, RecordingKind, RecordingMetadata, RecordingOwner, RecordingSource,
+            RecordingVisibility, RoleSet, UserId, CURRENT_PERMISSION_SCHEMA_VERSION,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let recording = RecordingConfig::from(&RecordingConfigDto {
+            enabled: true,
+            directory: Some(dir.path().to_str().unwrap().to_string()),
+            ..Default::default()
+        });
+        let make_task = |id: &str, program_title: Option<&str>| {
+            let mut metadata = RecordingMetadata::new_live(
+                RecordingOwner::User(UserId::from("ann")),
+                RecordingVisibility::Private,
+                RecordingSource::new("target", "42", "provider"),
+                1000,
+                2000,
+                0,
+                0,
+            );
+            metadata.program_title = program_title.map(str::to_string);
+            let mut task = RecordingTask::new(
+                RecordingKind::Live,
+                "https://example.com/live",
+                id,
+                &recording,
+                Some(Arc::from("provider")),
+                recording.priority,
+                metadata,
+            )
+            .expect("valid task");
+            task.uuid = id.to_string();
+            task.recording.relative_path = Some(id.to_string());
+            task
+        };
+
+        let tasks = [make_task("news.mp4", Some("  Evening News  ")), make_task("film.mp4", Some("   "))];
+        let state = create_test_app_state(Config {
+            video: Some(VideoConfig { extensions: Vec::new(), web_search: None, recording: Some(recording) }),
+            ..Config::default()
+        });
+        state.recording.queue.finished.write().await.extend(tasks);
+        tokio::fs::write(dir.path().join("news.mp4"), b"0123456789").await.unwrap();
+        tokio::fs::write(dir.path().join("film.mp4"), b"0123456789").await.unwrap();
+
+        let claims = Claims {
+            username: "ann".to_string(),
+            iss: "tuliprox".to_string(),
+            iat: 0,
+            exp: 0,
+            roles: RoleSet::new(),
+            permissions: Permission::RecordingRead.into(),
+            pwd_version: 0,
+            subject_id: Some(UserId::from("ann")),
+            permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        };
+
+        let titled = plan_recording(&state, claims.clone(), "news.mp4", &client()).await.expect("planned");
+        assert_eq!(titled.name, "Evening News");
+
+        let fallback = plan_recording(&state, claims, "film.mp4", &client()).await.expect("planned");
+        assert_eq!(fallback.name, "film.mp4");
     }
 }

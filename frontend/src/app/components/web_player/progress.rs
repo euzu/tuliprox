@@ -1,7 +1,13 @@
 use crate::services::SaveProgressOutcome;
+use futures::channel::oneshot;
 use gloo_timers::future::TimeoutFuture;
-use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto, WebPlayerPartDto};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::Future,
+    rc::Rc,
+};
 
 pub const RESUME_MIN_SECS: u32 = 30;
 pub const WATCHED_PERCENT: u64 = 95;
@@ -11,11 +17,15 @@ pub const PROGRESS_LIST_LIMIT: usize = 200;
 const SAVE_WAIT_STEP_MS: u32 = 50;
 const SAVE_WAIT_STEPS: usize = 40;
 
+/// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
+pub const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
+
 /// Page-visit gate stopping progress requests after the first `403 Forbidden`.
 #[derive(Debug, Clone, Default)]
 pub struct WebProgressGate {
     forbidden: Rc<Cell<bool>>,
     saves: Rc<Cell<usize>>,
+    waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
 }
 
 impl PartialEq for WebProgressGate {
@@ -29,16 +39,38 @@ impl WebProgressGate {
 
     pub fn save_started(&self) { self.saves.set(self.saves.get() + 1); }
 
-    pub fn save_ended(&self) { self.saves.set(self.saves.get().saturating_sub(1)); }
+    pub fn save_ended(&self) {
+        let next = self.saves.get().saturating_sub(1);
+        self.saves.set(next);
+        if next == 0 {
+            for tx in self.waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
+        }
+    }
 
     /// Lets the position of the title just left reach the server before it is read again.
-    pub async fn saves_done(&self) {
+    /// Returns `true` when all open saves ended before the wait ran out.
+    pub async fn saves_done(&self) -> bool { self.wait_saves_with(TimeoutFuture::new).await }
+
+    async fn wait_saves_with<F: Future<Output = ()>>(&self, mut wait: impl FnMut(u32) -> F) -> bool {
         for _ in 0..SAVE_WAIT_STEPS {
             if self.saves.get() == 0 {
-                return;
+                return true;
             }
-            TimeoutFuture::new(SAVE_WAIT_STEP_MS).await;
+            wait(SAVE_WAIT_STEP_MS).await;
         }
+        self.saves.get() == 0
+    }
+
+    /// Waits until no save is open.
+    pub async fn when_saves_done(&self) {
+        if self.saves.get() == 0 {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiters.borrow_mut().push(tx);
+        let _ = rx.await;
     }
 }
 
@@ -58,6 +90,42 @@ pub struct PlaybackSample {
     pub position_secs: u32,
     pub duration_secs: Option<u32>,
     pub ended: bool,
+}
+
+/// What the end of the video means for a film that arrives in parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartEnd {
+    Over,
+    /// The source gave up, for example during a long pause. It is opened again at this second.
+    GoOn(u32),
+    /// It gave up right away, so another try would do the same.
+    Failed,
+}
+
+/// What a source must have shown before it is opened once more.
+const PLAYED_FOR_RESTART_SECS: u32 = 90;
+
+impl PlaybackSample {
+    /// The place in the whole film, when the video shows only a part of it.
+    pub fn in_film(self, part: Option<WebPlayerPartDto>) -> Self {
+        part.map_or(self, |part| Self {
+            position_secs: part.offset_secs.saturating_add(self.position_secs),
+            duration_secs: part.duration_secs,
+            ended: self.ended,
+        })
+    }
+
+    /// `self` is what the video shows, without the seconds before the part.
+    pub fn part_end(self, part: WebPlayerPartDto) -> PartEnd {
+        let film = self.in_film(Some(part));
+        if part.duration_secs.is_none() || is_watched_position(film.position_secs, film.duration_secs, false) {
+            PartEnd::Over
+        } else if self.position_secs >= PLAYED_FOR_RESTART_SECS {
+            PartEnd::GoOn(film.position_secs)
+        } else {
+            PartEnd::Failed
+        }
+    }
 }
 
 /// Queued or in-flight `PUT /api/v1/me/progress/{kind}/{item_id}` request.
@@ -228,6 +296,12 @@ impl ProgressSaveState {
     pub const fn is_forbidden(&self) -> bool { self.forbidden }
 
     pub const fn current_generation(&self) -> u64 { self.generation }
+
+    /// Last known position of the title, once it went on at its saved one.
+    pub fn reached_secs(&self) -> Option<u32> {
+        let active = self.active.as_ref().filter(|active| active.resume_applied)?;
+        active.latest_sample.map(|sample| sample.position_secs)
+    }
 
     /// Switches to `target` (or stops when `None`). Returns `true` when `GET /me/progress` should be fetched.
     pub fn begin_title(&mut self, target: Option<PlayProgressTarget>) -> bool {
@@ -435,6 +509,38 @@ mod tests {
     }
 
     #[test]
+    fn a_part_counts_from_its_place_in_the_film() {
+        let part = WebPlayerPartDto { offset_secs: 600, duration_secs: Some(6000) };
+        assert_eq!(sample(30, Some(90), false).in_film(None), sample(30, Some(90), false));
+        assert_eq!(sample(30, Some(90), false).in_film(Some(part)), sample(630, Some(6000), false));
+        let unknown = WebPlayerPartDto { duration_secs: None, ..part };
+        assert_eq!(sample(30, Some(90), true).in_film(Some(unknown)), sample(630, None, true));
+    }
+
+    #[test]
+    fn a_part_that_ends_early_does_not_end_the_film() {
+        let part = WebPlayerPartDto { offset_secs: 600, duration_secs: Some(6000) };
+        assert_eq!(sample(5100, None, true).part_end(part), PartEnd::Over, "95 percent count as watched");
+        assert_eq!(sample(5099, None, true).part_end(part), PartEnd::GoOn(5699));
+        assert_eq!(sample(90, None, true).part_end(part), PartEnd::GoOn(690));
+        assert_eq!(sample(89, None, true).part_end(part), PartEnd::Failed);
+        let unknown = WebPlayerPartDto { duration_secs: None, ..part };
+        assert_eq!(sample(10, None, true).part_end(unknown), PartEnd::Over);
+    }
+
+    #[test]
+    fn the_reached_position_is_known_after_the_resume() {
+        let mut state = ProgressSaveState::default();
+        assert_eq!(state.reached_secs(), None);
+        state.begin_title(Some(movie_target(7, Some(300))));
+        state.record_sample(sample(0, Some(6000), false));
+        assert_eq!(state.reached_secs(), None, "still at the start of the video");
+        assert_eq!(state.on_video_duration(Some(6000)), Some(300));
+        state.record_sample(sample(420, Some(6000), false));
+        assert_eq!(state.reached_secs(), Some(420));
+    }
+
+    #[test]
     fn position_change_requires_at_least_five_seconds() {
         assert!(!position_changed_enough(None, 4));
         assert!(position_changed_enough(None, 5));
@@ -627,5 +733,28 @@ mod tests {
         assert_eq!(state.record_sample(sample(5, Some(1000), false)), None);
         assert_eq!(state.flush_active(Some(sample(20, Some(1000), false))), None);
         assert!(state.prepare_leave_keepalive(Some(sample(25, Some(1000), false))).is_none());
+    }
+
+    #[test]
+    fn gate_saves_done_reports_whether_open_saves_finished() {
+        use futures::{executor::block_on, FutureExt};
+
+        let gate = WebProgressGate::default();
+        assert!(block_on(gate.wait_saves_with(|_| async {})));
+
+        gate.save_started();
+        let mut polls = 0usize;
+        let done = block_on(gate.wait_saves_with(|_| {
+            polls += 1;
+            async {}
+        }));
+        assert!(!done);
+        assert_eq!(polls, SAVE_WAIT_STEPS);
+
+        let mut waiting = std::pin::pin!(gate.when_saves_done());
+        assert_eq!(waiting.as_mut().now_or_never(), None);
+        gate.save_ended();
+        assert_eq!(waiting.as_mut().now_or_never(), Some(()));
+        assert!(block_on(gate.wait_saves_with(|_| async {})));
     }
 }

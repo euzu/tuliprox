@@ -47,6 +47,9 @@ export function capabilities() {
 // The first playlist of a channel can take as long as the server waits for the source.
 const MANIFEST_WAIT = 30000;
 
+// Every title gets a new video element, which would start at full volume.
+let sound;
+
 // onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one.
 export function attach(video, url, isHls, librarySrc, onFailure) {
   let hls;
@@ -56,12 +59,16 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
   const play = () => { video.play().catch(() => {}); };
   const native = () => { video.src = url; play(); };
   const onError = () => { if (!hls) fail(); };
+  const onVolume = () => { sound = { volume: video.volume, muted: video.muted }; };
+  if (sound) Object.assign(video, sound);
   video.addEventListener('error', onError);
+  video.addEventListener('volumechange', onVolume);
 
   function detach() {
     if (closed) return;
     closed = true;
     video.removeEventListener('error', onError);
+    video.removeEventListener('volumechange', onVolume);
     hlsByVideo.delete(video);
     notifyTrackBinders(video, null);
     trackBinders.delete(video);
@@ -126,6 +133,23 @@ export function seekTo(video, seconds) {
   video.currentTime = Number.isFinite(duration) && duration > 0
     ? Math.min(seconds, Math.max(0, duration - 1))
     : seconds;
+}
+
+// Whether the video stands at `seconds` now. What is not loaded has to be asked for by the caller.
+export function seekLoaded(video, seconds) {
+  if (Math.abs(video.currentTime - seconds) < 1) return true;
+  const { buffered } = video;
+  for (let i = 0; i < buffered.length; i += 1) {
+    if (seconds >= buffered.start(i) && seconds < buffered.end(i)) {
+      video.currentTime = seconds;
+      return true;
+    }
+  }
+  return false;
+}
+
+export function position(video) {
+  return Math.floor(video.currentTime || 0);
 }
 
 export function saveProgressOnLeave(url, token, bodyJson) {
@@ -290,12 +314,15 @@ export function observeTracks(video, onChange) {
     .map((track, index) => ({ track, index }))
     .filter(({ track }) => TEXT_KINDS.includes(track.kind));
 
+  const hlsTrackId = (prefix, track, index) =>
+    `${prefix}-${encodeURIComponent(String(track.groupId ?? ''))}:${track.id ?? index}`;
+
   // The entries as the caller sees them; hls.js entries win over their textTrack doubles.
   function readEntries() {
     const hlsAudio = session?.hls.audioTracks ?? [];
     const audio = hlsAudio.length
       ? hlsAudio.map((track, index) => ({
-          id: `hls-audio-${track.id ?? index}`,
+          id: hlsTrackId('hls-audio', track, index),
           name: track.name ?? '',
           language: track.lang ?? '',
           selected: session.hls.audioTrack === index,
@@ -318,7 +345,7 @@ export function observeTracks(video, onChange) {
     const hlsSubtitles = session?.hls.subtitleTracks ?? [];
     const seen = new Set(hlsSubtitles.map(track => trackKey(track.lang, track.name)));
     const subtitles = hlsSubtitles.map((track, index) => ({
-      id: `hls-subtitle-${track.id ?? index}`,
+      id: hlsTrackId('hls-subtitle', track, index),
       name: track.name ?? '',
       language: track.lang ?? '',
       selected: session.hls.subtitleTrack === index,
@@ -328,7 +355,7 @@ export function observeTracks(video, onChange) {
       index,
     }));
     for (const { track, index } of readTextTracks()) {
-      if (seen.has(trackKey(track.language, track.label))) continue;
+      if (track.kind === 'subtitles' && seen.has(trackKey(track.language, track.label))) continue;
       subtitles.push({
         id: `text-${index}`,
         name: track.label ?? '',

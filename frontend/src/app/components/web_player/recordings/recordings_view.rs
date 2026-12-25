@@ -7,8 +7,8 @@ use super::{
     },
     model::{
         channel_label, display_ts, duration_secs, format_duration, headline, merge_tasks, partition_recordings,
-        recording_play_request, recording_progress_percent, recording_resume_secs, size_bytes, RecordingFilter,
-        RecordingSections, SnapshotGuard,
+        recording_play_request, recording_progress_percent, recording_progress_state, recording_resume_secs,
+        size_bytes, RecordingFilter, RecordingProgressState, RecordingSections, SnapshotGuard,
     },
 };
 use crate::{
@@ -60,7 +60,7 @@ struct RecordingCardProps {
     running: bool,
     locale: String,
     progress: Option<Rc<WatchProgressDto>>,
-    progress_loaded: bool,
+    progress_state: RecordingProgressState,
     on_play: Callback<PlayRequest>,
 }
 
@@ -75,7 +75,7 @@ impl PartialEq for RecordingCardProps {
             && self.running == other.running
             && self.locale == other.locale
             && same_progress
-            && self.progress_loaded == other.progress_loaded
+            && self.progress_state == other.progress_state
             && self.on_play == other.on_play
     }
 }
@@ -91,24 +91,24 @@ fn RecordingCard(props: &RecordingCardProps) -> Html {
     let size = format_bytes(size_bytes(item));
 
     let progress_percent = props.progress.as_deref().and_then(recording_progress_percent);
-    let resume_secs = recording_resume_secs(props.progress.as_deref(), props.progress_loaded);
+    let resume_secs = recording_resume_secs(props.progress.as_deref(), props.progress_state);
     let resume_pos = resume_secs.filter(|pos| *pos > 0);
     let play_onclick = {
         let on_play = props.on_play.clone();
         let item = Rc::clone(item);
         let progress = props.progress.clone();
-        let loaded = props.progress_loaded;
+        let progress_state = props.progress_state;
         Callback::from(move |_: String| {
-            on_play.emit(recording_play_request(&item, progress.as_deref(), loaded, false));
+            on_play.emit(recording_play_request(&item, progress.as_deref(), progress_state, false));
         })
     };
     let beginning_onclick = {
         let on_play = props.on_play.clone();
         let item = Rc::clone(item);
         let progress = props.progress.clone();
-        let loaded = props.progress_loaded;
+        let progress_state = props.progress_state;
         Callback::from(move |_: String| {
-            on_play.emit(recording_play_request(&item, progress.as_deref(), loaded, true));
+            on_play.emit(recording_play_request(&item, progress.as_deref(), progress_state, true));
         })
     };
     let play_label = match resume_pos {
@@ -175,7 +175,7 @@ fn render_card_grid(
     running: bool,
     locale: &str,
     progress: &Rc<HashMap<u32, Rc<WatchProgressDto>>>,
-    progress_loaded: bool,
+    progress_state: RecordingProgressState,
     on_play: &Callback<PlayRequest>,
 ) -> Html {
     html! {
@@ -187,7 +187,7 @@ fn render_card_grid(
                     {running}
                     locale={locale.to_string()}
                     progress={item.vod_id.and_then(|id| progress.get(&id)).cloned()}
-                    {progress_loaded}
+                    {progress_state}
                     on_play={on_play.clone()}
                 />
             }) }
@@ -201,13 +201,13 @@ fn render_group(
     running: bool,
     locale: &str,
     progress: &Rc<HashMap<u32, Rc<WatchProgressDto>>>,
-    progress_loaded: bool,
+    progress_state: RecordingProgressState,
     on_play: &Callback<PlayRequest>,
 ) -> Html {
     html! {
         <section class="tp__web-player-recordings__group">
             <h3 class="tp__web-player-recordings__group-heading">{ heading }</h3>
-            { render_card_grid(items, running, locale, progress, progress_loaded, on_play) }
+            { render_card_grid(items, running, locale, progress, progress_state, on_play) }
         </section>
     }
 }
@@ -220,7 +220,7 @@ struct RecordingsBody {
     narrowed: bool,
     locale: String,
     progress: Rc<HashMap<u32, Rc<WatchProgressDto>>>,
-    progress_loaded: bool,
+    progress_state: RecordingProgressState,
     on_play: Callback<PlayRequest>,
     on_retry: Callback<()>,
 }
@@ -269,7 +269,7 @@ fn render_body(body: &RecordingsBody) -> Html {
                     true,
                     &body.locale,
                     &body.progress,
-                    body.progress_loaded,
+                    body.progress_state,
                     &body.on_play,
                 ) }
             }
@@ -281,7 +281,7 @@ fn render_body(body: &RecordingsBody) -> Html {
                         false,
                         &body.locale,
                         &body.progress,
-                        body.progress_loaded,
+                        body.progress_state,
                         &body.on_play,
                     ) }
                 } else {
@@ -291,7 +291,7 @@ fn render_body(body: &RecordingsBody) -> Html {
                         false,
                         &body.locale,
                         &body.progress,
-                        body.progress_loaded,
+                        body.progress_state,
                         &body.on_play,
                     ) }
                 }
@@ -406,7 +406,7 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
 
 struct RecordingProgress {
     positions: Rc<HashMap<u32, Rc<WatchProgressDto>>>,
-    loaded: bool,
+    state: RecordingProgressState,
 }
 
 /// Loads every recording position in one request on mount, on a refresh tick
@@ -420,26 +420,29 @@ fn use_recording_progress(
     gate: WebProgressGate,
 ) -> RecordingProgress {
     let positions = use_state(|| Rc::new(HashMap::<u32, Rc<WatchProgressDto>>::new()));
-    let loaded = use_state(|| false);
+    let state = use_state(|| RecordingProgressState::Loading);
     let guard = use_mut_ref(RequestGuard::new);
 
     {
-        let (positions_h, loaded_h) = (positions.clone(), loaded.clone());
+        let (positions_h, state_h) = (positions.clone(), state.clone());
         let guard = guard.clone();
         use_effect_with((covered, refresh_tick), move |(covered, _)| {
             let generation = guard.borrow_mut().begin();
-            if !*covered {
-                loaded_h.set(false);
+            if *covered {
+                // What plays now changes its position.
+                positions_h.set(Rc::new(HashMap::new()));
+                state_h.set(RecordingProgressState::Loading);
+            } else {
                 let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
-                let (positions_h, loaded_h) = (positions_h.clone(), loaded_h.clone());
+                let (positions_h, state_h) = (positions_h.clone(), state_h.clone());
                 spawn_local(async move {
-                    gate.saves_done().await;
+                    let saves_finished = gate.saves_done().await;
                     if !guard.borrow().is_current(generation) {
                         return;
                     }
                     if gate.is_forbidden() {
                         positions_h.set(Rc::new(HashMap::new()));
-                        loaded_h.set(true);
+                        state_h.set(RecordingProgressState::Complete);
                         return;
                     }
                     match service.list(Some(WatchProgressKind::Recording), PROGRESS_LIST_LIMIT).await {
@@ -447,10 +450,11 @@ fn use_recording_progress(
                             if !guard.borrow().is_current(generation) {
                                 return;
                             }
+                            let next_state = recording_progress_state(saves_finished, items.len());
                             let map =
                                 items.into_iter().map(|item| (item.item_id, Rc::new(item))).collect::<HashMap<_, _>>();
                             positions_h.set(Rc::new(map));
-                            loaded_h.set(true);
+                            state_h.set(next_state);
                         }
                         Err(err) => {
                             if !guard.borrow().is_current(generation) {
@@ -459,7 +463,7 @@ fn use_recording_progress(
                             if is_forbidden_error(&err) {
                                 gate.mark_forbidden();
                                 positions_h.set(Rc::new(HashMap::new()));
-                                loaded_h.set(true);
+                                state_h.set(RecordingProgressState::Complete);
                             }
                         }
                     }
@@ -469,7 +473,7 @@ fn use_recording_progress(
         });
     }
 
-    RecordingProgress { positions: (*positions).clone(), loaded: *loaded }
+    RecordingProgress { positions: (*positions).clone(), state: *state }
 }
 
 /// The signed-in user's own recordings: running ones on top, finished ones
@@ -535,7 +539,7 @@ pub fn RecordingsView(props: &RecordingsViewProps) -> Html {
         narrowed: search_query.is_some() || *filter != RecordingFilter::All,
         locale: locale.code.clone(),
         progress: Rc::clone(&progress.positions),
-        progress_loaded: progress.loaded,
+        progress_state: progress.state,
         on_play: props.on_play.clone(),
         on_retry: feed.on_retry.clone(),
     };
@@ -615,7 +619,7 @@ mod tests {
             running,
             locale: locale.to_string(),
             progress: None,
-            progress_loaded: false,
+            progress_state: RecordingProgressState::Loading,
             on_play,
         }
     }
@@ -635,7 +639,7 @@ mod tests {
         assert!(base != card(Rc::clone(&shared), false, "en", Callback::from(|_| ())));
 
         let mut with_progress = card(Rc::clone(&shared), false, "en", noop);
-        with_progress.progress_loaded = true;
+        with_progress.progress_state = RecordingProgressState::Complete;
         assert!(base != with_progress);
     }
 }

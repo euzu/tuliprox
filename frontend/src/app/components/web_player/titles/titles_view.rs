@@ -134,7 +134,7 @@ fn PosterCard(props: &PosterCardProps) -> Html {
                 }
             </div>
             <span class="tp__web-titles__card-caption" aria-hidden="true">
-                <span class="tp__web-titles__card-title">{ &item.title }</span>
+                <span class="tp__web-titles__card-title" title={item.title.clone()}>{ &item.title }</span>
                 if item.year.is_some() || rating.is_some() {
                     <span class="tp__web-titles__card-meta">
                         if let Some(year) = item.year {

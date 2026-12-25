@@ -272,9 +272,10 @@
     font-size: var(--font-size-sm);
     font-weight: 600;
     color: var(--text-color);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   &__card-meta {
@@ -546,9 +547,10 @@
 
   &__episode-title {
     min-width: 0;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
     font-size: var(--font-size-base);
     font-weight: 600;
     color: var(--text-color);

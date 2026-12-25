@@ -136,6 +136,8 @@ impl RecordedTitle {
 
     pub(super) fn is_hls(&self) -> bool { matches!(self.delivery, Delivery::Parts { .. }) }
 
+    pub(super) fn title(&self) -> &str { self.media.title() }
+
     /// Name of the file the browser asks for first.
     pub(super) fn entry_file(&self) -> String {
         match &self.delivery {
