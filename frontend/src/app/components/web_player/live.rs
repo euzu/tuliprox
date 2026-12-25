@@ -1,4 +1,5 @@
 use super::{
+    archive::{guide_day_window, max_back_days, stepped_day, PastProgramme, DAY_SECS},
     channels::{
         channel_stepped, favourites_page_to_live_page, initial_live_group, show_favourites_group, ChannelAction,
         ChannelList, ChannelStep, Guide, GuideWindow, LiveGroup, Page,
@@ -13,22 +14,59 @@ use crate::{
         SplitPane, TextButton,
     },
     hooks::use_key_down,
-    i18n::use_translation,
+    i18n::{use_active_locale, use_translation},
     services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use chrono::TimeZone;
 use shared::model::{PlayerFavouriteKind, UserLiveChannelDto, UserLiveGroupDto, WebPlayerTitleDto};
 use std::rc::Rc;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsValue;
 use yew::{platform::spawn_local, prelude::*};
 
 const GUIDE_KEY: &str = "tp-web-live-guide";
-const GUIDE_BEFORE_SECS: i64 = 2 * 3600;
-const GUIDE_AFTER_SECS: i64 = 24 * 3600;
 
 /// The time the guide of a group covers. The favourites are listed without programmes.
-fn guide_window(shown: bool, group: &LiveGroup) -> Option<GuideWindow> {
+fn guide_window(shown: bool, group: &LiveGroup) -> Option<GuideWindow> { guide_window_day(shown, group, 0) }
+
+/// The window of the shown guide day (`0` is today, negative are past days).
+fn guide_window_day(shown: bool, group: &LiveGroup, day: i64) -> Option<GuideWindow> {
     let now = chrono::Utc::now().timestamp();
-    (shown && *group != LiveGroup::Favourites).then_some((now - GUIDE_BEFORE_SECS, now + GUIDE_AFTER_SECS))
+    (shown && *group != LiveGroup::Favourites).then_some(guide_day_window(now, day))
+}
+
+/// A day in the active language. Outside the browser there is no locale machinery.
+#[allow(clippy::cast_precision_loss)]
+fn format_guide_date(ts: i64, locale: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let millis = ts.saturating_mul(1000) as f64;
+        let locale = if locale.is_empty() { "default" } else { locale };
+        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_date_string(locale, &JsValue::UNDEFINED).into()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = locale;
+        chrono::Local.timestamp_opt(ts, 0).single().map_or_else(String::new, |time| time.format("%Y-%m-%d").to_string())
+    }
+}
+
+/// A day and time in the active language, for the title of a past programme.
+#[allow(clippy::cast_precision_loss)]
+fn format_guide_datetime(ts: i64, locale: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let millis = ts.saturating_mul(1000) as f64;
+        let locale = if locale.is_empty() { "default" } else { locale };
+        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_string(locale, &JsValue::UNDEFINED).into()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = locale;
+        shared::utils::unix_ts_to_str(ts).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +224,7 @@ struct GuidePaneProps {
     list: UseReducerHandle<ChannelList>,
     playing: Option<u32>,
     on_select: Callback<Rc<UserLiveChannelDto>>,
+    on_archive: Callback<PastProgramme>,
     resize_tick: u64,
 }
 
@@ -209,6 +248,31 @@ fn GuidePane(props: &GuidePaneProps) -> Html {
         let list = props.list.dispatcher();
         use_callback((), move |(), ()| list.dispatch(ChannelAction::More))
     };
+    let on_archive_cb = {
+        let current = Rc::clone(&current);
+        use_callback(props.on_archive.clone(), move |(key, idx): (usize, usize), on_archive| {
+            let programme = {
+                let borrowed = current.borrow();
+                let Some(list) = borrowed.as_ref() else { return };
+                let (Some(channel), Some(programme)) = (
+                    list.items.get(key).cloned(),
+                    list.guide
+                        .as_ref()
+                        .and_then(|guide| guide.model.0.channels.get(key))
+                        .and_then(|channel| channel.programmes.get(idx)),
+                ) else {
+                    return;
+                };
+                PastProgramme {
+                    channel,
+                    title: programme.title.to_string(),
+                    start_ts: programme.start,
+                    stop_ts: programme.stop,
+                }
+            };
+            on_archive.emit(programme);
+        })
+    };
     let list = &props.list;
     if list.items.is_empty() {
         return html! { <ChannelEnd list={list.clone()} /> };
@@ -222,6 +286,7 @@ fn GuidePane(props: &GuidePaneProps) -> Html {
                 can_record={false}
                 on_record={Callback::noop()}
                 {on_focus}
+                on_archive={Some(on_archive_cb)}
                 {active}
                 on_end={Some(on_end)}
                 resize_tick={props.resize_tick}
@@ -237,6 +302,7 @@ fn GuidePane(props: &GuidePaneProps) -> Html {
 #[component]
 pub fn WebPlayerLive() -> Html {
     let translate = use_translation();
+    let locale = use_active_locale();
     let fav_ctx = use_context::<WebFavouritesContext>();
     let live_favourites_count = use_live_favourites_count();
     let service = use_memo((), |()| WebLiveService::new());
@@ -246,6 +312,8 @@ pub fn WebPlayerLive() -> Html {
     let list = use_reducer(ChannelList::default);
     let playing = use_state(|| None::<Rc<UserLiveChannelDto>>);
     let guide_shown = use_state(|| get_local_storage_item(GUIDE_KEY).is_some_and(|value| value == "1"));
+    let guide_day = use_state(|| 0_i64);
+    let past = use_state(|| None::<PastProgramme>);
     let resize_tick = use_state(|| 0_u64);
 
     {
@@ -297,20 +365,24 @@ pub fn WebPlayerLive() -> Html {
     }
 
     let on_open = {
-        let list = list.dispatcher();
-        use_callback(*guide_shown, move |group: LiveGroup, guide_shown| {
+        let (list, guide_day, guide_shown) = (list.clone(), guide_day.clone(), guide_shown.clone());
+        Callback::from(move |group: LiveGroup| {
+            // A new group starts at today; the open one keeps its shown day.
+            if list.group.as_ref() != Some(&group) {
+                guide_day.set(0);
+            }
             let window = guide_window(*guide_shown, &group);
             list.dispatch(ChannelAction::Open(group, window));
         })
     };
     let on_guide = {
-        let (list, guide_shown) = (list.clone(), guide_shown.clone());
+        let (list, guide_shown, guide_day) = (list.clone(), guide_shown.clone(), guide_day.clone());
         Callback::from(move |_: String| {
             let shown = !*guide_shown;
             set_local_storage_item(GUIDE_KEY, if shown { "1" } else { "0" });
             guide_shown.set(shown);
             if let Some(group) = list.group.clone() {
-                let window = guide_window(shown, &group);
+                let window = guide_window_day(shown, &group, *guide_day);
                 list.dispatch(ChannelAction::Open(group, window));
             }
         })
@@ -321,7 +393,19 @@ pub fn WebPlayerLive() -> Html {
     };
     let on_select = {
         let playing = playing.setter();
-        use_callback((), move |channel, ()| playing.set(Some(channel)))
+        let past = past.setter();
+        use_callback((), move |channel, ()| {
+            past.set(None);
+            playing.set(Some(channel));
+        })
+    };
+    let on_archive = {
+        let playing = playing.setter();
+        let past = past.setter();
+        use_callback((), move |programme: PastProgramme, ()| {
+            playing.set(Some(programme.channel.clone()));
+            past.set(Some(programme));
+        })
     };
     let playing_id = playing.as_ref().map(|channel| channel.virtual_id);
     {
@@ -407,18 +491,59 @@ pub fn WebPlayerLive() -> Html {
                 />
         </>
     };
-    let picture = match &*playing {
-        Some(channel) => html! {
-            <>
-                <WebPlayerStage item={WebPlayerTitleDto::VirtualId(channel.virtual_id)} tools={channel_buttons} />
-                <div class="tp__web-live__title">
-                    <h2>{ &channel.name }</h2>
-                    <span>{ &channel.group }</span>
-                    <FavouriteButton kind={PlayerFavouriteKind::Live} virtual_id={channel.virtual_id} />
-                </div>
-            </>
+    let on_day_step = {
+        let (guide_day, list) = (guide_day.clone(), list.clone());
+        Callback::from(move |name: String| {
+            let step = if name == "next-day" { 1 } else { -1 };
+            let max_back = max_back_days(list.items.iter().map(|channel| channel.catchup_days));
+            let next = stepped_day(*guide_day, step, max_back);
+            if next != *guide_day {
+                guide_day.set(next);
+                let window = guide_day_window(chrono::Utc::now().timestamp(), next);
+                list.dispatch(ChannelAction::Day(window));
+            }
+        })
+    };
+    let max_back = max_back_days(list.items.iter().map(|channel| channel.catchup_days));
+    let shown_ts = chrono::Utc::now().timestamp().saturating_add(guide_day.saturating_mul(DAY_SECS));
+    let day_label =
+        if *guide_day == 0 { translate.t("LABEL.WEB_PLAYER_TODAY") } else { format_guide_date(shown_ts, &locale.code) };
+    let picture = match &*past {
+        Some(programme) => {
+            let on_back_to_live = {
+                let past = past.clone();
+                Callback::from(move |_: String| past.set(None))
+            };
+            let when = format_guide_datetime(programme.start_ts, &locale.code);
+            html! {
+                <>
+                    <WebPlayerStage item={WebPlayerTitleDto::Archive(programme.archive())} tools={channel_buttons} />
+                    <div class="tp__web-live__title">
+                        <h2>{ &programme.title }</h2>
+                        <span>{ format!("{} - {}", programme.channel.name, when) }</span>
+                        <TextButton
+                            name="back-to-live"
+                            icon="Live"
+                            title={translate.t("LABEL.WEB_PLAYER_BACK_TO_LIVE")}
+                            onclick={on_back_to_live}
+                        />
+                    </div>
+                </>
+            }
+        }
+        None => match &*playing {
+            Some(channel) => html! {
+                <>
+                    <WebPlayerStage item={WebPlayerTitleDto::VirtualId(channel.virtual_id)} tools={channel_buttons} />
+                    <div class="tp__web-live__title">
+                        <h2>{ &channel.name }</h2>
+                        <span>{ &channel.group }</span>
+                        <FavouriteButton kind={PlayerFavouriteKind::Live} virtual_id={channel.virtual_id} />
+                    </div>
+                </>
+            },
+            None => html! { <NoContent icon="Live" text={translate.t("MESSAGES.WEB_PLAYER.CHOOSE_CHANNEL")} /> },
         },
-        None => html! { <NoContent icon="Live" text={translate.t("MESSAGES.WEB_PLAYER.CHOOSE_CHANNEL")} /> },
     };
     let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
     let guide_open = list.guide.is_some();
@@ -434,12 +559,29 @@ pub fn WebPlayerLive() -> Html {
                         class={if *guide_shown { "primary" } else { "" }}
                         onclick={on_guide}
                     />
+                    if *guide_shown {
+                        <TextButton
+                            name="previous-day"
+                            icon="ChevronLeft"
+                            title={translate.t("LABEL.WEB_PLAYER_PROGRAMME_PREVIOUS_DAY")}
+                            disabled={*guide_day <= -max_back}
+                            onclick={on_day_step.clone()}
+                        />
+                        <span class="tp__web-live__day">{ day_label }</span>
+                        <TextButton
+                            name="next-day"
+                            icon="ChevronRight"
+                            title={translate.t("LABEL.WEB_PLAYER_PROGRAMME_NEXT_DAY")}
+                            disabled={*guide_day >= 0}
+                            onclick={on_day_step}
+                        />
+                    }
                 }
             </div>
             // A new list starts at its top.
             if let Some(guide) = &list.guide {
                 <GuidePane key={group_key} guide={guide.clone()} list={list.clone()} playing={playing_id} {on_select}
-                    resize_tick={*resize_tick} />
+                    {on_archive} resize_tick={*resize_tick} />
             } else {
                 <ChannelMenu key={group_key} list={list.clone()} playing={playing_id} {on_select} />
             }
