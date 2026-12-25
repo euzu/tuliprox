@@ -23,9 +23,13 @@ use crate::{
         HOME_SEARCH_LIMIT,
     },
 };
+use gloo_events::EventListener;
 use gloo_timers::callback::Timeout;
 use shared::model::{CatalogTitleDto, ContinueWatchingItemDto, PlayerFavouritesPageDto, SearchRequest};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use yew::{platform::spawn_local, prelude::*};
 
 #[derive(Properties, Clone, PartialEq)]
@@ -153,6 +157,8 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
 /// How far ahead the programmes of the on-now row are read.
 const ON_NOW_GUIDE_SECS: i64 = 3600;
 const ON_NOW_TICK_MS: u32 = 60_000;
+/// Time in the background after which the continue row is read again.
+const REFRESH_AFTER_AWAY_MS: f64 = 30_000.0;
 
 fn document_hidden() -> bool { web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden()) }
 
@@ -218,10 +224,10 @@ async fn load_row(
         return;
     }
     let Ok((row, complete)) = fetched else {
-        page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Failed)));
+        page.dispatch(RowUpdate::Set(kind, ShelfRow::empty(kind, RowStatus::Failed)));
         return;
     };
-    page.dispatch(RowUpdate(kind, row));
+    page.dispatch(RowUpdate::Set(kind, row));
     if complete || gate.is_forbidden() {
         return;
     }
@@ -231,7 +237,7 @@ async fn load_row(
     }
     if let Ok((refreshed, _)) = fetch_row(service, live, gate, kind).await {
         if is_current() {
-            page.dispatch(RowUpdate(kind, refreshed));
+            page.dispatch(RowUpdate::Set(kind, refreshed));
         }
     }
 }
@@ -340,7 +346,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             } else {
                 ShelfRow::empty(HomeRowKind::Recordings, RowStatus::Loading)
             };
-            page.dispatch(RowUpdate(HomeRowKind::Recordings, row));
+            page.dispatch(RowUpdate::Set(HomeRowKind::Recordings, row));
             || ()
         });
     }
@@ -377,7 +383,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             let (service, live, gate, page, continue_guard) =
                 (Rc::clone(&service), Rc::clone(&live), gate.clone(), page.clone(), continue_guard.clone());
             let generation = (kind == HomeRowKind::ContinueWatching).then(|| continue_guard.borrow_mut().begin());
-            page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Loading)));
+            page.dispatch(RowUpdate::Set(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
                 load_row(&service, &live, &gate, &page, &continue_guard, kind, generation).await;
             });
@@ -403,16 +409,56 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             if let Some(guide) = guide.filter(|_| !document_hidden()) {
                 let now = chrono::Utc::now().timestamp();
                 if now < guide.until {
-                    page.dispatch(RowUpdate(HomeRowKind::OnNow, ShelfRow::on_now(guide, now)));
+                    page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, ShelfRow::on_now(guide, now)));
                 } else {
                     spawn_local(async move {
                         // Without an answer the old programmes stay until the next minute asks again.
                         let row = fetch_on_now(&live).await.unwrap_or_else(|_| ShelfRow::on_now(guide, now));
-                        page.dispatch(RowUpdate(HomeRowKind::OnNow, row));
+                        page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, row));
                     });
                 }
             }
             move || drop(timer)
+        });
+    }
+    {
+        // Another device may have gone on with a title while this page was in the background.
+        let (service, live, gate, dispatcher, continue_guard) = (
+            Rc::clone(&service),
+            Rc::clone(&live_service),
+            progress_gate.clone(),
+            page.dispatcher(),
+            continue_guard.clone(),
+        );
+        use_effect_with((), move |()| {
+            let away_since = Cell::new(document_hidden().then(js_sys::Date::now));
+            let document = web_sys::window().and_then(|window| window.document());
+            let listener = document.map(|document| {
+                EventListener::new(&document, "visibilitychange", move |_| {
+                    let now = js_sys::Date::now();
+                    if document_hidden() {
+                        away_since.set(Some(now));
+                        return;
+                    }
+                    let away_ms = away_since.take().map_or(0.0, |since| now - since);
+                    if away_ms < REFRESH_AFTER_AWAY_MS || gate.is_forbidden() {
+                        return;
+                    }
+                    let (service, live, gate) = (Rc::clone(&service), Rc::clone(&live), gate.clone());
+                    let (page, continue_guard) = (dispatcher.clone(), continue_guard.clone());
+                    let generation = continue_guard.borrow_mut().begin();
+                    spawn_local(async move {
+                        let fetched = fetch_row(&service, &live, &gate, HomeRowKind::ContinueWatching).await;
+                        if continue_guard.borrow().is_current(generation) {
+                            page.dispatch(match fetched {
+                                Ok((row, _)) => RowUpdate::Set(HomeRowKind::ContinueWatching, row),
+                                Err(_) => RowUpdate::NoAnswer(HomeRowKind::ContinueWatching),
+                            });
+                        }
+                    });
+                })
+            });
+            move || drop(listener)
         });
     }
     let retry_search = {

@@ -60,7 +60,7 @@ pub struct PlayerFavouritesPageDto {
     pub next_offset: Option<usize>,
 }
 
-/// Unfinished movie or episode returned by `GET /api/v1/me/shelf/continue`.
+/// Unfinished movie, episode or recording, or the next episode of a series, returned by `GET /api/v1/me/shelf/continue`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContinueWatchingItemDto {
     pub kind: WatchProgressKind,
@@ -73,6 +73,12 @@ pub struct ContinueWatchingItemDto {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_virtual_id: Option<u32>,
+    /// The episode before it was watched to the end, this one was not started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next: bool,
+    /// Id of the recording in the recordings API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_id: Option<String>,
 }
 
 #[cfg(test)]

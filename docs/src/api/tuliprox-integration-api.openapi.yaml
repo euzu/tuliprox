@@ -2110,6 +2110,54 @@ paths:
           description: Missing or wrong `Content-Type`.
         '422':
           description: Well-formed JSON with invalid field values.
+    post:
+      tags:
+        - Player API
+      operationId: postMeProgressLate
+      summary: Store a position that was reached earlier
+      description: |
+        For a client that could not reach the server: `age_secs` says how many seconds ago the position was reached. It
+        never replaces a newer position. Servers without late reports answer `405`; do not send the report with `PUT`
+        then, it would replace the newer position.
+
+        **Requirements**:
+        - Requires `player_features.watch_progress: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+      security:
+        - bearerAuth: []
+      x-required-feature: watch_progress
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchProgressUpdate'
+            example:
+              position_secs: 1500
+              duration_secs: 3000
+              age_secs: 3600
+      responses:
+        '204':
+          description: Progress stored.
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A newer position is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchProgressEntry'
+        '410':
+          description: The position is older than the retention and was not stored.
+        '413':
+          description: Request body exceeds the 4 KiB limit.
+        '415':
+          description: Missing or wrong `Content-Type`.
+        '422':
+          description: Well-formed JSON with invalid field values.
     delete:
       tags:
         - Player API
@@ -4677,6 +4725,11 @@ components:
           type: integer
           description: Series id supplied by the client so episodes can be grouped.
           example: 88
+        age_secs:
+          type: integer
+          format: int64
+          minimum: 0
+          description: How many seconds ago the position was reached. Required with `POST`, refused with `PUT`.
 
     WatchProgressEntry:
       type: object

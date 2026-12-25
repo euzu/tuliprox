@@ -14,7 +14,9 @@ use crate::{
     StreamMeterHandle,
 };
 use log::trace;
-use shared::model::{EventKind, EventKindMask, EventMessage, EventSink, PlaylistUpdateProgressEvent, StreamMeterEntry};
+use shared::model::{
+    EventKind, EventKindMask, EventMessage, EventSink, PlayerEvent, PlaylistUpdateProgressEvent, StreamMeterEntry,
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -34,6 +36,16 @@ pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 /// Small and fixed: this is a debugging aid answering "did that event
 /// actually fire", not an audit log.
 pub const RECENT_EVENT_CAPACITY: usize = 256;
+
+/// Buffered frames per connected player, see [`EventManager::send_player_event`].
+const PLAYER_EVENT_CAPACITY: usize = 64;
+
+/// A frame for the connected players of one user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserPlayerEvent {
+    pub username: Arc<str>,
+    pub event: PlayerEvent,
+}
 
 /// How long a coalescable nudge suppresses an identical one.
 ///
@@ -159,6 +171,9 @@ pub struct EventManager {
         std::sync::OnceLock<std::sync::Weak<crate::active_provider_manager::ActiveProviderManagerCore>>,
     pub(crate) member_health: std::sync::OnceLock<std::sync::Weak<crate::failover_group::health::MemberHealthIndex>>,
     channel_tx: tokio::sync::broadcast::Sender<EventMessage>,
+    /// Frames for the players of one user. Kept off the bus: plugins, notifications and
+    /// the Web UI must not learn what somebody watches.
+    player_tx: tokio::sync::broadcast::Sender<UserPlayerEvent>,
     meters: StreamMeterRegistry,
     stats: Arc<EventBusStats>,
     /// Last time each coalescable kind was published. A blocking mutex
@@ -199,6 +214,7 @@ impl EventManager {
         let (channel_tx, _channel_rx) = tokio::sync::broadcast::channel(capacity.max(1));
         Self {
             channel_tx,
+            player_tx: tokio::sync::broadcast::channel(PLAYER_EVENT_CAPACITY).0,
             account_provider: std::sync::OnceLock::new(),
             member_health: std::sync::OnceLock::new(),
             meters: StreamMeterRegistry::new(),
@@ -230,6 +246,19 @@ impl EventManager {
     /// gap in the ones it did.
     pub fn subscribe_filtered(&self, mask: EventKindMask) -> FilteredEventReceiver {
         FilteredEventReceiver { inner: self.channel_tx.subscribe(), mask }
+    }
+
+    /// Subscribe to the frames for players, of every user.
+    #[must_use]
+    pub fn subscribe_player_events(&self) -> tokio::sync::broadcast::Receiver<UserPlayerEvent> {
+        self.player_tx.subscribe()
+    }
+
+    /// Send a frame to the connected players of one user.
+    pub fn send_player_event(&self, username: &str, event: PlayerEvent) {
+        if self.player_tx.receiver_count() > 0 {
+            let _ = self.player_tx.send(UserPlayerEvent { username: Arc::from(username), event });
+        }
     }
 
     /// Publish.

@@ -1,7 +1,10 @@
+@use '../../size';
+
 .tp__filter-editor {
   display: flex;
   flex-flow: column;
   overflow: hidden;
+  min-width: 0;
   background-color: transparent;
   box-sizing: border-box;
   gap: var(--gap-default);
@@ -19,6 +22,8 @@
     -webkit-overflow-scrolling: touch;
 
     &-container {
+      // A long preview must not squeeze the closed panel.
+      min-height: 3rem;
       border: 1px solid var(--border-color);
       border-radius: var(--border-radius);
     }
@@ -53,16 +58,13 @@
     }
   }
 
+  // The editor element itself carries the border and colours (tp__mappings-editor).
   &__editor {
-    border: 1px solid var(--border-color);
-    border-radius: var(--border-radius);
-    background: var(--code-editor-background-color);
-    color: var(--code-editor-color);
+    height: 20rem;
+    min-width: 0;
 
-    &-input {
-      height: 20rem;
-      width: 100%;
-      max-width: 100%;
+    &.tp__mappings-editor {
+      flex: none;
     }
   }
 
@@ -84,5 +86,17 @@
 .tp__filter-editor-invalid {
   .tp__filter-editor__preview {
     border: 1px solid var(--attention-color);
+  }
+}
+
+@media (max-width: size.$mobile-breakpoint) {
+  .tp__filter-editor {
+    &__editor {
+      height: var(--max-dialog-card-height);
+    }
+
+    &__templates-content {
+      grid-template-columns: 1fr;
+    }
   }
 }

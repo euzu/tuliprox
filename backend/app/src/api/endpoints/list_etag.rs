@@ -290,7 +290,7 @@ fn joined_header(headers: &HeaderMap, name: &HeaderName) -> String {
 
 /// Whether `If-None-Match` in the request matches the current tag under the
 /// weak comparison. Lists, `*`, and a weak prefix on either side are allowed.
-fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
     let combined = joined_header(headers, &header::IF_NONE_MATCH);
     if combined.is_empty() {
         return false;

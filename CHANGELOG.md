@@ -12,6 +12,10 @@
 - Administrators open the web player from the menu and choose the user to watch as.
 - **Breaking for Player API clients:** the Xtream account info no longer has the deprecated field
   `server_info.player_api_path`. Read the response header `X-Tuliprox-Player-Api-Path`, which carries the same value.
+- **Watch progress in IPTV apps.** Start a movie, episode or recording in the web player and go on in an app on the TV, or
+  the other way round. Apps that support it get the "continue watching" list without the web player right, are told at
+  once when a position changes on another device, and can send a position later without overwriting a newer one. After an
+  episode the list holds the next one. The player API guide describes what an app has to do.
 - The home page of the web player also shows what is on TV now and your newest recordings.
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
   and starts the next episode when one ends. In full screen the channels of the group open beside the
@@ -48,6 +52,7 @@
   finish, waiting ones stay. A pause survives a restart, and scheduled runs that fall into it are made up once.
 - **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
   browser has not shown yet.
+- The filter editor in the Web UI colours fields, operators, templates and plugin calls while typing.
 - New dark theme Graphite: neutral dark grey without a blue tint.
 - The Plugins page leaves more room for the plugins: the whole page scrolls on a phone, and the update settings are closed
   until needed.
