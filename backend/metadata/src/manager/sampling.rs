@@ -21,7 +21,7 @@ impl MetadataUpdateManager {
         }
         self.queue_changed.bump();
         let manager = Arc::clone(self);
-        tokio::spawn(async move {
+        self.spawn(async move {
             manager.run_container_extension_sampling(input_name).await;
         });
     }

@@ -1,4 +1,4 @@
-use crate::model::{ProxyManager, ProxyRoute, ProxySelection};
+use crate::model::{ProxyManager, ProxyRoute};
 use arc_swap::ArcSwap;
 use reqwest::Client;
 use shared::error::TuliproxError;
@@ -79,26 +79,6 @@ impl HttpClients {
 
     /// Gate that serializes client reloads, so two reloads never interleave build and publish.
     pub fn reload_guard(&self) -> MutexGuard<'_, ()> { self.reload_gate.lock().unwrap_or_else(PoisonError::into_inner) }
-
-    /// A copy frozen at one proxy snapshot, so a long run keeps one consistent view of its routes
-    /// and the clients they use while later reloads only affect new runs.
-    ///
-    /// The general clients come from that snapshot as well, so they cannot predate or postdate the
-    /// routing they are used with. Only `resource_no_redirect` is copied live: it is a direct-only
-    /// client that no route selects.
-    pub fn pinned(&self) -> Result<Self, TuliproxError> {
-        let snapshot = self.proxy_manager.snapshot();
-        let default = snapshot.route(ProxySelection::Default)?.clients;
-        Ok(Self {
-            default: ArcSwap::new(Arc::new(default.default.clone())),
-            no_redirect: ArcSwap::new(Arc::new(default.no_redirect.clone())),
-            public_no_redirect: ArcSwap::new(Arc::new(default.public_no_redirect.clone())),
-            resource_no_redirect: ArcSwap::new(self.resource_no_redirect.load_full()),
-            resource_public_no_redirect: ArcSwap::new(Arc::new(default.resource_public_no_redirect.clone())),
-            proxy_manager: Arc::new(ProxyManager::at(Arc::clone(&snapshot))),
-            reload_gate: Arc::clone(&self.reload_gate),
-        })
-    }
 
     /// Unconfigured clients for contexts built without a server. Every client connects directly,
     /// and the default and direct selections resolve to them.

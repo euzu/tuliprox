@@ -339,15 +339,18 @@ pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, Tulipro
     let built = build_http_clients_in(&config)?;
     let sources = app_config.sources.load_full();
     let assignments = ProxyAssignments::from_config(&config, &sources, true)?;
-    let manager = Arc::new(ProxyManager::new(snapshot_of(&config, assignments, built.selection_clients)));
-    Ok(HttpClients::new(
+    Ok(bundle(&config, assignments, built))
+}
+
+fn bundle(config: &Arc<Config>, assignments: ProxyAssignments, built: BuiltHttpClients) -> HttpClients {
+    HttpClients::new(
         built.default,
         built.no_redirect,
         built.public_no_redirect,
         built.resource_no_redirect,
         built.resource_public_no_redirect,
-        manager,
-    ))
+        Arc::new(ProxyManager::new(snapshot_of(config, assignments, built.selection_clients))),
+    )
 }
 
 /// Publishes one built generation: the snapshot first, then the general clients inside the same
@@ -404,22 +407,18 @@ pub fn reload_http_clients_with_sources(
     Ok(())
 }
 
-/// Clients for one long run: frozen at the current snapshot, with the assignments built for the
-/// `sources` the run is pinned to. Later reloads reach only runs that start after them.
+/// The clients of one playlist update, frozen at the current proxy snapshot and `sources`.
 ///
-/// The assignments come from the configuration the pinned client sets were built from, never from a
-/// configuration that a concurrent reload published after them.
+/// They are built anew and share no connections with the server. A connection is driven by the runtime
+/// that opened it, and a stream must not depend on the low priority threads of an update.
 pub fn pin_http_clients(
     clients: &HttpClients,
     app_config: &AppConfig,
     sources: &SourcesConfig,
 ) -> Result<HttpClients, TuliproxError> {
-    let pinned = clients.pinned()?;
-    let snapshot = pinned.proxy_manager.snapshot();
-    let config = snapshot.config().cloned().unwrap_or_else(|| app_config.config.load_full());
+    let config = clients.proxy_manager.snapshot().config().cloned().unwrap_or_else(|| app_config.config.load_full());
     let assignments = ProxyAssignments::from_config(&config, sources, false)?;
-    pinned.proxy_manager.store_assignments(&assignments);
-    Ok(pinned)
+    Ok(bundle(&config, assignments, build_http_clients_in(&config)?))
 }
 
 /// Rebuilds the proxy assignments after a sources reload, keeping the client sets.

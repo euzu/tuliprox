@@ -17,6 +17,8 @@
   with the arrow keys, `Home`, `End` and `Enter`.
 - **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each
   other with their address, country, duration, data rate and player in fixed columns. On phones they become blocks.
+- **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so
+  a running stream comes first. On servers with one or two cores, streams could stutter during large updates.
 - The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.
 - **Matchday finds games on normal channels.** Channels listed under `sources[].linear`, such as ESPN 2, are searched by
   their guide titles, and a game's event channel gets them as one more stream.
