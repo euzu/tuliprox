@@ -438,6 +438,7 @@ impl Player {
 
     /// Plays the title again after a problem, where it stopped.
     fn retry(self: &Rc<Self>, title: WebPlayerTitleDto, progress: Option<PlayProgressTarget>) {
+        self.wish.borrow_mut().failed_sources.clear();
         let reached = self.progress.state.borrow().reached_secs();
         let progress =
             progress.map(|target| PlayProgressTarget { start_secs: reached.or(target.start_secs), ..target });
