@@ -511,7 +511,8 @@ pub fn episode_start_secs(
     )
 }
 
-/// Play requests of all episodes in listed order, each linked to its successor.
+/// Play requests of all episodes in listed order, each linked to its successor. A linked
+/// successor starts with an unknown position: it may have been watched since the listing.
 pub fn episode_play_requests(
     series_title: &str,
     series_id: u32,
@@ -524,7 +525,7 @@ pub fn episode_play_requests(
     let mut next: Option<Rc<PlayRequest>> = None;
     for season in seasons.iter().rev() {
         for episode in season.episodes.iter().rev() {
-            let request = Rc::new(
+            let request = |start_secs| {
                 PlayRequest::new(
                     episode.virtual_id,
                     episode_play_title(series_title, episode),
@@ -532,13 +533,14 @@ pub fn episode_play_requests(
                         kind: WatchProgressKind::Episode,
                         item_id: episode.virtual_id,
                         series_id: Some(series_id),
-                        start_secs: episode_start_secs(progress_by_episode, progress_loaded, episode),
+                        start_secs,
                     }),
                 )
-                .with_next_episode(next.take()),
-            );
-            next = Some(Rc::clone(&request));
-            requests.push(request);
+                .with_next_episode(next.clone())
+            };
+            requests.push(Rc::new(request(episode_start_secs(progress_by_episode, progress_loaded, episode))));
+            // It may have been watched by the time the episode before ends, so the player asks for its position then.
+            next = Some(Rc::new(request(None)));
         }
     }
     requests.reverse();
@@ -903,10 +905,14 @@ mod tests {
         );
         let last = first.next_episode.clone().and_then(|r| r.next_episode.clone()).unwrap_or(first.clone());
         assert_eq!(last.next_episode, None);
+        // A linked successor starts with an unknown position, so the player reads the stored one.
         assert_eq!(
             last.progress.map(|p| (p.kind, p.item_id, p.series_id, p.start_secs)),
-            Some((WatchProgressKind::Episode, 301, Some(10), Some(240)))
+            Some((WatchProgressKind::Episode, 301, Some(10), None))
         );
+        assert_eq!(first.next_episode.as_ref().and_then(|r| r.progress.map(|p| p.start_secs)), Some(None));
+        // The episode itself keeps the position known when the listing was loaded.
+        assert_eq!(requests[2].progress.map(|p| p.start_secs), Some(Some(240)));
         assert_eq!(first.progress.map(|p| p.start_secs), Some(Some(0)));
         let unloaded = episode_play_requests("Show", 10, &seasons, &HashMap::new(), false);
         assert_eq!(unloaded[0].progress.map(|p| p.start_secs), Some(None));
