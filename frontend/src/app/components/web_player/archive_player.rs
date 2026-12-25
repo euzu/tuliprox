@@ -1,6 +1,7 @@
 use super::{
     progress::{format_playback_time, PlaybackSample},
     stage::{PlaybackReport, WebPlayerStage},
+    PastProgramme,
 };
 use crate::{
     app::components::{NumericRangeSlider, TextButton},
@@ -32,16 +33,31 @@ struct ArchivePlayback {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ArchiveAction {
+enum ArchiveChange {
     Seek(u32),
     Preview(Option<u32>),
     Played(WebPlayerTitleDto, PlaybackSample),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArchiveAction {
+    /// Changes the place in the programme that begins as given.
+    Change(ArchivePlayback, ArchiveChange),
+    Leave,
+}
+
+/// The place in the programme on stage, once the viewer has got anywhere in it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ArchivePlace(Option<ArchivePlayback>);
+
 impl ArchivePlayback {
     fn new(virtual_id: u32, start_ts: i64, stop_ts: i64) -> Self {
         let length_secs = u32::try_from(stop_ts.saturating_sub(start_ts)).unwrap_or_default().max(1);
         Self { virtual_id, start_ts, length_secs, from_secs: 0, position_secs: 0, preview_secs: None }
+    }
+
+    fn is_same_programme(&self, other: &Self) -> bool {
+        (self.virtual_id, self.start_ts, self.length_secs) == (other.virtual_id, other.start_ts, other.length_secs)
     }
 
     fn title(&self) -> WebPlayerTitleDto {
@@ -86,22 +102,35 @@ impl ArchivePlayback {
     fn shown_secs(&self) -> u32 { self.preview_secs.unwrap_or(self.position_secs) }
 }
 
-impl Reducible for ArchivePlayback {
+impl ArchivePlace {
+    /// `beginning` is the programme at its start, also right after another one was chosen.
+    fn of(&self, beginning: ArchivePlayback) -> ArchivePlayback {
+        self.0.filter(|playback| playback.is_same_programme(&beginning)).unwrap_or(beginning)
+    }
+}
+
+impl Reducible for ArchivePlace {
     type Action = ArchiveAction;
 
     fn reduce(self: Rc<Self>, action: Self::Action) -> Rc<Self> {
-        let mut next = *self;
-        match action {
-            ArchiveAction::Seek(secs) => next.seek(secs),
-            ArchiveAction::Preview(secs) => next.preview_secs = secs,
-            // A report of the part before says nothing about the new one.
-            ArchiveAction::Played(title, sample) if title == self.title() => next.played(sample),
-            ArchiveAction::Played(..) => {}
-        }
-        if next == *self {
+        let next = match action {
+            ArchiveAction::Leave => None,
+            ArchiveAction::Change(beginning, change) => {
+                let mut next = self.of(beginning);
+                match change {
+                    ArchiveChange::Seek(secs) => next.seek(secs),
+                    ArchiveChange::Preview(secs) => next.preview_secs = secs,
+                    // A report of the part before says nothing about the new one.
+                    ArchiveChange::Played(title, sample) if title == next.title() => next.played(sample),
+                    ArchiveChange::Played(..) => {}
+                }
+                Some(next)
+            }
+        };
+        if next == self.0 {
             self
         } else {
-            Rc::new(next)
+            Rc::new(Self(next))
         }
     }
 }
@@ -109,82 +138,102 @@ impl Reducible for ArchivePlayback {
 fn whole_secs(value: f64) -> u32 { value.clamp(0.0, f64::from(u32::MAX)) as u32 }
 
 #[derive(Properties, Clone, PartialEq)]
-pub struct ArchivePlayerProps {
+struct ArchiveBarProps {
+    playback: ArchivePlayback,
+    on_change: Callback<ArchiveChange>,
+}
+
+/// The position in a past programme. Dragging shows the time, letting go jumps there.
+#[component]
+fn ArchiveBar(props: &ArchiveBarProps) -> Html {
+    let translate = use_translation();
+    let on_seek = props.on_change.reform(|secs: f64| ArchiveChange::Seek(whole_secs(secs)));
+    let on_preview = props.on_change.reform(|secs: f64| ArchiveChange::Preview(Some(whole_secs(secs))));
+    // A bar released where it was picked up reports no change.
+    let on_release = props.on_change.reform(|_: PointerEvent| ArchiveChange::Preview(None));
+    let on_blur = props.on_change.reform(|_: FocusEvent| ArchiveChange::Preview(None));
+    let playback = props.playback;
+    let (shown, length) = (format_playback_time(playback.shown_secs()), format_playback_time(playback.length_secs));
+    html! {
+        <div class="tp__web-player-archive">
+            <span class="tp__web-player-archive__time">{ &shown }</span>
+            <span class="tp__web-player-archive__bar" onpointerup={on_release} onfocusout={on_blur}>
+                <NumericRangeSlider
+                    name="archive-position"
+                    value={f64::from(playback.shown_secs())}
+                    min={0.0}
+                    max={f64::from(playback.length_secs)}
+                    integer={true}
+                    aria_label={translate.t("LABEL.WEB_PLAYER_POSITION")}
+                    aria_valuetext={format!("{shown} / {length}")}
+                    on_change={on_seek}
+                    on_input={Some(on_preview)}
+                />
+            </span>
+            <span class="tp__web-player-archive__time">{ &length }</span>
+        </div>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+pub struct ChannelPlayerProps {
     pub virtual_id: u32,
-    pub start_ts: i64,
-    pub stop_ts: i64,
+    /// The past programme to play instead of what runs now.
+    #[prop_or_default]
+    pub past: Option<PastProgramme>,
     /// Buttons of the page around, shown first in the bar below the picture.
     #[prop_or_default]
     pub tools: Html,
 }
 
-/// Plays a past programme of a channel, with a bar for the position in it. Give it a key per programme.
+/// Plays a channel live or one of its past programmes. Both use the same stage, so a change hands over the place on
+/// the server and the connection to the source.
 #[component]
-pub fn ArchivePlayer(props: &ArchivePlayerProps) -> Html {
+pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
     let translate = use_translation();
-    let playback = {
-        let (virtual_id, start_ts, stop_ts) = (props.virtual_id, props.start_ts, props.stop_ts);
-        use_reducer_eq(move || ArchivePlayback::new(virtual_id, start_ts, stop_ts))
-    };
-    let on_playback = {
-        let dispatcher = playback.dispatcher();
-        use_callback((), move |report: PlaybackReport, ()| {
-            dispatcher.dispatch(ArchiveAction::Played(report.title, report.sample));
+    let place = use_reducer_eq(ArchivePlace::default);
+    let beginning =
+        props.past.as_ref().map(|past| ArchivePlayback::new(past.channel.virtual_id, past.start_ts, past.stop_ts));
+    let playback = beginning.map(|beginning| place.of(beginning));
+    {
+        let dispatcher = place.dispatcher();
+        use_effect_with(beginning, move |_| dispatcher.dispatch(ArchiveAction::Leave));
+    }
+    let on_change = {
+        let dispatcher = place.dispatcher();
+        use_callback(beginning, move |change: ArchiveChange, beginning| {
+            if let Some(beginning) = *beginning {
+                dispatcher.dispatch(ArchiveAction::Change(beginning, change));
+            }
         })
     };
-    let on_seek = {
-        let dispatcher = playback.dispatcher();
-        Callback::from(move |secs: f64| dispatcher.dispatch(ArchiveAction::Seek(whole_secs(secs))))
+    let on_playback = {
+        let on_change = on_change.clone();
+        use_callback(on_change, |report: PlaybackReport, on_change| {
+            on_change.emit(ArchiveChange::Played(report.title, report.sample));
+        })
     };
-    let on_preview = {
-        let dispatcher = playback.dispatcher();
-        Callback::from(move |secs: f64| dispatcher.dispatch(ArchiveAction::Preview(Some(whole_secs(secs)))))
-    };
-    // A bar released where it was picked up reports no change.
-    let on_release = {
-        let dispatcher = playback.dispatcher();
-        Callback::from(move |_: PointerEvent| dispatcher.dispatch(ArchiveAction::Preview(None)))
-    };
-    let on_blur = {
-        let dispatcher = playback.dispatcher();
-        Callback::from(move |_: FocusEvent| dispatcher.dispatch(ArchiveAction::Preview(None)))
-    };
-    let on_beginning = {
-        let dispatcher = playback.dispatcher();
-        Callback::from(move |_: String| dispatcher.dispatch(ArchiveAction::Seek(0)))
-    };
-    let (shown, length) = (format_playback_time(playback.shown_secs()), format_playback_time(playback.length_secs));
+    let on_beginning = on_change.reform(|_: String| ArchiveChange::Seek(0));
     let tools = html! {
         <>
             { props.tools.clone() }
-            <TextButton
-                name="archive-beginning"
-                icon="Refresh"
-                title={translate.t("LABEL.WEB_PLAYER_PLAY_FROM_BEGINNING")}
-                onclick={on_beginning}
-            />
+            if playback.is_some() {
+                <TextButton
+                    name="archive-beginning"
+                    icon="Refresh"
+                    title={translate.t("LABEL.WEB_PLAYER_PLAY_FROM_BEGINNING")}
+                    onclick={on_beginning}
+                />
+            }
         </>
     };
+    let item = playback.map_or(WebPlayerTitleDto::VirtualId(props.virtual_id), |playback| playback.title());
     html! {
         <>
-            <WebPlayerStage item={playback.title()} {tools} on_playback={Some(on_playback)} />
-            <div class="tp__web-player-archive">
-                <span class="tp__web-player-archive__time">{ &shown }</span>
-                <span class="tp__web-player-archive__bar" onpointerup={on_release} onfocusout={on_blur}>
-                    <NumericRangeSlider
-                        name="archive-position"
-                        value={f64::from(playback.shown_secs())}
-                        min={0.0}
-                        max={f64::from(playback.length_secs)}
-                        integer={true}
-                        aria_label={translate.t("LABEL.WEB_PLAYER_POSITION")}
-                        aria_valuetext={format!("{shown} / {length}")}
-                        on_change={on_seek}
-                        on_input={Some(on_preview)}
-                    />
-                </span>
-                <span class="tp__web-player-archive__time">{ &length }</span>
-            </div>
+            <WebPlayerStage {item} {tools} on_playback={playback.map(|_| on_playback)} />
+            if let Some(playback) = playback {
+                <ArchiveBar {playback} {on_change} />
+            }
         </>
     }
 }
@@ -257,14 +306,29 @@ mod tests {
         assert_eq!(done.from_secs, 0, "the programme is over");
     }
 
+    fn change(place: &Rc<ArchivePlace>, beginning: ArchivePlayback, change: ArchiveChange) -> Rc<ArchivePlace> {
+        Rc::clone(place).reduce(ArchiveAction::Change(beginning, change))
+    }
+
     #[test]
     fn a_report_of_the_part_before_is_ignored() {
-        let first = Rc::new(playback());
-        let second = Rc::clone(&first).reduce(ArchiveAction::Seek(1800));
-        let same = Rc::clone(&second).reduce(ArchiveAction::Played(first.title(), played(30, false)));
-        assert!(Rc::ptr_eq(&second, &same));
-        let next = Rc::clone(&second).reduce(ArchiveAction::Played(second.title(), played(120, false)));
-        assert!(next.position_secs > 1800);
+        let first = playback();
+        let jumped = change(&Rc::default(), first, ArchiveChange::Seek(1800));
+        let same = change(&jumped, first, ArchiveChange::Played(first.title(), played(30, false)));
+        assert!(Rc::ptr_eq(&jumped, &same));
+        let title = jumped.of(first).title();
+        let next = change(&jumped, first, ArchiveChange::Played(title, played(120, false)));
+        assert!(next.of(first).position_secs > 1800);
+    }
+
+    #[test]
+    fn another_programme_begins_at_its_start() {
+        let first = playback();
+        let jumped = change(&Rc::default(), first, ArchiveChange::Seek(1800));
+        let second = ArchivePlayback::new(7, START + 3600, START + 7200);
+        assert_eq!(jumped.of(second), second);
+        assert_eq!(jumped.of(first).from_secs, 1800);
+        assert_eq!(jumped.reduce(ArchiveAction::Leave).of(first), first);
     }
 
     #[test]

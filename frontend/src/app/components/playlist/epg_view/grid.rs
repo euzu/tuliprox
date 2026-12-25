@@ -9,6 +9,7 @@ use super::{
     row::{channel_cell_id, EpgRow},
 };
 use crate::{
+    app::components::web_player::is_playable_past,
     i18n::{use_active_locale, use_translation},
     utils::{read_css_var_px, set_timeout},
 };
@@ -35,6 +36,10 @@ pub struct EpgGridProps {
     pub on_record: Callback<(usize, usize)>,
     /// `(channel key, Some(programme index))`, or `(channel key, None)` for the channel itself.
     pub on_focus: Callback<(usize, Option<usize>)>,
+    /// `(channel key, programme index)` of a playable past programme. Set: such programmes
+    /// are marked and their click or Enter goes here. Unset: they behave like every programme.
+    #[prop_or_default]
+    pub on_archive: Option<Callback<(usize, usize)>>,
     /// Key of the channel to mark, for example the one that plays.
     #[prop_or_default]
     pub active: Option<usize>,
@@ -56,6 +61,7 @@ impl std::fmt::Debug for EpgGridProps {
             .field("model", &self.model.as_ref().map(|m| Rc::as_ptr(&m.0)))
             .field("visible", &self.visible)
             .field("can_record", &self.can_record)
+            .field("on_archive", &self.on_archive.as_ref().map(|_| "set"))
             .field("active", &self.active)
             .field("resize_tick", &self.resize_tick)
             .finish_non_exhaustive()
@@ -69,6 +75,7 @@ impl PartialEq for EpgGridProps {
             && self.can_record == other.can_record
             && self.on_record == other.on_record
             && self.on_focus == other.on_focus
+            && self.on_archive == other.on_archive
             && self.active == other.active
             && self.on_end == other.on_end
             && self.resize_tick == other.resize_tick
@@ -157,7 +164,7 @@ fn update_now_line(
         return;
     };
     let now = Utc::now().timestamp();
-    if now >= start && now <= stop {
+    if now_in_window(now, start, stop) {
         let now_line_pos = min_to_px(now / 60 - start_window_min, pixels_per_min);
         let _ = now_line.style().set_property("width", &format!("{now_line_pos}px"));
         let _ = now_line.style().set_property("display", "block");
@@ -184,6 +191,22 @@ fn continues_load(previous: Option<&ModelRef>, current: Option<&ModelRef>) -> bo
 
 fn now_minute(start_window_min: i64) -> i64 { Utc::now().timestamp() / 60 - start_window_min }
 
+/// Whether now lies in the loaded window; outside it the now line stays hidden and nothing recenters.
+fn now_in_window(now: i64, start: i64, stop: i64) -> bool { now >= start && now <= stop }
+
+/// The current minute, so renders within it pass equal archive times to the rows.
+fn archive_now() -> i64 { Utc::now().timestamp() / 60 * 60 }
+
+/// The playable past programme at `pos`, when the cell holds one.
+fn archive_target(model: &EpgGridModel, visible: &[usize], pos: GridPos) -> Option<(usize, usize)> {
+    let index = pos.programme?;
+    let channel = model.channels.get(*visible.get(pos.row)?)?;
+    let programme = channel.programmes.get(index)?;
+    let playable =
+        is_playable_past(channel.has_catchup, channel.catchup_days, programme.start, programme.stop, archive_now());
+    playable.then_some((channel.key, index))
+}
+
 fn recompute_viewport(
     container_ref: &NodeRef,
     channels_ref: &NodeRef,
@@ -208,6 +231,8 @@ fn scroll_state(container: &HtmlElement) -> ScrollState {
 
 /// `(channel key, programme index)` a cell click or activation reports.
 type CellTarget = (usize, Option<usize>);
+/// Latest archive callback of the grid, when the parent set one.
+type ArchiveCallback = Rc<RefCell<Option<Callback<(usize, usize)>>>>;
 /// Visible row indices of the grid.
 type VisibleList = Rc<Vec<usize>>;
 /// Viewport recompute of the grid, called by the stable callbacks.
@@ -218,6 +243,7 @@ struct FocusContext {
     model: Rc<RefCell<Option<ModelRef>>>,
     visible: Rc<RefCell<VisibleList>>,
     on_focus: Rc<RefCell<Callback<CellTarget>>>,
+    on_archive: ArchiveCallback,
     on_end: Rc<RefCell<Option<Callback<()>>>>,
     recompute: Rc<RefCell<RecomputeFn>>,
     focus: Rc<RefCell<Option<GridPos>>>,
@@ -332,6 +358,13 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
         *ctx.focus.borrow_mut() = Some(current);
         apply_roving(&ctx.container, current);
         let channel_key = model.0.channels[visible[current.row]].key;
+        let on_archive = ctx.on_archive.borrow().clone();
+        if let Some(on_archive) = on_archive {
+            if let Some(target) = archive_target(&model.0, &visible, current) {
+                on_archive.emit(target);
+                return;
+            }
+        }
         ctx.on_focus.borrow().emit((channel_key, current.programme));
         return;
     }
@@ -419,6 +452,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     let latest_model = use_mut_ref(|| None::<ModelRef>);
     let latest_visible: Rc<RefCell<VisibleList>> = use_mut_ref(|| Rc::new(Vec::new()));
     let latest_on_focus: Rc<RefCell<Callback<CellTarget>>> = use_mut_ref(Callback::<CellTarget>::noop);
+    let latest_on_archive = use_mut_ref(|| None::<Callback<(usize, usize)>>);
     let latest_on_end = use_mut_ref(|| None::<Callback<()>>);
     let latest_recompute: Rc<RefCell<RecomputeFn>> = use_mut_ref(|| Rc::new(|| {}) as RecomputeFn);
     let latest_rtl = use_mut_ref(|| false);
@@ -446,6 +480,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     *latest_model.borrow_mut() = props.model.clone();
     *latest_visible.borrow_mut() = Rc::clone(&props.visible);
     *latest_on_focus.borrow_mut() = props.on_focus.clone();
+    *latest_on_archive.borrow_mut() = props.on_archive.clone();
     *latest_on_end.borrow_mut() = props.on_end.clone();
     *latest_recompute.borrow_mut() = {
         let inner = Rc::clone(&recompute);
@@ -468,6 +503,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         model: Rc::clone(&latest_model),
         visible: Rc::clone(&latest_visible),
         on_focus: Rc::clone(&latest_on_focus),
+        on_archive: Rc::clone(&latest_on_archive),
         on_end: Rc::clone(&latest_on_end),
         recompute: Rc::clone(&latest_recompute),
         focus: Rc::clone(&focus_cell),
@@ -1132,6 +1168,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                 _ => None,
             };
             let visible = &props.visible[rows];
+            let archive_now_ts = archive_now();
             html! {
                 <>
                 <div class="tp__epg__channels" ref={channels_ref.clone()}>
@@ -1210,6 +1247,8 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                                     can_record={props.can_record}
                                     on_record={props.on_record.clone()}
                                     on_focus={props.on_focus.clone()}
+                                    on_archive={props.on_archive.clone()}
+                                    now_ts={archive_now_ts}
                                     row_index={row_pos}
                                     {tabbable_programme}
                                     on_cell_pressed={on_cell_pressed.clone()}
@@ -1257,6 +1296,7 @@ mod tests {
             can_record,
             on_record,
             on_focus,
+            on_archive: None,
             active: None,
             on_end: None,
             resize_tick,
@@ -1376,6 +1416,9 @@ mod tests {
             ),
             "on_focus"
         );
+        let mut with_archive = base();
+        with_archive.on_archive = Some(Callback::from(|_: (usize, usize)| {}));
+        assert_ne!(base(), with_archive, "on_archive");
         assert_ne!(
             base(),
             props(
@@ -1402,5 +1445,50 @@ mod tests {
             ),
             "children"
         );
+    }
+
+    #[test]
+    fn now_outside_the_window_is_not_in_it() {
+        assert!(now_in_window(100, 100, 200));
+        assert!(now_in_window(200, 100, 200));
+        assert!(now_in_window(150, 100, 200));
+        assert!(!now_in_window(99, 100, 200));
+        assert!(!now_in_window(201, 100, 200));
+    }
+
+    #[test]
+    fn archive_target_is_only_a_finished_playable_programme() {
+        use shared::model::{UserLiveGuideChannelDto, UserLiveGuideProgrammeDto};
+        let now = archive_now();
+        let programme = |start_ts: i64, stop_ts: i64| UserLiveGuideProgrammeDto {
+            start: String::new(),
+            start_ts,
+            stop: String::new(),
+            stop_ts,
+            title: "P".to_string(),
+        };
+        let row = UserLiveGuideChannelDto {
+            virtual_id: 7,
+            name: "Chan".to_string(),
+            channel_no: 7,
+            logo: String::new(),
+            group: "News".to_string(),
+            epg_channel_id: None,
+            has_catchup: true,
+            catchup_days: Some(7),
+            programmes: vec![
+                programme(now - 7200, now - 3600),
+                programme(now - 600, now + 600),
+                programme(now + 3600, now + 7200),
+            ],
+        };
+        let model = EpgGridModel::for_window(now - 7200, now + 7200).with_page(&[row], |_| 0);
+        let visible = vec![0];
+        let at = |programme: Option<usize>| GridPos { row: 0, programme };
+        assert_eq!(archive_target(&model, &visible, at(Some(0))), Some((0, 0)), "past");
+        assert_eq!(archive_target(&model, &visible, at(Some(1))), None, "running");
+        assert_eq!(archive_target(&model, &visible, at(Some(2))), None, "future");
+        assert_eq!(archive_target(&model, &visible, at(None)), None, "channel cell");
+        assert_eq!(archive_target(&model, &visible, GridPos { row: 9, programme: Some(0) }), None, "no row");
     }
 }

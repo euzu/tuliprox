@@ -47,6 +47,13 @@
     background-color: var(--background-color);
   }
 
+  &__day {
+    align-self: center;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    white-space: nowrap;
+  }
+
   &__channel-wrap {
     display: block;
   }
