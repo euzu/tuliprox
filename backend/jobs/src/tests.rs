@@ -1631,6 +1631,100 @@ async fn a_pause_and_the_jobs_behind_it_survive_a_restart_without_persisted_wait
     third.shutdown_and_flush().await;
 }
 
+/// A file store whose pause-mark writes fail while `failures_left` is above zero.
+struct FlakyStore {
+    inner: FileJobStore,
+    failures_left: Arc<Mutex<usize>>,
+}
+
+impl JobStore for FlakyStore {
+    fn save(&self, lane: &str, jobs: &[PersistedJob]) -> std::io::Result<()> { self.inner.save(lane, jobs) }
+    fn load(&self, lane: &str) -> std::io::Result<Vec<PersistedJob>> { self.inner.load(lane) }
+    fn save_paused(&self, lane: &str, paused: bool) -> std::io::Result<()> {
+        if paused {
+            let mut left = self.failures_left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(std::io::Error::other("pause mark write failed"));
+            }
+        }
+        self.inner.save_paused(lane, paused)
+    }
+    fn load_paused(&self, lane: &str) -> std::io::Result<bool> { self.inner.load_paused(lane) }
+    fn save_history(&self, lane: &str, jobs: &[shared::model::JobDto]) -> std::io::Result<()> {
+        self.inner.save_history(lane, jobs)
+    }
+    fn load_history(&self, lane: &str) -> std::io::Result<Vec<shared::model::JobDto>> { self.inner.load_history(lane) }
+}
+
+#[tokio::test]
+async fn a_failed_pause_mark_write_stays_due_and_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn JobStore> = Arc::new(FlakyStore {
+        inner: FileJobStore::new(dir.path().join("jobs")),
+        failures_left: Arc::new(Mutex::new(2)),
+    });
+    let lane = JobLane::start(
+        "lane",
+        Counting(0),
+        LaneSettings { persist_pending: true, ..settings() },
+        Arc::new(Events::default()),
+        Arc::clone(&store),
+    )
+    .await;
+    lane.set_paused(true);
+    let mut paused_on_disk = false;
+    for _ in 0..500 {
+        if store.load_paused("lane").unwrap_or(false) {
+            paused_on_disk = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    lane.shutdown_and_flush().await;
+    assert!(paused_on_disk, "the failed pause mark write is retried until it lands on disk");
+}
+
+#[tokio::test]
+async fn a_permanently_failing_pause_mark_write_is_reported_and_stays_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let failures_left = Arc::new(Mutex::new(1_000));
+    let store: Arc<dyn JobStore> = Arc::new(FlakyStore {
+        inner: FileJobStore::new(dir.path().join("jobs")),
+        failures_left: Arc::clone(&failures_left),
+    });
+    let lane = JobLane::start(
+        "lane",
+        Counting(0),
+        LaneSettings { persist_pending: true, ..settings() },
+        Arc::new(Events::default()),
+        Arc::clone(&store),
+    )
+    .await;
+    lane.set_paused(true);
+    let reported = tokio::time::timeout(Duration::from_secs(5), lane.pending_written())
+        .await
+        .expect("the failure is reported instead of waiting for a retry that may never land");
+    assert!(
+        matches!(&reported, Err(message) if message.contains("pause mark write failed")),
+        "the caller sees the failed write: {reported:?}"
+    );
+    assert!(!store.load_paused("lane").unwrap_or(false), "the pause mark is not on disk yet");
+    tokio::time::timeout(Duration::from_secs(5), lane.flush()).await.expect("a broken disk does not hold the shutdown");
+
+    *failures_left.lock().unwrap() = 0;
+    let mut paused_on_disk = false;
+    for _ in 0..500 {
+        if store.load_paused("lane").unwrap_or(false) {
+            paused_on_disk = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    lane.shutdown_and_flush().await;
+    assert!(paused_on_disk, "the due write is retried in the background after the failure was reported");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_unreadable_pause_mark_keeps_the_stored_jobs_until_the_lane_is_resumed() {

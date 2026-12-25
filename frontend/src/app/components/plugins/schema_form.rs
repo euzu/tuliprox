@@ -1347,7 +1347,7 @@ fn DurationField(props: &DurationFieldProps) -> Html {
                     placeholder={props.field.placeholder.clone().unwrap_or_default()}
                     readonly={props.readonly}
                     on_change={on_amount} />
-                <Select name={format!("{field_id}_unit")} options={options} readonly={props.readonly} on_select={on_unit} />
+                <Select name={format!("{field_id}_unit")} aria_label={Some(props.field.label().to_owned())} options={options} readonly={props.readonly} on_select={on_unit} />
             </div>
             { render_errors(&props.errors) }
         </div>
@@ -1528,7 +1528,7 @@ fn OptionsRpcField(props: &OptionsRpcFieldProps) -> Html {
                     on_change={Some(on_text_input)}
                     error={joined_error(&all_errors)} />
             } else if let Some(opts) = dropdown_options {
-                <Select name={field_id} options={opts} on_select={on_select}
+                <Select name={field_id} aria_label={Some(props.field.label().to_owned())} options={opts} on_select={on_select}
                     required={props.field.required}
                     readonly={props.readonly}
                     error={joined_error(&all_errors)} />
@@ -1592,7 +1592,7 @@ fn render_enum(
     html! {
         <div class="tp__schema-form__field">
             { field_label(field, &field_id) }
-            <Select name={field_id} options={options} on_select={on_select} required={field.required}
+            <Select name={field_id} aria_label={Some(field.label().to_owned())} options={options} on_select={on_select} required={field.required}
                 readonly={ctx.readonly} error={joined_error(errors)} />
         </div>
     }
@@ -1638,7 +1638,7 @@ fn render_multi_select(
     html! {
         <div class="tp__schema-form__field">
             { field_label(field, &field_id) }
-            <Select name={field_id} options={options} on_select={on_select} multi_select={true}
+            <Select name={field_id} aria_label={Some(field.label().to_owned())} options={options} on_select={on_select} multi_select={true}
                 required={field.required} readonly={ctx.readonly} error={joined_error(errors)} />
         </div>
     }
@@ -1718,7 +1718,7 @@ fn render_list(
             setter.emit(if values.is_empty() && !required { None } else { Some(Value::Array(values)) });
         });
         html! {
-            <Select name={format!("{field_id}_picker")} options={dropdown_options} on_select={on_select}
+            <Select name={format!("{field_id}_picker")} aria_label={Some(field.label().to_owned())} options={dropdown_options} on_select={on_select}
                 multi_select={true} searchable={true} required={required} readonly={ctx.readonly} />
         }
     };
@@ -1861,7 +1861,7 @@ fn render_text(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> 
                     <div class="tp__schema-form__field">
                         { field_label(field, &field_id) }
                         <div class="tp__schema-form__suggested">
-                            <Select name={format!("{field_id}_select")} options={Rc::new(options)} searchable={true}
+                            <Select name={format!("{field_id}_select")} aria_label={Some(field.label().to_owned())} options={Rc::new(options)} searchable={true}
                                 required={required}
                                 readonly={ctx.readonly}
                                 error={(!field.allow_custom).then(|| joined_error(errors)).flatten()}

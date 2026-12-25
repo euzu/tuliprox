@@ -194,6 +194,7 @@ mod tests {
         let threads = UpdateThreads::new();
         let written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&written);
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let server = Runtime::new().unwrap();
         server.block_on(async {
             assert!(threads.run(async { true }).await);
@@ -204,7 +205,7 @@ mod tests {
                     // Left behind like a write whose caller is gone.
                     drop(tokio::task::spawn_blocking(move || {
                         let _ = started_tx.send(());
-                        std::thread::sleep(Duration::from_millis(200));
+                        let _ = released.recv();
                         flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     }));
                 })
@@ -212,6 +213,7 @@ mod tests {
             started.await.unwrap();
         });
         assert!(!written.load(std::sync::atomic::Ordering::SeqCst), "still writing when the server ends");
+        release.send(()).unwrap();
         drop(server);
         assert!(written.load(std::sync::atomic::Ordering::SeqCst), "the write is finished");
     }

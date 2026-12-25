@@ -209,13 +209,19 @@ async fn clear_history(State(app_state): State<Arc<AppState>>, claims: Claims, P
 }
 
 /// Answers after the change was written, so a confirmed pause is still there after a restart. A
-/// failed write is logged; the pause then holds until the server stops.
+/// failed write answers 500; the write stays due and is retried in the background.
 async fn set_lane_paused(app_state: &Arc<AppState>, claims: &Claims, lane: &str, paused: bool) -> Response {
     match writable_lane(app_state, claims, lane) {
         Ok(handle) => {
             handle.set_paused(paused);
-            handle.flush().await;
-            Json(json!({"lane": lane, "paused": handle.is_paused()})).into_response()
+            match handle.pending_written().await {
+                Ok(()) => Json(json!({"lane": lane, "paused": handle.is_paused()})).into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": error, "lane": lane, "paused": handle.is_paused()})),
+                )
+                    .into_response(),
+            }
         }
         Err(response) => *response,
     }
@@ -299,5 +305,22 @@ mod tests {
         assert_eq!(resumed, (StatusCode::OK, json!({"lane": "geoip_update", "paused": false})));
         assert!(!mark.exists());
         assert_eq!(post(&app_state, "/jobs/unknown/pause").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_pause_write_is_reported_to_the_caller() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let jobs_dir = dir.path().join("jobs");
+        std::fs::create_dir_all(&jobs_dir).expect("jobs dir");
+        std::fs::set_permissions(&jobs_dir, std::fs::Permissions::from_mode(0o555)).expect("read-only jobs dir");
+        let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+        let app_state = create_test_app_state_with_system_jobs(config).await;
+
+        let (status, body) = post(&app_state, "/jobs/geoip_update/pause").await;
+        std::fs::set_permissions(&jobs_dir, std::fs::Permissions::from_mode(0o755)).expect("writable jobs dir");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body["error"].as_str().is_some_and(|error| !error.is_empty()));
     }
 }

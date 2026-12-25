@@ -640,11 +640,11 @@ async fn hls_entry_stalker_url_resolution_hang_bounded_by_deadline() {
     let input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("member input");
     publish_stalker_live_item(&env, &input).await;
 
-    // Set short origin manifest timeout (50ms) to bound the attempt deadline
+    // Set short origin manifest timeout to bound the attempt deadline. The healthy member has to answer within it too.
     env.app_state.hls.proxy.update_origin_preferences(
         shared::model::Secs::new(2),
         shared::model::HlsSegmentTimeout::default(),
-        50,
+        500,
     );
 
     let start = tokio::time::Instant::now();

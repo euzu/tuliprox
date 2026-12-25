@@ -593,6 +593,7 @@ fn use_title_detail_loader(
         spawn_local(async move {
             // What is stored shows at once; asking the provider for the rest may take long.
             let mut shown: Option<(CatalogDetailsDto, Option<CatalogSeriesDetailsDto>)> = None;
+            let mut poster = None;
             for load in [false, true] {
                 let result = load_title_details(&service, kind, virtual_id, load).await;
                 if !request_guard.borrow().is_current(gen) {
@@ -609,6 +610,11 @@ fn use_title_detail_loader(
                     }
                     (Err(_), _) => return state_handle.set(DetailLoadState::Error),
                 };
+                // Another poster than the stored one gets its own try.
+                if load && poster != details.poster {
+                    poster_broken.set(false);
+                }
+                poster.clone_from(&details.poster);
                 let complete = load || series.as_ref().is_some_and(|series| series.episodes_loaded);
                 let cached = CachedTitleDetails::from_dto(&details, initial_poster.as_deref());
                 if let Some(cb) = &on_backdrop {

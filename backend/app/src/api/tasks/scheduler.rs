@@ -20,8 +20,9 @@ use shared::{
     utils::{interner_gc, interner_len},
 };
 use std::{
+    collections::HashSet,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
@@ -235,6 +236,23 @@ fn run_library_scan(app_state: &Arc<AppState>, schedule: &str) {
 
 fn schedule_source(schedule: &str) -> JobSourceDto { JobSourceDto::with_id(JobSourceKind::Schedule, schedule) }
 
+/// Jobs (by lane and id) a scheduled monitor already watches. A fire that folds into a
+/// waiting job queued by somebody else - a plugin run, a job restored after a restart -
+/// still needs a monitor, but a job must never get two: its failure is one message.
+static SCHEDULED_JOB_MONITORS: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn claim_scheduled_monitor(lane: &str, job_id: &str) -> bool {
+    SCHEDULED_JOB_MONITORS.lock().unwrap_or_else(PoisonError::into_inner).insert((lane.to_string(), job_id.to_string()))
+}
+
+fn release_scheduled_monitor(lane: &str, job_id: &str) {
+    SCHEDULED_JOB_MONITORS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(lane.to_string(), job_id.to_string()));
+}
+
 /// Queues a maintenance job and reports a failed run as `ScheduledTaskFailed`.
 ///
 /// Spawned, so the cron loop keeps its next fire while the job waits or runs.
@@ -258,14 +276,18 @@ fn run_scheduled_maintenance_job(
             return;
         }
     };
-    if accepted.merged && accepted.position > 0 {
-        // Folded into a run that still waits; the fire that queued it reports the outcome.
+    // One monitor per job, merged or not: the first fire to reach this job watches it,
+    // later fires that fold into it drop their completion receiver.
+    if !claim_scheduled_monitor(lane, &accepted.id) {
         return;
     }
     let app_state = Arc::clone(app_state);
     let schedule = schedule.to_string();
+    let job_id = accepted.id;
     tokio::spawn(async move {
-        let Some(job) = completion.await else {
+        let finished = completion.await;
+        release_scheduled_monitor(lane, &job_id);
+        let Some(job) = finished else {
             return;
         };
         // A disabled feature or a run already in progress is not a failure:
@@ -427,6 +449,69 @@ mod tests {
             let next = next_schedule_run(&schedule, &now).expect("next run");
             assert_eq!(next.with_timezone(&chrono::Utc).to_rfc3339(), expected_utc, "{now_utc}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_merged_into_a_waiting_job_still_reports_its_failure_once() {
+        use super::run_scheduled_maintenance_job;
+        use crate::{api::model::create_test_app_state_with_system_jobs, model::Config};
+        use shared::model::{EventMessage, JobState, ScheduleTaskType, JOB_LANE_GEOIP_UPDATE};
+        use std::time::Duration;
+        use tuliprox_jobs::JobAccepted;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = Config { storage_dir: dir.path().to_string_lossy().into_owned(), ..Config::default() };
+        let app_state = create_test_app_state_with_system_jobs(config).await;
+        let mut events = app_state.event_manager.get_event_channel();
+        while events.try_recv().is_ok() {}
+
+        let mut finished = crate::api::model::sample_job_changed_event_job();
+        finished.lane = JOB_LANE_GEOIP_UPDATE.to_string();
+        finished.state = JobState::Failed;
+        finished.error = Some("boom".to_string());
+
+        // Two scheduled fires fold into the same waiting job; neither queued it (a plugin
+        // run or a restored job sits there), so no earlier fire monitors it either.
+        let mut senders = Vec::new();
+        for _ in 0..2 {
+            let (sender, receiver) = tokio::sync::oneshot::channel::<shared::model::JobDto>();
+            senders.push(sender);
+            run_scheduled_maintenance_job(
+                &app_state,
+                "0 * * * *",
+                ScheduleTaskType::GeoIpUpdate,
+                JOB_LANE_GEOIP_UPDATE,
+                move |_, _| {
+                    Ok((
+                        JobAccepted { id: "merged-waiting-job".to_string(), position: 1, merged: true },
+                        Box::pin(async move { receiver.await.ok() }),
+                    ))
+                },
+            );
+        }
+        for sender in senders {
+            let _ = sender.send(finished.clone());
+        }
+
+        let mut failures = 0;
+        for _ in 0..500 {
+            while let Ok(event) = events.try_recv() {
+                if matches!(event, EventMessage::ScheduledTaskFailed(_)) {
+                    failures += 1;
+                }
+            }
+            if failures > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, EventMessage::ScheduledTaskFailed(_)) {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 1, "one monitor per job reports the merged job's failure exactly once");
     }
 
     #[test]
