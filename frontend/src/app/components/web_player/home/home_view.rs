@@ -19,8 +19,8 @@ use crate::{
     hooks::use_service_context,
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{
-        TitleKind, WebCatalogService, WebHomeService, WebLiveService, WebProgressService, HOME_ROW_LIMIT,
-        HOME_SEARCH_LIMIT,
+        CatalogPageFilter, TitleKind, WebCatalogService, WebHomeService, WebLiveService, WebProgressService,
+        HOME_ROW_LIMIT, HOME_SEARCH_LIMIT,
     },
 };
 use gloo_events::EventListener;
@@ -150,7 +150,7 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
     if !newest.is_empty() {
         return Ok(ShelfRow::loaded(dated, catalog_entries(kind, &newest)));
     }
-    let page = WebCatalogService::new().get_titles_page(kind, None, None, 0, HOME_ROW_LIMIT).await?;
+    let page = WebCatalogService::new().get_titles_page(kind, CatalogPageFilter::default(), 0, HOME_ROW_LIMIT).await?;
     Ok(ShelfRow::loaded(plain, page.map(|page| catalog_entries(kind, &page.items)).unwrap_or_default()))
 }
 
@@ -171,7 +171,7 @@ async fn fetch_on_now(live: &WebLiveService) -> Result<ShelfRow, Error> {
     };
     let now = chrono::Utc::now().timestamp();
     let until = now + ON_NOW_GUIDE_SECS;
-    let page = live.guide(&first.name, 0, (now, until)).await?;
+    let page = live.guide(Some(&first.name), None, None, 0, (now, until)).await?;
     let channels = page.map(|page| page.items).unwrap_or_default().into_iter().take(HOME_ROW_LIMIT).collect();
     Ok(ShelfRow::on_now(Rc::new(OnNowGuide { channels, until }), now))
 }

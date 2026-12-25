@@ -3,6 +3,7 @@ mod archive_player;
 mod channels;
 mod controls;
 mod favourites;
+mod guide_panel;
 mod home;
 mod live;
 mod media;

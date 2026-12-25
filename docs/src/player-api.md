@@ -967,9 +967,10 @@ curl -s "$BASE_URL/api/v1/me/live/groups" \
 
 #### Web player live channels
 
-Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order.
-Logo URLs are rewritten to `{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without
-exposing upstream URLs. `next_offset` is `null` at the end of the group.
+Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order,
+or of all groups in playlist order when `group` is missing. Logo URLs are rewritten to
+`{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without exposing upstream URLs.
+`next_offset` is `null` at the end of the result.
 
 ```bash
 curl -s -G "$BASE_URL/api/v1/me/live/channels" \
@@ -1001,15 +1002,17 @@ curl -s -G "$BASE_URL/api/v1/me/live/channels" \
 
 | Parameter | Type    | Default | Notes                                       |
 |:----------|:--------|:--------|:--------------------------------------------|
-| `group`   | string  | none    | Required, non-blank exact group name        |
+| `group`   | string  | none    | Exact group name; missing lists all groups  |
+| `search`  | string  | none    | Case-insensitive text in the channel name   |
 | `offset`  | integer | `0`     | Zero-based item offset                      |
 | `limit`   | integer | `100`   | Positive integer, clamped to `1..500`       |
 
 #### Web player live guide
 
-Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order,
-each with programmes overlapping `[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a
-guide return an empty `programmes` list.
+Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order
+(or of all groups when `group` is missing, or of the one channel given by `channel`), each with programmes overlapping
+`[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a guide return an empty
+`programmes` list. With `channel`, a programme also carries its `description` when the guide has one.
 
 ```bash
 curl -s -G "$BASE_URL/api/v1/me/live/guide" \
@@ -1039,7 +1042,8 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
           "start_ts": 1763679600,
           "stop": "2026-11-20T22:00:00+01:00",
           "stop_ts": 1763683200,
-          "title": "Morning Match"
+          "title": "Morning Match",
+          "description": "The match of the day."
         }
       ]
     }
@@ -1050,14 +1054,17 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
 
 | Parameter | Type    | Default      | Notes                                                   |
 |:----------|:--------|:-------------|:--------------------------------------------------------|
-| `group`   | string  | none         | Required, non-blank exact group name                    |
+| `group`   | string  | none         | Exact group name; missing lists all groups              |
+| `search`  | string  | none         | Case-insensitive text in the channel name               |
+| `channel` | integer | none         | Virtual id of one channel; combines with the above      |
 | `from`    | integer | `now - 2h`   | Window start in Unix timestamp seconds                  |
 | `to`      | integer | `from + 14h` | Window end in Unix seconds (`to > from`, max 48h span)  |
 | `offset`  | integer | `0`          | Zero-based item offset                                  |
 | `limit`   | integer | `50`         | Positive integer, clamped to `1..200`                   |
 
 Error responses on `/api/v1/me/live/*` return JSON `{"error":"<code>"}`: `403 feature_disabled`, `400 invalid_group`,
-`400 invalid_offset`, `400 invalid_limit`, `400 invalid_from`, `400 invalid_to`, `400 to_must_be_after_from`,
+`400 invalid_offset`, `400 invalid_limit`, `400 invalid_channel`, `400 invalid_from`, `400 invalid_to`,
+`400 to_must_be_after_from`,
 `400 window_exceeds_48_hours`, `500 failed_reading_channels`, `500 failed_reading_epg`. Hidden groups and missing live
 cluster access answer `200` with empty results so hidden items cannot be inferred.
 
@@ -1279,12 +1286,30 @@ omitted. The list routes accept these parameters:
 | Parameter | Type    | Default | Notes                                                              |
 |:----------|:--------|:--------|:-------------------------------------------------------------------|
 | `group`   | string  | none    | Exact group name; a blank value behaves like none                  |
-| `search`  | string  | none    | Case-insensitive match on name, title, or group                    |
+| `search`  | string  | none    | Text or number to compare with `field`; case does not matter       |
+| `field`   | string  | `any`   | What `search` is compared with, see below                          |
+| `regex`   | boolean | `false` | `search` is a regular expression; ignored for rating and year      |
+| `sort`    | string  | none    | `title`, `rating`, `year` or `added`; without it playlist order    |
+| `order`   | string  | `asc`   | `asc` or `desc`; ignored without `sort`                            |
 | `offset`  | integer | `0`     | Number of matching titles to skip                                  |
 | `limit`   | integer | `60`    | Page size, clamped to `1..200`                                     |
 
+`field` accepts these values:
+
+| Value                                  | A title matches when                                               |
+|:---------------------------------------|:-------------------------------------------------------------------|
+| `any`                                  | its name, title or group contains the text                         |
+| `title`                                | its name or title contains the text                                |
+| `rating_gt`, `rating_eq`, `rating_lt`  | its rating is above, equal to or below the number                  |
+| `year_gt`, `year_eq`, `year_lt`        | its year is after, equal to or before the number                   |
+
+Ratings are compared with one digit after the point. A whole number with `rating_eq` stands for the whole step: `7`
+matches 7.0 to 7.9, `7.3` only 7.3. Titles without a rating or year never match such a search. A sorted list puts
+titles without the value last in both directions, and titles with the same value stay in playlist order. A number that
+cannot be read or a wrong regular expression answers `400` with `invalid_search`.
+
 `search` works with or without `group`; both filters combine. A list answer carries the matching
-titles in playlist order as `items` and the `offset` of the next page as `next_offset`, which is `null`
+titles in playlist order, or in the order of `sort`, as `items` and the `offset` of the next page as `next_offset`, which is `null`
 when the page reaches the end. `rating` is the stored rating on a ten-point scale and
 `added` is the stored value as published by the Xtream listing, for a series the time of its last change; fields
 without a stored value are omitted.
@@ -1343,7 +1368,8 @@ provider is asked; a hidden title answers `404` as usual and no provider request
 |:-------|:-----------------------------|:-------------------------------------------------------------|
 | `200`  | groups, page, or details     | Visible catalog data                                         |
 | `400`  | `invalid_virtual_id`         | The detail id is `0`                                         |
-| `400`  | framework rejection          | A parameter is not a number (`limit`, `offset`, or the id)   |
+| `400`  | `invalid_search`             | The number or regular expression in `search` cannot be read  |
+| `400`  | framework rejection          | A parameter has a wrong type or an unknown value             |
 | `403`  | `{"error":"forbidden"}`      | The `web_player` right is missing                            |
 | `404`  | `{"error":"not_found"}`      | The title is absent, filtered, or its cluster is not allowed |
 | `500`  | `failed_reading_catalog`     | The stored target playlist could not be read                 |

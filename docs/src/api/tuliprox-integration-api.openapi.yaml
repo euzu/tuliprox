@@ -632,18 +632,26 @@ paths:
       operationId: getMeLiveChannels
       summary: List paged live TV channels of a group for web player
       description: |
-        Lists visible live TV channels of the requested group in playlist order with rewritten public resource logos.
+        Lists visible live TV channels of the requested group in playlist order, or of all groups when `group`
+        is missing, with rewritten public resource logos. A blank `group` is an error.
         Requires `player_features.web_player`.
       security:
         - bearerAuth: []
       parameters:
         - name: group
           in: query
-          required: true
-          description: Exact non-blank group name.
+          required: false
+          description: Exact non-blank group name. Missing lists all groups.
           schema:
             type: string
           example: Sports
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive text matched in the channel name. Blank counts as missing.
+          schema:
+            type: string
+          example: sport
         - name: offset
           in: query
           required: false
@@ -690,18 +698,33 @@ paths:
       operationId: getMeLiveGuide
       summary: List paged live TV channels of a group with EPG programmes
       description: |
-        Lists the same visible live TV channels of the requested group in playlist order, each with overlapping EPG
-        programmes formatted with the caller's `epg_timeshift`. Requires `player_features.web_player`.
+        Lists the same visible live TV channels of the requested group in playlist order (all groups when `group`
+        is missing, or the one channel given by `channel`), each with overlapping EPG programmes formatted with the
+        caller's `epg_timeshift`. Requires `player_features.web_player`.
       security:
         - bearerAuth: []
       parameters:
         - name: group
           in: query
-          required: true
-          description: Exact non-blank group name.
+          required: false
+          description: Exact non-blank group name. Missing lists all groups.
           schema:
             type: string
           example: Sports
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive text matched in the channel name. Blank counts as missing.
+          schema:
+            type: string
+          example: sport
+        - name: channel
+          in: query
+          required: false
+          description: Virtual id of one visible live channel.
+          schema:
+            type: integer
+            minimum: 0
         - name: from
           in: query
           required: false
@@ -1108,10 +1131,42 @@ paths:
         - name: search
           in: query
           required: false
-          description: Case-insensitive search on name, title, or group. Works with or without `group`.
+          description: Text or number to compare with `field`. Case does not matter. Works with or without `group`.
           schema:
             type: string
           example: space
+        - name: field
+          in: query
+          required: false
+          description: |
+            What `search` is compared with. `any` is name, title or group. The rating and year values need a
+            number; a whole number with `rating_eq` matches every rating from that number up to the next one.
+          schema:
+            type: string
+            enum: [any, title, rating_gt, rating_eq, rating_lt, year_gt, year_eq, year_lt]
+            default: any
+        - name: regex
+          in: query
+          required: false
+          description: Read `search` as a regular expression. Ignored for rating and year.
+          schema:
+            type: boolean
+            default: false
+        - name: sort
+          in: query
+          required: false
+          description: Value to sort by. Titles without it stand last. Without `sort` the playlist order is kept.
+          schema:
+            type: string
+            enum: [title, rating, year, added]
+        - name: order
+          in: query
+          required: false
+          description: Direction of `sort`.
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
         - name: offset
           in: query
           required: false
@@ -1186,10 +1241,42 @@ paths:
         - name: search
           in: query
           required: false
-          description: Case-insensitive search on name, title, or group. Works with or without `group`.
+          description: Text or number to compare with `field`. Case does not matter. Works with or without `group`.
           schema:
             type: string
           example: space
+        - name: field
+          in: query
+          required: false
+          description: |
+            What `search` is compared with. `any` is name, title or group. The rating and year values need a
+            number; a whole number with `rating_eq` matches every rating from that number up to the next one.
+          schema:
+            type: string
+            enum: [any, title, rating_gt, rating_eq, rating_lt, year_gt, year_eq, year_lt]
+            default: any
+        - name: regex
+          in: query
+          required: false
+          description: Read `search` as a regular expression. Ignored for rating and year.
+          schema:
+            type: boolean
+            default: false
+        - name: sort
+          in: query
+          required: false
+          description: Value to sort by. Titles without it stand last. Without `sort` the playlist order is kept.
+          schema:
+            type: string
+            enum: [title, rating, year, added]
+        - name: order
+          in: query
+          required: false
+          description: Direction of `sort`.
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
         - name: offset
           in: query
           required: false
@@ -5216,6 +5303,10 @@ components:
         title:
           type: string
           example: Morning Match
+        description:
+          type: string
+          description: Programme description from the guide. Only sent when the request names a `channel`.
+          example: The match of the day.
 
     UserLiveGuideChannelDto:
       type: object

@@ -64,19 +64,160 @@ impl RequestGuard {
     pub const fn is_current(&self, generation: u64) -> bool { generation != 0 && generation == self.generation }
 }
 
-/// Filter triple identifying one paged catalog query.
+/// What the search text of the movies and series is compared with, in the order of the menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchField {
+    #[default]
+    Title,
+    RatingGt,
+    RatingEq,
+    RatingLt,
+    YearGt,
+    YearEq,
+    YearLt,
+}
+
+impl SearchField {
+    pub const ALL: [Self; 7] =
+        [Self::Title, Self::RatingGt, Self::RatingEq, Self::RatingLt, Self::YearGt, Self::YearEq, Self::YearLt];
+
+    /// Name in the request and in the menu.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::RatingGt => "rating_gt",
+            Self::RatingEq => "rating_eq",
+            Self::RatingLt => "rating_lt",
+            Self::YearGt => "year_gt",
+            Self::YearEq => "year_eq",
+            Self::YearLt => "year_lt",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|field| field.id() == id) }
+
+    /// The label key of the value and the sign of the comparison.
+    pub const fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Title => ("LABEL.TITLE", ""),
+            Self::RatingGt => ("LABEL.RATING", ">"),
+            Self::RatingEq => ("LABEL.RATING", "="),
+            Self::RatingLt => ("LABEL.RATING", "<"),
+            Self::YearGt => ("LABEL.WEB_PLAYER_YEAR", ">"),
+            Self::YearEq => ("LABEL.WEB_PLAYER_YEAR", "="),
+            Self::YearLt => ("LABEL.WEB_PLAYER_YEAR", "<"),
+        }
+    }
+}
+
+/// Search text with the field it belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitleSearch {
+    pub text: String,
+    pub field: SearchField,
+    pub regex: bool,
+}
+
+impl TitleSearch {
+    /// The search the field asks for; `None` for no text, `Err` when a number is wanted but not written yet.
+    pub fn from_request(request: &SearchRequest) -> Result<Option<Self>, ()> {
+        let (text, fields, regex) = match request {
+            SearchRequest::Clear => return Ok(None),
+            SearchRequest::Text(text, fields) => (text.trim(), fields, false),
+            SearchRequest::Regexp(text, fields) => (text.trim(), fields, true),
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let field = fields
+            .as_ref()
+            .and_then(|fields| fields.first())
+            .and_then(|field| SearchField::from_id(field))
+            .unwrap_or_default();
+        if field == SearchField::Title {
+            return Ok(Some(Self { text: text.to_string(), field, regex }));
+        }
+        let text = text.replace(',', ".");
+        if text.parse::<f64>().is_ok_and(f64::is_finite) {
+            Ok(Some(Self { text, field, regex: false }))
+        } else {
+            Err(())
+        }
+    }
+}
+
+/// Order of the movies and series, in the order of the menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TitleSort {
+    #[default]
+    Playlist,
+    TitleAsc,
+    TitleDesc,
+    RatingDesc,
+    RatingAsc,
+    YearDesc,
+    YearAsc,
+    AddedDesc,
+}
+
+impl TitleSort {
+    pub const ALL: [Self; 8] = [
+        Self::Playlist,
+        Self::TitleAsc,
+        Self::TitleDesc,
+        Self::RatingDesc,
+        Self::RatingAsc,
+        Self::YearDesc,
+        Self::YearAsc,
+        Self::AddedDesc,
+    ];
+
+    /// The `sort` and `order` of the request; `None` for the order of the playlist.
+    pub const fn request(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Playlist => None,
+            Self::TitleAsc => Some(("title", "asc")),
+            Self::TitleDesc => Some(("title", "desc")),
+            Self::RatingDesc => Some(("rating", "desc")),
+            Self::RatingAsc => Some(("rating", "asc")),
+            Self::YearDesc => Some(("year", "desc")),
+            Self::YearAsc => Some(("year", "asc")),
+            Self::AddedDesc => Some(("added", "desc")),
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Playlist => "LABEL.WEB_PLAYER_SORT_PLAYLIST",
+            Self::TitleAsc => "LABEL.WEB_PLAYER_SORT_TITLE_ASC",
+            Self::TitleDesc => "LABEL.WEB_PLAYER_SORT_TITLE_DESC",
+            Self::RatingDesc => "LABEL.WEB_PLAYER_SORT_RATING_DESC",
+            Self::RatingAsc => "LABEL.WEB_PLAYER_SORT_RATING_ASC",
+            Self::YearDesc => "LABEL.WEB_PLAYER_SORT_YEAR_DESC",
+            Self::YearAsc => "LABEL.WEB_PLAYER_SORT_YEAR_ASC",
+            Self::AddedDesc => "LABEL.WEB_PLAYER_SORT_ADDED_DESC",
+        }
+    }
+
+    /// Name in the menu and in the browser storage.
+    pub fn id(self) -> String { self.request().map_or_else(String::new, |(sort, order)| format!("{sort}_{order}")) }
+
+    pub fn from_id(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|sort| sort.id() == id) }
+}
+
+/// Filter and order identifying one paged catalog query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogQueryKey {
     pub kind: TitleKind,
     pub group: Option<String>,
-    pub search: Option<String>,
+    pub search: Option<TitleSearch>,
+    pub sort: TitleSort,
 }
 
 impl CatalogQueryKey {
-    pub fn new(kind: TitleKind, group: Option<String>, search: Option<String>) -> Self {
+    pub fn new(kind: TitleKind, group: Option<String>, search: Option<TitleSearch>, sort: TitleSort) -> Self {
         let group = group.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
-        let search = search.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
-        Self { kind, group, search }
+        Self { kind, group, search, sort }
     }
 }
 
@@ -104,7 +245,7 @@ pub struct CatalogPagingState {
 impl CatalogPagingState {
     pub fn new(kind: TitleKind) -> Self {
         Self {
-            active_query: CatalogQueryKey::new(kind, None, None),
+            active_query: CatalogQueryKey::new(kind, None, None, TitleSort::Playlist),
             generation: 1,
             in_flight: None,
             pending_reload: false,
@@ -592,7 +733,12 @@ mod tests {
         assert!(paging.begin_next_page().is_none());
 
         // Switching group while page 1 is in flight invalidates gen1 and schedules reload.
-        assert!(paging.reset_query(CatalogQueryKey::new(TitleKind::Movies, Some("Comedy".to_string()), None)));
+        assert!(paging.reset_query(CatalogQueryKey::new(
+            TitleKind::Movies,
+            Some("Comedy".to_string()),
+            None,
+            TitleSort::Playlist
+        )));
         assert!(paging.is_loading_initial());
         assert!(paging.begin_next_page().is_none());
 
@@ -619,6 +765,33 @@ mod tests {
     }
 
     #[test]
+    fn search_reads_the_field_and_waits_for_a_number() {
+        let request =
+            |text: &str, field: &str| SearchRequest::Text(text.to_string(), Some(Rc::new(vec![field.to_string()])));
+        let search = |text: &str, field, regex| Ok(Some(TitleSearch { text: text.to_string(), field, regex }));
+        assert_eq!(TitleSearch::from_request(&request(" space ", "title")), search("space", SearchField::Title, false));
+        assert_eq!(
+            TitleSearch::from_request(&request("7,5", "rating_gt")),
+            search("7.5", SearchField::RatingGt, false)
+        );
+        assert_eq!(TitleSearch::from_request(&request("new", "year_eq")), Err(()));
+        assert_eq!(TitleSearch::from_request(&request("  ", "year_eq")), Ok(None));
+        assert_eq!(TitleSearch::from_request(&SearchRequest::Clear), Ok(None));
+        let pattern = SearchRequest::Regexp("^a".to_string(), None);
+        assert_eq!(TitleSearch::from_request(&pattern), search("^a", SearchField::Title, true));
+    }
+
+    #[test]
+    fn fields_and_orders_are_found_by_their_id() {
+        for field in SearchField::ALL {
+            assert_eq!(SearchField::from_id(field.id()), Some(field));
+        }
+        for sort in TitleSort::ALL {
+            assert_eq!(TitleSort::from_id(&sort.id()), Some(sort));
+        }
+    }
+
+    #[test]
     fn paging_state_search_resets_paging_and_handles_retry() {
         let mut paging = CatalogPagingState::new(TitleKind::Series);
         let (gen1, q1, off1) = paging.begin_next_page().expect("first request");
@@ -631,7 +804,11 @@ mod tests {
         let page = CatalogTitlePageDto { items: vec![sample_title(20)], next_offset: Some(60) };
         assert_eq!(paging.finish_page(gen2, &q2, off2, Some(page)), PageFinishOutcome::Applied);
 
-        assert!(paging.reset_query(CatalogQueryKey::new(TitleKind::Series, None, Some("bridge".to_string()))));
+        let search = Some(TitleSearch { text: "bridge".to_string(), ..TitleSearch::default() });
+        let query = |sort| CatalogQueryKey::new(TitleKind::Series, None, search.clone(), sort);
+        assert!(paging.reset_query(query(TitleSort::Playlist)));
+        assert!(!paging.reset_query(query(TitleSort::Playlist)));
+        assert!(paging.reset_query(query(TitleSort::YearDesc)), "another order starts from the first page");
         assert!(paging.items.is_empty());
         assert_eq!(paging.next_offset, Some(0));
     }

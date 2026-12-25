@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Live TV with an "All" view and channel search.** The web player lists every visible channel under "All" in
+  playlist order, above the groups with the total count. A search field beside the group heading filters the
+  channel list and the programme guide by channel name, inside the open group or over all channels. The guide has
+  a "Now" button that opens today at the current time.
+- **Programme panel and stop button in the web player.** Live TV shows the running programme when a channel
+  starts, with its start and end times. A guide button on the picture opens the programmes of the channel: the
+  running one with its progress and description, then the upcoming ones. The player bar has a stop button for
+  live TV, films and recordings.
 - **Watch TV, movies and series in the Web UI.** Users with `player_features.web_player` get a player of their own: a
   home page with what they watched, their favourites and new titles, a search over everything, live TV with groups,
   channels and an optional programme guide, and movies and series as posters with details. `web_player.max_streams`
@@ -17,6 +25,8 @@
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
   and starts the next episode when one ends. In full screen the bar lies over the picture, a double-click toggles
   full screen, a swipe changes the channel on a phone, and the list beside the picture chooses the group too.
+- Movies and series in the web player can be sorted by title, rating, year and the time they were added, and searched by
+  title, rating and year, also with a regular expression.
 - The details of a movie or series show more titles of the same genre or group.
 - **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport
   stream files can be watched from any position, and sound the browser cannot play is converted. With watch progress

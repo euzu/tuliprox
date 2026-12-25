@@ -11,6 +11,7 @@ use crate::{
         auth_middleware::ApiUserContext,
         endpoints::{
             hls_api::user_allows_entry_filter,
+            me_catalog_query::{CatalogOrder, CatalogSearch, CatalogSearchField, CatalogSort, SortedPageBuilder},
             v1_api_playlist::{inspect_common::CaseInsensitiveNeedle, items::StoredPlaylistRecord},
             xmltv_api::rewrite_epg_resource_icon,
             xtream_api::{load_m3u_vod_info_from_provider, load_stream_info_from_provider},
@@ -524,20 +525,39 @@ async fn scan_page(
     app_state: &AppState,
     api_user: &ApiUserContext,
     access: &CatalogAccess<'_>,
-    group: Option<&str>,
-    needle: Option<&CaseInsensitiveNeedle>,
-    offset: usize,
-    limit: usize,
-) -> Result<PageBuilder, TuliproxError> {
-    let mut builder = PageBuilder::new(offset, limit);
+    accepts: impl Fn(CatalogRecordRef<'_>) -> bool,
+    mut builder: PageBuilder,
+) -> Result<(Vec<CatalogRecord>, bool), TuliproxError> {
+    scan_catalog_records(app_state, api_user, access.cluster(), |view| !accepts(view) || builder.take(view)).await?;
+    Ok((builder.records, builder.has_more))
+}
+
+/// Reads one page of the sorted titles: the scan finds its ids, then only the records of the page are loaded.
+async fn scan_sorted_page(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    access: &CatalogAccess<'_>,
+    accepts: impl Fn(CatalogRecordRef<'_>) -> bool,
+    mut builder: SortedPageBuilder,
+) -> Result<(Vec<CatalogRecord>, bool), TuliproxError> {
     scan_catalog_records(app_state, api_user, access.cluster(), |view| {
-        if !view.matches(access, group, needle, true) {
-            return true;
+        if accepts(view) {
+            builder.take(view);
         }
-        builder.take(view)
+        true
     })
     .await?;
-    Ok(builder)
+    let (ids, has_more) = builder.finish();
+    let mut records = Vec::with_capacity(ids.len());
+    for virtual_id in ids {
+        // An update may have replaced the playlist since the scan.
+        if let Some(record) = load_record(app_state, api_user, virtual_id, access.kind).await {
+            if record.record_visible(access) {
+                records.push(record);
+            }
+        }
+    }
+    Ok((records, has_more))
 }
 
 /// Counts the visible titles per group of the caller target, in playlist order.
@@ -828,7 +848,7 @@ fn poster_url(record: &CatalogRecord, pictures: &CatalogPictures) -> Option<Stri
 }
 
 /// The listing rating, replaced by the stored effective rating when the config asks for it.
-fn listing_rating(properties: Option<&StreamProperties>, replace_rating: bool) -> Option<f64> {
+pub(super) fn listing_rating(properties: Option<&StreamProperties>, replace_rating: bool) -> Option<f64> {
     let properties = properties?;
     let replaced = replace_rating
         .then(|| properties.get_effective_rating())
@@ -843,7 +863,7 @@ fn listing_rating(properties: Option<&StreamProperties>, replace_rating: bool) -
     replaced.or(raw).filter(|rating| rating.is_finite() && *rating > 0.0)
 }
 
-fn catalog_year(properties: Option<&StreamProperties>) -> Option<u32> {
+pub(super) fn catalog_year(properties: Option<&StreamProperties>) -> Option<u32> {
     match properties? {
         StreamProperties::Video(video) => video.effective_year(),
         StreamProperties::Series(series) => series
@@ -1042,6 +1062,13 @@ pub struct CatalogNewestQuery {
 pub struct CatalogListQuery {
     pub group: Option<String>,
     pub search: Option<String>,
+    #[serde(default)]
+    pub field: CatalogSearchField,
+    #[serde(default)]
+    pub regex: bool,
+    pub sort: Option<CatalogSort>,
+    #[serde(default)]
+    pub order: CatalogOrder,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
 }
@@ -1051,14 +1078,12 @@ pub struct CatalogDetailQuery {
     pub load: Option<bool>,
 }
 
-/// The validated list parameters: an exact group, a case-insensitive search
-/// and a clamped page window. Only a blank group counts as missing.
-fn validate_list_query(query: &CatalogListQuery) -> (Option<String>, Option<CaseInsensitiveNeedle>, usize, usize) {
-    let group = query.group.clone().filter(|group| !group.trim().is_empty());
-    let needle = CaseInsensitiveNeedle::new(query.search.as_deref());
+/// The validated list parameters: an exact group and a clamped page window. Only a blank group counts as missing.
+fn validate_list_query(query: &CatalogListQuery) -> (Option<&str>, usize, usize) {
+    let group = query.group.as_deref().filter(|group| !group.trim().is_empty());
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    (group, needle, offset, limit)
+    (group, offset, limit)
 }
 
 pub(super) fn web_player_allowed(api_user: &ApiUserContext) -> bool { api_user.user.player_features.web_player }
@@ -1138,22 +1163,31 @@ async fn get_catalog_page(
     if !web_player_allowed(api_user) {
         return forbidden();
     }
-    let (group, needle, offset, limit) = validate_list_query(query);
+    let (group, offset, limit) = validate_list_query(query);
+    let Ok(search) = CatalogSearch::new(query.search.as_deref(), query.field, query.regex) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_search");
+    };
     let access = CatalogAccess::new(app_state, api_user, kind).await;
     if !access.cluster_allowed() {
         return Json(CatalogTitlePageDto { items: Vec::new(), next_offset: None }).into_response();
     }
-    let Ok(builder) = scan_page(app_state, api_user, &access, group.as_deref(), needle.as_ref(), offset, limit).await
-    else {
+    let replace_rating = app_state.app_config.config.load().replace_xtream_rating();
+    let accepts = |view: CatalogRecordRef<'_>| {
+        search.as_ref().is_none_or(|search| search.accepts(view, replace_rating))
+            && view.matches(&access, group, None, false)
+    };
+    let page = if let Some(sort) = query.sort {
+        let builder = SortedPageBuilder::new(sort, query.order, replace_rating, offset, limit);
+        scan_sorted_page(app_state, api_user, &access, accepts, builder).await
+    } else {
+        scan_page(app_state, api_user, &access, accepts, PageBuilder::new(offset, limit)).await
+    };
+    let Ok((records, has_more)) = page else {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_catalog");
     };
     let pictures = CatalogPictures::new(app_state);
-    let replace_rating = app_state.app_config.config.load().replace_xtream_rating();
-    let mut items = Vec::with_capacity(builder.records.len());
-    for record in &builder.records {
-        items.push(title_dto(record, &pictures, replace_rating));
-    }
-    let next_offset = builder.has_more.then(|| offset.saturating_add(limit));
+    let items = records.iter().map(|record| title_dto(record, &pictures, replace_rating)).collect();
+    let next_offset = has_more.then(|| offset.saturating_add(limit));
     Json(CatalogTitlePageDto { items, next_offset }).into_response()
 }
 
@@ -2798,6 +2832,73 @@ mod tests {
             }
         }
         item
+    }
+
+    #[tokio::test]
+    async fn catalog_list_compares_and_sorts() {
+        let env = setup_catalog_env();
+        let movie = |vid, group, title, ordinal, rating, year: Option<u32>| {
+            let mut item = movie_item_added(vid, group, title, ordinal, &(1000 + vid).to_string());
+            if let Some(StreamProperties::Video(video)) = &mut item.additional_properties {
+                video.rating = rating;
+                video.details = None;
+                video.year = year;
+            }
+            item
+        };
+        seed_xtream_disk(
+            &env,
+            XtreamCluster::Video,
+            vec![
+                movie(201, "Movies", "beta", 1, Some(7.3), Some(2001)),
+                movie(202, "Movies", "Alpha", 2, None, Some(1999)),
+                movie(203, "Docs", "Gamma", 3, Some(9.1), None),
+                movie(204, "Movies", "Delta 7", 4, Some(7.3), Some(2010)),
+                movie(205, "Movies", "Epsilon", 5, Some(4.0), Some(2001)),
+            ],
+        );
+        let router = catalog_router(&env);
+        let list = |query: &'static str| {
+            let (router, token) = (router.clone(), env.bob_token.clone());
+            async move {
+                let uri = format!("/api/v1/me/catalog/movies?{query}");
+                let (status, bytes) = request(&router, "GET", &uri, &token).await;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                let page: CatalogTitlePageDto = serde_json::from_slice(&bytes).unwrap();
+                (title_ids(&page.items), page.next_offset)
+            }
+        };
+        for (query, expected) in [
+            ("field=rating_gt&search=7", vec![201, 203, 204]),
+            ("field=rating_eq&search=7", vec![201, 204]),
+            ("field=rating_lt&search=7.3", vec![205]),
+            ("field=year_gt&search=2001", vec![204]),
+            ("field=year_eq&search=2001", vec![201, 205]),
+            ("field=year_lt&search=2001", vec![202]),
+            ("field=year_eq&search=2001&group=Docs", vec![]),
+            ("field=title&search=movies", vec![]),
+            ("field=title&search=7", vec![204]),
+            ("field=title&regex=true&search=%5E(alpha%7Cbeta)%24", vec![201, 202]),
+            ("regex=true&search=%5Edocs%24", vec![203]),
+            ("sort=title", vec![202, 201, 204, 205, 203]),
+            ("sort=title&order=desc", vec![203, 205, 204, 201, 202]),
+            ("sort=rating&order=desc", vec![203, 201, 204, 205, 202]),
+            ("sort=rating", vec![205, 201, 204, 203, 202]),
+            ("sort=year&order=desc", vec![204, 201, 205, 202, 203]),
+            ("sort=added&order=desc", vec![205, 204, 203, 202, 201]),
+            ("sort=year&field=rating_eq&search=7", vec![201, 204]),
+        ] {
+            assert_eq!(list(query).await, (expected, None), "{query}");
+        }
+        assert_eq!(list("sort=title&limit=2").await, (vec![202, 201], Some(2)));
+        assert_eq!(list("sort=title&limit=2&offset=2").await, (vec![204, 205], Some(4)));
+        assert_eq!(list("sort=title&limit=2&offset=4").await, (vec![203], None));
+        assert_eq!(list("sort=title&limit=2&offset=9").await, (vec![], None));
+
+        for query in ["field=year_gt&search=new", "regex=true&search=(", "sort=size", "field=actor&search=a"] {
+            let uri = format!("/api/v1/me/catalog/movies?{query}");
+            assert_eq!(request(&router, "GET", &uri, &env.bob_token).await.0, StatusCode::BAD_REQUEST, "{query}");
+        }
     }
 
     #[tokio::test]

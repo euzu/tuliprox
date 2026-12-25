@@ -26,7 +26,10 @@ use crate::{
 };
 use futures::future::{select, Either};
 use gloo_events::EventListener;
-use gloo_timers::{callback::Interval, future::TimeoutFuture};
+use gloo_timers::{
+    callback::{Interval, Timeout},
+    future::TimeoutFuture,
+};
 use shared::model::{
     WatchProgressDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
     WebPlayerTitleDto,
@@ -46,6 +49,8 @@ const LOAD_RETRY_MS: [u32; 3] = [500, 1_500, 4_000];
 const SWIPE_LOWER_EDGE_PX: f64 = 96.0;
 /// How long the name of a new channel shows in the full screen bar.
 const NOW_NAME_MS: u32 = 3_000;
+/// How long the programme line over the picture shows outside full screen.
+const OSD_SHOW_MS: u32 = 5_000;
 
 fn now_ms() -> u64 { window().and_then(|win| win.performance()).map_or(0, |perf| perf.now().max(0.0) as u64) }
 
@@ -571,6 +576,15 @@ pub struct WebPlayerStageProps {
     /// Steps to the previous or next channel; `None` outside live TV.
     #[prop_or_default]
     pub on_channel_step: Option<Callback<ChannelStep>>,
+    /// Programme panel of a live channel, over the picture while open; `None` outside live TV.
+    #[prop_or_default]
+    pub guide_panel: Option<Html>,
+    /// Channel and running programme as one line, shown when a live channel starts.
+    #[prop_or_default]
+    pub live_osd: Option<String>,
+    /// Called when the stop button ends the title here, so the page around can show its idle state.
+    #[prop_or_default]
+    pub on_stopped: Callback<()>,
 }
 
 /// What the next-episode panel shows and answers.
@@ -608,12 +622,19 @@ struct StageToolbarArgs<'a> {
     on_fullscreen: Callback<String>,
     on_picture: Callback<String>,
     on_help: Callback<String>,
+    on_stop: Callback<String>,
 }
 
 fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
-    let StageToolbarArgs { translate, pip_enabled, fullscreen, on_fullscreen, on_picture, on_help } = args;
+    let StageToolbarArgs { translate, pip_enabled, fullscreen, on_fullscreen, on_picture, on_help, on_stop } = args;
     html! {
         <>
+            <TextButton
+                name="stop"
+                icon="Stop"
+                title={translate.t("LABEL.WEB_PLAYER_STOP")}
+                onclick={on_stop}
+            />
             if pip_enabled {
                 <TextButton
                     name="picture-in-picture"
@@ -646,11 +667,12 @@ struct BarFacts {
     paused: bool,
     channels_open: bool,
     help_open: bool,
+    guide_open: bool,
 }
 
 impl BarFacts {
     fn visible(&self, now: u64, fullscreen: bool) -> bool {
-        let menu_open = self.help_open || media::popup_menu_open() || media::dialog_open();
+        let menu_open = self.help_open || self.guide_open || media::popup_menu_open() || media::dialog_open();
         self.visibility.visible(now, fullscreen, self.channels_open, menu_open, self.paused)
     }
 }
@@ -665,11 +687,18 @@ struct SwipeTrack {
     suppress_click_at: u64,
 }
 
-fn swipe_blocked(event: &PointerEvent) -> bool {
+/// Whether the event hit something on the picture that has a use of its own: the channel list, a button or the
+/// controls of the browser at the lower edge.
+fn beside_picture(event: &MouseEvent) -> bool {
     let Some(target) = event.target().and_then(|target| target.dyn_into::<Element>().ok()) else {
         return true;
     };
-    if target.closest(".tp__web-player-stage__channels").ok().flatten().is_some() {
+    if target
+        .closest(".tp__web-player-stage__channels, .tp__web-player-stage__guide-panel, button")
+        .ok()
+        .flatten()
+        .is_some()
+    {
         return true;
     }
     let bottom = event
@@ -749,6 +778,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     // The running countdown timer, so Cancel can stop it before the next render.
     let countdown_interval = use_mut_ref(|| None::<Interval>);
     let help_open = use_state(|| false);
+    let guide_open = use_state(|| false);
     let channels_open = use_state(|| false);
     let paused = use_state(|| false);
     let is_fullscreen = use_state(media::is_fullscreen);
@@ -757,6 +787,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let swipe = use_mut_ref(SwipeTrack::default);
     let now_name = use_state_eq(|| None::<String>);
     let name_session = use_mut_ref(|| None::<String>);
+    let osd_shown = use_state_eq(|| None::<String>);
+    // The session the programme line over the picture was shown for.
+    let osd_guard = use_mut_ref(|| None::<String>);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
         // The runner lives in the memo above; the mirror always holds the newest setters.
@@ -773,12 +806,14 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             Some(Callback::from(move |is_paused: bool| paused.set(is_paused)));
     }
     {
-        let (ended, panel_cancelled, countdown) = (ended.clone(), panel_cancelled.clone(), countdown.clone());
+        let (ended, panel_cancelled, countdown, guide_open) =
+            (ended.clone(), panel_cancelled.clone(), countdown.clone(), guide_open.clone());
         let next_id = props.next_episode.as_ref().map(|request| request.item.clone());
         use_effect_with((props.item.clone(), next_id), move |_| {
             ended.set(false);
             panel_cancelled.set(false);
             countdown.set(AutoplayCountdown::default());
+            guide_open.set(false);
             || ()
         });
     }
@@ -817,12 +852,19 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let on_channel_step = props.on_channel_step.clone();
         let channels_open = props.channels.is_some().then(|| channels_open.clone());
         let is_open = channels_open.as_deref().copied();
+        let guide_open_state = guide_open.clone();
+        let guide_is_open = *guide_open;
         use_key_down(
-            (dialog_shown, is_live, pip, on_seek_by.clone(), on_channel_step.clone(), is_open),
+            (dialog_shown, is_live, pip, on_seek_by.clone(), on_channel_step.clone(), is_open, guide_is_open),
             move |event: &KeyboardEvent| {
                 bar_facts.borrow_mut().visibility.activity(now_ms());
                 bar_shown.set(true);
                 if dialog_shown {
+                    return;
+                }
+                // In full screen Escape leaves it; outside, it closes the programme panel.
+                if event.key() == "Escape" && guide_is_open && !media::is_fullscreen() {
+                    guide_open_state.set(false);
                     return;
                 }
                 let Some(video) = video_ref.cast::<Element>() else {
@@ -950,26 +992,51 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         facts.paused = *paused;
         facts.channels_open = *channels_open && props.channels.is_some();
         facts.help_open = *help_open;
+        facts.guide_open = *guide_open && props.guide_panel.is_some();
     }
     {
         let (now_name, name_session) = (now_name.clone(), name_session.clone());
         let (bar_facts, bar_shown) = (bar_facts.clone(), bar_shown.setter());
-        let named = session.as_ref().map(|session| (session.session_id.clone(), session.title.clone()));
+        // The programme line takes the place of the channel name in the full screen bar.
+        let named = session.as_ref().map(|session| {
+            (session.session_id.clone(), props.live_osd.clone().unwrap_or_else(|| session.title.clone()))
+        });
         use_effect_with(named, move |named| {
             let show = named.as_ref().filter(|(id, title)| {
                 let first = name_session.borrow().is_none();
                 *name_session.borrow_mut() = Some(id.clone());
                 !first && !title.is_empty()
             });
-            let interval = show.map(|(_, title)| {
+            let timeout = show.map(|(_, title)| {
                 now_name.set(Some(title.clone()));
                 // A slow channel starts long after the last touch, its name shows anyway.
                 bar_facts.borrow_mut().visibility.activity(now_ms());
                 bar_shown.set(true);
                 let clear = now_name.setter();
-                Interval::new(NOW_NAME_MS, move || clear.set(None))
+                Timeout::new(NOW_NAME_MS, move || clear.set(None))
             });
-            move || drop(interval)
+            if timeout.is_none() {
+                now_name.set(None);
+            }
+            move || drop(timeout)
+        });
+    }
+    {
+        // The same line over the picture outside full screen, for a little longer than in the bar.
+        let (osd_shown, osd_guard) = (osd_shown.clone(), osd_guard.clone());
+        let named = session.as_ref().map(|session| session.session_id.clone()).zip(props.live_osd.clone());
+        use_effect_with(named, move |named| {
+            let timeout = named.as_ref().and_then(|(session_id, text)| {
+                if osd_guard.borrow().as_ref() == Some(session_id) {
+                    osd_shown.set(None);
+                    return None;
+                }
+                *osd_guard.borrow_mut() = Some(session_id.clone());
+                osd_shown.set(Some(text.clone()));
+                let clear = osd_shown.setter();
+                Some(Timeout::new(OSD_SHOW_MS, move || clear.set(None)))
+            });
+            move || drop(timeout)
         });
     }
     let report = props.on_playback.clone().map(|on_playback| (props.item.clone(), on_playback));
@@ -1128,13 +1195,17 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_swipe_down = {
         let swipe = swipe.clone();
         Callback::from(move |event: PointerEvent| {
+            // Only fingers count: the release of a mouse button may happen outside of the picture.
+            if event.pointer_type() != "touch" {
+                return;
+            }
             let mut track = swipe.borrow_mut();
             track.active = track.active.saturating_add(1);
             if track.active > 1 {
                 track.multiple = true;
             }
-            if track.start.is_none() && event.pointer_type() == "touch" {
-                let blocked = swipe_blocked(&event);
+            if track.start.is_none() {
+                let blocked = beside_picture(&event);
                 let (active, multiple, suppress) = (track.active, track.multiple, track.suppress_click_at);
                 *track = SwipeTrack {
                     start: Some((event.pointer_id(), f64::from(event.client_x()), f64::from(event.client_y()))),
@@ -1149,6 +1220,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_swipe_up = {
         let (swipe, step_cb, fullscreen) = (swipe.clone(), props.on_channel_step.clone(), *is_fullscreen);
         Callback::from(move |event: PointerEvent| {
+            if event.pointer_type() != "touch" {
+                return;
+            }
             let (start, multiple, blocked) = {
                 let mut track = swipe.borrow_mut();
                 track.active = track.active.saturating_sub(1);
@@ -1164,7 +1238,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 values
             };
             let Some((_, start_x, start_y)) = start else { return };
-            if !fullscreen || event.pointer_type() != "touch" {
+            if !fullscreen {
                 return;
             }
             let pointers = if multiple { 2 } else { 1 };
@@ -1185,6 +1259,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_swipe_cancel = {
         let swipe = swipe.clone();
         Callback::from(move |event: PointerEvent| {
+            if event.pointer_type() != "touch" {
+                return;
+            }
             let mut track = swipe.borrow_mut();
             track.active = track.active.saturating_sub(1);
             if track.start.as_ref().is_some_and(|(id, _, _)| *id == event.pointer_id()) {
@@ -1211,13 +1288,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_screen_dblclick = {
         let stage_ref = stage_ref.clone();
         Callback::from(move |event: MouseEvent| {
-            let in_channels = event
-                .target()
-                .and_then(|target| target.dyn_into::<Element>().ok())
-                .and_then(|element| element.closest(".tp__web-player-stage__channels").ok())
-                .flatten()
-                .is_some();
-            if !in_channels {
+            if !beside_picture(&event) {
                 if let Some(stage) = stage_ref.cast::<Element>() {
                     media::toggle_fullscreen(&stage);
                 }
@@ -1254,6 +1325,17 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 media::toggle_picture_in_picture(&video);
             }
         })
+    };
+    let on_stop = {
+        let (player, on_stopped) = (Rc::clone(&player), props.on_stopped.clone());
+        Callback::from(move |_: String| {
+            player.play(None, None);
+            on_stopped.emit(());
+        })
+    };
+    let on_toggle_guide = {
+        let guide_open = guide_open.clone();
+        Callback::from(move |_: String| guide_open.set(!*guide_open))
     };
     let on_help_open = {
         let help_open = help_open.clone();
@@ -1321,6 +1403,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             on_fullscreen,
             on_picture,
             on_help: on_help_open,
+            on_stop,
         })
     } else {
         Html::default()
@@ -1332,6 +1415,24 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let channels = props.channels.clone().filter(|_| *channels_open).map_or_else(Html::default, |channels| {
         html! { <div class="tp__web-player-stage__channels">{ channels }</div> }
     });
+    // Always one node each: a child that comes and goes would make a new video element of the one before it.
+    let guide_button = props.guide_panel.as_ref().map_or_else(Html::default, |_| {
+        html! {
+            <TextButton
+                name="programme-guide"
+                icon="Epg"
+                title={translate.t("LABEL.PLAYLIST_EPG")}
+                class="tp__web-player-stage__guide-button"
+                aria_pressed={Some(guide_open.to_string())}
+                onclick={on_toggle_guide}
+            />
+        }
+    });
+    let guide_panel_node = (*guide_open).then(|| props.guide_panel.clone()).flatten().unwrap_or_else(Html::default);
+    let osd_node = (*osd_shown)
+        .clone()
+        .filter(|_| session.is_some() && props.live_osd.is_some())
+        .map_or_else(Html::default, |text| html! { <div class="tp__web-player-stage__osd">{ text }</div> });
     let help_dialog = if *help_open {
         shortcuts_dialog(ShortcutsDialogArgs {
             translate: &translate,
@@ -1370,6 +1471,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 }
                 { next_panel }
                 { channels }
+                { guide_panel_node }
+                { guide_button }
+                { osd_node }
             </div>
             <div class="tp__web-player-stage__bar" onpointerenter={bar_enter} onpointerleave={bar_leave}
                 onfocusin={bar_focus_in} onfocusout={bar_focus_out}>

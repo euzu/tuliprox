@@ -406,6 +406,7 @@ mod tests {
             stop: String::new(),
             stop_ts,
             title: "P".to_string(),
+            description: String::new(),
         };
         UserLiveGuideChannelDto {
             virtual_id,
