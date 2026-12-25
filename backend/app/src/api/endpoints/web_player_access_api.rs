@@ -1,7 +1,7 @@
 //! Lets an administrator open the web player as one of the proxy users.
 //!
 //! What the player shows, how many streams it may open and where favourites and positions are stored all hang on a proxy
-//! user. The administrator gets a token of the chosen user, the same one a sign-in with the password would give.
+//! user. The administrator gets a token of the chosen user that hangs on their own sign-in and only reaches the player.
 
 use crate::{
     api::{
@@ -307,6 +307,29 @@ mod tests {
         assert_eq!(call(player(), "GET", "/api/v1/me/capabilities", token, "").await.0, StatusCode::UNAUTHORIZED);
         let again = call(app, "POST", "/web-player/users", &admin, r#"{"username":"Alice"}"#).await.0;
         assert_eq!(again, StatusCode::UNAUTHORIZED, "the old token of the administrator opens no new player");
+    }
+
+    #[tokio::test]
+    async fn an_opened_player_leaves_the_settings_and_lists_of_the_user_alone() {
+        use crate::api::auth_middleware::{authenticate, validate_api_user_account, ApiUserAccess};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = state(dir.path());
+        let config = app_state.app_config.config.load();
+        let auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).expect("auth");
+        let version = crate::model::WebAuthConfig::pwd_version_from_hash("");
+        let opener = Opener { username: "admin".to_string(), iat: chrono::Utc::now().timestamp() };
+        let delegated = create_jwt_opened_by(auth, "Alice", opener, version).expect("token");
+        let own = create_jwt_api_user(auth, "Alice", UserId::api("Alice")).expect("token");
+        for (token, access, allowed) in [
+            (&own, ApiUserAccess::WebUi, true),
+            (&own, ApiUserAccess::PlayerApi, true),
+            (&delegated, ApiUserAccess::WebUi, false),
+            (&delegated, ApiUserAccess::PlayerApi, true),
+        ] {
+            let claims = authenticate(&app_state, token).await.expect("claims");
+            let entry = validate_api_user_account(&app_state, &claims, access);
+            assert_eq!(entry.is_ok(), allowed, "{access:?}, opened by {:?}", claims.opened_by);
+        }
     }
 
     #[tokio::test]
