@@ -112,16 +112,22 @@ async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Resp
     source.answer.close();
     // ffmpeg takes a stream that was ended for a broken connection and asks again.
     if ended.is_cancelled() {
+        // Without its session the page shows that the film stopped, instead of asking for the rest of it.
+        player_sessions.stop(&source.session_id, &session.username);
         return StatusCode::GONE.into_response();
     }
     OwnConnection::wait_until_closed(player_sessions, &source.session_id).await;
     let connection = OwnConnection::open(connection_manager, player_sessions, &source.session_id).await;
     *ended = connection.ended();
     let fingerprint = connection.identify(source.fingerprint.clone());
-    open_title(&source.app_state, &source.session_id, &session, &source.item, fingerprint, &headers, false)
-        .await
-        .unwrap_or_else(IntoResponse::into_response)
-        .map(|body| source.answer.pass_on(connection.carry(body)))
+    let response =
+        open_title(&source.app_state, &source.session_id, &session, &source.item, fingerprint, &headers, false)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+    if player_sessions.get(&source.session_id).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    response.map(|body| source.answer.pass_on(connection.carry(body)))
 }
 
 /// Serves the film to programs of this machine that know the path, until `stop`.
@@ -252,6 +258,11 @@ pub(super) async fn open_repacked(request: RepackRequest) -> Result<(Body, Sound
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        api::model::{create_test_app_state, PlayerSession, PlayerTitle},
+        model::Config,
+    };
+    use shared::model::PlaylistItemType;
 
     #[test]
     fn only_pictures_a_transport_stream_can_carry_are_repacked() {
@@ -293,6 +304,34 @@ mod tests {
         let mut second = answer.pass_on(endless(&source)).into_data_stream();
         assert!(first.next().await.is_some_and(|data| data.is_err()), "cut off, not complete");
         assert!(second.next().await.is_some_and(|data| data.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn a_film_that_was_ended_is_not_opened_again() {
+        let app_state = create_test_app_state(Config::default());
+        let item = PlayerItem {
+            virtual_id: 1,
+            item_type: PlaylistItemType::Video,
+            extension: "mkv".to_string(),
+            archive: None,
+        };
+        let title = PlayerTitle::Playlist(item.clone());
+        let session = PlayerSession { username: "ann".to_string(), target_id: 1, title };
+        let session_id = app_state.player_sessions.start(session, None, 1).expect("a free place");
+        let source = Arc::new(FilmSource {
+            app_state,
+            session_id,
+            item,
+            fingerprint: Fingerprint::new("key".to_string(), String::new(), "10.0.0.7:4711".parse().unwrap()),
+            headers: HeaderMap::new(),
+            answer: OneAnswer::default(),
+            ended: AsyncMutex::default(),
+        });
+        let asked = film(State(Arc::clone(&source)), HeaderMap::new()).await;
+        assert_eq!(asked.status(), StatusCode::FORBIDDEN, "asked for, but nobody knows this user");
+        source.ended.lock().await.cancel();
+        assert_eq!(film(State(Arc::clone(&source)), HeaderMap::new()).await.status(), StatusCode::GONE);
+        assert!(source.app_state.player_sessions.get(&source.session_id).is_none(), "the page is told so");
     }
 
     #[test]

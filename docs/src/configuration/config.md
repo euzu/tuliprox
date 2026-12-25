@@ -1816,7 +1816,7 @@ The player has these pages:
   the seconds before it. The channel needs a target with an Xtream output.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title. Files the browser cannot
   open, such as MKV, and files with sound it cannot play are put into HLS by ffmpeg while they play. The picture is not
-  converted, so it has to be H.264, or HEVC where the browser plays it. The bar below the picture jumps to any point.
+  converted, so it has to be H.264, or HEVC where the browser plays it. When the length is known, the bar below the picture jumps to any point.
 * **Recordings**: the finished recordings the user may watch, for users whose `recording` level is `read` or higher.
   Transport stream files can be watched from any position. MP4, M4V, MOV and WebM files are played as they are, other
   files such as MKV cannot be played here. With watch progress switched on, a recording goes on where it was left.

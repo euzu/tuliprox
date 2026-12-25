@@ -357,6 +357,14 @@ impl ProgressSaveState {
         active.resolve_resume_if_ready()
     }
 
+    /// The title goes on at another place, which counts as reached from now on.
+    pub fn go_on_at(&mut self, secs: u32) {
+        if let Some(active) = &mut self.active {
+            let sample = active.latest_sample.unwrap_or_default();
+            active.latest_sample = Some(PlaybackSample { position_secs: secs, ended: false, ..sample });
+        }
+    }
+
     /// Records a playback sample (15s tick, pause, seek, end, or title leave) and returns a job to start if idle.
     pub fn record_sample(&mut self, sample: PlaybackSample) -> Option<SaveJob> {
         if self.forbidden {
@@ -479,6 +487,31 @@ mod tests {
 
     fn sample(position_secs: u32, duration_secs: Option<u32>, ended: bool) -> PlaybackSample {
         PlaybackSample { position_secs, duration_secs, ended }
+    }
+
+    #[test]
+    fn going_on_elsewhere_never_saves_the_place_before() {
+        let mut state = ProgressSaveState::default();
+        assert!(state.begin_title(Some(movie_target(7, None))));
+        let generation = state.current_generation();
+        let stored = WatchProgressDto {
+            kind: WatchProgressKind::Movie,
+            item_id: 7,
+            position_secs: 300,
+            duration_secs: Some(5400),
+            watched: false,
+            series_id: None,
+            updated_at: 1,
+        };
+        assert_eq!(state.on_progress_loaded(generation, Ok(Some(stored))), None);
+        assert_eq!(state.on_video_duration(Some(5400)), Some(300));
+        state.go_on_at(300);
+        assert_eq!(state.flush_active(None), None, "the stored place stays");
+        assert_eq!(state.reached_secs(), Some(300));
+
+        state.go_on_at(1200);
+        let saved = state.flush_active(None).map(|job| job.dto.position_secs);
+        assert_eq!(saved, Some(1200));
     }
 
     #[test]

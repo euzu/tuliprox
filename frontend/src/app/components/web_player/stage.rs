@@ -233,6 +233,9 @@ impl ProgressRunner {
 
     fn handle_video_event(self: &Rc<Self>, part: Option<WebPlayerPartDto>, payload: VideoProgressPayload) {
         self.sync_forbidden();
+        if self.observer.borrow().is_none() {
+            return;
+        }
         let sample = payload.sample().in_film(part);
         match payload.kind {
             VideoEventKind::Metadata => {
@@ -277,8 +280,14 @@ impl ProgressRunner {
         }
     }
 
+    /// The picture on stage makes room for the film from `secs` on, so where it stands does not count any more.
+    fn go_on_at(&self, secs: u32) {
+        *self.observer.borrow_mut() = None;
+        self.state.borrow_mut().go_on_at(secs);
+    }
+
     fn detach_session(self: &Rc<Self>, session_generation: u64, observer: Rc<ProgressObserver>) {
-        let sample = observer.sample();
+        let sample = self.observer.borrow().as_ref().and_then(|_| observer.sample());
         if self.state.borrow().current_generation() == session_generation {
             let flush_job = self.state.borrow_mut().flush_active(sample);
             if let Some(job) = flush_job {
@@ -376,6 +385,7 @@ impl Player {
     fn jump(self: &Rc<Self>, secs: u32) {
         let title = self.wish.borrow().title.clone();
         if let Some(part) = self.part.get().filter(|_| title.is_some()) {
+            self.progress.go_on_at(secs);
             self.part.set(Some(WebPlayerPartDto { offset_secs: secs, ..part }));
             self.change(title, Some(secs), None);
         }

@@ -1095,14 +1095,14 @@ the new one takes over its place. Send it when the user switches titles.
   "session_id": "5f0c...",
   "mode": "hls",
   "url": "/api/v1/player/stream/5f0c.../1234.m3u8",
-  "title": "Channel 1",
-  "is_live": true,
+  "title": "Movie 1",
+  "is_live": false,
   "heartbeat_secs": 20,
   "part": {"offset_secs": 600, "duration_secs": 5400}
 }
 ```
 
-`part` is only there for a film the server puts into another container, such as an MKV. Second 0 of the stream is
+`part` is only there for a film or an episode the server puts into another container, such as an MKV. Second 0 of the stream is
 second `offset_secs` of the film, which lasts `duration_secs`. That field is missing when nobody knows the length. The
 stream begins with the picture group around that second. It cannot be searched beyond what has been loaded: to jump,
 start a new session with another `start_secs` and `replaces`.
@@ -1125,6 +1125,8 @@ cannot be played after all, the playlist request answers with the errors of this
 
 A film or an episode the browser cannot open, or whose sound it cannot play, goes through ffmpeg and counts as one of
 `web_player.max_conversions` as long as it plays. Its picture has to be H.264 or HEVC and is never converted.
+The answer to the start may take up to 10 seconds, until ffmpeg knows the length. When ffmpeg or the source fails, or no
+conversion is free, the playlist request answers with the errors of this table.
 
 ##### `POST /api/v1/me/player/sessions/{id}/heartbeat`
 

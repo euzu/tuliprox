@@ -5041,7 +5041,7 @@ components:
         part:
           type: object
           description: >-
-            Only for a film the server puts into another container. The stream begins with a second of the film and
+            Only for a film or an episode the server puts into another container. The stream begins with a second of the film and
             cannot be searched beyond what has been loaded.
           required: [offset_secs]
           properties:
