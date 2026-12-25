@@ -1061,7 +1061,8 @@ curl -s -X POST "$BASE_URL/api/v1/recording/rules" -H "Authorization: Bearer $TO
 
 **Watch progress** (`player_features.watch_progress: true`): store and resume playback positions. `PUT` a position every
 ~30 s, read it back with `GET` when the item is opened, and use `DELETE` to start over. Omitted `duration_secs` and
-`series_id` keep the stored values, and a `PUT` for a user deleted in the meantime answers `401`. See
+`series_id` keep the stored values, and a `PUT` for a user deleted in the meantime answers `401`. A position
+kept while offline goes out later as `POST` with `age_secs`. See
 [Watch progress](./player-api.md#411-watch-progress).
 
 ```bash

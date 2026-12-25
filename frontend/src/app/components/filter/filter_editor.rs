@@ -1,6 +1,6 @@
 use crate::{
     app::{
-        components::{CollapsePanel, FilterView},
+        components::{mappings::TextEditor, CollapsePanel, FilterView},
         ConfigContext,
     },
     i18n::use_translation,
@@ -10,10 +10,9 @@ use shared::{
     model::PatternTemplate,
 };
 use std::cell::RefCell;
-use web_sys::InputEvent;
 use yew::{
     classes, component, html, use_context, use_effect_with, use_memo, use_mut_ref, use_state, Callback, Html,
-    Properties, TargetCast,
+    Properties,
 };
 use yew_hooks::use_debounce;
 
@@ -67,7 +66,7 @@ pub fn FilterEditor(props: &FilterEditorProps) -> Html {
 
     let templates_state = use_state(|| cfg_templates.clone());
     let filter_state = use_state(|| props.filter.clone());
-    // Raw textarea value, updated immediately on every keystroke so typing stays responsive.
+    // Raw editor value, updated immediately on every keystroke so typing stays responsive.
     let input_value = use_state(|| props.filter.clone().unwrap_or_default());
     // Latest value awaiting the debounced preview.
     let pending_value = use_mut_ref(|| props.filter.clone());
@@ -125,13 +124,10 @@ pub fn FilterEditor(props: &FilterEditorProps) -> Html {
         let pending_value = pending_value.clone();
         let debounce = debounce.clone();
         let on_filter_change = props.on_filter_change.clone();
-        Callback::from(move |event: InputEvent| {
-            if let Some(input) = event.target_dyn_into::<web_sys::HtmlTextAreaElement>() {
-                let value = input.value();
-                input_value.set(value.clone());
-                emit_filter_input(value, &pending_value, &on_filter_change);
-                debounce.run();
-            }
+        Callback::from(move |value: String| {
+            input_value.set(value.clone());
+            emit_filter_input(value, &pending_value, &on_filter_change);
+            debounce.run();
         })
     };
 
@@ -160,9 +156,16 @@ pub fn FilterEditor(props: &FilterEditorProps) -> Html {
                 </div>
               </div>
             </CollapsePanel>
-            <div class="tp__filter-editor__editor">
-                <textarea class="tp__filter-editor__editor-input" value={(*input_value).clone()} oninput={handle_filter_input} disabled={props.disabled}/>
-            </div>
+            <TextEditor
+                class="tp__filter-editor__editor"
+                value={(*input_value).clone()}
+                disabled={props.disabled}
+                show_gutter={false}
+                tab_indent={false}
+                filter_highlight={true}
+                wrap_lines={true}
+                on_change={handle_filter_input}
+            />
             <div class="tp__filter-editor__preview">
                 if props.validate_on_server && parsed_filter.is_none() {
                     <pre class="tp__filter__code">{(*input_value).clone()}</pre>

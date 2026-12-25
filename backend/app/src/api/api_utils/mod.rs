@@ -375,7 +375,7 @@ pub(crate) use self::{
     },
     recording_vod::{
         recording_vod_applies, recording_vod_documents, recording_vod_info, serve_recording_vod,
-        visible_recording_by_vod_id, AppendRecordingVod,
+        visible_recording_by_vod_id, visible_recording_entries, AppendRecordingVod,
     },
     redirect_signing::RedirectSigningItem,
     resources::{force_hls_resource_response, resource_input_match, resource_redirect_or_proxy},

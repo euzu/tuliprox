@@ -1,9 +1,26 @@
 use serde::{Deserialize, Serialize};
 use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use tuliprox_core::utils::{atomic_json_store::write_file_atomic, FileLockManager};
 
 pub const MAX_PROGRESS_ENTRIES_PER_USER: usize = 500;
+/// What a report did to the stored records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgressWrite {
+    Stored {
+        record: WatchProgressDto,
+        /// Other records that had to go because of their age or the limit per user.
+        dropped: Vec<(WatchProgressKind, u32)>,
+    },
+    /// The report is older than the stored record, which stays.
+    Newer(WatchProgressDto),
+    /// The report is older than the retention, nothing is kept.
+    Expired,
+}
+
 pub const PROGRESS_RETENTION_SECS: u64 = 180 * 24 * 60 * 60; // 180 days
 
 #[derive(Debug, thiserror::Error)]
@@ -181,18 +198,20 @@ where
     Ok(result)
 }
 
-pub(crate) async fn mutate_user_json_entries<T, E, C, F>(
+/// `mutate` says whether the entries changed and have to be written, and what the caller gets back.
+pub(crate) async fn mutate_user_json_entries<T, R, E, C, F>(
     path: &Path,
     locks: &FileLockManager,
     label: &'static str,
     check: C,
     mutate: F,
-) -> Result<(), UserJsonStoreError<E>>
+) -> Result<R, UserJsonStoreError<E>>
 where
     T: serde::de::DeserializeOwned + Serialize + Send + 'static,
+    R: Send + 'static,
     E: Send + 'static,
     C: FnOnce() -> bool + Send + 'static,
-    F: FnOnce(&mut Vec<T>) -> Result<bool, E> + Send + 'static,
+    F: FnOnce(&mut Vec<T>) -> Result<(bool, R), E> + Send + 'static,
 {
     crate::user_settings_repository::safe_path(path).await.map_err(|_| UserJsonStoreError::UnsafeFile)?;
     let guard = locks.write_lock(path).await;
@@ -200,24 +219,24 @@ where
         return Err(UserJsonStoreError::UserNotFound);
     }
     let path_buf = path.to_path_buf();
-    let (should_write, content) = tokio::task::spawn_blocking(move || {
+    let (content, result) = tokio::task::spawn_blocking(move || {
         let mut entries = load_user_json_entries_sync::<T>(&path_buf, label)?;
-        let should_write = mutate(&mut entries).map_err(UserJsonStoreError::Domain)?;
-        if !should_write {
-            return Ok::<_, UserJsonStoreError<E>>((false, Vec::new()));
-        }
-        let content = serde_json::to_vec(&entries).map_err(UserJsonStoreError::Serialization)?;
-        Ok((true, content))
+        let (should_write, result) = mutate(&mut entries).map_err(UserJsonStoreError::Domain)?;
+        let content = should_write
+            .then(|| serde_json::to_vec(&entries))
+            .transpose()
+            .map_err(UserJsonStoreError::Serialization)?;
+        Ok::<_, UserJsonStoreError<E>>((content, result))
     })
     .await
     .map_err(UserJsonStoreError::Task)??;
 
-    if should_write {
+    if let Some(content) = content {
         write_file_atomic(path, &content).await.map_err(UserJsonStoreError::Io)?;
         locks.mark_internal_write_content(path, &content).await;
     }
     drop(guard);
-    Ok(())
+    Ok(result)
 }
 
 pub(crate) async fn delete_user_json_file(
@@ -256,24 +275,27 @@ where
     Ok(read_user_json_entries(path, locks, "watch progress", f).await?)
 }
 
-async fn mutate_progress<F, C>(
+async fn mutate_progress<R, F, C>(
     path: &Path,
     locks: &FileLockManager,
     check: C,
     mutate: F,
-) -> Result<(), WatchProgressError>
+) -> Result<R, WatchProgressError>
 where
+    R: Send + 'static,
     C: FnOnce() -> bool + Send + 'static,
-    F: FnOnce(&mut Vec<WatchProgressEntry>) -> bool + Send + 'static,
+    F: FnOnce(&mut Vec<WatchProgressEntry>) -> (bool, R) + Send + 'static,
 {
     mutate_user_json_entries(path, locks, "watch progress", check, move |entries| {
-        Ok::<bool, std::convert::Infallible>(mutate(entries))
+        Ok::<_, std::convert::Infallible>(mutate(entries))
     })
     .await
     .map_err(WatchProgressError::from)
 }
 
 /// Inserts or updates a watch progress entry under the write lock.
+///
+/// A report with an age counts for the moment the position was reached and never replaces a newer record.
 pub async fn update_progress<F>(
     path: &Path,
     locks: &FileLockManager,
@@ -282,12 +304,19 @@ pub async fn update_progress<F>(
     update: WatchProgressUpdateDto,
     server_now_secs: u64,
     check_user_exists: F,
-) -> Result<(), WatchProgressError>
+) -> Result<ProgressWrite, WatchProgressError>
 where
     F: FnOnce() -> bool + Send + 'static,
 {
     mutate_progress(path, locks, check_user_exists, move |entries| {
-        if let Some(existing) = entries.iter_mut().find(|e| e.kind == kind && e.item_id == item_id) {
+        let reached_at = server_now_secs.saturating_sub(update.age_secs.unwrap_or(0));
+        let same = |e: &WatchProgressEntry| e.kind == kind && e.item_id == item_id;
+        if update.age_secs.is_some() {
+            if let Some(newer) = entries.iter().find(|e| same(e) && e.updated_at > reached_at) {
+                return (false, ProgressWrite::Newer(newer.into()));
+            }
+        }
+        if let Some(existing) = entries.iter_mut().find(|e| same(e)) {
             let duration_secs = update.duration_secs.or(existing.duration_secs);
             let series_id = update.series_id.or(existing.series_id);
             let watched = calculate_watched(update.watched, update.position_secs, duration_secs, existing.watched);
@@ -295,7 +324,7 @@ where
             existing.duration_secs = duration_secs;
             existing.watched = watched;
             existing.series_id = series_id;
-            existing.updated_at = server_now_secs;
+            existing.updated_at = reached_at;
         } else {
             let watched = calculate_watched(update.watched, update.position_secs, update.duration_secs, false);
             entries.push(WatchProgressEntry {
@@ -305,11 +334,15 @@ where
                 duration_secs: update.duration_secs,
                 watched,
                 series_id: update.series_id,
-                updated_at: server_now_secs,
+                updated_at: reached_at,
             });
         }
+        let mut dropped: Vec<_> = entries.iter().map(|e| (e.kind, e.item_id)).collect();
         apply_retention_and_limits(entries, server_now_secs);
-        true
+        let kept: HashSet<_> = entries.iter().map(|e| (e.kind, e.item_id)).collect();
+        dropped.retain(|key| !kept.contains(key));
+        let stored = entries.iter().find(|e| same(e)).map(WatchProgressDto::from);
+        (true, stored.map_or(ProgressWrite::Expired, |record| ProgressWrite::Stored { record, dropped }))
     })
     .await
 }
@@ -350,13 +383,13 @@ pub async fn get_progress_one(
     .await
 }
 
-/// Deletes a single watch progress entry under the write lock.
+/// Deletes a single watch progress entry under the write lock and says whether there was one.
 pub async fn delete_progress_one(
     path: &Path,
     locks: &FileLockManager,
     kind: WatchProgressKind,
     item_id: u32,
-) -> Result<(), WatchProgressError> {
+) -> Result<bool, WatchProgressError> {
     mutate_progress(
         path,
         locks,
@@ -364,7 +397,8 @@ pub async fn delete_progress_one(
         move |entries| {
             let prev_len = entries.len();
             entries.retain(|e| !(e.kind == kind && e.item_id == item_id));
-            entries.len() != prev_len
+            let removed = entries.len() != prev_len;
+            (removed, removed)
         },
     )
     .await
@@ -435,13 +469,23 @@ mod tests {
         let locks = FileLockManager::new();
 
         // Initial progress: 10s of 100s, series_id 77
-        let initial =
-            WatchProgressUpdateDto { position_secs: 10, duration_secs: Some(100), watched: None, series_id: Some(77) };
+        let initial = WatchProgressUpdateDto {
+            position_secs: 10,
+            duration_secs: Some(100),
+            watched: None,
+            series_id: Some(77),
+            age_secs: None,
+        };
         update_progress(&file_path, &locks, WatchProgressKind::Episode, 42, initial, 1_000, || true).await.unwrap();
 
         // Position-only update at 95s (duration_secs: None, series_id: None)
-        let pos_only =
-            WatchProgressUpdateDto { position_secs: 95, duration_secs: None, watched: None, series_id: None };
+        let pos_only = WatchProgressUpdateDto {
+            position_secs: 95,
+            duration_secs: None,
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
         update_progress(&file_path, &locks, WatchProgressKind::Episode, 42, pos_only, 2_000, || true).await.unwrap();
 
         let one = get_progress_one(&file_path, &locks, WatchProgressKind::Episode, 42).await.unwrap().unwrap();
@@ -522,8 +566,13 @@ mod tests {
         let list = get_progress_list(&file_path, &locks, None, None, 50).await.unwrap();
         assert_eq!(list, Vec::new());
 
-        let update =
-            WatchProgressUpdateDto { position_secs: 120, duration_secs: Some(200), watched: None, series_id: None };
+        let update = WatchProgressUpdateDto {
+            position_secs: 120,
+            duration_secs: Some(200),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
         update_progress(&file_path, &locks, WatchProgressKind::Movie, 42, update.clone(), 1_700_000_000, || true)
             .await
             .unwrap();
@@ -533,6 +582,72 @@ mod tests {
         assert_eq!(one.position_secs, 120);
         assert_eq!(one.duration_secs, Some(200));
         assert!(!one.watched); // 120/200 = 60% < 90%
+    }
+
+    #[tokio::test]
+    async fn a_report_names_the_records_the_limits_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.json");
+        let locks = FileLockManager::default();
+        let report = |item_id: u32, now: u64| {
+            let update = WatchProgressUpdateDto {
+                position_secs: 100,
+                duration_secs: None,
+                watched: None,
+                series_id: None,
+                age_secs: None,
+            };
+            let written = update_progress(&path, &locks, WatchProgressKind::Movie, item_id, update, now, || true);
+            async {
+                match written.await.unwrap() {
+                    ProgressWrite::Stored { record, dropped } => (record.item_id, dropped),
+                    other => panic!("not stored: {other:?}"),
+                }
+            }
+        };
+
+        assert_eq!(report(1, 1000).await, (1, vec![]));
+        assert_eq!(report(2, 2000).await, (2, vec![]));
+        let after_retention = 1001 + PROGRESS_RETENTION_SECS;
+        assert_eq!(report(3, after_retention).await, (3, vec![(WatchProgressKind::Movie, 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_late_report_never_replaces_a_newer_position() {
+        const NOW: u64 = 1_700_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.json");
+        let locks = FileLockManager::default();
+        let report = |position_secs, age_secs, now| {
+            let update = WatchProgressUpdateDto {
+                position_secs,
+                duration_secs: Some(6000),
+                watched: None,
+                series_id: None,
+                age_secs,
+            };
+            update_progress(&path, &locks, WatchProgressKind::Movie, 7, update, now, || true)
+        };
+        let stored = |written| match written {
+            ProgressWrite::Stored { record, .. } => (record.position_secs, record.updated_at),
+            other => panic!("not stored: {other:?}"),
+        };
+
+        assert_eq!(stored(report(100, None, NOW).await.unwrap()), (100, NOW));
+        // One second older loses and gets the stored record, the same second and later win.
+        let ProgressWrite::Newer(kept) = report(900, Some(11), NOW + 10).await.unwrap() else {
+            panic!("an older report must not win");
+        };
+        assert_eq!((kept.position_secs, kept.updated_at), (100, NOW));
+        assert_eq!(stored(report(200, Some(10), NOW + 10).await.unwrap()), (200, NOW));
+        assert_eq!(stored(report(300, Some(5), NOW + 10).await.unwrap()), (300, NOW + 5));
+        // Without an age the last report wins, as before.
+        assert_eq!(stored(report(50, None, NOW + 1).await.unwrap()), (50, NOW + 1));
+
+        delete_progress_one(&path, &locks, WatchProgressKind::Movie, 7).await.unwrap();
+        let too_old = Some(PROGRESS_RETENTION_SECS + 1);
+        assert_eq!(report(10, too_old, NOW).await.unwrap(), ProgressWrite::Expired);
+        assert_eq!(get_progress_one(&path, &locks, WatchProgressKind::Movie, 7).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -551,6 +666,7 @@ mod tests {
                     duration_secs: Some(200),
                     watched: None,
                     series_id: None,
+                    age_secs: None,
                 };
                 update_progress(
                     &path,
@@ -588,8 +704,13 @@ mod tests {
         assert!(!file_path.exists(), "non-existent file must not be created when nothing removed");
 
         // 2. Existing file with 1 item: deleting a different item should not modify file
-        let update =
-            WatchProgressUpdateDto { position_secs: 50, duration_secs: Some(100), watched: None, series_id: None };
+        let update = WatchProgressUpdateDto {
+            position_secs: 50,
+            duration_secs: Some(100),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
         update_progress(&file_path, &locks, WatchProgressKind::Movie, 42, update.clone(), 1_700_000_000, || true)
             .await
             .unwrap();
@@ -620,8 +741,13 @@ mod tests {
         let file_path = dir.path().join("deleted_user.json");
         let locks = FileLockManager::new();
 
-        let update =
-            WatchProgressUpdateDto { position_secs: 50, duration_secs: Some(100), watched: None, series_id: None };
+        let update = WatchProgressUpdateDto {
+            position_secs: 50,
+            duration_secs: Some(100),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
         let res =
             update_progress(&file_path, &locks, WatchProgressKind::Movie, 42, update, 1_700_000_000, || false).await;
         assert!(matches!(res, Err(WatchProgressError::UserNotFound)));

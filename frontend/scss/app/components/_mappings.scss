@@ -337,6 +337,28 @@
       color: transparent;
     }
   }
+
+  &--wrap {
+    .tp__mappings-editor__colors,
+    .tp__mappings-editor__textarea {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .tp__mappings-editor__colors {
+      min-width: 0;
+    }
+  }
+
+  &--disabled {
+    border-color: var(--text-button-disabled-border-color);
+    background-color: var(--text-button-disabled-background-color);
+
+    .tp__mappings-editor__colors {
+      opacity: 0.5;
+      filter: grayscale(1);
+    }
+  }
 }
 
 .tp__code-comment { color: var(--modest-text-color); }

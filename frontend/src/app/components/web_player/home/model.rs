@@ -145,12 +145,23 @@ pub fn is_forbidden_error(error: &Error) -> bool { matches!(error, Error::Forbid
 
 /// What activating a home card does.
 /// The new state of one row. The rows load at the same time, so each change applies to the newest page state.
-pub struct RowUpdate(pub HomeRowKind, pub ShelfRow);
+pub enum RowUpdate {
+    Set(HomeRowKind, ShelfRow),
+    /// Nothing came back. A row that shows something keeps it, one that still waits offers to try again.
+    NoAnswer(HomeRowKind),
+}
 
 impl Reducible for HomePageState {
     type Action = RowUpdate;
 
-    fn reduce(self: Rc<Self>, RowUpdate(kind, row): RowUpdate) -> Rc<Self> {
+    fn reduce(self: Rc<Self>, update: RowUpdate) -> Rc<Self> {
+        let (kind, row) = match update {
+            RowUpdate::Set(kind, row) => (kind, row),
+            RowUpdate::NoAnswer(kind) if self.row(kind).status == RowStatus::Loading => {
+                (kind, ShelfRow::empty(kind, RowStatus::Failed))
+            }
+            RowUpdate::NoAnswer(_) => return self,
+        };
         let mut next = (*self).clone();
         *next.row_mut(kind) = row;
         Rc::new(next)
@@ -173,16 +184,18 @@ pub fn action_for_favourite(item: &PlayerFavouriteItemDto) -> HomeAction {
     }
 }
 
-/// Movies and episodes from continue watching play at once.
+/// Titles from continue watching play at once.
 pub fn action_for_continue(item: &ContinueWatchingItemDto) -> HomeAction {
-    let progress =
-        matches!(item.kind, WatchProgressKind::Movie | WatchProgressKind::Episode).then_some(PlayProgressTarget {
-            kind: item.kind,
-            item_id: item.virtual_id,
-            series_id: (item.kind == WatchProgressKind::Episode).then_some(item.series_virtual_id).flatten(),
-            start_secs: Some(item.position_secs),
-        });
-    HomeAction::Play(PlayRequest::new(item.virtual_id, item.name.clone(), progress))
+    let progress = Some(PlayProgressTarget {
+        kind: item.kind,
+        item_id: item.virtual_id,
+        series_id: (item.kind == WatchProgressKind::Episode).then_some(item.series_virtual_id).flatten(),
+        start_secs: Some(item.position_secs),
+    });
+    HomeAction::Play(match &item.recording_id {
+        Some(id) => PlayRequest::recording(id.clone(), item.name.clone(), progress),
+        None => PlayRequest::new(item.virtual_id, item.name.clone(), progress),
+    })
 }
 
 pub fn action_for_catalog(kind: TitleKind, item: &CatalogTitleDto) -> HomeAction {
@@ -499,10 +512,23 @@ mod tests {
     use yew::Reducible;
 
     #[test]
+    fn a_missing_answer_only_ends_a_row_that_still_waits() {
+        const KIND: HomeRowKind = HomeRowKind::ContinueWatching;
+        for (before, after) in [
+            (RowStatus::Loading, RowStatus::Failed),
+            (RowStatus::Hidden, RowStatus::Hidden),
+            (RowStatus::Failed, RowStatus::Failed),
+        ] {
+            let page = Rc::new(HomePageState::default()).reduce(RowUpdate::Set(KIND, ShelfRow::empty(KIND, before)));
+            assert_eq!(page.reduce(RowUpdate::NoAnswer(KIND)).row(KIND).status, after);
+        }
+    }
+
+    #[test]
     fn rows_that_load_at_the_same_time_keep_each_other() {
         let page = HomeRowKind::ORDER.into_iter().fold(Rc::new(HomePageState::default()), |page, kind| {
             assert!(!page.shows_empty_state());
-            page.reduce(RowUpdate(kind, ShelfRow::loaded(kind.title_key(), Rc::default())))
+            page.reduce(RowUpdate::Set(kind, ShelfRow::loaded(kind.title_key(), Rc::default())))
         });
         assert!(page.shows_empty_state());
     }
@@ -541,6 +567,8 @@ mod tests {
             duration_secs: Some(1200),
             updated_at: 2,
             series_virtual_id: None,
+            next: false,
+            recording_id: None,
         }
     }
 
@@ -752,6 +780,21 @@ mod tests {
                     kind: WatchProgressKind::Episode,
                     item_id: 22,
                     series_id: Some(200),
+                    start_secs: Some(600),
+                }),
+            ))
+        );
+        let mut recording = continue_item(WatchProgressKind::Recording, 24);
+        recording.recording_id = Some("rec-24".to_string());
+        assert_eq!(
+            action_for_continue(&recording),
+            HomeAction::Play(PlayRequest::recording(
+                "rec-24".to_string(),
+                "Continue 24".to_string(),
+                Some(PlayProgressTarget {
+                    kind: WatchProgressKind::Recording,
+                    item_id: 24,
+                    series_id: None,
                     start_secs: Some(600),
                 }),
             ))

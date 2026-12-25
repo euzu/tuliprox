@@ -1,12 +1,13 @@
-use crate::api::{auth_middleware::ApiUserContext, model::AppState};
+use crate::api::{auth_middleware::ApiUserContext, endpoints::list_etag::if_none_match_matches, model::AppState};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json, Router,
 };
-use shared::model::{WatchProgressKind, WatchProgressUpdateDto};
+use shared::model::{PlayerEvent, WatchProgressKind, WatchProgressUpdateDto};
 use std::sync::Arc;
+use tuliprox_repository::watch_progress_repository::{ProgressWrite, MAX_PROGRESS_ENTRIES_PER_USER};
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ProgressListQuery {
@@ -37,12 +38,13 @@ pub async fn get_me_progress_list(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
     Query(query): Query<ProgressListQuery>,
+    headers: HeaderMap,
 ) -> Response {
     let progress_path = match resolve_progress_path(&app_state, &api_user) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
-    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let limit = query.limit.unwrap_or(50).clamp(1, MAX_PROGRESS_ENTRIES_PER_USER);
     match tuliprox_repository::watch_progress_repository::get_progress_list(
         &progress_path,
         &app_state.app_config.file_locks,
@@ -52,7 +54,18 @@ pub async fn get_me_progress_list(
     )
     .await
     {
-        Ok(dtos) => Json(dtos).into_response(),
+        Ok(dtos) => {
+            let Ok(body) = serde_json::to_vec(&dtos) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            let etag = format!("\"{}\"", blake3::hash(&body).to_hex());
+            let validators = [(header::ETAG, etag.clone()), (header::CACHE_CONTROL, "private, no-cache".to_string())];
+            if if_none_match_matches(&headers, &etag) {
+                (StatusCode::NOT_MODIFIED, validators).into_response()
+            } else {
+                (validators, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+            }
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -91,7 +104,36 @@ pub async fn put_me_progress(
     Path((kind, item_id)): Path<(WatchProgressKind, u32)>,
     Json(body): Json<WatchProgressUpdateDto>,
 ) -> Response {
-    let progress_path = match resolve_progress_path(&app_state, &api_user) {
+    if body.age_secs.is_some() {
+        return (StatusCode::BAD_REQUEST, "late_report_needs_post").into_response();
+    }
+    store_progress(&app_state, &api_user, kind, item_id, body).await
+}
+
+/// Stores a position that was reached some time ago, unless a newer one is known.
+///
+/// It has a method of its own because servers that do not know late reports ignore the age and would replace the
+/// newer position. They answer `405` instead.
+pub async fn post_me_progress_late(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path((kind, item_id)): Path<(WatchProgressKind, u32)>,
+    Json(body): Json<WatchProgressUpdateDto>,
+) -> Response {
+    if body.age_secs.is_none() {
+        return (StatusCode::BAD_REQUEST, "missing_age_secs").into_response();
+    }
+    store_progress(&app_state, &api_user, kind, item_id, body).await
+}
+
+async fn store_progress(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    kind: WatchProgressKind,
+    item_id: u32,
+    body: WatchProgressUpdateDto,
+) -> Response {
+    let progress_path = match resolve_progress_path(app_state, api_user) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -112,7 +154,17 @@ pub async fn put_me_progress(
     )
     .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(ProgressWrite::Stored { record, dropped }) => {
+            let removed = dropped
+                .into_iter()
+                .map(|(kind, item_id)| PlayerEvent::ProgressRemoved { kind: Some(kind), item_id: Some(item_id) });
+            for event in removed.chain([PlayerEvent::ProgressChanged(record)]) {
+                app_state.event_manager.send_player_event(&api_user.user.username, event);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(ProgressWrite::Expired) => StatusCode::GONE.into_response(),
+        Ok(ProgressWrite::Newer(record)) => (StatusCode::CONFLICT, Json(record)).into_response(),
         Err(tuliprox_repository::watch_progress_repository::WatchProgressError::UserNotFound) => {
             StatusCode::UNAUTHORIZED.into_response()
         }
@@ -141,7 +193,13 @@ pub async fn delete_me_progress_one(
     )
     .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(removed) => {
+            if removed {
+                let event = PlayerEvent::ProgressRemoved { kind: Some(kind), item_id: Some(item_id) };
+                app_state.event_manager.send_player_event(&api_user.user.username, event);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -158,7 +216,11 @@ pub async fn delete_me_progress_all(State(app_state): State<Arc<AppState>>, api_
     )
     .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            let event = PlayerEvent::ProgressRemoved { kind: None, item_id: None };
+            app_state.event_manager.send_player_event(&api_user.user.username, event);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -169,7 +231,10 @@ pub fn me_progress_api_router() -> Router<Arc<AppState>> {
         .route("/progress", axum::routing::get(get_me_progress_list).delete(delete_me_progress_all))
         .route(
             "/progress/{kind}/{item_id}",
-            axum::routing::get(get_me_progress_one).put(put_me_progress).delete(delete_me_progress_one),
+            axum::routing::get(get_me_progress_one)
+                .put(put_me_progress)
+                .post(post_me_progress_late)
+                .delete(delete_me_progress_one),
         )
         .layer(DefaultBodyLimit::max(4096))
 }
@@ -330,6 +395,7 @@ mod tests {
             duration_secs: Some(300),
             watched: Some(false),
             series_id: Some(10),
+            age_secs: None,
         };
         let put_req = Request::builder()
             .method("PUT")
@@ -362,6 +428,78 @@ mod tests {
         assert!(dto.updated_at > 0);
     }
 
+    async fn send(
+        app: &axum::Router,
+        (method, uri): (&str, &str),
+        token: &str,
+        etag: Option<&str>,
+        body: &str,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json");
+        if let Some(etag) = etag {
+            request = request.header("If-None-Match", etag);
+        }
+        app.clone().oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn changes_are_announced_and_an_unchanged_list_is_not_sent_again() {
+        const LIST: (&str, &str) = ("GET", "/api/v1/me/progress");
+        const MOVIE: &str = "/api/v1/me/progress/movie/42";
+        const LATE: &str = r#"{"position_secs":10,"age_secs":3600}"#;
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let token = env.alice_token.as_str();
+        let mut events = env.app_state.event_manager.subscribe_player_events();
+
+        let saved = send(&app, ("PUT", MOVIE), token, None, r#"{"position_secs":150,"duration_secs":300}"#).await;
+        assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+        let sent = events.try_recv().unwrap();
+        assert_eq!(sent.username.as_ref(), "alice");
+        let PlayerEvent::ProgressChanged(record) = &sent.event else { panic!("{sent:?}") };
+        assert_eq!((record.kind, record.item_id, record.position_secs), (WatchProgressKind::Movie, 42, 150));
+        let frame = serde_json::to_value(&sent.event).unwrap();
+        assert_eq!((&frame["type"], &frame["item_id"]), (&"progress_changed".into(), &42.into()));
+
+        // Reported late: the stored record comes back and nobody is told.
+        let late = send(&app, ("POST", MOVIE), token, None, LATE).await;
+        assert_eq!(late.status(), StatusCode::CONFLICT);
+        let body = to_bytes(late.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<WatchProgressDto>(&body).unwrap(), *record);
+        // Only the late report may carry an age, and it has to.
+        assert_eq!(send(&app, ("PUT", MOVIE), token, None, LATE).await.status(), StatusCode::BAD_REQUEST);
+        let without_age = send(&app, ("POST", MOVIE), token, None, r#"{"position_secs":10}"#).await;
+        assert_eq!(without_age.status(), StatusCode::BAD_REQUEST);
+        let forgotten = r#"{"position_secs":10,"age_secs":99999999}"#;
+        let too_old = send(&app, ("POST", "/api/v1/me/progress/movie/43"), token, None, forgotten).await;
+        assert_eq!(too_old.status(), StatusCode::GONE);
+        assert!(events.try_recv().is_err());
+
+        let list = send(&app, LIST, token, None, "").await;
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(list.headers()["content-type"], "application/json");
+        let etag = list.headers()["etag"].to_str().unwrap().to_string();
+        let same = send(&app, LIST, token, Some(&etag), "").await;
+        assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(same.headers()["etag"], etag.as_str());
+
+        assert_eq!(send(&app, ("DELETE", MOVIE), token, None, "").await.status(), StatusCode::NO_CONTENT);
+        let removed = PlayerEvent::ProgressRemoved { kind: Some(WatchProgressKind::Movie), item_id: Some(42) };
+        assert_eq!(events.try_recv().unwrap().event, removed);
+        assert_eq!(send(&app, LIST, token, Some(&etag), "").await.status(), StatusCode::OK);
+        // There was nothing left to remove.
+        assert_eq!(send(&app, ("DELETE", MOVIE), token, None, "").await.status(), StatusCode::NO_CONTENT);
+        assert!(events.try_recv().is_err());
+
+        assert_eq!(send(&app, ("DELETE", LIST.1), token, None, "").await.status(), StatusCode::NO_CONTENT);
+        let all = events.try_recv().unwrap().event;
+        assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"type":"progress_removed"}"#);
+    }
+
     #[tokio::test]
     async fn endpoint_list_filters_and_order() {
         let env = setup_test_env();
@@ -385,6 +523,7 @@ mod tests {
                 duration_secs: Some(200),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             1000,
             || true,
@@ -402,6 +541,7 @@ mod tests {
                 duration_secs: Some(300),
                 watched: Some(true),
                 series_id: None,
+                age_secs: None,
             },
             3000,
             || true,
@@ -419,6 +559,7 @@ mod tests {
                 duration_secs: Some(100),
                 watched: Some(false),
                 series_id: None,
+                age_secs: None,
             },
             2000,
             || true,
@@ -482,8 +623,13 @@ mod tests {
         let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
 
         for id in 1..=5 {
-            let payload =
-                WatchProgressUpdateDto { position_secs: 10, duration_secs: Some(100), watched: None, series_id: None };
+            let payload = WatchProgressUpdateDto {
+                position_secs: 10,
+                duration_secs: Some(100),
+                watched: None,
+                series_id: None,
+                age_secs: None,
+            };
             let put_req = Request::builder()
                 .method("PUT")
                 .uri(format!("/api/v1/me/progress/movie/{id}"))
@@ -513,8 +659,13 @@ mod tests {
         let env = setup_test_env();
         let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
 
-        let payload =
-            WatchProgressUpdateDto { position_secs: 10, duration_secs: Some(100), watched: None, series_id: None };
+        let payload = WatchProgressUpdateDto {
+            position_secs: 10,
+            duration_secs: Some(100),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
         let put_req = Request::builder()
             .method("PUT")
             .uri("/api/v1/me/progress/movie/1")
@@ -666,8 +817,13 @@ mod tests {
         )
         .unwrap();
 
-        let payload =
-            WatchProgressUpdateDto { position_secs: 10, duration_secs: Some(100), watched: None, series_id: None };
+        let payload = WatchProgressUpdateDto {
+            position_secs: 10,
+            duration_secs: Some(100),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
         let put_req = Request::builder()
             .method("PUT")
             .uri("/api/v1/me/progress/movie/42")

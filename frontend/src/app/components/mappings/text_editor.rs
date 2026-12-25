@@ -1,9 +1,9 @@
-use super::highlight::{tokens, TokenKind};
+use super::highlight::{filter_tokens, tokens, TokenKind};
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{HtmlTextAreaElement, InputEvent, KeyboardEvent, ResizeObserver};
 use yew::{
-    component, html, use_effect_with, use_mut_ref, use_node_ref, use_state_eq, Callback, Html, NodeRef, Properties,
-    TargetCast,
+    classes, component, html, use_effect_with, use_mut_ref, use_node_ref, use_state_eq, Callback, Html, NodeRef,
+    Properties, TargetCast,
 };
 
 /// Only a window of lines around the visible ones is coloured. The window moves in steps, so
@@ -102,6 +102,24 @@ pub struct TextEditorProps {
     pub value: String,
     #[prop_or_default]
     pub readonly: bool,
+    /// Extra class on the outer element, for a page that sizes the editor itself.
+    #[prop_or_default]
+    pub class: Option<String>,
+    /// Show the line-number gutter. Pages with short text pass false.
+    #[prop_or(true)]
+    pub show_gutter: bool,
+    /// A disabled editor takes no input and looks disabled.
+    #[prop_or_default]
+    pub disabled: bool,
+    /// Insert two spaces for Tab. Dialogs pass false so Tab moves the focus.
+    #[prop_or(true)]
+    pub tab_indent: bool,
+    /// Colour bare filter lines instead of YAML and mapper lines.
+    #[prop_or_default]
+    pub filter_highlight: bool,
+    /// Break long lines instead of scrolling sideways. For short text without a gutter only: all of it is coloured.
+    #[prop_or_default]
+    pub wrap_lines: bool,
     /// The 1-based error line to mark in the gutter, if any.
     #[prop_or_default]
     pub error_line: Option<usize>,
@@ -163,10 +181,17 @@ impl Default for ColorWindow {
 }
 
 /// Moves the coloured text along with the textarea and returns the window to render.
-fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize) -> ColorWindow {
+fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize, wrap_lines: bool) -> ColorWindow {
     if let Some(colors) = colors.cast::<web_sys::HtmlElement>() {
+        if wrap_lines {
+            // Lines only break at the same places when a scrollbar takes its width from both.
+            let _ = colors.style().set_property("width", &format!("{}px", textarea.client_width()));
+        }
         let shift = format!("translate({}px, {}px)", -textarea.scroll_left(), -textarea.scroll_top());
         let _ = colors.style().set_property("transform", &shift);
+    }
+    if wrap_lines {
+        return ColorWindow { first: 0, lines: usize::MAX, offset: 0.0 };
     }
     let padding = web_sys::window()
         .and_then(|window| window.get_computed_style(textarea).ok().flatten())
@@ -182,8 +207,9 @@ fn sync_colors(textarea: &HtmlTextAreaElement, colors: &NodeRef, lines: usize) -
     ColorWindow { first, lines: window_lines(visible), offset: first as f64 * line_height }
 }
 
-fn colored_line(line: &str) -> Html {
-    let spans = tokens(line).into_iter().map(|(kind, at)| {
+fn colored_line(line: &str, filter_highlight: bool) -> Html {
+    let found = if filter_highlight { filter_tokens(line) } else { tokens(line) };
+    let spans = found.into_iter().map(|(kind, at)| {
         let text = line[at].to_string();
         if kind == TokenKind::Plain {
             html! { { text } }
@@ -241,11 +267,11 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
 
     let handle_input = {
         let on_change = props.on_change.clone();
-        let readonly = props.readonly;
+        let blocked = props.readonly || props.disabled;
         let escape_armed = escape_armed.clone();
         Callback::from(move |event: InputEvent| {
             *escape_armed.borrow_mut() = false;
-            if readonly {
+            if blocked {
                 return;
             }
             if let Some(textarea) = event.target_dyn_into::<HtmlTextAreaElement>() {
@@ -256,7 +282,8 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
 
     let handle_keydown = {
         let on_change = props.on_change.clone();
-        let readonly = props.readonly;
+        let blocked = props.readonly || props.disabled;
+        let tab_indent = props.tab_indent;
         let escape_armed = escape_armed.clone();
         Callback::from(move |event: KeyboardEvent| {
             if event.key() == "Escape" {
@@ -267,8 +294,8 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
                 *escape_armed.borrow_mut() = false;
                 return;
             }
-            if readonly || *escape_armed.borrow() {
-                // Readonly text and an Escape-Tab sequence keep the default focus move.
+            if !tab_indent || blocked || *escape_armed.borrow() {
+                // Without indent, in readonly text and after Escape, Tab keeps the default focus move.
                 *escape_armed.borrow_mut() = false;
                 return;
             }
@@ -288,13 +315,14 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
     };
 
     let lines = line_count(&props.value);
+    let wrap_lines = props.wrap_lines;
     {
         let textarea_ref = textarea_ref.clone();
         let colors_ref = colors_ref.clone();
         let window = window.clone();
         use_effect_with(props.value.clone(), move |_| {
             if let Some(textarea) = textarea_ref.cast::<HtmlTextAreaElement>() {
-                window.set(sync_colors(&textarea, &colors_ref, lines));
+                window.set(sync_colors(&textarea, &colors_ref, lines, wrap_lines));
             }
             || ()
         });
@@ -311,7 +339,7 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
                 let textarea = textarea.clone();
                 move || {
                     if let Some(textarea) = &textarea {
-                        window.set(sync_colors(textarea, &colors_ref, lines));
+                        window.set(sync_colors(textarea, &colors_ref, lines, wrap_lines));
                     }
                 }
             };
@@ -335,11 +363,11 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
         let window = window.clone();
         let gutter_ref = gutter_ref.clone();
         Callback::from(move |_: web_sys::Event| {
-            if let (Some(textarea), Some(gutter)) =
-                (textarea_ref.cast::<HtmlTextAreaElement>(), gutter_ref.cast::<web_sys::HtmlElement>())
-            {
-                gutter.set_scroll_top(textarea.scroll_top());
-                window.set(sync_colors(&textarea, &colors_ref, lines));
+            if let Some(textarea) = textarea_ref.cast::<HtmlTextAreaElement>() {
+                if let Some(gutter) = gutter_ref.cast::<web_sys::HtmlElement>() {
+                    gutter.set_scroll_top(textarea.scroll_top());
+                }
+                window.set(sync_colors(&textarea, &colors_ref, lines, wrap_lines));
             }
         })
     };
@@ -356,22 +384,33 @@ pub fn TextEditor(props: &TextEditorProps) -> Html {
         },
         None => html! { <pre class="tp__mappings-editor__numbers">{ gutter_before }</pre> },
     };
-    html! {
-        <div class="tp__mappings-editor">
+    let gutter_html = if props.show_gutter {
+        html! {
             <div class="tp__mappings-editor__gutter" ref={gutter_ref} aria-hidden="true">
                 { gutter }
             </div>
+        }
+    } else {
+        html! {}
+    };
+    let filter_highlight = props.filter_highlight;
+    html! {
+        <div class={classes!("tp__mappings-editor", props.class.clone(), props.disabled.then_some("tp__mappings-editor--disabled"),
+            wrap_lines.then_some("tp__mappings-editor--wrap"))}>
+            { gutter_html }
             <div class="tp__mappings-editor__code">
-            <pre class="tp__mappings-editor__colors" ref={colors_ref} aria-hidden="true">
+            <pre class="tp__mappings-editor__colors" ref={colors_ref} dir="ltr" aria-hidden="true">
                 <div style={format!("height:{}px", window.offset)}></div>
-                { for props.value.split('\n').skip(window.first).take(window.lines).map(colored_line) }
+                { for props.value.split('\n').skip(window.first).take(window.lines).map(|line| colored_line(line, filter_highlight)) }
             </pre>
             <textarea
                 class="tp__mappings-editor__textarea"
                 ref={textarea_ref}
                 value={props.value.clone()}
                 readonly={props.readonly}
-                wrap="off"
+                disabled={props.disabled}
+                dir="ltr"
+                wrap={if wrap_lines { "soft" } else { "off" }}
                 spellcheck={false.to_string()}
                 autocapitalize="off"
                 oninput={handle_input}

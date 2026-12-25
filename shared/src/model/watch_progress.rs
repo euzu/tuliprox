@@ -19,6 +19,9 @@ pub struct WatchProgressUpdateDto {
     pub watched: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_id: Option<u32>,
+    /// How many seconds ago the position was reached. Set by a client that reports late, after it was offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
 }
 
 /// Representation of a playback progress record returned by the API.
