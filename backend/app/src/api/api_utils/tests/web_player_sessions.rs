@@ -453,6 +453,7 @@ async fn session_sources_depend_on_source_switch_and_group_size() {
     assert_eq!(marked(&with_switch), [(solis_vid, false), (xandar_vid, false)]);
     let (member, _) = player.started_with_failed_sources(xandar_vid, Some(&with_switch.session_id), &[]).await;
     assert_eq!(marked(&member), [(solis_vid, false), (xandar_vid, true)]);
+    assert_eq!(member.title, with_switch.title, "a member goes by the name of its group");
 
     let (plain, plain_json) =
         player.started_with_failed_sources(player.env.plain_vid, Some(&member.session_id), &[]).await;

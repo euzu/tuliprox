@@ -150,7 +150,7 @@ fn GroupMenu(props: &GroupMenuProps) -> Html {
                 let active = matches!(&props.open, Some(LiveGroup::Named(name)) if name.as_ref() == group.name.as_str());
                 html! {
                     <MenuItem
-                        key={group.name.clone()}
+                        key={format!("group:{}", group.name)}
                         name={group.name.clone()}
                         label={group.name.clone()}
                         class={if active { "active" } else { "" }}

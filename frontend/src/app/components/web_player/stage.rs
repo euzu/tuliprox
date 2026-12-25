@@ -74,6 +74,14 @@ impl Problem {
         answer.map_or(Self::Server, |body| Self::Refused(body.error))
     }
 
+    /// The problem behind a picture that ended early.
+    pub(crate) fn of_failure(failure: TitleFailure) -> Self {
+        match failure {
+            TitleFailure::Ended(Some(answer)) => Self::Refused(answer.error),
+            TitleFailure::Undecodable | TitleFailure::Ended(None) => Self::Playback,
+        }
+    }
+
     pub(crate) const fn text_key(self) -> &'static str {
         match self {
             Self::Refused(WebPlayerRefusalDto::FeatureDisabled) => "MESSAGES.WEB_PLAYER.FEATURE_DISABLED",
@@ -131,6 +139,11 @@ struct Wish {
 impl Wish {
     /// Whether `session` is what plays now. Once the next title is asked for, the end of the one before says nothing.
     fn plays(&self, session: &str) -> bool { !self.starting && self.session.as_deref() == Some(session) }
+
+    /// Whether `session` plays `title`.
+    fn is_of(&self, session: &WebPlayerSessionDto, title: &WebPlayerTitleDto) -> bool {
+        self.plays(&session.session_id) && self.title.as_ref() == Some(title)
+    }
 
     /// Notes that the browser cannot play `source`. `false` when nothing is left to try.
     fn give_up(&mut self, source: Option<u32>) -> bool {
@@ -557,19 +570,20 @@ impl Player {
         }
     }
 
-    /// The browser cannot play `session`: the next member of its failover group gets a try.
-    fn undecodable(self: &Rc<Self>, session: &WebPlayerSessionDto) {
+    /// The picture of `session` ended early. When the format is the reason, the next member of its failover group gets
+    /// a try.
+    fn ended_early(self: &Rc<Self>, session: &WebPlayerSessionDto, failure: TitleFailure) {
         let title = {
             let mut wish = self.wish.borrow_mut();
             if !wish.plays(&session.session_id) {
                 return;
             }
-            wish.title.clone().filter(|_| wish.give_up(session.source))
+            wish.title.clone().filter(|_| failure.is_about_format() && wish.give_up(session.source))
         };
         if title.is_some() {
             self.change(title, None, None);
         } else {
-            self.fail(&session.session_id, Problem::Playback);
+            self.fail(&session.session_id, Problem::of_failure(failure));
         }
     }
 
@@ -924,15 +938,16 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 if dialog_shown {
                     return;
                 }
-                // In full screen Escape leaves it; outside, it closes the programme panel.
-                if event.key() == "Escape" && guide_is_open && !media::is_fullscreen() {
-                    guide_open_state.set(false);
-                    return;
-                }
                 let Some(video) = video_ref.cast::<Element>() else {
                     return;
                 };
                 let mut guard = KeyGuard::of(event, is_live, pip);
+                // In full screen Escape leaves it; outside, it closes the programme panel.
+                let leaves_panel = guide_is_open && !guard.default_prevented && !guard.target_blocked;
+                if event.key() == "Escape" && leaves_panel && !media::is_fullscreen() {
+                    guide_open_state.set(false);
+                    return;
+                }
                 guard.channel_step = on_channel_step.is_some();
                 let Some(action) = action_for_key(&event.key(), guard) else {
                     return;
@@ -1118,13 +1133,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     player.service.library_path(),
                     move |failure| {
                         let (player, session) = &failing;
-                        match failure {
-                            TitleFailure::Undecodable => player.undecodable(session),
-                            TitleFailure::Ended(answer) => player.fail(
-                                &session.session_id,
-                                answer.map_or(Problem::Playback, |body| Problem::Refused(body.error)),
-                            ),
-                        }
+                        player.ended_early(session, failure);
                     },
                 );
                 let (heartbeat_player, id) = (Rc::clone(&player), session.session_id.clone());
@@ -1478,7 +1487,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     // The members stay on offer while another one starts and after a problem.
     let sources = {
         let mut known = known_sources.borrow_mut();
-        if let Some(session) = &session {
+        // Right after a change the session on the page still belongs to the title before.
+        if let Some(session) = session.as_ref().filter(|session| player.wish.borrow().is_of(session, &props.item)) {
             *known = Some((props.item.clone(), session.sources.clone()));
         }
         known.as_ref().filter(|(title, _)| *title == props.item).map(|(_, sources)| sources.clone()).unwrap_or_default()
@@ -1621,6 +1631,21 @@ mod tests {
         assert_eq!(wish.request().map(|request| request.title), Some(WebPlayerTitleDto::VirtualId(9)));
         wish.title = None;
         assert_eq!(wish.request(), None);
+    }
+
+    #[test]
+    fn a_format_the_server_or_the_browser_refuses_leads_to_the_next_source() {
+        let refused = |error| TitleFailure::Ended(Some(WebPlayerErrorDto { error }));
+        assert!(TitleFailure::Undecodable.is_about_format());
+        assert!(refused(WebPlayerRefusalDto::UnsupportedVideo).is_about_format());
+        assert!(refused(WebPlayerRefusalDto::UnsupportedAudio).is_about_format());
+        assert!(!refused(WebPlayerRefusalDto::SourceFailed).is_about_format());
+        assert!(!TitleFailure::Ended(None).is_about_format());
+        assert_eq!(
+            Problem::of_failure(refused(WebPlayerRefusalDto::UnsupportedVideo)),
+            Problem::Refused(WebPlayerRefusalDto::UnsupportedVideo)
+        );
+        assert_eq!(Problem::of_failure(TitleFailure::Undecodable), Problem::Playback);
     }
 
     #[test]

@@ -174,16 +174,12 @@ impl Runner {
         if self.playback.borrow().session.as_deref() != Some(session.session_id.as_str()) {
             return;
         }
-        let problem = match failure {
-            TitleFailure::Undecodable if self.playback.borrow_mut().give_up(session.source) => {
-                self.start(target);
-                return;
-            }
-            TitleFailure::Undecodable | TitleFailure::Ended(None) => Problem::Playback,
-            TitleFailure::Ended(answer) => Problem::of_answer(answer),
-        };
+        if failure.is_about_format() && self.playback.borrow_mut().give_up(session.source) {
+            self.start(target);
+            return;
+        }
         self.end();
-        self.phase.set(Phase::Failed(problem));
+        self.phase.set(Phase::Failed(Problem::of_failure(failure)));
     }
 }
 

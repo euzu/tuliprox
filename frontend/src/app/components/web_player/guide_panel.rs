@@ -6,6 +6,7 @@ use crate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use chrono::TimeZone;
+use gloo_timers::callback::Timeout;
 use shared::model::UserLiveGuideProgrammeDto;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -56,7 +57,12 @@ pub(super) fn format_time_of_day(ts: i64, locale: &str) -> String {
     {
         let millis = ts.saturating_mul(1000) as f64;
         let locale = if locale.is_empty() { "default" } else { locale };
-        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_time_string(locale).into()
+        let options = js_sys::Object::new();
+        for part in ["hour", "minute"] {
+            // Setting a property of a new object cannot fail.
+            let _ = js_sys::Reflect::set(&options, &part.into(), &"2-digit".into());
+        }
+        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_string(locale, &options).into()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -100,6 +106,15 @@ pub(super) struct ProgrammePanelProps {
 pub(super) fn ProgrammePanel(props: &ProgrammePanelProps) -> Html {
     let translate = use_translation();
     let locale = use_active_locale();
+    let minute = use_state(|| 0_u32);
+    {
+        let minute = minute.clone();
+        use_effect_with(*minute, move |count| {
+            let count = *count;
+            let next = Timeout::new(60_000, move || minute.set(count.wrapping_add(1)));
+            move || drop(next)
+        });
+    }
     let now = chrono::Utc::now().timestamp();
     let (running, next) = programme_split(&props.programmes, now, MAX_NEXT_PROGRAMMES);
     let on_osd_change = props.on_osd_change.clone();
