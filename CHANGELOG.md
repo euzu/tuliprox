@@ -9,6 +9,7 @@
   browser cannot play is converted with ffmpeg.
 - **Go on where you stopped.** The web player saves the position of movies and episodes for users with `watch_progress`
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
+- The home page of the web player also shows what is on TV now and your newest recordings.
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
   and starts the next episode when one ends.
 - **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport

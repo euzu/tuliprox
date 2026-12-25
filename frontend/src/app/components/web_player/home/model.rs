@@ -273,10 +273,7 @@ impl HomeCardData {
 
 /// The programme running at `now`: started, not yet ended. A programme that
 /// ends exactly at `now` is over, one that begins exactly at `now` has begun.
-pub fn running_programme<'a>(
-    programmes: &'a [UserLiveGuideProgrammeDto],
-    now: i64,
-) -> Option<&'a UserLiveGuideProgrammeDto> {
+pub fn running_programme(programmes: &[UserLiveGuideProgrammeDto], now: i64) -> Option<&UserLiveGuideProgrammeDto> {
     programmes.iter().find(|programme| programme.start_ts <= now && now < programme.stop_ts)
 }
 
