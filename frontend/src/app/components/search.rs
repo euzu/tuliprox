@@ -164,6 +164,7 @@ pub fn Search(props: &SearchProps) -> Html {
     let handle_key_down = {
         let emit_search = emit_search.clone();
         let search_fields = search_fields.clone();
+        let debounce_timeout = debounce_timeout.clone();
         Callback::from(move |e: KeyboardEvent| {
             if let Some(timeout) = debounce_timeout.borrow_mut().take() {
                 timeout.cancel();
@@ -186,6 +187,10 @@ pub fn Search(props: &SearchProps) -> Html {
         let emit_search = emit_search.clone();
         let on_fields_change = props.on_fields_change.clone();
         Callback::from(move |(_name, selections)| {
+            // The waiting search still knows the fields before this choice.
+            if let Some(timeout) = debounce_timeout.borrow_mut().take() {
+                timeout.cancel();
+            }
             let selected = match selections {
                 DropDownSelection::Empty => None,
                 DropDownSelection::Multi(options) => Some(Rc::new(options)),

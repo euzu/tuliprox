@@ -2853,6 +2853,7 @@ mod tests {
                 movie(201, "Movies", "beta", 1, Some(7.3), Some(2001)),
                 movie(202, "Movies", "Alpha", 2, None, Some(1999)),
                 movie(203, "Docs", "Gamma", 3, Some(9.1), None),
+                movie(206, "Old", "Zeta (1950)", 6, Some(2.0), None),
                 movie(204, "Movies", "Delta 7", 4, Some(7.3), Some(2010)),
                 movie(205, "Movies", "Epsilon", 5, Some(4.0), Some(2001)),
             ],
@@ -2871,28 +2872,29 @@ mod tests {
         for (query, expected) in [
             ("field=rating_gt&search=7", vec![201, 203, 204]),
             ("field=rating_eq&search=7", vec![201, 204]),
-            ("field=rating_lt&search=7.3", vec![205]),
+            ("field=rating_lt&search=7.3", vec![205, 206]),
             ("field=year_gt&search=2001", vec![204]),
             ("field=year_eq&search=2001", vec![201, 205]),
-            ("field=year_lt&search=2001", vec![202]),
+            ("field=year_lt&search=2001", vec![202, 206]),
+            ("field=year_eq&search=1950", vec![206]),
             ("field=year_eq&search=2001&group=Docs", vec![]),
             ("field=title&search=movies", vec![]),
             ("field=title&search=7", vec![204]),
             ("field=title&regex=true&search=%5E(alpha%7Cbeta)%24", vec![201, 202]),
             ("regex=true&search=%5Edocs%24", vec![203]),
-            ("sort=title", vec![202, 201, 204, 205, 203]),
-            ("sort=title&order=desc", vec![203, 205, 204, 201, 202]),
-            ("sort=rating&order=desc", vec![203, 201, 204, 205, 202]),
-            ("sort=rating", vec![205, 201, 204, 203, 202]),
-            ("sort=year&order=desc", vec![204, 201, 205, 202, 203]),
-            ("sort=added&order=desc", vec![205, 204, 203, 202, 201]),
+            ("sort=title", vec![202, 201, 204, 205, 203, 206]),
+            ("sort=title&order=desc", vec![206, 203, 205, 204, 201, 202]),
+            ("sort=rating&order=desc", vec![203, 201, 204, 205, 206, 202]),
+            ("sort=rating", vec![206, 205, 201, 204, 203, 202]),
+            ("sort=year&order=desc", vec![204, 201, 205, 202, 206, 203]),
+            ("sort=added&order=desc", vec![206, 205, 204, 203, 202, 201]),
             ("sort=year&field=rating_eq&search=7", vec![201, 204]),
         ] {
             assert_eq!(list(query).await, (expected, None), "{query}");
         }
         assert_eq!(list("sort=title&limit=2").await, (vec![202, 201], Some(2)));
         assert_eq!(list("sort=title&limit=2&offset=2").await, (vec![204, 205], Some(4)));
-        assert_eq!(list("sort=title&limit=2&offset=4").await, (vec![203], None));
+        assert_eq!(list("sort=title&limit=2&offset=4").await, (vec![203, 206], None));
         assert_eq!(list("sort=title&limit=2&offset=9").await, (vec![], None));
 
         for query in ["field=year_gt&search=new", "regex=true&search=(", "sort=size", "field=actor&search=a"] {

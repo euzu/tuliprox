@@ -84,6 +84,15 @@ fn normalize_ts(ts: i64) -> Option<i64> {
     }
 }
 
+/// The year in brackets of a title like `Orbit Nine (2005)`; the last one counts.
+#[must_use]
+pub fn bracketed_year(title: &str) -> Option<u32> {
+    title.rsplit(['(', '[']).find_map(|rest| {
+        let (year, _) = rest.split_once([')', ']'])?;
+        (year.len() == 4).then(|| extract_year(year)).flatten()
+    })
+}
+
 /// Extracts the first standalone run of exactly 4 ASCII digits whose value is in `1870..=2100`.
 #[must_use]
 pub fn extract_year(input: &str) -> Option<u32> {
@@ -216,6 +225,23 @@ mod tests {
         ] {
             assert_eq!(parse_duration_millis(input, false), None, "input {input:?} should be rejected");
             assert_eq!(parse_duration_millis(input, true), None, "input {input:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn bracketed_year_reads_the_last_year_in_brackets() {
+        for (title, year) in [
+            ("Orbit Nine (2005)", Some(2005)),
+            ("Orbit Nine [2005] (4K)", Some(2005)),
+            ("1917 (2019)", Some(2019)),
+            ("(1999) Orbit (2005)", Some(2005)),
+            ("Orbit 2005", None),
+            ("Orbit (20055)", None),
+            ("Orbit (0123)", None),
+            ("Orbit (2005", None),
+            ("", None),
+        ] {
+            assert_eq!(super::bracketed_year(title), year, "{title}");
         }
     }
 
