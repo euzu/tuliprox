@@ -1086,7 +1086,8 @@ Instead of `virtual_id`, a request can name one of these:
   with `has_catchup`. The stream begins with the full minute of `start_ts`, may last up to 24 hours and has no known
   length. To jump, start a new session with another `start_ts` and `replaces`. The user's target needs an Xtream output.
 
-`client` says what the browser can play, codecs carry their ffprobe names. `replaces` is optional: that session ends and
+`client` says what the browser can play, codecs carry their ffprobe names. `start_secs` is optional and names the second
+a film or an episode shall begin with. It only counts when the answer has a `part`. `replaces` is optional: that session ends and
 the new one takes over its place. Send it when the user switches titles.
 
 ```json
@@ -1096,9 +1097,15 @@ the new one takes over its place. Send it when the user switches titles.
   "url": "/api/v1/player/stream/5f0c.../1234.m3u8",
   "title": "Channel 1",
   "is_live": true,
-  "heartbeat_secs": 20
+  "heartbeat_secs": 20,
+  "part": {"offset_secs": 600, "duration_secs": 5400}
 }
 ```
+
+`part` is only there for a film the server puts into another container, such as an MKV. Second 0 of the stream is
+second `offset_secs` of the film, which lasts `duration_secs`. That field is missing when nobody knows the length. The
+stream begins with the picture group around that second. It cannot be searched beyond what has been loaded: to jump,
+start a new session with another `start_secs` and `replaces`.
 
 `mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
 token, because a video element cannot send one, so treat the session id like a password.
@@ -1115,6 +1122,9 @@ A live channel whose source delivers a plain transport stream is cut into HLS se
 never converted. Sound that the browser cannot play becomes AAC with ffmpeg, up to `web_player.max_conversions` streams
 at a time. For such a channel the first request of the playlist waits until a segment is there, up to 25 seconds. When the channel
 cannot be played after all, the playlist request answers with the errors of this table.
+
+A film or an episode the browser cannot open, or whose sound it cannot play, goes through ffmpeg and counts as one of
+`web_player.max_conversions` as long as it plays. Its picture has to be H.264 or HEVC and is never converted.
 
 ##### `POST /api/v1/me/player/sessions/{id}/heartbeat`
 

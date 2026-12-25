@@ -7,17 +7,24 @@ use crate::{
     auth::Fingerprint,
 };
 use axum::{
-    body::Body,
+    body::{Body, BodyDataStream},
     extract::State,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
     Router,
 };
-use futures::stream;
+use futures::{stream, StreamExt};
 use log::debug;
 use shared::{model::WebPlayerRefusalDto, utils::generate_random_string};
-use std::{net::Ipv4Addr, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::Ipv4Addr,
+    process::Stdio,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     net::TcpListener,
@@ -45,6 +52,34 @@ pub(super) struct RepackRequest {
     pub length: oneshot::Sender<u32>,
 }
 
+/// The one answer the source is asked for at a time.
+///
+/// ffmpeg asks for the index at the end of a file before it hangs up on the beginning. A provider that allows one
+/// connection would refuse that.
+#[derive(Default)]
+struct OneAnswer(Mutex<Arc<Mutex<Option<BodyDataStream>>>>);
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(PoisonError::into_inner) }
+
+impl OneAnswer {
+    /// Hangs up on the source.
+    fn close(&self) {
+        let answer = Arc::clone(&locked(&self.0));
+        let source = locked(&answer).take();
+        drop(source);
+    }
+
+    /// Passes `body` on until the next `close`.
+    fn pass_on(&self, body: Body) -> Body {
+        let answer = Arc::new(Mutex::new(Some(body.into_data_stream())));
+        *locked(&self.0) = Arc::clone(&answer);
+        Body::from_stream(stream::poll_fn(move |context| match locked(&answer).as_mut() {
+            Some(source) => source.poll_next_unpin(context),
+            None => Poll::Ready(Some(Err(axum::Error::new(io::Error::from(io::ErrorKind::ConnectionAborted))))),
+        }))
+    }
+}
+
 /// The film as ffmpeg reads it: through this server and under the identity of the session, so it counts as the one
 /// stream of the viewer.
 struct FilmSource {
@@ -53,6 +88,7 @@ struct FilmSource {
     item: PlayerItem,
     fingerprint: Fingerprint,
     headers: HeaderMap,
+    answer: OneAnswer,
 }
 
 async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Response {
@@ -68,9 +104,11 @@ async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Resp
         }
     }
     let fingerprint = source.fingerprint.clone();
+    source.answer.close();
     open_title(&source.app_state, &source.session_id, &session, &source.item, fingerprint, &headers, false)
         .await
         .unwrap_or_else(IntoResponse::into_response)
+        .map(|body| source.answer.pass_on(body))
 }
 
 /// Serves the film to programs of this machine that know the path, until `stop`.
@@ -170,7 +208,7 @@ pub(super) async fn open_repacked(request: RepackRequest) -> Result<(Body, Sound
         WebPlayerRefusalDto::SourceFailed
     };
     let stop = CancellationToken::new();
-    let film = FilmSource { app_state, session_id, item, fingerprint, headers };
+    let film = FilmSource { app_state, session_id, item, fingerprint, headers, answer: OneAnswer::default() };
     let url = serve_film(film, stop.clone()).await.map_err(failed)?;
     let film = stop.drop_guard();
     let mut child = Command::new("ffmpeg")
@@ -211,6 +249,29 @@ mod tests {
         let args = repack_args("http://127.0.0.1:1/x", 90, false).join(" ");
         assert!(args.contains("-noaccurate_seek -ss 90 -i http://127.0.0.1:1/x"), "{args}");
         assert!(args.contains("-c:v copy -c:a aac"), "{args}");
+    }
+
+    #[tokio::test]
+    async fn the_next_answer_hangs_up_on_the_one_before() {
+        let source = Arc::new(());
+        let endless = |source: &Arc<()>| {
+            let held = Arc::clone(source);
+            Body::from_stream(stream::repeat_with(move || {
+                let _ = &held;
+                Ok::<_, io::Error>("data")
+            }))
+        };
+        let answer = OneAnswer::default();
+        answer.close();
+        let mut first = answer.pass_on(endless(&source)).into_data_stream();
+        assert!(first.next().await.is_some_and(|data| data.is_ok()));
+        assert_eq!(Arc::strong_count(&source), 2);
+
+        answer.close();
+        assert_eq!(Arc::strong_count(&source), 1, "closed although nobody reads the first answer any more");
+        let mut second = answer.pass_on(endless(&source)).into_data_stream();
+        assert!(first.next().await.is_some_and(|data| data.is_err()), "cut off, not complete");
+        assert!(second.next().await.is_some_and(|data| data.is_ok()));
     }
 
     #[test]
