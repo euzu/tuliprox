@@ -1,6 +1,6 @@
 use super::progress::PlaybackSample;
 use serde::Deserialize;
-use shared::model::{WebPlayerClientDto, WebPlayerErrorDto};
+use shared::model::{WebPlayerClientDto, WebPlayerErrorDto, WebPlayerRefusalDto};
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, EventTarget};
 
@@ -163,6 +163,21 @@ impl TitleFailure {
         match answer {
             Some("undecodable") => Self::Undecodable,
             answer => Self::Ended(answer.and_then(|text| serde_json::from_str(text).ok())),
+        }
+    }
+
+    /// Whether the format is the reason, so another source of the same channel can play. The server finds some formats
+    /// only when it opens the stream.
+    pub const fn is_about_format(&self) -> bool {
+        match self {
+            Self::Undecodable => true,
+            Self::Ended(Some(answer)) => matches!(
+                answer.error,
+                WebPlayerRefusalDto::UnsupportedContainer
+                    | WebPlayerRefusalDto::UnsupportedVideo
+                    | WebPlayerRefusalDto::UnsupportedAudio
+            ),
+            Self::Ended(None) => false,
         }
     }
 }

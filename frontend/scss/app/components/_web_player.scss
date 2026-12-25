@@ -181,6 +181,7 @@
 
   &__screen {
     position: relative;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -585,7 +586,6 @@
 
   .tp__web-player-stage {
     &__screen {
-      box-sizing: border-box;
       flex-flow: column;
       aspect-ratio: auto;
       overflow: visible;

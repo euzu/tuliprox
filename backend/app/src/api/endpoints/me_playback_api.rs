@@ -204,6 +204,8 @@ fn decide(facts: &TitleFacts, client: &WebPlayerClientDto) -> Result<Way, WebPla
 
 struct VisibleTitle {
     item: PlaylistItem,
+    /// What the user chose: a member goes by the name of its group.
+    name: String,
     resolved: ResolvedStreamTarget,
 }
 
@@ -240,7 +242,8 @@ async fn resolve_visible_title(
             if !allows_playlist_item(user, &member_item) {
                 return None;
             }
-            member_item
+            let name = group_item.header.title.to_string();
+            return Some(VisibleTitle { item: member_item, name, resolved });
         }
         ResolvedStreamTarget::Group(_) | ResolvedStreamTarget::Item => {
             let item = load_playlist_item(app_state, target, virtual_id).await?;
@@ -250,7 +253,8 @@ async fn resolve_visible_title(
             item
         }
     };
-    Some(VisibleTitle { item, resolved })
+    let name = item.header.title.to_string();
+    Some(VisibleTitle { item, name, resolved })
 }
 
 /// The playlist entry behind `virtual_id` when the user may play it.
@@ -398,7 +402,7 @@ async fn plan_item(
     client: &WebPlayerClientDto,
     failed_sources: &[u32],
 ) -> Result<Planned, WebPlayerRefusalDto> {
-    let VisibleTitle { item, resolved } =
+    let VisibleTitle { item, name, resolved } =
         resolve_visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
     let archive = match archive {
         Some(archive) => {
@@ -410,7 +414,6 @@ async fn plan_item(
         }
         None => None,
     };
-    let name = item.header.title.to_string();
     let is_live_without_archive = item.header.item_type.is_live() && archive.is_none();
     let (played_vid, source, sources, facts, way, item_type) = match (&resolved, is_live_without_archive) {
         (ResolvedStreamTarget::Member { group, index }, true)
