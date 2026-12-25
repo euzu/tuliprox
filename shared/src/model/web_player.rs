@@ -42,6 +42,19 @@ pub struct WebPlayerStartDto {
     /// Session that ends with this start, usually the title played before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Second of a film to begin with. Only counts when the server repacks the film, any other one can jump itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_secs: Option<u32>,
+}
+
+/// The stream is a film from some second on. The page adds `offset_secs` to its position, and starts again with
+/// `start_secs` to reach what is not loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPlayerPartDto {
+    pub offset_secs: u32,
+    /// Length of the whole film, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +76,8 @@ pub struct WebPlayerSessionDto {
     pub is_live: bool,
     /// The page reports in this interval that it is still open.
     pub heartbeat_secs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<WebPlayerPartDto>,
 }
 
 /// Why a title does not start.
@@ -105,5 +120,7 @@ mod tests {
             assert_eq!(serde_json::from_value::<WebPlayerStartDto>(sent).expect("start"), start);
         }
         assert!(serde_json::from_str::<WebPlayerStartDto>("{}").is_err());
+        let start: WebPlayerStartDto = serde_json::from_str(r#"{"virtual_id":7,"start_secs":90}"#).expect("start");
+        assert_eq!(start.start_secs, Some(90));
     }
 }
