@@ -212,9 +212,15 @@ mod tests {
                 .await;
             started.await.unwrap();
         });
-        assert!(!written.load(std::sync::atomic::Ordering::SeqCst), "still writing when the server ends");
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let ending = std::thread::spawn(move || {
+            drop(server);
+            let _ = ended_tx.send(());
+        });
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err(), "the server waits for the write");
         release.send(()).unwrap();
-        drop(server);
+        ended.recv_timeout(Duration::from_secs(10)).expect("the server ends after the write");
+        ending.join().unwrap();
         assert!(written.load(std::sync::atomic::Ordering::SeqCst), "the write is finished");
     }
 

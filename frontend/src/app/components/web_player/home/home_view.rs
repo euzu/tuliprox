@@ -7,8 +7,8 @@ use super::{
     },
     model::{
         active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error,
-        newest_recording_entries, on_now_entries, search_has_results, search_result_cards, search_sections, HomeAction,
-        HomeCardEntry, HomePageState, HomeRowKind, HomeSearchState, RowStatus, RowUpdate, SearchResultCards,
+        newest_recording_entries, search_has_results, search_result_cards, search_sections, HomeAction, HomeCardEntry,
+        HomePageState, HomeRowKind, HomeSearchState, OnNowGuide, RowStatus, RowUpdate, SearchResultCards,
         SearchSectionKind, ShelfRow,
     },
     row::HomeRow,
@@ -150,10 +150,9 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
     Ok(ShelfRow::loaded(plain, page.map(|page| catalog_entries(kind, &page.items)).unwrap_or_default()))
 }
 
-/// How soon a hidden page looks again whether it is seen.
-const ON_NOW_HIDDEN_SECS: u32 = 60;
-/// A timer of the browser holds less than 25 days.
-const ON_NOW_LONGEST_WAIT_SECS: u32 = 3600;
+/// How far ahead the programmes of the on-now row are read.
+const ON_NOW_GUIDE_SECS: i64 = 3600;
+const ON_NOW_TICK_MS: u32 = 60_000;
 
 fn document_hidden() -> bool { web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden()) }
 
@@ -164,14 +163,11 @@ async fn fetch_on_now(live: &WebLiveService) -> Result<ShelfRow, Error> {
     let Some(first) = groups.first() else {
         return Ok(ShelfRow::loaded(HomeRowKind::OnNow.title_key(), Rc::default()));
     };
-    let started = chrono::Utc::now().timestamp();
-    let page = live.guide(&first.name, 0, (started, started + 3600)).await?;
-    let channels: Vec<_> = page.map(|page| page.items).unwrap_or_default().into_iter().take(HOME_ROW_LIMIT).collect();
     let now = chrono::Utc::now().timestamp();
-    let (entries, refresh_at) = on_now_entries(&channels, now);
-    let mut row = ShelfRow::loaded(HomeRowKind::OnNow.title_key(), entries);
-    row.refresh_at = refresh_at;
-    Ok(row)
+    let until = now + ON_NOW_GUIDE_SECS;
+    let page = live.guide(&first.name, 0, (now, until)).await?;
+    let channels = page.map(|page| page.items).unwrap_or_default().into_iter().take(HOME_ROW_LIMIT).collect();
+    Ok(ShelfRow::on_now(Rc::new(OnNowGuide { channels, until }), now))
 }
 
 async fn fetch_row(
@@ -398,28 +394,23 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
         });
     }
     {
-        // Reads the running programmes again when the first of them ends. The cards stay meanwhile.
-        let due = page.row(HomeRowKind::OnNow).refresh_at;
+        // Moves the running programmes on every minute and reads the next hour when this one is over.
+        let guide = page.row(HomeRowKind::OnNow).guide.clone();
         let (live, page, tick) = (Rc::clone(&live_service), page.dispatcher(), on_now_tick.clone());
-        use_effect_with((due, covered, *on_now_tick), move |(due, covered, _)| {
-            let wait = due.filter(|_| !*covered).map(|due| {
-                let left = u32::try_from(due - chrono::Utc::now().timestamp()).unwrap_or_default();
-                if left == 0 && document_hidden() {
-                    ON_NOW_HIDDEN_SECS
+        use_effect_with((guide.is_some(), covered, *on_now_tick), move |(_, covered, _)| {
+            let guide = guide.filter(|_| !*covered);
+            let timer = guide.is_some().then(|| Timeout::new(ON_NOW_TICK_MS, move || tick.set(tick.wrapping_add(1))));
+            if let Some(guide) = guide.filter(|_| !document_hidden()) {
+                let now = chrono::Utc::now().timestamp();
+                if now < guide.until {
+                    page.dispatch(RowUpdate(HomeRowKind::OnNow, ShelfRow::on_now(guide, now)));
                 } else {
-                    left.min(ON_NOW_LONGEST_WAIT_SECS)
+                    spawn_local(async move {
+                        // Without an answer the old programmes stay until the next minute asks again.
+                        let row = fetch_on_now(&live).await.unwrap_or_else(|_| ShelfRow::on_now(guide, now));
+                        page.dispatch(RowUpdate(HomeRowKind::OnNow, row));
+                    });
                 }
-            });
-            let timer = wait
-                .filter(|secs| *secs > 0)
-                .map(|secs| Timeout::new(secs * 1000, move || tick.set(tick.wrapping_add(1))));
-            if wait == Some(0) {
-                spawn_local(async move {
-                    let row = fetch_on_now(&live)
-                        .await
-                        .unwrap_or_else(|_| ShelfRow::empty(HomeRowKind::OnNow, RowStatus::Failed));
-                    page.dispatch(RowUpdate(HomeRowKind::OnNow, row));
-                });
             }
             move || drop(timer)
         });
