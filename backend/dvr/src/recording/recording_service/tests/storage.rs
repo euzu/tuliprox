@@ -95,6 +95,7 @@ async fn edit_recording_rejects_padding_above_max_without_persisting_mutation() 
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let patch = EditRecordingPatch { pre_roll_secs: Some(901), ..EditRecordingPatch::default() };
 
@@ -155,6 +156,7 @@ async fn edit_recording_rejects_overflowing_interval_without_persisting_mutation
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let patch = EditRecordingPatch {
         program_start: Some(i64::MIN),

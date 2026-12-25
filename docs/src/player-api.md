@@ -513,7 +513,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `event_stream`              | bool                             | The personal event WebSocket `/api/v1/me/events` is allowed                                   |
 | `sync`                      | bool                             | End-to-end encrypted sync storage under `/api/v1/me/sync` is allowed                          |
 | `sync_path`                 | string, omitted when disabled    | Base path for sync (`{web_ui_path}/api/v1/me/sync`), present only when enabled                |
-| `stream_split`              | bool                             | `POST /api/v1/me/streams/{uid}/split` is allowed (mirrors `source_switch`)                    |
+| `stream_split`              | bool                             | `POST /api/v1/me/streams/{uid}/split` is allowed: `source_switch`, signed in as the user      |
 | `effective_permissions`     | string array                     | Permission names implied by `recording` (see the DVR table)                                   |
 | `max_connections`           | integer                          | Connection limit; `0` means unlimited                                                         |
 | `active_connections`        | integer                          | Counted connections right now                                                                 |
@@ -2324,7 +2324,8 @@ The stream is best-effort: it carries no replay buffer for slow clients. Treat `
 
 A shared stream costs one provider connection for several viewers. A user with `source_switch` can split an own shared
 stream off into a dedicated connection, for example when the shared provider connection is flaky or when the user is
-the last paying viewer and wants to keep watching.
+the last paying viewer and wants to keep watching. The answer holds the password of the user, so an administrator who
+opened the web player as this user gets `403` instead.
 
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/me/streams/104/split" \

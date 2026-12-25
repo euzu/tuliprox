@@ -195,6 +195,10 @@ async fn an_administrator_plays_an_entry_without_a_user_of_the_target() {
     const SESSIONS: &str = "/playlist/player/sessions";
     let env = GroupPlaybackEnv::builder(&["solis"]).hls().origin_mode("solis", FakeOriginMode::HlsAdvancing);
     let player = PlayerEnv::new(env.build().await, 1, false);
+    // These routes ask for no sign-in, which is only so without web authentication.
+    let mut config: Config = (**player.env.app_state.app_config.config.load()).clone();
+    config.web_ui.as_mut().expect("web ui").auth = None;
+    player.env.app_state.app_config.config.store(Arc::new(config));
     let target_id = player.env.target.id;
     let body = |target_id: u16, title: &str| format!(r#"{{"target_id":{target_id},{title},"client":{CLIENT}}}"#);
     let channel = format!(r#""virtual_id":{}"#, player.env.group_vid);
@@ -262,6 +266,13 @@ async fn administrators_need_the_right_to_read_playlists_and_keep_to_their_own_s
     assert_eq!(player.send("POST", &beat, String::new()).await.status(), StatusCode::NO_CONTENT, "still running");
     assert_eq!(player.send("DELETE", &address, String::new()).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(player.send("POST", &beat, String::new()).await.status(), StatusCode::NOT_FOUND);
+
+    let started = player.send("POST", "/playlist/player/sessions", body).await;
+    let bytes = axum::body::to_bytes(started.into_body(), usize::MAX).await.expect("body");
+    let session: WebPlayerSessionDto = serde_json::from_slice(&bytes).expect("session");
+    assert_eq!(player.env.get(&session.url).await.status(), StatusCode::OK);
+    player.env.app_state.auth.token_revocations.revoke_subject(&UserId::web("ann"), i64::MAX).await.expect("revoke");
+    assert_eq!(player.env.get(&session.url).await.status(), StatusCode::FORBIDDEN, "the sign-in was revoked");
 }
 
 #[tokio::test]

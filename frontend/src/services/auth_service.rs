@@ -331,6 +331,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::web("Alice")),
             permission_schema_version: 1,
+            opened_by: None,
         };
         let token = format!(
             "header.{}.signature",

@@ -11554,6 +11554,7 @@ mod tests {
             pwd_version: 0,
             subject_id: None,
             permission_schema_version: 0,
+            opened_by: None,
         }));
         assert_eq!(
             admin_issuer_name(Some(&claims)),

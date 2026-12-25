@@ -315,6 +315,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::from(user)),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         }
     }
 

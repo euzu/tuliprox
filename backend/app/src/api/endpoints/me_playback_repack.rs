@@ -316,7 +316,10 @@ mod tests {
             archive: None,
         };
         let title = PlayerTitle::Playlist(item.clone());
-        let session = PlayerSession { username: "ann".to_string(), admin: None, target_id: 1, title };
+        let claims =
+            Arc::new(tuliprox_core::model::api_user_claims(&tuliprox_core::model::ProxyUserCredentials::default()));
+        let session =
+            PlayerSession { username: "ann".to_string(), admin: None, claims: Some(claims), target_id: 1, title };
         let session_id = app_state.player_sessions.start(session, None, 1).expect("a free place");
         let source = Arc::new(FilmSource {
             app_state,

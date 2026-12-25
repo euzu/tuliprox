@@ -128,6 +128,7 @@ fn deleting_claims() -> shared::model::Claims {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 
@@ -171,6 +172,7 @@ fn editing_claims() -> shared::model::Claims {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 
@@ -233,6 +235,7 @@ fn dave_claims() -> shared::model::Claims {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:dave")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 
@@ -356,6 +359,7 @@ fn creating_claims() -> shared::model::Claims {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 

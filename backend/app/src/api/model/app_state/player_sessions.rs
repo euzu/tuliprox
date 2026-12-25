@@ -2,7 +2,7 @@
 
 use super::{PlayerSegments, TranscodeGate};
 use crate::api::endpoints::me_recording_playback::RecordedTitle;
-use shared::model::PlaylistItemType;
+use shared::model::{Claims, PlaylistItemType};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -22,6 +22,9 @@ pub struct PlayerSession {
     /// The administrator who plays an entry of the target. All of them share the internal user, which stands in no
     /// configuration. Empty without web authentication.
     pub admin: Option<String>,
+    /// The sign-in that started it. The media route has no token, so it asks whether this one still counts. Empty
+    /// without web authentication.
+    pub claims: Option<Arc<Claims>>,
     pub target_id: u16,
     pub title: PlayerTitle,
 }
@@ -184,11 +187,15 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuliprox_core::model::{api_user_claims, ProxyUserCredentials};
 
     fn session(username: &str, virtual_id: u32) -> PlayerSession {
+        let mut claims = api_user_claims(&ProxyUserCredentials::default());
+        claims.username = username.to_string();
         PlayerSession {
             username: username.to_string(),
             admin: None,
+            claims: Some(Arc::new(claims)),
             target_id: 1,
             title: PlayerTitle::Playlist(PlayerItem {
                 virtual_id,

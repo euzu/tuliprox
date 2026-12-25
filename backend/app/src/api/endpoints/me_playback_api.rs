@@ -6,10 +6,11 @@ use crate::{
         api_utils::{
             create_api_proxy_user, kick_stream, running_group_member, terminate_session_token, tv_channel_id_for,
         },
-        auth_middleware::{ApiUserContext, VerifiedClaims},
+        auth_middleware::{still_permits, ApiUserContext, VerifiedClaims},
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
+            me_events_api::sign_in_counts,
             me_playback_repack::{can_repack, open_repacked, RepackRequest},
             me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
@@ -36,10 +37,11 @@ use log::debug;
 use shared::{
     defaults::HLS_EXT,
     model::{
-        archive_info, Claims, PlaylistItem, PlaylistItemType, PlaylistPlayerStartDto, ProxyType, StreamEndedReason,
-        StreamProperties, TargetType, UserFailoverMemberDto, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto,
-        WebPlayerErrorDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto,
-        WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster, XtreamPlaylistItem,
+        archive_info, permission::Permission, Claims, PlaylistItem, PlaylistItemType, PlaylistPlayerStartDto,
+        ProxyType, StreamEndedReason, StreamProperties, TargetType, UserFailoverMemberDto, VirtualId,
+        WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto, WebPlayerPartDto,
+        WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
+        XtreamPlaylistItem,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
@@ -550,8 +552,16 @@ async fn real_start(app_state: &Arc<AppState>, session_id: &str, asked: u32) -> 
 }
 
 /// The name in the token, empty without web authentication.
-fn admin_name(admin: Option<Extension<VerifiedClaims>>) -> String {
-    admin.map(|Extension(VerifiedClaims(claims))| claims.username).unwrap_or_default()
+fn admin_name(admin: Option<&Extension<VerifiedClaims>>) -> String {
+    admin.map(|Extension(VerifiedClaims(claims))| claims.username.clone()).unwrap_or_default()
+}
+
+/// Whether an administrator could open the lists an entry is played from right now.
+async fn may_read_playlists(app_state: &Arc<AppState>, claims: Option<&Claims>) -> bool {
+    match claims {
+        Some(claims) => still_permits(app_state, claims, Permission::PlaylistRead).await,
+        None => app_state.app_config.config.load().web_ui.as_ref().is_none_or(|web_ui| web_ui.auth.is_none()),
+    }
 }
 
 /// Plays an entry of a target for an administrator, who needs no user of that target.
@@ -568,8 +578,8 @@ pub(super) async fn start_playlist_session(
     let viewer = Viewer {
         user: &create_api_proxy_user(&app_state),
         target: &target,
-        claims: None,
-        admin: Some(admin_name(admin)),
+        admin: Some(admin_name(admin.as_ref())),
+        claims: admin.map(|Extension(VerifiedClaims(claims))| claims),
     };
     start_for(&app_state, viewer, fingerprint, headers, request.start).await
 }
@@ -578,7 +588,7 @@ pub(super) async fn start_playlist_session(
 struct Viewer<'a> {
     user: &'a ProxyUserCredentials,
     target: &'a ConfigTarget,
-    /// Decides about recordings. An administrator plays entries of the playlist only.
+    /// The sign-in, empty without web authentication.
     claims: Option<Claims>,
     /// Set when an administrator plays an entry of the target, see [`PlayerSession::admin`].
     admin: Option<String>,
@@ -599,16 +609,23 @@ async fn start_for(
         WebPlayerTitleDto::Archive(archive) => {
             plan_item(app_state, user, target, archive.virtual_id, Some(archive), &request.client, &[]).await
         }
-        WebPlayerTitleDto::RecordingId(id) => match claims {
-            Some(claims) => plan_recording(app_state, claims, id, &request.client).await,
-            None => Err(WebPlayerRefusalDto::NotFound),
+        // An administrator plays entries of the playlist only.
+        WebPlayerTitleDto::RecordingId(id) => match &claims {
+            Some(claims) if admin.is_none() => plan_recording(app_state, claims.clone(), id, &request.client).await,
+            _ => Err(WebPlayerRefusalDto::NotFound),
         },
     };
     let Planned { title, mode, file, name, is_live, made, source, sources } = match planned {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
-    let session = PlayerSession { username: user.username.clone(), admin, target_id: target.id, title };
+    let session = PlayerSession {
+        username: user.username.clone(),
+        admin,
+        claims: claims.map(Arc::new),
+        target_id: target.id,
+        title,
+    };
     let replaces = request.replaces.as_deref();
     let Ok(session_id) = app_state.player_sessions.start(session, replaces, max_streams(app_state)) else {
         return refuse(WebPlayerRefusalDto::PlacesTaken);
@@ -739,7 +756,7 @@ pub(super) async fn keep_playlist_session(
     admin: Option<Extension<VerifiedClaims>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    keep_for(&app_state, &create_api_proxy_user(&app_state).username, Some(&admin_name(admin)), &id).await
+    keep_for(&app_state, &create_api_proxy_user(&app_state).username, Some(&admin_name(admin.as_ref())), &id).await
 }
 
 async fn keep_for(app_state: &Arc<AppState>, username: &str, admin: Option<&str>, id: &str) -> StatusCode {
@@ -750,7 +767,7 @@ async fn keep_for(app_state: &Arc<AppState>, username: &str, admin: Option<&str>
         return StatusCode::NOT_FOUND;
     };
     // The rights of the user or the playlist may have changed since the start.
-    let allowed = match (&session.title, session_owner(app_state, &session)) {
+    let allowed = match (&session.title, session_owner(app_state, &session).await) {
         (PlayerTitle::Playlist(item), Some((user, target))) => {
             visible_title(app_state, &user, &target, item.virtual_id).await.is_some()
         }
@@ -779,7 +796,7 @@ pub(super) async fn stop_playlist_session(
     admin: Option<Extension<VerifiedClaims>>,
     Path(id): Path<String>,
 ) -> StatusCode {
-    stop_for(&app_state, &create_api_proxy_user(&app_state).username, Some(&admin_name(admin)), &id).await
+    stop_for(&app_state, &create_api_proxy_user(&app_state).username, Some(&admin_name(admin.as_ref())), &id).await
 }
 
 async fn stop_for(app_state: &Arc<AppState>, username: &str, admin: Option<&str>, id: &str) -> StatusCode {
@@ -789,14 +806,20 @@ async fn stop_for(app_state: &Arc<AppState>, username: &str, admin: Option<&str>
     StatusCode::NO_CONTENT
 }
 
-/// The user and target of a session as they are configured now.
-fn session_owner(
+/// The user and target of a session as they are configured now. `None` when the sign-in behind it no longer counts.
+async fn session_owner(
     app_state: &Arc<AppState>,
     session: &PlayerSession,
 ) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {
     if session.admin.is_some() {
+        if !may_read_playlists(app_state, session.claims.as_deref()).await {
+            return None;
+        }
         let target = app_state.app_config.get_target_by_id(session.target_id)?;
         return Some((Arc::new(create_api_proxy_user(app_state)), without_redirect(target)));
+    }
+    if !sign_in_counts(app_state, session.claims.as_deref()?).await {
+        return None;
     }
     let (user, target) = app_state.app_config.get_target_for_username(&session.username)?;
     if target.id != session.target_id
@@ -840,7 +863,7 @@ pub(super) async fn open_title(
     headers: &HeaderMap,
     is_head: bool,
 ) -> Result<Response, StatusCode> {
-    let (user, target) = session_owner(app_state, session).ok_or(StatusCode::FORBIDDEN)?;
+    let (user, target) = session_owner(app_state, session).await.ok_or(StatusCode::FORBIDDEN)?;
     let user = app_state.check_network_access(&user, &fingerprint).map_err(|_| StatusCode::FORBIDDEN)?;
     let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(session_id)));
     let stream_id = format!("{}.{}", item.virtual_id, item.extension);
@@ -925,6 +948,7 @@ async fn play(
         }
         (title, segments) => {
             let allowed = session_owner(&app_state, &session)
+                .await
                 .is_some_and(|(user, _)| app_state.check_network_access(&user, &fingerprint).is_ok());
             if !allowed {
                 return StatusCode::FORBIDDEN.into_response();
@@ -1151,6 +1175,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::from("ann")),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         };
 
         let titled = plan_recording(&state, claims.clone(), "news.mp4", &client()).await.expect("planned");

@@ -34,6 +34,7 @@ async fn edit_recording_clears_epg_when_channel_changes_without_programme() {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let patch = EditRecordingPatch { channel_id: Some("b".into()), ..EditRecordingPatch::default() };
 

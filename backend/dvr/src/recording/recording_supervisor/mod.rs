@@ -99,6 +99,7 @@ pub fn system_claims() -> Claims {
         pwd_version: 0,
         subject_id: Some(shared::model::UserId::builtin_admin()),
         permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 
