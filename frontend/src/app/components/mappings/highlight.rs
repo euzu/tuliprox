@@ -192,7 +192,7 @@ fn scan(line: &str, mode: Mode) -> Vec<(TokenKind, Range<usize>)> {
                 at = end;
                 continue;
             }
-            b'\'' if opens => {
+            b'\'' if mode == Mode::Lines && opens => {
                 let end = quoted_end(bytes, at, mode);
                 out.push_text(bytes, at..end);
                 at = end;
@@ -221,7 +221,7 @@ fn scan(line: &str, mode: Mode) -> Vec<(TokenKind, Range<usize>)> {
                     TokenKind::Reserved
                 } else if in_filter && FILTER_OPERATORS.iter().any(|name| word.eq_ignore_ascii_case(name)) {
                     TokenKind::Operator
-                } else if VALUES.contains(&word)
+                } else if (!in_filter && VALUES.contains(&word))
                     || (in_filter && FILTER_VALUES.iter().any(|name| word.eq_ignore_ascii_case(name)))
                 {
                     TokenKind::Value
@@ -459,6 +459,19 @@ mod tests {
 
     #[test]
     fn filter_spans_cover_every_line_without_a_gap() {
+        assert!(filter_tokens("").is_empty());
+        assert_eq!(
+            marked_filter("Name = 'foo' OR Group = null"),
+            vec![
+                (TokenKind::Field, "Name"),
+                (TokenKind::Operator, "="),
+                (TokenKind::Reserved, "OR"),
+                (TokenKind::Field, "Group"),
+                (TokenKind::Operator, "=")
+            ]
+        );
+        let long_filter = "Group ~ \"Sports\" AND Chno >= 5 OR ".repeat(600);
+        assert!(long_filter.len() >= 20_000);
         let long = "\u{e4}\"x\" ".repeat(MAX_COLUMN);
         for line in [
             "",
@@ -478,16 +491,21 @@ mod tests {
             "Group ~ \"!DE!\" AND (",
             "it's \u{4e2d}\u{6587}(",
             &long,
+            &long_filter,
         ] {
+            let spans = filter_tokens(line);
+            let mut joined = String::with_capacity(line.len());
             let mut at = 0;
-            for (kind, span) in filter_tokens(line) {
+            for (kind, span) in spans {
                 assert_ne!(kind, TokenKind::Key, "{line:.40}");
                 assert_ne!(kind, TokenKind::Comment, "{line:.40}");
                 assert_eq!(span.start, at, "{line:.40}");
                 assert!(line.is_char_boundary(span.end), "{line:.40}");
+                joined.push_str(&line[span.clone()]);
                 at = span.end;
             }
             assert_eq!(at, line.len(), "{line:.40}");
+            assert_eq!(joined, line, "{line:.40}");
         }
     }
 }
