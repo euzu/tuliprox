@@ -8,7 +8,9 @@ via Invidious REST endpoints with sticky instance failover, accurate live status
 
 * **`network`**: Fetches YouTube Atom/RSS feeds and queries Invidious REST endpoints.
 * **`storage`**: Caches resolved stream URLs in the plugin's KV store using video-scoped keys
-  (`yt:str:<video_id>`) with active instance verification and configurable TTL.
+  (`yt:str:<video_id>`; a resolution that uses a cookies file carries a hash of its path before the video id
+  instead, so inputs with different cookies files do not share an entry) with active instance verification and
+  configurable TTL.
 * **`process`**: Runs a local `yt-dlp` executable to resolve stream URLs when `resolver` is set to `yt-dlp`.
 
 ## Input Configuration
@@ -217,8 +219,8 @@ exported from a browser session of your own:
 
 4. Set `ytdlp_cookies_file` on the input to the path inside the container, for example
    `ytdlp_cookies_file: /app/config/cookies.txt` in its `plugin_config`.
-5. Press **Check** in the input form: it reports whether a cookies file is set, without naming its path. Then update
-   the input.
+5. Press **Check** in the input form: it reports whether a cookies file is set on the input or in the plugin
+   setting, without naming its path. Then update the input.
 
 Warnings:
 
@@ -232,8 +234,9 @@ Warnings:
 
 Still not working:
 
-* The error says that yt-dlp failed with the cookies file: the file is missing, not readable for the container user or not
-  in the Netscape format. The message leaves out what yt-dlp printed, because that can contain cookie values.
+* The error says that yt-dlp failed with the cookies file: check whether the file is missing, is not readable for the
+  container user or is not in the Netscape format. The message leaves out what yt-dlp printed, because that can
+  contain cookie values.
 * Update `yt-dlp` (see above) and restart the container.
 * Install [Deno](https://deno.land/) and make it available on `PATH`; `yt-dlp` may need a JavaScript runtime.
 * Update the input less often, and fetch fewer targets at once.

@@ -802,8 +802,9 @@ pub async fn m3u_update_item_properties(
     let m3u_path = m3u_get_file_path_for_db(&target_path);
     let file_lock = app_config.file_locks.write_lock(&m3u_path).await;
     let database = m3u_path.clone();
-    let updated = task::spawn_blocking(move || -> Result<Option<M3uPlaylistItem>, Error> {
-        let _guard = file_lock;
+    // The lock goes with the writer, which runs on when this request is given up, and comes back for the cache update:
+    // a publication cannot land in between.
+    let written = task::spawn_blocking(move || -> Result<Option<_>, Error> {
         let mut tree = BPlusTreeUpdate::<u32, M3uPlaylistItem>::try_new_with_backoff(&database)?;
         let Some(mut item) = tree.query(&virtual_id).map_err(Error::other)? else { return Ok(None) };
         item.additional_properties = Some(properties);
@@ -814,12 +815,12 @@ pub async fn m3u_update_item_properties(
         if let Some(snapshot) = snapshot {
             snapshot.write_merged(&index_path, &[])?;
         }
-        Ok(Some(item))
+        Ok(Some((item, file_lock)))
     })
     .await
     .map_err(|err| TuliproxError::RepositoryM3u(format!("Failed to join M3U database writer: {err}")))?
     .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &m3u_path, err))?;
-    if let Some(item) = updated.filter(|_| target.use_memory_cache) {
+    if let Some((item, _file_lock)) = written.filter(|_| target.use_memory_cache) {
         playlists.update_m3u_item(target, item).await;
     }
     Ok(())
@@ -1312,5 +1313,103 @@ mod tests {
         })
         .collect();
         assert_eq!(by_ordinal, vec![(20, "last-20".to_string()), (10, "only-10".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn update_item_properties_holds_file_lock_until_cache_update() {
+        use crate::{
+            playlist_mem_cache::{PlaylistStorageState, TargetPlaylistStorage},
+            test_config::target_with_output,
+        };
+        use tuliprox_core::model::{M3uTargetOutput, TargetOutput};
+
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let app_config = app_config_in(temp.path());
+        let mut target = target_with_output("main", TargetOutput::M3u(M3uTargetOutput::default()));
+        target.use_memory_cache = true;
+        let target_path = crate::get_target_storage_path(&app_config.config.load(), "main").expect("target path");
+        let db_path = super::m3u_get_file_path_for_db(&target_path);
+        let mut item = shared::model::M3uPlaylistItem::from(&PlaylistItem {
+            header: PlaylistItemHeader {
+                id: "provider-7".intern(),
+                name: "Channel".intern(),
+                group: "Live".intern(),
+                item_type: PlaylistItemType::Live,
+                xtream_cluster: XtreamCluster::Live,
+                additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                    video: Some("old-video".intern()),
+                    ..LiveStreamProperties::default()
+                }))),
+                ..PlaylistItemHeader::default()
+            },
+        });
+        item.virtual_id = shared::model::VirtualId::new(7);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).expect("storage dir should be created");
+        }
+        let (committed, stored) = super::store_m3u_tree(&db_path, vec![item.clone()]);
+        assert!(committed, "the tree rename landed");
+        stored.expect("store should succeed");
+
+        let playlists = Arc::new(PlaylistStorageState::new());
+        let mut cache_tree = crate::BPlusTree::new();
+        cache_tree.insert(7, item);
+        playlists.data.write().await.insert(
+            "main".to_string(),
+            TargetPlaylistStorage { xtream: None, m3u: Some(cache_tree), id_mapping: None },
+        );
+        let cache_guard = playlists.data.write().await;
+
+        let properties = StreamProperties::Live(Box::new(LiveStreamProperties {
+            video: Some("new-video".intern()),
+            ..LiveStreamProperties::default()
+        }));
+        let task = {
+            let app_config = Arc::clone(&app_config);
+            let playlists = Arc::clone(&playlists);
+            tokio::spawn(async move {
+                super::m3u_update_item_properties(&app_config, &playlists, &target, 7, properties).await
+            })
+        };
+
+        // Wait until the disk write landed; the cache update still waits on the guard above.
+        let mut landed = false;
+        for _ in 0..500 {
+            let on_disk = BPlusTreeQuery::<u32, shared::model::M3uPlaylistItem>::try_new(&db_path)
+                .ok()
+                .and_then(|mut query| query.query(&7).ok().flatten())
+                .and_then(|disk_item| disk_item.additional_properties)
+                .is_some_and(
+                    |props| matches!(props, StreamProperties::Live(live) if live.video.as_deref() == Some("new-video")),
+                );
+            if on_disk {
+                landed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(landed, "disk write must land while the cache update waits");
+
+        let mut held = true;
+        for _ in 0..200 {
+            if task.is_finished() || app_config.file_locks.try_write_lock(&db_path).await.is_ok() {
+                held = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(held, "file lock must stay held while the cache update waits");
+        assert!(!task.is_finished(), "cache update must wait for the cache lock");
+
+        drop(cache_guard);
+        task.await.expect("update task should finish").expect("update should succeed");
+
+        let data = playlists.data.read().await;
+        let cached = data["main"].m3u.as_ref().expect("cached m3u tree").query(&7).expect("cached item");
+        let Some(StreamProperties::Live(cached_props)) = cached.additional_properties.as_ref() else {
+            panic!("expected live properties in cache");
+        };
+        assert_eq!(cached_props.video.as_deref(), Some("new-video"));
+        assert!(app_config.file_locks.try_write_lock(&db_path).await.is_ok(), "file lock is free after the update");
     }
 }

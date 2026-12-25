@@ -79,7 +79,7 @@ pub fn resolve_stream(
     }
 
     // 1. Check cache first
-    if let Some(cached) = cache::get_stream(video_id, instances) {
+    if let Some(cached) = cache::get_stream(video_id, instances, "") {
         debug!("cache hit for video {video_id} (instance: {})", cached.instance);
         return Ok(ResolvedStream { url: cached.url, is_live: cached.is_live });
     }
@@ -116,7 +116,7 @@ pub fn resolve_stream(
                     is_live: resolved.is_live,
                     instance: clean_instance.to_string(),
                 };
-                if let Err(err) = cache::set_stream(video_id, &to_cache, ttl_minutes) {
+                if let Err(err) = cache::set_stream(video_id, &to_cache, ttl_minutes, "") {
                     warn!("failed to cache stream URL for {video_id}: {err}");
                 }
                 return Ok(resolved);

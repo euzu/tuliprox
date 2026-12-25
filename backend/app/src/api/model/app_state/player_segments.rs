@@ -286,13 +286,9 @@ fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGME
 
 fn has(list: &[String], name: &str) -> bool { list.iter().any(|entry| entry.eq_ignore_ascii_case(name)) }
 
-/// Browsers take the first MPEG audio track they find and fail on layer 2, so that one decides alone.
+/// Browsers take the first audio track they find, so that one decides alone.
 pub fn sound_fits(audio: &[&str], client: &WebPlayerClientDto) -> bool {
-    match audio.first() {
-        None => true,
-        Some(&"mp2") => false,
-        Some(_) => audio.iter().any(|name| has(&client.audio, name)),
-    }
+    audio.first().is_none_or(|name| has(&client.audio, name))
 }
 
 async fn read<S>(source: S, client: WebPlayerClientDto, output: Output)
@@ -308,8 +304,11 @@ where
     };
     let mut cutter = segmenter();
     let mut checked = false;
-    while let Some(Ok(bytes)) = body.next().await {
-        let segments = cutter.push(&bytes);
+    loop {
+        let (segments, done) = match body.next().await {
+            Some(Ok(bytes)) => (cutter.push(&bytes), false),
+            _ => (cutter.finish().into_iter().collect(), true),
+        };
         if let Some(first) = segments.first().filter(|_| !checked) {
             checked = true;
             let codecs = ts_codecs(&first.data).unwrap_or_default();
@@ -328,8 +327,10 @@ where
             }
         }
         output.push(segments).await;
+        if done {
+            return;
+        }
     }
-    output.push(cutter.finish()).await;
 }
 
 /// What the converter makes of the sound.
@@ -537,13 +538,15 @@ mod tests {
         let codecs =
             |video: &'static str, audio: &[&'static str]| TsCodecs { video: vec![video], audio: audio.to_vec() };
         assert!(matches!(plan(&codecs("h264", &["aac"]), &client(), &sound(0)).await, Ok(None)));
-        assert!(matches!(plan(&codecs("h264", &["ac3", "aac"]), &client(), &sound(0)).await, Ok(None)));
+        assert!(matches!(plan(&codecs("h264", &["aac", "ac3"]), &client(), &sound(0)).await, Ok(None)));
         assert!(matches!(plan(&codecs("h264", &[]), &client(), &sound(0)).await, Ok(None)));
+        let with_eac3 = WebPlayerClientDto { audio: vec!["aac".into(), "eac3".into()], ..client() };
+        assert!(matches!(plan(&codecs("h264", &["eac3", "aac"]), &with_eac3, &sound(0)).await, Ok(None)));
         assert!(matches!(
             plan(&codecs("hevc", &["aac"]), &client(), &sound(1)).await,
             Err(WebPlayerRefusalDto::UnsupportedVideo)
         ));
-        for audio in [&["ac3"][..], &["mp2", "aac"][..]] {
+        for audio in [&["ac3"][..], &["ac3", "aac"][..], &["eac3", "aac"][..], &["mp2", "aac"][..]] {
             let audio = codecs("h264", audio);
             assert!(matches!(plan(&audio, &client(), &sound(0)).await, Err(WebPlayerRefusalDto::UnsupportedAudio)));
             let one = sound(1);
@@ -554,6 +557,46 @@ mod tests {
         let deaf = WebPlayerClientDto { audio: Vec::new(), ..client() };
         let refused = plan(&codecs("h264", &["ac3"]), &deaf, &sound(1)).await;
         assert!(matches!(refused, Err(WebPlayerRefusalDto::UnsupportedAudio)), "it cannot play the converted sound");
+    }
+
+    fn short_ts(video_type: u8, audio_type: u8) -> Vec<u8> {
+        let mut ts = Vec::new();
+        let table = |pid: u16, body: &[u8]| {
+            let [high, low] = pid.to_be_bytes();
+            let mut pkt = vec![0x47, 0x40 | (high & 0x1F), low, 0x10, 0x00];
+            pkt.extend_from_slice(body);
+            pkt.extend([0; 4]);
+            pkt.resize(188, 0xFF);
+            pkt
+        };
+        ts.extend(table(0, &[0x00, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0]));
+        ts.extend(table(
+            0x1000,
+            &[
+                0x02, 0xB0, 23, 0, 1, 0xC1, 0, 0, 0xE1, 0x00, 0xF0, 0x00, video_type, 0xE1, 0x00, 0xF0, 0x00,
+                audio_type, 0xE1, 0x01, 0xF0, 0x00,
+            ],
+        ));
+        let mut key = vec![0x47, 0x41, 0x00, 0x30, 1, 0x40, 0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0];
+        key.resize(188, 0xFF);
+        ts.extend(key);
+        ts
+    }
+
+    #[tokio::test]
+    async fn a_very_short_source_still_checks_codecs_on_finish() {
+        let hevc = Body::from(short_ts(0x24, 0x0F));
+        let segments = start(async { Ok((hevc, sound(0))) });
+        assert_eq!(segments.ready().await, Err(WebPlayerRefusalDto::UnsupportedVideo));
+
+        let ac3 = Body::from(short_ts(0x1B, 0x81));
+        let segments = start(async { Ok((ac3, sound(0))) });
+        assert_eq!(segments.ready().await, Err(WebPlayerRefusalDto::UnsupportedAudio));
+
+        let ok = Body::from(short_ts(0x1B, 0x0F));
+        let segments = start(async { Ok((ok, sound(0))) });
+        assert_eq!(segments.ready().await, Ok(()));
+        assert!(segments.segment("seg-0.ts").is_some());
     }
 
     #[tokio::test]
