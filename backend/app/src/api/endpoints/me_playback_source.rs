@@ -1,6 +1,9 @@
 //! What the server asks a source for on behalf of a player.
 
-use crate::{api::model::ConnectionManager, auth::Fingerprint};
+use crate::{
+    api::model::{ConnectionManager, PlayerSessions},
+    auth::Fingerprint,
+};
 use axum::{
     body::Body,
     http::{header, HeaderMap},
@@ -8,7 +11,7 @@ use axum::{
 use futures::StreamExt;
 use shared::model::DisconnectReason;
 use std::{
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -47,12 +50,13 @@ pub(super) struct OwnConnection {
 }
 
 impl OwnConnection {
-    pub async fn open(manager: &Arc<ConnectionManager>) -> Self {
+    pub async fn open(manager: &Arc<ConnectionManager>, sessions: &Arc<PlayerSessions>, session_id: &str) -> Self {
         let addr = own_address();
         let (open, closed) = (CancellationToken::new(), CancellationToken::new());
         let mut close_rx = manager.register_close_socket(addr);
         let connection = Self { addr, closed: closed.clone(), _open: open.clone().drop_guard() };
-        let task_manager = Arc::clone(manager);
+        sessions.connection_opened(addr, session_id);
+        let (task_manager, sessions) = (Arc::clone(manager), Arc::clone(sessions));
         tokio::spawn(async move {
             let manager = task_manager;
             tokio::select! {
@@ -68,26 +72,24 @@ impl OwnConnection {
                     }
                 }
             }
+            // The provider counts the connection a little longer than the viewer.
+            manager.wait_for_provider_release(&addr, CLOSE_PATIENCE).await;
             manager.unregister_close_socket(&addr);
+            sessions.connection_closed(&addr);
         });
         manager.add_connection(&addr).await;
         connection
     }
 
-    /// Waits until the connection behind `addr` gave its place back, so that the next stream can have it.
-    pub async fn wait_until_closed(manager: &ConnectionManager, addr: &SocketAddr) {
+    /// Waits until every connection of the session gave its place back, so that the next stream can have it.
+    pub async fn wait_until_closed(sessions: &PlayerSessions, session_id: &str) {
         let closed = async {
-            while manager.has_close_socket(addr) {
+            while sessions.is_connected(session_id) {
                 sleep(Duration::from_millis(5)).await;
             }
         };
-        // Its own patience ends first.
-        let _ = timeout(CLOSE_PATIENCE * 2, closed).await;
-    }
-
-    /// Whether `addr` belongs to a connection of this kind.
-    pub fn owns(addr: &SocketAddr) -> bool {
-        matches!(addr.ip(), IpAddr::V6(ip) if ip.segments()[..4] == [0x0100, 0, 0, 0])
+        // Both waits of the connection end first.
+        let _ = timeout(CLOSE_PATIENCE * 3, closed).await;
     }
 
     /// The viewer, but on this connection.
@@ -135,13 +137,22 @@ mod tests {
         );
     }
 
+    fn stage() -> (Arc<ConnectionManager>, Arc<PlayerSessions>) {
+        let app = create_test_app_state(Config::default());
+        (Arc::clone(&app.connection_manager), Arc::clone(&app.player_sessions))
+    }
+
+    async fn open(manager: &Arc<ConnectionManager>, sessions: &Arc<PlayerSessions>) -> OwnConnection {
+        OwnConnection::open(manager, sessions, "session").await
+    }
+
     fn endless() -> Body { Body::from_stream(stream::repeat_with(|| Ok::<_, io::Error>("data"))) }
 
     #[tokio::test]
     async fn the_page_hanging_up_does_not_end_the_stream() {
-        let manager = Arc::clone(&create_test_app_state(Config::default()).connection_manager);
+        let (manager, sessions) = stage();
         let page = Fingerprint::new("key".to_string(), "10.0.0.7".to_string(), "10.0.0.7:4711".parse().unwrap());
-        let (first, second) = (OwnConnection::open(&manager).await, OwnConnection::open(&manager).await);
+        let (first, second) = (open(&manager, &sessions).await, open(&manager, &sessions).await);
         let viewer = first.identify(page.clone());
         assert_ne!(viewer.addr, page.addr);
         assert_ne!(viewer.addr, second.identify(page.clone()).addr);
@@ -155,8 +166,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_administrator_can_end_the_stream() {
-        let manager = Arc::clone(&create_test_app_state(Config::default()).connection_manager);
-        let connection = OwnConnection::open(&manager).await;
+        let (manager, sessions) = stage();
+        let connection = open(&manager, &sessions).await;
         let addr = connection.addr;
         let mut body = connection.carry(endless()).into_data_stream();
         assert!(body.next().await.is_some());
@@ -171,23 +182,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_place_is_free_only_after_the_stream_was_closed() {
-        let manager = Arc::clone(&create_test_app_state(Config::default()).connection_manager);
-        let connection = OwnConnection::open(&manager).await;
+        let (manager, sessions) = stage();
+        let connection = open(&manager, &sessions).await;
         let addr = connection.addr;
-        assert!(OwnConnection::owns(&addr) && !OwnConnection::owns(&"10.0.0.7:4711".parse().unwrap()));
         let body = connection.carry(endless());
         assert!(manager.close_connection_with_reason(&addr, DisconnectReason::ClientKicked));
-        let mut closed = Box::pin(OwnConnection::wait_until_closed(&manager, &addr));
+        let mut closed = Box::pin(OwnConnection::wait_until_closed(&sessions, "session"));
         assert!(timeout(Duration::from_millis(50), &mut closed).await.is_err());
         drop(body);
         assert!(timeout(Duration::from_secs(1), closed).await.is_ok());
-        assert!(!manager.has_close_socket(&addr));
+        assert!(!sessions.is_connected("session"));
     }
 
     #[tokio::test]
     async fn the_connection_ends_with_its_body() {
-        let manager = Arc::clone(&create_test_app_state(Config::default()).connection_manager);
-        let connection = OwnConnection::open(&manager).await;
+        let (manager, sessions) = stage();
+        let connection = open(&manager, &sessions).await;
         let addr = connection.addr;
         drop(connection.carry(endless()));
         let closed = async {
