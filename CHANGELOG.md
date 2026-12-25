@@ -4,8 +4,8 @@
 
 - **Play an entry right from the lists.** Administrators with the playlist read permission get a Play button on the
   cards of the streams view and a Play entry in the menu of the playlist explorer. It opens the channel, movie or
-  episode in a dialog in the Web UI. Nothing is loaded from the provider before the button is pressed, and playing
-  can use a provider connection. Live entries play as HLS; movies and episodes play as the browser opens them.
+  episode in a dialog with the player of the Web UI. Nothing is loaded from the provider before the button is pressed,
+  playing can use a provider connection.
 - **Live TV with an "All" view and channel search.** The web player lists every visible channel under "All" in
   playlist order, above the groups with the total count. A search field beside the group heading filters the
   channel list and the programme guide by channel name, inside the open group or over all channels. The guide has

@@ -176,31 +176,18 @@ pub fn can_show_record_action(can_write_recordings: bool, selected_channel: Opti
 }
 
 /// The entry to preview for a selection, or `None` when it cannot be played
-/// in the browser. Playing needs a target: the webplayer address names one.
+/// in the browser. Playing needs a target, the channels of an input have none.
 #[must_use]
-pub fn play_target_for_selection(
-    selected_channel: &ChannelSelection,
-    target_id: u16,
-    revision: Option<String>,
-) -> Option<PlayTarget> {
+pub fn play_target_for_selection(selected_channel: &ChannelSelection, target_id: u16) -> Option<PlayTarget> {
     let title = if selected_channel.title.trim().is_empty() {
         &selected_channel.plugin_context.name
     } else {
         &selected_channel.title
     };
-    PlayTarget::new(
-        title,
-        target_id,
-        selected_channel.virtual_id.get(),
-        selected_channel.cluster,
-        selected_channel.item_type,
-        &selected_channel.url,
-        revision,
-    )
+    PlayTarget::new(title, target_id, selected_channel.virtual_id.get(), selected_channel.item_type)
 }
 
-/// Whether the menu offers playing: the account may ask for a webplayer
-/// address (the playlist read permission), a target is browsed, and the
+/// Whether the menu offers playing: the account has the playlist read permission, a target is browsed, and the
 /// selected entry can be played at all.
 #[must_use]
 pub fn can_show_play_action(
@@ -210,7 +197,7 @@ pub fn can_show_play_action(
 ) -> bool {
     can_read_playlist
         && target_id.is_some_and(|id| {
-            selected_channel.is_some_and(|selection| play_target_for_selection(selection, id, None).is_some())
+            selected_channel.is_some_and(|selection| play_target_for_selection(selection, id).is_some())
         })
 }
 
@@ -1387,9 +1374,7 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                         if can_read_playlist {
                             if let Some(PlaylistRequest::Target(target_id)) = playlist_ctx.playlist_request.as_ref() {
                                 if let Some(dto) = &*selected_channel {
-                                    if let Some(target) =
-                                        play_target_for_selection(dto, *target_id, popup_scope.clone())
-                                    {
+                                    if let Some(target) = play_target_for_selection(dto, *target_id) {
                                         play_target.set(Some(target));
                                     }
                                 }

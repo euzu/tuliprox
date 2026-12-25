@@ -11,7 +11,11 @@ use super::{
 };
 use crate::api::{
     auth_middleware::permission_layer,
-    endpoints::{epg_grid_api, xmltv_api::stream_epg_api},
+    endpoints::{
+        epg_grid_api,
+        me_playback_api::{keep_playlist_session, start_playlist_session, stop_playlist_session},
+        xmltv_api::stream_epg_api,
+    },
     model::AppState,
 };
 use axum::Router;
@@ -21,6 +25,9 @@ use std::sync::Arc;
 pub fn v1_api_playlist_register_protected(router: Router<Arc<AppState>>) -> axum::Router<Arc<AppState>> {
     router
         .route("/playlist/resolve_url", axum::routing::post(playlist_resolve_url))
+        .route("/playlist/player/sessions", axum::routing::post(start_playlist_session))
+        .route("/playlist/player/sessions/{id}", axum::routing::delete(stop_playlist_session))
+        .route("/playlist/player/sessions/{id}/heartbeat", axum::routing::post(keep_playlist_session))
         .route("/playlist/update", axum::routing::post(playlist_update))
         .route("/imdb/update", axum::routing::get(imdb_update))
         .route("/playlist/update/status", axum::routing::get(playlist_update_status_response))
@@ -92,6 +99,9 @@ pub fn v1_api_playlist_register_with_permissions(
         .route("/vod", axum::routing::post(playlist_content_vod))
         .route("/series", axum::routing::post(playlist_content_series))
         .route("/resolve_url", axum::routing::post(playlist_resolve_url))
+        .route("/player/sessions", axum::routing::post(start_playlist_session))
+        .route("/player/sessions/{id}", axum::routing::delete(stop_playlist_session))
+        .route("/player/sessions/{id}/heartbeat", axum::routing::post(keep_playlist_session))
         .route("/series_info/{virtual_id}/{provider_id}", axum::routing::post(playlist_series_info))
         .route("/series/episode/{virtual_id}", axum::routing::post(playlist_episode_item))
         .route("/filter/preview", axum::routing::post(playlist_filter_preview))

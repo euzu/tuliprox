@@ -316,7 +316,7 @@ mod tests {
             archive: None,
         };
         let title = PlayerTitle::Playlist(item.clone());
-        let session = PlayerSession { username: "ann".to_string(), target_id: 1, title };
+        let session = PlayerSession { username: "ann".to_string(), is_internal: false, target_id: 1, title };
         let session_id = app_state.player_sessions.start(session, None, 1).expect("a free place");
         let source = Arc::new(FilmSource {
             app_state,

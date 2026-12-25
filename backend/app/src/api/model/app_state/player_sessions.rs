@@ -19,6 +19,8 @@ pub const PLAYER_SESSION_TTL: Duration = Duration::from_secs(150);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSession {
     pub username: String,
+    /// An administrator plays an entry of the target as the internal user, which stands in no configuration.
+    pub is_internal: bool,
     pub target_id: u16,
     pub title: PlayerTitle,
 }
@@ -176,6 +178,7 @@ mod tests {
     fn session(username: &str, virtual_id: u32) -> PlayerSession {
         PlayerSession {
             username: username.to_string(),
+            is_internal: false,
             target_id: 1,
             title: PlayerTitle::Playlist(PlayerItem {
                 virtual_id,

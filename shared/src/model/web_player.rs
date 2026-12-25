@@ -53,6 +53,14 @@ pub struct WebPlayerStartDto {
     pub failed_sources: Vec<u32>,
 }
 
+/// `POST /api/v1/playlist/player/sessions`: an administrator plays an entry of a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistPlayerStartDto {
+    pub target_id: u16,
+    #[serde(flatten)]
+    pub start: WebPlayerStartDto,
+}
+
 /// The stream is a film from some second on. The page adds `offset_secs` to its position, and starts again with
 /// `start_secs` to reach what is not loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

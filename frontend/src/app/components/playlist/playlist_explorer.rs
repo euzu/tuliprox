@@ -147,17 +147,15 @@ mod tests {
         episode.item_type = PlaylistItemType::Series;
 
         assert!(can_show_play_action(true, Some(7), Some(&live)));
-        assert!(!can_show_play_action(false, Some(7), Some(&live)), "the resolve route needs playlist read");
+        assert!(!can_show_play_action(false, Some(7), Some(&live)), "the routes need playlist read");
         assert!(!can_show_play_action(true, None, Some(&live)), "playing needs a target");
         assert!(!can_show_play_action(true, Some(7), Some(&container)), "a series container only lists episodes");
         assert!(can_show_play_action(true, Some(7), Some(&episode)));
         assert!(!can_show_play_action(true, Some(7), None));
 
-        let target = play_target_for_selection(&episode, 7, Some("rev-1".to_string())).expect("episode target");
+        let target = play_target_for_selection(&episode, 7).expect("episode target");
         assert_eq!(target.target_id, 7);
         assert_eq!(target.virtual_id, 43);
-        assert_eq!(target.cluster, XtreamCluster::Series);
-        assert_eq!(target.revision.as_deref(), Some("rev-1"));
         assert_eq!(target.title, "Channel");
     }
 }

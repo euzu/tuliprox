@@ -1,66 +1,37 @@
-use super::{web_player::media::Attached, CustomDialog, LoadingIndicator, NoContent, TextButton};
-use crate::{hooks::use_service_context, i18n::use_translation, services::WebPlayerService};
+//! The player dialog of the streams view and the playlist explorer.
+
+use super::{
+    web_player::{
+        media::{self, Attached, TitleFailure},
+        stage::Problem,
+    },
+    CustomDialog, LoadingIndicator, NoContent, TextButton,
+};
+use crate::{
+    i18n::use_translation,
+    services::{get_token, WebPlayerService},
+};
+use gloo_timers::callback::Interval;
 use shared::model::{
-    Permission, PlaylistItemType, PlaylistUrlResolveRequest, StreamInfo, WebPlayerErrorDto, WebPlayerRefusalDto,
-    XtreamCluster,
+    Permission, PlaylistItemType, PlaylistPlayerStartDto, StreamInfo, WebPlayerModeDto, WebPlayerSessionDto,
+    WebPlayerStartDto, WebPlayerTitleDto,
 };
 use std::{cell::RefCell, rc::Rc};
 use web_sys::Element;
 use yew::{platform::spawn_local, prelude::*};
 
-/// How a preview title reaches the browser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaybackKind {
-    /// An HLS playlist, through hls.js or the browser's own HLS support.
-    Hls,
-    /// One file the browser opens itself.
-    Direct,
-}
+/// What the routes behind the dialog demand.
+pub const PLAY_PERMISSION: Permission = Permission::PlaylistRead;
 
-/// The kind for a playlist entry, or `None` when the player cannot play it at all.
-///
-/// Live transport streams are asked for as HLS: the stream layer cuts them into
-/// a playlist the browser can open. DASH has no engine here, catch-up entries
-/// are programme playbacks rather than entries, and a series container only
-/// lists its episodes.
-#[must_use]
-pub fn playback_kind(item_type: PlaylistItemType, source_url: &str) -> Option<PlaybackKind> {
-    match item_type {
-        PlaylistItemType::Live | PlaylistItemType::LiveUnknown | PlaylistItemType::LiveHls => Some(PlaybackKind::Hls),
-        PlaylistItemType::Video
-        | PlaylistItemType::LocalVideo
-        | PlaylistItemType::LocalAudio
-        | PlaylistItemType::Series
-        | PlaylistItemType::LocalSeries => {
-            Some(if url_is_hls(source_url) { PlaybackKind::Hls } else { PlaybackKind::Direct })
-        }
+/// Whether an entry is something to play. The server decides how, and whether this browser can.
+const fn is_playable(item_type: PlaylistItemType) -> bool {
+    !matches!(
+        item_type,
         PlaylistItemType::LiveDash
-        | PlaylistItemType::Catchup
-        | PlaylistItemType::SeriesInfo
-        | PlaylistItemType::LocalSeriesInfo => None,
-    }
-}
-
-fn url_is_hls(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    path.len().checked_sub(5).and_then(|at| path.get(at..)).is_some_and(|end| end.eq_ignore_ascii_case(".m3u8"))
-}
-
-/// The address to play, from the one the resolve call returned.
-///
-/// A live entry is asked for with an `.m3u8` suffix, which the stream route
-/// reads as an HLS request even when the provider delivers a transport
-/// stream. A URL that already ends in `.m3u8` and every direct file stay
-/// unchanged. A query or fragment stays behind the suffix.
-#[must_use]
-pub fn preview_url(resolved: &str, item_type: PlaylistItemType, kind: PlaybackKind) -> String {
-    if kind != PlaybackKind::Hls || !item_type.is_live() || url_is_hls(resolved) {
-        return resolved.to_string();
-    }
-    match resolved.find(['?', '#']) {
-        Some(at) => format!("{}.m3u8{}", &resolved[..at], &resolved[at..]),
-        None => format!("{resolved}.m3u8"),
-    }
+            | PlaylistItemType::Catchup
+            | PlaylistItemType::SeriesInfo
+            | PlaylistItemType::LocalSeriesInfo
+    )
 }
 
 /// One entry an administrator can play from the streams page or the explorer.
@@ -69,132 +40,151 @@ pub struct PlayTarget {
     pub title: String,
     pub target_id: u16,
     pub virtual_id: u32,
-    pub cluster: XtreamCluster,
-    pub item_type: PlaylistItemType,
-    /// Provider address of the entry, only to tell an HLS source from a file.
-    pub url: String,
-    /// Explorer catalog revision the entry was picked from.
-    pub revision: Option<String>,
-}
-
-fn non_blank(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
 }
 
 impl PlayTarget {
     /// The target for an entry, or `None` when it cannot be played.
     #[must_use]
-    pub fn new(
-        title: &str,
-        target_id: u16,
-        virtual_id: u32,
-        cluster: XtreamCluster,
-        item_type: PlaylistItemType,
-        url: &str,
-        revision: Option<String>,
-    ) -> Option<Self> {
-        let title = non_blank(title)?;
-        (virtual_id != 0).then(|| {
-            playback_kind(item_type, url)?;
-            Some(Self { title, target_id, virtual_id, cluster, item_type, url: url.to_string(), revision })
-        })?
+    pub fn new(title: &str, target_id: u16, virtual_id: u32, item_type: PlaylistItemType) -> Option<Self> {
+        let title = title.trim();
+        (!title.is_empty() && virtual_id != 0 && is_playable(item_type)).then(|| Self {
+            title: title.to_string(),
+            target_id,
+            virtual_id,
+        })
     }
 
     /// The target for a stream card, or `None` when its entry cannot be played.
     #[must_use]
     pub fn for_stream(stream: &StreamInfo) -> Option<Self> {
         let channel = &stream.channel;
-        let title = non_blank(&channel.title)
-            .or_else(|| stream.member_info.as_ref().and_then(|member| non_blank(&member.title)))?;
-        Self::new(&title, channel.target_id, channel.virtual_id, channel.cluster, channel.item_type, &channel.url, None)
-    }
-
-    #[must_use]
-    pub fn kind(&self) -> Option<PlaybackKind> { playback_kind(self.item_type, &self.url) }
-
-    /// The playable address for a resolved webplayer URL of this target.
-    #[must_use]
-    pub fn playback_url(&self, resolved: &str) -> String {
-        match self.kind() {
-            Some(kind) => preview_url(resolved, self.item_type, kind),
-            None => resolved.to_string(),
-        }
+        let member_title = stream.member_info.as_ref().map(|member| member.title.as_ref());
+        let titles = [Some(channel.title.as_ref()), member_title];
+        let title = titles.into_iter().flatten().find(|title| !title.trim().is_empty())?;
+        Self::new(title, channel.target_id, channel.client_virtual_id(), channel.item_type)
     }
 }
 
-/// Whether the signed-in account may ask for a webplayer URL: the resolve
-/// route stands behind the playlist read permission.
-#[must_use]
-pub fn can_play_preview(has_playlist_read: bool, target: Option<&PlayTarget>) -> bool {
-    has_playlist_read && target.is_some()
+/// The playback behind one dialog. It outlives the renders, so a late answer finds out that it is no longer wanted.
+#[derive(Default)]
+struct Playback {
+    /// Grows with every start and with the end, an answer for an earlier number is too late.
+    number: u32,
+    session: Option<String>,
+    /// What the browser could not play of a failover group.
+    failed_sources: Vec<u32>,
 }
 
-/// Whether `permission` is the one the resolve route demands.
-pub const PLAY_PERMISSION: Permission = Permission::PlaylistRead;
-
-/// Order of open, replace and close for one preview.
-///
-/// Every open and close takes the next number, so an answer that arrives for
-/// an earlier entry is stale the moment another entry is picked or the
-/// dialog closes. The number is read from the shared cell at call time, not
-/// from a render.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PreviewGeneration {
-    current: u64,
-    open: bool,
-}
-
-impl PreviewGeneration {
-    /// Opens (or replaces) the preview and returns its generation.
-    pub fn open(&mut self) -> u64 {
-        self.current = self.current.wrapping_add(1);
-        self.open = true;
-        self.current
+impl Playback {
+    /// Begins the next start and returns its number and the session it replaces.
+    fn begin(&mut self) -> (u32, Option<String>) {
+        self.number = self.number.wrapping_add(1);
+        (self.number, self.session.take())
     }
 
-    /// Closes the preview; nothing that is still loading may start after this.
-    pub fn close(&mut self) -> u64 {
-        self.current = self.current.wrapping_add(1);
-        self.open = false;
-        self.current
+    fn is_wanted(&self, number: u32) -> bool { self.number == number }
+
+    fn end(&mut self) -> Option<String> {
+        self.failed_sources.clear();
+        self.begin().1
     }
 
-    #[must_use]
-    pub const fn current(&self) -> u64 { self.current }
-
-    /// Whether `generation` is the entry that is open now.
-    #[must_use]
-    pub const fn is_current(&self, generation: u64) -> bool { self.open && generation == self.current }
-}
-
-/// The readable text for a failed start, from the web player messages.
-#[must_use]
-pub const fn failure_key(body: Option<WebPlayerErrorDto>) -> &'static str {
-    match body {
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::FeatureDisabled }) => {
-            "MESSAGES.WEB_PLAYER.FEATURE_DISABLED"
-        }
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::NotFound }) => "MESSAGES.WEB_PLAYER.NOT_FOUND",
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::PlacesTaken }) => "MESSAGES.WEB_PLAYER.PLACES_TAKEN",
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::UnsupportedContainer }) => {
-            "MESSAGES.WEB_PLAYER.UNSUPPORTED_CONTAINER"
-        }
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::UnsupportedVideo }) => {
-            "MESSAGES.WEB_PLAYER.UNSUPPORTED_VIDEO"
-        }
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::UnsupportedAudio }) => {
-            "MESSAGES.WEB_PLAYER.UNSUPPORTED_AUDIO"
-        }
-        Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::SourceFailed }) | None => "MESSAGES.WEB_PLAYER.PLAYBACK",
+    /// Notes that the browser cannot play `source`. `false` when there is nothing else to try.
+    fn give_up(&mut self, source: Option<u32>) -> bool {
+        let Some(source) = source.filter(|source| !self.failed_sources.contains(source)) else { return false };
+        self.failed_sources.push(source);
+        true
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Phase {
     Loading,
-    Ready(String),
-    Failed(&'static str),
+    Playing(Rc<WebPlayerSessionDto>),
+    Failed(Problem),
+}
+
+#[derive(Clone)]
+struct Runner {
+    service: Rc<WebPlayerService>,
+    playback: Rc<RefCell<Playback>>,
+    phase: UseStateSetter<Phase>,
+}
+
+impl Runner {
+    fn start(&self, target: &PlayTarget) {
+        let (number, replaces) = self.playback.borrow_mut().begin();
+        let request = PlaylistPlayerStartDto {
+            target_id: target.target_id,
+            start: WebPlayerStartDto {
+                title: WebPlayerTitleDto::VirtualId(target.virtual_id),
+                client: media::client(),
+                replaces: replaces.clone(),
+                start_secs: None,
+                failed_sources: self.playback.borrow().failed_sources.clone(),
+            },
+        };
+        self.phase.set(Phase::Loading);
+        let runner = self.clone();
+        spawn_local(async move {
+            let answer = runner.service.start(&request).await;
+            let is_wanted = runner.playback.borrow().is_wanted(number);
+            match answer {
+                Ok(Some(session)) if is_wanted => {
+                    runner.playback.borrow_mut().session = Some(session.session_id.clone());
+                    runner.phase.set(Phase::Playing(Rc::new(session)));
+                }
+                Ok(Some(session)) => runner.stop(Some(session.session_id)).await,
+                Ok(None) if is_wanted => runner.phase.set(Phase::Failed(Problem::Server)),
+                Ok(None) => {}
+                Err(failure) => {
+                    // A refused start leaves the session before untouched.
+                    runner.stop(replaces).await;
+                    if is_wanted {
+                        runner.phase.set(Phase::Failed(Problem::of_answer(failure.body)));
+                    }
+                }
+            }
+        });
+    }
+
+    async fn stop(&self, session: Option<String>) {
+        if let Some(session) = session {
+            // The session ends by itself when this request is lost.
+            let _ = self.service.stop(&session).await;
+        }
+    }
+
+    fn end(&self) {
+        let session = self.playback.borrow_mut().end();
+        if session.is_some() {
+            let runner = self.clone();
+            spawn_local(async move { runner.stop(session).await });
+        }
+    }
+
+    /// The page goes away, only a request that outlives it reaches the server.
+    fn leave_page(&self) {
+        if let Some(session) = self.playback.borrow_mut().end() {
+            media::stop_on_leave(&self.service.session_path(&session), get_token());
+        }
+    }
+
+    fn fail(&self, session: &WebPlayerSessionDto, target: &PlayTarget, failure: TitleFailure) {
+        if self.playback.borrow().session.as_deref() != Some(session.session_id.as_str()) {
+            return;
+        }
+        let problem = match failure {
+            TitleFailure::Undecodable if self.playback.borrow_mut().give_up(session.source) => {
+                self.start(target);
+                return;
+            }
+            TitleFailure::Undecodable | TitleFailure::Ended(None) => Problem::Playback,
+            TitleFailure::Ended(answer) => Problem::of_answer(answer),
+        };
+        self.end();
+        self.phase.set(Phase::Failed(problem));
+    }
 }
 
 #[derive(Properties, Clone, PartialEq)]
@@ -203,110 +193,80 @@ pub struct PlayPreviewDialogProps {
     pub on_close: Callback<()>,
 }
 
-/// The picture of one playlist entry in a dialog, for the administrator.
-///
-/// Nothing is asked for before this dialog stands. Asking for the address
-/// and attaching the library are guarded by the generation, so closing or
-/// picking another entry while either is still loading starts nothing
-/// afterwards. Dropping the attachment empties the video element, destroys
-/// the library instance and aborts its open requests.
+/// The picture of one playlist entry in a dialog, for the administrator. It takes a place of the web player and gives
+/// it back when the dialog closes.
 #[component]
 pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
     let translate = use_translation();
-    let services = use_service_context();
     let phase = use_state(|| Phase::Loading);
     let video = use_node_ref();
-    let generation = use_memo((), |()| Rc::new(RefCell::new(PreviewGeneration::default())));
-    let attached = use_memo((), |()| Rc::new(RefCell::new(None::<Attached>)));
+    let runner = {
+        let phase = phase.setter();
+        use_memo((), move |()| Runner {
+            service: Rc::new(WebPlayerService::for_playlist()),
+            playback: Rc::default(),
+            phase,
+        })
+    };
 
     {
-        let generation = (*generation).clone();
-        let attached = (*attached).clone();
-        let phase_set = phase.setter();
-        let playlist = services.playlist.clone();
-        let target = props.target.clone();
-        use_effect_with(target.clone(), move |target| {
-            let generation = generation.clone();
-            let raised = generation.borrow_mut().open();
-            phase_set.set(Phase::Loading);
-            let playlist = playlist.clone();
-            let guard = generation.clone();
-            let mark = phase_set.clone();
-            let target = (*target).clone();
-            spawn_local(async move {
-                let request = PlaylistUrlResolveRequest::Webplayer {
-                    target_id: target.target_id,
-                    virtual_id: target.virtual_id,
-                    cluster: target.cluster,
-                };
-                let resolved = playlist.resolve_url_scoped(request, target.revision.as_deref()).await;
-                if !guard.borrow().is_current(raised) {
-                    return;
-                }
-                match resolved {
-                    Some(url) => mark.set(Phase::Ready(target.playback_url(&url))),
-                    None => mark.set(Phase::Failed("MESSAGES.WEB_PLAYER.SERVER")),
-                }
-            });
-            move || {
-                generation.borrow_mut().close();
-                *attached.borrow_mut() = None;
-            }
+        let runner = Rc::clone(&runner);
+        use_effect_with(props.target.clone(), move |target| {
+            runner.start(target);
+            move || runner.end()
         });
     }
 
+    let session = match &*phase {
+        Phase::Playing(session) => Some(Rc::clone(session)),
+        Phase::Loading | Phase::Failed(_) => None,
+    };
     {
-        let generation = (*generation).clone();
-        let attached = (*attached).clone();
-        let phase_set = phase.setter();
-        let video = video.clone();
-        let library = WebPlayerService::new().library_path().to_string();
-        let is_hls = props.target.kind() == Some(PlaybackKind::Hls);
-        let attach_url = match &*phase {
-            Phase::Ready(url) => Some(url.clone()),
-            Phase::Loading | Phase::Failed(_) => None,
-        };
-        use_effect_with(attach_url, move |url| {
-            if let Some(url) = url {
-                if let Some(video) = video.cast::<Element>() {
-                    let raised = generation.borrow().current();
-                    let guard = generation.clone();
-                    let mark = phase_set.clone();
-                    *attached.borrow_mut() = Some(Attached::title(&video, url, is_hls, &library, move |body| {
-                        if guard.borrow().is_current(raised) {
-                            mark.set(Phase::Failed(failure_key(body)));
+        let (runner, video, target) = (Rc::clone(&runner), video.clone(), props.target.clone());
+        use_effect_with(session.clone(), move |session| {
+            let running = session.clone().zip(video.cast::<Element>()).map(|(session, video)| {
+                let (failing, failed) = (Rc::clone(&runner), Rc::clone(&session));
+                let failed_target = target.clone();
+                let title = Attached::title(
+                    &video,
+                    &session.url,
+                    session.mode == WebPlayerModeDto::Hls,
+                    runner.service.library_path(),
+                    move |failure| failing.fail(&failed, &failed_target, failure),
+                );
+                let heartbeat = Interval::new(session.heartbeat_secs.max(1) * 1000, move || {
+                    let (runner, session, target) = (Rc::clone(&runner), Rc::clone(&session), target.clone());
+                    spawn_local(async move {
+                        // A failed request is tried again with the next beat.
+                        if matches!(runner.service.heartbeat(&session.session_id).await, Ok(false)) {
+                            runner.fail(&session, &target, TitleFailure::Ended(None));
                         }
-                    }));
-                }
-            }
-            let attached = attached.clone();
-            move || *attached.borrow_mut() = None
+                    });
+                });
+                (title, heartbeat)
+            });
+            move || drop(running)
         });
     }
 
     {
-        let on_close = props.on_close.clone();
+        let (runner, on_close) = (Rc::clone(&runner), props.on_close.clone());
         use_effect_with((), move |()| {
-            let page = Attached::page_leave(move || on_close.emit(()));
+            let page = Attached::page_leave(move || {
+                runner.leave_page();
+                on_close.emit(());
+            });
             move || drop(page)
         });
     }
 
-    let on_close_click = {
-        let on_close = props.on_close.clone();
-        Callback::from(move |_: String| on_close.emit(()))
-    };
-    let on_close_dialog = {
-        let on_close = props.on_close.clone();
-        Callback::from(move |()| on_close.emit(()))
-    };
-
     let screen = match &*phase {
         Phase::Loading => html! { <LoadingIndicator loading={true} /> },
-        Phase::Ready(url) => {
-            html! { <video key={url.clone()} ref={video.clone()} controls={true} playsinline={true} aria-label={props.target.title.clone()} /> }
-        }
-        Phase::Failed(key) => html! { <NoContent icon="Warn" text={translate.t(key)} /> },
+        Phase::Playing(session) => html! {
+            <video key={session.session_id.clone()} ref={video} controls={true} playsinline={true}
+                aria-label={props.target.title.clone()} />
+        },
+        Phase::Failed(problem) => html! { <NoContent icon="Warn" text={translate.t(problem.text_key())} /> },
     };
 
     html! {
@@ -315,7 +275,7 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
             open={true}
             modal={true}
             close_on_backdrop_click={true}
-            on_close={Some(on_close_dialog)}
+            on_close={Some(props.on_close.clone())}
             aria_label={Some(props.target.title.clone())}
         >
             <h2>{ props.target.title.clone() }</h2>
@@ -324,7 +284,8 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
             <div class="tp__dialog__toolbar">
                 <div class="tp__dialog__toolbar-left"></div>
                 <div class="tp__dialog__toolbar-right">
-                    <TextButton name="close-play-preview" title={translate.t("LABEL.CLOSE")} onclick={on_close_click} />
+                    <TextButton name="close-play-preview" title={translate.t("LABEL.CLOSE")}
+                        onclick={props.on_close.reform(|_: String| ())} />
                 </div>
             </div>
         </CustomDialog>
@@ -333,128 +294,56 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        can_play_preview, failure_key, playback_kind, preview_url, PlayTarget, PlaybackKind, PreviewGeneration,
-    };
-    use shared::model::{PlaylistItemType, WebPlayerErrorDto, WebPlayerRefusalDto, XtreamCluster};
+    use super::*;
 
     #[test]
-    fn playable_kinds_cover_live_file_and_episode_only() {
-        for item_type in [PlaylistItemType::Live, PlaylistItemType::LiveUnknown, PlaylistItemType::LiveHls] {
-            assert_eq!(playback_kind(item_type, "http://provider/live.ts"), Some(PlaybackKind::Hls), "{item_type:?}");
-        }
+    fn a_target_needs_a_title_an_id_and_something_to_play() {
         for item_type in [
+            PlaylistItemType::Live,
+            PlaylistItemType::LiveUnknown,
+            PlaylistItemType::LiveHls,
             PlaylistItemType::Video,
-            PlaylistItemType::LocalVideo,
-            PlaylistItemType::LocalAudio,
             PlaylistItemType::Series,
+            PlaylistItemType::LocalVideo,
             PlaylistItemType::LocalSeries,
         ] {
-            assert_eq!(
-                playback_kind(item_type, "http://provider/movie.mp4"),
-                Some(PlaybackKind::Direct),
-                "{item_type:?}"
-            );
-            assert_eq!(
-                playback_kind(item_type, "http://provider/movie.m3u8?token=1"),
-                Some(PlaybackKind::Hls),
-                "{item_type:?}"
-            );
+            assert!(PlayTarget::new("Title", 1, 42, item_type).is_some(), "{item_type:?}");
         }
-        assert_eq!(playback_kind(PlaylistItemType::Video, "http://provider/ä123"), Some(PlaybackKind::Direct));
         for item_type in [
             PlaylistItemType::LiveDash,
             PlaylistItemType::Catchup,
             PlaylistItemType::SeriesInfo,
             PlaylistItemType::LocalSeriesInfo,
         ] {
-            assert_eq!(playback_kind(item_type, "http://provider/x.m3u8"), None, "{item_type:?}");
+            assert_eq!(PlayTarget::new("Title", 1, 42, item_type), None, "{item_type:?}");
         }
+        assert_eq!(PlayTarget::new("  ", 1, 42, PlaylistItemType::Live), None);
+        assert_eq!(PlayTarget::new("Title", 1, 0, PlaylistItemType::Live), None);
     }
 
     #[test]
-    fn a_target_needs_a_title_an_id_and_a_playable_kind() {
-        let target =
-            PlayTarget::new("Channel", 1, 42, XtreamCluster::Live, PlaylistItemType::Live, "http://p/a.ts", None);
-        assert!(target.is_some());
-        assert!(PlayTarget::new("  ", 1, 42, XtreamCluster::Live, PlaylistItemType::Live, "", None).is_none());
-        assert!(PlayTarget::new("Channel", 1, 0, XtreamCluster::Live, PlaylistItemType::Live, "", None).is_none());
-        assert!(
-            PlayTarget::new("Series", 1, 42, XtreamCluster::Series, PlaylistItemType::SeriesInfo, "", None).is_none()
-        );
-        assert!(PlayTarget::new(
-            "Dash",
-            1,
-            42,
-            XtreamCluster::Live,
-            PlaylistItemType::LiveDash,
-            "http://p/a.mpd",
-            None
-        )
-        .is_none());
+    fn a_late_answer_is_not_wanted_after_the_next_start_or_the_end() {
+        let mut playback = Playback::default();
+        let (first, _) = playback.begin();
+        assert!(playback.is_wanted(first));
+        playback.session = Some("a".to_string());
+        let (second, replaced) = playback.begin();
+        assert_eq!(replaced.as_deref(), Some("a"));
+        assert!(!playback.is_wanted(first));
+        playback.session = Some("b".to_string());
+        assert_eq!(playback.end().as_deref(), Some("b"));
+        assert!(!playback.is_wanted(second));
+        assert_eq!(playback.end(), None, "ended already");
     }
 
     #[test]
-    fn live_urls_gain_the_hls_suffix_once() {
-        let resolved = "http://host/api/v1/playlist/webplayer/tok/1/live/42";
-        assert_eq!(preview_url(resolved, PlaylistItemType::Live, PlaybackKind::Hls), format!("{resolved}.m3u8"));
-        assert_eq!(
-            preview_url(&format!("{resolved}.m3u8"), PlaylistItemType::Live, PlaybackKind::Hls),
-            format!("{resolved}.m3u8")
-        );
-        assert_eq!(preview_url(resolved, PlaylistItemType::Video, PlaybackKind::Direct), resolved.to_string());
-        assert_eq!(
-            preview_url(&format!("{resolved}?x=1"), PlaylistItemType::LiveUnknown, PlaybackKind::Hls),
-            format!("{resolved}.m3u8?x=1")
-        );
-        assert_eq!(
-            preview_url(&format!("{resolved}.M3U8"), PlaylistItemType::Live, PlaybackKind::Hls),
-            format!("{resolved}.M3U8")
-        );
-    }
-
-    #[test]
-    fn open_replace_and_close_decide_what_is_current() {
-        let mut generation = PreviewGeneration::default();
-        assert!(!generation.is_current(0));
-
-        let first = generation.open();
-        assert!(generation.is_current(first));
-
-        let second = generation.open();
-        assert_ne!(first, second);
-        assert!(!generation.is_current(first), "a replaced entry must not start afterwards");
-        assert!(generation.is_current(second));
-
-        generation.close();
-        assert!(!generation.is_current(second), "a closed entry must not start afterwards");
-
-        let third = generation.open();
-        assert!(generation.is_current(third));
-        assert!(!generation.is_current(second));
-    }
-
-    #[test]
-    fn failure_texts_reuse_the_web_player_messages() {
-        assert_eq!(failure_key(None), "MESSAGES.WEB_PLAYER.PLAYBACK");
-        for (error, key) in [
-            (WebPlayerRefusalDto::FeatureDisabled, "MESSAGES.WEB_PLAYER.FEATURE_DISABLED"),
-            (WebPlayerRefusalDto::NotFound, "MESSAGES.WEB_PLAYER.NOT_FOUND"),
-            (WebPlayerRefusalDto::PlacesTaken, "MESSAGES.WEB_PLAYER.PLACES_TAKEN"),
-            (WebPlayerRefusalDto::UnsupportedContainer, "MESSAGES.WEB_PLAYER.UNSUPPORTED_CONTAINER"),
-            (WebPlayerRefusalDto::UnsupportedVideo, "MESSAGES.WEB_PLAYER.UNSUPPORTED_VIDEO"),
-            (WebPlayerRefusalDto::UnsupportedAudio, "MESSAGES.WEB_PLAYER.UNSUPPORTED_AUDIO"),
-            (WebPlayerRefusalDto::SourceFailed, "MESSAGES.WEB_PLAYER.PLAYBACK"),
-        ] {
-            assert_eq!(failure_key(Some(WebPlayerErrorDto { error })), key, "{error:?}");
-        }
-    }
-
-    #[test]
-    fn without_the_playlist_read_permission_nothing_plays() {
-        let target = PlayTarget::new("Channel", 1, 42, XtreamCluster::Live, PlaylistItemType::Live, "", None);
-        assert!(can_play_preview(true, target.as_ref()));
-        assert!(!can_play_preview(false, target.as_ref()));
-        assert!(!can_play_preview(true, None));
+    fn every_source_of_a_group_is_tried_once() {
+        let mut playback = Playback::default();
+        assert!(!playback.give_up(None), "a plain channel has no other source");
+        assert!(playback.give_up(Some(7)));
+        assert!(playback.give_up(Some(8)));
+        assert!(!playback.give_up(Some(7)));
+        playback.end();
+        assert!(playback.give_up(Some(7)), "the next entry starts afresh");
     }
 }

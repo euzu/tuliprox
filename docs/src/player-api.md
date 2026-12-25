@@ -1161,22 +1161,20 @@ Ends the session and its streams and gives the place back.
 #### Playing an entry as an administrator
 
 The streams view and the playlist explorer of the administrator Web UI offer a Play button on entries that can be
-played. It opens the entry in a dialog of the Web UI and asks for nothing from the provider before the button is
-pressed. Playing can use a provider connection, and the dialog says so.
+played. It opens the entry in a dialog and asks for nothing from the provider before the button is pressed.
 
-The picture comes from the internal webplayer address, not from a player session. With the playlist read permission
-(`Permission::PlaylistRead`) the Web UI asks `POST /api/v1/playlist/resolve_url` with a `webplayer` request for the
-target, virtual id and cluster of the entry. The answer is a plain text URL on the configured player server:
-`/api/v1/playlist/webplayer/{token}/{target_id}/{cluster}/{stream_id}`. The token stands in the address because a
-video element cannot send the sign-in token; it is signed for the internal player scope and is valid for 30 seconds,
-so the first request has to start inside that time. No cookie or sign-in token is needed on the address itself.
+The dialog uses the same sessions as the web player, under `/api/v1/playlist/player/sessions`. These routes take the
+sign-in token of the Web UI and demand the playlist read permission instead of a user of the target:
 
-The address streams the entry as the target delivers it, with no codec choice and no conversion: a live channel as
-its transport stream or HLS playlist, a movie or episode as its file. The dialog therefore asks for live entries
-with an `.m3u8` suffix, which the stream route reads as an HLS request and cuts into HLS. Movies and episodes play
-directly when the browser can open the file (for example MP4) and through HLS when the source is a playlist; other
-formats end with a playback error in the dialog. Series containers, DASH entries and catch-up playbacks are not
-offered. Closing the dialog, leaving the page or picking another entry ends the playback at once.
+| Request                                                | Purpose                                                           |
+|--------------------------------------------------------|-------------------------------------------------------------------|
+| `POST /api/v1/playlist/player/sessions`                | Starts, with the body described above and a `target_id` beside it |
+| `POST /api/v1/playlist/player/sessions/{id}/heartbeat` | Keeps the session, `404` when it is gone                          |
+| `DELETE /api/v1/playlist/player/sessions/{id}`         | Ends the session and its streams                                  |
+
+The title is a `virtual_id` or an `archive` of the target, a `recording_id` answers `404`. Filters and limits of users
+do not apply. The session counts towards `web_player.max_streams`. Series containers and DASH entries are not offered.
+Closing the dialog, leaving the page or picking another entry ends the playback at once.
 
 #### Web player shelf (favourites and continue watching)
 

@@ -3,7 +3,9 @@
 
 use crate::{
     api::{
-        api_utils::{kick_stream, running_group_member, terminate_session_token, tv_channel_id_for},
+        api_utils::{
+            create_api_proxy_user, kick_stream, running_group_member, terminate_session_token, tv_channel_id_for,
+        },
         auth_middleware::ApiUserContext,
         endpoints::{
             hls_api::user_allows_playlist_filter,
@@ -34,10 +36,10 @@ use log::debug;
 use shared::{
     defaults::HLS_EXT,
     model::{
-        archive_info, Claims, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties,
-        TargetType, UserFailoverMemberDto, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto,
-        WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
-        WebPlayerTitleDto, XtreamCluster, XtreamPlaylistItem,
+        archive_info, Claims, PlaylistItem, PlaylistItemType, PlaylistPlayerStartDto, ProxyType, StreamEndedReason,
+        StreamProperties, TargetType, UserFailoverMemberDto, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto,
+        WebPlayerErrorDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto,
+        WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster, XtreamPlaylistItem,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
@@ -523,41 +525,80 @@ async fn start_session(
     headers: HeaderMap,
     Json(request): Json<WebPlayerStartDto>,
 ) -> Response {
-    let user = &api_user.user;
-    if !user.player_features.web_player {
+    if !api_user.user.player_features.web_player {
         return refuse(WebPlayerRefusalDto::FeatureDisabled);
     }
+    let viewer = Viewer {
+        user: &api_user.user,
+        target: &api_user.target,
+        claims: Some(api_user.claims.clone()),
+        is_internal: false,
+    };
+    start_for(&app_state, viewer, fingerprint, headers, request).await
+}
+
+/// Plays an entry of a target for an administrator, who needs no user of that target.
+pub(super) async fn start_playlist_session(
+    fingerprint: Fingerprint,
+    State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<PlaylistPlayerStartDto>,
+) -> Response {
+    let Some(target) = app_state.app_config.get_target_by_id(request.target_id) else {
+        return refuse(WebPlayerRefusalDto::NotFound);
+    };
+    let viewer = Viewer { user: &create_api_proxy_user(&app_state), target: &target, claims: None, is_internal: true };
+    start_for(&app_state, viewer, fingerprint, headers, request.start).await
+}
+
+/// Who a session is started for.
+struct Viewer<'a> {
+    user: &'a ProxyUserCredentials,
+    target: &'a ConfigTarget,
+    /// Decides about recordings. An administrator plays entries of the playlist only.
+    claims: Option<Claims>,
+    is_internal: bool,
+}
+
+async fn start_for(
+    app_state: &Arc<AppState>,
+    viewer: Viewer<'_>,
+    fingerprint: Fingerprint,
+    headers: HeaderMap,
+    request: WebPlayerStartDto,
+) -> Response {
+    let Viewer { user, target, claims, is_internal } = viewer;
     let planned = match &request.title {
         WebPlayerTitleDto::VirtualId(virtual_id) => {
-            plan_item(&app_state, user, &api_user.target, *virtual_id, None, &request.client, &request.failed_sources)
-                .await
+            plan_item(app_state, user, target, *virtual_id, None, &request.client, &request.failed_sources).await
         }
         WebPlayerTitleDto::Archive(archive) => {
-            plan_item(&app_state, user, &api_user.target, archive.virtual_id, Some(archive), &request.client, &[]).await
+            plan_item(app_state, user, target, archive.virtual_id, Some(archive), &request.client, &[]).await
         }
-        WebPlayerTitleDto::RecordingId(id) => {
-            plan_recording(&app_state, api_user.claims.clone(), id, &request.client).await
-        }
+        WebPlayerTitleDto::RecordingId(id) => match claims {
+            Some(claims) => plan_recording(app_state, claims, id, &request.client).await,
+            None => Err(WebPlayerRefusalDto::NotFound),
+        },
     };
     let Planned { title, mode, file, name, is_live, made, source, sources } = match planned {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
-    let session = PlayerSession { username: user.username.clone(), target_id: api_user.target.id, title };
+    let session = PlayerSession { username: user.username.clone(), is_internal, target_id: target.id, title };
     let replaces = request.replaces.as_deref();
-    let Ok(session_id) = app_state.player_sessions.start(session, replaces, max_streams(&app_state)) else {
+    let Ok(session_id) = app_state.player_sessions.start(session, replaces, max_streams(app_state)) else {
         return refuse(WebPlayerRefusalDto::PlacesTaken);
     };
     // First of all, because a client that leaves now ends this function at the next await.
-    watch_session(&app_state, user.username.clone(), session_id.clone());
+    watch_session(app_state, user.username.clone(), session_id.clone());
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
-        close_streams(&app_state, &user.username, previous).await;
+        close_streams(app_state, &user.username, previous).await;
     }
     let mut part = None;
     match made {
         Some(Made::Cut(item)) => {
             let pace = if is_live { Pace::Live } else { Pace::Viewer };
-            let source = open_stream(Arc::clone(&app_state), session_id.clone(), item, fingerprint, headers);
+            let source = open_stream(Arc::clone(app_state), session_id.clone(), item, fingerprint, headers);
             let segments = PlayerSegments::start(source, request.client, pace, FIRST_SEGMENT_PATIENCE);
             app_state.player_sessions.attach(&session_id, segments);
         }
@@ -565,7 +606,7 @@ async fn start_session(
             let offset_secs = first_second(request.start_secs, duration_secs);
             let (length, told_length) = oneshot::channel();
             let source = open_repacked(RepackRequest {
-                app_state: Arc::clone(&app_state),
+                app_state: Arc::clone(app_state),
                 session_id: session_id.clone(),
                 item,
                 fingerprint,
@@ -665,25 +706,36 @@ async fn keep_session(
     api_user: ApiUserContext,
     Path(id): Path<String>,
 ) -> StatusCode {
-    let user = &api_user.user;
-    if !app_state.player_sessions.touch(&id, &user.username) {
+    keep_for(&app_state, &api_user.user.username, &id).await
+}
+
+pub(super) async fn keep_playlist_session(
+    State(app_state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    keep_for(&app_state, &create_api_proxy_user(&app_state).username, &id).await
+}
+
+async fn keep_for(app_state: &Arc<AppState>, username: &str, id: &str) -> StatusCode {
+    if !app_state.player_sessions.touch(id, username) {
         return StatusCode::NOT_FOUND;
     }
-    let Some(session) = app_state.player_sessions.get(&id) else {
+    let Some(session) = app_state.player_sessions.get(id) else {
         return StatusCode::NOT_FOUND;
     };
     // The rights of the user or the playlist may have changed since the start.
-    let allowed = match &session.title {
-        PlayerTitle::Playlist(item) => {
-            visible_title(&app_state, user, &api_user.target, item.virtual_id).await.is_some()
+    let allowed = match (&session.title, session_owner(app_state, &session)) {
+        (PlayerTitle::Playlist(item), Some((user, target))) => {
+            visible_title(app_state, &user, &target, item.virtual_id).await.is_some()
         }
-        PlayerTitle::Recording(recording) => recording.may_be_watched(&app_state).await,
+        (PlayerTitle::Recording(recording), Some(_)) => recording.may_be_watched(app_state).await,
+        (_, None) => false,
     };
-    if allowed && session_owner(&app_state, &session).is_some() {
+    if allowed {
         return StatusCode::NO_CONTENT;
     }
-    if app_state.player_sessions.stop(&id, &user.username).is_some() {
-        close_streams(&app_state, &user.username, &id).await;
+    if app_state.player_sessions.stop(id, username).is_some() {
+        close_streams(app_state, username, id).await;
     }
     StatusCode::NOT_FOUND
 }
@@ -693,18 +745,32 @@ async fn stop_session(
     api_user: ApiUserContext,
     Path(id): Path<String>,
 ) -> StatusCode {
-    let username = &api_user.user.username;
-    if app_state.player_sessions.stop(&id, username).is_some() {
-        close_streams(&app_state, username, &id).await;
+    stop_for(&app_state, &api_user.user.username, &id).await
+}
+
+pub(super) async fn stop_playlist_session(
+    State(app_state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    stop_for(&app_state, &create_api_proxy_user(&app_state).username, &id).await
+}
+
+async fn stop_for(app_state: &Arc<AppState>, username: &str, id: &str) -> StatusCode {
+    if app_state.player_sessions.stop(id, username).is_some() {
+        close_streams(app_state, username, id).await;
     }
     StatusCode::NO_CONTENT
 }
 
 /// The user and target of a session as they are configured now.
 fn session_owner(
-    app_state: &AppState,
+    app_state: &Arc<AppState>,
     session: &PlayerSession,
 ) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {
+    if session.is_internal {
+        let target = app_state.app_config.get_target_by_id(session.target_id)?;
+        return Some((Arc::new(create_api_proxy_user(app_state)), without_redirect(target)));
+    }
     let (user, target) = app_state.app_config.get_target_for_username(&session.username)?;
     if target.id != session.target_id
         || !user.player_features.web_player

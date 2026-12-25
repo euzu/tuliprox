@@ -13,8 +13,7 @@ use self::{
 use crate::{
     app::{
         components::{
-            can_play_preview, menu_item::MenuItem, popup_menu::PopupMenu, NoContent, PlayPreviewDialog, PlayTarget,
-            PLAY_PERMISSION,
+            menu_item::MenuItem, popup_menu::PopupMenu, NoContent, PlayPreviewDialog, PlayTarget, PLAY_PERMISSION,
         },
         ConfigContext,
     },
@@ -153,11 +152,9 @@ pub(crate) fn failover_members_effect_deps(
 /// address and the entry can be played. A recording or background transfer
 /// is not a playlist entry to open.
 pub(crate) fn stream_play_target(stream: &StreamInfo, has_permission: bool) -> Option<PlayTarget> {
-    let target = PlayTarget::for_stream(stream)?;
-    (can_play_preview(has_permission, Some(&target))
-        && !is_recording_stream(stream)
-        && !is_background_transfer_stream(stream))
-    .then_some(target)
+    (has_permission && !is_recording_stream(stream) && !is_background_transfer_stream(stream))
+        .then(|| PlayTarget::for_stream(stream))
+        .flatten()
 }
 
 pub fn is_eligible_for_failover_switch(stream: &StreamInfo) -> bool {
@@ -722,10 +719,7 @@ mod tests {
     fn play_target_only_for_playable_entries_with_the_permission() {
         let live = test_stream(1, None, PlaylistItemType::Live);
         assert!(super::stream_play_target(&live, true).is_some());
-        assert!(
-            super::stream_play_target(&live, false).is_none(),
-            "the resolve route needs the playlist read permission"
-        );
+        assert!(super::stream_play_target(&live, false).is_none(), "the routes need the playlist read permission");
 
         let dash = test_stream(2, None, PlaylistItemType::LiveDash);
         assert!(super::stream_play_target(&dash, true).is_none());

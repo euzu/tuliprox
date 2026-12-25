@@ -3,7 +3,10 @@ use super::{
     support::FakeOriginMode,
 };
 use crate::{
-    api::endpoints::{me_playback_api::player_stream_api_register, me_player_api::me_player_api_register},
+    api::endpoints::{
+        me_playback_api::player_stream_api_register, me_player_api::me_player_api_register,
+        v1_api_playlist::v1_api_playlist_register_protected,
+    },
     model::{ApiProxyConfig, Config},
 };
 use axum::{
@@ -60,8 +63,10 @@ impl PlayerEnv {
         let config = env.app_state.app_config.config.load();
         let auth = config.web_ui.as_ref().and_then(|ui| ui.auth.as_ref()).expect("auth");
         let token = crate::auth::create_jwt_api_user(auth, "viewer", UserId::api("viewer")).expect("token");
-        let router =
-            me_player_api_register("").merge(player_stream_api_register("")).with_state(Arc::clone(&env.app_state));
+        let router = me_player_api_register("")
+            .merge(player_stream_api_register(""))
+            .merge(v1_api_playlist_register_protected(axum::Router::new()))
+            .with_state(Arc::clone(&env.app_state));
         env.router = env.router.merge(router.clone());
         Self { env, router, token }
     }
@@ -182,6 +187,40 @@ async fn an_hls_channel_plays_through_the_session_address_and_ends_with_it() {
     player.wait_for_free_slots().await;
     assert_eq!(player.env.get(&session.url).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(player.beat(&session).await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_administrator_plays_an_entry_without_a_user_of_the_target() {
+    const SESSIONS: &str = "/playlist/player/sessions";
+    let env = GroupPlaybackEnv::builder(&["solis"]).hls().origin_mode("solis", FakeOriginMode::HlsAdvancing);
+    let player = PlayerEnv::new(env.build().await, 1, false);
+    let target_id = player.env.target.id;
+    let body = |target_id: u16, title: &str| format!(r#"{{"target_id":{target_id},{title},"client":{CLIENT}}}"#);
+    let channel = format!(r#""virtual_id":{}"#, player.env.group_vid);
+
+    for (target_id, title) in [(target_id + 1, channel.as_str()), (target_id, r#""recording_id":"r1""#)] {
+        let refused = refusal(player.send("POST", SESSIONS, body(target_id, title)).await).await;
+        assert_eq!(refused, (StatusCode::NOT_FOUND, WebPlayerRefusalDto::NotFound), "{title}");
+    }
+
+    let started = player.send("POST", SESSIONS, body(target_id, &channel)).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(started.into_body(), usize::MAX).await.expect("body");
+    let session: WebPlayerSessionDto = serde_json::from_slice(&bytes).expect("session");
+    let manifest = player.env.get(&session.url).await;
+    assert_eq!(manifest.status(), StatusCode::OK);
+
+    let address = format!("{SESSIONS}/{}", session.session_id);
+    let beat_address = format!("{address}/heartbeat");
+    let beat = || player.send("POST", &beat_address, String::new());
+    assert_eq!(beat().await.status(), StatusCode::NO_CONTENT);
+    let full = player.send("POST", SESSIONS, body(target_id, &channel)).await;
+    assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE, "counts like any other session");
+
+    assert_eq!(player.send("DELETE", &address, String::new()).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(beat().await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(player.env.get(&session.url).await.status(), StatusCode::NOT_FOUND);
+    player.wait_for_free_slots().await;
 }
 
 #[tokio::test]

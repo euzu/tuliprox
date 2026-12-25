@@ -33,7 +33,7 @@ use gloo_timers::{
     future::TimeoutFuture,
 };
 use shared::model::{
-    UserFailoverMemberDto, WatchProgressDto, WebPlayerClientDto, WebPlayerModeDto, WebPlayerPartDto,
+    UserFailoverMemberDto, WatchProgressDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto, WebPlayerPartDto,
     WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
 };
 use std::{
@@ -60,7 +60,7 @@ fn now_ms() -> u64 { window().and_then(|win| win.performance()).map_or(0, |perf|
 
 /// Why nothing plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Problem {
+pub(crate) enum Problem {
     Refused(WebPlayerRefusalDto),
     /// No answer from the server, or an unexpected one.
     Server,
@@ -69,7 +69,12 @@ enum Problem {
 }
 
 impl Problem {
-    const fn text_key(self) -> &'static str {
+    /// The problem behind a refused start, with the answer of the server if there is one.
+    pub(crate) fn of_answer(answer: Option<WebPlayerErrorDto>) -> Self {
+        answer.map_or(Self::Server, |body| Self::Refused(body.error))
+    }
+
+    pub(crate) const fn text_key(self) -> &'static str {
         match self {
             Self::Refused(WebPlayerRefusalDto::FeatureDisabled) => "MESSAGES.WEB_PLAYER.FEATURE_DISABLED",
             Self::Refused(WebPlayerRefusalDto::NotFound) => "MESSAGES.WEB_PLAYER.NOT_FOUND",
@@ -533,7 +538,7 @@ impl Player {
             Err(failure) => {
                 // The page shows no title now, so the one before gives its place back.
                 self.stop(request.replaces).await;
-                Shown::Failed(failure.body.map_or(Problem::Server, |body| Problem::Refused(body.error)))
+                Shown::Failed(Problem::of_answer(failure.body))
             }
         }
     }

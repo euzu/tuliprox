@@ -5,10 +5,9 @@ use crate::{
         WriteFailure,
     },
 };
+use serde::Serialize;
 use shared::{
-    model::{
-        TokenResponse, WebPlayerErrorDto, WebPlayerOpenDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerUserDto,
-    },
+    model::{TokenResponse, WebPlayerErrorDto, WebPlayerOpenDto, WebPlayerSessionDto, WebPlayerUserDto},
     utils::concat_path_leading_slash,
 };
 
@@ -28,6 +27,15 @@ impl Default for WebPlayerService {
 impl WebPlayerService {
     pub fn new() -> Self { Self::with_base(&get_base_href()) }
 
+    /// For an administrator who plays an entry of a target. `start` takes the DTO with the target then.
+    pub fn for_playlist() -> Self {
+        let base_href = get_base_href();
+        Self {
+            sessions_path: concat_path_leading_slash(&base_href, "api/v1/playlist/player/sessions"),
+            ..Self::with_base(&base_href)
+        }
+    }
+
     fn with_base(base_href: &str) -> Self {
         Self {
             sessions_path: concat_path_leading_slash(base_href, "api/v1/me/player/sessions"),
@@ -43,9 +51,9 @@ impl WebPlayerService {
 
     fn heartbeat_path(&self, session_id: &str) -> String { format!("{}/heartbeat", self.session_path(session_id)) }
 
-    pub async fn start(
+    pub async fn start<T: Serialize + std::fmt::Debug>(
         &self,
-        start: &WebPlayerStartDto,
+        start: &T,
     ) -> Result<Option<WebPlayerSessionDto>, WriteFailure<WebPlayerErrorDto>> {
         request_post_with_error_body(&self.sessions_path, start).await
     }
