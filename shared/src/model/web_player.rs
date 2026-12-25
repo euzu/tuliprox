@@ -48,7 +48,7 @@ pub struct WebPlayerStartDto {
     /// Second of a film to begin with. Only counts when the server repacks the film, any other one can jump itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_secs: Option<u32>,
-    /// Member virtual ids that the browser could not play.
+    /// Values of `source` from earlier sessions that the browser could not play.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_sources: Vec<u32>,
 }
@@ -117,10 +117,10 @@ pub struct WebPlayerSessionDto {
     pub heartbeat_secs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<WebPlayerPartDto>,
-    /// Planned member virtual id for a failover group or member.
+    /// The failover group or the member of one that plays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<u32>,
-    /// Redacted failover group members in order, when source switching is allowed and multiple members exist.
+    /// The members of the group in order, when the user may switch the source and there is more than one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<UserFailoverMemberDto>,
 }

@@ -357,7 +357,7 @@ pub(crate) use self::{
     catchup::get_catchup_session_ttl_secs,
     failover_group::{
         archive_member_order, group_playback_settings, member_playback_url, resolve_hls_group_entry,
-        GroupSelectionRequest, PlaybackSource,
+        running_group_member, GroupSelectionRequest, PlaybackSource,
     },
     local_files::{
         activate_local_file_stream, admit_local_file_connection, allowed_library_roots, apply_stream_throttle,

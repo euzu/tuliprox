@@ -5069,7 +5069,7 @@ components:
         failed_sources:
           type: array
           maxItems: 64
-          description: Member virtual IDs that the browser could not play (at most 64 entries).
+          description: Values of `source` from earlier answers that the browser could not play (at most 64 entries).
           items:
             type: integer
 
@@ -5112,7 +5112,7 @@ components:
               description: Length of the whole film. Missing when nobody knows.
         source:
           type: integer
-          description: Planned member virtual ID when playing a failover group or one of its members.
+          description: Virtual ID of the failover group or of its member that plays. Missing for any other title.
         sources:
           type: array
           description: >-

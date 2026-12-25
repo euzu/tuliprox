@@ -3,7 +3,7 @@
 
 use crate::{
     api::{
-        api_utils::{kick_stream, terminate_session_token, tv_channel_id_for},
+        api_utils::{kick_stream, running_group_member, terminate_session_token, tv_channel_id_for},
         auth_middleware::ApiUserContext,
         endpoints::{
             hls_api::user_allows_playlist_filter,
@@ -311,42 +311,60 @@ enum Made {
 }
 
 struct ChosenSource {
+    /// The group itself, or the member that is asked for.
     played_vid: u32,
-    member_vid: u32,
+    /// The member that plays for sure, `None` while the group still picks one.
+    member_vid: Option<u32>,
     item: PlaylistItem,
     facts: TitleFacts,
     way: Way,
 }
 
-fn plan_group_live(
+/// The group plays as such while every member it may pick fits the browser, so it keeps its shared stream and its
+/// order by quality. Otherwise the first member the browser can play is asked for by its own id.
+async fn plan_group_live(
     app_state: &AppState,
+    target_id: u16,
     group: &FailoverGroupRecord,
-    group_vid: u32,
     client: &WebPlayerClientDto,
     failed_sources: &[u32],
 ) -> Result<ChosenSource, WebPlayerRefusalDto> {
     let mut first_refusal = None;
+    let mut playable = Vec::with_capacity(group.members.len());
     for (index, member) in group.members.iter().enumerate() {
         let member_vid = member.member_vid.get();
         if failed_sources.contains(&member_vid) {
             continue;
         }
-        let member_item = PlaylistItem::from(&member_to_xtream_item(group, index));
-        let facts = title_facts(app_state, &member_item);
+        let item = PlaylistItem::from(&member_to_xtream_item(group, index));
+        let facts = title_facts(app_state, &item);
         match decide(&facts, client) {
             Ok(way) => {
-                // Keep the group id when the default first member is chosen without prior failures.
-                let played_vid = if index == 0 && failed_sources.is_empty() { group_vid } else { member_vid };
-                return Ok(ChosenSource { played_vid, member_vid, item: member_item, facts, way });
+                playable.push(ChosenSource { played_vid: member_vid, member_vid: Some(member_vid), item, facts, way });
             }
-            Err(refusal) => {
-                if first_refusal.is_none() {
-                    first_refusal = Some(refusal);
-                }
-            }
+            Err(refusal) => first_refusal = first_refusal.or(Some(refusal)),
         }
     }
-    Err(first_refusal.unwrap_or(WebPlayerRefusalDto::UnsupportedVideo))
+    let group_vid = group.group_vid.get();
+    let running = running_group_member(app_state, target_id, group_vid).await;
+    let as_group = if failed_sources.is_empty() {
+        match running {
+            Some(running) => playable.iter().position(|source| source.member_vid == Some(running)),
+            None => playable
+                .first()
+                .is_some_and(|first| {
+                    playable.len() == group.members.len() && playable.iter().all(|source| source.way == first.way)
+                })
+                .then_some(0),
+        }
+    } else {
+        None
+    };
+    if playable.is_empty() {
+        return Err(first_refusal.unwrap_or(WebPlayerRefusalDto::UnsupportedVideo));
+    }
+    let chosen = playable.swap_remove(as_group.unwrap_or_default());
+    Ok(if as_group.is_some() { ChosenSource { played_vid: group_vid, member_vid: running, ..chosen } } else { chosen })
 }
 
 fn group_sources(
@@ -354,7 +372,7 @@ fn group_sources(
     user: &ProxyUserCredentials,
     target: &ConfigTarget,
     group: &FailoverGroupRecord,
-    planned_member_vid: u32,
+    member_vid: Option<u32>,
     group_name: &str,
 ) -> Vec<UserFailoverMemberDto> {
     if !user.player_features.source_switch || group.members.len() <= 1 {
@@ -362,7 +380,7 @@ fn group_sources(
     }
     build_user_failover_members_dto(
         group,
-        Some(planned_member_vid),
+        member_vid,
         group_name,
         &target.name,
         &app_state.member_health,
@@ -395,24 +413,25 @@ async fn plan_item(
     let name = item.header.title.to_string();
     let is_live_without_archive = item.header.item_type.is_live() && archive.is_none();
     let (played_vid, source, sources, facts, way, item_type) = match (&resolved, is_live_without_archive) {
-        (ResolvedStreamTarget::Group(group), true) => {
-            let chosen = plan_group_live(app_state, group, virtual_id, client, failed_sources)?;
+        (ResolvedStreamTarget::Member { group, index }, true)
+            if group.members.get(*index).is_some_and(|member| !failed_sources.contains(&member.member_vid.get())) =>
+        {
+            let facts = title_facts(app_state, &item);
+            let way = decide(&facts, client)?;
+            let sources = group_sources(app_state, user, target, group, Some(virtual_id), &name);
+            (virtual_id, Some(virtual_id), sources, facts, way, item.header.item_type)
+        }
+        (ResolvedStreamTarget::Group(group) | ResolvedStreamTarget::Member { group, .. }, true) => {
+            let chosen = plan_group_live(app_state, target.id, group, client, failed_sources).await?;
             let sources = group_sources(app_state, user, target, group, chosen.member_vid, &name);
             (
                 chosen.played_vid,
-                Some(chosen.member_vid),
+                Some(chosen.played_vid),
                 sources,
                 chosen.facts,
                 chosen.way,
                 chosen.item.header.item_type,
             )
-        }
-        (ResolvedStreamTarget::Member { group, index }, true) => {
-            let facts = title_facts(app_state, &item);
-            let way = decide(&facts, client)?;
-            let member_vid = group.members.get(*index).map_or(virtual_id, |member| member.member_vid.get());
-            let sources = group_sources(app_state, user, target, group, member_vid, &name);
-            (virtual_id, Some(member_vid), sources, facts, way, item.header.item_type)
         }
         _ => {
             let facts = title_facts(app_state, &item);

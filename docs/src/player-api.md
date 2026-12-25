@@ -1092,14 +1092,20 @@ Instead of `virtual_id`, a request can name one of these:
 
 `client` says what the browser can play, codecs carry their ffprobe names. `start_secs` is optional and names the second
 a film or an episode shall begin with. It only counts when the answer has a `part`. `replaces` is optional: that session ends and
-the new one takes over its place. Send it when the user switches titles. `failed_sources` is optional and lists up to 64 member
-virtual ids that the browser could not decode (more than 64 entries is rejected as an invalid request body).
+the new one takes over its place. Send it when the user switches titles. `failed_sources` is optional and lists up to 64
+values of `source` from earlier answers that the browser could not play (more entries are rejected as an invalid request
+body).
 
-For a live channel without archive whose id is a failover group, the server checks its members in order, skips ids listed in
-`failed_sources`, and plans the first member the browser can play. It keeps the group id when it picks the first member with
-`failed_sources` empty, and uses the chosen member virtual id otherwise; the returned `title` stays the group name. If no member
-is accepted, it returns the refusal of the first checked member, or `unsupported_video` when every member is in `failed_sources`.
-Requesting a member virtual id directly plans that member without replacing it.
+A live channel can be a failover group. While the browser can play every member the group may pick, the group plays as
+such and keeps its shared stream and its order by quality. Otherwise the server picks the first member the browser can
+play. When the picture fails although the server expected it to play, add the `source` of the answer to `failed_sources`
+and start again with `replaces`: the server then goes through the members in order and skips the ones in the list. If no
+member is left, the answer is the refusal of the first member that was checked, or `unsupported_video`. The `title` stays
+the name of the group.
+
+The id of a member can be played directly, for example after the user picked it from `sources`. It is only replaced by
+another member once it is in `failed_sources`. When the shared stream of the group plays a different member at that
+moment, the picked one opens a connection of its own.
 
 ```json
 {
@@ -1118,10 +1124,10 @@ second `offset_secs` of the film, which lasts `duration_secs`. That field is mis
 stream begins with the picture group around that second. It cannot be searched beyond what has been loaded: to jump,
 start a new session with another `start_secs` and `replaces`.
 
-`source` (integer, omitted otherwise) names the planned member virtual id when playing a failover group or one of its members,
-so the page can pass it in `failed_sources` if browser decoding fails. `sources` (array, omitted when empty) lists the group's
-redacted failover members in order (same shape as `members` in `GET /api/v1/me/channels/{vid}/failover-members`) when
-`player_features.source_switch` is enabled and the group has more than one member.
+`source` (integer, only for a failover group or one of its members) says what plays: the id of the group or of a member.
+`sources` (array, omitted when empty) lists the members of the group in the shape of `members` in
+`GET /api/v1/me/channels/{vid}/failover-members`. It needs the right `player_features.source_switch` and a group with more
+than one member. `current` marks the member that plays; no member is marked while the group has not picked one yet.
 
 `mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
 token, because a video element cannot send one, so treat the session id like a password.

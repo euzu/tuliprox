@@ -321,7 +321,7 @@ async fn failover_group_picks_first_supported_member_and_reports_source() {
 }
 
 #[tokio::test]
-async fn failover_group_keeps_group_id_for_unknown_first_member_until_failed() {
+async fn failover_group_plays_as_such_until_it_failed_then_member_by_member() {
     let env = GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[None, Some("h264")]);
     let player = PlayerEnv::new(env.build().await, 2, true);
     let solis_vid = player.env.member_vid("solis");
@@ -329,13 +329,18 @@ async fn failover_group_keeps_group_id_for_unknown_first_member_until_failed() {
 
     let first = player.started(player.env.group_vid, None).await;
     assert!(first.url.ends_with(&format!("/{}.m3u8", player.env.group_vid)), "url={}", first.url);
-    assert_eq!(first.source, Some(solis_vid));
+    assert_eq!(first.source, Some(player.env.group_vid));
 
-    let (second, _) =
-        player.started_with_failed_sources(player.env.group_vid, Some(&first.session_id), &[solis_vid]).await;
-    assert!(second.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", second.url);
-    assert_eq!(second.source, Some(xandar_vid));
-    assert_eq!(second.title, "ZDF HD");
+    let mut failed = vec![player.env.group_vid];
+    let mut previous = first.session_id;
+    for member_vid in [solis_vid, xandar_vid] {
+        let (next, _) = player.started_with_failed_sources(player.env.group_vid, Some(&previous), &failed).await;
+        assert!(next.url.ends_with(&format!("/{member_vid}.m3u8")), "url={}", next.url);
+        assert_eq!(next.source, Some(member_vid));
+        assert_eq!(next.title, "ZDF HD");
+        failed.push(member_vid);
+        previous = next.session_id;
+    }
     assert_eq!(player.env.origin_hits("solis"), 0);
     assert_eq!(player.env.origin_hits("xandar"), 0);
 }
@@ -368,7 +373,7 @@ async fn failover_group_with_all_members_failed_returns_unsupported_video() {
 }
 
 #[tokio::test]
-async fn direct_member_request_is_not_replaced_on_unsupported_codec() {
+async fn direct_member_request_is_only_replaced_after_it_failed() {
     let env =
         GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[Some("hevc"), Some("h264")]);
     let player = PlayerEnv::new(env.build().await, 2, true);
@@ -381,6 +386,9 @@ async fn direct_member_request_is_not_replaced_on_unsupported_codec() {
     let chosen = player.started(xandar_vid, None).await;
     assert!(chosen.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", chosen.url);
     assert_eq!(chosen.source, Some(xandar_vid));
+
+    let (next, _) = player.started_with_failed_sources(solis_vid, Some(&chosen.session_id), &[solis_vid]).await;
+    assert_eq!(next.source, Some(xandar_vid));
 }
 
 #[tokio::test]
@@ -399,13 +407,16 @@ async fn session_sources_depend_on_source_switch_and_group_size() {
         player.started_with_failed_sources(player.env.group_vid, Some(&without_switch.session_id), &[]).await;
     assert_eq!(with_switch.sources.len(), 2);
     assert!(with_json.get("sources").is_some());
-    assert_eq!(with_switch.sources[0].member_vid, solis_vid);
-    assert!(with_switch.sources[0].current);
-    assert_eq!(with_switch.sources[1].member_vid, xandar_vid);
-    assert!(!with_switch.sources[1].current);
+    let marked = |session: &WebPlayerSessionDto| {
+        session.sources.iter().map(|source| (source.member_vid, source.current)).collect::<Vec<_>>()
+    };
+    // Nothing plays yet, so nobody knows which member the group will pick.
+    assert_eq!(marked(&with_switch), [(solis_vid, false), (xandar_vid, false)]);
+    let (member, _) = player.started_with_failed_sources(xandar_vid, Some(&with_switch.session_id), &[]).await;
+    assert_eq!(marked(&member), [(solis_vid, false), (xandar_vid, true)]);
 
     let (plain, plain_json) =
-        player.started_with_failed_sources(player.env.plain_vid, Some(&with_switch.session_id), &[]).await;
+        player.started_with_failed_sources(player.env.plain_vid, Some(&member.session_id), &[]).await;
     assert_eq!(plain.source, None);
     assert_eq!(plain.sources, Vec::new());
     assert!(plain_json.get("source").is_none());
@@ -414,9 +425,8 @@ async fn session_sources_depend_on_source_switch_and_group_size() {
     let single_env = GroupPlaybackEnv::builder(&["solis"]).hls();
     let single_player = PlayerEnv::new(single_env.build().await, 2, true);
     single_player.update_viewer(|user| user.player_features.source_switch = true);
-    let single_solis_vid = single_player.env.member_vid("solis");
     let (single, single_json) = single_player.started_with_failed_sources(single_player.env.group_vid, None, &[]).await;
-    assert_eq!(single.source, Some(single_solis_vid));
+    assert_eq!(single.source, Some(single_player.env.group_vid));
     assert_eq!(single.sources, Vec::new());
     assert!(single_json.get("sources").is_none());
 }
