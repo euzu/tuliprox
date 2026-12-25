@@ -267,6 +267,7 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
         let (websocket, auth) = (Rc::clone(&services.websocket), Rc::clone(&services.auth));
         let event = Rc::clone(&services.event);
         use_effect_with((), move |()| {
+            let reconnect_guard = Rc::clone(&guard);
             auth.show_recordings();
             websocket.connect_ws_with_backoff();
             let request_snapshot = {
@@ -291,7 +292,11 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
                     tasks.set(Some(Rc::clone(&latest.1)));
                 }
                 EventMessage::RecordingUnavailable { .. } => failed.set(true),
-                EventMessage::WebSocketStatus(true) => request_snapshot(),
+                EventMessage::WebSocketStatus(true) => {
+                    // A restarted server counts its revisions anew.
+                    reconnect_guard.borrow_mut().reset();
+                    request_snapshot();
+                }
                 _ => {}
             });
             move || event.unsubscribe(sub_id)

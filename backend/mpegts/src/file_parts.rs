@@ -24,8 +24,11 @@ const CLOCK_BYTES: u64 = 256 * 1024;
 const LONGEST_CLOCK_SEARCH: u64 = 4 * 1024 * 1024;
 const KEYFRAME_STEP: u64 = 1024 * 1024;
 const PART_LENGTH: Duration = Duration::from_secs(8);
-/// Bounds the reads for a long recording, whose parts get longer instead.
-const MAX_PARTS: u64 = 720;
+/// Bounds the reads for a long recording. Parts between two probes share the time between them.
+const MAX_PROBES: u64 = 720;
+const MAX_PARTS_PER_PROBE: u64 = 32;
+/// Probes without a clock value until the search for the others is given up.
+const MAX_MISSES: usize = 8;
 /// Size of a part when the clock says nothing about the whole file.
 const PART_BYTES: u64 = 8 * 1024 * 1024;
 /// Bytes per second a recording can plausibly have.
@@ -102,6 +105,10 @@ fn plausible_time(from: Option<u64>, to: Option<u64>, bytes: u64) -> Option<Dura
 impl TsFileParts {
     /// Plans the parts of `stretch`. The program tables are read from the start of the file.
     pub fn plan<R: Read + Seek>(file: &mut R, stretch: Range<u64>) -> Result<Self> {
+        Self::plan_with(file, stretch, MAX_PROBES)
+    }
+
+    fn plan_with<R: Read + Seek>(file: &mut R, stretch: Range<u64>, max_probes: u64) -> Result<Self> {
         let unusable = |reason: &str| Error::new(ErrorKind::InvalidData, reason.to_string());
         let head = read_at(file, 0..HEAD_BYTES)?;
         let program = parse_pat_pmt_metadata(&head).ok_or_else(|| unusable("no program tables with a picture"))?;
@@ -121,34 +128,49 @@ impl TsFileParts {
             None => None,
         };
         let total = plausible_time(first.map(|(_, value)| value), last, bytes);
-        let count = total
-            .map_or(bytes.div_ceil(PART_BYTES), |total| total.as_secs() / PART_LENGTH.as_secs())
-            .clamp(1, MAX_PARTS.min(bytes / TS_PACKET_SIZE as u64));
+        let packets = bytes / TS_PACKET_SIZE as u64;
+        let wanted =
+            total.map_or(bytes.div_ceil(PART_BYTES), |total| total.as_secs() / PART_LENGTH.as_secs()).clamp(1, packets);
+        let probes = wanted.min(max_probes);
+        let pieces = wanted.div_ceil(probes).min(MAX_PARTS_PER_PROBE).min(packets / probes);
+        let step = bytes / (probes * pieces);
 
-        let cut = |number: u64| stretch.start + bytes / count * number;
+        let cut = |number: u64| stretch.start + step * number;
         let mut clocks = Vec::new();
-        for number in 0..count {
-            let found = clock_after(file, cut(number), stretch.end, clock_pid)?;
+        let mut misses = if clock_pid.is_some() { 0 } else { MAX_MISSES };
+        for probe in 0..probes {
+            let found = if misses < MAX_MISSES {
+                clock_after(file, cut(probe * pieces), stretch.end, clock_pid)?
+            } else {
+                None
+            };
+            misses += usize::from(found.is_none());
             clocks.push(found.map(|(_, value)| value));
         }
         clocks.push(last);
-        let times: Vec<_> = clocks.windows(2).map(|pair| plausible_time(pair[0], pair[1], bytes / count)).collect();
+        let times: Vec<_> = clocks.windows(2).map(|pair| plausible_time(pair[0], pair[1], step * pieces)).collect();
 
-        // A part whose clock jumps takes as long as the others do on average.
+        // A probe whose clock jumps takes as long as the others do on average.
         let known: Vec<_> = times.iter().flatten().collect();
         let average = u32::try_from(known.len())
             .ok()
             .filter(|count| *count > 0)
-            .map_or(PART_LENGTH, |count| known.iter().copied().sum::<Duration>() / count);
-        let parts = (0..count)
-            .zip(&times)
-            .map(|(number, time)| TsFilePart {
-                cut: cut(number),
-                duration: time.unwrap_or(average),
-                discontinuity: number > 0
-                    && times.get(usize::try_from(number - 1).unwrap_or(0)).is_some_and(Option::is_none),
-            })
-            .collect();
+            .map_or(PART_LENGTH * u32::try_from(pieces).unwrap_or(1), |count| {
+                known.iter().copied().sum::<Duration>() / count
+            });
+        let mut parts = Vec::new();
+        let mut jumped = false;
+        for (probe, time) in (0..probes).zip(&times) {
+            for piece in 0..pieces {
+                parts.push(TsFilePart {
+                    cut: cut(probe * pieces + piece),
+                    duration: time.unwrap_or(average) / u32::try_from(pieces).unwrap_or(1),
+                    discontinuity: jumped,
+                });
+                // The jump may lie in any piece of the probe.
+                jumped = time.is_none();
+            }
+        }
         Ok(Self {
             codecs: ts_codecs(&header).unwrap_or_default(),
             header,
@@ -270,6 +292,46 @@ mod tests {
         assert_eq!(marked.iter().filter(|marked| **marked).count(), 1, "{marked:?}");
         assert!(planned.parts.iter().all(|part| part.duration > Duration::ZERO));
         assert!(planned.parts.iter().all(|part| part.duration < Duration::from_mins(2)));
+    }
+
+    #[test]
+    fn a_long_recording_has_more_parts_than_probes() {
+        let file = recording(64, |second| second * SECOND);
+        let end = file.len() as u64;
+        let mut reader = Cursor::new(&file);
+        let planned = TsFileParts::plan_with(&mut reader, 0..end, 2).expect("parts");
+        assert_eq!(planned.parts.len(), 8);
+        assert!(planned.parts.iter().all(|part| part.duration.as_secs().abs_diff(8) <= 1 && !part.discontinuity));
+        let ranges: Vec<_> =
+            (0..8).map(|number| planned.borders(number).expect("part").locate(&mut reader).expect("read")).collect();
+        assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start && !pair[0].is_empty()));
+        assert_eq!(ranges[7].end, end);
+    }
+
+    #[test]
+    fn a_file_without_a_clock_is_not_searched_again_and_again() {
+        struct Counting(Cursor<Vec<u8>>, u64);
+        impl Read for Counting {
+            fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+                let read = self.0.read(buffer)?;
+                self.1 += read as u64;
+                Ok(read)
+            }
+        }
+        impl Seek for Counting {
+            fn seek(&mut self, position: SeekFrom) -> Result<u64> { self.0.seek(position) }
+        }
+        let mut file = [pat(0), video_pmt(0)].concat();
+        let packet = video_cont(false);
+        while file.len() < 40 * 1024 * 1024 {
+            file.extend(&packet);
+        }
+        let end = file.len() as u64;
+        let mut reader = Counting(Cursor::new(file), 0);
+        let planned = TsFileParts::plan(&mut reader, 0..end).expect("parts");
+        assert_eq!(planned.parts.len(), 6);
+        assert!(planned.parts.iter().all(|part| part.duration == PART_LENGTH));
+        assert!(reader.1 <= HEAD_BYTES + LONGEST_CLOCK_SEARCH, "{}", reader.1);
     }
 
     #[test]

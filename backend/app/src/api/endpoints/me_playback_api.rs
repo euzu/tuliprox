@@ -11,7 +11,7 @@ use crate::{
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
-            me_recording_playback::{allowed_conversions, may_watch, RecordedTitle},
+            me_recording_playback::{allowed_conversions, RecordedTitle},
             xtream_api::{xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
         model::{
@@ -269,13 +269,15 @@ async fn start_session(
             plan_item(&app_state, user, &api_user.target, *virtual_id, &request.client).await
         }
         WebPlayerTitleDto::RecordingId(id) => {
-            RecordedTitle::open(&app_state, &api_user.claims, id, &request.client).await.map(|recording| Planned {
-                mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
-                file: recording.entry_file(),
-                name: String::new(),
-                is_live: false,
-                cut_live: None,
-                title: PlayerTitle::Recording(Arc::new(recording)),
+            RecordedTitle::open(&app_state, api_user.claims.clone(), id, &request.client).await.map(|recording| {
+                Planned {
+                    mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
+                    file: recording.entry_file(),
+                    name: String::new(),
+                    is_live: false,
+                    cut_live: None,
+                    title: PlayerTitle::Recording(Arc::new(recording)),
+                }
             })
         }
     };
@@ -378,7 +380,7 @@ async fn keep_session(
         PlayerTitle::Playlist(item) => {
             visible_title(&app_state, user, &api_user.target, item.virtual_id).await.is_some()
         }
-        PlayerTitle::Recording(recording) => may_watch(&app_state, &api_user.claims, &recording.id).await,
+        PlayerTitle::Recording(recording) => recording.may_be_watched(&app_state).await,
     };
     if allowed && session_owner(&app_state, &session).is_some() {
         return StatusCode::NO_CONTENT;
@@ -519,6 +521,9 @@ async fn play(
             match (title, segments) {
                 (_, Some(segments)) => segment_response(&segments, &file).await,
                 (PlayerTitle::Recording(recording), None) => {
+                    if !recording.may_be_watched(&app_state).await {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
                     recording.respond(&app_state, &file, &headers, is_head).await
                 }
                 (PlayerTitle::Playlist(_), None) => StatusCode::NOT_FOUND.into_response(),

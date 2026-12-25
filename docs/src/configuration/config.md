@@ -1811,6 +1811,9 @@ The player has these pages:
   and series.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title.
+* **Recordings**: the finished recordings the user may watch, for users whose `recording` level is `read` or higher.
+  Transport stream files can be watched from any position. MP4, M4V, MOV and WebM files are played as they are, other
+  files such as MKV cannot be played here. The position in a recording is not saved.
 
 When an episode ends, the next one starts after 10 seconds unless it is cancelled. The next episode is known when the
 series was opened from its details page, not from *Continue watching*.

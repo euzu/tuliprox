@@ -2,6 +2,7 @@
 //! request, other files are played as they are.
 
 use crate::api::{
+    auth_middleware::effective_permissions,
     endpoints::recording_media_api::{build_response, resolve_for_open, serve_range_parts, ResolvedMedia},
     model::{convert_sound, sound_fits, AppState},
 };
@@ -37,7 +38,9 @@ enum Delivery {
 
 /// A recording somebody watches.
 pub struct RecordedTitle {
-    pub id: String,
+    id: String,
+    /// Who opened it.
+    claims: Claims,
     media: ResolvedMedia,
     delivery: Delivery,
 }
@@ -53,11 +56,6 @@ impl PartialEq for RecordedTitle {
 }
 
 impl Eq for RecordedTitle {}
-
-/// Whether the user may still watch the recording, and it is still there.
-pub(super) async fn may_watch(app_state: &AppState, claims: &Claims, id: &str) -> bool {
-    resolve_for_open(app_state, claims, id, None).await.is_ok()
-}
 
 /// How many sound conversions the server allows at once.
 pub(super) async fn allowed_conversions(app_state: &AppState) -> usize {
@@ -100,11 +98,11 @@ impl RecordedTitle {
     /// Looks the recording up for a user and picks the way it is played.
     pub(super) async fn open(
         app_state: &AppState,
-        claims: &Claims,
+        claims: Claims,
         id: &str,
         client: &WebPlayerClientDto,
     ) -> Result<Self, WebPlayerRefusalDto> {
-        let media = resolve_for_open(app_state, claims, id, None).await.map_err(|_| WebPlayerRefusalDto::NotFound)?;
+        let media = resolve_for_open(app_state, &claims, id, None).await.map_err(|_| WebPlayerRefusalDto::NotFound)?;
         let extension =
             media.path().extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
         let delivery = match extension.as_str() {
@@ -127,7 +125,13 @@ impl RecordedTitle {
             _ if container_fits(&extension, client) => Delivery::File { extension },
             _ => return Err(WebPlayerRefusalDto::UnsupportedContainer),
         };
-        Ok(Self { id: id.to_string(), media, delivery })
+        Ok(Self { id: id.to_string(), claims, media, delivery })
+    }
+
+    /// Whether the user may still watch the recording, and it is still there.
+    pub(super) async fn may_be_watched(&self, app_state: &Arc<AppState>) -> bool {
+        let claims = Claims { permissions: effective_permissions(app_state, &self.claims), ..self.claims.clone() };
+        resolve_for_open(app_state, &claims, &self.id, None).await.is_ok()
     }
 
     pub(super) fn is_hls(&self) -> bool { matches!(self.delivery, Delivery::Parts { .. }) }
@@ -212,6 +216,9 @@ impl RecordedTitle {
             return Ok(Body::from_stream(ReaderStream::new(part)));
         }
         let max = allowed_conversions(app_state).await;
+        if max == 0 {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
         let gate = &app_state.player_sessions.conversions;
         let _permit = gate.acquire(max, CONVERSION_PATIENCE).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         convert_sound(part).await.map(Body::from).map_err(|err| {
@@ -361,8 +368,9 @@ mod tests {
     async fn the_parts_of_the_playlist_make_up_the_recording() {
         let file = recording(60, 0x0F);
         let (dir, state) = server_with("news.ts", &file).await;
-        let title = RecordedTitle::open(&state, &claims("ann"), "news.ts", &client()).await.expect("title");
+        let title = RecordedTitle::open(&state, claims("ann"), "news.ts", &client()).await.expect("title");
         assert!(title.is_hls());
+        assert!(title.may_be_watched(&state).await);
         let (status, text) = ask(&title, &state, &title.entry_file()).await;
         assert_eq!(status, StatusCode::OK);
         let text = String::from_utf8(text).unwrap();
@@ -383,13 +391,13 @@ mod tests {
         }
         std::fs::remove_file(dir.path().join("news.ts")).unwrap();
         assert_eq!(ask(&title, &state, "part-0.ts").await.0, StatusCode::NOT_FOUND, "deleted meanwhile");
-        assert!(!may_watch(&state, &claims("ann"), "news.ts").await);
+        assert!(!title.may_be_watched(&state).await);
     }
 
     #[tokio::test]
     async fn a_file_the_browser_knows_is_sent_as_it_is() {
         let (_dir, state) = server_with("film.mp4", b"0123456789").await;
-        let title = RecordedTitle::open(&state, &claims("ann"), "film.mp4", &client()).await.expect("title");
+        let title = RecordedTitle::open(&state, claims("ann"), "film.mp4", &client()).await.expect("title");
         assert!(!title.is_hls());
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, header::HeaderValue::from_static("bytes=2-4"));
@@ -405,7 +413,7 @@ mod tests {
         let (_dir, state) = server_with("news.ts", &recording(10, 0x0F)).await;
         let open = |user: &'static str, client: WebPlayerClientDto| {
             let state = Arc::clone(&state);
-            async move { RecordedTitle::open(&state, &claims(user), "news.ts", &client).await.err() }
+            async move { RecordedTitle::open(&state, claims(user), "news.ts", &client).await.err() }
         };
         assert_eq!(open("ann", client()).await, None);
         assert_eq!(open("bob", client()).await, Some(WebPlayerRefusalDto::NotFound), "private to ann");
@@ -415,7 +423,7 @@ mod tests {
         assert_eq!(open("ann", hevc_only).await, Some(WebPlayerRefusalDto::UnsupportedVideo));
 
         let (_dir, state) = server_with("film.mkv", b"matroska").await;
-        let refusal = RecordedTitle::open(&state, &claims("ann"), "film.mkv", &client()).await.err();
+        let refusal = RecordedTitle::open(&state, claims("ann"), "film.mkv", &client()).await.err();
         assert_eq!(refusal, Some(WebPlayerRefusalDto::UnsupportedContainer));
     }
 
