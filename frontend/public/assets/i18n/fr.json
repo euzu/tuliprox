@@ -3654,6 +3654,7 @@
     "WEB_PLAYER_USER_MISSING": "Il manque un utilisateur ? Activez le lecteur web et l'API du lecteur pour l'utilisateur ou le plan, dans les fonctions du lecteur.",
     "WEB_PLAYER_NO_USERS": "Aucun utilisateur ne peut encore utiliser le lecteur web. Activez le lecteur web et l'API du lecteur pour un utilisateur ou un plan, dans les fonctions du lecteur.",
     "WEB_PLAYER_USERS_FAILED": "Les utilisateurs n'ont pas pu être chargés.",
+    "WEB_PLAYER_UNSAVED_CHANGES": "Des modifications ne sont pas enregistrées. Enregistrez-les ou annulez-les avant d'ouvrir le lecteur.",
     "WEB_PLAYER_OPEN_FAILED": "Le lecteur n'a pas pu être ouvert avec cet utilisateur. Le compte est peut-être limité à d'autres réseaux.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "Aucune chaîne n'est disponible pour vous.",

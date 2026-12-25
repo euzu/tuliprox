@@ -3654,6 +3654,7 @@
     "WEB_PLAYER_USER_MISSING": "Ein Benutzer fehlt? Schalte beim Benutzer oder im Plan unter Player-Funktionen den Web-Player und die Player-API ein.",
     "WEB_PLAYER_NO_USERS": "Noch kann kein Benutzer den Web-Player nutzen. Schalte bei einem Benutzer oder in einem Plan unter Player-Funktionen den Web-Player und die Player-API ein.",
     "WEB_PLAYER_USERS_FAILED": "Die Benutzer konnten nicht geladen werden.",
+    "WEB_PLAYER_UNSAVED_CHANGES": "Es gibt ungespeicherte Änderungen. Speichere oder verwirf sie, bevor du den Player öffnest.",
     "WEB_PLAYER_OPEN_FAILED": "Der Player konnte nicht als dieser Benutzer geöffnet werden. Das Konto ist vielleicht auf andere Netzwerke beschränkt.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "Für dich sind keine Sender verfügbar.",

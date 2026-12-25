@@ -3654,6 +3654,7 @@
     "WEB_PLAYER_USER_MISSING": "Bir kullanıcı eksik mi? Kullanıcıda veya planda, oynatıcı özellikleri altında web oynatıcısını ve oynatıcı API'sini aç.",
     "WEB_PLAYER_NO_USERS": "Henüz hiçbir kullanıcı web oynatıcısını kullanamıyor. Bir kullanıcıda veya planda, oynatıcı özellikleri altında web oynatıcısını ve oynatıcı API'sini aç.",
     "WEB_PLAYER_USERS_FAILED": "Kullanıcılar yüklenemedi.",
+    "WEB_PLAYER_UNSAVED_CHANGES": "Kaydedilmemiş değişiklikler var. Oynatıcıyı açmadan önce kaydedin veya geri alın.",
     "WEB_PLAYER_OPEN_FAILED": "Oynatıcı bu kullanıcı olarak açılamadı. Hesap başka ağlarla sınırlı olabilir.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "Senin için kullanılabilir kanal yok.",

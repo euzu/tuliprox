@@ -90,6 +90,7 @@ pub const fn show_stream_history_nav(has_system_read: bool, stream_history_enabl
 #[derive(Debug, Clone, Copy, Default)]
 struct NavAccess {
     admin: bool,
+    web_player: bool,
     system_read: bool,
     config_read: bool,
     source_read: bool,
@@ -108,6 +109,7 @@ impl NavAccess {
     fn new(auth: &AuthService, props: &SidebarProps) -> Self {
         Self {
             admin: auth.is_admin(),
+            web_player: auth.is_signed_in_admin(),
             system_read: auth.has_permission(Permission::SystemRead),
             config_read: auth.has_permission(Permission::ConfigRead),
             source_read: auth.has_permission(Permission::SourceRead),
@@ -167,7 +169,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.system_read, NavEntry::new(ViewType::Logs, "Log", "LABEL.LOGS")),
                 (access.jobs_read, NavEntry::new(ViewType::Jobs, "Hourglass", "LABEL.JOBS")),
                 (access.show_stream_history, NavEntry::new(ViewType::StreamHistory, "Clock", "LABEL.STREAM_HISTORY")),
-                (access.admin, NavEntry::new(ViewType::WebPlayer, "PlayArrowOutline", "LABEL.WEB_PLAYER")),
+                (access.web_player, NavEntry::new(ViewType::WebPlayer, "PlayArrowOutline", "LABEL.WEB_PLAYER")),
             ],
         ),
         nav_section(
@@ -503,6 +505,7 @@ mod tests {
     fn full_access() -> NavAccess {
         NavAccess {
             admin: true,
+            web_player: true,
             system_read: true,
             config_read: true,
             source_read: true,

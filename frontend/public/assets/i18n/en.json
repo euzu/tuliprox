@@ -3654,6 +3654,7 @@
     "WEB_PLAYER_USER_MISSING": "A user is missing here? Turn on the web player and the player API for the user or the plan, under Player features.",
     "WEB_PLAYER_NO_USERS": "No user can use the web player yet. Turn on the web player and the player API for a user or a plan, under Player features.",
     "WEB_PLAYER_USERS_FAILED": "The users could not be loaded.",
+    "WEB_PLAYER_UNSAVED_CHANGES": "There are unsaved changes. Save or discard them before you open the player.",
     "WEB_PLAYER_OPEN_FAILED": "The player could not be opened as this user. The account may be limited to other networks.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "No channels are available to you.",

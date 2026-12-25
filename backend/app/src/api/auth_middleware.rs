@@ -374,10 +374,19 @@ pub async fn validator_admin(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    match authorize_role(&app_state, &token, &mut request, Claims::is_admin).await {
-        Ok(()) => next.run(request).await,
-        Err(err) => rejection_for(err),
+    if let Err(err) = authorize_role(&app_state, &token, &mut request, Claims::is_admin).await {
+        return rejection_for(err);
     }
+    // The role stands in the token; a user who left the admin group since then keeps the token until it expires.
+    let still_admin = request.extensions().get::<VerifiedClaims>().is_some_and(|VerifiedClaims(claims)| {
+        let config = app_state.app_config.config.load();
+        let web_auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref());
+        web_auth.and_then(|web_auth| web_auth.is_admin_if_known(&claims.username)).unwrap_or(true)
+    });
+    if !still_admin {
+        return rejection_for(AuthError::Forbidden);
+    }
+    next.run(request).await
 }
 
 pub async fn validator_api_user(

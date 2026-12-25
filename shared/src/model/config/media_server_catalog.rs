@@ -190,7 +190,9 @@ fn capture_references(template: &str) -> impl Iterator<Item = &str> {
             continue;
         }
         let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
-            braced.split_once('}')?
+            // Without the closing brace the dollar sign is plain text.
+            let Some(reference) = braced.split_once('}') else { continue };
+            reference
         } else {
             rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()))
         };

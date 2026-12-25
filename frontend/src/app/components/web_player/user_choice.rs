@@ -2,7 +2,7 @@ use crate::{
     app::components::{
         loading_indicator::LoadingIndicator, DropDownOption, DropDownSelection, PageHeader, Select, TextButton,
     },
-    hooks::use_service_context,
+    hooks::{has_unsaved_changes, use_service_context},
     i18n::use_translation,
     services::{play_as_user, WebPlayerService},
     utils::{get_local_storage_item, set_local_storage_item},
@@ -69,6 +69,11 @@ pub fn WebPlayerUserChoice() -> Html {
         let (services, translate) = (services.clone(), translate.clone());
         Callback::from(move |_: String| {
             let Some(username) = chosen.clone() else { return };
+            // The player replaces the page. Asked by the browser, a "stay" would come after the sign-in changed.
+            if has_unsaved_changes() {
+                services.toastr.error(translate.t("MESSAGES.WEB_PLAYER_UNSAVED_CHANGES"));
+                return;
+            }
             let (opening, services, translate) = (opening.clone(), services.clone(), translate.clone());
             opening.set(true);
             spawn_local(async move {

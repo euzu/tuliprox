@@ -75,7 +75,7 @@ async fn open_web_player(
 
 /// Only with web authentication: without it there are no tokens a player call could carry.
 ///
-/// The role stands in the token, the permission is read live: whoever lost the admin group is refused at once.
+/// Group and permission are read live: whoever lost the admin group is refused at once.
 pub fn web_player_access_api_register(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/web-player/users", get(list_web_player_users).post(open_web_player))
@@ -101,8 +101,9 @@ mod tests {
         Router,
     };
     use shared::model::{
-        permission::PERM_ALL, ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus,
-        TargetUserDto, UserId, WebAuthConfigDto, WebUiConfigDto,
+        permission::{Permission, PermissionSet, PERM_ALL},
+        ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus, TargetUserDto, UserId,
+        WebAuthConfigDto, WebUiConfigDto,
     };
     use std::{collections::HashMap, net::SocketAddr, sync::Arc};
     use tower::ServiceExt;
@@ -264,8 +265,15 @@ mod tests {
         let version = crate::model::WebAuthConfig::pwd_version_from_hash(&password_hash);
         let token = create_jwt_admin(auth, "bob", version).expect("token");
         let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
-        for (groups, expected) in [(vec!["admin".to_string()], StatusCode::OK), (Vec::new(), StatusCode::FORBIDDEN)] {
+        for (groups, expected) in [
+            (vec!["admin".to_string()], StatusCode::OK),
+            (Vec::new(), StatusCode::FORBIDDEN),
+            (vec!["user_editors".to_string()], StatusCode::FORBIDDEN),
+        ] {
             let auth = config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).expect("auth");
+            let mut permissions = PermissionSet::new();
+            permissions.set(Permission::UserWrite);
+            auth.t_groups = Some(vec![crate::model::RbacGroup { name: "user_editors".to_string(), permissions }]);
             auth.t_users = Some(vec![crate::model::WebUiUser {
                 username: "bob".to_string(),
                 password_hash: password_hash.clone(),
@@ -274,6 +282,7 @@ mod tests {
             app_state.app_config.config.store(Arc::new(config.clone()));
             let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
             let body = r#"{"username":"Alice"}"#;
+            assert_eq!(call(app.clone(), "GET", "/web-player/users", &token, "").await.0, expected);
             assert_eq!(call(app, "POST", "/web-player/users", &token, body).await.0, expected);
         }
     }

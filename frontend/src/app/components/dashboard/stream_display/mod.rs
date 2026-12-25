@@ -333,8 +333,11 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         let set_selected_dto = selected_dto.clone();
         let set_anchor_ref = popup_anchor_ref.clone();
         let set_is_open = popup_is_open.clone();
+        let close_switch = handle_switch_popup_close.clone();
         use_callback((), move |(dto, event): (Rc<StreamInfo>, MouseEvent), ()| {
             if let Some(streams) = event.target_dyn_into::<web_sys::Element>() {
+                // Both menus act on the selected stream; the keyboard opens one without closing the other.
+                close_switch.emit(());
                 set_selected_dto.set(Some(dto));
                 set_anchor_ref.set(Some(streams));
                 set_is_open.set(true);
@@ -348,8 +351,16 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         let set_is_open = switch_popup_is_open.clone();
         let set_failover_members = failover_members.clone();
         let set_loaded = failover_members_loaded.clone();
+        let close_actions = handle_popup_close.clone();
+        let close_switch = handle_switch_popup_close.clone();
+        let open_uid = selected_dto.as_ref().filter(|_| *switch_popup_is_open).map(|stream| stream.uid);
         Callback::from(move |(dto, node_ref): (Rc<StreamInfo>, NodeRef)| {
+            if open_uid == Some(dto.uid) {
+                close_switch.emit(());
+                return;
+            }
             if let Some(element) = node_ref.cast::<web_sys::Element>() {
+                close_actions.emit(());
                 set_selected_dto.set(Some(dto));
                 set_failover_members.set(None);
                 set_loaded.set(false);

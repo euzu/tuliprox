@@ -188,6 +188,12 @@ impl WebAuthConfig {
         permissions
     }
 
+    /// Whether `username` is in the admin group now, or `None` when the principal is not a web user.
+    pub fn is_admin_if_known(&self, username: &str) -> Option<bool> {
+        let user = self.t_users.as_ref()?.iter().find(|candidate| candidate.username.eq_ignore_ascii_case(username))?;
+        Some(user.groups.iter().any(|group| group.eq_ignore_ascii_case("admin")))
+    }
+
     /// The live permissions for `username`, or `None` when the principal is
     /// not a web user at all.
     ///

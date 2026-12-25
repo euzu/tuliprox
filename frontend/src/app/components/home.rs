@@ -68,6 +68,7 @@ struct HomeViewAccess {
     can_read_recordings: bool,
     can_read_job_lanes: bool,
     is_admin: bool,
+    can_watch_as_user: bool,
 }
 
 fn configured_home_fallback(landing_page: ViewType, combine_views_stats_streams: bool) -> ViewType {
@@ -115,7 +116,8 @@ fn is_allowed_home_view(view: ViewType, access: HomeViewAccess) -> bool {
         ViewType::MetadataQueue => access.can_read_playlist,
         ViewType::PlaylistEpg => access.can_read_epg,
         ViewType::FailoverGroups => access.can_read_playlist,
-        ViewType::Rbac | ViewType::WebPlayer => access.is_admin,
+        ViewType::Rbac => access.is_admin,
+        ViewType::WebPlayer => access.can_watch_as_user,
         ViewType::Plugins => access.can_read_system_status,
         ViewType::RecordingLibrary | ViewType::RecordingRules | ViewType::RecordingRuleForm => {
             access.show_recording && access.can_read_recordings
@@ -385,6 +387,7 @@ pub fn Home() -> Html {
         can_read_recordings,
         can_read_job_lanes,
         is_admin,
+        can_watch_as_user: services.auth.is_signed_in_admin(),
     };
     let configured_landing_page = config_context.config.as_ref().map(|app_cfg| {
         app_cfg.config.web_ui.as_ref().and_then(|web_ui| {
@@ -861,6 +864,7 @@ mod tests {
             can_read_recordings: true,
             can_read_job_lanes: true,
             is_admin: true,
+            can_watch_as_user: true,
         }
     }
 
@@ -907,6 +911,7 @@ mod tests {
                 can_read_epg: false,
                 can_read_system_status: false,
                 is_admin: false,
+                can_watch_as_user: false,
                 ..full_access()
             },
         );
@@ -929,6 +934,7 @@ mod tests {
                 can_read_playlist: false,
                 can_read_epg: false,
                 is_admin: false,
+                can_watch_as_user: false,
                 ..full_access()
             },
         );

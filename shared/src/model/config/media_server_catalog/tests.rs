@@ -74,6 +74,7 @@ fn collection_groups_name_only_captures_of_their_pattern() {
     assert_eq!(unknown("^Netflix (.+)$", "$1_new"), Some("1_new".to_string()));
     assert_eq!(unknown("^Netflix (.+)$", "${title}"), Some("title".to_string()));
     assert_eq!(unknown("^Netflix (.+)$", "5 $ and $$9"), None);
+    assert_eq!(unknown("^Netflix (.+)$", "${open $2"), Some("2".to_string()));
 
     let mut media_server = media_server_config_with_library();
     media_server.collection_groups =
