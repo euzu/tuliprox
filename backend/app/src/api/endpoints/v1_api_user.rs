@@ -20,6 +20,47 @@ use std::{path::Path, sync::Arc};
 /// bits as lowercase hex.
 fn generate_music_id() -> String { tuliprox_core::model::generate_music_id() }
 
+struct UserMoveCleanupGuards {
+    progress_path: std::path::PathBuf,
+    favourites_path: std::path::PathBuf,
+    _progress_guard: tuliprox_core::utils::FileWriteGuard,
+    _favourites_guard: tuliprox_core::utils::FileWriteGuard,
+}
+
+async fn acquire_user_move_guards(
+    app_state: &AppState,
+    config_path: &str,
+    username: &str,
+) -> Result<UserMoveCleanupGuards, String> {
+    let progress_path =
+        tuliprox_repository::watch_progress_repository::watch_progress_path(Path::new(config_path), username)
+            .map_err(|err| err.to_string())?;
+    let progress_guard = app_state.app_config.file_locks.write_lock(&progress_path).await;
+    let favourites_path =
+        tuliprox_repository::player_favourites_repository::favourites_path(Path::new(config_path), username)
+            .map_err(|err| err.to_string())?;
+    let favourites_guard = app_state.app_config.file_locks.write_lock(&favourites_path).await;
+    Ok(UserMoveCleanupGuards {
+        progress_path,
+        favourites_path,
+        _progress_guard: progress_guard,
+        _favourites_guard: favourites_guard,
+    })
+}
+
+async fn clear_user_target_state_on_move(app_state: &AppState, guards: UserMoveCleanupGuards) -> Result<(), String> {
+    tuliprox_repository::watch_progress_repository::remove_target_progress_unlocked(
+        &guards.progress_path,
+        &app_state.app_config.file_locks,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    tuliprox_repository::player_favourites_repository::remove_favourites_unlocked(&guards.favourites_path)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 async fn validate_user_filter(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     axum::extract::Json(filter): axum::extract::Json<Option<String>>,
@@ -46,11 +87,8 @@ async fn save_config_api_proxy_user(
     axum::extract::Path(target_name): axum::extract::Path<String>,
     axum::extract::Json(mut credential): axum::extract::Json<ProxyUserCredentialsDto>,
 ) -> impl axum::response::IntoResponse + Send {
-    let api_proxy_file_path = {
-        let paths = app_state.app_config.paths.load();
-        paths.api_proxy_file_path.clone()
-    };
-    let _lock = app_state.app_config.file_locks.write_lock(Path::new(&api_proxy_file_path)).await;
+    let paths = app_state.app_config.paths.load_full();
+    let _lock = app_state.app_config.file_locks.write_lock(Path::new(&paths.api_proxy_file_path)).await;
 
     let runtime_api_proxy = app_state.app_config.api_proxy.load_full();
     let templates = runtime_api_proxy.as_ref().and_then(|config| config.templates.as_deref());
@@ -191,6 +229,7 @@ async fn save_config_api_proxy_user(
         api_proxy.user.len() - 1
     };
 
+    let mut target_changed = false;
     if let Some((user_idx, user_target_idx)) = existing_user_position {
         let mut remove_empty_target = false;
 
@@ -199,6 +238,7 @@ async fn save_config_api_proxy_user(
             api_proxy.user[user_target_idx].credentials[user_idx] = Arc::clone(&new_user);
         } else {
             // Move: remove from old target and insert into new target
+            target_changed = true;
             api_proxy.user[user_target_idx].credentials.remove(user_idx);
             api_proxy.user[target_idx].credentials.push(Arc::clone(&new_user));
             remove_empty_target = api_proxy.user[user_target_idx].credentials.is_empty();
@@ -220,6 +260,18 @@ async fn save_config_api_proxy_user(
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
+    let move_guards = if target_changed {
+        match acquire_user_move_guards(&app_state, &paths.config_path, new_user.username.as_str()).await {
+            Ok(guards) => Some(guards),
+            Err(err) => {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err})))
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
     if let Err(err) = save_api_users(&app_state.app_config, &new_api_proxy).await {
         error!("Failed to save user {}: {err}", new_user.username);
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
@@ -230,6 +282,12 @@ async fn save_config_api_proxy_user(
     if let Err(err) = app_state.app_config.set_api_proxy((*new_api_proxy).clone()) {
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
             .into_response();
+    }
+    if let Some(guards) = move_guards {
+        // The user is saved and live already, so the steps below must still run.
+        if let Err(err) = clear_user_target_state_on_move(&app_state, guards).await {
+            error!("Cannot clear favourites and positions of the old target of {}: {err}", new_user.username);
+        }
     }
     // Point the music state store at the published accounts. State
     // files of accounts that are not published stay on disk.
@@ -1803,6 +1861,135 @@ mod tests {
             live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
         assert_eq!(usernames, vec!["mallory"], "the survivor stays configured");
         assert!(state_path.exists(), "the survivor state file must survive the delete");
+        Ok(())
+    }
+
+    async fn seed_bob_move_state(
+        dir: &std::path::Path,
+        locks: &tuliprox_core::utils::FileLockManager,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf), Box<dyn std::error::Error>> {
+        use shared::model::{WatchProgressKind, WatchProgressUpdateDto};
+        use tuliprox_repository::{
+            player_favourites_repository::{add_favourite, favourites_path},
+            watch_progress_repository::{update_progress, watch_progress_path},
+        };
+
+        let fav_path = favourites_path(dir, "bob")?;
+        let prog_path = watch_progress_path(dir, "bob")?;
+        let progress = |position_secs, duration_secs, series_id| WatchProgressUpdateDto {
+            position_secs,
+            duration_secs: Some(duration_secs),
+            watched: None,
+            series_id,
+            age_secs: None,
+        };
+        add_favourite(&fav_path, locks, shared::model::PlayerFavouriteKind::Movie, 101, 1000, || true).await?;
+        add_favourite(&fav_path, locks, shared::model::PlayerFavouriteKind::Series, 202, 1001, || true).await?;
+        update_progress(&prog_path, locks, WatchProgressKind::Movie, 101, progress(120, 3600, None), 1000, || true)
+            .await?;
+        update_progress(
+            &prog_path,
+            locks,
+            WatchProgressKind::Episode,
+            303,
+            progress(90, 1800, Some(202)),
+            1001,
+            || true,
+        )
+        .await?;
+        update_progress(&prog_path, locks, WatchProgressKind::Recording, 777, progress(45, 600, None), 1002, || true)
+            .await?;
+        Ok((fav_path, prog_path))
+    }
+
+    async fn put_user_target(
+        router: Router,
+        writer: &str,
+        target: &str,
+        credential: &shared::model::ProxyUserCredentialsDto,
+    ) -> Result<StatusCode, Box<dyn std::error::Error>> {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/user/{target}"))
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(credential)?))?,
+            )
+            .await?;
+        Ok(response.status())
+    }
+
+    #[tokio::test]
+    async fn move_user_to_another_target_clears_favourites_and_target_progress_keeping_recordings(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
+        use tuliprox_repository::{
+            player_favourites_repository::list_favourites,
+            watch_progress_repository::{delete_progress_one, get_progress_list, update_progress},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let (app_state, writer) = bob_delete_test_state(&dir, "move-test", false)?;
+        let locks = &app_state.app_config.file_locks;
+        let (fav_path, prog_path) = seed_bob_move_state(dir.path(), locks).await?;
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+
+        // Same-target edit keeps all favourites and watch progress.
+        let same_target = shared::model::ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "newpass".to_string(),
+            ui_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(put_user_target(router.clone(), &writer, "main", &same_target).await?, StatusCode::OK);
+        assert_eq!(list_favourites(&fav_path, locks, None).await?.len(), 2);
+        assert_eq!(get_progress_list(&prog_path, locks, None, None, 100).await?.len(), 3);
+
+        // Moving to another target when save fails leaves favourites and watch progress untouched.
+        let fail_dir = tempfile::tempdir()?;
+        let (fail_state, fail_writer) = bob_delete_test_state(&fail_dir, "move-fail-test", true)?;
+        let fail_locks = &fail_state.app_config.file_locks;
+        let (fail_fav_path, fail_prog_path) = seed_bob_move_state(fail_dir.path(), fail_locks).await?;
+        let fail_router =
+            v1_api_user_register_with_permissions(Router::new(), &fail_state).with_state(Arc::clone(&fail_state));
+        assert_eq!(
+            put_user_target(fail_router, &fail_writer, "other", &same_target).await?,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(list_favourites(&fail_fav_path, fail_locks, None).await?.len(), 2);
+        assert_eq!(get_progress_list(&fail_prog_path, fail_locks, None, None, 100).await?.len(), 3);
+
+        // Successful move clears favourites and movie/episode progress, keeping recording progress.
+        assert_eq!(put_user_target(router.clone(), &writer, "other", &same_target).await?, StatusCode::OK);
+        assert!(!fav_path.exists());
+        assert_eq!(list_favourites(&fav_path, locks, None).await?, Vec::new());
+        assert_eq!(
+            get_progress_list(&prog_path, locks, None, None, 100).await?,
+            vec![WatchProgressDto {
+                kind: WatchProgressKind::Recording,
+                item_id: 777,
+                position_secs: 45,
+                duration_secs: Some(600),
+                watched: false,
+                series_id: None,
+                updated_at: 1002,
+            }]
+        );
+
+        // When only target-bound progress remains, moving again removes the progress file.
+        let movie_progress = WatchProgressUpdateDto {
+            position_secs: 60,
+            duration_secs: Some(600),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
+        update_progress(&prog_path, locks, WatchProgressKind::Movie, 999, movie_progress, 1003, || true).await?;
+        delete_progress_one(&prog_path, locks, WatchProgressKind::Recording, 777).await?;
+        assert_eq!(put_user_target(router, &writer, "third", &same_target).await?, StatusCode::OK);
+        assert!(!prog_path.exists());
         Ok(())
     }
 }

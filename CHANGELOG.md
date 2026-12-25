@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a user who is moved to another target no longer keeps favourites and positions of movies and episodes of the
+  old one, whose ids belong to other titles there. Positions of recordings stay.
+- Fixed: `rate_limit` no longer believes `X-Forwarded-For` from everybody. It finds the client like the other checks,
+  with `reverse_proxy.trusted_proxies`.
 - **Play an entry right from the lists.** Administrators with the playlist read permission get a Play button on the
   cards of the streams view and a Play entry in the menu of the playlist explorer. It opens the channel, movie or
   episode in a dialog with the player of the Web UI. Nothing is loaded from the provider before the button is pressed,

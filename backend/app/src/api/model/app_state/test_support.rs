@@ -313,6 +313,7 @@ fn build_test_app_state(
         shared_stream_manager,
         hls: HlsState::new(Arc::new(HlsProxyManager::new())),
         stalker_resolve_coordinator: crate::api::model::StalkerResolveCoordinator::default(),
+        series_loads: Arc::new(crate::api::model::SeriesLoadCoordinator::default()),
         epg_scans: crate::api::model::EpgScanCoordinator::default(),
         active_users,
         recording: crate::api::model::RecordingState::new(

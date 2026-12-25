@@ -119,6 +119,11 @@ Users in Tuliprox are strictly bound to a specific `target` (defined in `source.
 user
 credentials attached to it.
 
+Moving a user to another target in the Web UI or via the user API clears that user's saved favourites and target-bound
+watch progress (movies and episodes), because those IDs belong to the old target. Watch positions of recordings and
+non-target state (such as music state and user preferences) are kept. Other edits on the same target and failed saves
+leave favourites and watch progress unchanged.
+
 > **Important:** When you define credentials for a `target`, ensure that this target has an output format of `xtream` or
 `m3u` configured in your `source.yml`.
 
