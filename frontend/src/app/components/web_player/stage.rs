@@ -127,6 +127,11 @@ impl Wish {
     /// Whether `session` is what plays now. Once the next title is asked for, the end of the one before says nothing.
     fn plays(&self, session: &str) -> bool { !self.starting && self.session.as_deref() == Some(session) }
 
+    /// Whether `session` plays `title`.
+    fn is_of(&self, session: &WebPlayerSessionDto, title: &WebPlayerTitleDto) -> bool {
+        self.plays(&session.session_id) && self.title.as_ref() == Some(title)
+    }
+
     /// Notes that the browser cannot play `source`. `false` when nothing is left to try.
     fn give_up(&mut self, source: Option<u32>) -> bool {
         let Some(source) = source.filter(|source| !self.failed_sources.contains(source)) else { return false };
@@ -1473,7 +1478,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     // The members stay on offer while another one starts and after a problem.
     let sources = {
         let mut known = known_sources.borrow_mut();
-        if let Some(session) = &session {
+        // Right after a change the session on the page still belongs to the title before.
+        if let Some(session) = session.as_ref().filter(|session| player.wish.borrow().is_of(session, &props.item)) {
             *known = Some((props.item.clone(), session.sources.clone()));
         }
         known.as_ref().filter(|(title, _)| *title == props.item).map(|(_, sources)| sources.clone()).unwrap_or_default()
