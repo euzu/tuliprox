@@ -1304,7 +1304,9 @@ omitted. The list routes accept these parameters:
 | `year_gt`, `year_eq`, `year_lt`        | its year is after, equal to or before the number                   |
 
 Ratings are compared with one digit after the point. A whole number with `rating_eq` stands for the whole step: `7`
-matches 7.0 to 7.9, `7.3` only 7.3. Titles without a rating or year never match such a search. A sorted list puts
+matches 7.0 to 7.9, `7.3` only 7.3. Titles without a rating or year never match such a search. When the
+stored details name no year, search and order use a year in brackets in the title, for example `Orbit Nine (2005)`; the
+`year` of the answer stays empty then. A sorted list puts
 titles without the value last in both directions, and titles with the same value stay in playlist order. A number that
 cannot be read or a wrong regular expression answers `400` with `invalid_search`.
 

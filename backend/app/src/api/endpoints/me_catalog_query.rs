@@ -4,10 +4,16 @@ use super::me_catalog_api::{catalog_year, listing_rating, CatalogRecordRef};
 use crate::api::endpoints::v1_api_playlist::inspect_common::CaseInsensitiveNeedle;
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
+use shared::utils::bracketed_year;
 use std::{cmp::Ordering, collections::BinaryHeap};
 
 /// Largest compiled size of an expression a user may send.
 const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+
+/// Many playlists name the year only in the title.
+fn year_of(view: CatalogRecordRef<'_>) -> Option<u32> {
+    catalog_year(view.properties()).or_else(|| bracketed_year(view.title()))
+}
 
 /// What the search text is compared with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -65,7 +71,7 @@ impl NumberSearch {
 
     fn accepts(&self, value: f64) -> bool {
         // Ratings are shown with one digit; what the user sees is what is compared.
-        let shown = (value * 10.0).round() / 10.0;
+        let shown = (value * 10.0).round_ties_even() / 10.0;
         let shown = if self.whole && self.wanted == Ordering::Equal { shown.floor() } else { shown };
         let compared = if (shown - self.value).abs() < 1e-6 { Ordering::Equal } else { shown.total_cmp(&self.value) };
         compared == self.wanted
@@ -118,7 +124,7 @@ impl CatalogSearch {
             }
             Search::Number(number) => match number.field {
                 NumberField::Rating => listing_rating(view.properties(), replace_rating),
-                NumberField::Year => catalog_year(view.properties()).map(f64::from),
+                NumberField::Year => year_of(view).map(f64::from),
             }
             .is_some_and(|value| number.accepts(value)),
         }
@@ -189,7 +195,7 @@ impl SortedPageBuilder {
             // Positive floats keep their order as bits.
             CatalogSort::Rating => listing_rating(view.properties(), self.replace_rating)
                 .map(|rating| SortValue::Number(rating.to_bits().cast_signed())),
-            CatalogSort::Year => catalog_year(view.properties()).map(|year| SortValue::Number(i64::from(year))),
+            CatalogSort::Year => year_of(view).map(|year| SortValue::Number(i64::from(year))),
             CatalogSort::Added => view.added_seconds().map(SortValue::Number),
         }
     }

@@ -1388,6 +1388,7 @@ mod tests {
             active: None,
             on_end: None,
             resize_tick,
+            now_tick: 0,
             children,
         }
     }
