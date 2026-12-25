@@ -472,7 +472,7 @@ pub fn LibraryConfigView() -> Html {
                                 }
                                 DirectoryColumn::ContentType => {
                                     let type_change = type_change.clone();
-                                    html! {<Select name="type" options={Rc::new(get_options.emit(dir.content_type))}
+                                    html! {<Select name="type" aria_label={Some(translator.t(column.header_label()))} options={Rc::new(get_options.emit(dir.content_type))}
                                         on_select={Callback::from(move |(_, selection)| type_change.emit((idx, selection)))}/>}
                                 }
                                 DirectoryColumn::Enabled => {

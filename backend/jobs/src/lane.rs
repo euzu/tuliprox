@@ -12,9 +12,11 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
 };
 use tokio::{
     sync::{oneshot, watch, Notify},
+    task::JoinError,
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -24,6 +26,8 @@ pub type JobWait = Pin<Box<dyn Future<Output = Option<JobDto>> + Send>>;
 
 /// Resolves once a lane's background persistence loops finish draining.
 pub type JobFlush = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Resolves with the outcome of a write.
+pub type JobWrite = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// What the API layer needs from a lane, without its payload type.
 pub trait LaneHandle: Send + Sync {
@@ -58,6 +62,16 @@ pub trait LaneHandle: Send + Sync {
     fn shutdown(&self);
     /// Waits for pending queue and history writes to finish after [`Self::shutdown`].
     fn flush(&self) -> JobFlush;
+    /// Waits until the queue and the pause asked for so far were written, or reports why not. A failed write is
+    /// tried again in the background.
+    fn pending_written(&self) -> JobWrite;
+}
+
+/// The last write that was tried.
+#[derive(Default)]
+struct Written {
+    generation: u64,
+    error: Option<String>,
 }
 
 struct LaneInner<X: JobExecutor> {
@@ -69,12 +83,12 @@ struct LaneInner<X: JobExecutor> {
     wake: Notify,
     /// Bumped whenever the waiting jobs change; the pending loop writes the newest set.
     persist: watch::Sender<u64>,
-    /// The `persist` generation last written.
-    persist_saved: watch::Sender<u64>,
+    /// The last write of `persist`.
+    persist_saved: watch::Sender<Written>,
     /// Bumped whenever the history changes; the history loop writes the newest one.
     history_persist: watch::Sender<u64>,
-    /// The `history_persist` generation last written.
-    history_saved: watch::Sender<u64>,
+    /// The last write of `history_persist`.
+    history_saved: watch::Sender<Written>,
     /// False while the lane starts paused: nothing runs and nothing is written until resumed.
     dispatch_ready: watch::Sender<bool>,
     shutdown: CancellationToken,
@@ -202,9 +216,9 @@ impl<X: JobExecutor> JobLane<X> {
             store,
             wake: Notify::new(),
             persist,
-            persist_saved: watch::Sender::new(0),
+            persist_saved: watch::Sender::default(),
             history_persist,
-            history_saved: watch::Sender::new(0),
+            history_saved: watch::Sender::default(),
             dispatch_ready,
             shutdown: CancellationToken::new(),
             waiters: Mutex::new(HashMap::new()),
@@ -499,7 +513,11 @@ fn spawn_job<X: JobExecutor>(inner: &Arc<LaneInner<X>>, start: Start<X::Payload>
     });
 }
 
-async fn save_pending_once<X: JobExecutor>(inner: &LaneInner<X>) {
+/// Pause before a failed write is tried again. It doubles with each failure up to the longest one.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
+
+async fn save_pending_once<X: JobExecutor>(inner: &LaneInner<X>) -> Result<(), String> {
     let (jobs, paused) = {
         let state = inner.state();
         (state.persisted(|payload| inner.executor.encode(payload)), state.is_paused())
@@ -516,22 +534,18 @@ async fn save_pending_once<X: JobExecutor>(inner: &LaneInner<X>) {
             store.save(&lane, &jobs).and(unmarked)
         }
     };
-    match tokio::task::spawn_blocking(write).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!("Could not persist the waiting jobs of lane {}: {err}", inner.name),
-        Err(err) => warn!("Persisting the waiting jobs of lane {} panicked: {err}", inner.name),
-    }
+    outcome(tokio::task::spawn_blocking(write).await)
 }
 
-async fn save_history_once<X: JobExecutor>(inner: &LaneInner<X>) {
+async fn save_history_once<X: JobExecutor>(inner: &LaneInner<X>) -> Result<(), String> {
     let jobs = inner.state().history_for_store();
     let store = Arc::clone(&inner.store);
     let lane = inner.name.clone();
-    match tokio::task::spawn_blocking(move || store.save_history(&lane, &jobs)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!("Could not persist the job history of lane {}: {err}", inner.name),
-        Err(err) => warn!("Persisting the job history of lane {} panicked: {err}", inner.name),
-    }
+    outcome(tokio::task::spawn_blocking(move || store.save_history(&lane, &jobs)).await)
+}
+
+fn outcome(result: Result<std::io::Result<()>, JoinError>) -> Result<(), String> {
+    result.map_err(|err| err.to_string())?.map_err(|err| err.to_string())
 }
 
 #[derive(Clone, Copy)]
@@ -549,20 +563,40 @@ async fn store_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, kind: StoreKind, m
     if ready.wait_for(|&ready| ready).await.is_err() {
         return;
     }
-    let saved = match kind {
-        StoreKind::Pending => &inner.persist_saved,
-        StoreKind::History => &inner.history_saved,
+    let (saved, what) = match kind {
+        StoreKind::Pending => (&inner.persist_saved, "waiting jobs"),
+        StoreKind::History => (&inner.history_saved, "job history"),
     };
+    let mut retry = FIRST_RETRY;
     loop {
         let generation = *changes.borrow_and_update();
-        if generation != *saved.borrow() {
-            match kind {
+        let due = {
+            let last = saved.borrow();
+            last.generation != generation || last.error.is_some()
+        };
+        let mut failed = false;
+        if due {
+            let error = match kind {
                 StoreKind::Pending => save_pending_once(&inner).await,
                 StoreKind::History => save_history_once(&inner).await,
             }
-            saved.send_replace(generation);
+            .err();
+            if let Some(err) = &error {
+                warn!("Could not persist the {what} of lane {}, trying again: {err}", inner.name);
+                failed = true;
+            }
+            saved.send_replace(Written { generation, error });
         }
-        if changes.changed().await.is_err() {
+        let changed = changes.changed();
+        let open = if failed {
+            let pause = retry;
+            retry = (retry * 2).min(LONGEST_RETRY);
+            tokio::time::timeout(pause, changed).await.unwrap_or(Ok(()))
+        } else {
+            retry = FIRST_RETRY;
+            changed.await
+        };
+        if open.is_err() {
             return;
         }
     }
@@ -571,14 +605,18 @@ async fn store_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, kind: StoreKind, m
 /// Whether generation `saved` is `wanted` or newer; generations wrap.
 pub(crate) const fn reached(saved: u64, wanted: u64) -> bool { saved.wrapping_sub(wanted) < u64::MAX / 2 }
 
-/// Resolves once the writes asked for up to now are done; at once on a lane never resumed.
-fn written(ready: bool, wanted: u64, saved: &watch::Sender<u64>) -> JobFlush {
+/// Resolves once the writes asked for up to now were tried; at once on a lane never resumed.
+fn written(ready: bool, wanted: u64, saved: &watch::Sender<Written>) -> JobWrite {
     let mut saved = saved.subscribe();
     Box::pin(async move {
-        if ready {
-            // Bursts are coalesced, so a newer generation can be saved without `wanted` itself.
-            let _ = saved.wait_for(|&saved| reached(saved, wanted)).await;
+        if !ready {
+            return Ok(());
         }
+        let result = match saved.wait_for(|last| reached(last.generation, wanted)).await {
+            Ok(last) => last.error.clone().map_or(Ok(()), Err),
+            Err(_) => Ok(()),
+        };
+        result
     })
 }
 
@@ -666,8 +704,14 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
         let pending = written(ready, *self.inner.persist.borrow(), &self.inner.persist_saved);
         let history = written(ready, *self.inner.history_persist.borrow(), &self.inner.history_saved);
         Box::pin(async move {
-            pending.await;
-            history.await;
+            // A failure is logged where it happens. Waiting for a better one could hold the shutdown forever.
+            let _ = pending.await;
+            let _ = history.await;
         })
+    }
+
+    fn pending_written(&self) -> JobWrite {
+        let ready = *self.inner.dispatch_ready.borrow();
+        written(ready, *self.inner.persist.borrow(), &self.inner.persist_saved)
     }
 }
