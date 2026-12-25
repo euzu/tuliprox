@@ -1,9 +1,9 @@
 use super::{
     layout::{
-        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, reveal_cell,
-        shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor,
-        DEFAULT_PIXELS_PER_MIN, FALLBACK_HEADER_HEIGHT_PX, FALLBACK_ROW_HEIGHT_PX, TIME_BLOCK_MINS,
-        ZOOM_EQUALITY_TOLERANCE,
+        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus,
+        programme_near_time, reveal_cell, shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState,
+        TimelineZoom, Viewport, ZoomAnchor, DEFAULT_PIXELS_PER_MIN, FALLBACK_HEADER_HEIGHT_PX, FALLBACK_ROW_HEIGHT_PX,
+        TIME_BLOCK_MINS, ZOOM_EQUALITY_TOLERANCE,
     },
     model::{visible_programme_range, EpgGridModel, ModelRef},
     row::{channel_cell_id, EpgRow},
@@ -235,6 +235,9 @@ type CellTarget = (usize, Option<usize>);
 type ArchiveCallback = Rc<RefCell<Option<Callback<(usize, usize)>>>>;
 /// Visible row indices of the grid.
 type VisibleList = Rc<Vec<usize>>;
+/// A focus target not yet drawn, with the time it was picked at when the target row is still
+/// loading: the next page lands on the programme at that time, not at that index.
+type PendingCell = Rc<RefCell<Option<(GridPos, Option<(i64, i64)>)>>>;
 /// Viewport recompute of the grid, called by the stable callbacks.
 type RecomputeFn = Rc<dyn Fn()>;
 
@@ -247,7 +250,7 @@ struct FocusContext {
     on_end: Rc<RefCell<Option<Callback<()>>>>,
     recompute: Rc<RefCell<RecomputeFn>>,
     focus: Rc<RefCell<Option<GridPos>>>,
-    pending: Rc<RefCell<Option<GridPos>>>,
+    pending: PendingCell,
     pending_end_total: Rc<RefCell<Option<usize>>>,
     container: NodeRef,
     geometry: Rc<RefCell<Geometry>>,
@@ -272,12 +275,17 @@ fn press_is_outside_grid(container_ref: &NodeRef, target: Option<Element>) -> bo
     }
 }
 
-/// Whether the grid may move the focus: it has it, or nothing has it because the focused cell is no
-/// longer drawn. A field the user went to in the meantime keeps it.
+/// Whether a late focus may take the focus: nothing has it, or a grid cell has it. A field inside
+/// the grid, like a record button, keeps it.
+fn focus_held_by_grid(active_is_body: bool, active_is_grid_cell: bool) -> bool { active_is_body || active_is_grid_cell }
+
+/// Whether the grid may move the focus: it has it on a cell, or nothing has it because the focused
+/// cell is no longer drawn. A field the user went to in the meantime keeps it.
 fn holds_focus(container_ref: &NodeRef) -> bool {
     let Some(active) = window().and_then(|w| w.document()).and_then(|d| d.active_element()) else { return true };
-    active.tag_name().eq_ignore_ascii_case("body")
-        || container_ref.cast::<Element>().is_some_and(|root| root.contains(Some(&active)))
+    let is_cell = active.has_attribute("data-epg-row")
+        && container_ref.cast::<Element>().is_some_and(|root| root.contains(Some(&active)));
+    focus_held_by_grid(active.tag_name().eq_ignore_ascii_case("body"), is_cell)
 }
 
 /// Gives `next` the roving tabindex and the DOM focus. Runs without a render, so
@@ -402,7 +410,11 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
             if let Some(on_end) = ctx.on_end.borrow().clone() {
                 on_end.emit(());
             }
-            *ctx.pending.borrow_mut() = Some(GridPos { row: current.row + 1, programme: current.programme });
+            // The next page has other programmes, so it lands at this time, not this index.
+            let time = current.programme.and_then(|index| {
+                model.0.channels[visible[current.row]].programmes.get(index).map(|p| (p.left_min, p.right_min))
+            });
+            *ctx.pending.borrow_mut() = Some((GridPos { row: current.row + 1, programme: current.programme }, time));
         }
         return;
     }
@@ -410,7 +422,7 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
     let geometry = *ctx.geometry.borrow();
     scroll_to_cell(&ctx.container, &geometry, &model.0, &visible, next);
     if !apply_roving(&ctx.container, next) {
-        *ctx.pending.borrow_mut() = Some(next);
+        *ctx.pending.borrow_mut() = Some((next, None));
         (ctx.recompute.borrow())();
     }
 }
@@ -460,7 +472,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     // Keyboard focus of the grid: the roving cell by visible position, a target the
     // scroll has yet to draw, and the latest values the stable callbacks read.
     let focus_cell = use_mut_ref(|| None::<GridPos>);
-    let pending_focus = use_mut_ref(|| None::<GridPos>);
+    let pending_focus: PendingCell = use_mut_ref(|| None);
     let pending_end_total = use_mut_ref(|| None::<usize>);
     let latest_model = use_mut_ref(|| None::<ModelRef>);
     let latest_visible: Rc<RefCell<VisibleList>> = use_mut_ref(|| Rc::new(Vec::new()));
@@ -711,7 +723,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                     *pending_focus_ref.borrow_mut() = None;
                 }
                 let pending = *pending_focus_ref.borrow();
-                if let Some(target) = pending {
+                if let Some((target, time)) = pending {
                     if target.row >= visible_render.len() {
                         if *pending_end_ref.borrow() != Some(visible_render.len()) {
                             *pending_end_ref.borrow_mut() = Some(visible_render.len());
@@ -720,7 +732,18 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                             }
                         }
                     } else {
-                        let clamped = clamp_grid_pos(&model_ref.0, &visible_render, Some(target), None);
+                        // A target picked before its page loaded lands at its time, not its index.
+                        let clamped = match time {
+                            Some(time) => {
+                                let times: Vec<(i64, i64)> = model_ref.0.channels[visible_render[target.row]]
+                                    .programmes
+                                    .iter()
+                                    .map(|programme| (programme.left_min, programme.right_min))
+                                    .collect();
+                                GridPos { row: target.row, programme: programme_near_time(&times, time) }
+                            }
+                            None => clamp_grid_pos(&model_ref.0, &visible_render, Some(target), None),
+                        };
                         // Scroll first: a cell can be drawn yet sit below or past the fold.
                         let geometry = *geometry_ref.borrow();
                         scroll_to_cell(&container_ref, &geometry, &model_ref.0, &visible_render, clamped);
@@ -821,9 +844,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         let pending_focus_ref = pending_focus.clone();
         let pending_end_ref = pending_end_total.clone();
         use_effect_with((), move |()| {
-            let make_press = |container_ref: NodeRef,
-                              pending: Rc<RefCell<Option<GridPos>>>,
-                              pending_end: Rc<RefCell<Option<usize>>>| {
+            let make_press = |container_ref: NodeRef, pending: PendingCell, pending_end: Rc<RefCell<Option<usize>>>| {
                 move |target: Option<Element>| {
                     if press_is_outside_grid(&container_ref, target) {
                         *pending.borrow_mut() = None;
@@ -1502,6 +1523,13 @@ mod tests {
             ),
             "children"
         );
+    }
+
+    #[test]
+    fn a_late_focus_may_only_take_the_focus_from_a_grid_cell_or_the_body() {
+        assert!(focus_held_by_grid(true, false), "nothing focused");
+        assert!(focus_held_by_grid(false, true), "a grid cell");
+        assert!(!focus_held_by_grid(false, false), "a field inside the grid, like a record button");
     }
 
     #[test]

@@ -208,9 +208,17 @@ fn nearest_programme(times: &[(i64, i64)], current: (i64, i64)) -> usize {
     best
 }
 
-/// Indices of the programmes a row can draw. One outside the loaded time is cut down to nothing.
+/// Indices of the programmes a row can draw. One outside the loaded time is cut down to nothing,
+/// and so is one that ended at or before the window start 0: no viewport ever draws it.
 fn drawn_programmes(times: &[(i64, i64)]) -> Vec<usize> {
-    times.iter().enumerate().filter(|(_, (start, stop))| stop > start).map(|(index, _)| index).collect()
+    times.iter().enumerate().filter(|(_, (start, stop))| *stop > *start && *stop > 0).map(|(index, _)| index).collect()
+}
+
+/// Index of the drawn programme nearest to `time`, or `None` when the row draws none.
+pub(super) fn programme_near_time(times: &[(i64, i64)], time: (i64, i64)) -> Option<usize> {
+    let existing = drawn_programmes(times);
+    let shown: Vec<(i64, i64)> = existing.iter().map(|&index| times[index]).collect();
+    existing.get(nearest_programme(&shown, time)).copied()
 }
 
 /// Where `key` moves the focus in a grid of `rows` rows. `times` gives the `(start, stop)` minutes of
@@ -274,9 +282,9 @@ pub(super) fn move_focus(
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus, reveal_cell,
-        shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState, TimelineZoom, Viewport, ZoomAnchor,
-        MINUTE_QUANTUM, MIN_PIXELS_PER_MIN, ROW_OVERSCAN,
+        anchor_scroll_left, compute_panned_scroll, compute_viewport, min_to_px, minute_at, move_focus,
+        programme_near_time, reveal_cell, shift_anchor, wheel_zoom_factor, Geometry, GridKey, GridPos, ScrollState,
+        TimelineZoom, Viewport, ZoomAnchor, MINUTE_QUANTUM, MIN_PIXELS_PER_MIN, ROW_OVERSCAN,
     };
 
     #[test]
@@ -545,6 +553,30 @@ mod tests {
         assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Right), pos(0, Some(1)));
         assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left), pos(0, Some(0)));
         assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Left), pos(0, None));
+    }
+
+    #[test]
+    fn focus_skips_programmes_that_ended_before_the_window() {
+        // (-90, -30) ended before the window start 0, so no viewport ever draws it.
+        let rows = vec![vec![(-90, -30), (-30, 30), (30, 60)]];
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Home), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, None), GridKey::Right), pos(0, Some(1)));
+        assert_eq!(moved(&rows, pos(0, Some(1)), GridKey::Left), pos(0, None));
+        // A row with only such programmes is entered at its channel cell.
+        let rows = vec![vec![(0, 30)], vec![(-90, -30)]];
+        assert_eq!(moved(&rows, pos(0, Some(0)), GridKey::Down), pos(1, None));
+    }
+
+    #[test]
+    fn programme_near_time_matches_the_time_not_the_index() {
+        // The programme at (30, 90) is index 1 here, not index 0 as in the row above the page border.
+        let times = [(0, 30), (30, 90), (90, 120)];
+        assert_eq!(programme_near_time(&times, (30, 90)), Some(1));
+        assert_eq!(programme_near_time(&times, (100, 130)), Some(2));
+        assert_eq!(programme_near_time(&times, (500, 540)), Some(2));
+        // A row whose programmes all ended before the window has no target.
+        assert_eq!(programme_near_time(&[(-90, -30)], (30, 90)), None);
+        assert_eq!(programme_near_time(&[], (30, 90)), None);
     }
 
     #[test]
