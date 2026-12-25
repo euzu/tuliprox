@@ -286,12 +286,7 @@ async fn handle_socket(
 /// The user as configured right now, or why the socket has to close. The token was only checked when the socket
 /// opened, so everything that can be withdrawn since is checked again.
 async fn live_user(app_state: &AppState, claims: &Claims) -> Result<Arc<ProxyUserCredentials>, &'static str> {
-    if app_state.auth.token_revocations.is_revoked(claims).await {
-        return Err("Unauthorized");
-    }
-    let config = app_state.app_config.config.load();
-    let web_auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref());
-    if web_auth.is_some_and(|web_auth| validate_opener(web_auth, claims).is_err()) {
+    if !sign_in_counts(app_state, claims).await {
         return Err("Unauthorized");
     }
     let live_user = app_state.app_config.get_user_credentials(&claims.username);
@@ -299,6 +294,16 @@ async fn live_user(app_state: &AppState, claims: &Claims) -> Result<Arc<ProxyUse
         Some(reason) => Err(reason),
         None => live_user.ok_or("User deleted"),
     }
+}
+
+/// False once a sign-in was revoked, or the administrator who opened the player as the user lost that right.
+pub(super) async fn sign_in_counts(app_state: &AppState, claims: &Claims) -> bool {
+    if app_state.auth.token_revocations.is_revoked(claims).await {
+        return false;
+    }
+    let config = app_state.app_config.config.load();
+    let web_auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref());
+    web_auth.is_none_or(|web_auth| validate_opener(web_auth, claims).is_ok())
 }
 
 fn live_user_close_reason(app_state: &AppState, live_user: Option<&ProxyUserCredentials>) -> Option<&'static str> {

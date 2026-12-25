@@ -59,7 +59,7 @@ impl PersistedRevocations {
     fn watermark(&self, subject: &UserId) -> Option<i64> {
         let at = *self.by_subject.get(&subject.0)?;
         let repeats_a_name =
-            || self.by_subject.iter().any(|(revoked, named)| revoked.starts_with(&UserId::web("").0) && *named >= at);
+            || self.by_subject.iter().any(|(revoked, named)| revoked.starts_with(&UserId::web("").0) && *named == at);
         (!subject.is_builtin_admin() || !repeats_a_name()).then_some(at)
     }
 

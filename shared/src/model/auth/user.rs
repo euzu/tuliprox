@@ -30,7 +30,7 @@ pub enum SignInDenyReason {
 /// test, next to the expected value of this constant.
 pub const CURRENT_PERMISSION_SCHEMA_VERSION: u16 = 6;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Claims {
     pub username: String,
     pub iss: String,

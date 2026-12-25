@@ -2,7 +2,7 @@
 
 use super::{PlayerSegments, TranscodeGate};
 use crate::api::endpoints::me_recording_playback::RecordedTitle;
-use shared::model::PlaylistItemType;
+use shared::model::{Claims, PlaylistItemType};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -19,6 +19,8 @@ pub const PLAYER_SESSION_TTL: Duration = Duration::from_secs(150);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSession {
     pub username: String,
+    /// The sign-in that started it. The media route has no token, so it asks whether this one still counts.
+    pub claims: Arc<Claims>,
     pub target_id: u16,
     pub title: PlayerTitle,
 }
@@ -172,10 +174,14 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuliprox_core::model::{api_user_claims, ProxyUserCredentials};
 
     fn session(username: &str, virtual_id: u32) -> PlayerSession {
+        let mut claims = api_user_claims(&ProxyUserCredentials::default());
+        claims.username = username.to_string();
         PlayerSession {
             username: username.to_string(),
+            claims: Arc::new(claims),
             target_id: 1,
             title: PlayerTitle::Playlist(PlayerItem {
                 virtual_id,
