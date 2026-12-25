@@ -33,7 +33,8 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+use tuliprox_core::utils::write_file_atomic;
 
 /// The on-disk schema version. Bump when the shape changes.
 pub const CURRENT_REVOCATIONS_VERSION: u32 = 1;
@@ -50,9 +51,56 @@ pub struct PersistedRevocations {
     pub global: i64,
 }
 
+impl PersistedRevocations {
+    /// The watermark that counts for `subject`.
+    ///
+    /// The one of the subject all administrators share is left out when it only repeats the revocation of a named one
+    /// for older versions, see `revoke_administrator_now`. Without such a name it means all of them.
+    fn watermark(&self, subject: &UserId) -> Option<i64> {
+        let at = *self.by_subject.get(&subject.0)?;
+        let repeats_a_name =
+            || self.by_subject.iter().any(|(revoked, named)| revoked.starts_with(&UserId::web("").0) && *named == at);
+        (!subject.is_builtin_admin() || !repeats_a_name()).then_some(at)
+    }
+
+    /// Moves the watermark of `subject` forward to `at`.
+    fn raise(&mut self, subject: &UserId, at: i64) {
+        let watermark = self.by_subject.entry(subject.0.clone()).or_insert(at);
+        *watermark = (*watermark).max(at);
+    }
+
+    /// `true` when this token has been revoked.
+    ///
+    /// The comparison is `<=`, not `<`: `iat` has one-second resolution, so a
+    /// token minted in the same second as the revocation would otherwise
+    /// survive it. Over-revoking by up to a second is the safe direction.
+    fn is_revoked(&self, claims: &Claims) -> bool {
+        if self.global > 0 && claims.iat <= self.global {
+            return true;
+        }
+        let subject = claims.subject_id.as_ref();
+        if subject.and_then(|subject| self.watermark(subject)).is_some_and(|at| claims.iat <= at) {
+            return true;
+        }
+        // All administrators share one subject, so theirs are found by name. A web player that an administrator opened
+        // as a user ends with the tokens of either of them. The name in a token is written as it was typed at sign-in.
+        let signs_as_admin = subject.is_some_and(UserId::is_builtin_admin);
+        let (admin, iat) = match &claims.opened_by {
+            Some(opener) => (opener.username.as_str(), opener.iat),
+            None if signs_as_admin => (claims.username.as_str(), claims.iat),
+            None => return false,
+        };
+        let admin = UserId::web(admin);
+        iat <= self.global && self.global > 0
+            || self.by_subject.iter().any(|(revoked, at)| iat <= *at && revoked.eq_ignore_ascii_case(&admin.0))
+    }
+}
+
 /// Persisted revocation watermarks.
 pub struct TokenRevocations {
     state: RwLock<PersistedRevocations>,
+    /// Held from the change of the state until it is in the file.
+    writing: Mutex<()>,
     path: PathBuf,
 }
 
@@ -71,7 +119,7 @@ impl TokenRevocations {
                 let mut state: PersistedRevocations = serde_json::from_slice(&bytes)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
                 state.version = CURRENT_REVOCATIONS_VERSION;
-                Ok(Self { state: RwLock::new(state), path })
+                Ok(Self { state: RwLock::new(state), writing: Mutex::default(), path })
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::empty(path)),
             Err(err) => Err(err),
@@ -85,6 +133,7 @@ impl TokenRevocations {
                 version: CURRENT_REVOCATIONS_VERSION,
                 ..PersistedRevocations::default()
             }),
+            writing: Mutex::default(),
             path,
         }
     }
@@ -94,39 +143,62 @@ impl TokenRevocations {
     /// `at` is normally "now". Watermarks only move forward: a second call
     /// with an earlier instant cannot resurrect sessions the first one killed.
     pub async fn revoke_subject(&self, subject: &UserId, at: i64) -> Result<(), io::Error> {
-        let snapshot = {
-            let mut state = self.state.write().await;
-            let entry = state.by_subject.entry(subject.0.clone()).or_insert(at);
-            *entry = (*entry).max(at);
-            state.clone()
-        };
-        Self::write(&self.path, &snapshot).await
+        self.revoke(|state| state.raise(subject, at)).await
     }
 
     /// Revoke every token for every subject issued at or before `at`.
     pub async fn revoke_all(&self, at: i64) -> Result<(), io::Error> {
+        self.revoke(|state| state.global = state.global.max(at)).await
+    }
+
+    /// Revoke every token issued for `subjects` up to this moment.
+    ///
+    /// The time is taken while nothing is renewed, see [`Self::renew`].
+    pub async fn revoke_subjects_now(&self, subjects: &[UserId]) -> Result<(), io::Error> {
+        self.revoke(|state| {
+            let now = chrono::Utc::now().timestamp();
+            for subject in subjects {
+                state.raise(subject, now);
+            }
+        })
+        .await
+    }
+
+    /// Revoke every token issued for `subjects`, one of which is an administrator, up to this moment.
+    ///
+    /// Older servers know administrators only by the subject they share and overlook the name. After a return to such
+    /// a version all of them have to sign in again, which is better than a revoked one coming back.
+    pub async fn revoke_administrator_now(&self, mut subjects: Vec<UserId>) -> Result<(), io::Error> {
+        subjects.push(UserId::builtin_admin());
+        self.revoke_subjects_now(&subjects).await
+    }
+
+    /// Revoke every token for every subject issued up to this moment.
+    pub async fn revoke_all_now(&self) -> Result<(), io::Error> {
+        self.revoke(|state| state.global = state.global.max(chrono::Utc::now().timestamp())).await
+    }
+
+    /// One revocation after the other, so that the file ends with the newest state. Reading goes on meanwhile.
+    async fn revoke(&self, change: impl FnOnce(&mut PersistedRevocations)) -> Result<(), io::Error> {
+        let _writing = self.writing.lock().await;
         let snapshot = {
             let mut state = self.state.write().await;
-            state.global = state.global.max(at);
+            change(&mut state);
             state.clone()
         };
         Self::write(&self.path, &snapshot).await
     }
 
-    /// `true` when this token has been revoked.
+    /// Whether this token has been revoked.
+    pub async fn is_revoked(&self, claims: &Claims) -> bool { self.state.read().await.is_revoked(claims) }
+
+    /// Issues the successor of a token with `issue`, unless the token has been revoked.
     ///
-    /// The comparison is `<=`, not `<`: `iat` has one-second resolution, so a
-    /// token minted in the same second as the revocation would otherwise
-    /// survive it. Over-revoking by up to a second is the safe direction.
-    pub async fn is_revoked(&self, claims: &Claims) -> bool {
+    /// No revocation comes between the check and the new token: an earlier one refuses it, a later one has a time that
+    /// covers it. `issue` must take the time of the new token itself.
+    pub async fn renew<T>(&self, claims: &Claims, issue: impl FnOnce() -> T) -> Option<T> {
         let state = self.state.read().await;
-        if state.global > 0 && claims.iat <= state.global {
-            return true;
-        }
-        // A web player that an administrator opened as a user ends with the tokens of either of them.
-        let opener = claims.opened_by.as_deref().map(UserId::web);
-        let is_revoked = |subject: &UserId| state.by_subject.get(&subject.0).is_some_and(|at| claims.iat <= *at);
-        claims.subject_id.as_ref().is_some_and(is_revoked) || opener.as_ref().is_some_and(is_revoked)
+        (!state.is_revoked(claims)).then(issue)
     }
 
     async fn write(path: &Path, state: &PersistedRevocations) -> Result<(), io::Error> {
@@ -136,16 +208,14 @@ impl TokenRevocations {
         }
         let bytes = serde_json::to_vec_pretty(state)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, path).await
+        write_file_atomic(path, &bytes).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::model::{PermissionSet, RoleSet, CURRENT_PERMISSION_SCHEMA_VERSION};
+    use shared::model::{Opener, PermissionSet, RoleSet, CURRENT_PERMISSION_SCHEMA_VERSION};
 
     fn claims_for(subject: &str, iat: i64) -> Claims {
         Claims {
@@ -218,6 +288,70 @@ mod tests {
         assert!(store.is_revoked(&claims).await);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_revocation_comes_between_the_check_and_the_new_token() {
+        let store = std::sync::Arc::new(TokenRevocations::empty(PathBuf::new()));
+        let alice = claims_for("web:alice", 1_000);
+        let revoking = std::sync::Arc::clone(&store);
+        let renewed = store
+            .renew(&alice, || {
+                // Revoked by another thread while the new token is made, which takes until the next second.
+                let (started, has_started) = std::sync::mpsc::channel();
+                let revoking = tokio::spawn(async move {
+                    let _ = started.send(());
+                    revoking.revoke_subjects_now(&[UserId::from("web:alice")]).await
+                });
+                has_started.recv_timeout(std::time::Duration::from_secs(10)).expect("the revocation runs");
+                std::thread::sleep(std::time::Duration::from_millis(1_100));
+                assert!(!revoking.is_finished(), "waits for the new token");
+                (revoking, chrono::Utc::now().timestamp())
+            })
+            .await;
+        let (revoking, issued) = renewed.expect("not revoked yet");
+        revoking.await.expect("task").expect("revoke");
+        assert!(store.is_revoked(&claims_for("web:alice", issued)).await, "covers the token of the renewal");
+        assert_eq!(store.renew(&alice, || ()).await, None, "a revoked token has no successor");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn revocations_at_the_same_time_all_reach_the_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("token_revocations.json");
+        let store = std::sync::Arc::new(TokenRevocations::empty(path.clone()));
+        let revoking: Vec<_> = (0..40)
+            .map(|number| {
+                let store = std::sync::Arc::clone(&store);
+                tokio::spawn(async move { store.revoke_subject(&UserId::api(&format!("user{number}")), 1_000).await })
+            })
+            .collect();
+        for task in revoking {
+            task.await.expect("task").expect("revoke");
+        }
+        let loaded = TokenRevocations::load(path).await.expect("load");
+        for number in 0..40 {
+            assert!(loaded.is_revoked(&claims_for(&format!("api:user{number}"), 1_000)).await, "user{number}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_server_refuses_a_revoked_administrator_too() {
+        let store = TokenRevocations::empty(PathBuf::new());
+        let shared = UserId::BUILTIN_ADMIN_NAMESPACE;
+        store.revoke_subjects_now(&[UserId::web("zoe")]).await.expect("revoke");
+        assert_eq!(store.state.read().await.by_subject.get(shared), None, "zoe is no administrator");
+        store.revoke_administrator_now(vec![UserId::web("bob")]).await.expect("revoke");
+        // All an older server compares for the token of an administrator.
+        assert!(store.state.read().await.by_subject.contains_key(shared));
+        assert!(!store.is_revoked(&claims_for(shared, 1_000)).await, "alice is not signed out by this version");
+        let bob = Claims { username: "bob".to_string(), ..claims_for(shared, 1_000) };
+        assert!(store.is_revoked(&bob).await);
+
+        let store = TokenRevocations::empty(PathBuf::new());
+        store.revoke_subject(&UserId::builtin_admin(), 2_000).await.expect("revoke");
+        assert!(store.is_revoked(&claims_for(shared, 2_000)).await, "without a name all administrators are meant");
+        assert!(!store.is_revoked(&claims_for(shared, 2_001)).await);
+    }
+
     #[tokio::test]
     async fn revocations_survive_a_reload() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -244,11 +378,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoking_an_administrator_ends_their_own_tokens() {
+        let store = TokenRevocations::empty(PathBuf::new());
+        store.revoke_subject(&UserId::web("Bob"), 1_000).await.expect("revoke");
+        let admin = |name: &str, iat| Claims { username: name.to_string(), ..claims_for("builtin:admin", iat) };
+        assert!(store.is_revoked(&admin("Bob", 999)).await);
+        assert!(store.is_revoked(&admin("bob", 1_000)).await, "as typed at sign-in");
+        assert!(!store.is_revoked(&admin("Bob", 1_001)).await, "signed in again");
+        assert!(!store.is_revoked(&admin("Alice", 999)).await, "another administrator");
+        assert!(!store.is_revoked(&Claims { username: "Bob".to_string(), ..claims_for("api:Bob", 999) }).await);
+    }
+
+    #[tokio::test]
     async fn an_opened_player_is_revoked_with_the_admin() {
         let store = TokenRevocations::empty(PathBuf::new());
-        let claims = Claims { opened_by: Some("bob".to_string()), ..claims_for("api:alice", 1_000) };
+        // Renewed later than the revocation, but from a sign-in before it.
+        let opened = |iat| Claims {
+            opened_by: Some(Opener { username: "bob".to_string(), iat }),
+            ..claims_for("api:alice", 1_005)
+        };
         store.revoke_subject(&UserId::web("bob"), 1_000).await.expect("revoke");
-        assert!(store.is_revoked(&claims).await);
+        assert!(store.is_revoked(&opened(1_000)).await);
+        assert!(!store.is_revoked(&opened(1_001)).await, "signed in again");
         assert!(!store.is_revoked(&claims_for("api:alice", 1_000)).await);
+
+        let store = TokenRevocations::empty(PathBuf::new());
+        store.revoke_all(1_000).await.expect("revoke all");
+        assert!(store.is_revoked(&opened(1_000)).await);
+        assert!(!store.is_revoked(&opened(1_001)).await);
     }
 }

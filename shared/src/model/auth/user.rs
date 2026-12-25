@@ -30,7 +30,7 @@ pub enum SignInDenyReason {
 /// test, next to the expected value of this constant.
 pub const CURRENT_PERMISSION_SCHEMA_VERSION: u16 = 6;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Claims {
     pub username: String,
     pub iss: String,
@@ -59,7 +59,16 @@ pub struct Claims {
     /// The administrator who opened the web player as this user. `pwd_version` is then the one of the
     /// administrator, and the token ends with their account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opened_by: Option<String>,
+    pub opened_by: Option<Opener>,
+}
+
+/// The sign-in a web player of another user was opened from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Opener {
+    pub username: String,
+    /// When the token of the administrator was issued. A renewed player keeps it, so it stays exactly as revocable as
+    /// the sign-in it came from.
+    pub iat: i64,
 }
 
 impl Claims {
