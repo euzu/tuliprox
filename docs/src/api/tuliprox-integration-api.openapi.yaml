@@ -498,7 +498,7 @@ paths:
       tags:
         - Player API
       operationId: startWebPlayerSession
-      summary: Start a title in the web player
+      summary: Start a title or a recording in the web player
       description: |
         Picks a way the browser can play and takes one of the places of `web_player.max_streams`.
         Requires `player_features.web_player`.
@@ -4952,12 +4952,18 @@ components:
 
     WebPlayerStartDto:
       type: object
-      required:
-        - virtual_id
+      description: Exactly one of `virtual_id` and `recording_id` names what is played.
+      oneOf:
+        - required: [virtual_id]
+        - required: [recording_id]
       properties:
         virtual_id:
           type: integer
           minimum: 1
+          description: A channel, movie or episode of the target.
+        recording_id:
+          type: string
+          description: A finished recording the caller may watch.
         client:
           type: object
           description: What the browser can play. Codecs carry their ffprobe names.

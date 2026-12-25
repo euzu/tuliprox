@@ -183,9 +183,18 @@ impl ResolvedMedia {
         }
     }
 
-    /// Whether the path still leads to a regular file below the recording root.
+    /// Whether the path still leads to the same amount of data below the recording root. The file of a clip may grow.
     pub(crate) async fn is_unchanged(&self) -> bool {
-        no_follow_path_in_root(&self.recording_root, &self.abs_path).await.is_some()
+        if no_follow_path_in_root(&self.recording_root, &self.abs_path).await.is_none() {
+            return false;
+        }
+        tokio::fs::metadata(&self.abs_path).await.is_ok_and(|file| {
+            if self.clip.is_some() {
+                file.len() >= self.stretch().end
+            } else {
+                file.len() == self.size
+            }
+        })
     }
 }
 
