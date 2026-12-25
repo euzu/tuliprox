@@ -1,22 +1,29 @@
 use super::{
     model::{
-        format_rating, grid_move_index, search_query_from_request, total_group_count, BackdropImage,
-        CachedTitleDetails, CatalogPagingState, CatalogQueryKey, GridNavKey, PageFinishOutcome, PlayRequest,
-        RequestGuard, CATALOG_PAGE_LIMIT,
+        format_rating, grid_move_index, total_group_count, BackdropImage, CachedTitleDetails, CatalogPagingState,
+        CatalogQueryKey, GridNavKey, PageFinishOutcome, PlayRequest, RequestGuard, SearchField, TitleSearch, TitleSort,
+        CATALOG_PAGE_LIMIT,
     },
     preview::{TitlePreviewEvent, TitlePreviewHandle, TitlePreviewStage},
     title_details::TitleDetails,
 };
 use crate::{
-    app::components::{menu_item::MenuItem, AppIcon, LoadingIndicator, NoContent, Search, TextButton},
+    app::components::{
+        menu_item::MenuItem, select::Select, AppIcon, DropDownOption, DropDownSelection, LoadingIndicator, NoContent,
+        Search, TextButton,
+    },
     i18n::{use_active_locale, use_translation},
-    services::{TitleKind, WebCatalogService},
+    services::{CatalogPageFilter, TitleKind, WebCatalogService},
+    utils::{get_local_storage_item, set_local_storage_item},
 };
 use shared::model::{CatalogGroupDto, CatalogTitleDto, SearchRequest};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use web_sys::{window, Element, HtmlElement};
 use yew::{platform::spawn_local, prelude::*};
+
+/// The order the user chose last, kept in the browser.
+const SORT_KEY: &str = "tuliprox.web_player.titles_sort";
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct TitlesViewProps {
@@ -243,6 +250,17 @@ fn measure_grid_columns(grid: &Element) -> usize {
     cols.max(1)
 }
 
+fn page_filter(query: &CatalogQueryKey) -> CatalogPageFilter<'_> {
+    let search = query.search.as_ref();
+    CatalogPageFilter {
+        group: query.group.as_deref(),
+        search: search.map(|search| search.text.as_str()),
+        field: search.map_or("", |search| search.field.id()),
+        regex: search.is_some_and(|search| search.regex),
+        sort: query.sort.request(),
+    }
+}
+
 fn fetch_next_page(
     service: Rc<WebCatalogService>,
     paging: Rc<RefCell<CatalogPagingState>>,
@@ -255,11 +273,8 @@ fn fetch_next_page(
     paging_tick.set((*paging_tick).wrapping_add(1));
 
     spawn_local(async move {
-        let result = service
-            .get_titles_page(query.kind, query.group.as_deref(), query.search.as_deref(), offset, CATALOG_PAGE_LIMIT)
-            .await
-            .ok()
-            .flatten();
+        let result =
+            service.get_titles_page(query.kind, page_filter(&query), offset, CATALOG_PAGE_LIMIT).await.ok().flatten();
         let outcome = paging.borrow_mut().finish_page(req_gen, &query, offset, result);
         let first_item = paging.borrow().items.first().cloned();
         paging_tick.set((*paging_tick).wrapping_add(1));
@@ -452,8 +467,10 @@ struct TitlesMainBodyProps {
     grid_scroll_ref: NodeRef,
     grid_ref: NodeRef,
     /// Text the list is filtered by when the page comes back from the details.
-    search_query: Option<String>,
+    search_query: Option<TitleSearch>,
     on_search: Callback<SearchRequest>,
+    sort: TitleSort,
+    on_sort: Callback<(String, DropDownSelection)>,
     on_open: Callback<Rc<CatalogTitleDto>>,
     on_hover_start: Callback<Rc<CatalogTitleDto>>,
     on_hover_end: Callback<()>,
@@ -476,6 +493,8 @@ impl PartialEq for TitlesMainBodyProps {
             && self.grid_ref == other.grid_ref
             && self.search_query == other.search_query
             && self.on_search == other.on_search
+            && self.sort == other.sort
+            && self.on_sort == other.on_sort
             && self.on_open == other.on_open
             && self.on_hover_start == other.on_hover_start
             && self.on_hover_end == other.on_hover_end
@@ -488,8 +507,31 @@ impl PartialEq for TitlesMainBodyProps {
 
 #[component]
 fn TitlesMainBody(props: &TitlesMainBodyProps) -> Html {
-    // Only the text at the start: later ones come from the field itself.
-    let first_text = use_memo(props.kind, |_| props.search_query.clone());
+    let translate = use_translation();
+    // Only the search at the start: later ones come from the field itself.
+    let first_search = use_memo(props.kind, |_| props.search_query.clone().unwrap_or_default());
+    let first_regex = first_search.regex;
+    let first_text = Some(first_search.text.clone()).filter(|text| !text.is_empty());
+    let fields = {
+        let translate = translate.clone();
+        use_memo((props.kind, translate.t("LABEL.TITLE")), move |_| {
+            let option = |field: SearchField| {
+                let (key, sign) = field.label();
+                let label = format!("{} {sign}", translate.t(key));
+                DropDownOption::new(field.id(), Html::from(label.trim()), field == first_search.field)
+            };
+            SearchField::ALL.into_iter().map(option).collect::<Vec<_>>()
+        })
+    };
+    let sorts = {
+        let translate = translate.clone();
+        use_memo((props.sort, translate.t("LABEL.SORT")), move |(active, _)| {
+            let option = |sort: TitleSort| {
+                DropDownOption::new(&sort.id(), Html::from(translate.t(sort.label_key())), sort == *active)
+            };
+            TitleSort::ALL.into_iter().map(option).collect::<Vec<_>>()
+        })
+    };
     html! {
         <>
             <div class="tp__web-titles__toolbar">
@@ -498,9 +540,19 @@ fn TitlesMainBody(props: &TitlesMainBodyProps) -> Html {
                     <Search
                         key={format!("search-{:?}", props.kind)}
                         min_length={1}
-                        regex={false}
-                        value={(*first_text).clone()}
+                        options={Some(fields)}
+                        multi_fields={false}
+                        value={first_text}
+                        value_is_regex={first_regex}
                         onsearch={Some(props.on_search.clone())}
+                    />
+                </div>
+                <div class="tp__web-titles__sort">
+                    <Select
+                        name="web-player-titles-sort"
+                        aria_label={Some(translate.t("LABEL.SORT"))}
+                        options={sorts}
+                        on_select={props.on_sort.clone()}
                     />
                 </div>
             </div>
@@ -573,7 +625,7 @@ fn use_groups_loader(
     kind: TitleKind,
     preview: &TitlePreviewHandle,
     selected_group: UseStateHandle<Option<String>>,
-    search_query: UseStateHandle<Option<String>>,
+    search_query: UseStateHandle<Option<TitleSearch>>,
     selected_detail: UseStateHandle<Option<Rc<CatalogTitleDto>>>,
 ) -> UseStateHandle<Rc<Vec<CatalogGroupDto>>> {
     let groups = use_state(|| Rc::new(Vec::<CatalogGroupDto>::new()));
@@ -725,7 +777,7 @@ fn use_page_callbacks(
 fn use_filter_callbacks(
     kind: TitleKind,
     selected_group: &UseStateHandle<Option<String>>,
-    search_query: &UseStateHandle<Option<String>>,
+    search_query: &UseStateHandle<Option<TitleSearch>>,
 ) -> (Callback<String>, Callback<SearchRequest>) {
     let selected_group_ref = use_mut_ref(|| (**selected_group).clone());
     *selected_group_ref.borrow_mut() = (**selected_group).clone();
@@ -744,7 +796,7 @@ fn use_filter_callbacks(
     let search = {
         let search_query = search_query.clone();
         use_callback(kind, move |request: SearchRequest, _| {
-            let next = search_query_from_request(&request);
+            let Ok(next) = TitleSearch::from_request(&request) else { return };
             if *search_query_ref.borrow() != next {
                 search_query.set(next);
             }
@@ -790,7 +842,8 @@ struct PagingLoaderArgs {
     service: Rc<WebCatalogService>,
     kind: TitleKind,
     selected_group: Option<String>,
-    search_query: Option<String>,
+    search_query: Option<TitleSearch>,
+    sort: TitleSort,
     paging: Rc<RefCell<CatalogPagingState>>,
     paging_tick: UseStateHandle<u64>,
     grid_scroll_ref: NodeRef,
@@ -806,9 +859,9 @@ fn use_paging_loader(args: PagingLoaderArgs) {
     let grid_scroll_ref = args.grid_scroll_ref;
     let preview = args.preview;
     let on_first_page = args.on_first_page;
-    use_effect_with((args.kind, args.selected_group, args.search_query), move |(kind, group, search)| {
-        let query = CatalogQueryKey::new(*kind, group.clone(), search.clone());
-        let changed = paging.borrow_mut().reset_query(query);
+    let query = CatalogQueryKey::new(args.kind, args.selected_group, args.search_query, args.sort);
+    use_effect_with(query, move |query| {
+        let changed = paging.borrow_mut().reset_query(query.clone());
         let should_load = changed || (paging.borrow().items.is_empty() && paging.borrow().next_offset == Some(0));
         if changed {
             preview.emit(TitlePreviewEvent::Reset);
@@ -832,7 +885,9 @@ struct TitlesViewRender {
     groups: Rc<Vec<CatalogGroupDto>>,
     selected_group: Option<String>,
     active_group_heading: String,
-    search_query: Option<String>,
+    search_query: Option<TitleSearch>,
+    sort: TitleSort,
+    on_sort: Callback<(String, DropDownSelection)>,
     selected_detail: Option<Rc<CatalogTitleDto>>,
     progress_refresh_tick: u64,
     covered: bool,
@@ -894,6 +949,8 @@ fn render_titles_view(v: TitlesViewRender) -> Html {
                     grid_scroll_ref={v.grid_scroll_ref}
                     grid_ref={v.grid_ref}
                     on_search={v.search}
+                    sort={v.sort}
+                    on_sort={v.on_sort}
                     on_open={v.card_cb.open}
                     on_hover_start={v.card_cb.hover_start}
                     on_hover_end={v.card_cb.hover_end}
@@ -915,7 +972,19 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
     let catalog_service = use_memo((), |()| Rc::new(WebCatalogService::new()));
     let preview_handle = use_memo((), |()| TitlePreviewHandle::new());
     let selected_group = use_state(|| None::<String>);
-    let search_query = use_state(|| None::<String>);
+    let search_query = use_state(|| None::<TitleSearch>);
+    let sort =
+        use_state(|| get_local_storage_item(SORT_KEY).and_then(|id| TitleSort::from_id(&id)).unwrap_or_default());
+    let on_sort = {
+        let sort = sort.setter();
+        use_callback((), move |(_, selection): (String, DropDownSelection), ()| {
+            let DropDownSelection::Single(id) = selection else { return };
+            if let Some(next) = TitleSort::from_id(&id) {
+                set_local_storage_item(SORT_KEY, &id);
+                sort.set(next);
+            }
+        })
+    };
     let paging = use_mut_ref(|| CatalogPagingState::new(props.kind));
     let paging_tick = use_state(|| 0u64);
     let selected_detail = use_state(|| props.open_virtual_id.map(stub_title));
@@ -970,6 +1039,7 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
         kind: props.kind,
         selected_group: (*selected_group).clone(),
         search_query: (*search_query).clone(),
+        sort: *sort,
         paging: paging.clone(),
         paging_tick: paging_tick.clone(),
         grid_scroll_ref: grid_scroll_ref.clone(),
@@ -995,6 +1065,8 @@ pub fn TitlesView(props: &TitlesViewProps) -> Html {
         selected_group: (*selected_group).clone(),
         active_group_heading,
         search_query: (*search_query).clone(),
+        sort: *sort,
+        on_sort,
         selected_detail: (*selected_detail).clone(),
         progress_refresh_tick: props.progress_refresh_tick,
         covered: props.covered,

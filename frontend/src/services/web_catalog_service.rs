@@ -33,20 +33,40 @@ pub fn catalog_groups_path(base_href: &str, kind: TitleKind) -> String {
     format!("{}/groups", catalog_base_path(base_href, kind))
 }
 
+/// Search and order of a catalog page, named like in the request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CatalogPageFilter<'a> {
+    pub group: Option<&'a str>,
+    pub search: Option<&'a str>,
+    pub field: &'a str,
+    pub regex: bool,
+    /// `sort` and `order`; `None` for the order of the playlist.
+    pub sort: Option<(&'a str, &'a str)>,
+}
+
 pub fn catalog_page_path(
     base_href: &str,
     kind: TitleKind,
-    group: Option<&str>,
-    search: Option<&str>,
+    filter: CatalogPageFilter<'_>,
     offset: usize,
     limit: usize,
 ) -> String {
+    let CatalogPageFilter { group, search, field, regex, sort } = filter;
     let mut url = format!("{}?offset={offset}&limit={limit}", catalog_base_path(base_href, kind));
     if let Some(group) = group.map(str::trim).filter(|value| !value.is_empty()) {
         let _ = write!(url, "&group={}", percent_encode_unreserved(group));
     }
     if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
         let _ = write!(url, "&search={}", percent_encode_unreserved(search));
+        if !field.is_empty() {
+            let _ = write!(url, "&field={field}");
+        }
+        if regex {
+            url.push_str("&regex=true");
+        }
+    }
+    if let Some((sort, order)) = sort {
+        let _ = write!(url, "&sort={sort}&order={order}");
     }
     url
 }
@@ -85,12 +105,11 @@ impl WebCatalogService {
     pub async fn get_titles_page(
         &self,
         kind: TitleKind,
-        group: Option<&str>,
-        search: Option<&str>,
+        filter: CatalogPageFilter<'_>,
         offset: usize,
         limit: usize,
     ) -> Result<Option<CatalogTitlePageDto>, Error> {
-        let url = catalog_page_path(&self.base_href, kind, group, search, offset, limit);
+        let url = catalog_page_path(&self.base_href, kind, filter, offset, limit);
         request_get::<CatalogTitlePageDto>(&url, None, None).await.inspect_err(|err| error!("{err}"))
     }
 
@@ -116,7 +135,10 @@ impl WebCatalogService {
 
 #[cfg(test)]
 mod tests {
-    use super::{catalog_details_path, catalog_groups_path, catalog_page_path, catalog_related_path, TitleKind};
+    use super::{
+        catalog_details_path, catalog_groups_path, catalog_page_path, catalog_related_path, CatalogPageFilter,
+        TitleKind,
+    };
 
     #[test]
     fn groups_path_respects_base_href_and_kind() {
@@ -125,17 +147,48 @@ mod tests {
     }
 
     #[test]
+    fn page_path_names_field_and_order_of_a_search() {
+        let filter = CatalogPageFilter {
+            search: Some("7.5"),
+            field: "rating_gt",
+            sort: Some(("year", "desc")),
+            ..Default::default()
+        };
+        assert_eq!(
+            catalog_page_path("", TitleKind::Movies, filter, 0, 60),
+            "/api/v1/me/catalog/movies?offset=0&limit=60&search=7.5&field=rating_gt&sort=year&order=desc"
+        );
+        let without_text = CatalogPageFilter { search: None, regex: true, sort: None, ..filter };
+        assert_eq!(
+            catalog_page_path("", TitleKind::Movies, without_text, 0, 60),
+            "/api/v1/me/catalog/movies?offset=0&limit=60"
+        );
+    }
+
+    #[test]
     fn page_path_percent_encodes_group_and_search_and_skips_blank_filters() {
         assert_eq!(
-            catalog_page_path("", TitleKind::Movies, None, None, 0, 60),
+            catalog_page_path("", TitleKind::Movies, CatalogPageFilter::default(), 0, 60),
             "/api/v1/me/catalog/movies?offset=0&limit=60"
         );
         assert_eq!(
-            catalog_page_path("/tp/", TitleKind::Series, Some("Sci-Fi & Fantasy"), Some("space: 2"), 60, 60),
+            catalog_page_path(
+                "/tp/",
+                TitleKind::Series,
+                CatalogPageFilter { group: Some("Sci-Fi & Fantasy"), search: Some("space: 2"), ..Default::default() },
+                60,
+                60
+            ),
             "/tp/api/v1/me/catalog/series?offset=60&limit=60&group=Sci-Fi%20%26%20Fantasy&search=space%3A%202"
         );
         assert_eq!(
-            catalog_page_path("", TitleKind::Movies, Some("   "), Some(""), 120, 60),
+            catalog_page_path(
+                "",
+                TitleKind::Movies,
+                CatalogPageFilter { group: Some("   "), search: Some(""), ..Default::default() },
+                120,
+                60
+            ),
             "/api/v1/me/catalog/movies?offset=120&limit=60"
         );
     }

@@ -39,6 +39,13 @@
       }
     }
 
+    .tp__search-field {
+      flex: none;
+      margin-inline-end: var(--padding-mini);
+      color: var(--text-color);
+      white-space: nowrap;
+    }
+
     .option-active {
       background-color: var(--tag-active-background-color);
       color: var(--tag-active-color);

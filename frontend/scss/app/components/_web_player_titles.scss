@@ -162,8 +162,14 @@
   }
 
   &__search {
-    flex: 0 1 18rem;
+    flex: 0 1 24rem;
     min-width: 12rem;
+    margin-inline-start: auto;
+  }
+
+  &__sort {
+    flex: 0 1 16rem;
+    min-width: 10rem;
   }
 
   &__grid-scroll {
@@ -639,7 +645,8 @@
       width: auto;
     }
 
-    &__search {
+    &__search,
+    &__sort {
       flex: 1 1 100%;
       min-width: 0;
     }

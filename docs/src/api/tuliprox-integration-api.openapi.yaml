@@ -1108,10 +1108,42 @@ paths:
         - name: search
           in: query
           required: false
-          description: Case-insensitive search on name, title, or group. Works with or without `group`.
+          description: Text or number to compare with `field`. Case does not matter. Works with or without `group`.
           schema:
             type: string
           example: space
+        - name: field
+          in: query
+          required: false
+          description: |
+            What `search` is compared with. `any` is name, title or group. The rating and year values need a
+            number; a whole number with `rating_eq` matches every rating from that number up to the next one.
+          schema:
+            type: string
+            enum: [any, title, rating_gt, rating_eq, rating_lt, year_gt, year_eq, year_lt]
+            default: any
+        - name: regex
+          in: query
+          required: false
+          description: Read `search` as a regular expression. Ignored for rating and year.
+          schema:
+            type: boolean
+            default: false
+        - name: sort
+          in: query
+          required: false
+          description: Value to sort by. Titles without it stand last. Without `sort` the playlist order is kept.
+          schema:
+            type: string
+            enum: [title, rating, year, added]
+        - name: order
+          in: query
+          required: false
+          description: Direction of `sort`.
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
         - name: offset
           in: query
           required: false
@@ -1186,10 +1218,42 @@ paths:
         - name: search
           in: query
           required: false
-          description: Case-insensitive search on name, title, or group. Works with or without `group`.
+          description: Text or number to compare with `field`. Case does not matter. Works with or without `group`.
           schema:
             type: string
           example: space
+        - name: field
+          in: query
+          required: false
+          description: |
+            What `search` is compared with. `any` is name, title or group. The rating and year values need a
+            number; a whole number with `rating_eq` matches every rating from that number up to the next one.
+          schema:
+            type: string
+            enum: [any, title, rating_gt, rating_eq, rating_lt, year_gt, year_eq, year_lt]
+            default: any
+        - name: regex
+          in: query
+          required: false
+          description: Read `search` as a regular expression. Ignored for rating and year.
+          schema:
+            type: boolean
+            default: false
+        - name: sort
+          in: query
+          required: false
+          description: Value to sort by. Titles without it stand last. Without `sort` the playlist order is kept.
+          schema:
+            type: string
+            enum: [title, rating, year, added]
+        - name: order
+          in: query
+          required: false
+          description: Direction of `sort`.
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
         - name: offset
           in: query
           required: false
