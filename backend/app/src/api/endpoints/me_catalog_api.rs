@@ -300,7 +300,9 @@ impl<'a> CatalogRecordRef<'a> {
             Self::Xtream(item) => {
                 access.lists_input(&item.input_name) && visible(access, *item, group, needle, needle_in_group)
             }
-            Self::M3u(item) => visible(access, *item, group, needle, needle_in_group),
+            Self::M3u(item) => {
+                access.lists_input(&item.input_name) && visible(access, *item, group, needle, needle_in_group)
+            }
         }
     }
 
@@ -1022,8 +1024,9 @@ fn series_needs_load(record: &CatalogRecord) -> bool {
 }
 
 /// Loads missing details from the provider when asked, through the shared Xtream
-/// stream-info path, and answers the reloaded stored record. Visibility was already
-/// checked by the caller. Any failure keeps the stored record.
+/// stream-info path, and answers the reloaded stored record. Visibility is checked
+/// again on that record; a load failure keeps the stored record.
+#[allow(clippy::result_large_err)]
 async fn maybe_load_details(
     app_state: &AppState,
     api_user: &ApiUserContext,
@@ -1031,16 +1034,16 @@ async fn maybe_load_details(
     kind: CatalogKind,
     load: bool,
     is_head: bool,
-) -> CatalogRecord {
+) -> Result<CatalogRecord, Response> {
     if !load || is_head {
-        return record.clone();
+        return Ok(record.clone());
     }
     let needs = match kind {
         CatalogKind::Movies => movie_needs_load(record),
         CatalogKind::Series => series_needs_load(record),
     };
     if !needs {
-        return record.clone();
+        return Ok(record.clone());
     }
     let mut pli = record.to_xtream_item();
     if kind == CatalogKind::Series {
@@ -1058,8 +1061,9 @@ async fn maybe_load_details(
     }
     let access = CatalogAccess::new(app_state, api_user, kind).await;
     match load_record(app_state, api_user, record.virtual_id(), kind).await {
-        Some(loaded) if loaded.record_visible(&access) => loaded,
-        _ => record.clone(),
+        Some(loaded) if loaded.record_visible(&access) => Ok(loaded),
+        Some(_) => Err(not_found()),
+        None => Ok(record.clone()),
     }
 }
 
@@ -1072,7 +1076,7 @@ async fn get_movie_details(
     is_head: bool,
 ) -> Result<CatalogDetailsDto, Response> {
     let record = load_visible_record(app_state, api_user, virtual_id, CatalogKind::Movies).await?;
-    let record = maybe_load_details(app_state, api_user, &record, CatalogKind::Movies, load, is_head).await;
+    let record = maybe_load_details(app_state, api_user, &record, CatalogKind::Movies, load, is_head).await?;
     let pictures = CatalogPictures::new(app_state);
     let mut dto = base_details(&record, app_state.app_config.config.load().replace_xtream_rating());
     dto.poster = poster_url(&record, &pictures);
@@ -1089,7 +1093,7 @@ async fn get_series_details(
     is_head: bool,
 ) -> Result<CatalogSeriesDetailsDto, Response> {
     let record = load_visible_record(app_state, api_user, virtual_id, CatalogKind::Series).await?;
-    let record = maybe_load_details(app_state, api_user, &record, CatalogKind::Series, load, is_head).await;
+    let record = maybe_load_details(app_state, api_user, &record, CatalogKind::Series, load, is_head).await?;
     let pictures = CatalogPictures::new(app_state);
     let mut dto = base_details(&record, app_state.app_config.config.load().replace_xtream_rating());
     dto.poster = poster_url(&record, &pictures);
@@ -1214,7 +1218,7 @@ mod tests {
     };
 
     struct CatalogTestEnv {
-        _dir: TempDir,
+        dir: TempDir,
         app_state: Arc<AppState>,
         alice_token: String,
         bob_token: String,
@@ -1288,7 +1292,7 @@ mod tests {
             inputs: vec![Arc::new(provider)],
             sources: vec![
                 ConfigSource { inputs: vec!["provider".into()], targets: vec![Arc::clone(&main_target)] },
-                ConfigSource { inputs: Vec::new(), targets: vec![m3u_target] },
+                ConfigSource { inputs: vec!["provider".into()], targets: vec![m3u_target] },
             ],
             ..Default::default()
         };
@@ -1328,7 +1332,7 @@ mod tests {
         let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
         let token = |name: &str| create_jwt_api_user(&web_auth, name, UserId::api(name)).unwrap();
         CatalogTestEnv {
-            _dir: dir,
+            dir,
             app_state,
             alice_token: token("alice"),
             bob_token: token("bob"),
@@ -1628,6 +1632,7 @@ mod tests {
         url: String,
         actions: Arc<std::sync::Mutex<Vec<String>>>,
         fail: Arc<std::sync::atomic::AtomicBool>,
+        deselect_file: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -1635,8 +1640,11 @@ mod tests {
         async fn start() -> Self {
             let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let deselect_file: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> =
+                Arc::new(std::sync::Mutex::new(None));
             let seen = Arc::clone(&actions);
             let failing = Arc::clone(&fail);
+            let deselecting = Arc::clone(&deselect_file);
             let router =
                 axum::Router::new().fallback(
                     move |uri: axum::http::Uri,
@@ -1645,6 +1653,12 @@ mod tests {
                     >| {
                         let action = query.get("action").cloned().unwrap_or_else(|| uri.path().to_string());
                         seen.lock().unwrap().push(action.clone());
+                        if let Some(path) = deselecting.lock().unwrap().take() {
+                            if let Some(parent) = path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&path, br#"{"vod":["Movies"]}"#);
+                        }
                         let response: axum::response::Response = if uri.path() == "/poster201.jpg" {
                             (axum::http::StatusCode::OK, "poster-bytes").into_response()
                         } else if failing.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1662,10 +1676,12 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-            Self { url, actions, fail, task }
+            Self { url, actions, fail, deselect_file, task }
         }
 
         fn take_actions(&self) -> Vec<String> { std::mem::take(&mut *self.actions.lock().unwrap()) }
+
+        fn arm_deselect(&self, path: std::path::PathBuf) { *self.deselect_file.lock().unwrap() = Some(path); }
     }
 
     impl Drop for CatalogProvider {
@@ -2359,6 +2375,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_load_deselected_group_answers_not_found() {
+        let env = setup_catalog_env();
+        {
+            let config = env.app_state.app_config.config.load();
+            let storage_dir = config.storage_dir.clone();
+            let web_ui = config.web_ui.clone();
+            drop(config);
+            env.app_state.app_config.config.store(Arc::new(Config {
+                storage_dir,
+                web_ui,
+                user_config_dir: Some(env.dir.path().join("users").to_string_lossy().into_owned()),
+                ..Default::default()
+            }));
+        }
+        let provider = CatalogProvider::start().await;
+        wire_provider(&env, &provider.url);
+        provider.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        seed_xtream_disk(&env, XtreamCluster::Video, vec![bare_movie(201)]);
+        let user_dir =
+            tuliprox_repository::get_user_storage_path(&env.app_state.app_config.config.load(), "bob").unwrap();
+        let blacklist = tuliprox_repository::user_get_blacklist_path(&user_dir, TargetType::Xtream);
+        provider.arm_deselect(blacklist);
+        let router = catalog_router(&env);
+
+        // The provider answers while the Movies group is deselected for bob.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201?load=true", &env.bob_token).await;
+        assert_eq!(provider.take_actions(), vec!["get_vod_info".to_string()]);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({ "error": "not_found" }));
+
+        let (status, _) = request(&router, "GET", "/api/v1/me/catalog/movies/201", &env.bob_token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn m3u_movies_from_an_input_outside_the_target_stay_hidden() {
+        let env = setup_catalog_env();
+        let mut gone = m3u_item(
+            402,
+            "Movies",
+            "Gone Movie",
+            2,
+            PlaylistItemType::Video,
+            StreamProperties::Video(Box::new(video_props(402, "Gone Movie"))),
+        );
+        gone.input_name = Arc::from("gone");
+        seed_m3u_disk(
+            &env,
+            "m3uonly",
+            vec![
+                m3u_item(
+                    401,
+                    "Movies",
+                    "Kept Movie",
+                    1,
+                    PlaylistItemType::Video,
+                    StreamProperties::Video(Box::new(video_props(401, "Kept Movie"))),
+                ),
+                gone,
+            ],
+        );
+        let router = catalog_router(&env);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/groups", &env.eve_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let groups: Vec<CatalogGroupDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(groups, vec![CatalogGroupDto { group: "Movies".into(), count: 1 }]);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies", &env.eve_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: CatalogTitlePageDto = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page_ids(&page), vec![401]);
+
+        let (hidden_status, hidden_body) =
+            request(&router, "GET", "/api/v1/me/catalog/movies/402", &env.eve_token).await;
+        let (missing_status, missing_body) =
+            request(&router, "GET", "/api/v1/me/catalog/movies/9999", &env.eve_token).await;
+        assert_eq!(hidden_status, StatusCode::NOT_FOUND);
+        assert_eq!(hidden_status, missing_status);
+        assert_eq!(hidden_body, missing_body);
+
+        let (status, _) = request(&router, "GET", "/api/v1/me/catalog/movies/401", &env.eve_token).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn catalog_load_checks_visibility_and_parameters_before_provider() {
         let env = setup_catalog_env();
         let provider = CatalogProvider::start().await;
@@ -2502,6 +2605,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(title_ids(&titles), vec![302, 301]);
+        assert_eq!(titles[0].added.as_deref(), Some("30"));
+        assert_eq!(titles[1].added.as_deref(), Some("10"));
+        assert_eq!(titles[0].year, Some(2023));
+        assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(302));
 
         // Alice sees the Movies group only; Dave has no series cluster.
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/newest", &env.alice_token).await;

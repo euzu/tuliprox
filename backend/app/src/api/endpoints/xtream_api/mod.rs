@@ -484,6 +484,7 @@ async fn xtream_player_api_stream_with_query(
             published_live.then_some(&pli),
             &resolved_target,
             stream_req.action_path,
+            stream_req.own_archive,
         )
         .await;
         // What a configured replay refuses stays refused, but its movie is nothing the player could show here.
@@ -1281,6 +1282,13 @@ fn resolve_m3u_xtream_timeshift(
     let resolved =
         resolve_xtream_m3u_catchup_url(resolved_source.as_ref(), effective_catchup.as_ref(), start, duration)?;
     Ok(Some(resolved))
+}
+
+/// Whether the resolved M3U archive address is an HLS playlist. The template renders
+/// from stored data alone, so this needs no request to the provider.
+pub(crate) fn m3u_timeshift_resolves_to_hls(input: &ConfigInput, item: &XtreamPlaylistItem, action_path: &str) -> bool {
+    matches!(resolve_m3u_xtream_timeshift(input, item, action_path), Ok(Some(resolved))
+        if extract_extension_from_url(&resolved.url).is_some_and(|ext| ext.eq_ignore_ascii_case(".m3u8")))
 }
 
 // Advertise M3U archives only when the timeshift bridge supports their template.

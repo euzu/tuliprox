@@ -38,6 +38,26 @@ fn guide_window_day(shown: bool, group: &LiveGroup, day: i64) -> Option<GuideWin
     (shown && *group != LiveGroup::Favourites).then_some(guide_day_window(now, day))
 }
 
+/// Largest archive limit seen for the current group. A day step reloads the first page
+/// only, so a smaller page must not shrink it; another group starts from its own channels.
+fn update_known_back_days(
+    known_group: &mut Option<LiveGroup>,
+    known: &mut Option<i64>,
+    group: &Option<LiveGroup>,
+    days: impl IntoIterator<Item = Option<u32>>,
+    has_items: bool,
+) -> i64 {
+    if *known_group != *group {
+        *known_group = group.clone();
+        *known = None;
+    }
+    if has_items {
+        let fresh = max_back_days(days);
+        *known = Some(known.map_or(fresh, |value| value.max(fresh)));
+    }
+    known.unwrap_or(1)
+}
+
 /// A day in the active language. Outside the browser there is no locale machinery.
 #[allow(clippy::cast_precision_loss)]
 fn format_guide_date(ts: i64, locale: &str) -> String {
@@ -314,7 +334,7 @@ pub fn WebPlayerLive() -> Html {
     let playing = use_state(|| None::<Rc<UserLiveChannelDto>>);
     let guide_shown = use_state(|| get_local_storage_item(GUIDE_KEY).is_some_and(|value| value == "1"));
     let guide_day = use_state(|| 0_i64);
-    let known_back_days = use_mut_ref(|| 1_i64);
+    let known_back_days = use_mut_ref(|| (None::<LiveGroup>, None::<i64>));
     let past = use_state(|| None::<PastProgramme>);
     let resize_tick = use_state(|| 0_u64);
 
@@ -494,12 +514,15 @@ pub fn WebPlayerLive() -> Html {
         </>
     };
     let max_back = {
-        let mut days = known_back_days.borrow_mut();
-        // A step empties the list until the other day is there, but the archives reach as far as before.
-        if !list.items.is_empty() {
-            *days = max_back_days(list.items.iter().map(|channel| channel.catchup_days));
-        }
-        *days
+        let mut known = known_back_days.borrow_mut();
+        let (known_group, known_days) = &mut *known;
+        update_known_back_days(
+            known_group,
+            known_days,
+            &list.group,
+            list.items.iter().map(|channel| channel.catchup_days),
+            !list.items.is_empty(),
+        )
     };
     let on_day_step = {
         let (guide_day, list) = (guide_day.clone(), list.clone());
@@ -635,5 +658,30 @@ pub fn WebPlayerLive() -> Html {
             stack_on_mobile={true}
             storage_key="tp-web-live-groups-width"
         />
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{update_known_back_days, LiveGroup};
+    use std::rc::Rc;
+
+    fn named(name: &str) -> Option<LiveGroup> { Some(LiveGroup::Named(Rc::from(name))) }
+
+    #[test]
+    fn back_limit_keeps_the_largest_of_the_group_and_resets_on_change() {
+        let (mut group_key, mut known) = (None::<LiveGroup>, None::<i64>);
+        let group_a = named("a");
+        let group_b = named("b");
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_a, [Some(7)], true), 7);
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_a, [Some(7), Some(10)], true), 10);
+        // A day step reloads the first page only: the limit must not shrink.
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_a, [Some(3)], true), 10);
+        // While that page loads the list is empty: keep the limit of the group.
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_a, [], false), 10);
+        // A new group starts again, with the default until its channels are there.
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_b, [], false), 1);
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_b, [Some(0)], true), 0);
+        assert_eq!(update_known_back_days(&mut group_key, &mut known, &group_a, [Some(2)], true), 2);
     }
 }

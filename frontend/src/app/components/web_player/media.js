@@ -58,17 +58,35 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
   const fail = answer => { if (!closed) { detach(); onFailure(answer); } };
   const play = () => { video.play().catch(() => {}); };
   const native = () => { video.src = url; play(); };
-  const onError = () => { if (!hls) fail(); };
+  // A place that cannot be decoded gets a second try and is then skipped, further each time.
+  let brokenAt = -Infinity;
+  let skip = 0;
+  let goOnAt;
+  const onError = () => {
+    if (!hls) { fail(); return; }
+    const at = video.currentTime;
+    skip = Math.abs(at - brokenAt) < 10 ? skip + 3 : 0;
+    brokenAt = at;
+    goOnAt = skip > 0 ? at + skip : undefined;
+  };
+  // The browser pauses a video it cannot decode; only a pause without an error is the wish of the viewer.
+  let wanted = true;
+  const onPlay = () => { wanted = true; };
+  const onPause = () => { if (!video.error) wanted = false; };
   const onVolume = () => { sound = { volume: video.volume, muted: video.muted }; };
   if (sound) Object.assign(video, sound);
   video.addEventListener('error', onError);
   video.addEventListener('volumechange', onVolume);
+  video.addEventListener('play', onPlay);
+  video.addEventListener('pause', onPause);
 
   function detach() {
     if (closed) return;
     closed = true;
     video.removeEventListener('error', onError);
     video.removeEventListener('volumechange', onVolume);
+    video.removeEventListener('play', onPlay);
+    video.removeEventListener('pause', onPause);
     hlsByVideo.delete(video);
     notifyTrackBinders(video, null);
     trackBinders.delete(video);
@@ -93,7 +111,13 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
           default: { ...policy, maxTimeToFirstByteMs: MANIFEST_WAIT, maxLoadTimeMs: MANIFEST_WAIT },
         },
       });
-      hls.on(Hls.Events.MANIFEST_PARSED, play);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => { if (wanted) play(); });
+      // After an error the library attaches the video again, but leaves it paused.
+      hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (goOnAt !== undefined) hls.startLoad(goOnAt);
+        goOnAt = undefined;
+        if (wanted) play();
+      });
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal) return;
         const now = Date.now();
@@ -295,6 +319,12 @@ export function languageName(code, locale) {
 
 const TEXT_KINDS = ['subtitles', 'captions'];
 
+// The kind of text track that hls.js makes for a subtitle rendition. Captions inside the picture are tracks of their own.
+const renditionKind = track => {
+  const traits = track.characteristics ?? '';
+  return /transcribes-spoken-dialog/i.test(traits) && /describes-music-and-sound/i.test(traits) ? 'captions' : 'subtitles';
+};
+
 // Reports the sound and subtitle tracks of the attached title and calls back when they change.
 // With hls.js the tracks come from it; its subtitle tracks also appear in `video.textTracks`,
 // so a text track that hls.js already lists is not reported twice. Closed captions and the
@@ -343,7 +373,7 @@ export function observeTracks(video, onChange) {
         }));
 
     const hlsSubtitles = session?.hls.subtitleTracks ?? [];
-    const seen = new Set(hlsSubtitles.map(track => trackKey(track.lang, track.name)));
+    const seen = new Set(hlsSubtitles.map(track => renditionKind(track) + trackKey(track.lang, track.name)));
     const subtitles = hlsSubtitles.map((track, index) => ({
       id: hlsTrackId('hls-subtitle', track, index),
       name: track.name ?? '',
@@ -355,7 +385,7 @@ export function observeTracks(video, onChange) {
       index,
     }));
     for (const { track, index } of readTextTracks()) {
-      if (track.kind === 'subtitles' && seen.has(trackKey(track.language, track.label))) continue;
+      if (seen.has(track.kind + trackKey(track.language, track.label))) continue;
       subtitles.push({
         id: `text-${index}`,
         name: track.label ?? '',

@@ -15,7 +15,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
-use tuliprox_plugin_sdk::{clock, http};
+use tuliprox_plugin_sdk::{clock, config, http};
 
 /// The timeout of one instance probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -46,12 +46,14 @@ pub(crate) fn check_input(request: ActionRequest) -> Result<Value, String> {
         .unwrap_or("invidious");
     let ytdlp_path = request.config.get("ytdlp_path").and_then(Value::as_str);
     // Only whether a cookies file is set is reported; the path is a credential location.
+    // The plugin setting counts when the form leaves the field empty, as in a fetch.
     let cookies_set = request
         .config
         .get("ytdlp_cookies_file")
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|path| !path.is_empty());
+        .is_some_and(|path| !path.is_empty())
+        || plugin_cookies_set();
 
     let mut lines = Vec::new();
     let mut ok = true;
@@ -118,6 +120,16 @@ pub(crate) fn check_input(request: ActionRequest) -> Result<Value, String> {
     }
 
     Ok(json!({ "message": lines.join("\n"), "ok": ok }))
+}
+
+/// Whether the plugin setting names a cookies file. The path itself stays out of the answer.
+fn plugin_cookies_set() -> bool {
+    serde_json::from_str::<Value>(&config::raw())
+        .ok()
+        .and_then(|settings| {
+            settings.get("ytdlp_cookies_file").and_then(Value::as_str).map(|path| !path.trim().is_empty())
+        })
+        .unwrap_or(false)
 }
 
 /// A list field of the form: a JSON array of strings, or (hand-written config) a comma-separated string.
@@ -306,6 +318,28 @@ mod tests {
         }));
         assert!(ok, "{message}");
         assert!(message.contains("Cookies file: not set"), "{message}");
+    }
+
+    #[test]
+    fn a_cookies_file_from_the_plugin_setting_counts() {
+        mock::reset();
+        mock::set_now(1_000);
+        mock::set_config(r#"{"ytdlp_cookies_file":"/plugin/cookies.txt"}"#);
+        mock::process_respond(
+            "/app/bin/yt-dlp",
+            Ok(tuliprox_plugin_sdk::process::Output {
+                status: Some(0),
+                stdout: b"2024.11.04\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+        );
+        let (message, ok) = run(json!({
+            "resolver": "yt-dlp",
+            "channels": ["@news"],
+        }));
+        assert!(ok, "{message}");
+        assert!(message.contains("Cookies file: set"), "{message}");
+        assert!(!message.contains("/plugin/cookies.txt"), "the path stays out of the answer: {message}");
     }
 
     #[test]

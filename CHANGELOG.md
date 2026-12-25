@@ -27,6 +27,9 @@
 - **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so
   a running stream comes first. On servers with one or two cores, streams could stutter during large updates.
 - The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.
+- **Movie and series details no longer wait for the background update.** While the server resolved details of an input,
+  a client that asked for the details of one title had to wait until the current batch was stored. With a delay between
+  the requests this took minutes. The input file can now be written during that delay.
 - **Matchday finds games on normal channels.** Channels listed under `sources[].linear`, such as ESPN 2, are searched by
   their guide titles, and a game's event channel gets them as one more stream.
 - **The YouTube input can sign in.** With the `yt-dlp` resolver, `ytdlp_cookies_file` names a `cookies.txt` on the server.

@@ -902,9 +902,7 @@ impl InputWorker {
 
             if apply_rate_limit {
                 // Rate limiting
-                if delay_secs > 0
-                    && Self::sleep_or_cancel(&self.cancel_token, Duration::from_secs(u64::from(delay_secs))).await
-                {
+                if delay_secs > 0 && self.pause_between_tasks(Duration::from_secs(u64::from(delay_secs))).await {
                     break;
                 }
             }
@@ -1170,6 +1168,13 @@ impl InputWorker {
         if !self.failed_clusters.is_empty() {
             self.failed_clusters.clear();
         }
+    }
+
+    /// Waits before the next request and answers whether the worker was stopped. The read locks are given back
+    /// first, or details that a viewer asks for could not be stored until the whole batch is through.
+    pub(super) async fn pause_between_tasks(&mut self, duration: Duration) -> bool {
+        self.db_handles.clear();
+        Self::sleep_or_cancel(&self.cancel_token, duration).await
     }
 
     async fn sleep_or_cancel(cancel_token: &CancellationToken, duration: Duration) -> bool {
