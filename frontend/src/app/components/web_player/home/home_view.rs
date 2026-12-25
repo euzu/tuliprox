@@ -1,7 +1,7 @@
 use super::{
     super::{
         progress::WebProgressGate,
-        titles::{search_query_from_request, PlayRequest},
+        titles::{search_query_from_request, PlayRequest, RequestGuard},
         WebPlayerWatching,
     },
     model::{
@@ -143,29 +143,65 @@ async fn fetch_titles(service: &WebHomeService, kind: TitleKind) -> Result<Shelf
     Ok(ShelfRow::loaded(plain, page.map(|page| catalog_entries(kind, &page.items)).unwrap_or_default()))
 }
 
-async fn fetch_row(service: &WebHomeService, gate: &WebProgressGate, kind: HomeRowKind) -> Result<ShelfRow, Error> {
-    let items = match kind {
+async fn fetch_row(
+    service: &WebHomeService,
+    gate: &WebProgressGate,
+    kind: HomeRowKind,
+) -> Result<(ShelfRow, bool), Error> {
+    let (items, complete) = match kind {
         HomeRowKind::ContinueWatching => {
             if gate.is_forbidden() {
-                return Ok(ShelfRow::empty(kind, RowStatus::Hidden));
+                return Ok((ShelfRow::empty(kind, RowStatus::Hidden), true));
             }
-            gate.saves_done().await;
+            let saves_finished = gate.saves_done().await;
             match service.continue_watching(HOME_ROW_LIMIT).await {
                 Err(err) if is_forbidden_error(&err) => {
                     gate.mark_forbidden();
-                    return Ok(ShelfRow::empty(kind, RowStatus::Hidden));
+                    return Ok((ShelfRow::empty(kind, RowStatus::Hidden), true));
                 }
-                items => continue_entries(&items?.unwrap_or_default()),
+                items => (continue_entries(&items?.unwrap_or_default()), saves_finished),
             }
         }
         HomeRowKind::Favourites => {
             let page = service.favourites(None, 0, HOME_ROW_LIMIT).await?;
-            page.as_ref().map(favourite_entries).unwrap_or_default()
+            (page.as_ref().map(favourite_entries).unwrap_or_default(), true)
         }
-        HomeRowKind::NewestMovies => return fetch_titles(service, TitleKind::Movies).await,
-        HomeRowKind::NewestSeries => return fetch_titles(service, TitleKind::Series).await,
+        HomeRowKind::NewestMovies => return fetch_titles(service, TitleKind::Movies).await.map(|row| (row, true)),
+        HomeRowKind::NewestSeries => return fetch_titles(service, TitleKind::Series).await.map(|row| (row, true)),
     };
-    Ok(ShelfRow::loaded(kind.title_key(), items))
+    Ok((ShelfRow::loaded(kind.title_key(), items), complete))
+}
+
+async fn load_row(
+    service: &WebHomeService,
+    gate: &WebProgressGate,
+    page: &UseReducerDispatcher<HomePageState>,
+    continue_guard: &std::cell::RefCell<RequestGuard>,
+    kind: HomeRowKind,
+    generation: Option<u64>,
+) {
+    let is_current = || generation.is_none_or(|gen| continue_guard.borrow().is_current(gen));
+    let fetched = fetch_row(service, gate, kind).await;
+    if !is_current() {
+        return;
+    }
+    let Ok((row, complete)) = fetched else {
+        page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Failed)));
+        return;
+    };
+    page.dispatch(RowUpdate(kind, row));
+    if complete || gate.is_forbidden() {
+        return;
+    }
+    gate.when_saves_done().await;
+    if !is_current() {
+        return;
+    }
+    if let Ok((refreshed, _)) = fetch_row(service, gate, kind).await {
+        if is_current() {
+            page.dispatch(RowUpdate(kind, refreshed));
+        }
+    }
 }
 
 #[hook]
@@ -260,20 +296,28 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
         })
     };
 
+    let continue_guard = use_mut_ref(RequestGuard::new);
     let on_load = {
-        let (service, gate, page) = (Rc::clone(&service), progress_gate.clone(), page.dispatcher());
+        let (service, gate, page, continue_guard) =
+            (Rc::clone(&service), progress_gate.clone(), page.dispatcher(), continue_guard.clone());
         use_callback((), move |kind: HomeRowKind, ()| {
-            let (service, gate, page) = (Rc::clone(&service), gate.clone(), page.clone());
+            let (service, gate, page, continue_guard) =
+                (Rc::clone(&service), gate.clone(), page.clone(), continue_guard.clone());
+            let generation = (kind == HomeRowKind::ContinueWatching).then(|| continue_guard.borrow_mut().begin());
             page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
-                let row = fetch_row(&service, &gate, kind).await;
-                page.dispatch(RowUpdate(kind, row.unwrap_or_else(|_| ShelfRow::empty(kind, RowStatus::Failed))));
+                load_row(&service, &gate, &page, &continue_guard, kind, generation).await;
             });
         })
     };
     {
-        let on_load = on_load.clone();
-        use_effect_with((), move |()| HomeRowKind::ORDER.into_iter().for_each(|kind| on_load.emit(kind)));
+        let (on_load, continue_guard) = (on_load.clone(), continue_guard.clone());
+        use_effect_with((), move |()| {
+            HomeRowKind::ORDER.into_iter().for_each(|kind| on_load.emit(kind));
+            move || {
+                continue_guard.borrow_mut().begin();
+            }
+        });
     }
     let retry_search = {
         let search_tick = search_tick.clone();

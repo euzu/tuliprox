@@ -29,6 +29,8 @@ pub struct TextButtonProps {
     /// Optional count/badge shown after the title (e.g. tab item counts).
     #[prop_or(None)]
     pub badge: Option<String>,
+    #[prop_or(None)]
+    pub button_ref: Option<NodeRef>,
 }
 
 #[component]
@@ -48,6 +50,7 @@ fn text_button_view(props: &TextButtonProps, handle_click: Callback<MouseEvent>)
     html! {
         <button
             type="button"
+            ref={props.button_ref.clone().unwrap_or_default()}
             autofocus={props.autofocus}
             disabled={props.disabled}
             onclick={handle_click}
