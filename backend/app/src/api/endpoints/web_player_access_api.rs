@@ -279,9 +279,10 @@ mod tests {
         let config = app_state.app_config.config.load();
         let auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).expect("auth");
         let admin = create_jwt_admin(auth, "ADMIN", crate::model::WebAuthConfig::pwd_version_from_hash(""));
+        let admin = admin.expect("token");
         let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
         let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
-        let opened = call(app, "POST", "/web-player/users", &admin.expect("token"), r#"{"username":"Alice"}"#).await.1;
+        let opened = call(app.clone(), "POST", "/web-player/users", &admin, r#"{"username":"Alice"}"#).await.1;
         let token = opened["token"].as_str().expect("token");
         let player = || me_player_api_register("").layer(peer).with_state(Arc::clone(&app_state));
         assert_eq!(call(player(), "GET", "/api/v1/me/capabilities", token, "").await.0, StatusCode::OK);
@@ -289,6 +290,8 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         app_state.auth.token_revocations.revoke_subject(&UserId::web("admin"), now).await.expect("revoke");
         assert_eq!(call(player(), "GET", "/api/v1/me/capabilities", token, "").await.0, StatusCode::UNAUTHORIZED);
+        let again = call(app, "POST", "/web-player/users", &admin, r#"{"username":"Alice"}"#).await.0;
+        assert_eq!(again, StatusCode::UNAUTHORIZED, "the old token of the administrator opens no new player");
     }
 
     #[tokio::test]

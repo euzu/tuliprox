@@ -123,10 +123,17 @@ impl TokenRevocations {
         if state.global > 0 && claims.iat <= state.global {
             return true;
         }
-        // A web player that an administrator opened as a user ends with the tokens of either of them.
-        let opener = claims.opened_by.as_deref().map(UserId::web);
-        let is_revoked = |subject: &UserId| state.by_subject.get(&subject.0).is_some_and(|at| claims.iat <= *at);
-        claims.subject_id.as_ref().is_some_and(is_revoked) || opener.as_ref().is_some_and(is_revoked)
+        let subject = claims.subject_id.as_ref();
+        if subject.and_then(|subject| state.by_subject.get(&subject.0)).is_some_and(|at| claims.iat <= *at) {
+            return true;
+        }
+        // All administrators share one subject, so theirs are found by name. A web player that an administrator opened
+        // as a user ends with the tokens of either of them. The name in a token is written as it was typed at sign-in.
+        let signs_as_admin = subject.is_some_and(UserId::is_builtin_admin);
+        let admin = claims.opened_by.as_deref().or_else(|| signs_as_admin.then_some(claims.username.as_str()));
+        admin.map(UserId::web).is_some_and(|admin| {
+            state.by_subject.iter().any(|(revoked, at)| claims.iat <= *at && revoked.eq_ignore_ascii_case(&admin.0))
+        })
     }
 
     async fn write(path: &Path, state: &PersistedRevocations) -> Result<(), io::Error> {
@@ -241,6 +248,18 @@ mod tests {
         // Reading it as "nothing is revoked" would silently reinstate every
         // revoked session.
         assert!(TokenRevocations::load(path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn revoking_an_administrator_ends_their_own_tokens() {
+        let store = TokenRevocations::empty(PathBuf::new());
+        store.revoke_subject(&UserId::web("Bob"), 1_000).await.expect("revoke");
+        let admin = |name: &str, iat| Claims { username: name.to_string(), ..claims_for("builtin:admin", iat) };
+        assert!(store.is_revoked(&admin("Bob", 999)).await);
+        assert!(store.is_revoked(&admin("bob", 1_000)).await, "as typed at sign-in");
+        assert!(!store.is_revoked(&admin("Bob", 1_001)).await, "signed in again");
+        assert!(!store.is_revoked(&admin("Alice", 999)).await, "another administrator");
+        assert!(!store.is_revoked(&Claims { username: "Bob".to_string(), ..claims_for("api:Bob", 999) }).await);
     }
 
     #[tokio::test]
