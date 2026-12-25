@@ -563,10 +563,40 @@ impl<'a> ShelfItemResolver<'a> {
         if !self.xtream_item_visible(XtreamCluster::Series, &item, bouquet.as_ref()) {
             return None;
         }
-        Some(ResolvedEpisode {
-            display: self.display_from_xtream_episode(&item, episode_vid, series_virtual_id),
-            next: self.next_episode(item.additional_properties.as_ref(), episode_vid, watched),
-        })
+        let next = if watched.contains(&episode_vid) {
+            self.next_xtream_episode(&item, episode_vid, series_virtual_id, watched, bouquet.as_ref()).await
+        } else {
+            None
+        };
+        Some(ResolvedEpisode { display: self.display_from_xtream_episode(&item, episode_vid, series_virtual_id), next })
+    }
+
+    /// The next episode the caller may see. An episode is often stored on its own or, in the
+    /// memory cache, without the list of its series; the series is read from disk then.
+    async fn next_xtream_episode(
+        &mut self,
+        item: &XtreamPlaylistItem,
+        episode_vid: u32,
+        series_virtual_id: Option<u32>,
+        watched: &HashSet<u32>,
+        bouquet: Option<&UserBouquetFilter>,
+    ) -> Option<NextEpisode> {
+        let mut next = self.next_episode(item.additional_properties.as_ref(), episode_vid, watched);
+        if next.is_none() {
+            let series = xtream_get_item_for_stream_id(
+                series_virtual_id?,
+                &self.app_state.app_config,
+                &self.app_state.playlists,
+                self.target,
+                Some(XtreamCluster::Series),
+            )
+            .await
+            .ok()?;
+            next = self.next_episode(series.additional_properties.as_ref(), episode_vid, watched);
+        }
+        let next = next?;
+        let stored = self.load_xtream_episode_item(next.virtual_id, series_virtual_id).await?;
+        self.xtream_item_visible(XtreamCluster::Series, &stored, bouquet).then_some(next)
     }
 
     async fn load_xtream_episode_item(&self, episode_vid: u32, parent_vid: Option<u32>) -> Option<XtreamPlaylistItem> {
@@ -1589,16 +1619,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_series_goes_on_with_the_next_episode_without_the_web_player() {
+    async fn a_series_goes_on_with_the_next_episode_without_the_web_player() { series_goes_on(false).await; }
+
+    #[tokio::test]
+    async fn a_series_goes_on_with_the_memory_cache() { series_goes_on(true).await; }
+
+    async fn series_goes_on(cached: bool) {
         let users = vec![TargetUserDto {
             target: "main".to_string(),
             credentials: vec![user_dto("alice", false, true, None, None)],
         }];
-        let env = setup_env(vec![make_target("main", 1, vec![xtream_output()], false)], users);
+        let target = make_target("main", 1, vec![xtream_output()], cached);
+        let env = setup_env(vec![target.clone()], users);
         let cfg = env.app_state.app_config.config.load_full();
-        // Not in order, with a special and a gap in the numbers.
+        // Not in order, with a special and a gap in the numbers. Two episodes are stored on their
+        // own as well, the way an update leaves them.
         let episodes = [(211, 2, 1), (290, 0, 1), (203, 1, 4), (201, 1, 1), (202, 1, 2)];
-        store_xtream(&cfg, "main", XtreamCluster::Series, vec![series_with_episodes(200, &episodes)]);
+        let single =
+            |id| xtream_item(id, XtreamCluster::Series, PlaylistItemType::Series, "Shows", "Episode", "", None);
+        store_xtream(
+            &cfg,
+            "main",
+            XtreamCluster::Series,
+            vec![series_with_episodes(200, &episodes), single(201), single(211)],
+        );
         let records = episodes.iter().map(|&(id, _, _)| {
             VirtualIdRecord::new(
                 id,
@@ -1609,6 +1653,9 @@ mod tests {
             )
         });
         store_id_mapping(&cfg, "main", records.collect());
+        if cached {
+            load_target_into_memory_cache(&env.app_state.app_config, &env.app_state.playlists, &target).await;
+        }
         let app = router(&env.app_state);
         let alice = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
 

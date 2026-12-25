@@ -1168,7 +1168,7 @@ holds titles the user may see:
   when it was not started yet. Episodes that were watched already are skipped, and a special (season 0) never follows a
   regular season. The next episode comes from stored details, the provider is not asked.
 
-A series is listed once, with the episode played last. Episodes include `series_virtual_id` when known.
+A series is listed once: with the episode played last, or with the one after it when that was watched. Episodes include `series_virtual_id` when known.
 
 ```json
 {
