@@ -1,5 +1,5 @@
-//! Live transport streams as HLS for the web player. One viewer has one reader, which cuts the stream and keeps
-//! the newest segments in memory.
+//! Transport streams as HLS for the web player. One viewer has one reader, which cuts the stream and keeps
+//! the newest segments in memory. An archive arrives faster than it is watched, there the reader waits for the viewer.
 
 use super::{TranscodeGate, TranscodePermit};
 use axum::body::{Body, BodyDataStream};
@@ -18,7 +18,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::watch,
+    sync::{watch, Notify},
 };
 use tokio_util::sync::CancellationToken;
 use tuliprox_mpegts::{
@@ -36,12 +36,29 @@ const SPARE_SEGMENTS: usize = 2;
 /// Memory of one viewer. Three segments stay whatever they weigh, a player needs them to go on.
 const MAX_WINDOW_BYTES: usize = 48 * 1024 * 1024;
 const FEWEST_SEGMENTS: usize = 3;
+/// Segments of an archive that wait for the viewer.
+const UNREAD_SEGMENTS: u64 = 6;
+/// Segments of an archive kept after the viewer took them.
+const READ_SEGMENTS: u64 = 12;
 const READ_BYTES: usize = 64 * 1024;
 /// A converter that is silent this long hangs or gets nothing from the source.
 const CONVERTER_PATIENCE: Duration = Duration::from_secs(30);
 
+/// What sets the speed of the reader.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pace {
+    /// The source: only the newest segments count.
+    #[default]
+    Live,
+    /// The viewer: no segment is dropped before it was taken.
+    Viewer,
+}
+
 #[derive(Default)]
 struct Window {
+    pace: Pace,
+    /// Number after the newest segment the viewer took.
+    taken: u64,
     segments: VecDeque<TsSegment>,
     bytes: usize,
     /// Number of the first kept segment.
@@ -58,9 +75,11 @@ impl Window {
         self.target_secs = self.target_secs.max(segment.duration.as_millis().div_ceil(1000).try_into().unwrap_or(1));
         self.bytes += segment.data.len();
         self.segments.push_back(segment);
-        while self.segments.len() > LISTED_SEGMENTS + SPARE_SEGMENTS
-            || (self.bytes > MAX_WINDOW_BYTES && self.segments.len() > FEWEST_SEGMENTS)
-        {
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.has_too_many() {
             let Some(old) = self.segments.pop_front() else { break };
             self.bytes -= old.data.len();
             self.first += 1;
@@ -68,8 +87,33 @@ impl Window {
         }
     }
 
+    fn has_too_many(&self) -> bool {
+        let heavy = self.bytes > MAX_WINDOW_BYTES;
+        match self.pace {
+            Pace::Live => {
+                self.segments.len() > LISTED_SEGMENTS + SPARE_SEGMENTS
+                    || (heavy && self.segments.len() > FEWEST_SEGMENTS)
+            }
+            Pace::Viewer => {
+                let read = self.taken.saturating_sub(self.first);
+                read > READ_SEGMENTS || (heavy && read > 1)
+            }
+        }
+    }
+
+    /// Whether the reader may go on.
+    fn has_room(&self) -> bool {
+        let unread = (self.first + self.segments.len() as u64).saturating_sub(self.taken);
+        self.pace == Pace::Live
+            || unread < FEWEST_SEGMENTS as u64
+            || (unread < UNREAD_SEGMENTS && self.bytes <= MAX_WINDOW_BYTES)
+    }
+
     fn playlist(&self) -> String {
-        let skipped = self.segments.len().saturating_sub(LISTED_SEGMENTS);
+        let skipped = match self.pace {
+            Pace::Live => self.segments.len().saturating_sub(LISTED_SEGMENTS),
+            Pace::Viewer => 0,
+        };
         let passed = self.segments.iter().take(skipped).filter(|segment| segment.discontinuity).count() as u64;
         let first = self.first + skipped as u64;
         let mut text = format!(
@@ -78,6 +122,10 @@ impl Window {
             self.target_secs.max(1),
             self.passed_discontinuities + passed,
         );
+        if self.pace == Pace::Viewer {
+            // Without this a player starts near the end of what is there.
+            text.push_str("#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n");
+        }
         for (number, segment) in (first..).zip(self.segments.iter().skip(skipped)) {
             if segment.discontinuity {
                 text.push_str("#EXT-X-DISCONTINUITY\n");
@@ -90,9 +138,14 @@ impl Window {
         text
     }
 
-    fn segment(&self, number: u64) -> Option<Bytes> {
+    fn take(&mut self, number: u64) -> Option<Bytes> {
         let index = usize::try_from(number.checked_sub(self.first)?).ok()?;
-        self.segments.get(index).map(|segment| segment.data.clone())
+        let data = self.segments.get(index)?.data.clone();
+        self.taken = self.taken.max(number + 1);
+        if self.pace == Pace::Viewer {
+            self.trim();
+        }
+        Some(data)
     }
 }
 
@@ -104,9 +157,11 @@ enum Progress {
     Refused(WebPlayerRefusalDto),
 }
 
-/// The HLS version of one live stream. Dropping it ends the reader and the connection to the source.
+/// The HLS version of one stream. Dropping it ends the reader and the connection to the source.
 pub struct PlayerSegments {
     window: Arc<Mutex<Window>>,
+    /// Wakes the reader after the viewer took a segment.
+    was_taken: Arc<Notify>,
     progress: watch::Receiver<Progress>,
     stop: CancellationToken,
 }
@@ -126,13 +181,22 @@ pub struct SoundConversion {
 
 impl PlayerSegments {
     /// Reads the stream that `source` opens. Gives up when no segment is there after `patience`.
-    pub fn start<S>(source: S, client: WebPlayerClientDto, patience: Duration) -> Self
+    pub fn start<S>(source: S, client: WebPlayerClientDto, pace: Pace, patience: Duration) -> Self
     where
         S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>> + Send + 'static,
     {
         let (sender, progress) = watch::channel(Progress::Waiting);
-        let segments = Self { window: Arc::default(), progress, stop: CancellationToken::new() };
-        let output = Output { window: Arc::clone(&segments.window), progress: sender };
+        let segments = Self {
+            window: Arc::new(Mutex::new(Window { pace, ..Window::default() })),
+            was_taken: Arc::default(),
+            progress,
+            stop: CancellationToken::new(),
+        };
+        let output = Output {
+            window: Arc::clone(&segments.window),
+            was_taken: Arc::clone(&segments.was_taken),
+            progress: sender,
+        };
         let mut started = segments.progress.clone();
         let stop = segments.stop.clone();
         tokio::spawn(async move {
@@ -171,21 +235,29 @@ impl PlayerSegments {
     /// The segment behind a file name of the playlist.
     pub fn segment(&self, file: &str) -> Option<Bytes> {
         let number = file.strip_prefix("seg-")?.strip_suffix(".ts")?.parse().ok()?;
-        lock(&self.window).segment(number)
+        let data = lock(&self.window).take(number);
+        self.was_taken.notify_one();
+        data
     }
 }
 
 /// The writing side of a window. Dropping it marks the end of the stream.
 struct Output {
     window: Arc<Mutex<Window>>,
+    was_taken: Arc<Notify>,
     progress: watch::Sender<Progress>,
 }
 
 impl Output {
-    fn push(&self, segments: impl IntoIterator<Item = TsSegment>) {
+    /// Adds the segments and returns when the reader may go on.
+    async fn push(&self, segments: impl IntoIterator<Item = TsSegment>) {
         for segment in segments {
             lock(&self.window).push(segment);
             self.settle(Progress::Running);
+            // One reader waits, and a segment taken in between leaves its permit.
+            while !lock(&self.window).has_room() {
+                self.was_taken.notified().await;
+            }
         }
     }
 
@@ -255,9 +327,9 @@ where
                 }
             }
         }
-        output.push(segments);
+        output.push(segments).await;
     }
-    output.push(cutter.finish());
+    output.push(cutter.finish()).await;
 }
 
 /// What the converter makes of the sound.
@@ -345,9 +417,9 @@ async fn convert(start: Vec<u8>, mut body: BodyDataStream, output: Output, _perm
         let mut cutter = segmenter();
         let mut buffer = vec![0; READ_BYTES];
         while let Ok(Ok(length @ 1..)) = tokio::time::timeout(CONVERTER_PATIENCE, stdout.read(&mut buffer)).await {
-            output.push(cutter.push(&buffer[..length]));
+            output.push(cutter.push(&buffer[..length])).await;
         }
-        output.push(cutter.finish());
+        output.push(cutter.finish()).await;
     };
     // The converter closes its output after the end of its input, or when it fails.
     tokio::pin!(collect);
@@ -384,11 +456,67 @@ mod tests {
              #EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXTINF:2.004,\nseg-4.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.005,\nseg-5.ts\n"
         ));
         assert!(playlist.ends_with("seg-9.ts\n"));
-        assert!(window.segment(1).is_none());
-        assert!(window.segment(2).is_some(), "a late player still gets it");
-        assert!(window.segment(10).is_none());
+        assert!(window.take(1).is_none());
+        assert!(window.take(2).is_some(), "a late player still gets it");
+        assert!(window.take(10).is_none());
         window.ended = true;
         assert!(window.playlist().ends_with("#EXT-X-ENDLIST\n"));
+    }
+
+    #[test]
+    fn an_archive_keeps_what_the_viewer_did_not_take() {
+        let mut window = Window { pace: Pace::Viewer, ..Window::default() };
+        for _ in 0..5 {
+            window.push(segment(2000, 188, false));
+        }
+        assert!(window.has_room());
+        window.push(segment(2000, 188, false));
+        assert!(!window.has_room(), "six wait for the viewer");
+        let playlist = window.playlist();
+        assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:0\n") && playlist.contains("#EXT-X-START:TIME-OFFSET=0"));
+        assert!(playlist.contains("seg-0.ts") && playlist.contains("seg-5.ts"));
+        assert!(window.take(0).is_some());
+        assert!(window.has_room());
+
+        for number in 6..40 {
+            window.push(segment(2000, 188, false));
+            assert!(window.take(number).is_some());
+        }
+        assert_eq!((window.first, window.segments.len() as u64), (40 - READ_SEGMENTS, READ_SEGMENTS));
+    }
+
+    #[test]
+    fn a_heavy_archive_drops_only_what_was_taken() {
+        let mut window = Window { pace: Pace::Viewer, ..Window::default() };
+        for _ in 0..4 {
+            window.push(segment(2000, 16 * 1024 * 1024, false));
+        }
+        assert_eq!((window.first, window.has_room()), (0, false));
+        assert!(window.take(0).is_some() && window.take(1).is_some());
+        assert_eq!(window.first, 1, "the last one taken stays");
+        assert!(window.has_room());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reader_of_an_archive_waits_for_the_viewer() {
+        let segments = PlayerSegments::start(std::future::pending(), client(), Pace::Viewer, Duration::from_secs(5));
+        let (sender, _progress) = watch::channel(Progress::Waiting);
+        let output = Output {
+            window: Arc::clone(&segments.window),
+            was_taken: Arc::clone(&segments.was_taken),
+            progress: sender,
+        };
+        let reader = tokio::spawn(async move { output.push((0..8).map(|_| segment(2000, 188, false))).await });
+        let wait = Duration::from_secs(3600);
+        tokio::time::sleep(wait).await;
+        assert_eq!(lock(&segments.window).segments.len(), 6);
+        assert!(!reader.is_finished());
+        for number in 0..3 {
+            assert!(segments.segment(&format!("seg-{number}.ts")).is_some());
+            tokio::time::sleep(wait).await;
+        }
+        assert!(reader.is_finished());
+        assert_eq!(lock(&segments.window).segments.len(), 8);
     }
 
     #[test]
@@ -440,7 +568,7 @@ mod tests {
     where
         S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>> + Send + 'static,
     {
-        PlayerSegments::start(source, client(), Duration::from_secs(5))
+        PlayerSegments::start(source, client(), Pace::Live, Duration::from_secs(5))
     }
 
     #[tokio::test(start_paused = true)]
@@ -464,8 +592,12 @@ mod tests {
     async fn a_running_stream_outlives_the_patience() {
         let segments = start(std::future::pending());
         let (sender, progress) = watch::channel(Progress::Waiting);
-        let output = Output { window: Arc::clone(&segments.window), progress: sender };
-        output.push([segment(2000, 188, false)]);
+        let output = Output {
+            window: Arc::clone(&segments.window),
+            was_taken: Arc::clone(&segments.was_taken),
+            progress: sender,
+        };
+        output.push([segment(2000, 188, false)]).await;
         output.refuse(WebPlayerRefusalDto::UnsupportedAudio);
         assert_eq!(*progress.borrow(), Progress::Running, "the first outcome counts");
     }

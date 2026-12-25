@@ -18,6 +18,18 @@ pub enum WebPlayerTitleDto {
     /// An entry of the playlist.
     VirtualId(u32),
     RecordingId(String),
+    /// A past programme, or a part of it.
+    Archive(WebPlayerArchiveDto),
+}
+
+/// What a channel showed from `start_ts` on. The source knows full minutes only, so the picture may start up to 59
+/// seconds earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPlayerArchiveDto {
+    pub virtual_id: u32,
+    /// Seconds since 1970, as `start_ts` of the guide.
+    pub start_ts: i64,
+    pub duration_secs: u32,
 }
 
 /// Body of `POST /api/v1/me/player/sessions`.
@@ -82,6 +94,10 @@ mod tests {
         for (json, title) in [
             (r#"{"virtual_id":7}"#, WebPlayerTitleDto::VirtualId(7)),
             (r#"{"recording_id":"a"}"#, WebPlayerTitleDto::RecordingId("a".to_string())),
+            (
+                r#"{"archive":{"virtual_id":7,"start_ts":60,"duration_secs":90}}"#,
+                WebPlayerTitleDto::Archive(WebPlayerArchiveDto { virtual_id: 7, start_ts: 60, duration_secs: 90 }),
+            ),
         ] {
             let start: WebPlayerStartDto = serde_json::from_str(json).expect("start");
             assert_eq!(start.title, title);

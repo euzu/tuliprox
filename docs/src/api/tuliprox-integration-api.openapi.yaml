@@ -4952,10 +4952,11 @@ components:
 
     WebPlayerStartDto:
       type: object
-      description: Exactly one of `virtual_id` and `recording_id` names what is played.
+      description: Exactly one of `virtual_id`, `recording_id` and `archive` names what is played.
       oneOf:
         - required: [virtual_id]
         - required: [recording_id]
+        - required: [archive]
       properties:
         virtual_id:
           type: integer
@@ -4964,6 +4965,24 @@ components:
         recording_id:
           type: string
           description: A finished recording the caller may watch.
+        archive:
+          type: object
+          description: >-
+            What a channel with an archive showed from `start_ts` on. The source knows full minutes only, so the
+            picture may start up to 59 seconds earlier. Needs a target with Xtream output.
+          required: [virtual_id, start_ts, duration_secs]
+          properties:
+            virtual_id:
+              type: integer
+              minimum: 1
+            start_ts:
+              type: integer
+              format: int64
+              description: Seconds since 1970, as `start_ts` of the guide. Must be in the past.
+            duration_secs:
+              type: integer
+              minimum: 1
+              maximum: 86400
         client:
           type: object
           description: What the browser can play. Codecs carry their ffprobe names.
@@ -5078,6 +5097,10 @@ components:
         has_catchup:
           type: boolean
           example: true
+        catchup_days:
+          type: integer
+          minimum: 1
+          description: Days the archive of the channel reaches back (omitted when unknown).
 
     UserLiveGuideProgrammeDto:
       type: object
@@ -5140,6 +5163,10 @@ components:
         has_catchup:
           type: boolean
           example: true
+        catchup_days:
+          type: integer
+          minimum: 1
+          description: Days the archive of the channel reaches back (omitted when unknown).
         programmes:
           type: array
           items:

@@ -408,6 +408,7 @@ mod tests {
             group: "News".to_string(),
             epg_channel_id: None,
             has_catchup: false,
+            catchup_days: None,
             programmes: programmes.iter().map(programme).collect(),
         }
     }

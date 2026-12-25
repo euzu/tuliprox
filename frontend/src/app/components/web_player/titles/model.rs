@@ -32,11 +32,11 @@ impl PlayRequest {
         Self { item: WebPlayerTitleDto::RecordingId(id), title, progress, next_episode: None }
     }
 
-    /// Id in the playlist, which a recording does not have.
+    /// Id in the playlist, which neither a recording nor a part of an archive has.
     pub fn virtual_id(&self) -> Option<u32> {
         match self.item {
             WebPlayerTitleDto::VirtualId(id) => Some(id),
-            WebPlayerTitleDto::RecordingId(_) => None,
+            WebPlayerTitleDto::RecordingId(_) | WebPlayerTitleDto::Archive(_) => None,
         }
     }
 

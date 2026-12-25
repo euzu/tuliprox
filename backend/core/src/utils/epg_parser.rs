@@ -103,6 +103,11 @@ pub fn format_iso_time_with_timeshift(ts: i64, time_shift: &EpgTimeShift) -> Str
     shift_datetime(ts, time_shift).map_or_else(String::new, |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
+/// Start of a past programme as a player takes it from the guide and writes it in the address of the archive.
+pub fn format_archive_start(ts: i64, time_shift: &EpgTimeShift) -> Option<String> {
+    shift_datetime(ts, time_shift).map(|dt| dt.format("%Y-%m-%d:%H-%M").to_string())
+}
+
 pub fn apply_timeshift(date_str: &str, shift: &EpgTimeShift) -> String {
     if let EpgTimeShift::None = shift {
         return date_str.to_string();

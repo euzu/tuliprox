@@ -82,6 +82,7 @@ pub(super) fn favourites_page_to_live_page(page: PlayerFavouritesPageDto) -> Use
             group: item.group,
             epg_channel_id: None,
             has_catchup: false,
+            catchup_days: None,
         })
         .collect();
     UserLivePageDto { items, next_offset: page.next_offset }
@@ -157,6 +158,7 @@ fn channel_of(row: UserLiveGuideChannelDto) -> UserLiveChannelDto {
         group: row.group,
         epg_channel_id: row.epg_channel_id,
         has_catchup: row.has_catchup,
+        catchup_days: row.catchup_days,
     }
 }
 
@@ -237,6 +239,7 @@ mod tests {
             group: "News".to_string(),
             epg_channel_id: None,
             has_catchup: false,
+            catchup_days: None,
         };
         Page::Channels(UserLivePageDto { items: ids.map(channel).collect(), next_offset })
     }
@@ -320,6 +323,7 @@ mod tests {
                     group: "News".to_string(),
                     epg_channel_id: None,
                     has_catchup: false,
+                    catchup_days: None,
                 },
                 Vec::new(),
             )
@@ -415,6 +419,7 @@ mod tests {
                     group: "News".to_string(),
                     epg_channel_id: None,
                     has_catchup: false,
+                    catchup_days: None,
                 })
             })
             .collect();

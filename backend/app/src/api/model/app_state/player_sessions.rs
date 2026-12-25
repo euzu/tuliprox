@@ -36,6 +36,8 @@ pub struct PlayerItem {
     pub item_type: PlaylistItemType,
     /// Extension the title is requested with, without the dot.
     pub extension: String,
+    /// Minutes and start of a past programme, as other players write them in the address.
+    pub archive: Option<String>,
 }
 
 struct Entry {
@@ -159,6 +161,7 @@ mod tests {
                 virtual_id,
                 item_type: PlaylistItemType::Video,
                 extension: "mp4".to_string(),
+                archive: None,
             }),
         }
     }
