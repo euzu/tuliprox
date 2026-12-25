@@ -130,10 +130,14 @@ impl TokenRevocations {
         // All administrators share one subject, so theirs are found by name. A web player that an administrator opened
         // as a user ends with the tokens of either of them. The name in a token is written as it was typed at sign-in.
         let signs_as_admin = subject.is_some_and(UserId::is_builtin_admin);
-        let admin = claims.opened_by.as_deref().or_else(|| signs_as_admin.then_some(claims.username.as_str()));
-        admin.map(UserId::web).is_some_and(|admin| {
-            state.by_subject.iter().any(|(revoked, at)| claims.iat <= *at && revoked.eq_ignore_ascii_case(&admin.0))
-        })
+        let (admin, iat) = match &claims.opened_by {
+            Some(opener) => (opener.username.as_str(), opener.iat),
+            None if signs_as_admin => (claims.username.as_str(), claims.iat),
+            None => return false,
+        };
+        let admin = UserId::web(admin);
+        iat <= state.global && state.global > 0
+            || state.by_subject.iter().any(|(revoked, at)| iat <= *at && revoked.eq_ignore_ascii_case(&admin.0))
     }
 
     async fn write(path: &Path, state: &PersistedRevocations) -> Result<(), io::Error> {
@@ -152,7 +156,7 @@ impl TokenRevocations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::model::{PermissionSet, RoleSet, CURRENT_PERMISSION_SCHEMA_VERSION};
+    use shared::model::{Opener, PermissionSet, RoleSet, CURRENT_PERMISSION_SCHEMA_VERSION};
 
     fn claims_for(subject: &str, iat: i64) -> Claims {
         Claims {
@@ -265,9 +269,19 @@ mod tests {
     #[tokio::test]
     async fn an_opened_player_is_revoked_with_the_admin() {
         let store = TokenRevocations::empty(PathBuf::new());
-        let claims = Claims { opened_by: Some("bob".to_string()), ..claims_for("api:alice", 1_000) };
+        // Renewed later than the revocation, but from a sign-in before it.
+        let opened = |iat| Claims {
+            opened_by: Some(Opener { username: "bob".to_string(), iat }),
+            ..claims_for("api:alice", 1_005)
+        };
         store.revoke_subject(&UserId::web("bob"), 1_000).await.expect("revoke");
-        assert!(store.is_revoked(&claims).await);
+        assert!(store.is_revoked(&opened(1_000)).await);
+        assert!(!store.is_revoked(&opened(1_001)).await, "signed in again");
         assert!(!store.is_revoked(&claims_for("api:alice", 1_000)).await);
+
+        let store = TokenRevocations::empty(PathBuf::new());
+        store.revoke_all(1_000).await.expect("revoke all");
+        assert!(store.is_revoked(&opened(1_000)).await);
+        assert!(!store.is_revoked(&opened(1_001)).await);
     }
 }

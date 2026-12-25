@@ -19,7 +19,7 @@ use axum::{
     Router,
 };
 use log::{error, info};
-use shared::model::{Permission, TokenResponse, WebPlayerOpenDto, WebPlayerUserDto};
+use shared::model::{Opener, Permission, TokenResponse, WebPlayerOpenDto, WebPlayerUserDto};
 use std::sync::Arc;
 
 fn may_play(app_state: &AppState, user: &ProxyUserCredentials) -> bool {
@@ -65,7 +65,9 @@ async fn open_web_player(
     let Some(admin_name) = web_auth.configured_name(&admin.username) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    match create_jwt_opened_by(web_auth, &user.username, admin_name, admin.pwd_version) {
+    // The time of the token that allowed this request, so a revocation that happens meanwhile covers the player too.
+    let opener = Opener { username: admin_name.to_string(), iat: admin.iat };
+    match create_jwt_opened_by(web_auth, &user.username, opener, admin.pwd_version) {
         Ok(token) => {
             info!("'{}' opened the web player as '{}'", admin.username, user.username);
             Json(TokenResponse { token, username: user.username.clone() }).into_response()

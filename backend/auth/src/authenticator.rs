@@ -5,7 +5,7 @@ use shared::{
     error::to_io_error,
     model::{
         permission::{PermissionSet, PERM_ALL},
-        Claims, Role, RoleSet, UserId, CURRENT_PERMISSION_SCHEMA_VERSION,
+        Claims, Opener, Role, RoleSet, UserId, CURRENT_PERMISSION_SCHEMA_VERSION,
     },
 };
 use tuliprox_core::model::WebAuthConfig;
@@ -55,17 +55,24 @@ pub fn create_jwt_api_user(
     create_jwt(web_auth_config, username, RoleSet::API_USER, PermissionSet::new(), 0, Some(subject_id))
 }
 
+/// Issuer of the tokens that hang on an administrator.
+///
+/// A server that does not know [`Opener`] would ignore it and renew the token as an ordinary one of the user. The other
+/// issuer makes it refuse the token instead.
+fn opened_issuer(issuer: &str) -> String { format!("{issuer}#opened") }
+
 /// A token of an API user for the administrator who opens the web player as that user.
 pub fn create_jwt_opened_by(
     web_auth_config: &WebAuthConfig,
     username: &str,
-    admin: &str,
+    opener: Opener,
     admin_pwd_version: u32,
 ) -> Result<String, std::io::Error> {
     let subject_id = Some(UserId::api(username));
     let mut claims =
         new_claims(web_auth_config, username, RoleSet::API_USER, PermissionSet::new(), admin_pwd_version, subject_id);
-    claims.opened_by = Some(admin.to_string());
+    claims.iss = opened_issuer(&web_auth_config.issuer);
+    claims.opened_by = Some(opener);
     sign(web_auth_config, &claims)
 }
 
@@ -128,8 +135,11 @@ fn sign(web_auth_config: &WebAuthConfig, claims: &Claims) -> Result<String, std:
 /// different deployment that happened to share the secret verified cleanly.
 pub fn verify_token(token: &str, secret_key: &[u8], issuer: &str) -> Option<TokenData<Claims>> {
     let mut validation = Validation::new(Algorithm::HS256);
-    validation.set_issuer(&[issuer]);
-    decode::<Claims>(token, &DecodingKey::from_secret(secret_key), &validation).ok()
+    let opened_issuer = opened_issuer(issuer);
+    validation.set_issuer(&[issuer, opened_issuer.as_str()]);
+    decode::<Claims>(token, &DecodingKey::from_secret(secret_key), &validation)
+        .ok()
+        .filter(|data| data.claims.opened_by.is_some() == (data.claims.iss == opened_issuer))
 }
 
 /// The material needed to verify a token, for call sites that hold it across
@@ -242,7 +252,7 @@ pub fn validate_password_version(claims: &Claims, current_pwd_version: u32) -> R
 
 /// A web player opened by an administrator ends with their account, their admin group and their password.
 pub fn validate_opener(web_auth_config: &WebAuthConfig, claims: &Claims) -> Result<(), AuthError> {
-    let Some(admin) = &claims.opened_by else { return Ok(()) };
+    let Some(Opener { username: admin, .. }) = &claims.opened_by else { return Ok(()) };
     if !web_auth_config.is_admin(admin) {
         return Err(AuthError::InvalidToken);
     }
@@ -311,6 +321,30 @@ mod tests {
         assert_eq!(data.claims.subject_id, Some(UserId::from("api:bob-uuid")));
         assert!(data.claims.is_api_user());
         assert!(data.claims.permissions.is_empty());
+    }
+
+    #[test]
+    fn an_opened_player_has_an_issuer_older_servers_refuse() {
+        let cfg = test_web_auth_config();
+        let opener = Opener { username: "bob".to_string(), iat: 1_000 };
+        let jwt = create_jwt_opened_by(&cfg, "alice", opener.clone(), 7).expect("jwt");
+        let claims = verify_token(&jwt, cfg.secret.as_bytes(), &cfg.issuer).expect("verify").claims;
+        assert_eq!(claims.opened_by, Some(opener));
+        assert_eq!(claims.pwd_version, 7);
+
+        // What a server without openers does: it knows the configured issuer only.
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_issuer(&[&cfg.issuer]);
+        let key = DecodingKey::from_secret(cfg.secret.as_bytes());
+        assert!(decode::<Claims>(&jwt, &key, &validation).is_err());
+
+        // The issuer and the opener belong together.
+        let without_opener = Claims { opened_by: None, ..claims.clone() };
+        let jwt = sign(&cfg, &without_opener).expect("jwt");
+        assert!(verify_token(&jwt, cfg.secret.as_bytes(), &cfg.issuer).is_none());
+        let ordinary_issuer = Claims { iss: cfg.issuer.clone(), ..claims };
+        let jwt = sign(&cfg, &ordinary_issuer).expect("jwt");
+        assert!(verify_token(&jwt, cfg.secret.as_bytes(), &cfg.issuer).is_none());
     }
 
     #[test]

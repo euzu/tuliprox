@@ -296,7 +296,9 @@ async fn token_refresh(
                         return axum::http::StatusCode::UNAUTHORIZED.into_response();
                     }
                     let renewed = match &claims.opened_by {
-                        Some(admin) => create_jwt_opened_by(web_auth, &user.username, admin, claims.pwd_version),
+                        Some(opener) => {
+                            create_jwt_opened_by(web_auth, &user.username, opener.clone(), claims.pwd_version)
+                        }
                         None => create_jwt_api_user(web_auth, username, UserId::api(&user.username)),
                     };
                     if let Ok(token) = renewed {
