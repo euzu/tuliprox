@@ -4,8 +4,9 @@ use super::{
 };
 use crate::{
     api::endpoints::{
-        me_playback_api::player_stream_api_register, me_player_api::me_player_api_register,
-        v1_api_playlist::v1_api_playlist_register_protected,
+        me_playback_api::player_stream_api_register,
+        me_player_api::me_player_api_register,
+        v1_api_playlist::{v1_api_playlist_register_protected, v1_api_playlist_register_with_permissions},
     },
     model::{ApiProxyConfig, Config},
 };
@@ -15,8 +16,8 @@ use axum::{
     response::Response,
 };
 use shared::model::{
-    ProxyType, UserId, WebAuthConfigDto, WebPlayerErrorDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto,
-    WebUiConfigDto,
+    permission::Permission, ProxyType, UserId, WebAuthConfigDto, WebPlayerErrorDto, WebPlayerModeDto,
+    WebPlayerRefusalDto, WebPlayerSessionDto, WebUiConfigDto,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tower::ServiceExt;
@@ -221,6 +222,46 @@ async fn an_administrator_plays_an_entry_without_a_user_of_the_target() {
     assert_eq!(beat().await.status(), StatusCode::NOT_FOUND);
     assert_eq!(player.env.get(&session.url).await.status(), StatusCode::NOT_FOUND);
     player.wait_for_free_slots().await;
+}
+
+#[tokio::test]
+async fn administrators_need_the_right_to_read_playlists_and_keep_to_their_own_sessions() {
+    let env = GroupPlaybackEnv::builder(&["solis"]).hls().origin_mode("solis", FakeOriginMode::HlsAdvancing);
+    let mut player = PlayerEnv::new(env.build().await, 2, false);
+    let app_state = Arc::clone(&player.env.app_state);
+    player.router = v1_api_playlist_register_with_permissions(axum::Router::new(), &app_state).with_state(app_state);
+    let token = |name: &str, permission: Permission| {
+        let config = player.env.app_state.app_config.config.load();
+        let auth = config.web_ui.as_ref().and_then(|ui| ui.auth.as_ref()).expect("auth");
+        crate::auth::create_jwt_web_user(auth, name, permission.into(), 0, UserId::from(format!("web:{name}").as_str()))
+            .expect("token")
+    };
+    let (ann, bob) = (token("ann", Permission::PlaylistRead), token("bob", Permission::PlaylistRead));
+    let reader = token("cid", Permission::EpgRead);
+
+    let body =
+        format!(r#"{{"target_id":{},"virtual_id":{},"client":{CLIENT}}}"#, player.env.target.id, player.env.group_vid);
+    player.token = ann.clone();
+    let started = player.send("POST", "/playlist/player/sessions", body.clone()).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(started.into_body(), usize::MAX).await.expect("body");
+    let session: WebPlayerSessionDto = serde_json::from_slice(&bytes).expect("session");
+    let address = format!("/playlist/player/sessions/{}", session.session_id);
+    let beat = format!("{address}/heartbeat");
+
+    player.token = reader;
+    for (method, uri) in [("POST", "/playlist/player/sessions"), ("POST", beat.as_str()), ("DELETE", address.as_str())]
+    {
+        assert_eq!(player.send(method, uri, body.clone()).await.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+
+    player.token = bob;
+    assert_eq!(player.send("POST", &beat, String::new()).await.status(), StatusCode::NOT_FOUND);
+    player.send("DELETE", &address, String::new()).await;
+    player.token = ann;
+    assert_eq!(player.send("POST", &beat, String::new()).await.status(), StatusCode::NO_CONTENT, "still running");
+    assert_eq!(player.send("DELETE", &address, String::new()).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(player.send("POST", &beat, String::new()).await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

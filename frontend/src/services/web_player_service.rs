@@ -58,9 +58,11 @@ impl WebPlayerService {
         request_post_with_error_body(&self.sessions_path, start).await
     }
 
-    /// `false` when the server no longer knows the session.
+    /// `false` when the server no longer knows the session or no longer allows it.
     pub async fn heartbeat(&self, session_id: &str) -> Result<bool, Error> {
-        request_post_raw(&self.heartbeat_path(session_id), ()).await.map(|response| response.status != 404)
+        request_post_raw(&self.heartbeat_path(session_id), ())
+            .await
+            .map(|response| !matches!(response.status, 403 | 404))
     }
 
     /// The users an administrator can open the player as.

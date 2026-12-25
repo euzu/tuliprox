@@ -112,6 +112,12 @@ struct Runner {
 }
 
 impl Runner {
+    /// Plays `target` in place of what ran before.
+    fn open(&self, target: &PlayTarget) {
+        self.playback.borrow_mut().failed_sources.clear();
+        self.start(target);
+    }
+
     fn start(&self, target: &PlayTarget) {
         let (number, replaces) = self.playback.borrow_mut().begin();
         let request = PlaylistPlayerStartDto {
@@ -208,8 +214,8 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
     {
         let runner = Rc::clone(&runner);
         use_effect_with(props.target.clone(), move |target| {
-            runner.start(target);
-            move || runner.end()
+            runner.open(target);
+            || ()
         });
     }
 
@@ -248,11 +254,15 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
     {
         let (runner, on_close) = (Rc::clone(&runner), props.on_close.clone());
         use_effect_with((), move |()| {
+            let leaving = Rc::clone(&runner);
             let page = Attached::page_leave(move || {
-                runner.leave_page();
+                leaving.leave_page();
                 on_close.emit(());
             });
-            move || drop(page)
+            move || {
+                drop(page);
+                runner.end();
+            }
         });
     }
 

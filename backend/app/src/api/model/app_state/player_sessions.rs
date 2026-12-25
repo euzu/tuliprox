@@ -19,10 +19,17 @@ pub const PLAYER_SESSION_TTL: Duration = Duration::from_secs(150);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayerSession {
     pub username: String,
-    /// An administrator plays an entry of the target as the internal user, which stands in no configuration.
-    pub is_internal: bool,
+    /// The administrator who plays an entry of the target. All of them share the internal user, which stands in no
+    /// configuration. Empty without web authentication.
+    pub admin: Option<String>,
     pub target_id: u16,
     pub title: PlayerTitle,
+}
+
+impl PlayerSession {
+    fn belongs_to(&self, username: &str, admin: Option<&str>) -> bool {
+        self.username == username && self.admin.as_deref() == admin
+    }
 }
 
 /// What a session plays.
@@ -102,7 +109,10 @@ impl PlayerSessions {
     ) -> Result<String, PlayerPlacesTaken> {
         let now = Instant::now();
         let mut entries = self.lock();
-        let previous = replaces.filter(|id| entries.get(*id).is_some_and(|e| e.session.username == session.username));
+        let previous = replaces.filter(|id| {
+            let previous = entries.get(*id).map(|entry| &entry.session);
+            previous.is_some_and(|previous| previous.belongs_to(&session.username, session.admin.as_deref()))
+        });
         let running =
             entries.iter().filter(|(id, entry)| Some(id.as_str()) != previous && !entry.is_stale(now)).count();
         if running >= max {
@@ -117,11 +127,11 @@ impl PlayerSessions {
     }
 
     /// Marks a session as alive. False when it is gone or belongs to somebody else.
-    pub fn touch(&self, id: &str, username: &str) -> bool {
+    pub fn touch(&self, id: &str, username: &str, admin: Option<&str>) -> bool {
         let now = Instant::now();
         let mut entries = self.lock();
         match entries.get_mut(id) {
-            Some(entry) if entry.session.username == username && !entry.is_stale(now) => {
+            Some(entry) if entry.session.belongs_to(username, admin) && !entry.is_stale(now) => {
                 entry.last_seen = now;
                 true
             }
@@ -146,9 +156,9 @@ impl PlayerSessions {
     }
 
     /// Ends a session of `username` and returns it.
-    pub fn stop(&self, id: &str, username: &str) -> Option<PlayerSession> {
+    pub fn stop(&self, id: &str, username: &str, admin: Option<&str>) -> Option<PlayerSession> {
         let mut entries = self.lock();
-        if entries.get(id).is_none_or(|entry| entry.session.username != username) {
+        if entries.get(id).is_none_or(|entry| !entry.session.belongs_to(username, admin)) {
             return None;
         }
         entries.remove(id).map(|entry| entry.session)
@@ -178,7 +188,7 @@ mod tests {
     fn session(username: &str, virtual_id: u32) -> PlayerSession {
         PlayerSession {
             username: username.to_string(),
-            is_internal: false,
+            admin: None,
             target_id: 1,
             title: PlayerTitle::Playlist(PlayerItem {
                 virtual_id,
@@ -195,10 +205,25 @@ mod tests {
         let ann = sessions.start(session("ann", 1), None, 2).expect("first place");
         sessions.start(session("bob", 2), None, 2).expect("second place");
         assert_eq!(sessions.start(session("cid", 3), None, 2), Err(PlayerPlacesTaken));
-        assert_eq!(sessions.stop(&ann, "bob"), None, "only the owner ends a session");
-        assert_eq!(sessions.stop(&ann, "ann"), Some(session("ann", 1)));
-        assert_eq!(sessions.stop(&ann, "ann"), None);
+        assert_eq!(sessions.stop(&ann, "bob", None), None, "only the owner ends a session");
+        assert_eq!(sessions.stop(&ann, "ann", Some("root")), None, "an administrator has sessions of their own");
+        assert_eq!(sessions.stop(&ann, "ann", None), Some(session("ann", 1)));
+        assert_eq!(sessions.stop(&ann, "ann", None), None);
         sessions.start(session("cid", 3), None, 2).expect("freed place");
+    }
+
+    #[test]
+    fn administrators_do_not_touch_the_sessions_of_each_other() {
+        let sessions = PlayerSessions::default();
+        let opened = |admin: &str| PlayerSession { admin: Some(admin.to_string()), ..session("api_user", 1) };
+        let ann = sessions.start(opened("ann"), None, 1).expect("place");
+        assert!(sessions.touch(&ann, "api_user", Some("ann")));
+        for other in [Some("bob"), Some(""), None] {
+            assert!(!sessions.touch(&ann, "api_user", other));
+            assert_eq!(sessions.stop(&ann, "api_user", other), None);
+        }
+        assert_eq!(sessions.start(opened("bob"), Some(&ann), 1), Err(PlayerPlacesTaken));
+        sessions.start(opened("ann"), Some(&ann), 1).expect("own place");
     }
 
     #[tokio::test(start_paused = true)]
@@ -227,12 +252,12 @@ mod tests {
         let id = sessions.start(session("ann", 1), None, 1).expect("place");
         let abandoned = tokio::spawn(Arc::clone(&sessions).wait_until_abandoned(id.clone()));
         tokio::time::sleep(PLAYER_SESSION_TTL / 2).await;
-        assert!(sessions.touch(&id, "ann"));
-        assert!(!sessions.touch(&id, "bob"));
+        assert!(sessions.touch(&id, "ann", None));
+        assert!(!sessions.touch(&id, "bob", None));
         tokio::time::sleep(PLAYER_SESSION_TTL / 2 + Duration::from_secs(1)).await;
         assert!(!abandoned.is_finished(), "the beat moved the deadline");
         assert_eq!(abandoned.await.expect("watcher"), Some(session("ann", 1)));
-        assert!(!sessions.touch(&id, "ann"));
+        assert!(!sessions.touch(&id, "ann", None));
         sessions.start(session("bob", 2), None, 1).expect("freed place");
     }
 
@@ -242,7 +267,7 @@ mod tests {
         let id = sessions.start(session("ann", 1), None, 1).expect("place");
         let watcher = tokio::spawn(Arc::clone(&sessions).wait_until_abandoned(id.clone()));
         tokio::task::yield_now().await;
-        sessions.stop(&id, "ann");
+        sessions.stop(&id, "ann", None);
         assert_eq!(watcher.await.expect("watcher"), None);
     }
 }
