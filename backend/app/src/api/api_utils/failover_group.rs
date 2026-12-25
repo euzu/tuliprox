@@ -35,8 +35,17 @@ use tuliprox_session::{
 
 #[derive(Clone)]
 pub(crate) enum PlaybackSource<'a> {
-    Single { input: &'a Arc<ConfigInput>, stream_url: &'a str },
-    Group { group: Arc<FailoverGroupRecord>, mode: SelectionMode, prefer: Option<usize> },
+    Single {
+        input: &'a Arc<ConfigInput>,
+        stream_url: &'a str,
+    },
+    Group {
+        group: Arc<FailoverGroupRecord>,
+        mode: SelectionMode,
+        prefer: Option<usize>,
+        /// The client asked for the preferred member itself, not for the group.
+        member_requested: bool,
+    },
 }
 
 pub(crate) fn resolve_playback_source<'a>(
@@ -50,12 +59,18 @@ pub(crate) fn resolve_playback_source<'a>(
         return PlaybackSource::Single { input, stream_url };
     }
     match resolved_target {
-        ResolvedStreamTarget::Group(group) => {
-            PlaybackSource::Group { group: Arc::clone(group), mode: SelectionMode::Live, prefer: bound_prefer }
-        }
-        ResolvedStreamTarget::Member { group, index } => {
-            PlaybackSource::Group { group: Arc::clone(group), mode: SelectionMode::Live, prefer: Some(*index) }
-        }
+        ResolvedStreamTarget::Group(group) => PlaybackSource::Group {
+            group: Arc::clone(group),
+            mode: SelectionMode::Live,
+            prefer: bound_prefer,
+            member_requested: false,
+        },
+        ResolvedStreamTarget::Member { group, index } => PlaybackSource::Group {
+            group: Arc::clone(group),
+            mode: SelectionMode::Live,
+            prefer: Some(*index),
+            member_requested: true,
+        },
         ResolvedStreamTarget::Item => PlaybackSource::Single { input, stream_url },
     }
 }
@@ -85,6 +100,28 @@ pub(crate) struct ResolvedGroupPlayback {
     pub member: GroupMember,
     pub input: Arc<ConfigInput>,
     pub stream_url: Arc<str>,
+}
+
+/// Whether the client asked for one member while the shared stream of the group plays another one.
+/// Such a request gets a connection of its own, otherwise it would show the member it did not ask for.
+pub(crate) async fn shared_group_plays_other_member(
+    app_state: &AppState,
+    target_id: u16,
+    source: &PlaybackSource<'_>,
+) -> bool {
+    let PlaybackSource::Group { group, prefer: Some(index), member_requested: true, .. } = source else {
+        return false;
+    };
+    let Some(wanted) = group.members.get(*index) else { return false };
+    let playing = running_group_member(app_state, target_id, group.group_vid.get()).await;
+    playing.is_some_and(|member_vid| member_vid != wanted.member_vid.get())
+}
+
+/// The member the shared stream of a group plays now, `None` without such a stream.
+pub(crate) async fn running_group_member(app_state: &AppState, target_id: u16, group_vid: u32) -> Option<u32> {
+    let key = group_shared_key(target_id, group_vid);
+    app_state.shared_stream_manager.get_shared_state(&key).await?;
+    app_state.active_users.shared_group_member(target_id, group_vid).await
 }
 
 pub(crate) fn group_shared_key(target_id: u16, group_vid: u32) -> String { format!("group:{target_id}:{group_vid}") }

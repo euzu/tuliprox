@@ -50,6 +50,9 @@ pub struct EpgGridProps {
     /// Parent increments this after a size change so the grid recomputes its viewport.
     #[prop_or_default]
     pub resize_tick: u64,
+    /// Parent increments this to bring the current time back into view.
+    #[prop_or_default]
+    pub now_tick: u64,
     /// Shown inside the container while no model is loaded.
     #[prop_or_default]
     pub children: Html,
@@ -79,6 +82,7 @@ impl PartialEq for EpgGridProps {
             && self.active == other.active
             && self.on_end == other.on_end
             && self.resize_tick == other.resize_tick
+            && self.now_tick == other.now_tick
             && self.children == other.children
     }
 }
@@ -441,6 +445,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     let pending_anchor = use_mut_ref(|| None::<ZoomAnchor>);
     // Recenter on the now line once the next loaded EPG has been rendered.
     let pending_recenter = use_mut_ref(|| false);
+    let shown_now_tick = use_mut_ref(|| props.now_tick);
     // Minute ticker for the now line, with the EPG window it was started for.
     let now_ticker = use_mut_ref(|| None::<(EpgWindow, Interval)>);
     let pending_zoom = use_mut_ref(|| None::<(f64, f64)>);
@@ -621,6 +626,8 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         let now_line_ref = now_line_ref.clone();
         let pending_anchor = pending_anchor.clone();
         let pending_recenter = pending_recenter.clone();
+        let shown_now_tick = shown_now_tick.clone();
+        let now_tick = props.now_tick;
         let pending_zoom = pending_zoom.clone();
         let zoom_target = zoom_target.clone();
         let now_ticker = now_ticker.clone();
@@ -660,6 +667,9 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                     el.set_scroll_top(0);
                     el.set_scroll_left(0);
                 }
+            }
+            if shown_now_tick.replace(now_tick) != now_tick {
+                *pending_recenter.borrow_mut() = true;
             }
             let added_channels = same_load && *prev_model.borrow() != model;
             (*prev_model.borrow_mut()).clone_from(&model);
@@ -1378,6 +1388,7 @@ mod tests {
             active: None,
             on_end: None,
             resize_tick,
+            now_tick: 0,
             children,
         }
     }
@@ -1551,6 +1562,7 @@ mod tests {
             stop: String::new(),
             stop_ts,
             title: "P".to_string(),
+            description: String::new(),
         };
         let row = UserLiveGuideChannelDto {
             virtual_id: 7,

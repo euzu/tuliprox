@@ -858,6 +858,7 @@ mod tests {
             stop: String::new(),
             stop_ts,
             title: title.to_string(),
+            description: String::new(),
         }
     }
 

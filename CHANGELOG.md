@@ -6,6 +6,14 @@
   cards of the streams view and a Play entry in the menu of the playlist explorer. It opens the channel, movie or
   episode in a dialog in the Web UI. Nothing is loaded from the provider before the button is pressed, and playing
   can use a provider connection. Live entries play as HLS; movies and episodes play as the browser opens them.
+- **Live TV with an "All" view and channel search.** The web player lists every visible channel under "All" in
+  playlist order, above the groups with the total count. A search field beside the group heading filters the
+  channel list and the programme guide by channel name, inside the open group or over all channels. The guide has
+  a "Now" button that opens today at the current time.
+- **Programme panel and stop button in the web player.** Live TV shows the running programme when a channel
+  starts, with its start and end times. A guide button on the picture opens the programmes of the channel: the
+  running one with its progress and description, then the upcoming ones. The player bar has a stop button for
+  live TV, films and recordings.
 - **Watch TV, movies and series in the Web UI.** Users with `player_features.web_player` get a player of their own: a
   home page with what they watched, their favourites and new titles, a search over everything, live TV with groups,
   channels and an optional programme guide, and movies and series as posters with details. `web_player.max_streams`
@@ -25,8 +33,10 @@
   episode the list holds the next one. The player API guide describes what an app has to do.
 - The home page of the web player also shows what is on TV now and your newest recordings.
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
-  and starts the next episode when one ends. In full screen the channels of the group open beside the
-  picture.
+  and starts the next episode when one ends. In full screen the bar lies over the picture, a double-click toggles
+  full screen, a swipe changes the channel on a phone, and the list beside the picture chooses the group too.
+- Movies and series in the web player can be sorted by title, rating, year and the time they were added, and searched by
+  title, rating and year, also with a regular expression.
 - The details of a movie or series show more titles of the same genre or group.
 - **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport
   stream files can be watched from any position, and sound the browser cannot play is converted. With watch progress
@@ -36,6 +46,8 @@
 - **Watch MKV films in the Web UI.** Films and episodes the browser cannot open, or whose sound it cannot play, are put
   into HLS with ffmpeg while they play. The picture is never converted, so this needs little CPU. The bar below the
   picture jumps to any point of the film.
+- When the browser cannot play the source of a failover group, for example a 4K picture, the web player goes on with the
+  next source it can play. Users with `source_switch` can also choose the source of a channel from a menu in the player.
 - The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.

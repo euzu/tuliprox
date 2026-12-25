@@ -4,8 +4,9 @@ use super::{
     detected_catchup_hls_response,
     failover_group::{
         acquire_group_member, excluded_members, group_playback_settings, group_representative, group_shared_key,
-        open_failure_class, open_group_member, reserved_group_member, wait_for_user_capacity, GroupOpenRequest,
-        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, PlaybackSource, ProbedPayload,
+        open_failure_class, open_group_member, reserved_group_member, shared_group_plays_other_member,
+        wait_for_user_capacity, GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember,
+        PlaybackSource, ProbedPayload,
     },
     failover_group_runtime::{GroupFailoverContext, GroupFailoverDriver, GroupFailoverStream},
     get_session_reservation_ttl_secs, get_stream_options, is_socket_bound_playback_session, is_stream_share_enabled,
@@ -577,11 +578,16 @@ pub(crate) async fn stream_response_with_provider_handle(
 
     let shared_lookup_key = shared_lookup_key(target, &source);
 
-    let share_stream = !dedicated_active && !recording_request_differs && is_stream_share_enabled(item_type, target);
+    let mut share_stream =
+        !dedicated_active && !recording_request_differs && is_stream_share_enabled(item_type, target);
     let mut shared_lock = if share_stream {
         let write_lock = app_state.app_config.file_locks.write_lock_str(shared_lookup_key.as_ref()).await;
+        // Decided under the lock, so a stream of the group that starts right now is known.
+        if !join_shared && shared_group_plays_other_member(app_state, target.id, &source).await {
+            share_stream = false;
+        }
 
-        if allow_shared_reuse {
+        if allow_shared_reuse && share_stream {
             if let Some(value) = try_shared_stream_response_if_any(
                 app_state,
                 shared_lookup_key.as_ref(),
@@ -603,7 +609,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 return StreamPlaybackOutcome::success(value.into_response());
             }
         }
-        Some(write_lock)
+        share_stream.then_some(write_lock)
     } else {
         // Opportunistic cross-target sharing: if another target already runs a shared stream
         // for the same provider URL, subscribe to it instead of opening a separate connection.
@@ -858,7 +864,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             };
             (details, Arc::clone(input), Arc::<str>::from(*stream_url), stream_channel, None, None)
         }
-        PlaybackSource::Group { group, mode, prefer } => {
+        PlaybackSource::Group { group, mode, prefer, .. } => {
             let playback = group_playback_settings(app_state, target);
             let priority = connection_priority_for_kind(user, connection_kind);
             // The start budget bounds selection, provider open and payload probe of all attempts.

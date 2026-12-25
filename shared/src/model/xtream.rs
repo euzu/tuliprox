@@ -24,6 +24,12 @@ const SERIES_INFO_ALIAS_GROUPS: &[AliasGroup] = &[
 const AIR_DATE_ALIAS_GROUPS: &[AliasGroup] =
     &[AliasGroup { canonical: "air_date", aliases: &["release_date", "releaseDate", "releasedate"] }];
 
+const EPISODE_INFO_ALIAS_GROUPS: &[AliasGroup] = &[
+    AliasGroup { canonical: "air_date", aliases: &["release_date", "releaseDate", "releasedate"] },
+    // Some panels name the picture of an episode only like the one of a season.
+    AliasGroup { canonical: "movie_image", aliases: &["cover_big"] },
+];
+
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct XtreamLoginInfo {
     pub status: Option<ProxyUserStatus>,
@@ -247,7 +253,7 @@ pub struct XtreamSeriesInfoEpisodeInfo {
     pub bitrate: u32,
 }
 
-crate::impl_coalesced_serde!(XtreamSeriesInfoEpisodeInfo, AIR_DATE_ALIAS_GROUPS);
+crate::impl_coalesced_serde!(XtreamSeriesInfoEpisodeInfo, EPISODE_INFO_ALIAS_GROUPS);
 
 // Used for serde_json deserialization, cannot be used with bincode
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +374,18 @@ mod tests {
     use super::{XtreamSeriesInfo, XtreamVideoInfo};
     use crate::model::SeriesStreamProperties;
     use serde_json::json;
+
+    #[test]
+    fn episode_picture_is_read_under_both_names() {
+        for (json, expected) in [
+            (r#"{"cover_big":"http://a/big.jpg"}"#, "http://a/big.jpg"),
+            (r#"{"movie_image":"","cover_big":"http://a/big.jpg"}"#, "http://a/big.jpg"),
+            (r#"{"cover_big":"http://a/big.jpg","movie_image":"http://a/still.jpg"}"#, "http://a/still.jpg"),
+        ] {
+            let info: super::XtreamSeriesInfoEpisodeInfo = serde_json::from_str(json).expect("episode info");
+            assert_eq!(info.movie_image.as_ref(), expected, "{json}");
+        }
+    }
 
     #[test]
     fn xtream_video_info_accepts_numeric_tmdb_id() {

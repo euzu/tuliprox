@@ -34,17 +34,42 @@
     }
   }
 
-  &__tools {
+  // Same framed list as the group rail of the movies and series pages.
+  &__group-nav {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-micro);
+    align-self: start;
+    max-height: 100%;
+    overflow-y: auto;
+    padding: var(--padding-mini);
+    border: 1px solid var(--glass-border-color);
+    border-radius: var(--border-radius);
+    background-color: color-mix(in srgb, var(--card-background-color) 78%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  &__toolbar {
+    padding-block-end: var(--padding-small);
+  }
+
+  // Heading, search and guide buttons stay while the list scrolls under them.
+  &__head {
     position: sticky;
     top: 0;
     z-index: 1;
+    flex: 0 0 auto;
+    background-color: var(--background-color);
+  }
+
+  &__tools {
     display: flex;
     flex: 0 0 auto;
     flex-flow: row wrap;
     gap: var(--gap-default);
     justify-content: flex-end;
     padding-block-end: var(--padding-small);
-    background-color: var(--background-color);
   }
 
   &__day {
@@ -52,6 +77,18 @@
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
     white-space: nowrap;
+  }
+
+  // The group choice of the full screen list: collapsed it only names the open group.
+  &__group-picker {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+    padding-block-end: var(--padding-small);
+
+    .tp__text-button {
+      align-self: stretch;
+    }
   }
 
   &__channel-wrap {
@@ -105,21 +142,27 @@
 
   &__title {
     display: flex;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: var(--gap-default);
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
 
-    h2 {
-      margin: 0;
-      min-width: 0;
+    &-main {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-default);
+      width: 100%;
+
+      h2 {
+        margin: 0;
+        min-width: 0;
+      }
+
+      > .tp__web-favourite-button {
+        margin-inline-start: auto;
+      }
     }
 
     > span {
       color: var(--modest-text-color);
-    }
-
-    > .tp__web-favourite-button {
-      margin-inline-start: auto;
     }
   }
 }
@@ -145,8 +188,10 @@
     min-height: 0;
     aspect-ratio: 16 / 9;
     overflow: hidden;
+    border: 1px solid var(--glass-border-color);
     border-radius: var(--border-radius);
     background-color: var(--card-background-color);
+    box-shadow: var(--card-shadow);
 
     video {
       width: 100%;
@@ -161,6 +206,26 @@
     align-items: center;
     gap: var(--gap-default);
     padding-block-start: var(--padding-small);
+  }
+
+  &__now {
+    overflow: hidden;
+    font-weight: bold;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+
+    &:empty {
+      display: none;
+    }
+  }
+
+  // In full screen the bar over the picture hides with the mouse pointer.
+  &--bar-hidden {
+    cursor: none;
+
+    video {
+      cursor: none;
+    }
   }
 
   // The browser only knows the loaded part of a stream without a length.
@@ -183,6 +248,131 @@
     color: var(--text-color);
   }
 
+  // The programme line at the start of a live channel, over the upper edge of the picture.
+  &__osd {
+    position: absolute;
+    top: var(--padding-default);
+    inset-inline-start: var(--padding-default);
+    z-index: 3;
+    max-width: calc(100% - 2 * var(--padding-default));
+    padding: var(--padding-small) var(--padding-default);
+    overflow: hidden;
+    border-radius: var(--border-radius);
+    background-color: color-mix(in srgb, var(--background-color) 80%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: var(--text-color);
+    font-size: var(--font-size-sm);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__guide-button {
+    position: absolute;
+    top: var(--padding-small);
+    inset-inline-end: var(--padding-small);
+    z-index: 4;
+    border-radius: var(--border-radius);
+    background-color: color-mix(in srgb, var(--background-color) 80%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    transition: opacity 0.2s ease;
+  }
+
+  // The guide of the channel, over most of the picture; the list scrolls inside it.
+  &__guide-panel {
+    position: absolute;
+    inset: var(--padding-default);
+    z-index: 3;
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+    min-height: 0;
+    padding: var(--padding-default);
+    overflow: hidden;
+    border: 1px solid var(--glass-border-color);
+    border-radius: var(--border-radius);
+    background-color: color-mix(in srgb, var(--background-color) 88%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: var(--text-color);
+
+    h3 {
+      margin: 0;
+    }
+
+    p {
+      margin: 0;
+      color: var(--modest-text-color);
+    }
+  }
+
+  &__guide-now {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-small);
+  }
+
+  &__guide-time {
+    flex: 0 0 auto;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  &__guide-progress {
+    height: var(--gap-mini);
+    overflow: hidden;
+    border-radius: var(--border-radius);
+    background-color: var(--spinner-color);
+
+    span {
+      display: block;
+      height: 100%;
+      background-color: var(--theme-primary-spinner);
+    }
+  }
+
+  &__guide-list {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-default);
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    list-style: none;
+
+    li {
+      display: flex;
+      align-items: baseline;
+      gap: var(--gap-default);
+    }
+  }
+
+  &__guide-entry {
+    display: flex;
+    flex-flow: column nowrap;
+    gap: var(--gap-micro);
+    min-width: 0;
+
+    p {
+      color: var(--modest-text-color);
+      font-size: var(--font-size-sm);
+    }
+  }
+
+  &__guide-setting {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-default);
+    padding-block-start: var(--padding-small);
+    border-block-start: 1px solid var(--glass-border-color);
+    font-size: var(--font-size-sm);
+  }
+
   &__help {
     display: grid;
     grid-template-columns: auto 1fr;
@@ -196,12 +386,15 @@
   }
 
   &:fullscreen {
+    position: relative;
     height: 100%;
     background-color: var(--background-color);
 
     .tp__web-player-stage__screen {
       flex: 1 1 auto;
       aspect-ratio: auto;
+      // The browser must not scroll or refresh under a swipe; the list scrolls itself.
+      touch-action: none;
 
       video {
         flex: 1 1 0;
@@ -211,13 +404,50 @@
       }
     }
 
+    .tp__web-player-stage__bar {
+      position: absolute;
+      inset-inline: var(--padding-small);
+      bottom: calc(var(--app-header-height) + var(--gap-default));
+      z-index: 2;
+      display: flex;
+      flex-flow: column nowrap;
+      gap: var(--gap-small);
+      padding: var(--padding-small);
+      border-radius: var(--border-radius);
+      background-color: var(--background-color);
+      color: var(--text-color);
+      transition: opacity 0.2s ease;
+    }
+
+    &.tp__web-player-stage--bar-hidden .tp__web-player-stage__bar {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    // The guide button of the picture shows and hides with the bar.
+    &.tp__web-player-stage--bar-hidden .tp__web-player-stage__guide-button {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    // In full screen the bar takes the programme line instead of the picture.
+    .tp__web-player-stage__osd {
+      display: none;
+    }
+
     .tp__web-player-stage__channels {
       display: block;
       flex: 0 0 auto;
       align-self: stretch;
       width: min(20rem, 45%);
       padding: var(--padding-small);
+      // The bar lies over the lower end, the last channels can be scrolled out from under it.
+      padding-block-end: 40vh;
+      touch-action: pan-y;
       overflow-y: auto;
+      overscroll-behavior: contain;
     }
 
     .tp__web-player-stage__channels-button {
@@ -332,8 +562,13 @@
     }
   }
 
-  .tp__web-live__tools {
+  .tp__web-live__head {
     padding-block-start: var(--padding-small);
+  }
+
+  // The framed group list gives its place to the one line of groups.
+  .tp__web-live__group-nav {
+    display: contents;
   }
 
   .tp__web-player-page__title .tp__text-button {
@@ -370,6 +605,16 @@
       align-self: stretch;
     }
 
+    &__guide-panel {
+      inset: var(--padding-small);
+    }
+
+    &__osd {
+      top: var(--padding-small);
+      inset-inline-start: var(--padding-small);
+      max-width: calc(100% - 2 * var(--padding-small));
+    }
+
     &__toolbar .tp__text-button {
       flex: 0 1 auto;
       min-width: 0;
@@ -388,6 +633,21 @@
 @media (hover: none) and (pointer: coarse) {
   .tp__web-player-stage__shortcuts {
     display: none;
+  }
+}
+
+// On a narrow screen the list stands under the picture and takes the whole width.
+@media (max-width: size.$mobile-breakpoint) and (orientation: portrait) {
+  .tp__web-player-stage:fullscreen .tp__web-player-stage__channels {
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp__web-player-stage__bar,
+  .tp__web-player-stage__guide-button {
+    transition: none;
   }
 }
 

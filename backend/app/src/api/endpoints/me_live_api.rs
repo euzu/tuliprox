@@ -1,7 +1,7 @@
 //! Web player live TV API under `/api/v1/me/live`:
 //! - `GET /groups`: visible live channel groups in playlist order with visible channel counts
-//! - `GET /channels`: paged visible live channels of one group in playlist order
-//! - `GET /guide`: paged visible live channels of one group with overlapping EPG programmes
+//! - `GET /channels`: paged visible live channels of one group, or of all groups, in playlist order
+//! - `GET /guide`: the same channels with overlapping EPG programmes, optionally of a single channel
 
 use crate::{
     api::{
@@ -10,6 +10,7 @@ use crate::{
             me_catalog_api::{chosen_groups, target_skips_cluster},
             v1_api_playlist::{
                 epg_inspect::query_channels_epg_programmes,
+                inspect_common::CaseInsensitiveNeedle,
                 items::{drain_records, is_live_record_visible, StoredPlaylistRecord},
             },
             xmltv_api::rewrite_epg_resource_icon,
@@ -83,14 +84,28 @@ fn ensure_web_player_enabled(api_user: &ApiUserContext) -> Result<(), ApiErr> {
     }
 }
 
-fn parse_group(params: &Params) -> Result<&str, ApiErr> {
+/// The group to list: `None` for all groups, an error for a blank name.
+fn parse_group(params: &Params) -> Result<Option<&str>, ApiErr> {
     let Some(group) = params.get("group") else {
-        return Err((StatusCode::BAD_REQUEST, "invalid_group"));
+        return Ok(None);
     };
     if group.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "invalid_group"));
     }
-    Ok(group.as_str())
+    Ok(Some(group.as_str()))
+}
+
+/// A blank search counts as no search.
+fn parse_search(params: &Params) -> Option<CaseInsensitiveNeedle> {
+    CaseInsensitiveNeedle::new(params.get("search").map(String::as_str))
+}
+
+fn parse_channel(params: &Params) -> Result<Option<u32>, ApiErr> {
+    let Some(raw) = params.get("channel") else {
+        return Ok(None);
+    };
+    let channel = raw.trim().parse::<u32>().map_err(|_| (StatusCode::BAD_REQUEST, "invalid_channel"))?;
+    Ok(Some(channel))
 }
 
 fn parse_paging(params: &Params, default_limit: usize, max_limit: usize) -> Result<(usize, usize), ApiErr> {
@@ -212,9 +227,26 @@ impl LiveRecordVisitor for LiveGroupCollector<'_> {
     }
 }
 
+/// Which of the visible channels a page lists.
+struct ChannelFilter<'a> {
+    /// `None` lists the channels of all groups.
+    group: Option<&'a str>,
+    search: Option<CaseInsensitiveNeedle>,
+    /// Virtual id of the one channel to list, when asked for.
+    channel: Option<u32>,
+}
+
+impl ChannelFilter<'_> {
+    fn accepts<R: StoredPlaylistRecord>(&self, record: &R) -> bool {
+        self.group.is_none_or(|group| record.group() == group)
+            && self.channel.is_none_or(|channel| record.virtual_id() == channel)
+            && self.search.as_ref().is_none_or(|search| search.is_in(record.name()))
+    }
+}
+
 struct LiveChannelPageCollector<'a> {
     view: LiveView<'a>,
-    group: &'a str,
+    filter: &'a ChannelFilter<'a>,
     offset: usize,
     limit: usize,
     seen: usize,
@@ -227,7 +259,7 @@ struct LiveChannelPageCollector<'a> {
 impl<'a> LiveChannelPageCollector<'a> {
     fn new(
         view: LiveView<'a>,
-        group: &'a str,
+        filter: &'a ChannelFilter<'a>,
         offset: usize,
         limit: usize,
         encrypt_secret: [u8; 16],
@@ -235,7 +267,7 @@ impl<'a> LiveChannelPageCollector<'a> {
     ) -> Self {
         Self {
             view,
-            group,
+            filter,
             offset,
             limit,
             seen: 0,
@@ -258,7 +290,7 @@ impl LiveRecordVisitor for LiveChannelPageCollector<'_> {
         R: StoredPlaylistRecord,
         for<'b> PlaylistItem: From<&'b R>,
     {
-        if record.group() != self.group || !self.view.shows(record) {
+        if !self.filter.accepts(record) || !self.view.shows(record) {
             return ControlFlow::Continue(());
         }
         let index = self.seen;
@@ -366,7 +398,7 @@ async fn scan_target_live_records<V: LiveRecordVisitor>(
 async fn collect_live_channel_page(
     app_state: &AppState,
     api_user: &ApiUserContext,
-    group: &str,
+    filter: &ChannelFilter<'_>,
     offset: usize,
     limit: usize,
 ) -> Result<UserLivePageDto<UserLiveChannelDto>, ApiErr> {
@@ -381,7 +413,7 @@ async fn collect_live_channel_page(
     let encrypt_secret = app_state.get_encrypt_secret();
     let mut collector = LiveChannelPageCollector::new(
         LiveView::new(app_state, api_user).await,
-        group,
+        filter,
         offset,
         limit,
         encrypt_secret,
@@ -393,7 +425,12 @@ async fn collect_live_channel_page(
     Ok(collector.into_page())
 }
 
-fn to_guide_programmes(programmes: Vec<EpgProgramme>, timeshift: &EpgTimeShift) -> Vec<UserLiveGuideProgrammeDto> {
+/// `described` adds the descriptions, which would blow up a page of many channels.
+fn to_guide_programmes(
+    programmes: Vec<EpgProgramme>,
+    timeshift: &EpgTimeShift,
+    described: bool,
+) -> Vec<UserLiveGuideProgrammeDto> {
     programmes
         .into_iter()
         .map(|programme| UserLiveGuideProgrammeDto {
@@ -402,6 +439,7 @@ fn to_guide_programmes(programmes: Vec<EpgProgramme>, timeshift: &EpgTimeShift) 
             stop: format_iso_time_with_timeshift(programme.stop, timeshift),
             stop_ts: programme.stop,
             title: programme.title.as_deref().unwrap_or_default().to_string(),
+            description: programme.desc.as_deref().filter(|_| described).unwrap_or_default().to_string(),
         })
         .collect()
 }
@@ -434,7 +472,7 @@ pub async fn get_me_live_groups(State(app_state): State<Arc<AppState>>, api_user
     private_json_response(&collector.into_dtos())
 }
 
-/// Lists paged live channels of one visible group in playlist order.
+/// Lists paged visible live channels in playlist order: of one group, or of all groups without `group`.
 pub async fn get_me_live_channels(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -451,13 +489,15 @@ pub async fn get_me_live_channels(
         Ok(paging) => paging,
         Err((status, code)) => return error_response(status, code),
     };
-    match collect_live_channel_page(&app_state, &api_user, group, offset, limit).await {
+    let filter = ChannelFilter { group, search: parse_search(&params), channel: None };
+    match collect_live_channel_page(&app_state, &api_user, &filter, offset, limit).await {
         Ok(page) => private_json_response(&page),
         Err((status, code)) => error_response(status, code),
     }
 }
 
-/// Lists paged live channels of one visible group with overlapping EPG programmes.
+/// Lists paged visible live channels with overlapping EPG programmes: of one group, of all groups
+/// without `group`, or of the one channel given by `channel`.
 pub async fn get_me_live_guide(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -470,6 +510,10 @@ pub async fn get_me_live_guide(
         Ok(group) => group,
         Err((status, code)) => return error_response(status, code),
     };
+    let channel = match parse_channel(&params) {
+        Ok(channel) => channel,
+        Err((status, code)) => return error_response(status, code),
+    };
     let (offset, limit) = match parse_paging(&params, DEFAULT_GUIDE_LIMIT, MAX_GUIDE_LIMIT) {
         Ok(paging) => paging,
         Err((status, code)) => return error_response(status, code),
@@ -479,7 +523,8 @@ pub async fn get_me_live_guide(
         Ok(window) => window,
         Err((status, code)) => return error_response(status, code),
     };
-    let page = match collect_live_channel_page(&app_state, &api_user, group, offset, limit).await {
+    let filter = ChannelFilter { group, search: parse_search(&params), channel };
+    let page = match collect_live_channel_page(&app_state, &api_user, &filter, offset, limit).await {
         Ok(page) => page,
         Err((status, code)) => return error_response(status, code),
     };
@@ -501,7 +546,7 @@ pub async fn get_me_live_guide(
             Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_epg"),
         };
         for (id, programmes) in channel_ids.into_iter().zip(rows) {
-            guide_by_id.insert(id, to_guide_programmes(programmes, &timeshift));
+            guide_by_id.insert(id, to_guide_programmes(programmes, &timeshift, channel.is_some()));
         }
     }
 
@@ -1178,13 +1223,11 @@ mod tests {
 
         // Invalid parameters -> 400 JSON before reading
         for (uri, expected_code) in [
-            ("/api/v1/me/live/channels", "invalid_group"),
             ("/api/v1/me/live/channels?group=%20%20", "invalid_group"),
             ("/api/v1/me/live/channels?group=News&offset=abc", "invalid_offset"),
             ("/api/v1/me/live/channels?group=News&offset=-1", "invalid_offset"),
             ("/api/v1/me/live/channels?group=News&limit=0", "invalid_limit"),
             ("/api/v1/me/live/channels?group=News&limit=xyz", "invalid_limit"),
-            ("/api/v1/me/live/guide", "invalid_group"),
             ("/api/v1/me/live/guide?group=News&limit=0", "invalid_limit"),
             ("/api/v1/me/live/guide?group=News&from=bad", "invalid_from"),
             ("/api/v1/me/live/guide?group=News&to=bad", "invalid_to"),
@@ -1235,5 +1278,129 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].programmes.len(), 1);
         assert_eq!(page.items[0].programmes[0].title, "Match");
+    }
+
+    #[tokio::test]
+    async fn missing_group_search_and_single_channel_guide() {
+        let target = make_target("main", 1, vec![xtream_output()], false);
+        let users = vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![user_dto("alice", true, Some(r#"Group != "Hidden""#), None, None)],
+        }];
+        let env = setup_env(vec![target], users);
+        let cfg = env.app_state.app_config.config.load_full();
+
+        store_xtream_live(
+            &cfg,
+            "main",
+            vec![
+                xtream_live_item(30, 1, "Sports", "Sports One", 201, "", None, false),
+                xtream_live_item(10, 2, "News", "News One", 101, "", Some("n1.epg"), false),
+                xtream_live_item(40, 3, "Hidden", "Hidden News", 301, "", None, false),
+                xtream_live_item(20, 4, "News", "news Two", 102, "", None, false),
+                xtream_live_item(50, 5, "Sports", "News Sport", 202, "", Some("s1.epg"), false),
+            ],
+        );
+        let epg_path = xtream_get_epg_file_path_for_target(&xtream_get_storage_path(&cfg, "main").unwrap());
+        let mut news_prog = EpgProgramme::new(1_700_004_000, 1_700_007_000, "n1.epg".intern());
+        news_prog.title = Some("Match".intern());
+        news_prog.desc = Some("Live game".intern());
+        let mut sport_prog = EpgProgramme::new(1_700_004_000, 1_700_007_000, "s1.epg".intern());
+        sport_prog.title = Some("Show".intern());
+        sport_prog.desc = Some("Talk".intern());
+        store_epg(
+            &epg_path,
+            &[
+                EpgChannel { id: "n1.epg".intern(), title: None, icon: None, programmes: vec![news_prog] },
+                EpgChannel { id: "s1.epg".intern(), title: None, icon: None, programmes: vec![sport_prog] },
+            ],
+        );
+
+        let app = router(&env.app_state);
+        let token = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+        let ids = |body: &[u8]| -> Vec<u32> {
+            serde_json::from_slice::<UserLivePageDto<UserLiveChannelDto>>(body)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|channel| channel.virtual_id)
+                .collect()
+        };
+
+        // No group: every visible channel in playlist order, the hidden one never appears.
+        let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/channels", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body), vec![30, 10, 20, 50]);
+
+        // Search alone spans the groups and ignores case.
+        let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/channels?search=news", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body), vec![10, 20, 50]);
+
+        // Search with a group stays inside the group.
+        let (status, _, body) =
+            call(&app, Method::GET, "/api/v1/me/live/channels?group=News&search=NEWS", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body), vec![10, 20]);
+
+        // Paging walks the search result without gaps or doubles.
+        let (status, _, body) =
+            call(&app, Method::GET, "/api/v1/me/live/channels?search=news&offset=0&limit=2", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let first: UserLivePageDto<UserLiveChannelDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(first.items.iter().map(|channel| channel.virtual_id).collect::<Vec<_>>(), vec![10, 20]);
+        assert_eq!(first.next_offset, Some(2));
+        let (status, _, body) =
+            call(&app, Method::GET, "/api/v1/me/live/channels?search=news&offset=2&limit=2", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let second: UserLivePageDto<UserLiveChannelDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(second.items.iter().map(|channel| channel.virtual_id).collect::<Vec<_>>(), vec![50]);
+        assert_eq!(second.next_offset, None);
+
+        // A blank search counts as no search; a blank group stays an error.
+        let (status, _, body) =
+            call(&app, Method::GET, "/api/v1/me/live/channels?group=News&search=%20%20", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body), vec![10, 20]);
+        let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/channels?group=%20", &token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_group");
+
+        let window = "from=1700003600&to=1700010000";
+
+        // The guide without a group lists every visible channel with its programmes.
+        let (status, _, body) = call(&app, Method::GET, &format!("/api/v1/me/live/guide?{window}"), &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let guide: UserLivePageDto<UserLiveGuideChannelDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(guide.items.iter().map(|channel| channel.virtual_id).collect::<Vec<_>>(), vec![30, 10, 20, 50]);
+        assert_eq!(guide.items[1].programmes.len(), 1);
+        assert_eq!(guide.items[1].programmes[0].description, "", "a list leaves the descriptions out");
+
+        // The guide search spans the groups; the single channel needs no group.
+        let (status, _, body) =
+            call(&app, Method::GET, &format!("/api/v1/me/live/guide?search=news&{window}"), &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let guide: UserLivePageDto<UserLiveGuideChannelDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(guide.items.iter().map(|channel| channel.virtual_id).collect::<Vec<_>>(), vec![10, 20, 50]);
+
+        let (status, _, body) =
+            call(&app, Method::GET, &format!("/api/v1/me/live/guide?channel=50&{window}"), &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let guide: UserLivePageDto<UserLiveGuideChannelDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(guide.items.iter().map(|channel| channel.virtual_id).collect::<Vec<_>>(), vec![50]);
+        assert_eq!(guide.items[0].programmes[0].description, "Talk");
+        assert_eq!(guide.next_offset, None);
+
+        // A hidden channel stays hidden by id, and a bad id is an error.
+        let (status, _, body) =
+            call(&app, Method::GET, &format!("/api/v1/me/live/guide?channel=40&{window}"), &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let guide: UserLivePageDto<UserLiveGuideChannelDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(guide.items, Vec::new());
+        let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/guide?channel=abc", &token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_channel");
     }
 }

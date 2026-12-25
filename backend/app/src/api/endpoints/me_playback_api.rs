@@ -3,10 +3,7 @@
 
 use crate::{
     api::{
-        api_utils::{
-            failover_group::content_filter_item_for_resolved_target, kick_stream, terminate_session_token,
-            tv_channel_id_for,
-        },
+        api_utils::{kick_stream, running_group_member, terminate_session_token, tv_channel_id_for},
         auth_middleware::ApiUserContext,
         endpoints::{
             hls_api::user_allows_playlist_filter,
@@ -14,6 +11,7 @@ use crate::{
             me_playback_repack::{can_repack, open_repacked, RepackRequest},
             me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
+            stream_failover_api::build_user_failover_members_dto,
             xtream_api::{m3u_timeshift_resolves_to_hls, xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
         model::{
@@ -37,16 +35,20 @@ use shared::{
     defaults::HLS_EXT,
     model::{
         archive_info, Claims, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties,
-        TargetType, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto,
-        WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
-        XtreamCluster, XtreamPlaylistItem,
+        TargetType, UserFailoverMemberDto, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto,
+        WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
+        WebPlayerTitleDto, XtreamCluster, XtreamPlaylistItem,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 use tuliprox_core::utils::epg_parser::{format_archive_start, parse_timeshift, EpgTimeShift};
-use tuliprox_repository::{load_target_playlist_item, target_stream_item::classify_virtual_id};
+use tuliprox_repository::{
+    load_target_playlist_item,
+    target_stream_item::{classify_virtual_id, member_to_xtream_item, ResolvedStreamTarget},
+    FailoverGroupRecord,
+};
 
 const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
 /// How long a player waits for the first segment. Sources with rare keyframes need most of it.
@@ -200,6 +202,57 @@ fn decide(facts: &TitleFacts, client: &WebPlayerClientDto) -> Result<Way, WebPla
     }
 }
 
+struct VisibleTitle {
+    item: PlaylistItem,
+    resolved: ResolvedStreamTarget,
+}
+
+async fn load_playlist_item(app_state: &AppState, target: &ConfigTarget, virtual_id: u32) -> Option<PlaylistItem> {
+    load_target_playlist_item(virtual_id, &app_state.app_config, &app_state.playlists, target, None)
+        .await
+        .map(|item| item.to_playlist_item())
+}
+
+fn allows_playlist_item(user: &ProxyUserCredentials, item: &PlaylistItem) -> bool {
+    !matches!(item.header.item_type, PlaylistItemType::SeriesInfo | PlaylistItemType::LocalSeriesInfo)
+        && user.allows_item_type(item.header.item_type)
+}
+
+async fn resolve_visible_title(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    virtual_id: u32,
+) -> Option<VisibleTitle> {
+    let resolved =
+        classify_virtual_id(&app_state.app_config, &app_state.playlists, target, VirtualId::new(virtual_id)).await;
+    let item = match &resolved {
+        ResolvedStreamTarget::Member { group, index } => {
+            if *index >= group.members.len() {
+                return None;
+            }
+            // Members live only in the failover store; visibility is governed by the parent group entry.
+            let group_item = load_playlist_item(app_state, target, group.group_vid.get()).await?;
+            if !allows_playlist_item(user, &group_item) || !user_allows_playlist_filter(user, &group_item) {
+                return None;
+            }
+            let member_item = PlaylistItem::from(&member_to_xtream_item(group, *index));
+            if !allows_playlist_item(user, &member_item) {
+                return None;
+            }
+            member_item
+        }
+        ResolvedStreamTarget::Group(_) | ResolvedStreamTarget::Item => {
+            let item = load_playlist_item(app_state, target, virtual_id).await?;
+            if !allows_playlist_item(user, &item) || !user_allows_playlist_filter(user, &item) {
+                return None;
+            }
+            item
+        }
+    };
+    Some(VisibleTitle { item, resolved })
+}
+
 /// The playlist entry behind `virtual_id` when the user may play it.
 async fn visible_title(
     app_state: &Arc<AppState>,
@@ -207,25 +260,7 @@ async fn visible_title(
     target: &ConfigTarget,
     virtual_id: u32,
 ) -> Option<PlaylistItem> {
-    let load = |vid: u32| async move {
-        load_target_playlist_item(vid, &app_state.app_config, &app_state.playlists, target, None)
-            .await
-            .map(|item| item.to_playlist_item())
-    };
-    let item = load(virtual_id).await?;
-    if matches!(item.header.item_type, PlaylistItemType::SeriesInfo | PlaylistItemType::LocalSeriesInfo)
-        || !user.allows_item_type(item.header.item_type)
-    {
-        return None;
-    }
-    let resolved =
-        classify_virtual_id(&app_state.app_config, &app_state.playlists, target, VirtualId::new(virtual_id)).await;
-    let filter_item = content_filter_item_for_resolved_target(&resolved, &item, |group_vid| async move {
-        load(group_vid).await.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
-    })
-    .await?;
-    user_allows_playlist_filter(user, &filter_item).then_some(())?;
-    Some(item)
+    resolve_visible_title(app_state, user, target, virtual_id).await.map(|visible| visible.item)
 }
 
 fn web_player_config(app_state: &AppState) -> WebPlayerConfig {
@@ -260,6 +295,8 @@ struct Planned {
     is_live: bool,
     /// Set when this server makes the HLS.
     made: Option<Made>,
+    source: Option<u32>,
+    sources: Vec<UserFailoverMemberDto>,
 }
 
 /// HLS made on this server.
@@ -273,6 +310,85 @@ enum Made {
     },
 }
 
+struct ChosenSource {
+    /// The group itself, or the member that is asked for.
+    played_vid: u32,
+    /// The member that plays for sure, `None` while the group still picks one.
+    member_vid: Option<u32>,
+    item: PlaylistItem,
+    facts: TitleFacts,
+    way: Way,
+}
+
+/// The group plays as such while every member it may pick fits the browser, so it keeps its shared stream and its
+/// order by quality. Otherwise the first member the browser can play is asked for by its own id.
+async fn plan_group_live(
+    app_state: &AppState,
+    target_id: u16,
+    group: &FailoverGroupRecord,
+    client: &WebPlayerClientDto,
+    failed_sources: &[u32],
+) -> Result<ChosenSource, WebPlayerRefusalDto> {
+    let mut first_refusal = None;
+    let mut playable = Vec::with_capacity(group.members.len());
+    for (index, member) in group.members.iter().enumerate() {
+        let member_vid = member.member_vid.get();
+        if failed_sources.contains(&member_vid) {
+            continue;
+        }
+        let item = PlaylistItem::from(&member_to_xtream_item(group, index));
+        let facts = title_facts(app_state, &item);
+        match decide(&facts, client) {
+            Ok(way) => {
+                playable.push(ChosenSource { played_vid: member_vid, member_vid: Some(member_vid), item, facts, way });
+            }
+            Err(refusal) => first_refusal = first_refusal.or(Some(refusal)),
+        }
+    }
+    let group_vid = group.group_vid.get();
+    let running = running_group_member(app_state, target_id, group_vid).await;
+    let as_group = if failed_sources.is_empty() {
+        match running {
+            Some(running) => playable.iter().position(|source| source.member_vid == Some(running)),
+            None => playable
+                .first()
+                .is_some_and(|first| {
+                    playable.len() == group.members.len() && playable.iter().all(|source| source.way == first.way)
+                })
+                .then_some(0),
+        }
+    } else {
+        None
+    };
+    if playable.is_empty() {
+        return Err(first_refusal.unwrap_or(WebPlayerRefusalDto::UnsupportedVideo));
+    }
+    let chosen = playable.swap_remove(as_group.unwrap_or_default());
+    Ok(if as_group.is_some() { ChosenSource { played_vid: group_vid, member_vid: running, ..chosen } } else { chosen })
+}
+
+fn group_sources(
+    app_state: &AppState,
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    group: &FailoverGroupRecord,
+    member_vid: Option<u32>,
+    group_name: &str,
+) -> Vec<UserFailoverMemberDto> {
+    if !user.player_features.source_switch || group.members.len() <= 1 {
+        return Vec::new();
+    }
+    build_user_failover_members_dto(
+        group,
+        member_vid,
+        group_name,
+        &target.name,
+        &app_state.member_health,
+        std::time::Instant::now(),
+    )
+    .members
+}
+
 async fn plan_item(
     app_state: &Arc<AppState>,
     user: &ProxyUserCredentials,
@@ -280,8 +396,10 @@ async fn plan_item(
     virtual_id: u32,
     archive: Option<&WebPlayerArchiveDto>,
     client: &WebPlayerClientDto,
+    failed_sources: &[u32],
 ) -> Result<Planned, WebPlayerRefusalDto> {
-    let item = visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
+    let VisibleTitle { item, resolved } =
+        resolve_visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
     let archive = match archive {
         Some(archive) => {
             let has_archive = target.has_output(TargetType::Xtream)
@@ -292,15 +410,39 @@ async fn plan_item(
         }
         None => None,
     };
-    let facts = title_facts(app_state, &item);
-    let way = decide(&facts, client)?;
+    let name = item.header.title.to_string();
+    let is_live_without_archive = item.header.item_type.is_live() && archive.is_none();
+    let (played_vid, source, sources, facts, way, item_type) = match (&resolved, is_live_without_archive) {
+        (ResolvedStreamTarget::Member { group, index }, true)
+            if group.members.get(*index).is_some_and(|member| !failed_sources.contains(&member.member_vid.get())) =>
+        {
+            let facts = title_facts(app_state, &item);
+            let way = decide(&facts, client)?;
+            let sources = group_sources(app_state, user, target, group, Some(virtual_id), &name);
+            (virtual_id, Some(virtual_id), sources, facts, way, item.header.item_type)
+        }
+        (ResolvedStreamTarget::Group(group) | ResolvedStreamTarget::Member { group, .. }, true) => {
+            let chosen = plan_group_live(app_state, target.id, group, client, failed_sources).await?;
+            let sources = group_sources(app_state, user, target, group, chosen.member_vid, &name);
+            (
+                chosen.played_vid,
+                Some(chosen.played_vid),
+                sources,
+                chosen.facts,
+                chosen.way,
+                chosen.item.header.item_type,
+            )
+        }
+        _ => {
+            let facts = title_facts(app_state, &item);
+            let way = decide(&facts, client)?;
+            (virtual_id, None, Vec::new(), facts, way, item.header.item_type)
+        }
+    };
     // The cutter needs a transport stream: an archive template that leads to a playlist
     // can be refused here, before a running session is replaced.
     if way == Way::Segments {
         if let Some(player_archive) = &archive {
-            let resolved =
-                classify_virtual_id(&app_state.app_config, &app_state.playlists, target, VirtualId::new(virtual_id))
-                    .await;
             if resolved.group().is_none() {
                 let xtream_item = XtreamPlaylistItem::from(&item);
                 if app_state
@@ -320,11 +462,11 @@ async fn plan_item(
         Way::Segments => (WebPlayerModeDto::Hls, "ts".to_string()),
     };
     let file = match mode {
-        WebPlayerModeDto::Hls => format!("{virtual_id}{HLS_EXT}"),
-        WebPlayerModeDto::Direct => format!("{virtual_id}.{extension}"),
+        WebPlayerModeDto::Hls => format!("{played_vid}{HLS_EXT}"),
+        WebPlayerModeDto::Direct => format!("{played_vid}.{extension}"),
     };
     let is_live = facts.is_live && archive.is_none();
-    let player_item = PlayerItem { virtual_id, item_type: item.header.item_type, extension, archive };
+    let player_item = PlayerItem { virtual_id: played_vid, item_type, extension, archive };
     Ok(Planned {
         made: match way {
             Way::Segments => Some(Made::Cut(player_item.clone())),
@@ -338,8 +480,10 @@ async fn plan_item(
         title: PlayerTitle::Playlist(player_item),
         mode,
         file,
-        name: item.header.title.to_string(),
+        name,
         is_live,
+        source,
+        sources,
     })
 }
 
@@ -367,6 +511,8 @@ async fn plan_recording(
         is_live: false,
         made: None,
         title: PlayerTitle::Recording(Arc::new(recording)),
+        source: None,
+        sources: Vec::new(),
     })
 }
 
@@ -383,16 +529,17 @@ async fn start_session(
     }
     let planned = match &request.title {
         WebPlayerTitleDto::VirtualId(virtual_id) => {
-            plan_item(&app_state, user, &api_user.target, *virtual_id, None, &request.client).await
+            plan_item(&app_state, user, &api_user.target, *virtual_id, None, &request.client, &request.failed_sources)
+                .await
         }
         WebPlayerTitleDto::Archive(archive) => {
-            plan_item(&app_state, user, &api_user.target, archive.virtual_id, Some(archive), &request.client).await
+            plan_item(&app_state, user, &api_user.target, archive.virtual_id, Some(archive), &request.client, &[]).await
         }
         WebPlayerTitleDto::RecordingId(id) => {
             plan_recording(&app_state, api_user.claims.clone(), id, &request.client).await
         }
     };
-    let Planned { title, mode, file, name, is_live, made } = match planned {
+    let Planned { title, mode, file, name, is_live, made, source, sources } = match planned {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
@@ -448,6 +595,8 @@ async fn start_session(
         is_live,
         heartbeat_secs: PLAYER_HEARTBEAT_SECS,
         part,
+        source,
+        sources,
     })
     .into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));

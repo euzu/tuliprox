@@ -2,7 +2,7 @@ use super::progress::PlaybackSample;
 use serde::Deserialize;
 use shared::model::{WebPlayerClientDto, WebPlayerErrorDto};
 use wasm_bindgen::prelude::*;
-use web_sys::Element;
+use web_sys::{Element, EventTarget};
 
 type Callback = Closure<dyn FnMut(JsValue)>;
 
@@ -112,6 +112,16 @@ extern "C" {
     pub fn toggle_fullscreen(element: &Element);
     #[wasm_bindgen(js_name = isFullscreen)]
     pub fn is_fullscreen() -> bool;
+    #[wasm_bindgen(js_name = isVideoFullscreen)]
+    pub fn fullscreen_is_video() -> bool;
+    #[wasm_bindgen(js_name = moveFullscreenToStage)]
+    pub fn move_fullscreen_to_stage(element: &Element);
+    #[wasm_bindgen(js_name = wasClicked)]
+    pub fn was_clicked(target: Option<EventTarget>) -> bool;
+    #[wasm_bindgen(js_name = hasVisibleFocus)]
+    pub fn has_visible_focus(target: Option<EventTarget>) -> bool;
+    #[wasm_bindgen(js_name = popupMenuOpen)]
+    pub fn popup_menu_open() -> bool;
     #[wasm_bindgen(js_name = togglePictureInPicture)]
     pub fn toggle_picture_in_picture(video: &Element);
     #[wasm_bindgen(js_name = pictureInPictureEnabled)]
@@ -139,17 +149,34 @@ pub struct Attached {
     _callback: Callback,
 }
 
+/// Why a title ended early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitleFailure {
+    /// The browser cannot show the picture or play the sound.
+    Undecodable,
+    /// The source or the server gave up, with the error of the server if there is one.
+    Ended(Option<WebPlayerErrorDto>),
+}
+
+impl TitleFailure {
+    fn parse(answer: Option<&str>) -> Self {
+        match answer {
+            Some("undecodable") => Self::Undecodable,
+            answer => Self::Ended(answer.and_then(|text| serde_json::from_str(text).ok())),
+        }
+    }
+}
+
 impl Attached {
-    /// `on_failure` gets the error the server answered, if any.
     pub fn title(
         video: &Element,
         url: &str,
         is_hls: bool,
         library: &str,
-        mut on_failure: impl FnMut(Option<WebPlayerErrorDto>) + 'static,
+        mut on_failure: impl FnMut(TitleFailure) + 'static,
     ) -> Self {
         let callback = Callback::new(move |answer: JsValue| {
-            on_failure(answer.as_string().and_then(|text| serde_json::from_str(&text).ok()));
+            on_failure(TitleFailure::parse(answer.as_string().as_deref()));
         });
         Self { handle: attach(video, url, is_hls, library, &callback), _callback: callback }
     }

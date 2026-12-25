@@ -5,9 +5,10 @@ use shared::model::{
 use std::rc::Rc;
 use yew::Reducible;
 
-/// Identifies either the user's live favourites list or one named live group.
+/// Identifies all channels, the user's live favourites list, or one named live group.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum LiveGroup {
+    All,
     Favourites,
     Named(Rc<str>),
 }
@@ -15,10 +16,30 @@ pub(super) enum LiveGroup {
 impl LiveGroup {
     pub fn key(&self) -> String {
         match self {
+            // Stored keys are `group:<name>`, so a group that is really named like
+            // one of these markers never shares a key with them.
+            Self::All => "__all__".to_string(),
             Self::Favourites => "__favourites__".to_string(),
             Self::Named(name) => format!("group:{name}"),
         }
     }
+}
+
+/// Channel count over all groups, for the "All" entry of the group list.
+pub(super) fn total_live_count(groups: &[UserLiveGroupDto]) -> usize {
+    groups.iter().fold(0usize, |acc, group| acc.saturating_add(group.channel_count))
+}
+
+/// Keeps the items whose name contains the search text, ignoring case. A blank text keeps every item.
+pub(super) fn search_in_page(
+    mut page: UserLivePageDto<UserLiveChannelDto>,
+    search: Option<&str>,
+) -> UserLivePageDto<UserLiveChannelDto> {
+    let needle = search.map(str::trim).filter(|text| !text.is_empty()).map(str::to_lowercase);
+    if let Some(needle) = needle {
+        page.items.retain(|item| item.name.to_lowercase().contains(&needle));
+    }
+    page
 }
 
 pub(super) const fn show_favourites_group(live_favourites_count: usize) -> bool { live_favourites_count > 0 }
@@ -36,7 +57,7 @@ pub(super) fn initial_live_group(live_favourites_count: usize, groups: &[UserLiv
 
 /// Direction of a channel step through the loaded list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChannelStep {
+pub(crate) enum ChannelStep {
     /// `PageUp`: the entry before the current one.
     Up,
     /// `PageDown`: the entry after the current one.
@@ -113,6 +134,8 @@ impl Guide {
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct ChannelList {
     pub group: Option<LiveGroup>,
+    /// Search text of the open list; survives a change of group.
+    pub search: Option<String>,
     pub items: Vec<Rc<UserLiveChannelDto>>,
     /// Set while the group is open with its programmes.
     pub guide: Option<Guide>,
@@ -120,7 +143,7 @@ pub(super) struct ChannelList {
     /// Offset of the page on its way.
     loading: Option<usize>,
     pub failed: bool,
-    /// Grows with every opened group, so the late page of another group is recognized.
+    /// Grows with every opened group or new search, so a late page of an older request is recognized.
     serial: u32,
 }
 
@@ -129,6 +152,7 @@ pub(super) struct ChannelList {
 pub(super) struct PageRequest {
     pub serial: u32,
     pub group: LiveGroup,
+    pub search: Option<String>,
     pub offset: usize,
     pub window: Option<GuideWindow>,
 }
@@ -143,6 +167,8 @@ pub(super) enum ChannelAction {
     Open(LiveGroup, Option<GuideWindow>),
     /// Shows another day of the open guide: the group starts over with this window.
     Day(GuideWindow),
+    /// Filters the open list by a new search text: the list starts over with it.
+    Search(Option<String>),
     /// The end of the list is in view.
     More,
     /// Asks again after a failure.
@@ -168,7 +194,7 @@ impl ChannelList {
     pub fn request(&self) -> Option<PageRequest> {
         let (group, offset) = self.group.clone().zip(self.loading)?;
         let window = self.guide.as_ref().map(|guide| (guide.model.0.start, guide.model.0.stop));
-        Some(PageRequest { serial: self.serial, group, offset, window })
+        Some(PageRequest { serial: self.serial, group, search: self.search.clone(), offset, window })
     }
 
     pub const fn is_loading(&self) -> bool { self.loading.is_some() }
@@ -201,8 +227,9 @@ impl Reducible for ChannelList {
                 if self.group.as_ref() == Some(&group) && self.guide.is_some() == window.is_some() {
                     return self;
                 }
-                let (serial, guide) = (self.serial.wrapping_add(1), window.map(Guide::new));
-                Rc::new(Self { group: Some(group), guide, loading: Some(0), serial, ..Self::default() })
+                let (serial, guide, search) =
+                    (self.serial.wrapping_add(1), window.map(Guide::new), self.search.clone());
+                Rc::new(Self { group: Some(group), guide, loading: Some(0), serial, search, ..Self::default() })
             }
             ChannelAction::Day(window) => {
                 let Some(group) = self.group.clone() else { return self };
@@ -212,8 +239,24 @@ impl Reducible for ChannelList {
                 let serial = self.serial.wrapping_add(1);
                 Rc::new(Self {
                     group: Some(group),
+                    search: self.search.clone(),
                     guide: Some(Guide::new(window)),
                     loading: Some(0),
+                    serial,
+                    ..Self::default()
+                })
+            }
+            ChannelAction::Search(search) => {
+                if self.search == search {
+                    return self;
+                }
+                let serial = self.serial.wrapping_add(1);
+                let guide = self.guide.as_ref().map(|guide| Guide::new((guide.model.0.start, guide.model.0.stop)));
+                Rc::new(Self {
+                    group: self.group.clone(),
+                    search,
+                    guide,
+                    loading: self.group.as_ref().map(|_| 0),
                     serial,
                     ..Self::default()
                 })
@@ -269,7 +312,10 @@ mod tests {
     #[test]
     fn pages_follow_each_other_one_at_a_time() {
         let list = after(ChannelList::default(), vec![ChannelAction::Open(named("News"), None), ChannelAction::More]);
-        assert_eq!(list.request(), Some(PageRequest { serial: 1, group: named("News"), offset: 0, window: None }));
+        assert_eq!(
+            list.request(),
+            Some(PageRequest { serial: 1, group: named("News"), search: None, offset: 0, window: None })
+        );
 
         let list = after(list, vec![ChannelAction::Loaded(1, page(1..3, Some(2)))]);
         assert_eq!((list.request(), list.more()), (None, Some(2)));
@@ -293,7 +339,10 @@ mod tests {
             ],
         );
         assert_eq!((ids(&list), list.failed), (vec![], false));
-        assert_eq!(list.request(), Some(PageRequest { serial: 2, group: named("Sport"), offset: 0, window: None }));
+        assert_eq!(
+            list.request(),
+            Some(PageRequest { serial: 2, group: named("Sport"), search: None, offset: 0, window: None })
+        );
     }
 
     #[test]
@@ -378,7 +427,13 @@ mod tests {
         let list = after(list, vec![ChannelAction::Day((-86_400, -79_200))]);
         assert_eq!(
             list.request(),
-            Some(PageRequest { serial: 2, group: named("News"), offset: 0, window: Some((-86_400, -79_200)) })
+            Some(PageRequest {
+                serial: 2,
+                group: named("News"),
+                search: None,
+                offset: 0,
+                window: Some((-86_400, -79_200))
+            })
         );
         assert_eq!(ids(&list), Vec::<u32>::new());
 
@@ -398,7 +453,7 @@ mod tests {
         let list = after(ChannelList::default(), vec![ChannelAction::Open(LiveGroup::Favourites, None)]);
         assert_eq!(
             list.request(),
-            Some(PageRequest { serial: 1, group: LiveGroup::Favourites, offset: 0, window: None })
+            Some(PageRequest { serial: 1, group: LiveGroup::Favourites, search: None, offset: 0, window: None })
         );
 
         let shelf_page = PlayerFavouritesPageDto {
@@ -418,7 +473,10 @@ mod tests {
         assert_eq!(list.more(), Some(1));
 
         let list = after(list, vec![ChannelAction::Open(named_favourites.clone(), None)]);
-        assert_eq!(list.request(), Some(PageRequest { serial: 2, group: named_favourites, offset: 0, window: None }));
+        assert_eq!(
+            list.request(),
+            Some(PageRequest { serial: 2, group: named_favourites, search: None, offset: 0, window: None })
+        );
     }
 
     #[test]
@@ -476,5 +534,116 @@ mod tests {
         assert_eq!(initial_live_group(0, &groups), Some(LiveGroup::Named("News".into())));
         assert_eq!(initial_live_group(2, &groups), Some(LiveGroup::Favourites));
         assert_eq!(initial_live_group(2, &[]), None);
+    }
+
+    #[test]
+    fn the_all_entry_stays_distinct_from_a_group_named_all() {
+        assert_ne!(LiveGroup::All.key(), LiveGroup::Named("All".into()).key());
+        assert_ne!(LiveGroup::All.key(), LiveGroup::Named("__all__".into()).key());
+        assert_ne!(LiveGroup::All.key(), LiveGroup::Favourites.key());
+
+        let list = after(ChannelList::default(), vec![ChannelAction::Open(LiveGroup::All, None)]);
+        assert_eq!(
+            list.request(),
+            Some(PageRequest { serial: 1, group: LiveGroup::All, search: None, offset: 0, window: None })
+        );
+
+        let groups = vec![
+            UserLiveGroupDto { name: "All".to_string(), channel_count: 3 },
+            UserLiveGroupDto { name: "News".to_string(), channel_count: 4 },
+        ];
+        assert_eq!(total_live_count(&groups), 7);
+        assert_eq!(total_live_count(&[]), 0);
+    }
+
+    #[test]
+    fn a_new_search_starts_the_list_over_and_drops_late_pages() {
+        let list = after(
+            ChannelList::default(),
+            vec![
+                ChannelAction::Open(named("News"), Some((0, 7200))),
+                ChannelAction::Loaded(
+                    1,
+                    Page::Guide(UserLivePageDto {
+                        items: vec![UserLiveGuideChannelDto::from_channel(
+                            UserLiveChannelDto {
+                                virtual_id: 1,
+                                name: "Channel 1".to_string(),
+                                channel_no: 1,
+                                logo: String::new(),
+                                group: "News".to_string(),
+                                epg_channel_id: None,
+                                has_catchup: false,
+                                catchup_days: None,
+                            },
+                            Vec::new(),
+                        )],
+                        next_offset: Some(1),
+                    }),
+                ),
+            ],
+        );
+        assert_eq!(ids(&list), vec![1]);
+
+        // The same text again changes nothing.
+        let same = after(list.clone(), vec![ChannelAction::Search(None)]);
+        assert_eq!(same.request(), list.request());
+
+        // A new text clears the items, keeps group and guide window, and asks from zero.
+        let list = after(list, vec![ChannelAction::Search(Some("news".to_string()))]);
+        assert_eq!(ids(&list), Vec::<u32>::new());
+        assert_eq!(
+            list.request(),
+            Some(PageRequest {
+                serial: 2,
+                group: named("News"),
+                search: Some("news".to_string()),
+                offset: 0,
+                window: Some((0, 7200)),
+            })
+        );
+
+        // The late page of the earlier search is dropped.
+        let list = after(list, vec![ChannelAction::Loaded(1, page(1..3, None))]);
+        assert_eq!(ids(&list), Vec::<u32>::new());
+
+        // Opening another group and stepping the day keep the text.
+        let list = after(list, vec![ChannelAction::Open(named("Sport"), Some((0, 7200)))]);
+        assert_eq!(list.request().map(|request| request.search), Some(Some("news".to_string())));
+        let list = after(list, vec![ChannelAction::Loaded(3, page(1..2, None)), ChannelAction::Day((10, 20))]);
+        assert_eq!(
+            list.request(),
+            Some(PageRequest {
+                serial: 4,
+                group: named("Sport"),
+                search: Some("news".to_string()),
+                offset: 0,
+                window: Some((10, 20)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_search_over_a_page_keeps_only_matching_names() {
+        let names = ["News One", "news Two", "Sport One", "  padded  "];
+        let channel = |name: &str| UserLiveChannelDto {
+            virtual_id: names.iter().position(|candidate| *candidate == name).unwrap() as u32,
+            name: name.to_string(),
+            channel_no: 0,
+            logo: String::new(),
+            group: "News".to_string(),
+            epg_channel_id: None,
+            has_catchup: false,
+            catchup_days: None,
+        };
+        let page = || UserLivePageDto { items: names.iter().map(|name| channel(name)).collect(), next_offset: Some(4) };
+
+        let found = search_in_page(page(), Some("NEWS"));
+        assert_eq!(found.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), vec!["News One", "news Two"]);
+        assert_eq!(found.next_offset, Some(4), "paging offsets stay the server offsets");
+
+        assert_eq!(search_in_page(page(), Some("  ")).items.len(), 4);
+        assert_eq!(search_in_page(page(), None).items.len(), 4);
+        assert_eq!(search_in_page(page(), Some("padded")).items.len(), 1);
     }
 }

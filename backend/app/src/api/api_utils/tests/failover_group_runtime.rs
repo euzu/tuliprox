@@ -180,6 +180,7 @@ async fn recording_headers_missing_on_one_member_rule_out_sharing_for_the_whole_
         group: Arc::clone(classified.group().expect("group")),
         mode: tuliprox_session::failover_group::SelectionMode::Live,
         prefer: Some(0),
+        member_requested: false,
     };
     let differ = || crate::api::api_utils::auth::recording_headers_differ_for_source(app_config, &source);
 
@@ -767,4 +768,43 @@ async fn failover_group_burst_secs_replace_the_input_value() {
         .build()
         .await;
     assert_eq!(shared_group_burst_secs(&env).await, 3);
+}
+
+#[tokio::test]
+async fn a_requested_member_gets_its_own_connection_while_the_group_plays_another_one() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .share_ts()
+        .with_qos("solis", 1, 95)
+        .origin_mode("solis", FakeOriginMode::TsStream(member_ts(SOLIS_PID, 40)))
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    let group = env.get_xtream_live_from(env.group_vid, 12345).await;
+    assert_eq!(group.status(), 200);
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 0));
+
+    let other = env.get_xtream_live_from(env.member_vid("korath"), 12346).await;
+    assert_eq!(other.status(), 200);
+    let (body, _) = read_body_until(other, Duration::from_secs(5), |read| has_pid(read, KORATH_PID)).await;
+    assert!(has_pid(&body, KORATH_PID) && !has_pid(&body, SOLIS_PID), "only the requested member is played");
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 1));
+    drop(group);
+}
+
+#[tokio::test]
+async fn a_requested_member_joins_the_group_that_plays_it() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .share_ts()
+        .with_qos("solis", 1, 95)
+        .origin_mode("solis", FakeOriginMode::TsStream(member_ts(SOLIS_PID, 40)))
+        .origin_mode("korath", FakeOriginMode::TsStream(member_ts(KORATH_PID, 40)))
+        .build()
+        .await;
+    let group = env.get_xtream_live_from(env.group_vid, 12345).await;
+    assert_eq!(group.status(), 200);
+
+    let same = env.get_xtream_live_from(env.member_vid("solis"), 12346).await;
+    assert_eq!(same.status(), 200);
+    assert_eq!((env.origin_hits("solis"), env.origin_hits("korath")), (1, 0));
+    drop(group);
 }

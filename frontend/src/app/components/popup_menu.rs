@@ -485,7 +485,11 @@ pub fn PopupMenu(props: &PopupMenuProps) -> Html {
         </div>
     };
 
+    // Only children of the full screen element are drawn, so a menu opened there portals into it.
     if let Some(document) = window().and_then(|win| win.document()) {
+        if let Some(target) = document.fullscreen_element() {
+            return create_portal(popup, target);
+        }
         if let Some(body) = document.body() {
             return create_portal(popup, body.into());
         }
