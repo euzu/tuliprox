@@ -70,6 +70,8 @@ fn whole_packets(bytes: &[u8]) -> impl DoubleEndedIterator<Item = TsPacket<'_>> 
 fn clock_value(packet: TsPacket<'_>, pid: Option<u16>) -> Option<(u16, u64)> {
     (packet.has_pcr() && pid.is_none_or(|pid| pid == packet.pid()))
         .then(|| (packet.pid(), decode_pcr(&packet.0[6..12])))
+        // A damaged packet can hold more than the clock can show.
+        .filter(|(_, value)| *value < PCR_MODULUS)
 }
 
 /// The first clock value after `from`.
@@ -334,6 +336,16 @@ mod tests {
         assert_eq!(planned.parts.len(), 6);
         assert!(planned.parts.iter().all(|part| part.duration == PART_LENGTH));
         assert!(reader.1 <= HEAD_BYTES + LONGEST_CLOCK_SEARCH, "{}", reader.1);
+    }
+
+    #[test]
+    fn a_damaged_clock_value_is_skipped() {
+        let mut file = recording(40, |second| second * SECOND);
+        let first = CLIP_HEADER_LEN;
+        assert!(clock_value(TsPacket(file[first..first + TS_PACKET_SIZE].try_into().unwrap()), None).is_some());
+        file[first + 6..first + 12].fill(0xFF);
+        assert_eq!(clock_value(TsPacket(file[first..first + TS_PACKET_SIZE].try_into().unwrap()), None), None);
+        assert!(plan(&file).parts.iter().all(|part| !part.discontinuity));
     }
 
     #[test]

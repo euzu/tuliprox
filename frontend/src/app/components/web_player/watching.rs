@@ -19,7 +19,11 @@ pub fn WebPlayerWatching(props: &WebPlayerWatchingProps) -> Html {
         let on_back = props.on_back.clone();
         use_key_down(props.on_back.clone(), move |event: &KeyboardEvent| {
             // In full screen Escape only leaves it; an open dialog closes itself.
-            if event.key() == "Escape" && !event.default_prevented() && !media::is_fullscreen() && !media::dialog_open()
+            if event.key() == "Escape"
+                && !event.repeat()
+                && !event.default_prevented()
+                && !media::is_fullscreen()
+                && !media::dialog_open()
             {
                 event.prevent_default();
                 on_back.emit(());
