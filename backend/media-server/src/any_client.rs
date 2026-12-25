@@ -1,9 +1,10 @@
 use crate::{
     emby::EmbyCatalogClient, jellyfin::JellyfinCatalogClient, plex::client::PlexCatalogClient, silo::SiloCatalogClient,
-    MediaServerCatalogClient, MediaServerEpisode, MediaServerError, MediaServerImageRef, MediaServerLibrary,
-    MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason,
-    MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
+    MediaServerCatalogClient, MediaServerCollection, MediaServerEpisode, MediaServerError, MediaServerImageRef,
+    MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest,
+    MediaServerSeason, MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
 };
+use std::sync::Arc;
 
 /// Statically dispatched catalog client for any supported media-server kind.
 ///
@@ -69,6 +70,31 @@ impl MediaServerCatalogClient for AnyMediaServerCatalogClient {
         page: MediaServerPageRequest,
     ) -> Result<MediaServerPage<MediaServerEpisode>, MediaServerError> {
         dispatch!(self, list_episodes(library, page))
+    }
+
+    async fn list_collections(
+        &self,
+        library: &MediaServerLibraryRef,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<MediaServerCollection>, MediaServerError> {
+        dispatch!(self, list_collections(library, page))
+    }
+
+    fn collections_span_libraries(&self) -> bool {
+        match self {
+            Self::Plex(client) => client.collections_span_libraries(),
+            Self::Emby(client) => client.collections_span_libraries(),
+            Self::Jellyfin(client) => client.collections_span_libraries(),
+            Self::Silo(client) => client.collections_span_libraries(),
+        }
+    }
+
+    async fn list_collection_members(
+        &self,
+        collection_id: &str,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<Arc<str>>, MediaServerError> {
+        dispatch!(self, list_collection_members(collection_id, page))
     }
 
     async fn open_stream(

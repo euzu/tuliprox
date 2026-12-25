@@ -14,10 +14,10 @@ use crate::{
     non_blank_arc,
     operation::MediaServerOperation,
     redaction::redacted_secret,
-    MediaServerCatalogClient, MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerHttpClient,
-    MediaServerImageRef, MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie, MediaServerPage,
-    MediaServerPageRequest, MediaServerSeason, MediaServerSeries, MediaServerStatus, MediaServerStreamRef,
-    MediaServerStreamResponse,
+    MediaServerCatalogClient, MediaServerCollection, MediaServerEpisode, MediaServerError, MediaServerErrorKind,
+    MediaServerHttpClient, MediaServerImageRef, MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie,
+    MediaServerPage, MediaServerPageRequest, MediaServerSeason, MediaServerSeries, MediaServerStatus,
+    MediaServerStreamRef, MediaServerStreamResponse,
 };
 use futures::{StreamExt, TryStreamExt};
 use reqwest::{
@@ -413,27 +413,39 @@ impl<F: EmbyFamilyFlavor> EmbyFamilyCatalogClient<F> {
         page: MediaServerPageRequest,
         item_type: &'static str,
     ) -> Result<EmbyItemsPageDto<EmbyItemDto>, MediaServerError> {
-        let user_id = connection.user_id.as_deref();
-        let endpoint = F::items_path(user_id);
         let fields = if self.config.include_media_sources && matches!(item_type, "Movie" | "Episode") {
             ITEM_FIELDS_WITH_MEDIA_SOURCES
         } else {
             ITEM_FIELDS
         };
-        let start = page.start.to_string();
-        let limit = page.limit.to_string();
-        let mut query = vec![
+        let filter = [
             ("IncludeItemTypes", item_type),
             ("ParentId", library.library_id.as_ref()),
             ("Recursive", "true"),
             ("Fields", fields),
+        ];
+        self.fetch_items(connection, &filter, page).await
+    }
+
+    async fn fetch_items(
+        &self,
+        connection: &EmbyConnectionState,
+        filter: &[(&str, &str)],
+        page: MediaServerPageRequest,
+    ) -> Result<EmbyItemsPageDto<EmbyItemDto>, MediaServerError> {
+        let user_id = connection.user_id.as_deref();
+        let endpoint = F::items_path(user_id);
+        let start = page.start.to_string();
+        let limit = page.limit.to_string();
+        let mut query = filter.to_vec();
+        query.extend([
             ("StartIndex", start.as_str()),
             ("Limit", limit.as_str()),
             ("EnableTotalRecordCount", "true"),
             ("SortBy", "SortName"),
             ("SortOrder", "Ascending"),
             ("CollapseBoxSetItems", "false"),
-        ];
+        ]);
         if let (UserScope::Query, Some(user_id)) = (endpoint.user_scope, user_id) {
             query.push(("UserId", user_id));
         }
@@ -457,19 +469,23 @@ impl<F: EmbyFamilyFlavor> EmbyFamilyCatalogClient<F> {
             library_id: &library.library_id,
             include_media_sources: self.config.include_media_sources,
         };
-        let upstream_item_count = upstream.items.len();
-        // A missing TotalRecordCount deserializes as 0; treating that as "unknown"
-        // keeps paging until the server returns an empty page instead of truncating.
-        let total =
-            (upstream.total_record_count > 0 || upstream.items.is_empty()).then_some(upstream.total_record_count);
-        let items = upstream
-            .items
-            .iter()
-            .filter(|item| !(skip_virtual && is_virtual_item(item)))
-            .filter_map(|item| map(&ctx, item))
-            .collect();
-        Ok(MediaServerPage::with_upstream_item_count(page, total, upstream_item_count, items))
+        Ok(item_page(page, &upstream, |item| {
+            (!(skip_virtual && is_virtual_item(item))).then(|| map(&ctx, item)).flatten()
+        }))
     }
+}
+
+/// A page with the items of `upstream` that `map` keeps.
+fn item_page<T>(
+    page: MediaServerPageRequest,
+    upstream: &EmbyItemsPageDto<EmbyItemDto>,
+    map: impl FnMut(&EmbyItemDto) -> Option<T>,
+) -> MediaServerPage<T> {
+    // A missing TotalRecordCount deserializes as 0; treating that as "unknown"
+    // keeps paging until the server returns an empty page instead of truncating.
+    let total = (upstream.total_record_count > 0 || upstream.items.is_empty()).then_some(upstream.total_record_count);
+    let items = upstream.items.iter().filter_map(map).collect();
+    MediaServerPage::with_upstream_item_count(page, total, upstream.items.len(), items)
 }
 
 #[allow(async_fn_in_trait)]
@@ -554,6 +570,36 @@ impl<F: EmbyFamilyFlavor> MediaServerCatalogClient for EmbyFamilyCatalogClient<F
         page: MediaServerPageRequest,
     ) -> Result<MediaServerPage<MediaServerEpisode>, MediaServerError> {
         self.list_items(library, page, "Episode", true, emby_item_to_episode::<F>).await
+    }
+
+    async fn list_collections(
+        &self,
+        _library: &MediaServerLibraryRef,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<MediaServerCollection>, MediaServerError> {
+        let connection = self.connection().await?;
+        let filter = [("IncludeItemTypes", "BoxSet"), ("Recursive", "true")];
+        let upstream = self.fetch_items(&connection, &filter, page).await?;
+        Ok(item_page(page, &upstream, |item| {
+            Some(MediaServerCollection {
+                collection_id: non_blank_arc(Some(&item.id))?,
+                title: non_blank_arc(item.name.as_deref())?,
+            })
+        }))
+    }
+
+    fn collections_span_libraries(&self) -> bool { true }
+
+    async fn list_collection_members(
+        &self,
+        collection_id: &str,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<Arc<str>>, MediaServerError> {
+        let connection = self.connection().await?;
+        // The members are the direct children; a recursive query would list episodes instead.
+        let filter = [("IncludeItemTypes", "Movie,Series"), ("ParentId", collection_id)];
+        let upstream = self.fetch_items(&connection, &filter, page).await?;
+        Ok(item_page(page, &upstream, |item| non_blank_arc(Some(&item.id))))
     }
 
     async fn open_stream(
@@ -900,6 +946,14 @@ mod tests {
                     }
                     None => EMBY_ITEMS_PAGE_JSON.to_string(),
                 },
+                Some("BoxSet") => r#"{"Items":[{"Id":"box 1","Name":" Netflix Movies ","Type":"BoxSet"},
+                    {"Id":"box-2","Type":"BoxSet"}],"TotalRecordCount":2}"#
+                    .to_string(),
+                Some("Movie,Series") if param("ParentId") == Some("box 1") => {
+                    r#"{"Items":[{"Id":"movie-1","Type":"Movie"},{"Id":"series-1","Type":"Series"}],
+                    "TotalRecordCount":2}"#
+                        .to_string()
+                }
                 Some("Series") => EMBY_SERIES_PAGE_JSON.to_string(),
                 Some("Season") => EMBY_SEASONS_PAGE_JSON.to_string(),
                 Some("Episode") => EMBY_EPISODES_PAGE_JSON.to_string(),
@@ -967,6 +1021,7 @@ mod tests {
         refresh_media_server_catalog_complete_before_publish(
             client,
             MediaServerCatalogRefreshPolicy { page_size, request_delay_ms: 0 },
+            &[],
         )
         .await
     }
@@ -1871,5 +1926,46 @@ mod tests {
         // Retry succeeds - state was not cached
         let libraries = client.list_libraries().await.expect("retry should succeed");
         assert_eq!(libraries.len(), 1);
+    }
+
+    async fn reads_box_sets<F: EmbyFamilyFlavor>(items_path: &str) {
+        let state = Arc::new(MockServer::new(F::PROVIDER, "secret"));
+        let (base_url, server) = serve(&state).await;
+        let settings = EmbyClientSettings { user_id: Some("user".to_string()), ..token_settings("secret") };
+        let client = client::<F>(&format!("box-sets-{}", F::PROVIDER), &base_url, &settings);
+        let library = MediaServerLibraryRef {
+            input_name: "box-sets".into(),
+            server_id: SERVER_ID.into(),
+            library_id: MOVIES_LIBRARY_ID.into(),
+        };
+        let page = MediaServerPageRequest::new(0, 50);
+
+        let collections = client.list_collections(&library, page).await.expect("box sets are listed");
+        let members = client.list_collection_members("box 1", page).await.expect("members are listed");
+
+        assert_eq!(
+            collections.items,
+            [MediaServerCollection { collection_id: "box 1".into(), title: "Netflix Movies".into() }]
+        );
+        assert_eq!(collections.upstream_item_count(), 2);
+        assert_eq!(members.items, [Arc::<str>::from("movie-1"), Arc::from("series-1")]);
+        let log = state.log();
+        let requests = item_requests(&log);
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|entry| entry.starts_with(&format!("GET {items_path}?"))), "{requests:?}");
+        assert_eq!(query_value(requests[0], "IncludeItemTypes").as_deref(), Some("BoxSet"));
+        assert_eq!(query_value(requests[0], "Recursive").as_deref(), Some("true"));
+        assert_eq!(query_value(requests[0], "ParentId"), None);
+        assert_eq!(query_value(requests[1], "ParentId").as_deref(), Some("box 1"));
+        assert_eq!(query_value(requests[1], "Recursive"), None);
+        assert_eq!(query_value(requests[1], "Limit").as_deref(), Some("50"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn collections_are_the_box_sets_of_the_server() {
+        reads_box_sets::<Emby>("/Users/user/Items").await;
+        reads_box_sets::<Jellyfin>("/Items").await;
+        reads_box_sets::<Silo>("/Items").await;
     }
 }

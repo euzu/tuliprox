@@ -259,6 +259,7 @@ pub fn v1_api_register(
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_with_permissions(app_state))
             .merge(super::plugins_ui_api::plugins_ui_api_register_with_permissions(app_state))
             .merge(rbac_api_register(Arc::clone(app_state)))
+            .merge(super::web_player_access_api::web_player_access_api_register(app_state))
             .merge(recording_availability_register(axum::routing::Router::new()))
             // `recording.enabled: false` turns the DVR off end to end:
             // the supervisors idle and the routes answer

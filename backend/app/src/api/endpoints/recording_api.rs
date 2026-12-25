@@ -1730,6 +1730,7 @@ mod tests {
             pwd_version: 0,
             subject_id,
             permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         }
     }
 
@@ -3519,6 +3520,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::from(format!("api:{username}"))),
             permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         }
     }
 

@@ -364,26 +364,18 @@ and M3U endpoints:
 #### Xtream account info
 
 `player_api.php` (`action=get_account_info` or no `action`) advertises the path in the
-`X-Tuliprox-Player-Api-Path` response header (exposed through CORS). This header is the primary source.
-The same value also appears as `server_info.player_api_path` in the JSON body; that field is deprecated,
-is kept for a transition period, and will be removed in a later release:
+`X-Tuliprox-Player-Api-Path` response header (exposed through CORS):
 
-```json
-{
-  "server_info": {
-    "url": "proxy.example.com",
-    "port": "80",
-    "https_port": "443",
-    "server_protocol": "https",
-    "player_api_path": "/ui"
-  }
-}
+```text
+X-Tuliprox-Player-Api-Path: /ui
 ```
 
+The JSON body holds only the fields of the Xtream API. Its former field `server_info.player_api_path` is gone.
+
 - `web_ui.path: ui` gives `/ui`; an empty path gives `/`.
-- The field is omitted when the Web UI or web authentication is disabled, or when the Player API is disabled
+- The header is left out when the Web UI or web authentication is disabled, or when the Player API is disabled
   globally or for the user.
-- Base URL: the URL you used for `player_api.php`, without `/player_api.php`, plus `player_api_path` without a trailing
+- Base URL: the URL you used for `player_api.php`, without `/player_api.php`, plus the path without a trailing
   slash. `https://proxy.example.com/player_api.php` gives `https://proxy.example.com/ui/auth/token`; behind a reverse
   proxy prefix, `https://host/tuliprox/player_api.php` gives `https://host/tuliprox/ui/auth/token`. For `/`, append
   nothing.
@@ -404,11 +396,11 @@ M3U playlist downloads (`get.php`, `apiget`, `m3u`) advertise the same path in t
 
 The names differ on purpose (`x-tuliprox-player-api` in the playlist, `X-Tuliprox-Player-Api-Path` as HTTP header);
 read the one your client sees. The path contains only `A-Z a-z 0-9 . _ ~ / -`; a `web_ui.path` with other characters
-is not advertised. The attribute and header use the exact same value and conditions as Xtream `player_api_path` (`/ui` for
+is not advertised. The attribute and header use the exact same value and conditions as the Xtream header (`/ui` for
 `web_ui.path: ui`, `/` without a path; omitted when the Web UI, web auth, or user Player API is disabled).
 
 To derive the Base URL from an M3U playlist URL, strip the `/get.php`, `/apiget`, or `/m3u` path portion (and query string) and
-append `player_api_path` without a trailing slash (for `/`, append nothing). For example,
+append the path without a trailing slash (for `/`, append nothing). For example,
 `https://proxy.example.com/get.php?username=alice&password=secret` with path `/ui` yields
 `https://proxy.example.com/ui/auth/token`; behind a reverse proxy prefix,
 `https://host/tuliprox/get.php?...` yields `https://host/tuliprox/ui/auth/token`.
@@ -521,7 +513,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `event_stream`              | bool                             | The personal event WebSocket `/api/v1/me/events` is allowed                                   |
 | `sync`                      | bool                             | End-to-end encrypted sync storage under `/api/v1/me/sync` is allowed                          |
 | `sync_path`                 | string, omitted when disabled    | Base path for sync (`{web_ui_path}/api/v1/me/sync`), present only when enabled                |
-| `stream_split`              | bool                             | `POST /api/v1/me/streams/{uid}/split` is allowed (mirrors `source_switch`)                    |
+| `stream_split`              | bool                             | `POST /api/v1/me/streams/{uid}/split` is allowed: `source_switch`, signed in as the user      |
 | `effective_permissions`     | string array                     | Permission names implied by `recording` (see the DVR table)                                   |
 | `max_connections`           | integer                          | Connection limit; `0` means unlimited                                                         |
 | `active_connections`        | integer                          | Counted connections right now                                                                 |
@@ -2267,7 +2259,8 @@ The stream is best-effort: it carries no replay buffer for slow clients. Treat `
 
 A shared stream costs one provider connection for several viewers. A user with `source_switch` can split an own shared
 stream off into a dedicated connection, for example when the shared provider connection is flaky or when the user is
-the last paying viewer and wants to keep watching.
+the last paying viewer and wants to keep watching. The answer holds the password of the user, so an administrator who
+opened the web player as this user gets `403` instead.
 
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/me/streams/104/split" \

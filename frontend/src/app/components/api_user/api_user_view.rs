@@ -8,13 +8,13 @@ use crate::{
             TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerRecordings, WebPlayerTitles,
             WebProgressGate,
         },
-        AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, ThemePicker, ToastrView,
-        WebsocketStatus,
+        AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, TextButton, ThemePicker,
+        ToastrView, WebsocketStatus,
     },
     hooks::use_service_context,
     i18n::use_translation,
     provider::DialogProvider,
-    services::RecordingService,
+    services::{is_playing_as_user, stop_playing_as_user, RecordingService},
 };
 use std::rc::Rc;
 use yew::{
@@ -55,6 +55,7 @@ pub fn ApiUserView() -> Html {
     let tab_chosen = use_mut_ref(|| false);
     let home_open_movie = use_state(|| None::<u32>);
     let home_open_series = use_state(|| None::<u32>);
+    let playing_as_user = is_playing_as_user();
     let progress_gate = use_memo((), |()| WebProgressGate::default());
 
     {
@@ -203,10 +204,18 @@ pub fn ApiUserView() -> Html {
                         }
                         </div>
                         <div class={"tp__app-header-toolbar"}>
+                            if playing_as_user {
+                                <span class="tp__web-player-as">{ services.auth.get_username() }</span>
+                                <TextButton name="leave_web_player" icon="Back"
+                                    title={translate.t("LABEL.ADMINISTRATION")}
+                                    onclick={Callback::from(|_: String| stop_playing_as_user())} />
+                            }
                             <WebsocketStatus/>
                             <LanguagePicker />
                             <ThemePicker theme={*theme} on_select={handle_theme_select} />
-                            <IconButton name="Logout" icon="Logout" onclick={handle_logout} />
+                            if !playing_as_user {
+                                <IconButton name="Logout" icon="Logout" onclick={handle_logout} />
+                            }
                         </div>
                     </div>
                     <div class="tp__app-main__body">

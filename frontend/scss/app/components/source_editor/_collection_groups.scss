@@ -1,0 +1,36 @@
+@use '../../../size' as size;
+
+.tp__collection-groups {
+  display: flex;
+  flex-flow: column;
+  align-items: flex-start;
+  gap: var(--gap-small);
+
+  &__row {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: flex-start;
+    gap: var(--gap-small);
+    width: 100%;
+
+    .tp__input {
+      flex: 1 1 12rem;
+      min-width: 0;
+    }
+  }
+
+  &__actions {
+    display: flex;
+    flex-flow: row nowrap;
+    // Level with the fields, below their labels, also when a message stands under a field.
+    margin-top: calc(var(--font-size-norm) * 2);
+
+    @media (max-width: size.$mobile-breakpoint) {
+      margin-top: 0;
+    }
+  }
+
+  &__empty {
+    color: var(--theme-text-muted);
+  }
+}

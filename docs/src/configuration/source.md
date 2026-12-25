@@ -1705,6 +1705,7 @@ Unknown keys inside `media_server` are rejected while loading the configuration.
 | `catalog.page_size`             | Int    | No             | `100`   | Items requested per page. Must be greater than `0`.                                                                                                                   |
 | `catalog.request_delay_ms`      | Int    | No             | `250`   | Pause in milliseconds between two catalog page requests, to keep the load on the server low.                                                                          |
 | `catalog.include_media_sources` | Bool   | No             | `true`  | Emby/Jellyfin/Silo: request `MediaSources` to pick the file to play and to fill container, codec, bitrate and duration. See [Playback](#media-server-playback).       |
+| `collection_groups`             | List   | No             |         | Rules that move the titles of collections into their own groups. See [Collection groups](#collection-groups).                                                         |
 
 #### Credentials per server type
 
@@ -1793,8 +1794,42 @@ libraries:
 
 Only libraries of the types **movies** (`movies` on Emby/Jellyfin, `movie` on Plex) and **TV shows** (`tvshows`,
 `show`) are imported. A selected library of any other type, such as `mixed`, `boxsets`, `music` or `homevideos`, is
-skipped and nothing is imported from it. Emby/Jellyfin collections (BoxSets) are not imported as collections; their
-members appear through their own library.
+skipped and nothing is imported from it. Collections are not
+libraries; their members appear through their own library and can be sorted with
+[collection groups](#collection-groups).
+
+#### Collection groups
+
+Without `collection_groups` every title is in the group of its library. A rule moves the movies and series of matching
+collections into a group of their own. It works the same for the collections of Plex, also smart ones, and for the box
+sets of Emby, Jellyfin and Silo.
+
+```yaml
+media_server:
+  token: ${env:MEDIA_SERVER_TOKEN}
+  libraries:
+    - Movies
+    - Shows
+  collection_groups:
+    - pattern: '^(Netflix|Disney\+) (Movies|Shows)$'
+      group: '$1'
+    - pattern: '^Oscars'
+```
+
+| Field     | Type   | Required | Description                                                                                          |
+|:----------|:-------|:---------|:-----------------------------------------------------------------------------------------------------|
+| `pattern` | String | Yes      | Regular expression matched against the title of the collection.                                      |
+| `group`   | String | No       | Name of the group. `$1` or `${name}` insert captures of `pattern`. Without it: the collection title. |
+
+* The first rule that matches the title of a collection decides. When its captures leave the group empty, the
+  collection moves nothing. An empty `group` counts as not set.
+* A `group` that names a capture the pattern does not have is refused. Write `${1}_new` when text follows directly,
+  because `$1_new` stands for a capture called `1_new`.
+* A title in several collections goes to one group: the rule that comes first wins, then the order of the server.
+* Episodes follow their series. A collection that holds only single episodes or seasons moves nothing.
+* Titles of libraries that are not selected are not imported, also when a collection contains them.
+* The collections are read with every update of the input, with `catalog.page_size` and `catalog.request_delay_ms`. When
+  the server fails to answer, the update fails and the last playlist stays. Without rules nothing is requested.
 
 #### What is imported
 
@@ -1811,7 +1846,7 @@ For Emby and Jellyfin the import reads, per selected library:
 * Every library becomes its own playlist group named after the library (for example `Movies 1`, `Movies 2`), so it
   appears as a separate category in Xtream, M3U and all other outputs. Libraries with the same name on one input are
   merged into one group. Items of libraries not present in the catalog fall back to `Media Server Movies` /
-  `Media Server Series`.
+  `Media Server Series`. [Collection groups](#collection-groups) change the group of single titles.
 
 Items are skipped or marked as follows:
 

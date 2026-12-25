@@ -29,7 +29,7 @@ use shared::{
         StreamInfoConfigDto, StreamInfoFieldsSet, UserCommand, VirtualId,
     },
 };
-use std::{collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
+use std::{cell::Cell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
 use yew::{platform::spawn_local, prelude::*};
 
 /// What the viewers of one shared stream have in common.
@@ -162,8 +162,11 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
     let popup_is_open = use_state(|| false);
+    let switch_anchor_ref = use_state(|| None::<web_sys::Element>);
+    let switch_popup_is_open = use_state(|| false);
     let selected_dto = use_state(|| None::<Rc<StreamInfo>>);
     let failover_members = use_state(|| None::<shared::model::StreamFailoverMembersDto>);
+    let failover_members_loaded = use_state(|| false);
     let adaptive_last_seen = use_state(HashMap::<u32, u64>::new);
     let cleanup_now_secs = use_state(shared::utils::current_time_secs);
     let adaptive_session_ttl_secs = get_adaptive_session_ttl_secs(&config_ctx);
@@ -238,6 +241,10 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
     {
         let popup_is_open = popup_is_open.clone();
         let popup_anchor_ref = popup_anchor_ref.clone();
+        let switch_popup_is_open = switch_popup_is_open.clone();
+        let switch_anchor_ref = switch_anchor_ref.clone();
+        let failover_members = failover_members.clone();
+        let failover_members_loaded = failover_members_loaded.clone();
         let selected_dto = selected_dto.clone();
         let visible_streams_dep = (*visible_streams).clone();
         use_effect_with(
@@ -251,6 +258,10 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                 if !is_selected_visible {
                     popup_is_open.set(false);
                     popup_anchor_ref.set(None);
+                    switch_popup_is_open.set(false);
+                    switch_anchor_ref.set(None);
+                    failover_members.set(None);
+                    failover_members_loaded.set(false);
                     selected_dto.set(None);
                 }
 
@@ -262,44 +273,61 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
     {
         let selected_dto = selected_dto.clone();
         let failover_members = failover_members.clone();
+        let failover_members_loaded = failover_members_loaded.clone();
         let streams_service = service_ctx.streams.clone();
         use_effect_with(
-            failover_members_effect_deps(selected_dto.as_ref(), *popup_is_open),
+            failover_members_effect_deps(selected_dto.as_ref(), *switch_popup_is_open),
             move |(stream_id_opt, is_open)| {
+                // Set when another stream is chosen or the menu closes: the answer would list the wrong members.
+                let outdated = Rc::new(Cell::new(false));
                 if *is_open {
                     if can_switch {
                         if let Some(stream_id) = *stream_id_opt {
                             if selected_dto.as_ref().is_some_and(|dto| is_eligible_for_failover_switch(dto)) {
                                 let failover_members = failover_members.clone();
-                                let selected_dto = selected_dto.clone();
+                                let failover_members_loaded = failover_members_loaded.clone();
+                                let outdated = Rc::clone(&outdated);
                                 let streams_service = streams_service.clone();
                                 spawn_local(async move {
                                     let members = streams_service.get_failover_members(stream_id).await.ok().flatten();
-                                    if selected_dto.as_ref().map(|d| d.uid) == Some(stream_id) {
+                                    if !outdated.get() {
                                         failover_members.set(members);
+                                        failover_members_loaded.set(true);
                                     }
                                 });
                             } else {
                                 failover_members.set(None);
+                                failover_members_loaded.set(true);
                             }
                         } else {
                             failover_members.set(None);
+                            failover_members_loaded.set(true);
                         }
                     } else {
                         failover_members.set(None);
+                        failover_members_loaded.set(true);
                     }
                 }
-                || ()
+                move || outdated.set(true)
             },
         );
     }
 
     let handle_popup_close = {
         let set_is_open = popup_is_open.clone();
+        Callback::from(move |()| {
+            set_is_open.set(false);
+        })
+    };
+
+    let handle_switch_popup_close = {
+        let set_is_open = switch_popup_is_open.clone();
         let set_failover_members = failover_members.clone();
+        let set_loaded = failover_members_loaded.clone();
         Callback::from(move |()| {
             set_is_open.set(false);
             set_failover_members.set(None);
+            set_loaded.set(false);
         })
     };
 
@@ -307,8 +335,11 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         let set_selected_dto = selected_dto.clone();
         let set_anchor_ref = popup_anchor_ref.clone();
         let set_is_open = popup_is_open.clone();
+        let close_switch = handle_switch_popup_close.clone();
         use_callback((), move |(dto, event): (Rc<StreamInfo>, MouseEvent), ()| {
             if let Some(streams) = event.target_dyn_into::<web_sys::Element>() {
+                // Both menus act on the selected stream; the keyboard opens one without closing the other.
+                close_switch.emit(());
                 set_selected_dto.set(Some(dto));
                 set_anchor_ref.set(Some(streams));
                 set_is_open.set(true);
@@ -316,9 +347,36 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         })
     };
 
+    let handle_switch_click = {
+        let set_selected_dto = selected_dto.clone();
+        let set_anchor_ref = switch_anchor_ref.clone();
+        let set_is_open = switch_popup_is_open.clone();
+        let set_failover_members = failover_members.clone();
+        let set_loaded = failover_members_loaded.clone();
+        let close_actions = handle_popup_close.clone();
+        let close_switch = handle_switch_popup_close.clone();
+        let open_uid = selected_dto.as_ref().filter(|_| *switch_popup_is_open).map(|stream| stream.uid);
+        Callback::from(move |(dto, node_ref): (Rc<StreamInfo>, NodeRef)| {
+            if open_uid == Some(dto.uid) {
+                close_switch.emit(());
+                return;
+            }
+            if let Some(element) = node_ref.cast::<web_sys::Element>() {
+                close_actions.emit(());
+                set_selected_dto.set(Some(dto));
+                set_failover_members.set(None);
+                set_loaded.set(false);
+                set_anchor_ref.set(Some(element));
+                set_is_open.set(true);
+            }
+        })
+    };
+
     let handle_menu_click = {
         let popup_is_open_state = popup_is_open.clone();
+        let switch_popup_is_open_state = switch_popup_is_open.clone();
         let failover_members_state = failover_members.clone();
+        let failover_members_loaded_state = failover_members_loaded.clone();
         let translate = translate.clone();
         let services = service_ctx.clone();
         let selected_dto = selected_dto.clone();
@@ -347,8 +405,9 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                         }
                     }
                 }
-                popup_is_open_state.set(false);
+                switch_popup_is_open_state.set(false);
                 failover_members_state.set(None);
+                failover_members_loaded_state.set(false);
                 return;
             }
             if let Ok(action) = StreamDisplayAction::from_str(&name) {
@@ -456,6 +515,8 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                             .into_iter()
                                             .map(|stream| StreamViewer { user_comment: comment(&stream), stream })
                                             .collect();
+                                        let show_switch_source =
+                                            can_switch && is_eligible_for_failover_switch(&stream);
                                         Some(html! {
                                             <StreamDisplayItem
                                                 key={key}
@@ -464,6 +525,8 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                                 stream_info={props.stream_info_config.clone()}
                                                 on_popup_click={handle_popup_onclick.clone()}
                                                 viewers={viewers}
+                                                show_switch_source={show_switch_source}
+                                                on_switch_click={handle_switch_click.clone()}
                                             />
                                         })
                                     })}
@@ -473,42 +536,37 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                     <MenuItem icon="Clipboard" name={StreamDisplayAction::CopyLinkTuliproxVirtualId.to_string()} label={translate.t("LABEL.COPY_LINK_TULIPROX_VIRTUAL_ID")} onclick={&handle_menu_click}></MenuItem>
                                     <MenuItem icon="Clipboard" name={StreamDisplayAction::CopyLinkTuliproxWebPlayerUrl.to_string()} label={translate.t("LABEL.COPY_LINK_TULIPROX_WEBPLAYER_URL")} onclick={&handle_menu_click}></MenuItem>
                                     <MenuItem icon="Clipboard" name={StreamDisplayAction::CopyLinkProviderUrl.to_string()} label={translate.t("LABEL.COPY_LINK_PROVIDER_URL")} onclick={&handle_menu_click}></MenuItem>
+                                </PopupMenu>
+                                <PopupMenu is_open={*switch_popup_is_open} anchor_ref={(*switch_anchor_ref).clone()} on_close={handle_switch_popup_close}>
+                                    <div class="tp__stream-display__menu-header">
+                                        {translate.t("LABEL.SWITCH_SOURCE")}
+                                    </div>
                                     {
-                                        if can_switch {
-                                            if let Some(members_dto) = failover_members.as_ref() {
-                                                if members_dto.members.len() > 1 {
-                                                    html! {
-                                                        <>
-                                                            <div class="tp__stream-display__menu-divider" />
-                                                            <div class="tp__stream-display__menu-header">
-                                                                {translate.t("LABEL.SWITCH_SOURCE")}
-                                                            </div>
-                                                            { for members_dto.members.iter().filter_map(|member| {
-                                                                let vid = member.member_vid?.get();
-                                                                let is_active = members_dto.current_member_vid == Some(vid);
-                                                                let icon = if is_active { "CheckMark" } else { "ArrowRight" };
-                                                                let label = format!("{} ({})", member.title, member.input_name);
-                                                                let action_name = format!("switch_member:{vid}");
-                                                                let class = if is_active { "active" } else { "" };
-                                                                Some(html! {
-                                                                    <MenuItem
-                                                                        key={vid}
-                                                                        icon={icon}
-                                                                        name={action_name}
-                                                                        label={label}
-                                                                        class={class}
-                                                                        onclick={&handle_menu_click}
-                                                                    />
-                                                                })
-                                                            })}
-                                                        </>
-                                                    }
-                                                } else {
-                                                    html! {}
-                                                }
+                                        if let Some(members_dto) = failover_members.as_ref() {
+                                            if members_dto.members.is_empty() {
+                                                html! { <div class="tp__stream-display__menu-note">{translate.t("MESSAGES.SWITCH_FAILOVER_MEMBER_FAILED")}</div> }
                                             } else {
-                                                html! {}
+                                                html! { <>{ for members_dto.members.iter().filter_map(|member| {
+                                                    let vid = member.member_vid?.get();
+                                                    let is_active = members_dto.current_member_vid == Some(vid);
+                                                    let icon = if is_active { "CheckMark" } else { "ArrowRight" };
+                                                    let label = format!("{} ({})", member.title, member.input_name);
+                                                    let action_name = format!("switch_member:{vid}");
+                                                    let class = if is_active { "active" } else { "" };
+                                                    Some(html! {
+                                                        <MenuItem
+                                                            key={vid}
+                                                            icon={icon}
+                                                            name={action_name}
+                                                            label={label}
+                                                            class={class}
+                                                            onclick={&handle_menu_click}
+                                                        />
+                                                    })
+                                                })}</>}
                                             }
+                                        } else if *failover_members_loaded {
+                                            html! { <div class="tp__stream-display__menu-note">{translate.t("MESSAGES.SWITCH_FAILOVER_MEMBER_FAILED")}</div> }
                                         } else {
                                             html! {}
                                         }

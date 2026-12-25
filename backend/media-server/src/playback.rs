@@ -287,6 +287,22 @@ mod tests {
             std::future::ready(Err(MediaServerError::new(MediaServerErrorKind::MediaServerLibraryUnavailable)))
         }
 
+        fn list_collections(
+            &self,
+            _library: &MediaServerLibraryRef,
+            _page: MediaServerPageRequest,
+        ) -> impl std::future::Future<Output = Result<MediaServerPage<crate::MediaServerCollection>, MediaServerError>>
+        {
+            std::future::ready(Err(MediaServerError::new(MediaServerErrorKind::MediaServerLibraryUnavailable)))
+        }
+        fn collections_span_libraries(&self) -> bool { false }
+        fn list_collection_members(
+            &self,
+            _collection_id: &str,
+            _page: MediaServerPageRequest,
+        ) -> impl std::future::Future<Output = Result<MediaServerPage<std::sync::Arc<str>>, MediaServerError>> {
+            std::future::ready(Err(MediaServerError::new(MediaServerErrorKind::MediaServerLibraryUnavailable)))
+        }
         fn open_stream(
             &self,
             _stream_ref: &MediaServerStreamRef,

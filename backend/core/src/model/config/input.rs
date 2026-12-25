@@ -11,13 +11,13 @@ use shared::{
     model::{
         AccountDisableReason, ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto,
         ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, FlussonicHlsCatchup, InputFetchMethod,
-        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
-        MediaServerLibrarySelector, NamedEpgSourceDto, PluginHook, PluginHost, ProviderAccountIdentity,
-        ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder, RadioStationDto,
-        RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, TvChannelDto,
-        TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto, TvScheduleModeDto,
-        TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
+        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerCollectionGroupDto,
+        MediaServerInputConfigDto, MediaServerLibrarySelector, NamedEpgSourceDto, PluginHook, PluginHost,
+        ProviderAccountIdentity, ProviderPoolStrategy, RadioFormat, RadioIdle, RadioInputConfigDto, RadioOrder,
+        RadioStationDto, RedirectSigningDto, RedirectSigningScheme, RedirectSigningSubject, StagedInputType,
+        StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        TvChannelDto, TvFillerDto, TvHwaccel, TvIdle, TvOrder, TvProfileDto, TvResolution, TvScheduleItemDto,
+        TvScheduleModeDto, TvScheduleModeSimple, TvScheduleStartDto, TvScheduleStartSimple, TvSlate,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -239,6 +239,7 @@ static DEFAULT_CONFIG_INPUT_OPTIONS: LazyLock<ConfigInputOptions> =
 pub struct MediaServerInputConfig {
     pub libraries: Vec<MediaServerLibrarySelector>,
     pub catalog: MediaServerCatalogConfigDto,
+    pub collection_groups: Vec<MediaServerCollectionGroupDto>,
     pub token: Option<String>,
     pub api_key: Option<String>,
     pub user_id: Option<String>,
@@ -476,6 +477,7 @@ impl From<&MediaServerInputConfigDto> for MediaServerInputConfig {
         Self {
             libraries: normalized.libraries,
             catalog: normalized.catalog,
+            collection_groups: normalized.collection_groups,
             token: normalized.token,
             api_key: normalized.api_key,
             user_id: normalized.user_id,

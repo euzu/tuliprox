@@ -129,6 +129,7 @@ fn group_member(input: &str, stream_id: &str, title: &str, provider_id: u32, vid
         additional_properties: None,
         input_url: Arc::from(""),
         upstream_user_agent: None,
+        group: None,
     }
 }
 
@@ -313,6 +314,7 @@ async fn list_returns_groups_diagnostics_and_etags() {
         ]
     );
     assert!(zdf.members[0].has_archive);
+    assert_eq!(zdf.members[0].group.as_deref(), Some("News"));
     assert_eq!(zdf.members[0].provider_id, 101);
     assert_eq!(zdf.members[0].input_name, "p1");
 

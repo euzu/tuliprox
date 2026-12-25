@@ -118,7 +118,7 @@ async fn get_me_capabilities(
         event_stream: features.event_stream,
         sync,
         sync_path,
-        stream_split: features.source_switch,
+        stream_split: may_split(&api_user),
         effective_permissions: effective_permission_names,
         max_connections: api_user.user.max_connections,
         active_connections,
@@ -481,6 +481,12 @@ pub async fn post_me_stream_failover_switch(
     }
 }
 
+/// Whether the caller may split a stream. The answer holds the password of the user, which an administrator who opened
+/// the web player as this user must not learn.
+fn may_split(api_user: &ApiUserContext) -> bool {
+    api_user.user.player_features.source_switch && api_user.claims.opened_by.is_none()
+}
+
 /// Splits an active shared stream session off into a dedicated stream connection.
 ///
 /// Returns the reconnect URL with `dedicated=1` for the client to reopen the channel.
@@ -492,7 +498,7 @@ pub async fn post_me_stream_split(
     api_user: ApiUserContext,
     Path(uid): Path<u32>,
 ) -> Response {
-    if !api_user.user.player_features.source_switch {
+    if !may_split(&api_user) {
         return (StatusCode::FORBIDDEN, "feature_disabled").into_response();
     }
 
@@ -1157,6 +1163,7 @@ mod tests {
                 additional_properties: None,
                 input_url: Arc::from(""),
                 upstream_user_agent: None,
+                group: None,
             })
             .collect();
 
@@ -1250,6 +1257,7 @@ mod tests {
                     additional_properties: None,
                     input_url: Arc::from(""),
                     upstream_user_agent: None,
+                    group: None,
                 }],
                 orphaned: Vec::new(),
             };
@@ -3357,6 +3365,7 @@ mod tests {
                 additional_properties: None,
                 input_url: Arc::from(""),
                 upstream_user_agent: None,
+                group: None,
             },
             GroupMember {
                 member_vid: VirtualId::new(member_vid_1),
@@ -3372,6 +3381,7 @@ mod tests {
                 additional_properties: None,
                 input_url: Arc::from(""),
                 upstream_user_agent: None,
+                group: None,
             },
         ];
 

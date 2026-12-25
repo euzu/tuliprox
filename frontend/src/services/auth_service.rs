@@ -34,6 +34,8 @@ fn resolve_auth_path(config: &WebConfig) -> String {
     concat_path_leading_slash(&base_href, "auth")
 }
 
+const NO_AUTH_IDENTITY: &str = "local:no_auth";
+
 #[derive(Default)]
 struct SessionState {
     generation: u64,
@@ -83,6 +85,12 @@ impl AuthService {
 
     pub fn get_username(&self) -> String { self.username.borrow().to_string() }
     pub fn is_admin(&self) -> bool { self.roles.borrow().iter().any(|r| r == ROLE_ADMIN) }
+
+    /// An administrator with a sign-in of their own. Without web authentication everybody is one, but there are no
+    /// tokens to open the web player of a user with.
+    pub fn is_signed_in_admin(&self) -> bool {
+        self.is_admin() && self.session.lock_ref().identity.as_deref() != Some(NO_AUTH_IDENTITY)
+    }
 
     pub fn is_api_user(&self) -> bool { self.roles.borrow().iter().any(|r| r == ROLE_API_USER) }
 
@@ -203,7 +211,7 @@ impl AuthService {
         if token == TOKEN_NO_AUTH {
             roles.push(ROLE_ADMIN.to_string());
             *permissions = PERM_ALL;
-            session.record_identity("local:no_auth".into());
+            session.record_identity(NO_AUTH_IDENTITY.into());
             return;
         }
 
@@ -323,6 +331,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::web("Alice")),
             permission_schema_version: 1,
+            opened_by: None,
         };
         let token = format!(
             "header.{}.signature",
@@ -334,6 +343,7 @@ mod tests {
         assert_eq!(service.session_generation(), initial);
         service.handle_token(TOKEN_NO_AUTH);
         assert_eq!(service.session_generation(), initial + 1);
+        assert!(service.is_admin() && !service.is_signed_in_admin());
         service.handle_token(TOKEN_NO_AUTH);
         assert_eq!(service.session_generation(), initial + 1);
         service.reset_auth_state();

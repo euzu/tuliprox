@@ -63,6 +63,10 @@ pub struct GroupMember {
     /// Appended last so records written before this field keep their positional encoding.
     #[serde(default, with = "arc_str_option_serde")]
     pub upstream_user_agent: Option<Arc<str>>,
+    /// Playlist group of the channel when the member was built; empty groups stay `None`.
+    /// Appended last so records written before this field keep their positional encoding.
+    #[serde(default, with = "arc_str_option_serde")]
+    pub group: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -778,6 +782,7 @@ mod member_lookup_tests {
             additional_properties: None,
             input_url: Arc::from(""),
             upstream_user_agent: None,
+            group: None,
         }
     }
 

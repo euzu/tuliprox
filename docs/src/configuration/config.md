@@ -216,17 +216,17 @@ web_ui:
 
 ### 2.1 Web UI Parameters
 
-| Parameter                     | Type   | Default     | Technical Impact & Background                                                                                                                                                                                                                                             |
-|:------------------------------|:-------|:------------|:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `enabled`                     | Bool   | `true`      | Completely toggles the Web Dashboard and its REST API endpoints on or off.                                                                                                                                                                                                |
-| `user_ui_enabled`             | Bool   | `true`      | Allows standard proxy users (not just admins) to log into the Web UI to manage their own favorites/bouquets.                                                                                                                                                              |
-| `player_api_enabled`          | Bool   | `unset`     | Enables or disables the Player API (`/api/v1/me/*`) independently from the Web UI. When unset, follows `user_ui_enabled`.                                                                                                                                                 |
-| `path`                        | String | `""`        | Base path for the UI (e.g., `admin`). Critical for reverse proxy subfolder setups so assets load from `example.com/admin/assets/`.                                                                                                                                        |
-| `player_server`               | String | `default`   | Determines which virtual server block from `api-proxy.yml` is used to construct the streaming URLs when playing a channel directly within the Web UI player.                                                                                                              |
-| `kick_secs`                   | Int    | `90`        | **Background:** When you kick a user via the Dashboard, they are not only disconnected but hard-blocked at the IP/User level for X seconds. This prevents their IPTV player's auto-reconnect logic from instantly stealing the provider slot back.                        |
-| `combine_views_stats_streams` | Bool   | `false`     | Combines the "Server Stats" and "Active Streams" views into a single unified window in the UI.                                                                                                                                                                            |
-| `landing_page`                | String | `dashboard` | Set the initial landing page for the webui. Possible values are `dashboard`, `stats`, `streams`, `stream_history`, `downloads`, `users`, `config`, `source_editor`, `playlist_update`, `playlist_stats`, `playlist_settings`, `playlist_explorer`, `playlist_epg`, `rbac` |
-| `stream_info`                 | Object | `null`      | Optional visibility controls for fields shown in the active stream display. If omitted, or if all nested `hide_*` flags are `false`, the default dashboard view is unchanged.                                                                                             |
+| Parameter                     | Type   | Default     | Technical Impact & Background                                                                                                                                                                                                                                                           |
+|:------------------------------|:-------|:------------|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `enabled`                     | Bool   | `true`      | Completely toggles the Web Dashboard and its REST API endpoints on or off.                                                                                                                                                                                                              |
+| `user_ui_enabled`             | Bool   | `true`      | Allows standard proxy users (not just admins) to log into the Web UI to manage their own favorites/bouquets.                                                                                                                                                                            |
+| `player_api_enabled`          | Bool   | `unset`     | Enables or disables the Player API (`/api/v1/me/*`) independently from the Web UI. When unset, follows `user_ui_enabled`.                                                                                                                                                               |
+| `path`                        | String | `""`        | Base path for the UI (e.g., `admin`). Critical for reverse proxy subfolder setups so assets load from `example.com/admin/assets/`.                                                                                                                                                      |
+| `player_server`               | String | `default`   | Determines which virtual server block from `api-proxy.yml` is used to construct the streaming URLs when playing a channel directly within the Web UI player.                                                                                                                            |
+| `kick_secs`                   | Int    | `90`        | **Background:** When you kick a user via the Dashboard, they are not only disconnected but hard-blocked at the IP/User level for X seconds. This prevents their IPTV player's auto-reconnect logic from instantly stealing the provider slot back.                                      |
+| `combine_views_stats_streams` | Bool   | `false`     | Combines the "Server Stats" and "Active Streams" views into a single unified window in the UI.                                                                                                                                                                                          |
+| `landing_page`                | String | `dashboard` | Set the initial landing page for the webui. Possible values are `dashboard`, `stats`, `streams`, `stream_history`, `downloads`, `users`, `config`, `source_editor`, `playlist_update`, `playlist_stats`, `playlist_settings`, `playlist_explorer`, `playlist_epg`, `rbac`, `web_player` |
+| `stream_info`                 | Object | `null`      | Optional visibility controls for fields shown in the active stream display. If omitted, or if all nested `hide_*` flags are `false`, the default dashboard view is unchanged.                                                                                                           |
 
 ### 2.2 Stream Display Visibility (`stream_info`)
 
@@ -1803,6 +1803,12 @@ subsonic:
 
 Configures concurrency limits for the web player page. When the section is omitted, the defaults apply. Users also need
 `player_features.web_player: true` (see [api-proxy](./api-proxy.md)).
+
+Proxy users sign in to the Web UI with their own name and password and land in the player. Administrators open it from
+the menu entry **Web player** and choose the proxy user to watch as. The player then shows what this user may see, its
+streams count for this user, and favourites and positions are stored for this user. **Administration** in the head of the
+player leads back. The choice is only there for the `admin` group and needs `web_ui.auth`. The allowed networks and
+countries of the user apply to the administrator as well.
 
 The player has these pages:
 

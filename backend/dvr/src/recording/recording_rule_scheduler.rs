@@ -417,6 +417,7 @@ fn scheduler_claims(owner_id: shared::model::UserId, visibility: RuleVisibility)
         pwd_version: 0,
         subject_id: Some(owner_id),
         permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 

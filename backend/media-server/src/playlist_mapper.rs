@@ -21,7 +21,8 @@ type LibraryNames<'a> = HashMap<(&'a str, &'a str), &'a Arc<str>>;
 
 /// Maps every library to its own playlist group named after the library, so each media server
 /// library shows up as a separate category/group in every output. Items of libraries missing in
-/// the snapshot fall back to a generic per-cluster group.
+/// the snapshot fall back to a generic per-cluster group. A title in `item_groups` goes to that
+/// group instead, and episodes follow their series.
 pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSnapshot) -> Vec<PlaylistGroup> {
     let library_names: LibraryNames<'_> = snapshot
         .libraries
@@ -31,7 +32,9 @@ pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSn
     let mut groups: Vec<PlaylistGroup> = Vec::new();
 
     for movie in &snapshot.movies {
-        let group = library_group_title(&library_names, &movie.server_id, &movie.library_id, FALLBACK_MOVIES_GROUP);
+        let group = snapshot.item_groups.get(&movie.item_id).cloned().unwrap_or_else(|| {
+            library_group_title(&library_names, &movie.server_id, &movie.library_id, FALLBACK_MOVIES_GROUP)
+        });
         push_group_item(&mut groups, group, XtreamCluster::Video, media_server_movie_to_playlist_item(movie));
     }
 
@@ -40,7 +43,9 @@ pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSn
         let season_key =
             media_server_series_season_key(&series.input_name, &series.server_id, &series.library_id, &series.item_id);
         let seasons = seasons_by_series.get(&season_key).map(Vec::as_slice).unwrap_or_default();
-        let group = library_group_title(&library_names, &series.server_id, &series.library_id, FALLBACK_SERIES_GROUP);
+        let group = snapshot.item_groups.get(&series.item_id).cloned().unwrap_or_else(|| {
+            library_group_title(&library_names, &series.server_id, &series.library_id, FALLBACK_SERIES_GROUP)
+        });
         push_group_item(
             &mut groups,
             group,
@@ -51,7 +56,10 @@ pub fn media_server_catalog_snapshot_to_playlist(snapshot: &MediaServerCatalogSn
 
     let parent_codes = series_parent_code_map(&snapshot.series);
     for episode in &snapshot.episodes {
-        let group = library_group_title(&library_names, &episode.server_id, &episode.library_id, FALLBACK_SERIES_GROUP);
+        let series_group = episode.series_id.as_ref().and_then(|series_id| snapshot.item_groups.get(series_id));
+        let group = series_group.cloned().unwrap_or_else(|| {
+            library_group_title(&library_names, &episode.server_id, &episode.library_id, FALLBACK_SERIES_GROUP)
+        });
         let item = media_server_episode_to_playlist_item(episode, episode_parent_code(episode, &parent_codes));
         push_group_item(&mut groups, group, XtreamCluster::Series, item);
     }
@@ -1360,5 +1368,31 @@ mod tests {
         assert_eq!(video.year, Some(2019));
         assert_eq!(video.effective_year(), Some(2019));
         assert_eq!(video.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("2020-01-10"));
+    }
+
+    #[test]
+    fn titles_of_a_collection_get_its_group_and_episodes_follow_their_series() {
+        let (mut other, grouped) = (movie(), movie());
+        other.item_id = "other".into();
+        let item_groups = [(grouped.item_id.clone(), "Netflix".into()), (series().item_id, "Netflix".into())];
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            movies: vec![other, grouped],
+            series: vec![series()],
+            episodes: vec![episode()],
+            item_groups: item_groups.into(),
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        let found: Vec<_> =
+            groups.iter().map(|group| (group.title.as_ref(), group.xtream_cluster, group.channels.len())).collect();
+        assert_eq!(
+            found,
+            [
+                (FALLBACK_MOVIES_GROUP, XtreamCluster::Video, 1),
+                ("Netflix", XtreamCluster::Video, 1),
+                ("Netflix", XtreamCluster::Series, 2),
+            ]
+        );
+        assert!(groups.iter().all(|group| group.channels.iter().all(|item| item.header.group == group.title)));
     }
 }

@@ -7,8 +7,14 @@
   channels and an optional programme guide, and movies and series as posters with details. `web_player.max_streams`
   limits how many streams run at the same time. Channels without HLS are cut into HLS by the server, and sound the
   browser cannot play is converted with ffmpeg.
+- **Groups from the collections of a media server.** `media_server.collection_groups` moves the titles of matching
+  collections of Plex, Emby, Jellyfin and Silo into groups of their own, for example all titles of "Netflix Movies" into
+  the group "Netflix". The rules can be edited in the source editor.
 - **Go on where you stopped.** The web player saves the position of movies and episodes for users with `watch_progress`
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
+- Administrators open the web player from the menu and choose the user to watch as.
+- **Breaking for Player API clients:** the Xtream account info no longer has the deprecated field
+  `server_info.player_api_path`. Read the response header `X-Tuliprox-Player-Api-Path`, which carries the same value.
 - **Watch progress in IPTV apps.** Start a movie, episode or recording in the web player and go on in an app on the TV, or
   the other way round. Apps that support it get the "continue watching" list without the web player right, are told at
   once when a position changes on another device, and can send a position later without overwriting a newer one. After an
@@ -29,8 +35,18 @@
 - The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.
+- The player features of a user and of a plan stand in one order: API and web player with watch progress, streams,
+  recordings, music.
 - **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each
   other with their address, country, duration, data rate and player in fixed columns. On phones they become blocks.
+- The streams view now shows the column headings of the clients for every stream, also with one client, and its counts
+  say clients instead of viewers. Switching the source of a failover stream is a button at the active source of the
+  card; the sources are loaded when the button is clicked.
+- A new order or policy of a failover group with rules is used right after saving, like that of a group of fixed channels.
+  Removing a corrected order works at once too. No playlist update is needed any more, only the playlist entry follows with
+  the next one.
+- The resolved members of a failover group show the playlist group a channel came from in a column of their own, next
+  to the title. The column can be hidden in the column settings.
 - **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so
   a running stream comes first. On servers with one or two cores, streams could stutter during large updates.
 - The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.

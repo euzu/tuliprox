@@ -63,6 +63,7 @@ pub(in crate::api) mod v1_api_template_files;
 pub(in crate::api) mod v1_api_user;
 mod vod_catchup;
 pub(in crate::api) mod web_index;
+mod web_player_access_api;
 pub(in crate::api) mod websocket_api;
 pub(in crate::api) mod xmltv_api;
 pub(in crate::api) mod xtream_api;

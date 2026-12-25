@@ -381,6 +381,21 @@ async fn clip_fails_with_source_gap_when_enclosing_recording_has_gap() {
     assert_eq!(finished_b.error.as_deref(), Some("recording_source_gap"));
 }
 
+fn claims_of_alice() -> shared::model::Claims {
+    shared::model::Claims {
+        username: "alice".to_string(),
+        iss: "tuliprox".to_string(),
+        iat: 0,
+        exp: 0,
+        roles: shared::model::RoleSet::new(),
+        permissions: shared::model::Permission::RecordingManage.into(),
+        pwd_version: 0,
+        subject_id: Some(UserId::from("web:alice")),
+        permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
+    }
+}
+
 #[tokio::test]
 async fn cancelled_enclosing_recording_continues_work_until_clip_completes() {
     let dir = TempDir::new().unwrap();
@@ -454,17 +469,7 @@ async fn cancelled_enclosing_recording_continues_work_until_clip_completes() {
     assert!(!active_c.cancelled_by_owner);
 
     // Alice's owner view of A hides A
-    let alice_claims = shared::model::Claims {
-        username: "alice".to_string(),
-        iss: "tuliprox".to_string(),
-        iat: 0,
-        exp: 0,
-        roles: shared::model::RoleSet::new(),
-        permissions: shared::model::Permission::RecordingManage.into(),
-        pwd_version: 0,
-        subject_id: Some(UserId::from("web:alice")),
-        permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
-    };
+    let alice_claims = claims_of_alice();
     assert!(active_a.to_owner_view(&alice_claims, true).is_none());
 
     // Write index entry past B's end_ts
