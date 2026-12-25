@@ -136,6 +136,9 @@ impl Reducible for ArchivePlace {
     }
 }
 
+/// Wait before an empty or failed guide is asked for again.
+const GUIDE_RETRY_SECS: i64 = 300;
+
 /// The moment the panel data goes stale: the end of the running programme, or the start of the next one.
 fn refresh_moment(programmes: &[UserLiveGuideProgrammeDto], now: i64) -> Option<i64> {
     running_programme(programmes, now).map_or_else(
@@ -162,7 +165,9 @@ fn fetch_live_guide(
         }
         let now = chrono::Utc::now().timestamp();
         let channel = loaded.and_then(|page| page.items.into_iter().next());
-        *refresh_at.borrow_mut() = channel.as_ref().and_then(|channel| refresh_moment(&channel.programmes, now));
+        // Without a programme to wait for, or after a failed request, it asks again a little later.
+        let moment = channel.as_ref().and_then(|channel| refresh_moment(&channel.programmes, now));
+        *refresh_at.borrow_mut() = Some(moment.unwrap_or(now + GUIDE_RETRY_SECS));
         guide.set(channel.map(Rc::new));
     });
 }

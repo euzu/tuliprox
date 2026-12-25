@@ -862,15 +862,16 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 if dialog_shown {
                     return;
                 }
-                // In full screen Escape leaves it; outside, it closes the programme panel.
-                if event.key() == "Escape" && guide_is_open && !media::is_fullscreen() {
-                    guide_open_state.set(false);
-                    return;
-                }
                 let Some(video) = video_ref.cast::<Element>() else {
                     return;
                 };
                 let mut guard = KeyGuard::of(event, is_live, pip);
+                // In full screen Escape leaves it; outside, it closes the programme panel.
+                let leaves_panel = guide_is_open && !guard.default_prevented && !guard.target_blocked;
+                if event.key() == "Escape" && leaves_panel && !media::is_fullscreen() {
+                    guide_open_state.set(false);
+                    return;
+                }
                 guard.channel_step = on_channel_step.is_some();
                 let Some(action) = action_for_key(&event.key(), guard) else {
                     return;

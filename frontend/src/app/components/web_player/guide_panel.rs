@@ -6,6 +6,7 @@ use crate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use chrono::TimeZone;
+use gloo_timers::callback::Timeout;
 use shared::model::UserLiveGuideProgrammeDto;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -100,6 +101,15 @@ pub(super) struct ProgrammePanelProps {
 pub(super) fn ProgrammePanel(props: &ProgrammePanelProps) -> Html {
     let translate = use_translation();
     let locale = use_active_locale();
+    let minute = use_state(|| 0_u32);
+    {
+        let minute = minute.clone();
+        use_effect_with(*minute, move |count| {
+            let count = *count;
+            let next = Timeout::new(60_000, move || minute.set(count.wrapping_add(1)));
+            move || drop(next)
+        });
+    }
     let now = chrono::Utc::now().timestamp();
     let (running, next) = programme_split(&props.programmes, now, MAX_NEXT_PROGRAMMES);
     let on_osd_change = props.on_osd_change.clone();
