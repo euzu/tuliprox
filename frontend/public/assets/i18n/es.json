@@ -3583,6 +3583,7 @@
     "WEB_PLAYER_PLAY": "Reproducir",
     "WEB_PLAYER_RESUME_FROM": "Reanudar desde {time}",
     "WEB_PLAYER_PLAY_FROM_BEGINNING": "Reproducir desde el principio",
+    "WEB_PLAYER_POSITION": "Posición en el programa",
     "WEB_PLAYER_NEXT_EPISODE": "Siguiente episodio",
     "WEB_PLAYER_CHANNEL_UP": "Canal anterior",
     "WEB_PLAYER_CHANNEL_DOWN": "Canal siguiente",

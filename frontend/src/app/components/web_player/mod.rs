@@ -1,3 +1,4 @@
+mod archive_player;
 mod channels;
 mod controls;
 mod favourites;

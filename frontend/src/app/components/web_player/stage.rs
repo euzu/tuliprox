@@ -5,7 +5,7 @@ use super::{
         self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoSnapshot,
         VideoTracksPayload,
     },
-    progress::{PlayProgressTarget, ProgressSaveState, SAVE_INTERVAL_MS},
+    progress::{PlayProgressTarget, PlaybackSample, ProgressSaveState, SAVE_INTERVAL_MS},
     tracks::{
         store_audio_preference, store_subtitle_off, store_subtitle_preference, StoredChoice, StoredTrackPreferences,
         WebPlayerTracks,
@@ -29,6 +29,7 @@ use std::{
 use web_sys::Element;
 use yew::{platform::spawn_local, prelude::*};
 
+const REPORT_INTERVAL_MS: u32 = 1000;
 /// Waits between the tries to read a stored position.
 const LOAD_RETRY_MS: [u32; 3] = [500, 1_500, 4_000];
 
@@ -388,6 +389,31 @@ impl Player {
     }
 }
 
+/// What the picture shows, told once a second while a title is on stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackReport {
+    pub title: WebPlayerTitleDto,
+    pub sample: PlaybackSample,
+}
+
+struct PlaybackReporter {
+    _attached: Rc<AttachedProgress>,
+    _interval: Interval,
+}
+
+impl PlaybackReporter {
+    fn attach(video: &Element, title: WebPlayerTitleDto, on_playback: Callback<PlaybackReport>) -> Self {
+        let attached = Rc::new(AttachedProgress::attach(video, |_| ()));
+        let observed = Rc::clone(&attached);
+        let interval = Interval::new(REPORT_INTERVAL_MS, move || {
+            if let Some(snapshot) = observed.snapshot() {
+                on_playback.emit(PlaybackReport { title: title.clone(), sample: snapshot.sample() });
+            }
+        });
+        Self { _attached: attached, _interval: interval }
+    }
+}
+
 #[derive(Properties, Clone, PartialEq)]
 pub struct WebPlayerStageProps {
     /// The title to play.
@@ -404,6 +430,9 @@ pub struct WebPlayerStageProps {
     /// Buttons of the page around, shown first in the bar below the picture.
     #[prop_or_default]
     pub tools: Html,
+    /// Hears what the picture shows. It has to stay the same callback while a title is on stage.
+    #[prop_or_default]
+    pub on_playback: Option<Callback<PlaybackReport>>,
 }
 
 /// What the next-episode panel shows and answers.
@@ -652,6 +681,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         _ => None,
     };
     let progress_enabled = props.progress.is_some();
+    let report = props.on_playback.clone().map(|on_playback| (props.item.clone(), on_playback));
     {
         let player = Rc::clone(&player);
         let video = video.clone();
@@ -682,6 +712,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     });
                 });
                 let observer = player.progress.attach_session(&video, progress_enabled);
+                let reporter = report.map(|(title, on_playback)| PlaybackReporter::attach(&video, title, on_playback));
                 let holder = Rc::clone(&tracks_holder);
                 let guard = Rc::clone(&tracks_guard);
                 let generation = guard.borrow_mut().begin();
@@ -709,15 +740,15 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 });
                 *holder.borrow_mut() = Some(attached_tracks);
-                (title, heartbeat, observer, Rc::clone(&player.progress), holder)
+                (title, (heartbeat, reporter), observer, Rc::clone(&player.progress), holder)
             });
             move || {
-                if let Some((title, heartbeat, observer, progress, holder)) = running {
+                if let Some((title, timers, observer, progress, holder)) = running {
                     *holder.borrow_mut() = None;
                     if let Some((session_gen, obs)) = observer {
                         progress.detach_session(session_gen, obs);
                     }
-                    drop(heartbeat);
+                    drop(timers);
                     drop(title);
                 }
             }

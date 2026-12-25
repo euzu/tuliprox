@@ -230,6 +230,24 @@
   }
 }
 
+.tp__web-player-archive {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-default);
+  padding-block: var(--padding-small);
+
+  &__bar {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  &__time {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
 // On a phone the picture stays on top, below it the groups in one line and the channels as a list.
 @media (max-width: size.$mobile-breakpoint) {
   .tp__web-live.tp__split-pane {

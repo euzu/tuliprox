@@ -3591,6 +3591,7 @@
     "WEB_PLAYER_PLAY": "Oynat",
     "WEB_PLAYER_RESUME_FROM": "{time} konumundan devam et",
     "WEB_PLAYER_PLAY_FROM_BEGINNING": "Baştan oynat",
+    "WEB_PLAYER_POSITION": "Programdaki konum",
     "WEB_PLAYER_NEXT_EPISODE": "Sonraki bölüm",
     "WEB_PLAYER_CHANNEL_UP": "Önceki kanal",
     "WEB_PLAYER_CHANNEL_DOWN": "Sonraki kanal",

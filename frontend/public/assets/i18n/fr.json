@@ -3591,6 +3591,7 @@
     "WEB_PLAYER_PLAY": "Lire",
     "WEB_PLAYER_RESUME_FROM": "Reprendre à {time}",
     "WEB_PLAYER_PLAY_FROM_BEGINNING": "Lire depuis le début",
+    "WEB_PLAYER_POSITION": "Position dans l'émission",
     "WEB_PLAYER_NEXT_EPISODE": "Épisode suivant",
     "WEB_PLAYER_CHANNEL_UP": "Chaîne précédente",
     "WEB_PLAYER_CHANNEL_DOWN": "Chaîne suivante",

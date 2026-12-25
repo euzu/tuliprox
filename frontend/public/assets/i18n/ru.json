@@ -3583,6 +3583,7 @@
     "WEB_PLAYER_PLAY": "Воспроизвести",
     "WEB_PLAYER_RESUME_FROM": "Продолжить с {time}",
     "WEB_PLAYER_PLAY_FROM_BEGINNING": "Воспроизвести с начала",
+    "WEB_PLAYER_POSITION": "Позиция в передаче",
     "WEB_PLAYER_NEXT_EPISODE": "Следующий эпизод",
     "WEB_PLAYER_CHANNEL_UP": "Канал вверх",
     "WEB_PLAYER_CHANNEL_DOWN": "Канал вниз",
