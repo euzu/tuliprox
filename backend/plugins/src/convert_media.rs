@@ -503,7 +503,14 @@ pub fn convert_media_catalog(
     );
     let movies = convert_movies(&input_name_arc, &plugin_id_arc, raw_movies, &known_libraries);
 
-    Ok(MediaServerCatalogSnapshot { libraries, movies, series, seasons, episodes, unsupported_libraries: Vec::new() })
+    Ok(MediaServerCatalogSnapshot {
+        libraries,
+        movies,
+        series,
+        seasons,
+        episodes,
+        ..MediaServerCatalogSnapshot::default()
+    })
 }
 
 #[cfg(test)]

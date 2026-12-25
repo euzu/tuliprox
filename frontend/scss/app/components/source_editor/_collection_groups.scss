@@ -1,0 +1,28 @@
+.tp__collection-groups {
+  display: flex;
+  flex-flow: column;
+  align-items: flex-start;
+  gap: var(--gap-small);
+
+  &__row {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: flex-end;
+    gap: var(--gap-small);
+    width: 100%;
+
+    .tp__input {
+      flex: 1 1 12rem;
+      min-width: 0;
+    }
+  }
+
+  &__actions {
+    display: flex;
+    flex-flow: row nowrap;
+  }
+
+  &__empty {
+    color: var(--theme-text-muted);
+  }
+}

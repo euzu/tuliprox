@@ -338,7 +338,7 @@ fn build_expected_snapshot() -> MediaServerCatalogSnapshot {
     let seasons = expected_seasons(&input_name, &server_id);
     let episodes = expected_episodes(&input_name, &server_id);
 
-    MediaServerCatalogSnapshot { libraries, movies, series, seasons, episodes, unsupported_libraries: vec![] }
+    MediaServerCatalogSnapshot { libraries, movies, series, seasons, episodes, ..MediaServerCatalogSnapshot::default() }
 }
 
 #[tokio::test]

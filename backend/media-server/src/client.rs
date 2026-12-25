@@ -1,13 +1,14 @@
 use crate::{
     catalog::MediaServerCatalogSnapshot, operation::MediaServerOperation, redaction::redact_media_server_text,
-    MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerImageRef, MediaServerLibrary,
-    MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason,
-    MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
+    MediaServerCollection, MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerImageRef,
+    MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie, MediaServerPage, MediaServerPageRequest,
+    MediaServerSeason, MediaServerSeries, MediaServerStatus, MediaServerStreamRef, MediaServerStreamResponse,
 };
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     Method, RequestBuilder,
 };
+use std::sync::Arc;
 
 #[allow(async_fn_in_trait)]
 pub trait MediaServerCatalogClient: Send + Sync {
@@ -42,6 +43,24 @@ pub trait MediaServerCatalogClient: Send + Sync {
         library: &MediaServerLibraryRef,
         page: MediaServerPageRequest,
     ) -> Result<MediaServerPage<MediaServerEpisode>, MediaServerError>;
+
+    /// One page of the collections of `library`. A server that keeps its collections beside
+    /// the libraries answers with all of them, whatever the library.
+    async fn list_collections(
+        &self,
+        library: &MediaServerLibraryRef,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<MediaServerCollection>, MediaServerError>;
+
+    /// Whether `list_collections` answers the same for every library.
+    fn collections_span_libraries(&self) -> bool;
+
+    /// One page of the ids of the movies and series in a collection.
+    async fn list_collection_members(
+        &self,
+        collection_id: &str,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<Arc<str>>, MediaServerError>;
 
     async fn open_stream(
         &self,

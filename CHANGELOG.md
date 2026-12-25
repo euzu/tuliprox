@@ -7,6 +7,9 @@
   channels and an optional programme guide, and movies and series as posters with details. `web_player.max_streams`
   limits how many streams run at the same time. Channels without HLS are cut into HLS by the server, and sound the
   browser cannot play is converted with ffmpeg.
+- **Groups from the collections of a media server.** `media_server.collection_groups` moves the titles of matching
+  collections of Plex, Emby, Jellyfin and Silo into groups of their own, for example all titles of "Netflix Movies" into
+  the group "Netflix". The rules can be edited in the source editor.
 - **Go on where you stopped.** The web player saves the position of movies and episodes for users with `watch_progress`
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
 - Administrators open the web player from the menu and choose the user to watch as.
