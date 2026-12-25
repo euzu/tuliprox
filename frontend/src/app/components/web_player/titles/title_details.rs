@@ -617,11 +617,6 @@ fn use_title_detail_loader(
     (state, standalone_backdrop)
 }
 
-/// Whether an episode position list covers every episode: all saves ended before it was read and it was not capped.
-const fn episode_list_complete(saves_finished: bool, received: usize) -> bool {
-    saves_finished && progress_list_complete(received)
-}
-
 /// Notes a user without the right to save positions; every other error leaves them unknown.
 fn forbidden(gate: &WebProgressGate, err: &Error) -> bool {
     let forbidden = is_forbidden_error(err);
@@ -664,7 +659,8 @@ fn use_title_progress_loader(
             let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
             let (movie_h, episodes_h, loaded_h) = (movie_h.clone(), episodes_h.clone(), loaded_h.clone());
             spawn_local(async move {
-                let saves_finished = gate.saves_done().await;
+                // Until then the player asks for the position itself.
+                gate.when_saves_done().await;
                 if !guard.borrow().is_current(gen) {
                     return;
                 }
@@ -690,7 +686,7 @@ fn use_title_progress_loader(
                         }
                         match res {
                             Ok(items) => {
-                                let complete = episode_list_complete(saves_finished, items.len());
+                                let complete = progress_list_complete(items.len());
                                 let map = items
                                     .into_iter()
                                     .filter(|item| item.series_id.is_none_or(|sid| sid == virtual_id))
@@ -803,15 +799,6 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_full_page_or_open_save_does_not_prove_a_missing_episode() {
-        assert!(episode_list_complete(true, 0));
-        assert!(episode_list_complete(true, PROGRESS_LIST_LIMIT - 1));
-        assert!(!episode_list_complete(true, PROGRESS_LIST_LIMIT));
-        assert!(!episode_list_complete(false, 0));
-        assert!(!episode_list_complete(false, PROGRESS_LIST_LIMIT - 1));
-    }
 
     #[test]
     fn only_a_refused_read_counts_as_an_answer() {

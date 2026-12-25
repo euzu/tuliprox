@@ -204,15 +204,15 @@ pub enum RecordingProgressState {
     /// Positions are being reloaded or could not be loaded yet; every entry is unknown.
     #[default]
     Loading,
-    /// Loaded, but a missing entry stays unknown (capped list or an open save).
+    /// Loaded, but a missing entry stays unknown, since the list was cut off.
     Partial,
     /// Loaded in full; a missing entry was never watched.
     Complete,
 }
 
 /// Computes the load state for a fetched positions list.
-pub const fn recording_progress_state(saves_finished: bool, received: usize) -> RecordingProgressState {
-    if saves_finished && progress_list_complete(received) {
+pub const fn recording_progress_state(received: usize) -> RecordingProgressState {
+    if progress_list_complete(received) {
         RecordingProgressState::Complete
     } else {
         RecordingProgressState::Partial
@@ -562,13 +562,12 @@ mod tests {
     }
 
     #[test]
-    fn recording_progress_state_requires_done_saves_and_uncapped_list() {
+    fn a_full_page_of_positions_does_not_prove_a_missing_one() {
         use super::super::super::progress::PROGRESS_LIST_LIMIT;
 
-        assert_eq!(recording_progress_state(true, 0), RecordingProgressState::Complete);
-        assert_eq!(recording_progress_state(true, PROGRESS_LIST_LIMIT - 1), RecordingProgressState::Complete);
-        assert_eq!(recording_progress_state(true, PROGRESS_LIST_LIMIT), RecordingProgressState::Partial);
-        assert_eq!(recording_progress_state(false, 0), RecordingProgressState::Partial);
+        assert_eq!(recording_progress_state(0), RecordingProgressState::Complete);
+        assert_eq!(recording_progress_state(PROGRESS_LIST_LIMIT - 1), RecordingProgressState::Complete);
+        assert_eq!(recording_progress_state(PROGRESS_LIST_LIMIT), RecordingProgressState::Partial);
     }
 
     #[test]
