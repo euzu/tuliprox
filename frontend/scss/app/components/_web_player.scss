@@ -280,7 +280,7 @@
     transition: opacity 0.2s ease;
   }
 
-  // The guide of the channel, over most of the picture; the list scrolls inside it.
+  // The guide of the channel, over most of the picture. In a small picture the whole panel scrolls.
   &__guide-panel {
     position: absolute;
     inset: var(--padding-default);
@@ -290,13 +290,18 @@
     gap: var(--gap-default);
     min-height: 0;
     padding: var(--padding-default);
-    overflow: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     border: 1px solid var(--glass-border-color);
     border-radius: var(--border-radius);
     background-color: color-mix(in srgb, var(--background-color) 88%, transparent);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     color: var(--text-color);
+
+    > * {
+      flex: none;
+    }
 
     h3 {
       margin: 0;
@@ -336,20 +341,16 @@
   }
 
   &__guide-list {
-    display: flex;
-    flex-flow: column nowrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
     gap: var(--gap-default);
-    flex: 1 1 auto;
-    min-height: 0;
+    align-items: baseline;
     margin: 0;
     padding: 0;
-    overflow-y: auto;
     list-style: none;
 
     li {
-      display: flex;
-      align-items: baseline;
-      gap: var(--gap-default);
+      display: contents;
     }
   }
 

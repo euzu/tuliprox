@@ -57,7 +57,12 @@ pub(super) fn format_time_of_day(ts: i64, locale: &str) -> String {
     {
         let millis = ts.saturating_mul(1000) as f64;
         let locale = if locale.is_empty() { "default" } else { locale };
-        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_time_string(locale).into()
+        let options = js_sys::Object::new();
+        for part in ["hour", "minute"] {
+            // Setting a property of a new object cannot fail.
+            let _ = js_sys::Reflect::set(&options, &part.into(), &"2-digit".into());
+        }
+        js_sys::Date::new(&JsValue::from_f64(millis)).to_locale_string(locale, &options).into()
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
