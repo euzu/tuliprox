@@ -197,6 +197,9 @@ impl LiveRecordVisitor for LiveGroupCollector<'_> {
             return ControlFlow::Continue(());
         }
         let group_name = record.group();
+        if group_name.trim().is_empty() {
+            return ControlFlow::Continue(());
+        }
         if let Some(&idx) = self.index_by_name.get(group_name) {
             self.groups[idx].1 += 1;
         } else {
@@ -822,6 +825,38 @@ mod tests {
             let groups: Vec<UserLiveGroupDto> = serde_json::from_slice(&body).unwrap();
             assert_eq!(groups.len(), expected, "skip_live {skip_live}");
         }
+    }
+
+    #[tokio::test]
+    async fn blank_group_names_are_not_listed() {
+        let target = make_target("main", 1, vec![xtream_output()], false);
+        let users = vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![user_dto("alice", true, None, None, None)],
+        }];
+        let env = setup_env(vec![target], users);
+        let cfg = env.app_state.app_config.config.load_full();
+        store_xtream_live(
+            &cfg,
+            "main",
+            vec![
+                xtream_live_item(11, 1, "", "Blank 1", 1, "", None, false),
+                xtream_live_item(10, 2, "News", "News 1", 2, "", None, false),
+                xtream_live_item(12, 3, "   ", "Blank 2", 3, "", None, false),
+            ],
+        );
+        let app = router(&env.app_state);
+        let token = create_jwt_api_user(&env.web_auth, "alice", UserId::api("alice")).unwrap();
+
+        let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/groups", &token).await;
+        assert_eq!(status, StatusCode::OK);
+        let groups: Vec<UserLiveGroupDto> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(groups, vec![UserLiveGroupDto { name: "News".to_string(), channel_count: 1 }]);
+
+        let (status, _, body) = call(&app, Method::GET, "/api/v1/me/live/channels?group=%20%20", &token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"], "invalid_group");
     }
 
     #[tokio::test]

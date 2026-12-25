@@ -3,11 +3,11 @@ mod list_etag;
 mod vod_catchup;
 
 use super::{
-    empty_stream_info_response, get_xtream_player_api_stream_url, is_hls_playback_request, override_live_hls_extension,
-    recording_input_matches, resolve_m3u_xtream_timeshift, resolve_xtream_playback_extension,
-    should_check_category_streams, timeshift_outside_catchup_limit, xtream_get_catchup_response, xtream_get_short_epg,
-    xtream_player_api_stream, xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest,
-    XtreamApiTimeShiftRequest,
+    empty_stream_info_response, get_xtream_player_api_stream_url, is_hls_playback_request,
+    m3u_timeshift_resolves_to_hls, override_live_hls_extension, recording_input_matches, resolve_m3u_xtream_timeshift,
+    resolve_xtream_playback_extension, should_check_category_streams, timeshift_outside_catchup_limit,
+    xtream_get_catchup_response, xtream_get_short_epg, xtream_player_api_stream, xtream_player_api_stream_with_token,
+    ApiStreamContext, ApiStreamRequest, XtreamApiTimeShiftRequest,
 };
 use crate::{
     api::model::{create_test_app_state, AppState, PlaylistStorage, PlaylistXtreamStorage, UserApiRequest},
@@ -920,6 +920,24 @@ fn m3u_timeshift_resolver_distinguishes_time_windows() {
         crate::api::api_utils::create_m3u_catchup_session_key(&identity, "alice", 100, &first.discriminator),
         crate::api::api_utils::create_m3u_catchup_session_key(&identity, "alice", 100, &second.discriminator),
     );
+}
+
+#[test]
+fn m3u_archive_template_to_hls_is_known_without_a_request() {
+    let input = m3u_timeshift_input();
+    assert!(m3u_timeshift_resolves_to_hls(&input, &m3u_timeshift_item(), "60/2024-01-01:00-00"));
+    let mut ts_item = m3u_timeshift_item();
+    if let Some(StreamProperties::Live(live)) = ts_item.additional_properties.as_mut() {
+        if let Some(catchup) = live.catchup.as_mut() {
+            catchup.source = Some("http://provider.example/channel/video-{utc}-{duration}.ts".intern());
+        }
+    }
+    assert!(!m3u_timeshift_resolves_to_hls(&input, &ts_item, "60/2024-01-01:00-00"));
+    let mut bare = m3u_timeshift_item();
+    if let Some(StreamProperties::Live(live)) = bare.additional_properties.as_mut() {
+        live.catchup = None;
+    }
+    assert!(!m3u_timeshift_resolves_to_hls(&input, &bare, "60/2024-01-01:00-00"), "unknown stays unknown");
 }
 
 #[test]

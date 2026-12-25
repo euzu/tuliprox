@@ -36,11 +36,34 @@ fn url_expiry_unix(url: &str) -> Option<i64> {
     None
 }
 
+/// The cache scope of one cookies file: a hash of its path, empty without a file.
+/// The path itself stays out of the KV key.
+#[must_use]
+pub fn cookies_scope(cookies_file: Option<&str>) -> String {
+    let Some(path) = cookies_file.map(str::trim).filter(|path| !path.is_empty()) else {
+        return String::new();
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn cache_key(video_id: &str, cookies_scope: &str) -> String {
+    if cookies_scope.is_empty() {
+        format!("{CACHE_PREFIX}{video_id}")
+    } else {
+        format!("{CACHE_PREFIX}{cookies_scope}:{video_id}")
+    }
+}
+
 /// Retrieves a fresh, non-expired stream from the Wasm KV-store,
 /// ensuring the cached instance matches one of the actively configured instances.
 #[must_use]
-pub fn get_stream(video_id: &str, valid_instances: &[String]) -> Option<CachedStream> {
-    let key = format!("{CACHE_PREFIX}{video_id}");
+pub fn get_stream(video_id: &str, valid_instances: &[String], cookies_scope: &str) -> Option<CachedStream> {
+    let key = cache_key(video_id, cookies_scope);
     match kv::get_json_fresh::<CachedStream>(&key) {
         Ok(Some(cached)) => {
             // Verify that the cached instance is still in the active instance list
@@ -70,8 +93,13 @@ pub fn get_stream(video_id: &str, valid_instances: &[String]) -> Option<CachedSt
 /// Live streams are capped at a 10-minute (600s) TTL to detect stream ending/restarts promptly;
 /// VOD uploads use the user-configured TTL (10–360 minutes).
 /// If the stream URL contains an expiry timestamp, the TTL is capped below that expiry.
-pub fn set_stream(video_id: &str, stream: &CachedStream, configured_ttl_minutes: u32) -> Result<(), String> {
-    let key = format!("{CACHE_PREFIX}{video_id}");
+pub fn set_stream(
+    video_id: &str,
+    stream: &CachedStream,
+    configured_ttl_minutes: u32,
+    cookies_scope: &str,
+) -> Result<(), String> {
+    let key = cache_key(video_id, cookies_scope);
     let mut ttl_secs = if stream.is_live {
         600 // 10 minutes max for active live streams
     } else {
@@ -104,23 +132,23 @@ mod tests {
         };
 
         // Store live stream with 120m configured TTL (capped to 600s = 10m internally)
-        set_stream("live123", &live_stream, 120).unwrap();
+        set_stream("live123", &live_stream, 120, "").unwrap();
 
         // Fresh lookup succeeds
-        assert_eq!(get_stream("live123", &instances), Some(live_stream.clone()));
+        assert_eq!(get_stream("live123", &instances, ""), Some(live_stream.clone()));
 
         // Lookup with different instance list (yewtu.be removed) invalidates
         let other_instances = vec!["https://invidious.test".to_string()];
-        assert_eq!(get_stream("live123", &other_instances), None);
+        assert_eq!(get_stream("live123", &other_instances, ""), None);
 
         // Advance 599s -> still valid
-        set_stream("live123", &live_stream, 120).unwrap();
+        set_stream("live123", &live_stream, 120, "").unwrap();
         mock::advance(599);
-        assert_eq!(get_stream("live123", &instances), Some(live_stream));
+        assert_eq!(get_stream("live123", &instances, ""), Some(live_stream));
 
         // Advance 2s more (601s total) -> expired
         mock::advance(2);
-        assert_eq!(get_stream("live123", &instances), None);
+        assert_eq!(get_stream("live123", &instances, ""), None);
     }
 
     #[test]
@@ -138,14 +166,39 @@ mod tests {
             instance: "yt-dlp".to_string(),
         };
 
-        set_stream("vod1", &stream, 120).unwrap();
+        set_stream("vod1", &stream, 120, "").unwrap();
 
         // After 239s, still fresh
         mock::advance(239);
-        assert_eq!(get_stream("vod1", &instances), Some(stream.clone()));
+        assert_eq!(get_stream("vod1", &instances, ""), Some(stream.clone()));
 
         // After 2s more (241s), expired
         mock::advance(2);
-        assert_eq!(get_stream("vod1", &instances), None);
+        assert_eq!(get_stream("vod1", &instances, ""), None);
+    }
+
+    #[test]
+    fn streams_with_different_cookies_files_do_not_share_a_cache_entry() {
+        mock::reset();
+        mock::set_now(1_000);
+
+        let scope_a = cookies_scope(Some("/a/cookies.txt"));
+        let scope_b = cookies_scope(Some("/b/cookies.txt"));
+        assert_ne!(scope_a, scope_b);
+        assert!(!scope_a.contains("cookies.txt"), "only the hash belongs in the key: {scope_a}");
+        assert_eq!(cookies_scope(None), "");
+        assert_eq!(cookies_scope(Some("   ")), "");
+
+        let instances = vec!["yt-dlp".to_string()];
+        let stream = CachedStream {
+            url: "https://stream.example/vid1.mp4".to_string(),
+            is_live: false,
+            instance: "yt-dlp".to_string(),
+        };
+        set_stream("vid1", &stream, 120, &scope_a).unwrap();
+
+        assert_eq!(get_stream("vid1", &instances, &scope_a), Some(stream));
+        assert_eq!(get_stream("vid1", &instances, &scope_b), None);
+        assert_eq!(get_stream("vid1", &instances, ""), None);
     }
 }

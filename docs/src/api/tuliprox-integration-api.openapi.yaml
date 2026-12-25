@@ -5202,8 +5202,7 @@ components:
           items:
             $ref: '#/components/schemas/UserLiveChannelDto'
         next_offset:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           example: null
 
     UserLiveGuidePageDto:
@@ -5218,8 +5217,7 @@ components:
           items:
             $ref: '#/components/schemas/UserLiveGuideChannelDto'
         next_offset:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           example: null
 
     PlayerFavouriteKind:
@@ -5264,8 +5262,7 @@ components:
           items:
             $ref: '#/components/schemas/PlayerFavouriteItemDto'
         next_offset:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           example: null
 
     ContinueWatchingItemDto:
@@ -5368,8 +5365,7 @@ components:
           items:
             $ref: '#/components/schemas/CatalogTitleDto'
         next_offset:
-          type: integer
-          nullable: true
+          type: [integer, "null"]
           description: Offset of the next page, or null at the end.
           example: null
 

@@ -1,6 +1,6 @@
 id: youtube-input
 name: YouTube Input
-version: 0.2.0
+version: 0.2.1
 api_version: 1
 min_tuliprox_version: 3.3.186
 category: input

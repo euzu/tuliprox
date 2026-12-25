@@ -1,7 +1,7 @@
 use super::{
-    create_test_worker, InputWorker, MetadataUpdateManager, MetadataUpdateRuntimeSettings, PendingTask, RetryDomain,
-    ScopedTaskKey, SubmitTaskResult, TaskKey, TASK_ERR_MAINTENANCE, TASK_ERR_NO_CONNECTION, TASK_ERR_PREEMPTED,
-    TASK_ERR_UPDATE_IN_PROGRESS,
+    super::publication::DbHandle, create_test_worker, InputWorker, MetadataUpdateManager,
+    MetadataUpdateRuntimeSettings, PendingTask, RetryDomain, ScopedTaskKey, SubmitTaskResult, TaskKey,
+    TASK_ERR_MAINTENANCE, TASK_ERR_NO_CONNECTION, TASK_ERR_PREEMPTED, TASK_ERR_UPDATE_IN_PROGRESS,
 };
 use dashmap::DashMap;
 use shared::{
@@ -22,8 +22,11 @@ use std::{
 use tempfile::tempdir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tuliprox_core::model::{BatchResultCollector, ProviderIdType, ResolveReason, ResolveReasonSet, UpdateTask};
-use tuliprox_repository::TargetIdMapping;
+use tuliprox_core::{
+    model::{BatchResultCollector, ProviderIdType, ResolveReason, ResolveReasonSet, UpdateTask},
+    utils::FileLockManager,
+};
+use tuliprox_repository::{BPlusTree, BPlusTreeQuery, TargetIdMapping};
 
 #[tokio::test]
 async fn queue_task_creates_single_worker_per_input_under_concurrency() {
@@ -1211,4 +1214,32 @@ fn an_enabled_alias_allocation_is_part_of_the_captured_input() {
     );
     assert!(InputWorker::allocation_alias(&input, Some("input_a")).expect("the root account is fine").is_none());
     assert!(InputWorker::allocation_alias(&input, Some("goto")).is_err(), "a removed account is rejected");
+}
+
+#[tokio::test]
+async fn the_input_file_can_be_written_while_the_worker_pauses() {
+    let dir = tempdir().expect("temp dir");
+    let path = dir.path().join("video.db");
+    BPlusTree::<u32, XtreamPlaylistItem>::new().store(&path).expect("tree creation should succeed");
+    let locks = FileLockManager::default();
+    let (sender, receiver) = mpsc::channel(1);
+    let mut worker =
+        create_test_worker("input_a", sender, receiver, Arc::new(DashMap::new()), Arc::new(AtomicUsize::new(0)));
+    worker.db_handles.insert(
+        XtreamCluster::Video,
+        DbHandle {
+            _guard: locks.read_lock(&path).await,
+            query: Arc::new(parking_lot::Mutex::new(BPlusTreeQuery::try_new(&path).expect("tree opens"))),
+        },
+    );
+    assert!(locks.try_write_lock(&path).await.is_err(), "the worker reads the file");
+
+    let written = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = worker.pause_between_tasks(Duration::from_secs(60)) => false,
+            _ = locks.write_lock(&path) => true,
+        }
+    })
+    .await;
+    assert_eq!(written, Ok(true));
 }

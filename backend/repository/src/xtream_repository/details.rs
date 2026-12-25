@@ -322,6 +322,19 @@ async fn persist_input_info(
     Ok(())
 }
 
+/// Details that a client asked for while the batch was collected stay, unless the batch brings its own.
+fn keep_stored_details(new: &mut StreamProperties, stored: &StreamProperties) {
+    match (new, stored) {
+        (StreamProperties::Video(new), StreamProperties::Video(stored)) if new.details.is_none() => {
+            new.details.clone_from(&stored.details);
+        }
+        (StreamProperties::Series(new), StreamProperties::Series(stored)) if new.details.is_none() => {
+            new.details.clone_from(&stored.details);
+        }
+        _ => {}
+    }
+}
+
 pub async fn persist_input_info_batch(
     app_config: &Arc<AppConfig>,
     storage_path: &Path,
@@ -349,9 +362,12 @@ pub async fn persist_input_info_batch(
             }
 
             let mut updated_plis = Vec::with_capacity(deduped_updates.len());
-            for (provider_id, props) in deduped_updates {
+            for (provider_id, mut props) in deduped_updates {
                 match tree.query(&provider_id) {
                     Ok(Some(mut pli)) => {
+                        if let Some(stored) = &pli.additional_properties {
+                            keep_stored_details(&mut props, stored);
+                        }
                         pli.additional_properties = Some(props);
                         updated_plis.push((provider_id, pli));
                     }
@@ -466,4 +482,31 @@ pub async fn persist_input_series_info_batch(
 ) -> Result<(), Error> {
     let batch = updates.into_iter().map(|(id, props)| (id, StreamProperties::Series(Box::new(props)))).collect();
     persist_input_info_batch(app_config, storage_path, cluster, input_name, batch).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_stored_details;
+    use shared::model::{StreamProperties, VideoStreamDetailProperties, VideoStreamProperties};
+
+    fn movie(plot: Option<&str>) -> StreamProperties {
+        StreamProperties::Video(Box::new(VideoStreamProperties {
+            details: plot.map(|plot| VideoStreamDetailProperties {
+                plot: Some(plot.into()),
+                ..VideoStreamDetailProperties::default()
+            }),
+            ..VideoStreamProperties::default()
+        }))
+    }
+
+    #[test]
+    fn a_batch_without_details_keeps_the_stored_ones() {
+        for (new, stored, kept) in
+            [(None, Some("stored"), Some("stored")), (Some("new"), Some("stored"), Some("new")), (None, None, None)]
+        {
+            let mut props = movie(new);
+            keep_stored_details(&mut props, &movie(stored));
+            assert_eq!(props, movie(kept));
+        }
+    }
 }

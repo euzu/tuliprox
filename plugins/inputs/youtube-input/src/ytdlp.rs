@@ -70,12 +70,13 @@ pub fn resolve_streams(
             );
         }
     }
+    let cookies_scope = cache::cookies_scope(cookies);
     let valid_instances = ["yt-dlp".to_string()];
     let mut results = HashMap::new();
     let mut missing_ids = Vec::new();
 
     for &id in video_ids {
-        if let Some(cached) = cache::get_stream(id, &valid_instances) {
+        if let Some(cached) = cache::get_stream(id, &valid_instances, &cookies_scope) {
             debug!("cache hit for yt-dlp video {id}");
             results.insert(id.to_string(), ResolvedStream { url: cached.url, is_live: cached.is_live });
         } else if !missing_ids.contains(&id) {
@@ -145,7 +146,7 @@ pub fn resolve_streams(
         let is_live = is_live_str.eq_ignore_ascii_case("true");
         let stream = ResolvedStream { url: url.to_string(), is_live };
         let cached = CachedStream { url: stream.url.clone(), is_live: stream.is_live, instance: "yt-dlp".to_string() };
-        if let Err(err) = cache::set_stream(video_id, &cached, ttl_minutes.min(MAX_URL_CACHE_MINUTES)) {
+        if let Err(err) = cache::set_stream(video_id, &cached, ttl_minutes.min(MAX_URL_CACHE_MINUTES), &cookies_scope) {
             warn!("failed to cache stream URL for {video_id}: {err}");
         }
         results.insert(video_id.to_string(), stream);
@@ -354,6 +355,32 @@ incomplete\tonly_two_parts\n\
                 "https://www.youtube.com/watch?v=vid1",
             ]
         );
+    }
+
+    #[test]
+    fn cached_streams_are_not_shared_between_cookies_files() {
+        mock::reset();
+        mock::set_now(1_000);
+        for _ in 0..3 {
+            mock::process_respond("yt-dlp", ok_process("vid1\tFalse\thttps://stream.example/vid1.mp4\n"));
+        }
+
+        resolve_streams("yt-dlp", Some("/a/cookies.txt"), &["vid1"], 120, 1_030).expect("resolves with a");
+        assert_eq!(mock::process_runs().len(), 1);
+
+        resolve_streams("yt-dlp", Some("/b/cookies.txt"), &["vid1"], 120, 1_030).expect("resolves with b");
+        assert_eq!(mock::process_runs().len(), 2);
+        assert!(
+            mock::process_runs()[1].args.windows(2).any(|pair| pair[0] == "--cookies" && pair[1] == "/b/cookies.txt"),
+            "{:?}",
+            mock::process_runs()[1].args
+        );
+
+        resolve_streams("yt-dlp", Some("/a/cookies.txt"), &["vid1"], 120, 1_030).expect("cached with a");
+        assert_eq!(mock::process_runs().len(), 2);
+
+        resolve_streams("yt-dlp", None, &["vid1"], 120, 1_030).expect("resolves without cookies");
+        assert_eq!(mock::process_runs().len(), 3);
     }
 
     #[test]

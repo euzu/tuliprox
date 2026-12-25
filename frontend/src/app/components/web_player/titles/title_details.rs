@@ -31,7 +31,8 @@ use yew::{platform::spawn_local, prelude::*};
 enum DetailLoadState {
     Loading,
     Movie(CatalogDetailsDto),
-    Series(CatalogSeriesDetailsDto),
+    /// The flag tells that the provider is still asked for the episodes.
+    Series(CatalogSeriesDetailsDto, bool),
     NotFound,
     Error,
 }
@@ -334,9 +335,13 @@ fn render_series_seasons(
     active_season: &UseStateHandle<Option<String>>,
     episode_progress: &HashMap<u32, WatchProgressDto>,
     progress_loaded: bool,
+    loading: bool,
     on_play: &Callback<PlayRequest>,
 ) -> Html {
     if series.seasons.is_empty() {
+        if loading {
+            return html! { <LoadingIndicator loading={true} /> };
+        }
         return html! {
             <NoContent
                 class="tp__web-titles-details__empty"
@@ -480,7 +485,7 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
                 play_action,
             )
         }
-        DetailLoadState::Series(series) => {
+        DetailLoadState::Series(series, loading) => {
             let active_season_num = (**args.active_season)
                 .as_deref()
                 .and_then(|id| id.strip_prefix("season-"))
@@ -527,6 +532,7 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
                         args.active_season,
                         args.episode_progress,
                         args.progress_loaded,
+                        *loading,
                         args.on_play,
                     ) }
                 </>
@@ -536,14 +542,15 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
 }
 
 async fn load_title_details(
-    service: Rc<WebCatalogService>,
+    service: &WebCatalogService,
     kind: TitleKind,
     virtual_id: u32,
+    load: bool,
 ) -> Result<Option<(CatalogDetailsDto, Option<CatalogSeriesDetailsDto>)>, Error> {
     match kind {
-        TitleKind::Movies => service.get_movie_details(virtual_id, true).await.map(|opt| opt.map(|dto| (dto, None))),
+        TitleKind::Movies => service.get_movie_details(virtual_id, load).await.map(|opt| opt.map(|dto| (dto, None))),
         TitleKind::Series => service
-            .get_series_details(virtual_id, true)
+            .get_series_details(virtual_id, load)
             .await
             .map(|opt| opt.map(|dto| (dto.details.clone(), Some(dto)))),
     }
@@ -584,28 +591,42 @@ fn use_title_detail_loader(
 
         let closing = request_guard.clone();
         spawn_local(async move {
-            let result = load_title_details(service, kind, virtual_id).await;
-            if !request_guard.borrow().is_current(gen) {
-                return;
-            }
-            match result {
-                Ok(Some((details, series_opt))) => {
-                    let cached = CachedTitleDetails::from_dto(&details, initial_poster.as_deref());
-                    if let Some(cb) = &on_backdrop {
-                        cb.emit(cached.backdrop.clone());
-                    } else {
-                        standalone_handle.set(cached.backdrop.clone());
-                    }
-                    if let Some(cache_cb) = &on_cache_details {
-                        cache_cb.emit((kind, virtual_id, cached));
-                    }
-                    match series_opt {
-                        Some(series) => state_handle.set(DetailLoadState::Series(series)),
-                        None => state_handle.set(DetailLoadState::Movie(details)),
-                    }
+            // What is stored shows at once; asking the provider for the rest may take long.
+            let mut shown: Option<(CatalogDetailsDto, Option<CatalogSeriesDetailsDto>)> = None;
+            for load in [false, true] {
+                let result = load_title_details(&service, kind, virtual_id, load).await;
+                if !request_guard.borrow().is_current(gen) {
+                    return;
                 }
-                Ok(None) | Err(Error::NotFound) => state_handle.set(DetailLoadState::NotFound),
-                Err(_) => state_handle.set(DetailLoadState::Error),
+                let (details, series) = match (result, shown.take()) {
+                    (Ok(Some(answer)), _) => answer,
+                    (Ok(None) | Err(Error::NotFound), _) => return state_handle.set(DetailLoadState::NotFound),
+                    // A series without episodes has nothing to offer but another try.
+                    (Err(_), Some((details, series)))
+                        if series.as_ref().is_none_or(|series| !series.seasons.is_empty()) =>
+                    {
+                        (details, series)
+                    }
+                    (Err(_), _) => return state_handle.set(DetailLoadState::Error),
+                };
+                let complete = load || series.as_ref().is_some_and(|series| series.episodes_loaded);
+                let cached = CachedTitleDetails::from_dto(&details, initial_poster.as_deref());
+                if let Some(cb) = &on_backdrop {
+                    cb.emit(cached.backdrop.clone());
+                } else {
+                    standalone_handle.set(cached.backdrop.clone());
+                }
+                if let Some(cache_cb) = on_cache_details.as_ref().filter(|_| complete) {
+                    cache_cb.emit((kind, virtual_id, cached));
+                }
+                state_handle.set(match series.clone() {
+                    Some(series) => DetailLoadState::Series(series, !complete),
+                    None => DetailLoadState::Movie(details.clone()),
+                });
+                if complete {
+                    return;
+                }
+                shown = Some((details, series));
             }
         });
         // A closed page takes no late answer.
