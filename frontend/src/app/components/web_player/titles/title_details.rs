@@ -654,18 +654,16 @@ fn use_title_detail_loader(
     (state, standalone_backdrop)
 }
 
-/// The genre of the details currently shown for `virtual_id`, trimmed. A
-/// genre that appears first with the provider pass changes this key, so the
-/// related row loads once more; an unchanged genre does not.
+/// The genre of the details currently shown for `virtual_id`, trimmed and empty when there is
+/// none; `None` until the details are there. A genre that appears first with the provider pass
+/// changes this key, so the related row loads once more; an unchanged genre does not.
 fn shown_genre(state: &DetailLoadState, virtual_id: u32) -> Option<String> {
     let details = match state {
         DetailLoadState::Movie(details) => Some(details),
         DetailLoadState::Series(series, _) => Some(&series.details),
         _ => None,
     }?;
-    (details.virtual_id == virtual_id)
-        .then(|| details.genre.as_deref().map(str::trim).filter(|genre| !genre.is_empty()).map(str::to_string))
-        .flatten()
+    (details.virtual_id == virtual_id).then(|| details.genre.as_deref().unwrap_or_default().trim().to_string())
 }
 
 #[hook]
@@ -677,12 +675,16 @@ fn use_related_loader(
 ) -> UseStateHandle<Rc<Vec<Rc<CatalogTitleDto>>>> {
     let related = use_state(|| Rc::new(Vec::<Rc<CatalogTitleDto>>::new()));
     let guard = use_mut_ref(RequestGuard::new);
+    let shown_title = use_mut_ref(|| None::<(TitleKind, u32)>);
     let handle = related.clone();
     let closing = guard.clone();
     use_effect_with((kind, virtual_id, genre_key), move |(kind, virtual_id, genre)| {
         let (kind, virtual_id) = (*kind, *virtual_id);
         let generation = guard.borrow_mut().begin();
-        handle.set(Rc::default());
+        // The row of the same title stays until its new answer is there.
+        if shown_title.borrow_mut().replace((kind, virtual_id)) != Some((kind, virtual_id)) {
+            handle.set(Rc::default());
+        }
         if genre.is_some() {
             spawn_local(async move {
                 let result = service.get_related(kind, virtual_id).await;
@@ -922,13 +924,12 @@ mod tests {
 
     #[test]
     fn shown_genre_only_counts_for_the_shown_title() {
-        let mut details = CatalogDetailsDto::default();
-        details.virtual_id = 7;
-        details.genre = Some(" Drama ".into());
+        let mut details =
+            CatalogDetailsDto { virtual_id: 7, genre: Some(" Drama ".into()), ..CatalogDetailsDto::default() };
         assert_eq!(shown_genre(&DetailLoadState::Movie(details.clone()), 7).as_deref(), Some("Drama"));
         assert_eq!(shown_genre(&DetailLoadState::Movie(details.clone()), 8), None);
         details.genre = Some("  ".into());
-        assert_eq!(shown_genre(&DetailLoadState::Movie(details), 7), None);
+        assert_eq!(shown_genre(&DetailLoadState::Movie(details), 7).as_deref(), Some(""));
         assert_eq!(shown_genre(&DetailLoadState::Loading, 7), None);
         assert_eq!(shown_genre(&DetailLoadState::NotFound, 7), None);
     }

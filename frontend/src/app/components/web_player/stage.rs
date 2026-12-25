@@ -21,6 +21,7 @@ use crate::{
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
 use futures::future::{select, Either};
+use gloo_events::EventListener;
 use gloo_timers::{callback::Interval, future::TimeoutFuture};
 use shared::model::{
     WatchProgressDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
@@ -30,7 +31,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
-use web_sys::Element;
+use web_sys::{window, Element};
 use yew::{platform::spawn_local, prelude::*};
 
 const REPORT_INTERVAL_MS: u32 = 1000;
@@ -783,6 +784,20 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         });
     }
 
+    {
+        // The list belongs to the full screen, so it is closed when that ends.
+        let channels_open = channels_open.setter();
+        use_effect_with((), move |()| {
+            let listener = window().and_then(|win| win.document()).map(|document| {
+                EventListener::new(&document, "fullscreenchange", move |_| {
+                    if !media::is_fullscreen() {
+                        channels_open.set(false);
+                    }
+                })
+            });
+            move || drop(listener)
+        });
+    }
     {
         let player = Rc::clone(&player);
         use_effect_with((props.item.clone(), props.progress), move |(item, progress)| {

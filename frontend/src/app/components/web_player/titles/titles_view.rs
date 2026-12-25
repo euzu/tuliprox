@@ -652,9 +652,12 @@ fn use_card_callbacks(kind: TitleKind, preview: &TitlePreviewHandle, nav: CardNa
         let saved_focus_id = nav.saved_focus_id;
         use_callback(kind, move |item: Rc<CatalogTitleDto>, _| {
             preview.emit(TitlePreviewEvent::OpenDetail(Rc::clone(&item)));
-            *saved_scroll_top.borrow_mut() = grid_scroll_ref.cast::<HtmlElement>().map_or(0, |el| el.scroll_top());
-            *saved_window_scroll_y.borrow_mut() = window().and_then(|win| win.scroll_y().ok()).unwrap_or(0.0);
-            *saved_focus_id.borrow_mut() = Some(item.virtual_id);
+            // A title opened from the details of another one keeps the place in the grid.
+            if let Some(grid) = grid_scroll_ref.cast::<HtmlElement>() {
+                *saved_scroll_top.borrow_mut() = grid.scroll_top();
+                *saved_window_scroll_y.borrow_mut() = window().and_then(|win| win.scroll_y().ok()).unwrap_or(0.0);
+                *saved_focus_id.borrow_mut() = Some(item.virtual_id);
+            }
             selected_detail.set(Some(item));
         })
     };

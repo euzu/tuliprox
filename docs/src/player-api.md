@@ -1268,9 +1268,10 @@ The related routes (`/api/v1/me/catalog/movies/{virtual_id}/related` and `/api/v
 answer a plain array of at most `20` visible titles of the same kind that share a genre with the named title, in the
 same item shape as the newest routes. The genres come from the stored details (`genre` text such as `Drama, Thriller`),
 split at `,`, `/`, `|`, `;` and `&`, trimmed and compared without case. Titles are ordered by the number of shared
-genres, then by the higher rating, then in playlist order; the named title itself is left out. A title without a
-stored genre, or without a match, answers an empty array. Like the other catalog routes they answer from stored data
-only and never contact the provider. An unknown or hidden title answers `404` like the detail routes.
+genres, then by the higher rating, then in playlist order; the named title itself is left out. Many providers name no
+genre in their lists. When the named title or the other one has no stored genre, being in the same group is enough;
+such titles come last. Like the other catalog routes they answer from stored data only and never contact the
+provider. An unknown or hidden title answers `404` like the detail routes.
 
 The detail routes answer the stored details of one visible title. Fields that are not stored are omitted:
 

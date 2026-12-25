@@ -637,16 +637,19 @@ async fn scan_newest(
 
 const RELATED_LIMIT: usize = 20;
 
-/// The genre names of one stored genre text, split and lowercased for comparison.
-fn parse_genres(text: &str) -> HashSet<String> {
-    text.split(|c| matches!(c, ',' | '/' | '|' | ';' | '&'))
-        .map(|part| part.trim().to_lowercase())
+/// The genre names of one stored genre text.
+fn genre_names(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split([',', '/', '|', ';', '&', '\u{60c}', '\u{3001}', '\u{ff0c}'])
+        .map(str::trim)
         .filter(|part| !part.is_empty())
-        .collect()
 }
+
+/// The genre names of one stored genre text, lowercased for comparison.
+fn parse_genres(text: &str) -> HashSet<String> { genre_names(text).map(str::to_lowercase).collect() }
 
 /// One related title kept while scanning. The better title compares greater:
 /// more shared genres first, then the higher rating, then playlist order.
+/// Titles that are only in the same group share no genre, so they come last.
 struct RelatedEntry {
     shared: usize,
     rating_bits: u64,
@@ -672,20 +675,41 @@ impl Ord for RelatedEntry {
     fn cmp(&self, other: &Self) -> Ordering { self.key().cmp(&other.key()) }
 }
 
+/// The title that related ones are looked up for.
+struct RelatedTarget {
+    virtual_id: u32,
+    genres: HashSet<String>,
+    group: String,
+}
+
+impl RelatedTarget {
+    /// The number of genres a title shares with the target. Many providers name no genre in
+    /// their lists: when one of the two has none, being in the same group is enough.
+    fn shared_genres(&self, view: CatalogRecordRef<'_>) -> Option<usize> {
+        let names = genre_names(view.genre().unwrap_or_default());
+        if self.genres.is_empty() || names.clone().next().is_none() {
+            return (view.group() == self.group).then_some(0);
+        }
+        // Compared letter by letter: a scan reads every title and copies none of their genres.
+        let shares =
+            |genre: &&String| names.clone().any(|name| name.chars().flat_map(char::to_lowercase).eq(genre.chars()));
+        Some(self.genres.iter().filter(shares).count()).filter(|shared| *shared > 0)
+    }
+}
+
 /// Keeps only the best `limit` related records in a bounded min-heap: the
 /// worst kept entry on top, replaced whenever a better record arrives.
 struct RelatedBuilder {
     limit: usize,
-    target_id: u32,
-    target_genres: HashSet<String>,
+    target: RelatedTarget,
     replace_rating: bool,
     next_order: usize,
     heap: BinaryHeap<Reverse<RelatedEntry>>,
 }
 
 impl RelatedBuilder {
-    fn new(limit: usize, target_id: u32, target_genres: HashSet<String>, replace_rating: bool) -> Self {
-        Self { limit, target_id, target_genres, replace_rating, next_order: 0, heap: BinaryHeap::with_capacity(limit) }
+    fn new(limit: usize, target: RelatedTarget, replace_rating: bool) -> Self {
+        Self { limit, target, replace_rating, next_order: 0, heap: BinaryHeap::with_capacity(limit) }
     }
 
     /// Takes one visible record; the scan always continues to the end. The
@@ -693,16 +717,13 @@ impl RelatedBuilder {
     fn take(&mut self, view: CatalogRecordRef<'_>) -> bool {
         let order = self.next_order;
         self.next_order += 1;
-        if view.virtual_id() == self.target_id {
+        if view.virtual_id() == self.target.virtual_id {
             return true;
         }
-        let Some(genre) = view.genre() else { return true };
-        let shared = parse_genres(genre).intersection(&self.target_genres).count();
-        if shared == 0 {
-            return true;
-        }
-        let rating_bits =
-            listing_rating(view.properties(), self.replace_rating).filter(|rating| *rating > 0.0).map_or(0, f64::to_bits);
+        let Some(shared) = self.target.shared_genres(view) else { return true };
+        let rating_bits = listing_rating(view.properties(), self.replace_rating)
+            .filter(|rating| *rating > 0.0)
+            .map_or(0, f64::to_bits);
         let candidate = (shared, rating_bits, Reverse(order));
         let enters = self.heap.len() < self.limit || self.heap.peek().is_some_and(|worst| candidate > worst.0.key());
         if enters {
@@ -722,17 +743,16 @@ impl RelatedBuilder {
     }
 }
 
-/// Reads the titles related to one title by its stored genres, keeping only
+/// Reads the titles related to one title by its stored genres and its group, keeping only
 /// the best `limit` records while scanning the target playlist once.
 async fn scan_related(
     app_state: &AppState,
     api_user: &ApiUserContext,
     access: &CatalogAccess<'_>,
-    target_id: u32,
-    target_genres: HashSet<String>,
+    target: RelatedTarget,
     replace_rating: bool,
 ) -> Result<Vec<CatalogRecord>, TuliproxError> {
-    let mut builder = RelatedBuilder::new(RELATED_LIMIT, target_id, target_genres, replace_rating);
+    let mut builder = RelatedBuilder::new(RELATED_LIMIT, target, replace_rating);
     scan_catalog_records(app_state, api_user, access.cluster(), |view| {
         if !view.matches(access, None, None, true) {
             return true;
@@ -1084,13 +1104,14 @@ async fn get_catalog_related(
     virtual_id: u32,
 ) -> Result<Response, Response> {
     let target = load_visible_record(app_state, api_user, virtual_id, kind).await?;
-    let target_genres = target.view().genre().map_or_else(HashSet::new, parse_genres);
-    if target_genres.is_empty() {
-        return Ok(Json(Vec::<CatalogTitleDto>::new()).into_response());
-    }
+    let target = RelatedTarget {
+        virtual_id,
+        genres: target.view().genre().map_or_else(HashSet::new, parse_genres),
+        group: target.group().to_string(),
+    };
     let access = CatalogAccess::new(app_state, api_user, kind).await;
     let replace_rating = app_state.app_config.config.load().replace_xtream_rating();
-    match scan_related(app_state, api_user, &access, virtual_id, target_genres, replace_rating).await {
+    match scan_related(app_state, api_user, &access, target, replace_rating).await {
         Ok(records) => {
             let pictures = CatalogPictures::new(app_state);
             let items: Vec<CatalogTitleDto> =
@@ -1273,10 +1294,7 @@ pub async fn get_movie_related(
     api_user: ApiUserContext,
     Path(virtual_id): Path<u32>,
 ) -> Response {
-    match get_catalog_related(&app_state, &api_user, CatalogKind::Movies, virtual_id).await {
-        Ok(response) => response,
-        Err(response) => response,
-    }
+    get_catalog_related(&app_state, &api_user, CatalogKind::Movies, virtual_id).await.unwrap_or_else(|refused| refused)
 }
 
 pub async fn get_series_related(
@@ -1284,10 +1302,7 @@ pub async fn get_series_related(
     api_user: ApiUserContext,
     Path(virtual_id): Path<u32>,
 ) -> Response {
-    match get_catalog_related(&app_state, &api_user, CatalogKind::Series, virtual_id).await {
-        Ok(response) => response,
-        Err(response) => response,
-    }
+    get_catalog_related(&app_state, &api_user, CatalogKind::Series, virtual_id).await.unwrap_or_else(|refused| refused)
 }
 
 pub async fn get_movies(
@@ -2924,7 +2939,7 @@ mod tests {
                 movie_genre_rating(208, "Movies", "Early Movie", 2, Some("Drama"), Some(9.0)),
                 movie_genre_rating(202, "Movies", "Late Movie", 3, Some("drama"), Some(9.0)),
                 movie_genre_rating(203, "Movies", "Slash Movie", 4, Some("thriller / Action"), Some(7.0)),
-                movie_genre_rating(204, "Movies", "Both Movie", 5, Some("Action & Drama | Thriller"), Some(5.0)),
+                movie_genre_rating(204, "Movies", "Both Movie", 5, Some("Action & Drama \u{60c} Thriller"), Some(5.0)),
                 movie_genre_rating(207, "Movies", "Rated Movie", 6, Some("DRAMA; thriller"), Some(9.5)),
                 movie_genre_rating(205, "Movies", "Other Movie", 7, Some("Comedy"), Some(10.0)),
                 movie_genre_rating(206, "Docs", "Hidden Movie", 8, Some("Drama, Thriller"), Some(10.0)),
@@ -2935,18 +2950,19 @@ mod tests {
         let router = catalog_router(&env);
 
         // Two shared genres beat one; then the higher rating; equal ratings keep playlist order.
-        // The target itself and titles without a shared genre never appear.
+        // Titles of the same group without a genre follow. The target itself and titles with
+        // other genres never appear.
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201/related", &env.bob_token).await;
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(title_ids(&titles), vec![206, 207, 204, 208, 202, 203]);
+        assert_eq!(title_ids(&titles), vec![206, 207, 204, 208, 202, 203, 209, 210]);
         assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(206));
 
         // Alice may only see the Movies group: the hidden title stays out.
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201/related", &env.alice_token).await;
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(title_ids(&titles), vec![207, 204, 208, 202, 203]);
+        assert_eq!(title_ids(&titles), vec![207, 204, 208, 202, 203, 209, 210]);
 
         // A hidden target answers like an absent one, as in the details route.
         let (hidden_status, hidden_body) =
@@ -2959,11 +2975,11 @@ mod tests {
         let body: Value = serde_json::from_slice(&missing_body).unwrap();
         assert_eq!(body, json!({ "error": "not_found" }));
 
-        // A target without a genre answers an empty list.
+        // A target without a genre gets the titles of its group.
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/210/related", &env.bob_token).await;
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(titles, Vec::<CatalogTitleDto>::new());
+        assert_eq!(title_ids(&titles), vec![205, 209, 207, 208, 202, 201, 203, 204]);
 
         // Carol has no web player right; id 0 is a parameter error like in the details route.
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201/related", &env.carol_token).await;
@@ -3008,7 +3024,7 @@ mod tests {
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/301/related", &env.bob_token).await;
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(title_ids(&titles), vec![302, 303]);
+        assert_eq!(title_ids(&titles), vec![302, 303, 305]);
 
         // Only the best twenty of the twenty-five matches stay.
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/401/related", &env.bob_token).await;
