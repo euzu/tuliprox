@@ -5008,6 +5008,11 @@ components:
         replaces:
           type: string
           description: Session that ends with this start and hands over its place.
+        start_secs:
+          type: integer
+          minimum: 0
+          description: >-
+            Second a film or an episode begins with. Only counts for titles whose answer has a `part`.
 
     WebPlayerSessionDto:
       type: object
@@ -5033,6 +5038,19 @@ components:
           type: boolean
         heartbeat_secs:
           type: integer
+        part:
+          type: object
+          description: >-
+            Only for a film or an episode the server puts into another container. The stream begins with a second of the film and
+            cannot be searched beyond what has been loaded.
+          required: [offset_secs]
+          properties:
+            offset_secs:
+              type: integer
+              description: Second of the film the stream begins with.
+            duration_secs:
+              type: integer
+              description: Length of the whole film. Missing when nobody knows.
 
     WebPlayerErrorDto:
       type: object

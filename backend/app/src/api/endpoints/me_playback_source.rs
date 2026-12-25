@@ -92,6 +92,9 @@ impl OwnConnection {
         let _ = timeout(CLOSE_PATIENCE * 3, closed).await;
     }
 
+    /// Fires when somebody ends the stream, not when its body was read or dropped.
+    pub fn ended(&self) -> CancellationToken { self.closed.clone() }
+
     /// The viewer, but on this connection.
     pub fn identify(&self, mut fingerprint: Fingerprint) -> Fingerprint {
         fingerprint.addr = self.addr;
