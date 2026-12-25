@@ -40,7 +40,7 @@ use shared::{
 };
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     sync::Arc,
 };
 use tuliprox_core::model::{ProxyUserCredentials, VodCatalogueSources};
@@ -287,6 +287,15 @@ impl<'a> CatalogRecordRef<'a> {
 
     /// The stored `added` value as unix seconds, when it reads as a number.
     pub(super) fn added_seconds(&self) -> Option<i64> { catalog_added(self.properties())?.trim().parse::<i64>().ok() }
+
+    /// The genre text stored in the details of this record.
+    pub(super) fn genre(&self) -> Option<&'a str> {
+        match self.properties()? {
+            StreamProperties::Video(video) => video.details.as_ref().and_then(|details| details.genre.as_deref()),
+            StreamProperties::Series(series) => series.genre.as_deref(),
+            _ => None,
+        }
+    }
 
     /// Whether this record may be seen by the caller, optionally under a group and search text.
     pub(super) fn matches(
@@ -616,6 +625,134 @@ async fn scan_newest(
     limit: usize,
 ) -> Result<Vec<CatalogRecord>, TuliproxError> {
     let mut builder = NewestBuilder::new(limit);
+    scan_catalog_records(app_state, api_user, access.cluster(), |view| {
+        if !view.matches(access, None, None, true) {
+            return true;
+        }
+        builder.take(view)
+    })
+    .await?;
+    Ok(builder.records())
+}
+
+const RELATED_LIMIT: usize = 20;
+
+/// The genre names of one stored genre text.
+fn genre_names(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split([',', '/', '|', ';', '&', '\u{60c}', '\u{3001}', '\u{ff0c}'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+}
+
+/// The genre names of one stored genre text, lowercased for comparison.
+fn parse_genres(text: &str) -> HashSet<String> { genre_names(text).map(str::to_lowercase).collect() }
+
+/// One related title kept while scanning. The better title compares greater:
+/// more shared genres first, then the higher rating, then playlist order.
+/// Titles that are only in the same group share no genre, so they come last.
+struct RelatedEntry {
+    shared: usize,
+    rating_bits: u64,
+    order: usize,
+    record: CatalogRecord,
+}
+
+impl RelatedEntry {
+    fn key(&self) -> (usize, u64, Reverse<usize>) { (self.shared, self.rating_bits, Reverse(self.order)) }
+}
+
+impl PartialEq for RelatedEntry {
+    fn eq(&self, other: &Self) -> bool { self.key() == other.key() }
+}
+
+impl Eq for RelatedEntry {}
+
+impl PartialOrd for RelatedEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for RelatedEntry {
+    fn cmp(&self, other: &Self) -> Ordering { self.key().cmp(&other.key()) }
+}
+
+/// The title that related ones are looked up for.
+struct RelatedTarget {
+    virtual_id: u32,
+    genres: HashSet<String>,
+    group: String,
+}
+
+impl RelatedTarget {
+    /// The number of genres a title shares with the target. Many providers name no genre in
+    /// their lists: when one of the two has none, being in the same group is enough.
+    fn shared_genres(&self, view: CatalogRecordRef<'_>) -> Option<usize> {
+        let names = genre_names(view.genre().unwrap_or_default());
+        if self.genres.is_empty() || names.clone().next().is_none() {
+            return (view.group() == self.group).then_some(0);
+        }
+        // Compared letter by letter: a scan reads every title and copies none of their genres.
+        let shares =
+            |genre: &&String| names.clone().any(|name| name.chars().flat_map(char::to_lowercase).eq(genre.chars()));
+        Some(self.genres.iter().filter(shares).count()).filter(|shared| *shared > 0)
+    }
+}
+
+/// Keeps only the best `limit` related records in a bounded min-heap: the
+/// worst kept entry on top, replaced whenever a better record arrives.
+struct RelatedBuilder {
+    limit: usize,
+    target: RelatedTarget,
+    replace_rating: bool,
+    next_order: usize,
+    heap: BinaryHeap<Reverse<RelatedEntry>>,
+}
+
+impl RelatedBuilder {
+    fn new(limit: usize, target: RelatedTarget, replace_rating: bool) -> Self {
+        Self { limit, target, replace_rating, next_order: 0, heap: BinaryHeap::with_capacity(limit) }
+    }
+
+    /// Takes one visible record; the scan always continues to the end. The
+    /// record is copied only when it enters the heap.
+    fn take(&mut self, view: CatalogRecordRef<'_>) -> bool {
+        let order = self.next_order;
+        self.next_order += 1;
+        if view.virtual_id() == self.target.virtual_id {
+            return true;
+        }
+        let Some(shared) = self.target.shared_genres(view) else { return true };
+        let rating_bits = listing_rating(view.properties(), self.replace_rating)
+            .filter(|rating| *rating > 0.0)
+            .map_or(0, f64::to_bits);
+        let candidate = (shared, rating_bits, Reverse(order));
+        let enters = self.heap.len() < self.limit || self.heap.peek().is_some_and(|worst| candidate > worst.0.key());
+        if enters {
+            if self.heap.len() >= self.limit {
+                let _ = self.heap.pop();
+            }
+            self.heap.push(Reverse(RelatedEntry { shared, rating_bits, order, record: CatalogRecord::from(view) }));
+        }
+        true
+    }
+
+    /// The kept records, best first.
+    fn records(self) -> Vec<CatalogRecord> {
+        let mut entries: Vec<RelatedEntry> = self.heap.into_iter().map(|entry| entry.0).collect();
+        entries.sort_unstable_by(|a, b| b.cmp(a));
+        entries.into_iter().map(|entry| entry.record).collect()
+    }
+}
+
+/// Reads the titles related to one title by its stored genres and its group, keeping only
+/// the best `limit` records while scanning the target playlist once.
+async fn scan_related(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    access: &CatalogAccess<'_>,
+    target: RelatedTarget,
+    replace_rating: bool,
+) -> Result<Vec<CatalogRecord>, TuliproxError> {
+    let mut builder = RelatedBuilder::new(RELATED_LIMIT, target, replace_rating);
     scan_catalog_records(app_state, api_user, access.cluster(), |view| {
         if !view.matches(access, None, None, true) {
             return true;
@@ -959,6 +1096,32 @@ async fn get_catalog_newest(
     }
 }
 
+#[allow(clippy::result_large_err)]
+async fn get_catalog_related(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    kind: CatalogKind,
+    virtual_id: u32,
+) -> Result<Response, Response> {
+    let target = load_visible_record(app_state, api_user, virtual_id, kind).await?;
+    let target = RelatedTarget {
+        virtual_id,
+        genres: target.view().genre().map_or_else(HashSet::new, parse_genres),
+        group: target.group().to_string(),
+    };
+    let access = CatalogAccess::new(app_state, api_user, kind).await;
+    let replace_rating = app_state.app_config.config.load().replace_xtream_rating();
+    match scan_related(app_state, api_user, &access, target, replace_rating).await {
+        Ok(records) => {
+            let pictures = CatalogPictures::new(app_state);
+            let items: Vec<CatalogTitleDto> =
+                records.iter().map(|record| title_dto(record, &pictures, replace_rating)).collect();
+            Ok(Json(items).into_response())
+        }
+        Err(_) => Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed_reading_catalog")),
+    }
+}
+
 async fn get_catalog_page(
     app_state: &AppState,
     api_user: &ApiUserContext,
@@ -1126,6 +1289,22 @@ pub async fn get_series_newest(
     get_catalog_newest(&app_state, &api_user, CatalogKind::Series, &query).await
 }
 
+pub async fn get_movie_related(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(virtual_id): Path<u32>,
+) -> Response {
+    get_catalog_related(&app_state, &api_user, CatalogKind::Movies, virtual_id).await.unwrap_or_else(|refused| refused)
+}
+
+pub async fn get_series_related(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path(virtual_id): Path<u32>,
+) -> Response {
+    get_catalog_related(&app_state, &api_user, CatalogKind::Series, virtual_id).await.unwrap_or_else(|refused| refused)
+}
+
 pub async fn get_movies(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
@@ -1184,7 +1363,9 @@ pub fn me_catalog_api_router() -> Router<Arc<AppState>> {
             .route("/movies/newest", get(get_movies_newest))
             .route("/series/newest", get(get_series_newest))
             .route("/movies/{virtual_id}", get(get_movie))
-            .route("/series/{virtual_id}", get(get_series_details_route)),
+            .route("/series/{virtual_id}", get(get_series_details_route))
+            .route("/movies/{virtual_id}/related", get(get_movie_related))
+            .route("/series/{virtual_id}/related", get(get_series_related)),
     )
 }
 
@@ -2553,6 +2734,65 @@ mod tests {
 
     fn title_ids(titles: &[CatalogTitleDto]) -> Vec<u32> { titles.iter().map(|title| title.virtual_id).collect() }
 
+    fn movie_genre_rating(
+        vid: u32,
+        group: &str,
+        title: &str,
+        ordinal: u32,
+        genre: Option<&str>,
+        rating: Option<f64>,
+    ) -> XtreamPlaylistItem {
+        let mut item = movie_item(vid, group, title, ordinal);
+        if let Some(StreamProperties::Video(video)) = &mut item.additional_properties {
+            video.rating = rating;
+            if let Some(details) = &mut video.details {
+                details.genre = genre.map(Arc::from);
+            }
+        }
+        item
+    }
+
+    fn series_genre_rating(
+        vid: u32,
+        group: &str,
+        title: &str,
+        ordinal: u32,
+        genre: Option<&str>,
+        rating: f64,
+    ) -> XtreamPlaylistItem {
+        let mut item = series_item(vid, group, title, ordinal, None);
+        if let Some(StreamProperties::Series(series)) = &mut item.additional_properties {
+            series.genre = genre.map(Arc::from);
+            series.rating = rating;
+        }
+        item
+    }
+
+    fn m3u_genre_rating(
+        vid: u32,
+        group: &str,
+        title: &str,
+        ordinal: u32,
+        genre: Option<&str>,
+        rating: f64,
+    ) -> M3uPlaylistItem {
+        let mut item = m3u_item(
+            vid,
+            group,
+            title,
+            ordinal,
+            PlaylistItemType::Video,
+            StreamProperties::Video(Box::new(video_props(vid, title))),
+        );
+        if let Some(StreamProperties::Video(video)) = &mut item.additional_properties {
+            video.rating = Some(rating);
+            if let Some(details) = &mut video.details {
+                details.genre = genre.map(Arc::from);
+            }
+        }
+        item
+    }
+
     #[tokio::test]
     async fn catalog_newest_order_limit_filter_and_rights() {
         let env = setup_catalog_env();
@@ -2686,5 +2926,133 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(title_ids(&titles), vec![202, 201]);
+    }
+
+    #[tokio::test]
+    async fn catalog_related_order_hidden_unknown_and_no_genre() {
+        let env = setup_catalog_env();
+        seed_xtream_disk(
+            &env,
+            XtreamCluster::Video,
+            vec![
+                movie_genre_rating(201, "Movies", "Target Movie", 1, Some("Drama, Thriller"), Some(8.0)),
+                movie_genre_rating(208, "Movies", "Early Movie", 2, Some("Drama"), Some(9.0)),
+                movie_genre_rating(202, "Movies", "Late Movie", 3, Some("drama"), Some(9.0)),
+                movie_genre_rating(203, "Movies", "Slash Movie", 4, Some("thriller / Action"), Some(7.0)),
+                movie_genre_rating(204, "Movies", "Both Movie", 5, Some("Action & Drama \u{60c} Thriller"), Some(5.0)),
+                movie_genre_rating(207, "Movies", "Rated Movie", 6, Some("DRAMA; thriller"), Some(9.5)),
+                movie_genre_rating(205, "Movies", "Other Movie", 7, Some("Comedy"), Some(10.0)),
+                movie_genre_rating(206, "Docs", "Hidden Movie", 8, Some("Drama, Thriller"), Some(10.0)),
+                movie_genre_rating(209, "Movies", "Genreless Movie", 9, None, Some(10.0)),
+                movie_genre_rating(210, "Movies", "No Genre Target", 10, None, Some(8.0)),
+            ],
+        );
+        let router = catalog_router(&env);
+
+        // Two shared genres beat one; then the higher rating; equal ratings keep playlist order.
+        // Titles of the same group without a genre follow. The target itself and titles with
+        // other genres never appear.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201/related", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![206, 207, 204, 208, 202, 203, 209, 210]);
+        assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(206));
+
+        // Alice may only see the Movies group: the hidden title stays out.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201/related", &env.alice_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![207, 204, 208, 202, 203, 209, 210]);
+
+        // A hidden target answers like an absent one, as in the details route.
+        let (hidden_status, hidden_body) =
+            request(&router, "GET", "/api/v1/me/catalog/movies/206/related", &env.alice_token).await;
+        let (missing_status, missing_body) =
+            request(&router, "GET", "/api/v1/me/catalog/movies/9999/related", &env.bob_token).await;
+        assert_eq!(hidden_status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+        assert_eq!(hidden_body, missing_body);
+        let body: Value = serde_json::from_slice(&missing_body).unwrap();
+        assert_eq!(body, json!({ "error": "not_found" }));
+
+        // A target without a genre gets the titles of its group.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/210/related", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![205, 209, 207, 208, 202, 201, 203, 204]);
+
+        // Carol has no web player right; id 0 is a parameter error like in the details route.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/201/related", &env.carol_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({ "error": "forbidden" }));
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/0/related", &env.bob_token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({ "error": "invalid_virtual_id" }));
+    }
+
+    #[tokio::test]
+    async fn catalog_related_series_and_limit() {
+        let env = setup_catalog_env();
+        seed_xtream_disk(
+            &env,
+            XtreamCluster::Series,
+            vec![
+                series_genre_rating(301, "Series", "Target Show", 1, Some("Sci-Fi, Drama"), 8.0),
+                series_genre_rating(302, "Series", "Both Show", 2, Some("Drama / Sci-Fi"), 5.0),
+                series_genre_rating(303, "Series", "One Show", 3, Some("sci-fi"), 9.5),
+                series_genre_rating(304, "Series", "Other Show", 4, Some("Comedy"), 10.0),
+                series_genre_rating(305, "Series", "Genreless Show", 5, None, 10.0),
+            ],
+        );
+        let mut movies = vec![movie_genre_rating(401, "Movies", "Target Movie", 1, Some("Drama"), Some(8.0))];
+        for index in 0..25_u32 {
+            let vid = 500 + index;
+            movies.push(movie_genre_rating(
+                vid,
+                "Movies",
+                &format!("Related {index}"),
+                index + 2,
+                Some("Drama"),
+                Some(8.5),
+            ));
+        }
+        seed_xtream_disk(&env, XtreamCluster::Video, movies);
+        let router = catalog_router(&env);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/301/related", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![302, 303, 305]);
+
+        // Only the best twenty of the twenty-five matches stay.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/401/related", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        let expected: Vec<u32> = (500..520).collect();
+        assert_eq!(title_ids(&titles), expected);
+    }
+
+    #[tokio::test]
+    async fn catalog_related_m3u_only() {
+        let env = setup_catalog_env();
+        seed_m3u_disk(
+            &env,
+            "m3uonly",
+            vec![
+                m3u_genre_rating(401, "Movies", "Target Movie", 1, Some("Drama, Thriller"), 8.0),
+                m3u_genre_rating(402, "Movies", "Both Movie", 2, Some("thriller & drama"), 5.0),
+                m3u_genre_rating(403, "Movies", "One Movie", 3, Some("Drama"), 9.5),
+                m3u_genre_rating(404, "Movies", "Other Movie", 4, Some("Comedy"), 10.0),
+            ],
+        );
+        let router = catalog_router(&env);
+
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/movies/401/related", &env.eve_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(title_ids(&titles), vec![402, 403]);
+        assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(402));
     }
 }

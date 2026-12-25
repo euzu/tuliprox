@@ -3616,6 +3616,7 @@
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Başlık bulunamadı",
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Başlık ayrıntıları yüklenemedi",
     "WEB_PLAYER_NO_EPISODES": "Kullanılabilir bölüm yok",
+    "WEB_PLAYER_MORE_LIKE_THIS": "Bunun gibileri",
     "WEB_PLAYER_SEASON_NUMBER": "Sezon {season}",
     "WEB_PLAYER_PLAY_EPISODE": "{episode}. bölümü oynat: {title}",
     "WEB_PLAYER_HOME": "Ana sayfa",

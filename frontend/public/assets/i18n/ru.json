@@ -3608,6 +3608,7 @@
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Запись не найдена",
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Не удалось загрузить сведения о записи",
     "WEB_PLAYER_NO_EPISODES": "Нет доступных эпизодов",
+    "WEB_PLAYER_MORE_LIKE_THIS": "Ещё похожее",
     "WEB_PLAYER_SEASON_NUMBER": "Сезон {season}",
     "WEB_PLAYER_PLAY_EPISODE": "Воспроизвести эпизод {episode}: {title}",
     "WEB_PLAYER_HOME": "Главная",

@@ -3616,6 +3616,7 @@
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Titre introuvable",
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Échec du chargement des détails du titre",
     "WEB_PLAYER_NO_EPISODES": "Aucun épisode disponible",
+    "WEB_PLAYER_MORE_LIKE_THIS": "Plus comme ceci",
     "WEB_PLAYER_SEASON_NUMBER": "Saison {season}",
     "WEB_PLAYER_PLAY_EPISODE": "Lire l'épisode {episode} : {title}",
     "WEB_PLAYER_HOME": "Accueil",

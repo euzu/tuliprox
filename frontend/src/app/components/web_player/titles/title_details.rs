@@ -1,6 +1,6 @@
 use super::{
     super::{
-        home::is_forbidden_error,
+        home::{catalog_entry, is_forbidden_error, HomeAction, HomeRow, RowStatus},
         progress::{
             episode_progress_percent, format_playback_time, progress_list_complete, resume_position_secs,
             PlayProgressTarget, PROGRESS_LIST_LIMIT,
@@ -17,7 +17,7 @@ use crate::{
     app::components::{web_player::FavouriteButton, AppIcon, LoadingIndicator, NoContent, TabItem, TabSet, TextButton},
     error::Error,
     hooks::use_key_down,
-    i18n::{use_translation, YewI18n},
+    i18n::{use_active_locale, use_translation, YewI18n},
     services::{TitleKind, WebCatalogService, WebProgressService},
 };
 use shared::model::{
@@ -54,6 +54,9 @@ pub struct TitleDetailsProps {
     pub on_backdrop: Option<Callback<Option<BackdropImage>>>,
     #[prop_or_default]
     pub on_cache_details: Option<Callback<(TitleKind, u32, CachedTitleDetails)>>,
+    /// Opens the details of a related title the way the poster grid opens them.
+    #[prop_or_default]
+    pub on_open_title: Option<Callback<Rc<CatalogTitleDto>>>,
 }
 
 #[derive(Properties, Clone)]
@@ -431,6 +434,7 @@ struct DetailBodyArgs<'a> {
     on_poster_error: Callback<Event>,
     on_play: &'a Callback<PlayRequest>,
     on_retry: Callback<()>,
+    related: Html,
 }
 
 fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
@@ -476,14 +480,19 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
                     next_episode: None,
                 },
             ));
-            render_details_hero(
-                args.translate,
-                PlayerFavouriteKind::Movie,
-                details,
-                args.poster_broken,
-                args.on_poster_error,
-                play_action,
-            )
+            html! {
+                <>
+                    { render_details_hero(
+                        args.translate,
+                        PlayerFavouriteKind::Movie,
+                        details,
+                        args.poster_broken,
+                        args.on_poster_error,
+                        play_action,
+                    ) }
+                    { args.related }
+                </>
+            }
         }
         DetailLoadState::Series(series, loading) => {
             let active_season_num = (**args.active_season)
@@ -535,6 +544,7 @@ fn render_detail_body(args: DetailBodyArgs<'_>) -> Html {
                         *loading,
                         args.on_play,
                     ) }
+                    { args.related }
                 </>
             }
         }
@@ -642,6 +652,57 @@ fn use_title_detail_loader(
     });
 
     (state, standalone_backdrop)
+}
+
+/// The genre of the details currently shown for `virtual_id`, trimmed and empty when there is
+/// none; `None` until the details are there. A genre that appears first with the provider pass
+/// changes this key, so the related row loads once more; an unchanged genre does not.
+fn shown_genre(state: &DetailLoadState, virtual_id: u32) -> Option<String> {
+    let details = match state {
+        DetailLoadState::Movie(details) => Some(details),
+        DetailLoadState::Series(series, _) => Some(&series.details),
+        _ => None,
+    }?;
+    (details.virtual_id == virtual_id).then(|| details.genre.as_deref().unwrap_or_default().trim().to_string())
+}
+
+#[hook]
+fn use_related_loader(
+    kind: TitleKind,
+    virtual_id: u32,
+    genre_key: Option<String>,
+    service: Rc<WebCatalogService>,
+) -> UseStateHandle<Rc<Vec<Rc<CatalogTitleDto>>>> {
+    let related = use_state(|| Rc::new(Vec::<Rc<CatalogTitleDto>>::new()));
+    let guard = use_mut_ref(RequestGuard::new);
+    let shown_title = use_mut_ref(|| None::<(TitleKind, u32)>);
+    let handle = related.clone();
+    let closing = guard.clone();
+    use_effect_with((kind, virtual_id, genre_key), move |(kind, virtual_id, genre)| {
+        let (kind, virtual_id) = (*kind, *virtual_id);
+        let generation = guard.borrow_mut().begin();
+        // The row of the same title stays until its new answer is there.
+        if shown_title.borrow_mut().replace((kind, virtual_id)) != Some((kind, virtual_id)) {
+            handle.set(Rc::default());
+        }
+        if genre.is_some() {
+            spawn_local(async move {
+                let result = service.get_related(kind, virtual_id).await;
+                if !guard.borrow().is_current(generation) {
+                    return;
+                }
+                // An empty answer or a failure simply leaves the row out.
+                if let Ok(Some(items)) = result {
+                    handle.set(Rc::new(items.into_iter().map(Rc::new).collect()));
+                }
+            });
+        }
+        // A title that was left takes no late answer.
+        move || {
+            closing.borrow_mut().begin();
+        }
+    });
+    related
 }
 
 /// Notes a user without the right to save positions; every other error leaves them unknown.
@@ -755,6 +816,39 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
         Rc::clone(&progress_service),
         progress_gate,
     );
+    let related_items =
+        use_related_loader(props.kind, props.virtual_id, shown_genre(&state, props.virtual_id), Rc::clone(&service));
+    let related_entries = use_memo((props.kind, (*related_items).clone()), |(kind, items)| {
+        Rc::new(items.iter().map(|item| Rc::new(catalog_entry(*kind, item))).collect::<Vec<_>>())
+    });
+    let related_mirror = use_mut_ref(|| Rc::new(Vec::<Rc<CatalogTitleDto>>::new()));
+    *related_mirror.borrow_mut() = (*related_items).clone();
+    let on_activate = {
+        let mirror = related_mirror.clone();
+        let on_open_title = props.on_open_title.clone();
+        use_callback(on_open_title.clone(), move |action: HomeAction, _| {
+            if let (Some(open), HomeAction::OpenTitle { virtual_id, .. }) = (&on_open_title, &action) {
+                if let Some(item) = mirror.borrow().iter().find(|item| item.virtual_id == *virtual_id) {
+                    open.emit(Rc::clone(item));
+                }
+            }
+        })
+    };
+    let is_rtl = use_active_locale().dir == "rtl";
+    let related_row = if props.on_open_title.is_some() && !related_entries.is_empty() {
+        html! {
+            <HomeRow
+                key="related"
+                heading={translate.t("LABEL.WEB_PLAYER_MORE_LIKE_THIS")}
+                status={RowStatus::Loaded(related_entries.len())}
+                items={(*related_entries).clone()}
+                {is_rtl}
+                on_activate={on_activate.clone()}
+            />
+        }
+    } else {
+        Html::default()
+    };
 
     {
         let (on_back, covered) = (props.on_back.clone(), props.covered);
@@ -791,6 +885,7 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
         on_poster_error: handle_poster_error,
         on_play: &props.on_play,
         on_retry: handle_retry,
+        related: related_row,
     });
 
     let content = html! {
@@ -826,6 +921,18 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_genre_only_counts_for_the_shown_title() {
+        let mut details =
+            CatalogDetailsDto { virtual_id: 7, genre: Some(" Drama ".into()), ..CatalogDetailsDto::default() };
+        assert_eq!(shown_genre(&DetailLoadState::Movie(details.clone()), 7).as_deref(), Some("Drama"));
+        assert_eq!(shown_genre(&DetailLoadState::Movie(details.clone()), 8), None);
+        details.genre = Some("  ".into());
+        assert_eq!(shown_genre(&DetailLoadState::Movie(details), 7).as_deref(), Some(""));
+        assert_eq!(shown_genre(&DetailLoadState::Loading, 7), None);
+        assert_eq!(shown_genre(&DetailLoadState::NotFound, 7), None);
+    }
 
     #[test]
     fn only_a_refused_read_counts_as_an_answer() {
