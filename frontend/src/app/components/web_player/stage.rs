@@ -5,7 +5,9 @@ use super::{
         self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoTracksPayload,
     },
     position_bar::FilmBar,
-    progress::{PartEnd, PlayProgressTarget, PlaybackSample, ProgressSaveState, SaveJob, SAVE_INTERVAL_MS},
+    progress::{
+        PartEnd, PlayProgressTarget, PlaybackSample, ProgressSaveState, SaveJob, SAVE_INTERVAL_MS, STUCK_SAVE_MS,
+    },
     tracks::{
         store_audio_preference, store_subtitle_off, store_subtitle_preference, StoredChoice, StoredTrackPreferences,
         WebPlayerTracks,
@@ -18,6 +20,7 @@ use crate::{
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
+use futures::future::{select, Either};
 use gloo_timers::{callback::Interval, future::TimeoutFuture};
 use shared::model::{
     WatchProgressDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
@@ -118,6 +121,9 @@ struct ProgressRunner {
     gate: WebProgressGate,
     state: RefCell<ProgressSaveState>,
     observer: RefCell<Option<Weak<ProgressObserver>>>,
+    /// Whether the picture of this session has played. A start that the browser refused
+    /// sends no heartbeat, so its place on the server ends by itself.
+    has_played: Cell<bool>,
     /// Told whether the picture ended (`true`) or plays again (`false`).
     ended_mirror: Rc<RefCell<Option<Callback<bool>>>>,
 }
@@ -134,6 +140,7 @@ impl ProgressRunner {
             gate,
             state: RefCell::new(state),
             observer: RefCell::default(),
+            has_played: Cell::default(),
             ended_mirror: Rc::default(),
         }
     }
@@ -195,16 +202,8 @@ impl ProgressRunner {
         Err(false)
     }
 
-    fn attach_session(
-        self: &Rc<Self>,
-        video: &Element,
-        part: Option<WebPlayerPartDto>,
-        enabled: bool,
-    ) -> Option<(u64, Rc<ProgressObserver>)> {
-        if !enabled {
-            *self.observer.borrow_mut() = None;
-            return None;
-        }
+    fn attach_session(self: &Rc<Self>, video: &Element, part: Option<WebPlayerPartDto>) -> (u64, Rc<ProgressObserver>) {
+        self.has_played.set(false);
         let generation = self.state.borrow().current_generation();
         let runner_events = Rc::clone(self);
         let attached = AttachedProgress::attach(video, move |payload: VideoProgressPayload| {
@@ -214,7 +213,7 @@ impl ProgressRunner {
         let interval = Interval::new(SAVE_INTERVAL_MS, move || runner_tick.on_tick());
         let observer = Rc::new(ProgressObserver { attached, part, _interval: interval });
         *self.observer.borrow_mut() = Some(Rc::downgrade(&observer));
-        Some((generation, observer))
+        (generation, observer)
     }
 
     fn emit_ended(&self, ended: bool) {
@@ -246,7 +245,9 @@ impl ProgressRunner {
                     self.seek_to(secs);
                 }
             }
-            VideoEventKind::Pause | VideoEventKind::Seeked => self.record(sample),
+            VideoEventKind::Pause => self.record(sample),
+            // A jump alone saves nothing; 5s must play at the new place first.
+            VideoEventKind::Seeked => self.state.borrow_mut().note_seek(sample.position_secs),
             VideoEventKind::Ended => match part.map_or(PartEnd::Over, |part| payload.sample().part_end(part)) {
                 PartEnd::Over => {
                     self.record(sample);
@@ -263,7 +264,10 @@ impl ProgressRunner {
                     }
                 }
             },
-            VideoEventKind::Play => self.emit_ended(false),
+            VideoEventKind::Play => {
+                self.has_played.set(true);
+                self.emit_ended(false);
+            }
         }
     }
 
@@ -318,11 +322,24 @@ impl ProgressRunner {
         spawn_local(async move {
             let mut current = Some(job);
             while let Some(job) = current {
-                let outcome = runner.service.save(job.kind, job.item_id, &job.dto).await;
-                if outcome == SaveProgressOutcome::Forbidden {
-                    runner.gate.mark_forbidden();
+                let service = runner.service.clone();
+                let (kind, item_id, dto) = (job.kind, job.item_id, job.dto.clone());
+                let save = Box::pin(async move { service.save(kind, item_id, &dto).await });
+                match select(save, TimeoutFuture::new(STUCK_SAVE_MS)).await {
+                    Either::Left((outcome, _)) => {
+                        if outcome == SaveProgressOutcome::Forbidden {
+                            runner.gate.mark_forbidden();
+                        }
+                        current = runner.state.borrow_mut().finish_save(&job, outcome);
+                    }
+                    Either::Right(((), save)) => {
+                        current = runner.state.borrow_mut().expire_stuck_save(&job);
+                        // The request may still reach the server, its answer no longer counts.
+                        spawn_local(async move {
+                            save.await;
+                        });
+                    }
                 }
-                current = runner.state.borrow_mut().finish_save(&job, outcome);
             }
             runner.gate.save_ended();
         });
@@ -777,7 +794,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         Shown::Playing(session) => Some(Rc::clone(session)),
         _ => None,
     };
-    let progress_enabled = props.progress.is_some();
     let report = props.on_playback.clone().map(|on_playback| (props.item.clone(), on_playback));
     {
         let player = Rc::clone(&player);
@@ -800,6 +816,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 );
                 let (heartbeat_player, id) = (Rc::clone(&player), session.session_id.clone());
                 let heartbeat = Interval::new(session.heartbeat_secs.max(1) * 1000, move || {
+                    if !heartbeat_player.progress.has_played.get() {
+                        return;
+                    }
                     let (player, id) = (Rc::clone(&heartbeat_player), id.clone());
                     spawn_local(async move {
                         // A failed request is tried again with the next beat.
@@ -808,7 +827,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                         }
                     });
                 });
-                let observer = player.progress.attach_session(&video, session.part, progress_enabled);
+                let observer = player.progress.attach_session(&video, session.part);
                 *player.video.borrow_mut() = Some(video.clone());
                 let reporter = report.map(|(title, on_playback)| PlaybackReporter::attach(&video, title, on_playback));
                 let holder = Rc::clone(&tracks_holder);
@@ -843,9 +862,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             move || {
                 if let Some((title, timers, observer, player, holder)) = running {
                     *holder.borrow_mut() = None;
-                    if let Some((session_gen, obs)) = observer {
-                        player.progress.detach_session(session_gen, obs);
-                    }
+                    let (generation, observer) = observer;
+                    player.progress.detach_session(generation, observer);
                     *player.video.borrow_mut() = None;
                     drop(timers);
                     drop(title);

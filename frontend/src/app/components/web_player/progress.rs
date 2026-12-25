@@ -14,10 +14,12 @@ pub const RESUME_MIN_SECS: u32 = 30;
 pub const WATCHED_PERCENT: u64 = 95;
 pub const SAVE_INTERVAL_MS: u32 = 15_000;
 pub const SAVE_MIN_DELTA_SECS: u32 = 5;
+/// Seconds that must play at a jump target before that place is saved.
+const SEEK_PLAY_SECS: u32 = 5;
 pub const PROGRESS_LIST_LIMIT: usize = 200;
 const SAVE_WAIT_STEP_MS: u32 = 50;
 const SAVE_WAIT_STEPS: usize = 40;
-const STUCK_SAVE_MS: u32 = 10_000;
+pub const STUCK_SAVE_MS: u32 = 10_000;
 
 /// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
 pub const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
@@ -137,6 +139,8 @@ impl PlaybackSample {
 /// Queued or in-flight `PUT /api/v1/me/progress/{kind}/{item_id}` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveJob {
+    /// Given by the queue, 0 before that.
+    pub id: u64,
     pub generation: u64,
     pub kind: WatchProgressKind,
     pub item_id: u32,
@@ -216,6 +220,8 @@ struct ActiveTitle {
     saved_entry: Option<(u32, Option<u32>, bool)>,
     video_duration_secs: Option<u32>,
     resume_applied: bool,
+    /// Place of the last jump, held back until 5s played there.
+    seek_hold: Option<u32>,
 }
 
 impl ActiveTitle {
@@ -235,6 +241,7 @@ impl ActiveTitle {
             saved_entry,
             video_duration_secs: None,
             resume_applied,
+            seek_hold: None,
         }
     }
 
@@ -251,9 +258,29 @@ impl ActiveTitle {
         (target > 0).then_some(target)
     }
 
+    /// Whether `sample` still sits at a jump target where less than 5s played.
+    /// The end of the title always counts.
+    fn seek_blocks(&self, sample: PlaybackSample) -> bool {
+        !sample.ended && self.seek_hold.is_some_and(|at| sample.position_secs < at.saturating_add(SEEK_PLAY_SECS))
+    }
+
+    /// Records `sample` as the latest one. A sample from the held place once 5s played
+    /// there (or the end) releases the hold.
+    fn note_sample(&mut self, sample: PlaybackSample) {
+        if !self.seek_blocks(sample) {
+            self.seek_hold = None;
+        }
+        self.latest_sample = Some(sample);
+    }
+
     fn build_save_job(&self, generation: u64, sample: PlaybackSample) -> Option<SaveJob> {
         // Until the title went on at its saved position, the picture stands at the start.
         if self.item_id == 0 || !self.resume_applied {
+            return None;
+        }
+        // After a jump nothing was played at the new place yet, so the last played
+        // position stays saved until 5s played there.
+        if self.seek_blocks(sample) {
             return None;
         }
         let watched = is_watched_position(sample.position_secs, sample.duration_secs, sample.ended);
@@ -264,6 +291,7 @@ impl ActiveTitle {
         }
         let duration_secs = sample.duration_secs.filter(|&d| d > 0);
         Some(SaveJob {
+            id: 0,
             generation,
             kind: self.kind,
             item_id: self.item_id,
@@ -281,6 +309,7 @@ impl ActiveTitle {
 #[derive(Debug, Default)]
 pub struct ProgressSaveState {
     generation: u64,
+    next_job_id: u64,
     active: Option<ActiveTitle>,
     in_flight: Option<SaveJob>,
     pending: VecDeque<SaveJob>,
@@ -362,6 +391,15 @@ impl ProgressSaveState {
         if let Some(active) = &mut self.active {
             let sample = active.latest_sample.unwrap_or_default();
             active.latest_sample = Some(PlaybackSample { position_secs: secs, ended: false, ..sample });
+            active.seek_hold = Some(secs);
+        }
+    }
+
+    /// The viewer jumped to `secs`. That place is saved only after 5s played there,
+    /// so leaving right after the jump keeps the last played position.
+    pub fn note_seek(&mut self, secs: u32) {
+        if let Some(active) = &mut self.active {
+            active.seek_hold = Some(secs);
         }
     }
 
@@ -372,7 +410,7 @@ impl ProgressSaveState {
         }
         let generation = self.generation;
         let active = self.active.as_mut()?;
-        active.latest_sample = Some(sample);
+        active.note_sample(sample);
         let job = active.build_save_job(generation, sample)?;
         self.enqueue_job(job)
     }
@@ -385,7 +423,7 @@ impl ProgressSaveState {
         let generation = self.generation;
         let active = self.active.as_mut()?;
         let effective = sample.or(active.latest_sample)?;
-        active.latest_sample = Some(effective);
+        active.note_sample(effective);
         let job = active.build_save_job(generation, effective)?;
         self.enqueue_job(job)
     }
@@ -412,7 +450,12 @@ impl ProgressSaveState {
     }
 
     /// Completes the current in-flight save and returns the next queued job to start, if any.
+    /// The answer of a save the queue has moved past changes nothing: a newer job may be
+    /// flying already, and this answer speaks for an older position.
     pub fn finish_save(&mut self, completed: &SaveJob, outcome: SaveProgressOutcome) -> Option<SaveJob> {
+        if !self.flies(completed) {
+            return None;
+        }
         self.in_flight = None;
         match outcome {
             SaveProgressOutcome::Forbidden => {
@@ -429,6 +472,25 @@ impl ProgressSaveState {
             }
             SaveProgressOutcome::Failed => {}
         }
+        self.take_next_job()
+    }
+
+    /// Gives up on the in-flight save that hung and returns the next queued job to start,
+    /// if any. Nothing is recorded for the stuck job, so the next sample asks again.
+    /// Its late answer is turned away by `finish_save`.
+    pub fn expire_stuck_save(&mut self, stuck: &SaveJob) -> Option<SaveJob> {
+        if !self.flies(stuck) {
+            return None;
+        }
+        self.in_flight = None;
+        self.take_next_job()
+    }
+
+    /// Whether `job` is the save flying now, by the number it got in the queue.
+    fn flies(&self, job: &SaveJob) -> bool { self.in_flight.as_ref().is_some_and(|flying| flying.id == job.id) }
+
+    /// Pops the next queued job that still needs sending, marks it flying, and returns it.
+    fn take_next_job(&mut self) -> Option<SaveJob> {
         while let Some(next) = self.pending.pop_front() {
             if self.forbidden {
                 self.pending.clear();
@@ -452,7 +514,9 @@ impl ProgressSaveState {
         None
     }
 
-    fn enqueue_job(&mut self, job: SaveJob) -> Option<SaveJob> {
+    fn enqueue_job(&mut self, mut job: SaveJob) -> Option<SaveJob> {
+        self.next_job_id += 1;
+        job.id = self.next_job_id;
         if self.in_flight.is_none() {
             self.in_flight = Some(job.clone());
             return Some(job);
@@ -510,8 +574,10 @@ mod tests {
         assert_eq!(state.reached_secs(), Some(300));
 
         state.go_on_at(1200);
-        let saved = state.flush_active(None).map(|job| job.dto.position_secs);
-        assert_eq!(saved, Some(1200));
+        assert_eq!(state.flush_active(None), None, "nothing was played there yet");
+        assert_eq!(state.record_sample(sample(1204, Some(5400), false)), None);
+        let saved = state.record_sample(sample(1205, Some(5400), false)).map(|job| job.dto.position_secs);
+        assert_eq!(saved, Some(1205));
     }
 
     #[test]
@@ -795,5 +861,80 @@ mod tests {
         gate.save_ended();
         assert_eq!(waiting.as_mut().now_or_never(), Some(()));
         assert!(block_on(gate.wait_saves_with(|_| async {})));
+    }
+
+    #[test]
+    fn late_answer_of_a_replaced_save_does_not_change_newer_state() {
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let job1 = state.record_sample(sample(15, Some(1000), false)).expect("first save");
+        assert_eq!(state.record_sample(sample(120, Some(1000), false)), None);
+        let job2 = state.finish_save(&job1, SaveProgressOutcome::Failed).expect("second save");
+        assert_eq!(job2.dto.position_secs, 120);
+        assert_eq!(state.record_sample(sample(180, Some(1000), false)), None);
+        assert_eq!(state.finish_save(&job1, SaveProgressOutcome::Saved), None, "late answer starts nothing");
+        let job3 = state.finish_save(&job2, SaveProgressOutcome::Saved).expect("queued save");
+        assert_eq!(job3.dto.position_secs, 180);
+        assert_eq!(state.finish_save(&job3, SaveProgressOutcome::Saved), None);
+        assert_eq!(state.record_sample(sample(184, Some(1000), false)), None);
+        assert_eq!(state.record_sample(sample(185, Some(1000), false)).map(|job| job.dto.position_secs), Some(185));
+    }
+
+    #[test]
+    fn stuck_save_expires_and_the_queue_goes_on() {
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let stuck = state.record_sample(sample(15, Some(1000), false)).expect("first save");
+        assert_eq!(state.record_sample(sample(120, Some(1000), false)), None);
+        let next = state.expire_stuck_save(&stuck).expect("queued save starts");
+        assert_eq!(next.dto.position_secs, 120);
+        assert_eq!(state.expire_stuck_save(&stuck), None, "already replaced");
+        assert_eq!(state.record_sample(sample(180, Some(1000), false)), None, "the next save still flies");
+        assert_eq!(state.finish_save(&stuck, SaveProgressOutcome::Saved), None, "late answer");
+        let queued = state.finish_save(&next, SaveProgressOutcome::Saved).expect("queued save");
+        assert_eq!(queued.dto.position_secs, 180);
+        assert_eq!(state.finish_save(&queued, SaveProgressOutcome::Saved), None);
+        assert_eq!(state.record_sample(sample(184, Some(1000), false)), None);
+        let retry = state.record_sample(sample(185, Some(1000), false)).expect("save at 185");
+        assert_eq!(state.expire_stuck_save(&retry), None, "nothing queued behind it");
+        assert_eq!(
+            state.record_sample(sample(185, Some(1000), false)).map(|job| job.dto.position_secs),
+            Some(185),
+            "expiry recorded nothing, so the same place is asked again"
+        );
+    }
+
+    #[test]
+    fn seek_holds_the_save_until_five_seconds_were_played_there() {
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let played = state.record_sample(sample(100, Some(1000), false)).expect("played save");
+        assert_eq!(state.finish_save(&played, SaveProgressOutcome::Saved), None);
+
+        state.note_seek(500);
+        assert_eq!(state.record_sample(sample(500, Some(1000), false)), None, "the jump place itself");
+        assert_eq!(state.record_sample(sample(504, Some(1000), false)), None, "less than 5s played there");
+        assert_eq!(state.flush_active(Some(sample(504, Some(1000), false))), None, "leaving keeps 100");
+        assert_eq!(state.prepare_leave_keepalive(Some(sample(504, Some(1000), false))), None);
+
+        let jumped = state.record_sample(sample(505, Some(1000), false)).expect("save after 5s there");
+        assert_eq!(jumped.dto.position_secs, 505);
+        assert_eq!(state.finish_save(&jumped, SaveProgressOutcome::Saved), None);
+
+        state.note_seek(200);
+        assert_eq!(state.record_sample(sample(204, Some(1000), false)), None, "backwards jump held too");
+        assert_eq!(state.record_sample(sample(205, Some(1000), false)).map(|job| job.dto.position_secs), Some(205));
+    }
+
+    #[test]
+    fn ended_after_a_seek_saves_at_once() {
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let played = state.record_sample(sample(100, Some(1000), false)).expect("played save");
+        assert_eq!(state.finish_save(&played, SaveProgressOutcome::Saved), None);
+        state.note_seek(500);
+        let ended = state.record_sample(sample(502, Some(1000), true)).expect("end saves");
+        assert_eq!(ended.dto.position_secs, 502);
+        assert_eq!(ended.dto.watched, Some(true));
     }
 }
