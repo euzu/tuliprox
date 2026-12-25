@@ -166,7 +166,7 @@ pub struct ApiStreamRequest<'a> {
     pub stream_id: &'a str,
     pub action_path: &'a str,
     /// The action path with its start in UTC, for a player that shows the archive of the channel itself. The start in
-    /// `action_path` follows the clock of the guide, and a configured replay from the movies does not take over.
+    /// `action_path` follows the clock of the guide, and the movie of a configured replay does not take over.
     pub own_archive: Option<&'a str>,
 }
 
@@ -477,20 +477,17 @@ async fn xtream_player_api_stream_with_query(
 
     let provider_action_path;
     if stream_req.context == ApiStreamContext::Timeshift {
-        let movie = if stream_req.own_archive.is_some() {
-            Ok(None)
-        } else {
-            super::vod_catchup::resolve_timeshift_movie(
-                app_state,
-                &target,
-                &user,
-                published_live.then_some(&pli),
-                &resolved_target,
-                stream_req.action_path,
-            )
-            .await
-        };
-        match movie {
+        let movie = super::vod_catchup::resolve_timeshift_movie(
+            app_state,
+            &target,
+            &user,
+            published_live.then_some(&pli),
+            &resolved_target,
+            stream_req.action_path,
+        )
+        .await;
+        // What a configured replay refuses stays refused, but its movie is nothing the player could show here.
+        match movie.map(|movie| movie.filter(|_| stream_req.own_archive.is_none())) {
             Ok(Some(movie)) => {
                 // Continue through normal movie admission and playback, without the live URL or suffix.
                 pli = movie;

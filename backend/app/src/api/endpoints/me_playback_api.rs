@@ -444,7 +444,7 @@ async fn open_stream(
     headers: HeaderMap,
 ) -> Result<(Body, SoundConversion), WebPlayerRefusalDto> {
     let session = app_state.player_sessions.get(&session_id).ok_or(WebPlayerRefusalDto::SourceFailed)?;
-    let connection = OwnConnection::open(&app_state.connection_manager).await;
+    let connection = OwnConnection::open(&app_state.connection_manager, &app_state.player_sessions, &session_id).await;
     let fingerprint = connection.identify(fingerprint);
     let response = open_title(&app_state, &session_id, &session, &item, fingerprint, &headers, false)
         .await
@@ -475,7 +475,6 @@ fn watch_session(app_state: &Arc<AppState>, username: String, session_id: String
 async fn close_streams(app_state: &AppState, username: &str, session_id: &str) {
     // Archives put their kind in front of the identity.
     let identities = ["", "catchup|", "m3u-catchup|"].map(|kind| format!("{kind}tp:{session_id}"));
-    let mut closing = Vec::new();
     for stream in app_state.active_users.user_streams(username).await {
         if stream
             .session_token
@@ -483,9 +482,6 @@ async fn close_streams(app_state: &AppState, username: &str, session_id: &str) {
             .is_some_and(|token| identities.iter().any(|identity| token.starts_with(identity)))
         {
             kick_stream(app_state, &stream, 0, StreamEndedReason::Stopped).await;
-            if OwnConnection::owns(&stream.addr) {
-                closing.push(stream.addr);
-            }
         }
     }
     for identity in &identities {
@@ -493,9 +489,7 @@ async fn close_streams(app_state: &AppState, username: &str, session_id: &str) {
             terminate_session_token(app_state, username, &token).await;
         }
     }
-    for addr in closing {
-        OwnConnection::wait_until_closed(&app_state.connection_manager, &addr).await;
-    }
+    OwnConnection::wait_until_closed(&app_state.player_sessions, session_id).await;
 }
 
 async fn keep_session(

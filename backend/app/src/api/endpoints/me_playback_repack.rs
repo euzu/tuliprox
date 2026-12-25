@@ -21,7 +21,7 @@ use log::debug;
 use shared::{model::WebPlayerRefusalDto, utils::generate_random_string};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::Poll,
@@ -91,8 +91,8 @@ struct FilmSource {
     fingerprint: Fingerprint,
     headers: HeaderMap,
     answer: OneAnswer,
-    /// The connection of the last answer.
-    connection: AsyncMutex<Option<(SocketAddr, CancellationToken)>>,
+    /// Whether somebody ended the last answer. Held while the next one is opened.
+    ended: AsyncMutex<CancellationToken>,
 }
 
 async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Response {
@@ -107,19 +107,16 @@ async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Resp
             headers.insert(name, value.clone());
         }
     }
-    let manager = &source.app_state.connection_manager;
-    let mut last = source.connection.lock().await;
+    let AppState { connection_manager, player_sessions, .. } = &*source.app_state;
+    let mut ended = source.ended.lock().await;
     source.answer.close();
-    if let Some((addr, ended)) = last.take() {
-        // Somebody ended the stream. ffmpeg takes that for a broken connection and asks again.
-        if ended.is_cancelled() {
-            *last = Some((addr, ended));
-            return StatusCode::GONE.into_response();
-        }
-        OwnConnection::wait_until_closed(manager, &addr).await;
+    // ffmpeg takes a stream that was ended for a broken connection and asks again.
+    if ended.is_cancelled() {
+        return StatusCode::GONE.into_response();
     }
-    let connection = OwnConnection::open(manager).await;
-    *last = Some(connection.watch());
+    OwnConnection::wait_until_closed(player_sessions, &source.session_id).await;
+    let connection = OwnConnection::open(connection_manager, player_sessions, &source.session_id).await;
+    *ended = connection.ended();
     let fingerprint = connection.identify(source.fingerprint.clone());
     open_title(&source.app_state, &source.session_id, &session, &source.item, fingerprint, &headers, false)
         .await
@@ -231,7 +228,7 @@ pub(super) async fn open_repacked(request: RepackRequest) -> Result<(Body, Sound
         fingerprint,
         headers,
         answer: OneAnswer::default(),
-        connection: AsyncMutex::default(),
+        ended: AsyncMutex::default(),
     };
     let url = serve_film(film, stop.clone()).await.map_err(failed)?;
     let film = stop.drop_guard();
