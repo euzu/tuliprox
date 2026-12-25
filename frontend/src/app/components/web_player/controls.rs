@@ -51,14 +51,14 @@ pub(super) struct KeyGuard {
 }
 
 impl KeyGuard {
-    /// The guard of a press that reached the window. An open dialog keeps the keys for itself.
+    /// The guard of a press that reached the window. An open dialog or menu keeps the keys for itself.
     pub fn of(event: &KeyboardEvent, is_live: bool, pip_enabled: bool) -> Self {
         Self {
             ctrl: event.ctrl_key(),
             alt: event.alt_key(),
             meta: event.meta_key(),
             default_prevented: event.default_prevented(),
-            target_blocked: takes_letters(event) || media::dialog_open(),
+            target_blocked: takes_letters(event) || media::dialog_open() || media::popup_menu_open(),
             on_control: is_interactive_target(event) && !media::was_clicked(event.target()),
             is_live,
             channel_step: false,

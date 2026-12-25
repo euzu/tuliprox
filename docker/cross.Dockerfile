@@ -8,7 +8,7 @@
 # =================================================================
 
 # The cross image provides the target compiler and sysroot, but no Rust toolchain.
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-toolchain
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS rust-toolchain
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -57,7 +57,7 @@ RUN mkdir -p frontend/src backend/app/src/tools tools/tuliprox-testkit/src && \
 # -----------------------------------------------------------------
 # Stage 1: Build the Rust binary for production
 # -----------------------------------------------------------------
-FROM ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:5a6b112c159e123735aacde8e5f23b4d369adbb824f778b6c7539e5800e9da71 AS rust-build
+FROM ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:3e281e02fc0f00f8e82f1d3451092299382acf482a4b242e677d96a781aefddb AS rust-build
 
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
@@ -170,7 +170,7 @@ RUN set -eu; \
 # -----------------------------------------------------------------
 # Final Image #1: Debugging Environment (Alpine-based)
 # -----------------------------------------------------------------
-FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS debug
+FROM rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS debug
 
 # For Alpine, the correct target architecture uses 'musl'
 ARG RUST_TARGET=x86_64-unknown-linux-musl
