@@ -3607,6 +3607,7 @@
     "WEB_PLAYER_KEY_MUTE": "Couper ou réactiver le son",
     "WEB_PLAYER_KEY_SEEK": "Reculer ou avancer de 10 secondes",
     "WEB_PLAYER_KEY_CHANNEL": "Chaîne précédente ou suivante",
+    "WEB_PLAYER_KEY_CHANNELS": "Liste des chaînes (plein écran)",
     "WEB_PLAYER_KEY_ESCAPE": "Quitter le plein écran, puis revenir",
     "WEB_PLAYER_NEXT_EPISODE_IN": "L'épisode suivant commence dans {seconds} secondes",
     "WEB_PLAYER_PLAY_NEXT_NOW": "Lire l'épisode suivant maintenant",

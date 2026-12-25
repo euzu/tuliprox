@@ -3607,6 +3607,7 @@
     "WEB_PLAYER_KEY_MUTE": "Sesi kapat veya aç",
     "WEB_PLAYER_KEY_SEEK": "10 saniye geri veya ileri",
     "WEB_PLAYER_KEY_CHANNEL": "Önceki veya sonraki kanal",
+    "WEB_PLAYER_KEY_CHANNELS": "Kanal listesi (tam ekran)",
     "WEB_PLAYER_KEY_ESCAPE": "Tam ekrandan çık, sonra geri dön",
     "WEB_PLAYER_NEXT_EPISODE_IN": "Sonraki bölüm {seconds} saniye içinde başlayacak",
     "WEB_PLAYER_PLAY_NEXT_NOW": "Sonraki bölümü şimdi oynat",

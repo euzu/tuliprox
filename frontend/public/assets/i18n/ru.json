@@ -3599,6 +3599,7 @@
     "WEB_PLAYER_KEY_MUTE": "Выключить или включить звук",
     "WEB_PLAYER_KEY_SEEK": "Назад или вперёд на 10 секунд",
     "WEB_PLAYER_KEY_CHANNEL": "Предыдущий или следующий канал",
+    "WEB_PLAYER_KEY_CHANNELS": "Список каналов (полный экран)",
     "WEB_PLAYER_KEY_ESCAPE": "Выйти из полноэкранного режима, затем назад",
     "WEB_PLAYER_NEXT_EPISODE_IN": "Следующий эпизод начнётся через {seconds} секунд",
     "WEB_PLAYER_PLAY_NEXT_NOW": "Воспроизвести следующий эпизод сейчас",

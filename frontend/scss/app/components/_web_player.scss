@@ -189,6 +189,12 @@
     gap: var(--gap-small) var(--gap-large);
   }
 
+  // Beside the page the channels are listed already.
+  &__channels,
+  &__channels-button {
+    display: none;
+  }
+
   &:fullscreen {
     height: 100%;
     background-color: var(--background-color);
@@ -198,9 +204,24 @@
       aspect-ratio: auto;
 
       video {
+        flex: 1 1 0;
+        min-width: 0;
         height: 100%;
         aspect-ratio: auto;
       }
+    }
+
+    .tp__web-player-stage__channels {
+      display: block;
+      flex: 0 0 auto;
+      align-self: stretch;
+      width: min(20rem, 45%);
+      padding: var(--padding-small);
+      overflow-y: auto;
+    }
+
+    .tp__web-player-stage__channels-button {
+      display: flex;
     }
   }
 }

@@ -19,6 +19,8 @@ pub(super) enum PlayerAction {
     /// Relative seek in seconds; never offered for live.
     SeekBy(i32),
     TogglePictureInPicture,
+    /// Channel list beside the picture in full screen.
+    ToggleChannels,
     /// Previous channel of the loaded group.
     ChannelUp,
     /// Next channel of the loaded group.
@@ -81,6 +83,7 @@ pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction>
         "p" | "P" if guard.pip_enabled => Some(PlayerAction::TogglePictureInPicture),
         "ArrowLeft" if !guard.is_live => Some(PlayerAction::SeekBy(-SEEK_STEP_SECS)),
         "ArrowRight" if !guard.is_live => Some(PlayerAction::SeekBy(SEEK_STEP_SECS)),
+        "c" | "C" if guard.is_live => Some(PlayerAction::ToggleChannels),
         "PageUp" if guard.is_live => Some(PlayerAction::ChannelUp),
         "PageDown" if guard.is_live => Some(PlayerAction::ChannelDown),
         _ => None,
@@ -88,13 +91,14 @@ pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction>
 }
 
 /// One shortcut row of the help dialog: the keys and the i18n key of the action.
-pub(super) const SHORTCUT_HELP: [(&str, &str); 7] = [
+pub(super) const SHORTCUT_HELP: [(&str, &str); 8] = [
     ("Space, K", "LABEL.WEB_PLAYER_KEY_PAUSE"),
     ("F", "LABEL.WEB_PLAYER_FULLSCREEN"),
     ("M", "LABEL.WEB_PLAYER_KEY_MUTE"),
     ("\u{2190} \u{2192}", "LABEL.WEB_PLAYER_KEY_SEEK"),
     ("P", "LABEL.WEB_PLAYER_PICTURE_IN_PICTURE"),
     ("PageUp, PageDown", "LABEL.WEB_PLAYER_KEY_CHANNEL"),
+    ("C", "LABEL.WEB_PLAYER_KEY_CHANNELS"),
     ("Esc", "LABEL.WEB_PLAYER_KEY_ESCAPE"),
 ];
 
@@ -157,6 +161,8 @@ mod tests {
         assert_eq!(action_for_key("PageUp", live), Some(PlayerAction::ChannelUp));
         assert_eq!(action_for_key("PageDown", live), Some(PlayerAction::ChannelDown));
         assert_eq!(action_for_key("ArrowLeft", live), None);
+        assert_eq!(action_for_key("c", live), Some(PlayerAction::ToggleChannels));
+        assert_eq!(action_for_key("c", guard()), None);
         assert_eq!(action_for_key("ArrowRight", live), None);
         assert_eq!(action_for_key(" ", live), Some(PlayerAction::TogglePlay));
         assert_eq!(action_for_key("m", live), Some(PlayerAction::ToggleMute));
