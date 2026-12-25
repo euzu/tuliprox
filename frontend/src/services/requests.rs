@@ -1,4 +1,7 @@
-use crate::error::{Error, ErrorInfo, ErrorSetInfo};
+use crate::{
+    error::{Error, ErrorInfo, ErrorSetInfo},
+    utils::{get_session_storage_item, remove_session_storage_item, set_session_storage_item},
+};
 use futures::channel::oneshot;
 use gloo_net::http::{Request, RequestBuilder, Response};
 use gloo_storage::{LocalStorage, Storage};
@@ -225,9 +228,51 @@ fn status_error(status: u16, message: &str) -> Option<Error> {
 }
 
 const TOKEN_KEY: &str = "tuliprox.token";
-pub fn get_token() -> Option<String> { LocalStorage::get(TOKEN_KEY).ok() }
+/// The token of the proxy user an administrator watches as. It lives in this browser tab only and goes before the own
+/// one, which stays untouched.
+const PLAYER_TOKEN_KEY: &str = "tuliprox.player_token";
+const LEAVE_PLAYER_KEY: &str = "tuliprox.leave_player";
+
+pub fn is_playing_as_user() -> bool { get_session_storage_item(PLAYER_TOKEN_KEY).is_some() }
+
+/// Shows the web player of the user the token belongs to.
+pub fn play_as_user(token: &str) {
+    set_session_storage_item(PLAYER_TOKEN_KEY, token);
+    reload_page();
+}
+
+/// Goes back to the administration. The token is dropped with the next page, a running stream is still ended with it.
+pub fn stop_playing_as_user() {
+    set_session_storage_item(LEAVE_PLAYER_KEY, "1");
+    reload_page();
+}
+
+/// Has to run before the first request of a page.
+pub fn finish_playing_as_user() {
+    if get_session_storage_item(LEAVE_PLAYER_KEY).is_some() {
+        remove_session_storage_item(PLAYER_TOKEN_KEY);
+        remove_session_storage_item(LEAVE_PLAYER_KEY);
+    }
+}
+
+fn reload_page() {
+    if let Some(Err(err)) = web_sys::window().map(|window| window.location().reload()) {
+        warn!("failed to reload the page: {err:?}");
+    }
+}
+
+pub fn get_token() -> Option<String> {
+    get_session_storage_item(PLAYER_TOKEN_KEY).or_else(|| LocalStorage::get(TOKEN_KEY).ok())
+}
 
 pub fn set_token(token: Option<&str>) {
+    if is_playing_as_user() {
+        match token {
+            Some(token) => set_session_storage_item(PLAYER_TOKEN_KEY, token),
+            None => remove_session_storage_item(PLAYER_TOKEN_KEY),
+        }
+        return;
+    }
     if let Some(t) = token {
         if let Err(err) = LocalStorage::set(TOKEN_KEY, String::from(t)) {
             warn!("failed to set token in localStorage: {err:?}");

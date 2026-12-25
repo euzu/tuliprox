@@ -127,6 +127,18 @@ pub struct WebPlayerErrorDto {
     pub error: WebPlayerRefusalDto,
 }
 
+/// A proxy user an administrator can open the web player as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPlayerUserDto {
+    pub username: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPlayerOpenDto {
+    pub username: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

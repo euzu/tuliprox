@@ -9,6 +9,9 @@
   browser cannot play is converted with ffmpeg.
 - **Go on where you stopped.** The web player saves the position of movies and episodes for users with `watch_progress`
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
+- Administrators open the web player from the menu and choose the user to watch as.
+- **Breaking for Player API clients:** the Xtream account info no longer has the deprecated field
+  `server_info.player_api_path`. Read the response header `X-Tuliprox-Player-Api-Path`, which carries the same value.
 - The home page of the web player also shows what is on TV now and your newest recordings.
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
   and starts the next episode when one ends. In full screen the channels of the group open beside the

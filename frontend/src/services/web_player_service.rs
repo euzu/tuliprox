@@ -1,9 +1,14 @@
 use crate::{
     error::Error,
-    services::{get_base_href, request_delete_raw, request_post_raw, request_post_with_error_body, WriteFailure},
+    services::{
+        get_base_href, request_delete_raw, request_get, request_post, request_post_raw, request_post_with_error_body,
+        WriteFailure,
+    },
 };
 use shared::{
-    model::{WebPlayerErrorDto, WebPlayerSessionDto, WebPlayerStartDto},
+    model::{
+        TokenResponse, WebPlayerErrorDto, WebPlayerOpenDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerUserDto,
+    },
     utils::concat_path_leading_slash,
 };
 
@@ -11,6 +16,7 @@ use shared::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebPlayerService {
     sessions_path: String,
+    users_path: String,
     /// The HLS library, delivered with the web UI and loaded with the first title that needs it.
     library_path: String,
 }
@@ -25,6 +31,7 @@ impl WebPlayerService {
     fn with_base(base_href: &str) -> Self {
         Self {
             sessions_path: concat_path_leading_slash(base_href, "api/v1/me/player/sessions"),
+            users_path: concat_path_leading_slash(base_href, "api/v1/web-player/users"),
             library_path: concat_path_leading_slash(base_href, "assets/vendor/hls.min.js"),
         }
     }
@@ -46,6 +53,15 @@ impl WebPlayerService {
     /// `false` when the server no longer knows the session.
     pub async fn heartbeat(&self, session_id: &str) -> Result<bool, Error> {
         request_post_raw(&self.heartbeat_path(session_id), ()).await.map(|response| response.status != 404)
+    }
+
+    /// The users an administrator can open the player as.
+    pub async fn users(&self) -> Result<Vec<WebPlayerUserDto>, Error> {
+        request_get(&self.users_path, None, None).await.map(Option::unwrap_or_default)
+    }
+
+    pub async fn open_as(&self, username: &str) -> Result<Option<TokenResponse>, Error> {
+        request_post(&self.users_path, WebPlayerOpenDto { username: username.to_string() }, None, None).await
     }
 
     pub async fn stop(&self, session_id: &str) -> Result<(), Error> {

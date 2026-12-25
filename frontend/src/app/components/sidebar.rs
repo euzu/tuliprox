@@ -167,6 +167,7 @@ fn nav_sections(access: &NavAccess) -> Vec<NavSection> {
                 (access.system_read, NavEntry::new(ViewType::Logs, "Log", "LABEL.LOGS")),
                 (access.jobs_read, NavEntry::new(ViewType::Jobs, "Hourglass", "LABEL.JOBS")),
                 (access.show_stream_history, NavEntry::new(ViewType::StreamHistory, "Clock", "LABEL.STREAM_HISTORY")),
+                (access.admin, NavEntry::new(ViewType::WebPlayer, "PlayArrowOutline", "LABEL.WEB_PLAYER")),
             ],
         ),
         nav_section(
@@ -584,6 +585,7 @@ mod tests {
                 ViewType::Logs,
                 ViewType::Jobs,
                 ViewType::StreamHistory,
+                ViewType::WebPlayer,
                 ViewType::Rbac,
                 ViewType::Config,
                 ViewType::Plugins,

@@ -2820,6 +2820,7 @@
     "MAPPINGS": "Mapeos",
     "VIEW_TYPE_MAPPINGS": "Mapeos",
     "VIEW_TYPE_TEMPLATES": "Plantillas",
+    "VIEW_TYPE_WEB_PLAYER": "Reproductor web",
     "MAPPINGS_UNSAVED": "Cambios sin guardar",
     "MAPPINGS_TEST_RUN": "Prueba",
     "MAPPINGS_TEST_MAPPING": "Mapping",
@@ -3592,6 +3593,8 @@
     "WEB_PLAYER_TODAY": "Hoy",
     "WEB_PLAYER_PLAY_ARCHIVE": "Reproducir desde el archivo",
     "WEB_PLAYER_BACK_TO_LIVE": "Volver al directo",
+    "WEB_PLAYER_OPEN": "Abrir reproductor",
+    "ADMINISTRATION": "Administración",
     "WEB_PLAYER_FULLSCREEN": "Pantalla completa",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Imagen en imagen",
     "WEB_PLAYER_SHORTCUTS": "Atajos de teclado",
@@ -3633,6 +3636,11 @@
     "WEB_PLAYER_TRACK_NUMBER": "Pista {number}"
   },
   "MESSAGES": {
+    "WEB_PLAYER_CHOOSE_USER": "Elige el usuario con el que quieres ver. El reproductor muestra lo que este usuario puede ver. Los favoritos y las posiciones se guardan para este usuario.",
+    "WEB_PLAYER_USER_MISSING": "¿Falta un usuario? Activa el reproductor web y la API del reproductor en el usuario o en el plan, en Funciones del reproductor.",
+    "WEB_PLAYER_NO_USERS": "Ningún usuario puede usar todavía el reproductor web. Activa el reproductor web y la API del reproductor en un usuario o en un plan, en Funciones del reproductor.",
+    "WEB_PLAYER_USERS_FAILED": "No se pudieron cargar los usuarios.",
+    "WEB_PLAYER_OPEN_FAILED": "No se pudo abrir el reproductor con este usuario. Puede que la cuenta esté limitada a otras redes.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "No hay canales disponibles para ti.",
       "CHOOSE_CHANNEL": "Elige un canal.",

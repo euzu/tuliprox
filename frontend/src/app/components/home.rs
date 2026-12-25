@@ -10,6 +10,7 @@ use crate::{
             mappings::{MappingsView, TemplatesView},
             recording::{RecordingLibraryView, RecordingRulesView},
             theme::Theme,
+            web_player::WebPlayerUserChoice,
             AppIcon, DashboardView, EpgView, ErrorBoundary, HealthBanner, IconButton, JobsView, LanguagePicker,
             LogsView, MetadataQueueView, NoAccess, Panel, ParticleFlowBackground, PlaylistExplorerView,
             PlaylistSettingsView, PlaylistStatsView, PlaylistUpdateView, PluginMenuPage, PluginUiProvider, PluginsView,
@@ -114,7 +115,7 @@ fn is_allowed_home_view(view: ViewType, access: HomeViewAccess) -> bool {
         ViewType::MetadataQueue => access.can_read_playlist,
         ViewType::PlaylistEpg => access.can_read_epg,
         ViewType::FailoverGroups => access.can_read_playlist,
-        ViewType::Rbac => access.is_admin,
+        ViewType::Rbac | ViewType::WebPlayer => access.is_admin,
         ViewType::Plugins => access.can_read_system_status,
         ViewType::RecordingLibrary | ViewType::RecordingRules | ViewType::RecordingRuleForm => {
             access.show_recording && access.can_read_recordings
@@ -145,6 +146,7 @@ fn first_allowed_home_view(access: HomeViewAccess) -> ViewType {
         ViewType::PlaylistEpg,
         ViewType::FailoverGroups,
         ViewType::Rbac,
+        ViewType::WebPlayer,
         ViewType::Plugins,
         ViewType::RecordingLibrary,
         ViewType::RecordingRules,
@@ -763,6 +765,15 @@ pub fn Home() -> Html {
                                        <Panel class="tp__full-width" value={ViewType::PlaylistExplorer.intern()} active={view_page.clone()}>
                                          <ErrorBoundary name={translate.t("LABEL.VIEW_TYPE_PLAYLIST_EXPLORER")}>
                                            <PlaylistExplorerView/>
+                                         </ErrorBoundary>
+                                       </Panel>
+                                       })}
+                                       { html_if!(is_admin, {
+                                       <Panel class="tp__full-width" value={ViewType::WebPlayer.intern()} active={view_page.clone()}>
+                                         <ErrorBoundary name={translate.t("LABEL.WEB_PLAYER")}>
+                                           { html_if!(view_page == ViewType::WebPlayer.intern(), {
+                                             <WebPlayerUserChoice/>
+                                           })}
                                          </ErrorBoundary>
                                        </Panel>
                                        })}

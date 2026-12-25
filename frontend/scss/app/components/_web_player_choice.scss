@@ -1,0 +1,42 @@
+@use '../../size' as size;
+
+.tp__web-player-choice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-default);
+
+  p {
+    max-width: 48rem;
+    margin: 0;
+  }
+
+  &__form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--gap-default);
+    max-width: 48rem;
+
+    .tp__select {
+      flex: 1 1 16rem;
+      min-width: 0;
+    }
+  }
+
+  &__note {
+    color: var(--theme-text-muted);
+  }
+}
+
+// The name of the user an administrator watches as, in the head of the player.
+.tp__web-player-as {
+  overflow: hidden;
+  max-width: 12rem;
+  margin-inline-start: var(--gap-default);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  @media (max-width: size.$mobile-breakpoint) {
+    max-width: 5rem;
+  }
+}

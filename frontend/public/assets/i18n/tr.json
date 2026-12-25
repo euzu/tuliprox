@@ -2823,6 +2823,7 @@
     "MAPPINGS": "Mappings",
     "VIEW_TYPE_MAPPINGS": "Mappings",
     "VIEW_TYPE_TEMPLATES": "Templates",
+    "VIEW_TYPE_WEB_PLAYER": "Web oynatıcı",
     "MAPPINGS_UNSAVED": "Kaydedilmemiş değişiklikler",
     "MAPPINGS_TEST_RUN": "Test çalıştırması",
     "MAPPINGS_TEST_MAPPING": "Eşleme",
@@ -3600,6 +3601,8 @@
     "WEB_PLAYER_TODAY": "Bugün",
     "WEB_PLAYER_PLAY_ARCHIVE": "Arşivden oynat",
     "WEB_PLAYER_BACK_TO_LIVE": "Canlıya dön",
+    "WEB_PLAYER_OPEN": "Oynatıcıyı aç",
+    "ADMINISTRATION": "Yönetim",
     "WEB_PLAYER_FULLSCREEN": "Tam ekran",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Resim içinde resim",
     "WEB_PLAYER_SHORTCUTS": "Klavye kısayolları",
@@ -3641,6 +3644,11 @@
     "WEB_PLAYER_TRACK_NUMBER": "Parça {number}"
   },
   "MESSAGES": {
+    "WEB_PLAYER_CHOOSE_USER": "Hangi kullanıcı olarak izleyeceğini seç. Oynatıcı bu kullanıcının görebildiklerini gösterir. Favoriler ve konumlar bu kullanıcı için kaydedilir.",
+    "WEB_PLAYER_USER_MISSING": "Bir kullanıcı eksik mi? Kullanıcıda veya planda, oynatıcı özellikleri altında web oynatıcısını ve oynatıcı API'sini aç.",
+    "WEB_PLAYER_NO_USERS": "Henüz hiçbir kullanıcı web oynatıcısını kullanamıyor. Bir kullanıcıda veya planda, oynatıcı özellikleri altında web oynatıcısını ve oynatıcı API'sini aç.",
+    "WEB_PLAYER_USERS_FAILED": "Kullanıcılar yüklenemedi.",
+    "WEB_PLAYER_OPEN_FAILED": "Oynatıcı bu kullanıcı olarak açılamadı. Hesap başka ağlarla sınırlı olabilir.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "Senin için kullanılabilir kanal yok.",
       "CHOOSE_CHANNEL": "Bir kanal seç.",

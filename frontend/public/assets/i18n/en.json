@@ -2831,6 +2831,7 @@
     "MAPPINGS": "Mappings",
     "VIEW_TYPE_MAPPINGS": "Mappings",
     "VIEW_TYPE_TEMPLATES": "Templates",
+    "VIEW_TYPE_WEB_PLAYER": "Web player",
     "MAPPINGS_UNSAVED": "Unsaved changes",
     "MAPPINGS_TEST_RUN": "Test run",
     "MAPPINGS_TEST_MAPPING": "Mapping",
@@ -3600,6 +3601,8 @@
     "WEB_PLAYER_TODAY": "Today",
     "WEB_PLAYER_PLAY_ARCHIVE": "Play from archive",
     "WEB_PLAYER_BACK_TO_LIVE": "Back to live",
+    "WEB_PLAYER_OPEN": "Open player",
+    "ADMINISTRATION": "Administration",
     "WEB_PLAYER_FULLSCREEN": "Full screen",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Picture in picture",
     "WEB_PLAYER_SHORTCUTS": "Keyboard shortcuts",
@@ -3641,6 +3644,11 @@
     "WEB_PLAYER_TRACK_NUMBER": "Track {number}"
   },
   "MESSAGES": {
+    "WEB_PLAYER_CHOOSE_USER": "Choose the user to watch as. The player shows what this user may see. Favourites and positions are stored for this user.",
+    "WEB_PLAYER_USER_MISSING": "A user is missing here? Turn on the web player and the player API for the user or the plan, under Player features.",
+    "WEB_PLAYER_NO_USERS": "No user can use the web player yet. Turn on the web player and the player API for a user or a plan, under Player features.",
+    "WEB_PLAYER_USERS_FAILED": "The users could not be loaded.",
+    "WEB_PLAYER_OPEN_FAILED": "The player could not be opened as this user. The account may be limited to other networks.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "No channels are available to you.",
       "CHOOSE_CHANNEL": "Choose a channel.",

@@ -2831,6 +2831,7 @@
     "MAPPINGS": "Mappages",
     "VIEW_TYPE_MAPPINGS": "Mappages",
     "VIEW_TYPE_TEMPLATES": "Modèles",
+    "VIEW_TYPE_WEB_PLAYER": "Lecteur web",
     "MAPPINGS_UNSAVED": "Modifications non enregistrées",
     "MAPPINGS_TEST_RUN": "Essai",
     "MAPPINGS_TEST_MAPPING": "Mapping",
@@ -3600,6 +3601,8 @@
     "WEB_PLAYER_TODAY": "Aujourd'hui",
     "WEB_PLAYER_PLAY_ARCHIVE": "Lire depuis les archives",
     "WEB_PLAYER_BACK_TO_LIVE": "Retour au direct",
+    "WEB_PLAYER_OPEN": "Ouvrir le lecteur",
+    "ADMINISTRATION": "Administration",
     "WEB_PLAYER_FULLSCREEN": "Plein écran",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "Image dans l'image",
     "WEB_PLAYER_SHORTCUTS": "Raccourcis clavier",
@@ -3641,6 +3644,11 @@
     "WEB_PLAYER_TRACK_NUMBER": "Piste {number}"
   },
   "MESSAGES": {
+    "WEB_PLAYER_CHOOSE_USER": "Choisissez l'utilisateur avec lequel regarder. Le lecteur montre ce que cet utilisateur peut voir. Les favoris et les positions sont enregistrés pour cet utilisateur.",
+    "WEB_PLAYER_USER_MISSING": "Il manque un utilisateur ? Activez le lecteur web et l'API du lecteur pour l'utilisateur ou le plan, dans les fonctions du lecteur.",
+    "WEB_PLAYER_NO_USERS": "Aucun utilisateur ne peut encore utiliser le lecteur web. Activez le lecteur web et l'API du lecteur pour un utilisateur ou un plan, dans les fonctions du lecteur.",
+    "WEB_PLAYER_USERS_FAILED": "Les utilisateurs n'ont pas pu être chargés.",
+    "WEB_PLAYER_OPEN_FAILED": "Le lecteur n'a pas pu être ouvert avec cet utilisateur. Le compte est peut-être limité à d'autres réseaux.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "Aucune chaîne n'est disponible pour vous.",
       "CHOOSE_CHANNEL": "Choisissez une chaîne.",

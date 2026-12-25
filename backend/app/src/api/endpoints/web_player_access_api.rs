@@ -1,0 +1,253 @@
+//! Lets an administrator open the web player as one of the proxy users.
+//!
+//! What the player shows, how many streams it may open and where favourites and positions are stored all hang on a proxy
+//! user. The administrator gets a token of the chosen user, the same one a sign-in with the password would give.
+
+use crate::{
+    api::{
+        auth_middleware::{can_api_user_access, validator_admin, ApiUserAccess, VerifiedClaims},
+        model::AppState,
+    },
+    auth::{create_jwt_api_user, Fingerprint},
+    model::ProxyUserCredentials,
+};
+use axum::{
+    extract::{Extension, Json, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use log::{error, info};
+use shared::model::{TokenResponse, UserId, WebPlayerOpenDto, WebPlayerUserDto};
+use std::sync::Arc;
+
+fn may_play(app_state: &AppState, user: &ProxyUserCredentials) -> bool {
+    let config = app_state.app_config.config.load();
+    user.player_features.web_player
+        && can_api_user_access(config.web_ui.as_ref(), user, ApiUserAccess::PlayerApi)
+        && !user.permission_denied(&app_state.app_config)
+        && app_state.app_config.get_target_for_user(&user.username, &user.password).is_some()
+}
+
+/// The users the player can be opened as, by name.
+async fn list_web_player_users(State(app_state): State<Arc<AppState>>) -> Json<Vec<WebPlayerUserDto>> {
+    let api_proxy = app_state.app_config.api_proxy.load();
+    let mut users: Vec<_> = api_proxy
+        .iter()
+        .flat_map(|proxy| &proxy.user)
+        .flat_map(|target| target.credentials.iter().map(move |user| (target, user)))
+        .filter(|(_, user)| may_play(&app_state, user))
+        .map(|(target, user)| WebPlayerUserDto { username: user.username.clone(), target: target.target.clone() })
+        .collect();
+    users.sort_by_cached_key(|user| user.username.to_lowercase());
+    Json(users)
+}
+
+async fn open_web_player(
+    Extension(VerifiedClaims(admin)): Extension<VerifiedClaims>,
+    fingerprint: Fingerprint,
+    State(app_state): State<Arc<AppState>>,
+    Json(request): Json<WebPlayerOpenDto>,
+) -> Response {
+    let Some(user) = app_state.app_config.get_user_credentials(&request.username) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // The networks of the user apply to the administrator too, every call of the player would be refused otherwise.
+    if !may_play(&app_state, &user) || app_state.check_network_access(&user, &fingerprint).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let config = app_state.app_config.config.load();
+    let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match create_jwt_api_user(web_auth, &user.username, UserId::api(&user.username)) {
+        Ok(token) => {
+            info!("'{}' opened the web player as '{}'", admin.username, user.username);
+            Json(TokenResponse { token, username: user.username.clone() }).into_response()
+        }
+        Err(err) => {
+            error!("Cannot issue a web player token: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Only with web authentication: without it there are no tokens a player call could carry.
+pub fn web_player_access_api_register(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/web-player/users", get(list_web_player_users).post(open_web_player))
+        .layer(axum::middleware::from_fn_with_state(Arc::clone(app_state), validator_admin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_player_access_api_register;
+    use crate::{
+        api::{
+            endpoints::me_player_api::me_player_api_register,
+            model::{create_test_app_state, AppState},
+        },
+        auth::{create_jwt_admin, create_jwt_api_user, create_jwt_web_user},
+        model::{ApiProxyConfig, Config, ConfigSource, SourcesConfig},
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        extract::connect_info::MockConnectInfo,
+        http::{Request, StatusCode},
+        Router,
+    };
+    use shared::model::{
+        permission::PERM_ALL, ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus,
+        TargetUserDto, UserId, WebAuthConfigDto, WebUiConfigDto,
+    };
+    use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+    use tower::ServiceExt;
+    use tuliprox_core::model::ConfigTarget;
+
+    fn user(username: &str, web_player: bool) -> ProxyUserCredentialsDto {
+        ProxyUserCredentialsDto {
+            username: username.to_string(),
+            password: "pass".to_string(),
+            ui_enabled: true,
+            player_features: Some(PlayerFeaturesDto { web_player: Some(web_player), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    fn state(storage: &std::path::Path) -> Arc<AppState> {
+        let web_ui = WebUiConfigDto {
+            enabled: true,
+            user_ui_enabled: true,
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "test".to_string(),
+                secret: "test-secret".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let app_state = create_test_app_state(Config {
+            storage_dir: storage.to_string_lossy().to_string(),
+            web_ui: Some((&web_ui).into()),
+            user_access_control: true,
+            ..Default::default()
+        });
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".into(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: Vec::new(),
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![target] }],
+            ..Default::default()
+        }));
+        let api_proxy = ApiProxyConfigDto {
+            user: vec![
+                TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![
+                        user("zoe", true),
+                        user("Alice", true),
+                        user("no_player", false),
+                        ProxyUserCredentialsDto { ui_enabled: false, ..user("no_access", true) },
+                        ProxyUserCredentialsDto { status: Some(ProxyUserStatus::Disabled), ..user("disabled", true) },
+                        ProxyUserCredentialsDto {
+                            network_access: Some(shared::model::NetworkAccessDto {
+                                allowed_networks: Some(vec!["10.9.0.0/16".to_string()]),
+                                ..Default::default()
+                            }),
+                            ..user("elsewhere", true)
+                        },
+                    ],
+                },
+                TargetUserDto { target: "gone".to_string(), credentials: vec![user("no_target", true)] },
+            ],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&api_proxy);
+        for credentials in api_proxy.user.iter_mut().flat_map(|target| &mut target.credentials) {
+            Arc::make_mut(credentials).resolve_plan(&HashMap::new());
+        }
+        app_state.app_config.api_proxy.store(Some(Arc::new(api_proxy)));
+        app_state
+    }
+
+    async fn call(app: Router, method: &str, uri: &str, token: &str, body: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.expect("body");
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn an_admin_plays_as_a_user_who_may_use_the_player() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = state(dir.path());
+        let config = app_state.app_config.config.load();
+        let auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).expect("auth");
+        let admin = create_jwt_admin(auth, "admin", 0).expect("token");
+        let web_user = create_jwt_web_user(auth, "bob", PERM_ALL, 0, UserId::web("bob")).expect("token");
+        let api_user = create_jwt_api_user(auth, "zoe", UserId::api("zoe")).expect("token");
+        let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        let app = || web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
+
+        for token in [&web_user, &api_user] {
+            assert_eq!(call(app(), "GET", "/web-player/users", token, "").await.0, StatusCode::FORBIDDEN);
+            let (status, _) = call(app(), "POST", "/web-player/users", token, r#"{"username":"Alice"}"#).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        let (status, users) = call(app(), "GET", "/web-player/users", &admin, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            users,
+            serde_json::json!([
+                {"username": "Alice", "target": "main"},
+                {"username": "elsewhere", "target": "main"},
+                {"username": "zoe", "target": "main"},
+            ])
+        );
+
+        for (username, expected) in [
+            ("nobody", StatusCode::NOT_FOUND),
+            ("no_player", StatusCode::FORBIDDEN),
+            ("no_access", StatusCode::FORBIDDEN),
+            ("disabled", StatusCode::FORBIDDEN),
+            ("elsewhere", StatusCode::FORBIDDEN),
+            ("no_target", StatusCode::FORBIDDEN),
+        ] {
+            let body = format!(r#"{{"username":"{username}"}}"#);
+            assert_eq!(call(app(), "POST", "/web-player/users", &admin, &body).await.0, expected, "{username}");
+        }
+
+        let (status, opened) = call(app(), "POST", "/web-player/users", &admin, r#"{"username":"Alice"}"#).await;
+        assert_eq!((status, &opened["username"]), (StatusCode::OK, &serde_json::json!("Alice")));
+        let token = opened["token"].as_str().expect("token");
+        let player = me_player_api_register("").layer(peer).with_state(Arc::clone(&app_state));
+        let (status, capabilities) = call(player, "GET", "/api/v1/me/capabilities", token, "").await;
+        assert_eq!((status, &capabilities["web_player"]), (StatusCode::OK, &serde_json::json!(true)));
+        assert_eq!(call(app(), "GET", "/web-player/users", token, "").await.0, StatusCode::FORBIDDEN);
+    }
+}

@@ -2820,6 +2820,7 @@
     "MAPPINGS": "التعيينات",
     "VIEW_TYPE_MAPPINGS": "التعيينات",
     "VIEW_TYPE_TEMPLATES": "القوالب",
+    "VIEW_TYPE_WEB_PLAYER": "مشغل الويب",
     "MAPPINGS_UNSAVED": "تغييرات غير محفوظة",
     "MAPPINGS_TEST_RUN": "تشغيل تجريبي",
     "MAPPINGS_TEST_MAPPING": "التعيين",
@@ -3592,6 +3593,8 @@
     "WEB_PLAYER_TODAY": "اليوم",
     "WEB_PLAYER_PLAY_ARCHIVE": "تشغيل من الأرشيف",
     "WEB_PLAYER_BACK_TO_LIVE": "العودة إلى البث المباشر",
+    "WEB_PLAYER_OPEN": "فتح المشغل",
+    "ADMINISTRATION": "الإدارة",
     "WEB_PLAYER_FULLSCREEN": "ملء الشاشة",
     "WEB_PLAYER_PICTURE_IN_PICTURE": "صورة داخل صورة",
     "WEB_PLAYER_SHORTCUTS": "اختصارات لوحة المفاتيح",
@@ -3633,6 +3636,11 @@
     "WEB_PLAYER_TRACK_NUMBER": "المسار {number}"
   },
   "MESSAGES": {
+    "WEB_PLAYER_CHOOSE_USER": "اختر المستخدم الذي تشاهد باسمه. يعرض المشغل ما يحق لهذا المستخدم رؤيته. تُحفظ المفضلة ومواضع المشاهدة لهذا المستخدم.",
+    "WEB_PLAYER_USER_MISSING": "هل ينقص مستخدم؟ فعّل مشغل الويب وواجهة API للمشغل لدى المستخدم أو في الخطة، ضمن ميزات المشغل.",
+    "WEB_PLAYER_NO_USERS": "لا يمكن لأي مستخدم استعمال مشغل الويب بعد. فعّل مشغل الويب وواجهة API للمشغل لدى مستخدم أو في خطة، ضمن ميزات المشغل.",
+    "WEB_PLAYER_USERS_FAILED": "تعذر تحميل المستخدمين.",
+    "WEB_PLAYER_OPEN_FAILED": "تعذر فتح المشغل باسم هذا المستخدم. قد يكون الحساب مقصورًا على شبكات أخرى.",
     "WEB_PLAYER": {
       "NO_CHANNELS": "لا توجد قنوات متاحة لك.",
       "CHOOSE_CHANNEL": "اختر قناة.",
