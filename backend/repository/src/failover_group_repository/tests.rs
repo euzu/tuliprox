@@ -18,6 +18,7 @@ fn member(vid: u32, stream_id: &str) -> GroupMember {
         additional_properties: None,
         input_url: Arc::from(""),
         upstream_user_agent: None,
+        group: None,
     }
 }
 
@@ -98,6 +99,47 @@ fn old_group_member_records_without_upstream_user_agent_still_decode() {
 
     assert_eq!(decoded.input_url.as_ref(), "http://provider.test/original");
     assert_eq!(decoded.upstream_user_agent, None);
+}
+
+#[test]
+fn old_group_member_records_without_group_still_decode() {
+    #[derive(serde::Serialize)]
+    struct LegacyGroupMemberWithUpstreamUserAgent {
+        member_vid: VirtualId,
+        input_name: Arc<str>,
+        provider_id: u32,
+        input_stream_id: Arc<str>,
+        url: Arc<str>,
+        item_type: PlaylistItemType,
+        cluster: XtreamCluster,
+        title: Arc<str>,
+        archive: Option<MemberArchive>,
+        epg_channel_id: Option<Arc<str>>,
+        additional_properties: Option<StreamProperties>,
+        input_url: Arc<str>,
+        upstream_user_agent: Option<Arc<str>>,
+    }
+
+    let legacy = LegacyGroupMemberWithUpstreamUserAgent {
+        member_vid: VirtualId(2),
+        input_name: Arc::from("a"),
+        provider_id: 0,
+        input_stream_id: Arc::from("2"),
+        url: Arc::from("http://provider.test/live"),
+        item_type: PlaylistItemType::Live,
+        cluster: XtreamCluster::Live,
+        title: Arc::from("ZDF"),
+        archive: None,
+        epg_channel_id: None,
+        additional_properties: None,
+        input_url: Arc::from("http://provider.test/original"),
+        upstream_user_agent: Some(Arc::from("agent")),
+    };
+    let encoded = rmp_serde::to_vec(&legacy).expect("legacy record encoded");
+    let decoded: GroupMember = rmp_serde::from_slice(&encoded).expect("legacy record decodes");
+
+    assert_eq!(decoded.upstream_user_agent.as_deref(), Some("agent"));
+    assert_eq!(decoded.group, None);
 }
 
 fn record() -> FailoverGroupRecord {

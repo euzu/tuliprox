@@ -1,12 +1,9 @@
 use super::{
-    helpers::{
-        build_technical_chips, cluster_icon, is_recording_stream, render_cluster, show_viewer_headings, viewer_columns,
-        ViewerColumn,
-    },
+    helpers::{build_technical_chips, cluster_icon, is_recording_stream, render_cluster, viewer_columns, ViewerColumn},
     meter::{MeterDisplayKind, StreamMeterBadge},
 };
 use crate::{
-    app::components::{country::display_country_code, AppIcon, Chip, Country, RevealContent},
+    app::components::{country::display_country_code, AppIcon, Chip, Country, RevealContent, TextButton},
     i18n::{use_translation, YewI18n},
     model::t_fmt,
     services::PlaylistService,
@@ -167,6 +164,11 @@ pub struct StreamDisplayItemProps {
     /// Everybody who watches this stream, one entry for a single viewer.
     #[prop_or_default]
     pub viewers: Vec<StreamViewer>,
+    /// Whether the card offers switching the active source.
+    #[prop_or_default]
+    pub show_switch_source: bool,
+    #[prop_or_default]
+    pub on_switch_click: Callback<(Rc<StreamInfo>, NodeRef)>,
 }
 
 /// Holds the fetched EPG data and its fetch timestamp for staleness checking.
@@ -291,7 +293,7 @@ fn viewer_row(
     }
 }
 
-/// Column headings over the viewer rows. Shown only for two or more viewers.
+/// Column headings over the viewer rows of a card.
 fn viewer_headings(columns: &[ViewerColumn], translate: &YewI18n) -> Html {
     html! {
         <li class="tp__stream-display__viewer tp__stream-display__viewer--head" aria-hidden="true">
@@ -311,6 +313,14 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
     let translate = use_translation();
     let stream = props.stream.clone();
     let chips = build_technical_chips(stream.channel.item_type, stream.channel.technical.as_ref());
+
+    let switch_button_ref = use_node_ref();
+    let on_switch_source_click = {
+        let on_switch_click = props.on_switch_click.clone();
+        let stream = stream.clone();
+        let switch_button_ref = switch_button_ref.clone();
+        Callback::from(move |_name: String| on_switch_click.emit((stream.clone(), switch_button_ref.clone())))
+    };
 
     let epg_channel_id = stream.channel.epg_channel_id.clone();
     let epg_target_id = stream.channel.target_id;
@@ -495,9 +505,9 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
     let columns = viewer_columns(hide_properties, props.metrics_enabled);
     let viewer_count = props.viewers.len();
     let viewers_label = if viewer_count == 1 {
-        translate.t("LABEL.STREAM_ONE_VIEWER")
+        translate.t("LABEL.STREAM_ONE_CLIENT")
     } else {
-        t_fmt(&translate, "LABEL.STREAM_VIEWERS", &[("count", &viewer_count.to_string())])
+        t_fmt(&translate, "LABEL.STREAM_CLIENTS", &[("count", &viewer_count.to_string())])
     };
     let show_group = !hide_properties.contains(StreamInfoFields::HideGroup);
     let show_shared = !hide_properties.contains(StreamInfoFields::HideShared) && stream.channel.shared;
@@ -515,10 +525,24 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                         <div class="tp__stream-display__subtitle">
                             <span class="tp__stream-display__provider">{stream.provider.clone()}</span>
                         </div>
-                        if let Some(member) = stream.member_info.as_ref() {
+                        if stream.member_info.is_some() || props.show_switch_source {
                             <div class="tp__stream-display__member-line">
-                                <span class="tp__stream-display__member-label">{translate.t("LABEL.ACTIVE_MEMBER")}{": "}</span>
-                                <span class="tp__stream-display__member-value">{format!("{} ({}) \u{2022} {}", member.title, member.input_name, member.provider)}</span>
+                                if let Some(member) = stream.member_info.as_ref() {
+                                    <>
+                                        <span class="tp__stream-display__member-label">{translate.t("LABEL.ACTIVE_MEMBER")}{": "}</span>
+                                        <span class="tp__stream-display__member-value">{format!("{} ({}) \u{2022} {}", member.title, member.input_name, member.provider)}</span>
+                                    </>
+                                }
+                                if props.show_switch_source {
+                                    <TextButton
+                                        name="switch-source"
+                                        title={translate.t("LABEL.SWITCH_SOURCE")}
+                                        class="tp__stream-display__switch-source"
+                                        onclick={on_switch_source_click.clone()}
+                                        button_ref={Some(switch_button_ref.clone())}
+                                        aria_haspopup={Some("menu")}
+                                    />
+                                }
                             </div>
                         }
                         if let Some((current, next_opt)) = visible_epg_programmes(
@@ -572,9 +596,7 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                 </div>
             }
             <ul class="tp__stream-display__viewers">
-                if show_viewer_headings(viewer_count) {
-                    {viewer_headings(&columns, &translate)}
-                }
+                {viewer_headings(&columns, &translate)}
                 { for props.viewers.iter().map(|viewer| viewer_row(viewer, &stream.channel.title, &columns, props, &translate)) }
             </ul>
         </article>

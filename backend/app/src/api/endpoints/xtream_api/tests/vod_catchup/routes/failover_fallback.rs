@@ -208,6 +208,7 @@ async fn timeshift_failover_skips_video_candidate_with_missing_owner_and_returns
         additional_properties: None,
         input_url: Arc::from(""),
         upstream_user_agent: None,
+        group: None,
     };
     let group = FailoverGroupRecord {
         group_vid,

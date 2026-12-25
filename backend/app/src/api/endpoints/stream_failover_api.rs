@@ -85,6 +85,7 @@ pub(crate) fn build_admin_failover_members_dto(
             input_name: m.input_name.to_string(),
             provider_id: m.provider_id,
             has_archive: m.archive.is_some(),
+            group: m.group.as_ref().filter(|group| !group.is_empty()).map(ToString::to_string),
         })
         .collect();
 
@@ -753,6 +754,7 @@ mod tests {
             }))),
             input_url: Arc::from(""),
             upstream_user_agent: None,
+            group: Some(Arc::from("News")),
         };
         let group = FailoverGroupRecord {
             group_vid: VirtualId::new(10),
@@ -764,6 +766,8 @@ mod tests {
         };
         let index = MemberHealthIndex::new(CircuitPolicy::default());
         let dto = build_user_failover_members_dto(&group, Some(101), "zdf", "Main", &index, std::time::Instant::now());
+        let admin_dto = build_admin_failover_members_dto(&group, Some(101), "zdf");
+        assert_eq!(admin_dto.members[0].group.as_deref(), Some("News"));
         let health = dto.members[0].health.clone().expect("member health");
         assert_eq!(health.resolution, Some(VideoResolution::P1080));
         assert_eq!(health.video_codec, Some(VideoCodec::H264));

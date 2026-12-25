@@ -1166,6 +1166,7 @@ async fn m3u_timeshift_supports_archive_accepts_mapped_explicit_and_unmapped_ite
             epg_channel_id: item.epg_channel_id.clone(),
             input_url: item.input_url.clone(),
             upstream_user_agent: None,
+            group: None,
         };
         assert!(super::member_supports_archive(&app_state, &member), "{label}: member_supports_archive");
     }
@@ -1233,6 +1234,7 @@ async fn target_explorer_group_row_agrees_with_catchup_table() {
         epg_channel_id: item.epg_channel_id.clone(),
         input_url: item.input_url.clone(),
         upstream_user_agent: None,
+        group: None,
     };
     let make_group = |members: Vec<GroupMember>| {
         Arc::new(FailoverGroupRecord {

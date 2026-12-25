@@ -1,12 +1,12 @@
 use super::support::{create_test_app_config, create_test_app_state_for_config, create_test_shared_target};
 use crate::{
     api::api_utils::failover_group_hot_apply::{
-        decide_hot_apply, try_hot_apply, HotApplyDecision, HotApplyGroupChange, HotApplyPlan,
+        decide_hot_apply as decide_from_catalog, try_hot_apply, HotApplyDecision, HotApplyGroupChange, HotApplyPlan,
     },
     model::{Config, ConfigSource, SourcesConfig},
     repository::{
-        FailoverGroupMeta, FailoverGroupOrigin, FailoverGroupRecord, FailoverGroupSideFiles, FailoverGroupStore,
-        FailoverGroupTargetData, GroupMember,
+        CatalogRecord, FailoverGroupMeta, FailoverGroupOrigin, FailoverGroupRecord, FailoverGroupSideFiles,
+        FailoverGroupStore, FailoverGroupTargetData, GroupMember,
     },
 };
 use arc_swap::ArcSwap;
@@ -35,6 +35,7 @@ fn member(vid: VirtualId, input: &str, stream_id: &str) -> GroupMember {
         additional_properties: None,
         input_url: Arc::from(""),
         upstream_user_agent: None,
+        group: None,
     }
 }
 
@@ -109,6 +110,36 @@ fn vids(raw: &[u32]) -> Vec<VirtualId> { raw.iter().copied().map(VirtualId).coll
 
 fn change(member_order: &[VirtualId], policy: FailoverGroupPolicy) -> HotApplyGroupChange {
     HotApplyGroupChange { group_vid: GROUP_VID, member_order: member_order.to_vec(), policy }
+}
+
+/// A decision on a target whose channel catalog is missing.
+fn decide_hot_apply(
+    applied: Option<&TargetFailoverOverridesDto>,
+    next: &TargetFailoverOverridesDto,
+    groups: &FailoverGroupTargetData,
+    config: &FailoverGroupsConfig,
+) -> HotApplyDecision {
+    decide_from_catalog(applied, next, groups, config, Vec::new)
+}
+
+fn channel(input: &str, stream_id: &str, name: &str) -> CatalogRecord {
+    CatalogRecord {
+        member_ref: member_ref(input, stream_id),
+        natural_key: Some(Arc::from("zdf")),
+        dsl_forced: false,
+        epg_channel_id: None,
+        name: Arc::from(name),
+        title: Arc::from(name),
+        logo: Arc::from(""),
+        playlist_group: Arc::from("News"),
+        provider_id: 0,
+        has_archive: false,
+    }
+}
+
+/// The channels behind `record`, in the order of the playlist.
+fn catalog() -> Vec<CatalogRecord> {
+    vec![channel("a", "1", "ZDF SD"), channel("b", "2", "ZDF HD"), channel("c", "3", "ZDF UHD")]
 }
 
 /// The plan of a decision that must hot apply.
@@ -643,7 +674,7 @@ fn dynamic_selector(name: &str) -> MemberSelectorDto {
 }
 
 #[test]
-fn manual_group_with_dynamic_selector_needs_reprocessing_when_changed() {
+fn an_order_with_rules_needs_reprocessing_without_a_catalog() {
     let dyn_sel = dynamic_selector("Sport HD");
     let static_a: MemberSelectorDto = member_ref("a", "1").into();
     let static_b: MemberSelectorDto = member_ref("b", "2").into();
@@ -656,7 +687,7 @@ fn manual_group_with_dynamic_selector_needs_reprocessing_when_changed() {
     let mut dyn_group_policy = dyn_group_old.clone();
     dyn_group_policy.policy = Some(FailoverGroupPolicy::Priority);
 
-    // Dynamic selector in old or new members when order or policy changes -> NeedsReprocessing.
+    // Nothing tells which members the rule stands for.
     assert_eq!(
         decide_hot_apply(
             Some(&manual_section(dyn_group_old.clone())),
@@ -666,15 +697,13 @@ fn manual_group_with_dynamic_selector_needs_reprocessing_when_changed() {
         ),
         HotApplyDecision::NeedsReprocessing
     );
-    assert_eq!(
-        decide_hot_apply(
-            Some(&manual_section(dyn_group_old.clone())),
-            &manual_section(dyn_group_policy),
-            &manual_store(),
-            &auto_config(),
-        ),
-        HotApplyDecision::NeedsReprocessing
-    );
+    let plan = plan_of(decide_hot_apply(
+        Some(&manual_section(dyn_group_old.clone())),
+        &manual_section(dyn_group_policy),
+        &manual_store(),
+        &auto_config(),
+    ));
+    assert_eq!(plan.changes, vec![change(&vids(&[1, 2, 3]), FailoverGroupPolicy::Priority)]);
 
     // Replacing a dynamic selector with a static one (or vice versa) also needs reprocessing.
     let static_group = manual(&[("a", "1"), ("b", "2"), ("c", "3")]);
@@ -769,7 +798,7 @@ fn manual_group_shared_toggle_change_needs_reprocessing() {
 }
 
 #[test]
-fn auto_override_with_dynamic_order_needs_reprocessing_when_changed() {
+fn an_auto_order_with_rules_needs_reprocessing_without_a_catalog() {
     let dyn_sel = dynamic_selector("ZDF HD");
     let mut dyn_override = auto_override(&[]);
     dyn_override.order = vec![dyn_sel.clone(), member_ref("b", "2").into()];
@@ -787,7 +816,7 @@ fn auto_override_with_dynamic_order_needs_reprocessing_when_changed() {
         HotApplyDecision::NeedsReprocessing
     );
 
-    // Dynamic selector in old order -> NeedsReprocessing (both when replaced by static and on policy change).
+    // Dynamic selector in old order -> NeedsReprocessing.
     assert_eq!(
         decide_hot_apply(
             Some(&auto_section(dyn_override.clone())),
@@ -799,15 +828,13 @@ fn auto_override_with_dynamic_order_needs_reprocessing_when_changed() {
     );
     let mut dyn_policy = dyn_override.clone();
     dyn_policy.policy = Some(FailoverGroupPolicy::Priority);
-    assert_eq!(
-        decide_hot_apply(
-            Some(&auto_section(dyn_override.clone())),
-            &auto_section(dyn_policy),
-            &auto_store(),
-            &auto_config(),
-        ),
-        HotApplyDecision::NeedsReprocessing
-    );
+    let plan = plan_of(decide_hot_apply(
+        Some(&auto_section(dyn_override.clone())),
+        &auto_section(dyn_policy),
+        &auto_store(),
+        &auto_config(),
+    ));
+    assert_eq!(plan.changes, vec![change(&vids(&[1, 2, 3]), FailoverGroupPolicy::Priority)]);
 
     // Unchanged dynamic auto override does not block a static auto override from hot applying.
     let rtl_record = FailoverGroupRecord {
@@ -833,4 +860,81 @@ fn auto_override_with_dynamic_order_needs_reprocessing_when_changed() {
             policy: FailoverGroupPolicy::Auto,
         }]
     );
+}
+
+#[test]
+fn an_order_with_rules_hot_applies_from_the_catalog() {
+    let order = |selectors: Vec<MemberSelectorDto>| AutoGroupOverrideDto { order: selectors, ..auto_override(&[]) };
+    let regex = MemberSelectorDto { name_regex: Some("UHD$".to_string()), ..Default::default() };
+    let first = member_ref("a", "1");
+
+    // Applied section, the order it left in the store, new section, expected order.
+    for (applied, stored_order, next, expected) in [
+        (order(vec![]), [1, 2, 3], order(vec![dynamic_selector("ZDF HD")]), [2, 1, 3]),
+        (order(vec![dynamic_selector("ZDF HD")]), [2, 1, 3], order(vec![regex.clone(), first.into()]), [3, 1, 2]),
+        (order(vec![regex]), [3, 1, 2], order(vec![]), [1, 2, 3]),
+        // Without a rule, but the natural order of the member placed before is not stored with the group.
+        (auto_override(&[("c", "3")]), [3, 1, 2], auto_override(&[("b", "2")]), [2, 1, 3]),
+    ] {
+        let mut stored = record(FailoverGroupOrigin::AutoEdited, "zdf", FailoverGroupPolicy::Auto);
+        let place = |vid: VirtualId| vids(&stored_order).iter().position(|placed| *placed == vid);
+        stored.members.sort_by_key(|member| place(member.member_vid));
+        let decision = decide_from_catalog(
+            Some(&auto_section(applied)),
+            &auto_section(next),
+            &data(vec![stored]),
+            &auto_config(),
+            catalog,
+        );
+        assert_eq!(plan_of(decision).changes, vec![change(&vids(&expected), FailoverGroupPolicy::Auto)]);
+    }
+}
+
+#[test]
+fn a_manual_group_with_rules_hot_applies_from_the_catalog() {
+    let group = |members: Vec<MemberSelectorDto>| manual_section(ManualFailoverGroupDto { members, ..manual(&[]) });
+    let (hd, sd) = (dynamic_selector("ZDF HD"), dynamic_selector("ZDF SD"));
+    let uhd: MemberSelectorDto = member_ref("c", "3").into();
+    let applied = group(vec![sd.clone(), hd.clone(), uhd.clone()]);
+    let next = group(vec![uhd, hd, sd]);
+
+    let decision = decide_from_catalog(Some(&applied), &next, &manual_store(), &auto_config(), catalog);
+    assert_eq!(plan_of(decision).changes, vec![change(&vids(&[3, 2, 1]), FailoverGroupPolicy::Auto)]);
+
+    // A channel the stored group does not have: the stored members and the catalog are of different updates.
+    let more = || catalog().into_iter().chain([channel("d", "4", "ZDF HD")]).collect();
+    let decision = decide_from_catalog(Some(&applied), &next, &manual_store(), &auto_config(), more);
+    assert_eq!(decision, HotApplyDecision::NeedsReprocessing);
+}
+
+#[test]
+fn the_catalog_is_only_read_for_an_order_the_members_do_not_tell() {
+    let applied = auto_section(auto_override(&[]));
+    let next = auto_section(auto_override(&[("b", "2")]));
+    let decision = decide_from_catalog(Some(&applied), &next, &auto_store(), &auto_config(), || {
+        panic!("a fixed order needs no catalog")
+    });
+    assert_eq!(plan_of(decision).changes, vec![change(&vids(&[2, 1, 3]), FailoverGroupPolicy::Auto)]);
+}
+
+#[tokio::test]
+async fn an_order_with_rules_is_stored_without_a_playlist_update() {
+    let applied = auto_section(auto_override(&[]));
+    let env = env_with_store(&applied, "old");
+    let meta = FailoverGroupMeta { applied_overrides: Some(applied), ..FailoverGroupMeta::default() };
+    FailoverGroupStore::write(
+        &env.target_path,
+        &[record(FailoverGroupOrigin::AutoEdited, "zdf", FailoverGroupPolicy::Auto)],
+        &[],
+        Some(FailoverGroupSideFiles { catalog: &catalog(), meta: &meta }),
+    )
+    .expect("store written");
+    let next = AutoGroupOverrideDto { order: vec![dynamic_selector("ZDF UHD")], ..auto_override(&[]) };
+
+    assert!(save_and_apply(&env, &entry(auto_section(next), "new")).await);
+
+    let stored = FailoverGroupStore::load_target_data(&env.target_path, 0).expect("stored groups");
+    let members: Vec<_> = stored.groups[&GROUP_VID].members.iter().map(|member| member.member_vid).collect();
+    assert_eq!(members, vids(&[3, 1, 2]));
+    assert_eq!(stored.meta.overrides_etag.as_deref(), Some("new"));
 }

@@ -1,5 +1,8 @@
 use crate::api::{
-    api_utils::{failover_group::effective_group_positions, failover_group_hot_apply::enabled_failover_target},
+    api_utils::{
+        failover_group::effective_group_positions,
+        failover_group_hot_apply::{enabled_failover_target, resolve_catalog},
+    },
     auth_middleware::permission_layer,
     model::AppState,
 };
@@ -25,8 +28,7 @@ use std::{
 };
 use tuliprox_core::model::{ConfigTarget, TargetOverridesEntry};
 use tuliprox_processing::processor::failover_group::{
-    derive_group_metadata, resolve_failover_groups, CatalogEntry, FailoverGroupResolution, MemberMetadata,
-    ResolvedCandidate,
+    derive_group_metadata, FailoverGroupResolution, MemberMetadata, ResolvedCandidate,
 };
 use tuliprox_repository::{run_blocking, CatalogRecord, FailoverGroupRecord, FailoverGroupTargetData};
 use tuliprox_session::failover_group::{rank_members, stored_probe_part, CircuitView, SelectionMode};
@@ -261,6 +263,7 @@ fn group_dto(
             input_name: member.member_ref.input.clone(),
             provider_id: member.provider_id,
             has_archive: member.has_archive,
+            group: (!member.playlist_group.is_empty()).then(|| member.playlist_group.to_string()),
         })
         .collect();
 
@@ -285,19 +288,7 @@ fn resolve_group_list(
     catalog: &[CatalogRecord],
     stored: &FailoverGroupTargetData,
 ) -> (Vec<FailoverGroupDto>, shared::model::FailoverOverrideDiagnosticsDto) {
-    let entries: Vec<CatalogEntry<'_>> = catalog
-        .iter()
-        .map(|record| CatalogEntry {
-            member_ref: &record.member_ref,
-            natural_key: record.natural_key.as_deref(),
-            dsl_forced: record.dsl_forced,
-            epg_channel_id: record.epg_channel_id.as_deref(),
-            name: record.name.as_ref(),
-            title: record.title.as_ref(),
-            playlist_group: record.playlist_group.as_ref(),
-        })
-        .collect();
-    let FailoverGroupResolution { candidates, diagnostics } = resolve_failover_groups(config, overrides, &entries);
+    let FailoverGroupResolution { candidates, diagnostics } = resolve_catalog(config, overrides, catalog);
     let stored = stored_by_key(stored);
     let groups = candidates.into_iter().map(|candidate| group_dto(config, candidate, catalog, &stored)).collect();
     (groups, diagnostics)

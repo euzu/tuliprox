@@ -1157,6 +1157,7 @@ mod tests {
                 additional_properties: None,
                 input_url: Arc::from(""),
                 upstream_user_agent: None,
+                group: None,
             })
             .collect();
 
@@ -1250,6 +1251,7 @@ mod tests {
                     additional_properties: None,
                     input_url: Arc::from(""),
                     upstream_user_agent: None,
+                    group: None,
                 }],
                 orphaned: Vec::new(),
             };
@@ -3357,6 +3359,7 @@ mod tests {
                 additional_properties: None,
                 input_url: Arc::from(""),
                 upstream_user_agent: None,
+                group: None,
             },
             GroupMember {
                 member_vid: VirtualId::new(member_vid_1),
@@ -3372,6 +3375,7 @@ mod tests {
                 additional_properties: None,
                 input_url: Arc::from(""),
                 upstream_user_agent: None,
+                group: None,
             },
         ];
 
