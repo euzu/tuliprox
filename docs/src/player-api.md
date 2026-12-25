@@ -986,12 +986,15 @@ curl -s -G "$BASE_URL/api/v1/me/live/channels" \
       "logo": "/api/v1/playlist/resource/...",
       "group": "Sports",
       "epg_channel_id": "sports1.example.com",
-      "has_catchup": true
+      "has_catchup": true,
+      "catchup_days": 3
     }
   ],
   "next_offset": null
 }
 ```
+
+`catchup_days` says how many days the archive of a channel goes back. It is missing when the source does not say.
 
 | Parameter | Type    | Default | Notes                                       |
 |:----------|:--------|:--------|:--------------------------------------------|
@@ -1026,6 +1029,7 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
       "group": "Sports",
       "epg_channel_id": "sports1.example.com",
       "has_catchup": true,
+      "catchup_days": 3,
       "programmes": [
         {
           "start": "2026-11-20T21:00:00+01:00",
@@ -1074,6 +1078,13 @@ and the session takes one of the places of `web_player.max_streams` until it end
   "replaces": "id-of-the-session-before"
 }
 ```
+
+Instead of `virtual_id`, a request can name one of these:
+
+- `"recording_id": "..."`: a finished recording.
+- `"archive": {"virtual_id": 1042, "start_ts": 1763679600, "duration_secs": 3600}`: a part of the archive of a channel
+  with `has_catchup`. The stream begins with the full minute of `start_ts`, may last up to 24 hours and has no known
+  length. To jump, start a new session with another `start_ts` and `replaces`. The user's target needs an Xtream output.
 
 `client` says what the browser can play, codecs carry their ffprobe names. `replaces` is optional: that session ends and
 the new one takes over its place. Send it when the user switches titles.

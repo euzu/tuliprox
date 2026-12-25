@@ -14,6 +14,8 @@
 - **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport
   stream files can be watched from any position, and sound the browser cannot play is converted. With watch progress
   switched on for the user, a recording goes on where it was left, also in another player of the same user.
+- **Watch past programmes in the Web UI.** On channels with an archive, the programme guide of the web player goes back
+  day by day, and a click on a past programme plays it. A bar below the picture jumps to any point of the programme.
 - The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.
