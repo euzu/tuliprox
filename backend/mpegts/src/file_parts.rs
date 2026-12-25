@@ -113,7 +113,9 @@ impl TsFileParts {
         let head = read_at(file, 0..HEAD_BYTES)?;
         let program = parse_pat_pmt_metadata(&head).ok_or_else(|| unusable("no program tables with a picture"))?;
         let mut header = [0; CLIP_HEADER_LEN];
-        for (packet, offset) in header.as_chunks_mut::<TS_PACKET_SIZE>().0.iter_mut().zip([program.pat_offset, program.pmt_offset]) {
+        for (packet, offset) in
+            header.as_chunks_mut::<TS_PACKET_SIZE>().0.iter_mut().zip([program.pat_offset, program.pmt_offset])
+        {
             packet.copy_from_slice(&head[offset..offset + TS_PACKET_SIZE]);
         }
         let bytes = stretch.end.saturating_sub(stretch.start);

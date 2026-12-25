@@ -238,8 +238,8 @@ async fn plan_item(
         Way::Segments => (WebPlayerModeDto::Hls, "ts".to_string()),
     };
     let file = match mode {
-        WebPlayerModeDto::Hls => format!("{}{HLS_EXT}", virtual_id),
-        WebPlayerModeDto::Direct => format!("{}.{extension}", virtual_id),
+        WebPlayerModeDto::Hls => format!("{virtual_id}{HLS_EXT}"),
+        WebPlayerModeDto::Direct => format!("{virtual_id}.{extension}"),
     };
     let is_live = facts.is_live;
     let player_item = PlayerItem { virtual_id, item_type: item.header.item_type, extension };

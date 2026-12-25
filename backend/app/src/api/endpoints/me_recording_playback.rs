@@ -31,7 +31,7 @@ enum Delivery {
         extension: String,
     },
     Parts {
-        plan: TsFileParts,
+        plan: Box<TsFileParts>,
         convert_sound: bool,
     },
 }
@@ -120,7 +120,7 @@ impl RecordedTitle {
                             WebPlayerRefusalDto::UnsupportedContainer
                         })?;
                 let convert_sound = check_codecs(&plan, client, allowed_conversions(app_state).await)?;
-                Delivery::Parts { plan, convert_sound }
+                Delivery::Parts { plan: Box::new(plan), convert_sound }
             }
             _ if container_fits(&extension, client) => Delivery::File { extension },
             _ => return Err(WebPlayerRefusalDto::UnsupportedContainer),
@@ -385,7 +385,7 @@ mod tests {
             let media = part.strip_prefix(header).expect("program tables first");
             rest = rest.strip_prefix(media).expect("the next bytes of the file");
         }
-        assert!(rest.is_empty());
+        assert_eq!(rest.len(), 0, "nothing left");
         for unknown in ["part-7.ts", "part-x.ts", "news.ts"] {
             assert_eq!(ask(&title, &state, unknown).await.0, StatusCode::NOT_FOUND, "{unknown}");
         }
