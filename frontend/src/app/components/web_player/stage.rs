@@ -430,6 +430,9 @@ pub struct WebPlayerStageProps {
     /// Buttons of the page around, shown first in the bar below the picture.
     #[prop_or_default]
     pub tools: Html,
+    /// Position bar for a stream whose length only the page around knows. It takes the place of the one of the browser.
+    #[prop_or_default]
+    pub position: Option<Html>,
     /// Hears what the picture shows. It has to stay the same callback while a title is on stage.
     #[prop_or_default]
     pub on_playback: Option<Callback<PlaybackReport>>,
@@ -866,7 +869,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         Html::default()
     };
     html! {
-        <div class="tp__web-player-stage" ref={stage_ref}>
+        <div class={classes!("tp__web-player-stage", props.position.as_ref().map(|_| "tp__web-player-stage--positioned"))}
+            ref={stage_ref}>
             <div class="tp__web-player-stage__screen">
                 {
                     match &*shown {
@@ -889,6 +893,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 }
                 { next_panel }
             </div>
+            { props.position.clone().unwrap_or_default() }
             <div class="tp__web-player-stage__toolbar">
                 { props.tools.clone() }
                 {

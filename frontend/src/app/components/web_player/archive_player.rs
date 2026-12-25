@@ -227,14 +227,10 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
             }
         </>
     };
+    let position = playback.map(|playback| html! { <ArchiveBar {playback} {on_change} /> });
     let item = playback.map_or(WebPlayerTitleDto::VirtualId(props.virtual_id), |playback| playback.title());
     html! {
-        <>
-            <WebPlayerStage {item} {tools} on_playback={playback.map(|_| on_playback)} />
-            if let Some(playback) = playback {
-                <ArchiveBar {playback} {on_change} />
-            }
-        </>
+        <WebPlayerStage {item} {tools} {position} on_playback={playback.map(|_| on_playback)} />
     }
 }
 

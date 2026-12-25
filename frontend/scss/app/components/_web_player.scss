@@ -163,6 +163,13 @@
     padding-block-start: var(--padding-small);
   }
 
+  // The browser only knows the loaded part of a stream without a length.
+  &--positioned video::-webkit-media-controls-timeline,
+  &--positioned video::-webkit-media-controls-time-remaining-display,
+  &--positioned video::-webkit-media-controls-current-time-display {
+    display: none;
+  }
+
   &__next-panel {
     position: absolute;
     inset-inline-end: var(--padding-default);
@@ -241,7 +248,16 @@
   display: flex;
   align-items: center;
   gap: var(--gap-default);
-  padding-block: var(--padding-small);
+  padding-block-start: var(--padding-small);
+
+  // The times beside the bar say it already.
+  .tp__range-slider {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tp__range-slider__value {
+    display: none;
+  }
 
   &__bar {
     flex: 1 1 auto;
