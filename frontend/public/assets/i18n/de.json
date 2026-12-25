@@ -940,7 +940,8 @@
       "STREAM_HISTORY_ENABLED": "Enables persistent stream lifecycle telemetry. Tuliprox records successful connects, disconnects, and startup failures into daily history files.",
       "STREAM_HISTORY_BATCH_SIZE": "Number of history records buffered before a writer block is flushed to disk. Higher values reduce write frequency, lower values make records visible sooner.",
       "STREAM_HISTORY_RETENTION_DAYS": "How many UTC day partitions of stream history are kept before old files are pruned.",
-      "STREAM_HISTORY_DIRECTORY": "Directory used for stream history files. Relative paths are resolved against storage_dir."
+      "STREAM_HISTORY_DIRECTORY": "Directory used for stream history files. Relative paths are resolved against storage_dir.",
+      "STREAM_HISTORY_FILTER": "Filterausdruck, der beschränkt, welche Streams in die Stream-Historie geschrieben und in der QoS gezählt werden. Leer lassen, um alle Streams aufzuzeichnen. Plugin-Aufrufe sind nicht erlaubt."
     },
     "QOS_AGGREGATION_CONFIG": {
       "ENABLED": "Enables the background QoS aggregation worker. It only has an effect when stream history is enabled.",
@@ -1326,6 +1327,7 @@
       "MAX_TRANSCODES": "Wie viele ffmpeg-Transkodierungen gleichzeitig laufen dürfen. Muss mindestens 1 sein."
     },
     "WEB_PLAYER_CONFIG": {
+      "PROGRESS_FILTER": "Positionen werden nur für Filme, Serien und Aufnahmen gespeichert, auf die dieser Filter passt. Bei einer Folge zählt ihre Serie. Leer lassen, um alle zu speichern. Plugin-Aufrufe sind nicht erlaubt.",
       "MAX_STREAMS": "Wie viele Web-Player-Streams insgesamt gleichzeitig laufen dürfen. Muss mindestens 1 sein.",
       "MAX_CONVERSIONS": "Wie viele laufende Web-Player-Streams gleichzeitig ffmpeg zur Konvertierung nutzen dürfen. 0 deaktiviert die Konvertierung."
     },
@@ -2528,7 +2530,9 @@
     "STREAM_HISTORY_RUNTIME_ABORTS": "Runtime Aborts",
     "STREAM_HISTORY_FIRST_BYTE": "First Byte",
     "STREAM_HISTORY_QOS_DETAIL": "QoS Detail",
+    "PROGRESS_FILTER": "Filter für gespeicherte Positionen",
     "STREAM_HISTORY_RETENTION_DAYS": "Retention days",
+    "STREAM_HISTORY_FILTER": "Filter für die Stream-Historie",
     "STREAM_HISTORY_SCORE": "Score",
     "STREAM_HISTORY_SESSIONS": "Sessions",
     "STREAM_HISTORY_SUMMARY": "Summary",

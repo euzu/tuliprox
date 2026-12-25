@@ -181,6 +181,7 @@ fn download_task_to_stream_with_ts(download: &RecordingTaskDto, ts: u64) -> Stre
         preserved: false,
         previous_session_id: None,
         member_info: None,
+        record_history: false,
     }
 }
 
@@ -502,6 +503,7 @@ mod tests {
             preserved: false,
             previous_session_id: None,
             member_info: None,
+            record_history: false,
         }
     }
 

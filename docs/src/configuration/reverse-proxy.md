@@ -654,6 +654,7 @@ reverse_proxy:
     stream_history_batch_size: 128
     stream_history_retention_days: 30
     stream_history_directory: ./stream_history
+    filter: Group = "News"
 ```
 
 ### Stream History Parameters
@@ -664,6 +665,15 @@ reverse_proxy:
 | `stream_history_batch_size` | Int | `128` | Number of records buffered before the writer flushes a block to disk. Higher values reduce write frequency; lower values make new records visible sooner. |
 | `stream_history_retention_days` | Int | `14` | Number of UTC day partitions retained before old history files are deleted. |
 | `stream_history_directory` | String | `stream_history` under `storage_dir` | Directory for daily stream history files. Relative paths are resolved against `storage_dir`. |
+| `filter` | String | empty | Only matching streams are written to the stream history. Empty records every stream. |
+
+The `filter` uses the usual filter syntax, templates included, and is compiled once per config load; a broken
+filter refuses the config. Plugin calls are not allowed in it, so nothing can block while a stream starts. The
+filter reads the running stream's group, title and name, input, type, EPG id and URL; fields a running stream
+does not have (year, rating, votes, genre) read as absent. A stream keeps the answer from its connect: its
+disconnect is written exactly when its connect was, also across a config reload. A failed connect is judged by
+the filter in force at the attempt. Streams left out appear in neither the history files nor the history view or
+QoS numbers; playback, limits and notifications are unchanged.
 
 ### Technical Background
 

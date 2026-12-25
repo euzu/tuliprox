@@ -1,6 +1,6 @@
 use crate::{ActiveProviderManager, ActiveUserManager, EventManager, SharedStreamManager};
 use arc_swap::ArcSwapOption;
-use shared::model::StreamInfo;
+use shared::{foundation::Filter, model::StreamInfo};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
@@ -101,6 +101,7 @@ pub struct ConnectionManager {
     capacity_notify: Arc<Notify>,
     stream_uid_counter: AtomicU32,
     history_writer: Arc<ArcSwapOption<StreamHistoryWriter>>,
+    history_filter: Arc<ArcSwapOption<Filter>>,
     is_shutting_down: AtomicBool,
     admission_gate: RwLock<()>,
     shutdown_token: CancellationToken,

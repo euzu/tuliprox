@@ -1,6 +1,6 @@
 use super::{
     create_socket_reentry_guard_key, test_channel, test_user_credentials, ActiveUserConnectionParams,
-    ActiveUserManager, CreateUserSessionParams,
+    ActiveUserManager, CreateUserSessionParams, HistoryDecision,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -66,6 +66,7 @@ async fn recently_evicted_vod_uses_session_reentry_guard() {
             stream_channel: &channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-guard-vod"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -110,6 +111,7 @@ async fn provider_affine_stream_without_session_token_uses_socket_reentry_fallba
             stream_channel: &channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -155,6 +157,7 @@ async fn socket_reentry_guard_expires_at_ttl() {
             stream_channel: &channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -205,6 +208,7 @@ async fn arm_eviction_protection_protects_all_users_on_addr() {
             stream_channel: &test_channel(2001),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("register user_a");
@@ -224,6 +228,7 @@ async fn arm_eviction_protection_protects_all_users_on_addr() {
             stream_channel: &test_channel(2002),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("register user_b");

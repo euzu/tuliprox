@@ -295,6 +295,15 @@ pub struct ActiveUserConnectionParams<'a> {
     pub stream_channel: &'a StreamChannel,
     pub user_agent: Cow<'a, str>,
     pub session_token: Option<&'a str>,
+    pub history: HistoryDecision,
+}
+
+/// Whether the history records a stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryDecision {
+    pub record: bool,
+    /// Only a connect can turn the history on for a stream that is known already.
+    pub is_connect: bool,
 }
 
 pub struct CreateUserSessionParams<'a> {

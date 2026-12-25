@@ -296,7 +296,13 @@ impl AppState {
         self.active_users.update_config(&config);
         self.member_health
             .set_policy(tuliprox_session::failover_group::CircuitPolicy::from(&config.failover_groups.circuit));
+        let history_filter = config
+            .reverse_proxy
+            .as_ref()
+            .and_then(|reverse_proxy| reverse_proxy.stream_history.as_ref())
+            .and_then(|history| history.filter.clone());
         self.app_config.set_config(config)?;
+        self.connection_manager.set_history_filter(history_filter);
         reload_logger(log_dto.as_ref());
         self.active_provider.update_config(&self.app_config);
         self.hls.proxy.update_config(&self.app_config).await;

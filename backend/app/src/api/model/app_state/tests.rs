@@ -200,6 +200,7 @@ fn qos_aggregation_changed_detects_stream_history_batch_size_changes() {
                 stream_history_batch_size: 64,
                 stream_history_retention_days: 7,
                 stream_history_directory: "/tmp/history".to_string(),
+                ..Default::default()
             }),
             qos_aggregation: Some(QosAggregationConfigDto { enabled: true, interval_secs: 60, ..Default::default() }),
             ..Default::default()
@@ -215,6 +216,24 @@ fn qos_aggregation_changed_detects_stream_history_batch_size_changes() {
     }
 
     assert!(qos_aggregation_changed(&old_config, &new_config));
+}
+
+#[test]
+fn a_changed_history_filter_keeps_the_writer() {
+    let config = |filter: Option<&str>| Config {
+        reverse_proxy: Some(crate::model::ReverseProxyConfig::from(&ReverseProxyConfigDto {
+            stream_history: Some(StreamHistoryConfigDto {
+                stream_history_enabled: true,
+                filter: filter.map(str::to_string),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Config::default()
+    };
+    let news = config(Some("Group = \"News\""));
+    assert!(!qos_aggregation_changed(&news, &config(Some("Group = \"Sport\""))));
+    assert!(!qos_aggregation_changed(&news, &config(None)));
 }
 
 #[test]

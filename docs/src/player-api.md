@@ -2032,8 +2032,8 @@ DELETE /api/v1/me/progress/{kind}/{item_id}
 
 `kind` is `movie`, `episode`, or `recording`. `item_id` is the Xtream stream id the player actually plays: the movie
 id, the episode id from `get_series_info`, or the recording's persisted `vod_id`. It must be greater than `0`; `0`
-answers `400 invalid_item_id`. Progress is purely personal data: no playlist lookup happens, so ids are accepted without
-a visibility check and never leak another user's library.
+answers `400 invalid_item_id`. Progress is purely personal data: ids are accepted without a visibility check and never leak
+another user's library.
 
 #### Save progress
 
@@ -2051,6 +2051,9 @@ curl -s -X PUT "$BASE_URL/api/v1/me/progress/episode/4711" \
 | `watched`       | bool | no       | Explicit override; wins over the automatic calculation    |
 | `series_id`     | int  | no       | Series id, so a client can group episodes                 |
 | `age_secs`      | int  | no       | Only with `POST`: how long ago the position was reached   |
+
+The operator can limit which titles are tracked (`web_player.progress_filter`). A report for any other title answers
+`204 No Content` as well and nothing is stored, so a later `GET` answers `404`. A client needs no special case for it.
 
 Success is `204 No Content`. The request body limit is 4 KiB (`413` above it). A missing JSON content type answers `415`,
 malformed JSON `400`, and a well-formed body with the wrong field types `422`. If the user was deleted while the request

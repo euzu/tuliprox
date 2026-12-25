@@ -291,6 +291,7 @@ mod tests {
                 stream_history_batch_size: 64,
                 stream_history_retention_days: 14,
                 stream_history_directory: "/var/lib/tuliprox/history".to_string(),
+                ..Default::default()
             }),
             qos_aggregation: None,
             ..Default::default()
@@ -309,6 +310,7 @@ mod tests {
                 stream_history_batch_size: 64,
                 stream_history_retention_days: 14,
                 stream_history_directory: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -340,6 +342,7 @@ mod tests {
                 stream_history_batch_size: 64,
                 stream_history_retention_days: 14,
                 stream_history_directory: "history".to_string(),
+                ..Default::default()
             }),
             ..Default::default()
         };

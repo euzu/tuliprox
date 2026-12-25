@@ -1,7 +1,7 @@
 use super::{
     backpressure::notify_capacity,
     cleanup::release_connection_with_reason,
-    history::{build_history_writer, build_history_writer_async, emit_disconnect_record},
+    history::{build_history_writer, build_history_writer_async, emit_disconnect_record, history_filter_allows},
     BackpressureSender, ConnectionManager, SocketActivityTracker, CLEANUP_QUEUE_CAPACITY, CONTROL_CLEANUP_CAPACITY,
 };
 use crate::{
@@ -9,9 +9,12 @@ use crate::{
     SharedStreamManager,
 };
 use arc_swap::ArcSwapOption;
-use shared::model::{
-    ActiveUserConnectionChange, ConnectFailureReason, DisconnectReason, EventMessage, FailureStage, StreamEndedReason,
-    StreamInfo,
+use shared::{
+    foundation::Filter,
+    model::{
+        ActiveUserConnectionChange, ConnectFailureReason, DisconnectReason, EventMessage, FailureStage,
+        StreamEndedReason, StreamInfo,
+    },
 };
 use std::{
     collections::HashMap,
@@ -58,6 +61,8 @@ impl ConnectionManager {
     ) -> Self {
         let cleanup_capacity = cleanup_capacity.max(1);
         let history_writer = Arc::new(ArcSwapOption::new(build_history_writer(history_config)));
+        let history_filter =
+            Arc::new(ArcSwapOption::new(history_config.and_then(|config| config.filter.clone()).map(Arc::new)));
         let (close_socket_signal_tx, _) = tokio::sync::broadcast::channel(256);
         let (cleanup_tx, cleanup_rx) = mpsc::channel(cleanup_capacity);
         let (control_cleanup_tx, control_cleanup_rx) = mpsc::channel(CONTROL_CLEANUP_CAPACITY);
@@ -80,6 +85,7 @@ impl ConnectionManager {
             capacity_notify: Arc::clone(&capacity_notify),
             stream_uid_counter: AtomicU32::new(1),
             history_writer: Arc::clone(&history_writer),
+            history_filter,
             is_shutting_down: AtomicBool::new(false),
             admission_gate: RwLock::new(()),
             shutdown_token: shutdown_token.clone(),
@@ -123,6 +129,11 @@ impl ConnectionManager {
         let new_writer = build_history_writer_async(config).await;
         self.history_writer.store(new_writer);
     }
+
+    /// The filter new streams are checked against. Running ones keep the answer of their connect.
+    pub fn history_filter(&self) -> Option<Arc<Filter>> { self.history_filter.load_full() }
+
+    pub fn set_history_filter(&self, filter: Option<Filter>) { self.history_filter.store(filter.map(Arc::new)); }
 
     /// Returns a reference to the history writer.
     pub fn history_writer(&self) -> &Arc<ArcSwapOption<StreamHistoryWriter>> { &self.history_writer }
@@ -447,6 +458,9 @@ impl ConnectionManager {
     ) {
         let guard = self.history_writer.load();
         let Some(writer) = guard.as_ref() else { return };
+        if !history_filter_allows(self.history_filter.load().as_deref(), &info.channel) {
+            return;
+        }
         let attempt_uid = self.next_stream_uid();
         writer.send_record(
             StreamHistoryRecord::from_connect_failed(info, reason, attempt_uid, failure_stage, target_name)

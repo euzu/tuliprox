@@ -1,4 +1,5 @@
 use super::*;
+use crate::HistoryDecision;
 
 #[tokio::test]
 async fn close_connection_with_reason_returns_false_for_dropped_oneshot_receiver() {
@@ -163,6 +164,7 @@ async fn low_priority_preempted_cleanup_blocks_same_user_stream_reentry() {
             stream_channel: &channel,
             user_agent: std::borrow::Cow::Borrowed("player/1.0"),
             session_token: Some("tok-preempted"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -231,6 +233,7 @@ async fn low_priority_preempted_cleanup_blocks_same_user_hls_reentry() {
             stream_channel: &channel,
             user_agent: std::borrow::Cow::Borrowed("player/1.0"),
             session_token: Some("tok-preempted-hls"),
+            history: HistoryDecision::default(),
         })
         .await;
 

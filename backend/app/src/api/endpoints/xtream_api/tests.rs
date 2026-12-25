@@ -2237,10 +2237,12 @@ async fn maintenance_answer_is_recorded_for_get_but_not_for_head() {
     app_state
         .connection_manager
         .reload_history_writer(Some(&crate::model::StreamHistoryConfig {
+            filter_text: None,
             stream_history_enabled: true,
             stream_history_batch_size: 100,
             stream_history_retention_days: 1,
             stream_history_directory: dir.path().join("history").to_string_lossy().into_owned(),
+            filter: None,
         }))
         .await;
     let writer = app_state.connection_manager.history_writer().load_full().expect("history writer");
