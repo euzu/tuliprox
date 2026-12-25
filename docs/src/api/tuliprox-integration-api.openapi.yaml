@@ -6693,6 +6693,11 @@ components:
           type: string
           description: Basename of the finished recording file (omitted when unknown).
           example: Morning-Match-2026-11-20.ts
+        vod_id:
+          type: integer
+          format: uint32
+          description: Stream id of the recording in the VOD list and `item_id` of its watch progress (omitted when none was assigned).
+          example: 1000000001
         epg:
           $ref: '#/components/schemas/EpgEpisodeMetadata'
         rule_id:

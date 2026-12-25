@@ -118,8 +118,19 @@
     }
   }
 
+  &__progress {
+    height: var(--gap-mini);
+    background-color: var(--spinner-color);
+
+    &-fill {
+      height: 100%;
+      background-color: var(--theme-primary-spinner);
+    }
+  }
+
   &__actions {
     display: flex;
+    gap: var(--gap-default);
     margin-top: auto;
     padding-top: var(--padding-mini);
   }

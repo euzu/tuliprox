@@ -1,8 +1,14 @@
 use super::{
-    super::titles::{search_query_from_request, PlayRequest},
+    super::{
+        home::is_forbidden_error,
+        progress::{format_playback_time, PROGRESS_LIST_LIMIT},
+        titles::{search_query_from_request, PlayRequest, RequestGuard},
+        WebProgressGate,
+    },
     model::{
         channel_label, display_ts, duration_secs, format_duration, headline, merge_tasks, partition_recordings,
-        size_bytes, RecordingFilter, RecordingSections, SnapshotGuard,
+        recording_play_request, recording_progress_percent, recording_resume_secs, size_bytes, RecordingFilter,
+        RecordingSections, SnapshotGuard,
     },
 };
 use crate::{
@@ -12,13 +18,14 @@ use crate::{
     hooks::use_service_context,
     i18n::{use_active_locale, use_translation, YewI18n},
     model::EventMessage,
+    services::WebProgressService,
     utils::format_bytes,
 };
-use shared::model::{ProtocolMessage, RecordingTaskDto, SearchRequest};
-use std::rc::Rc;
+use shared::model::{ProtocolMessage, RecordingTaskDto, SearchRequest, WatchProgressDto, WatchProgressKind};
+use std::{collections::HashMap, rc::Rc};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
-use yew::prelude::*;
+use yew::{platform::spawn_local, prelude::*};
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct RecordingsViewProps {
@@ -52,14 +59,23 @@ struct RecordingCardProps {
     item: Rc<RecordingTaskDto>,
     running: bool,
     locale: String,
+    progress: Option<Rc<WatchProgressDto>>,
+    progress_loaded: bool,
     on_play: Callback<PlayRequest>,
 }
 
 impl PartialEq for RecordingCardProps {
     fn eq(&self, other: &Self) -> bool {
+        let same_progress = match (&self.progress, &other.progress) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Rc::ptr_eq(left, right),
+            _ => false,
+        };
         Rc::ptr_eq(&self.item, &other.item)
             && self.running == other.running
             && self.locale == other.locale
+            && same_progress
+            && self.progress_loaded == other.progress_loaded
             && self.on_play == other.on_play
     }
 }
@@ -74,12 +90,32 @@ fn RecordingCard(props: &RecordingCardProps) -> Html {
     let duration = duration_secs(item).map(format_duration);
     let size = format_bytes(size_bytes(item));
 
+    let progress_percent = props.progress.as_deref().and_then(recording_progress_percent);
+    let resume_secs = recording_resume_secs(props.progress.as_deref(), props.progress_loaded);
+    let resume_pos = resume_secs.filter(|pos| *pos > 0);
     let play_onclick = {
         let on_play = props.on_play.clone();
         let item = Rc::clone(item);
-        Callback::from(move |_: String| on_play.emit(PlayRequest::recording(item.id.clone(), headline(&item))))
+        let progress = props.progress.clone();
+        let loaded = props.progress_loaded;
+        Callback::from(move |_: String| {
+            on_play.emit(recording_play_request(&item, progress.as_deref(), loaded, false));
+        })
     };
-    let play_label = translate.t("LABEL.WEB_PLAYER_PLAY");
+    let beginning_onclick = {
+        let on_play = props.on_play.clone();
+        let item = Rc::clone(item);
+        let progress = props.progress.clone();
+        let loaded = props.progress_loaded;
+        Callback::from(move |_: String| {
+            on_play.emit(recording_play_request(&item, progress.as_deref(), loaded, true));
+        })
+    };
+    let play_label = match resume_pos {
+        Some(pos) => translate.t("LABEL.WEB_PLAYER_RESUME_FROM").replace("{time}", &format_playback_time(pos)),
+        None => translate.t("LABEL.WEB_PLAYER_PLAY"),
+    };
+    let beginning_label = translate.t("LABEL.WEB_PLAYER_PLAY_FROM_BEGINNING");
 
     html! {
         <div class={classes!("tp__web-player-recordings__card", props.running.then_some("tp__web-player-recordings__card--running"))}>
@@ -104,15 +140,30 @@ fn RecordingCard(props: &RecordingCardProps) -> Html {
                     <span>{ size }</span>
                 </span>
             </span>
+            if let Some(percent) = progress_percent {
+                <div class="tp__web-player-recordings__progress" aria-hidden="true">
+                    <div class="tp__web-player-recordings__progress-fill" style={format!("width:{percent}%")} />
+                </div>
+            }
             if !props.running {
                 <div class="tp__web-player-recordings__actions">
                     <TextButton
+                        class="primary"
                         name={format!("play-{}", item.id)}
                         icon="Play"
                         title={play_label.clone()}
                         aria_label={Some(format!("{play_label}: {title}"))}
                         onclick={play_onclick}
                     />
+                    if resume_pos.is_some() {
+                        <TextButton
+                            name={format!("play-beginning-{}", item.id)}
+                            icon="Refresh"
+                            title={beginning_label.clone()}
+                            aria_label={Some(format!("{beginning_label}: {title}"))}
+                            onclick={beginning_onclick}
+                        />
+                    }
                 </div>
             }
         </div>
@@ -123,6 +174,8 @@ fn render_card_grid(
     items: &Rc<Vec<Rc<RecordingTaskDto>>>,
     running: bool,
     locale: &str,
+    progress: &Rc<HashMap<u32, Rc<WatchProgressDto>>>,
+    progress_loaded: bool,
     on_play: &Callback<PlayRequest>,
 ) -> Html {
     html! {
@@ -133,6 +186,8 @@ fn render_card_grid(
                     item={Rc::clone(item)}
                     {running}
                     locale={locale.to_string()}
+                    progress={item.vod_id.and_then(|id| progress.get(&id)).cloned()}
+                    {progress_loaded}
                     on_play={on_play.clone()}
                 />
             }) }
@@ -145,12 +200,14 @@ fn render_group(
     items: &Rc<Vec<Rc<RecordingTaskDto>>>,
     running: bool,
     locale: &str,
+    progress: &Rc<HashMap<u32, Rc<WatchProgressDto>>>,
+    progress_loaded: bool,
     on_play: &Callback<PlayRequest>,
 ) -> Html {
     html! {
         <section class="tp__web-player-recordings__group">
             <h3 class="tp__web-player-recordings__group-heading">{ heading }</h3>
-            { render_card_grid(items, running, locale, on_play) }
+            { render_card_grid(items, running, locale, progress, progress_loaded, on_play) }
         </section>
     }
 }
@@ -162,6 +219,8 @@ struct RecordingsBody {
     sections: RecordingSections,
     narrowed: bool,
     locale: String,
+    progress: Rc<HashMap<u32, Rc<WatchProgressDto>>>,
+    progress_loaded: bool,
     on_play: Callback<PlayRequest>,
     on_retry: Callback<()>,
 }
@@ -209,6 +268,8 @@ fn render_body(body: &RecordingsBody) -> Html {
                     &body.sections.running,
                     true,
                     &body.locale,
+                    &body.progress,
+                    body.progress_loaded,
                     &body.on_play,
                 ) }
             }
@@ -219,11 +280,20 @@ fn render_body(body: &RecordingsBody) -> Html {
                         &body.sections.finished,
                         false,
                         &body.locale,
+                        &body.progress,
+                        body.progress_loaded,
                         &body.on_play,
                     ) }
                 } else {
                     // The page heading above already names these.
-                    { render_card_grid(&body.sections.finished, false, &body.locale, &body.on_play) }
+                    { render_card_grid(
+                        &body.sections.finished,
+                        false,
+                        &body.locale,
+                        &body.progress,
+                        body.progress_loaded,
+                        &body.on_play,
+                    ) }
                 }
             }
         </>
@@ -332,6 +402,74 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
     RecordingsFeed { tasks: (*tasks).clone(), version, failed: *failed, on_retry }
 }
 
+struct RecordingProgress {
+    positions: Rc<HashMap<u32, Rc<WatchProgressDto>>>,
+    loaded: bool,
+}
+
+/// Loads every recording position in one request on mount, on a refresh tick
+/// and whenever a playing recording closes (`covered` back to false). The
+/// last save of the closed recording lands first; late answers are dropped.
+#[hook]
+fn use_recording_progress(
+    covered: bool,
+    refresh_tick: u64,
+    service: Rc<WebProgressService>,
+    gate: WebProgressGate,
+) -> RecordingProgress {
+    let positions = use_state(|| Rc::new(HashMap::<u32, Rc<WatchProgressDto>>::new()));
+    let loaded = use_state(|| false);
+    let guard = use_mut_ref(RequestGuard::new);
+
+    {
+        let (positions_h, loaded_h) = (positions.clone(), loaded.clone());
+        let guard = guard.clone();
+        use_effect_with((covered, refresh_tick), move |(covered, _)| {
+            let generation = guard.borrow_mut().begin();
+            if !*covered {
+                loaded_h.set(false);
+                let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
+                let (positions_h, loaded_h) = (positions_h.clone(), loaded_h.clone());
+                spawn_local(async move {
+                    gate.saves_done().await;
+                    if !guard.borrow().is_current(generation) {
+                        return;
+                    }
+                    if gate.is_forbidden() {
+                        positions_h.set(Rc::new(HashMap::new()));
+                        loaded_h.set(true);
+                        return;
+                    }
+                    match service.list(Some(WatchProgressKind::Recording), PROGRESS_LIST_LIMIT).await {
+                        Ok(items) => {
+                            if !guard.borrow().is_current(generation) {
+                                return;
+                            }
+                            let map =
+                                items.into_iter().map(|item| (item.item_id, Rc::new(item))).collect::<HashMap<_, _>>();
+                            positions_h.set(Rc::new(map));
+                            loaded_h.set(true);
+                        }
+                        Err(err) => {
+                            if !guard.borrow().is_current(generation) {
+                                return;
+                            }
+                            if is_forbidden_error(&err) {
+                                gate.mark_forbidden();
+                                positions_h.set(Rc::new(HashMap::new()));
+                                loaded_h.set(true);
+                            }
+                        }
+                    }
+                });
+            }
+            || ()
+        });
+    }
+
+    RecordingProgress { positions: (*positions).clone(), loaded: *loaded }
+}
+
 /// The signed-in user's own recordings: running ones on top, finished ones
 /// below, newest first. The list comes from the recording snapshot; playing
 /// a finished recording is handed to the owner through `on_play`.
@@ -341,6 +479,11 @@ pub fn RecordingsView(props: &RecordingsViewProps) -> Html {
     let locale = use_active_locale();
     let services = use_service_context();
     let feed = use_recordings_feed(&services, props.refresh_tick, props.covered);
+    let progress_service = use_memo((), |()| Rc::new(WebProgressService::new()));
+    let fallback_gate = use_memo((), |()| WebProgressGate::default());
+    let progress_gate = use_context::<WebProgressGate>().unwrap_or_else(|| (*fallback_gate).clone());
+    let progress =
+        use_recording_progress(props.covered, props.refresh_tick, Rc::clone(&progress_service), progress_gate);
     let search_query = use_state(|| None::<String>);
     let filter = use_state(RecordingFilter::default);
 
@@ -389,6 +532,8 @@ pub fn RecordingsView(props: &RecordingsViewProps) -> Html {
         sections: (*sections).clone(),
         narrowed: search_query.is_some() || *filter != RecordingFilter::All,
         locale: locale.code.clone(),
+        progress: Rc::clone(&progress.positions),
+        progress_loaded: progress.loaded,
         on_play: props.on_play.clone(),
         on_retry: feed.on_retry.clone(),
     };
@@ -449,6 +594,7 @@ mod tests {
             post_roll_secs: 0,
             completed_at: Some(100),
             filename: None,
+            vod_id: None,
             epg: None,
             rule_id: None,
             occurrence_key: None,
@@ -462,7 +608,14 @@ mod tests {
         locale: &str,
         on_play: Callback<PlayRequest>,
     ) -> RecordingCardProps {
-        RecordingCardProps { item, running, locale: locale.to_string(), on_play }
+        RecordingCardProps {
+            item,
+            running,
+            locale: locale.to_string(),
+            progress: None,
+            progress_loaded: false,
+            on_play,
+        }
     }
 
     #[test]
@@ -478,5 +631,9 @@ mod tests {
         assert!(base != card(Rc::clone(&shared), true, "en", noop.clone()));
         assert!(base != card(Rc::clone(&shared), false, "de", noop.clone()));
         assert!(base != card(Rc::clone(&shared), false, "en", Callback::from(|_| ())));
+
+        let mut with_progress = card(Rc::clone(&shared), false, "en", noop);
+        with_progress.progress_loaded = true;
+        assert!(base != with_progress);
     }
 }

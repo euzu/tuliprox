@@ -28,8 +28,8 @@ impl PlayRequest {
         Self { item: WebPlayerTitleDto::VirtualId(virtual_id), title, progress, next_episode: None }
     }
 
-    pub fn recording(id: String, title: String) -> Self {
-        Self { item: WebPlayerTitleDto::RecordingId(id), title, progress: None, next_episode: None }
+    pub fn recording(id: String, title: String, progress: Option<PlayProgressTarget>) -> Self {
+        Self { item: WebPlayerTitleDto::RecordingId(id), title, progress, next_episode: None }
     }
 
     /// Id in the playlist, which a recording does not have.

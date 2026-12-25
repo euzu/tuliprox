@@ -1,4 +1,8 @@
-use shared::model::{RecordingKind, RecordingTaskDto, TransferStatusDto};
+use super::super::{
+    progress::{is_watched_position, progress_percent_clamped, resume_position_secs, PlayProgressTarget},
+    titles::PlayRequest,
+};
+use shared::model::{RecordingKind, RecordingTaskDto, TransferStatusDto, WatchProgressDto, WatchProgressKind};
 use std::{collections::HashMap, rc::Rc};
 
 /// Kind filter of the recordings page. Live captures show only under `All`.
@@ -182,6 +186,46 @@ pub fn partition_recordings(tasks: &[Rc<RecordingTaskDto>], filter: RecordingFil
     RecordingSections { running: sorted_group(running), finished: sorted_group(finished) }
 }
 
+/// Bar share of a recording card. A finished recording (watched flag, or in
+/// the last 5% like a movie) shows no bar, and neither do an unseen
+/// recording or one without a known length.
+pub fn recording_progress_percent(dto: &WatchProgressDto) -> Option<u32> {
+    if dto.watched || dto.position_secs == 0 || is_watched_position(dto.position_secs, dto.duration_secs, false) {
+        return None;
+    }
+    progress_percent_clamped(dto.position_secs, dto.duration_secs)
+}
+
+/// Start position for the primary button: the resume position of a stored
+/// entry, `0` once loading proved there is none, `None` while still unknown.
+pub fn recording_resume_secs(dto: Option<&WatchProgressDto>, loaded: bool) -> Option<u32> {
+    dto.map_or_else(
+        || loaded.then_some(0),
+        |dto| Some(resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched)),
+    )
+}
+
+/// Play request carrying the recording progress coordinates. `from_beginning`
+/// forces the start; otherwise the stored position decides.
+pub fn recording_play_request(
+    task: &RecordingTaskDto,
+    dto: Option<&WatchProgressDto>,
+    loaded: bool,
+    from_beginning: bool,
+) -> PlayRequest {
+    let start_secs = if from_beginning { Some(0) } else { recording_resume_secs(dto, loaded) };
+    PlayRequest::recording(
+        task.id.clone(),
+        headline(task),
+        task.vod_id.map(|item_id| PlayProgressTarget {
+            kind: WatchProgressKind::Recording,
+            item_id,
+            series_id: None,
+            start_secs,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +257,7 @@ mod tests {
             post_roll_secs: 0,
             completed_at: None,
             filename: None,
+            vod_id: None,
             epg: None,
             rule_id: None,
             occurrence_key: None,
@@ -445,5 +490,66 @@ mod tests {
         assert_eq!(merged.len(), 2, "one that waits is not kept");
         assert!(Rc::ptr_eq(&merged[0], &old[0]));
         assert_eq!(*merged[1], grown);
+    }
+
+    fn progress(position_secs: u32, duration_secs: Option<u32>, watched: bool) -> WatchProgressDto {
+        WatchProgressDto {
+            kind: WatchProgressKind::Recording,
+            item_id: 42,
+            position_secs,
+            duration_secs,
+            watched,
+            series_id: None,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn recording_bar_hides_for_finished_unseen_and_unknown_length() {
+        assert_eq!(recording_progress_percent(&progress(500, Some(1000), false)), Some(50));
+        assert_eq!(recording_progress_percent(&progress(949, Some(1000), false)), Some(94));
+        assert_eq!(recording_progress_percent(&progress(950, Some(1000), false)), None);
+        assert_eq!(recording_progress_percent(&progress(10, Some(1000), true)), None);
+        assert_eq!(recording_progress_percent(&progress(0, Some(1000), false)), None);
+        assert_eq!(recording_progress_percent(&progress(500, None, false)), None);
+        assert_eq!(recording_progress_percent(&progress(500, Some(0), false)), None);
+    }
+
+    #[test]
+    fn recording_resume_follows_the_movie_borders() {
+        let dto = progress(29, Some(1000), false);
+        assert_eq!(recording_resume_secs(Some(&dto), true), Some(0));
+        let dto = progress(30, Some(1000), false);
+        assert_eq!(recording_resume_secs(Some(&dto), true), Some(30));
+        let dto = progress(950, Some(1000), false);
+        assert_eq!(recording_resume_secs(Some(&dto), true), Some(0));
+        let dto = progress(300, Some(1000), true);
+        assert_eq!(recording_resume_secs(Some(&dto), true), Some(0));
+        assert_eq!(recording_resume_secs(None, true), Some(0));
+        assert_eq!(recording_resume_secs(None, false), None);
+        let dto = progress(500, None, false);
+        assert_eq!(recording_resume_secs(Some(&dto), false), Some(500));
+    }
+
+    #[test]
+    fn recording_play_request_carries_the_number_and_start_choice() {
+        let mut item = finished("rec-9", RecordingKind::Vod, 1);
+        item.program_title = Some("Film".to_string());
+        assert_eq!(recording_play_request(&item, None, true, false).progress, None);
+        item.vod_id = Some(42);
+        let dto = progress(600, Some(1200), false);
+
+        let resume = recording_play_request(&item, Some(&dto), true, false);
+        assert_eq!(resume.title, "Film");
+        assert_eq!(
+            resume.progress.map(|p| (p.kind, p.item_id, p.series_id, p.start_secs)),
+            Some((WatchProgressKind::Recording, 42, None, Some(600)))
+        );
+
+        let beginning = recording_play_request(&item, Some(&dto), true, true);
+        assert_eq!(beginning.progress.map(|p| p.start_secs), Some(Some(0)));
+
+        let unloaded = recording_play_request(&item, None, false, false);
+        assert_eq!(unloaded.progress.map(|p| p.start_secs), Some(None));
     }
 }

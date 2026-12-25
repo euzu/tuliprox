@@ -173,6 +173,7 @@ fn make_dto() -> RecordingTaskDto {
         post_roll_secs: 0,
         completed_at: None,
         filename: Some("pilot.mkv".to_string()),
+        vod_id: None,
         epg: Some(EpgEpisodeMetadata {
             programme_id: None,
             series_id: Some("series-1".to_string()),

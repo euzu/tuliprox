@@ -321,6 +321,7 @@ impl RecordingTask {
             post_roll_secs: meta.post_roll_secs,
             completed_at: meta.completed_at,
             filename: meta.filename().map(str::to_string),
+            vod_id: (self.vod_id != 0).then_some(self.vod_id),
             epg: meta.epg.clone(),
             rule_id: meta.provenance.rule_id.clone(),
             occurrence_key: meta.provenance.occurrence_key.clone(),
