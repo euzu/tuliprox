@@ -1227,6 +1227,75 @@ fn series_needs_load(record: &CatalogRecord) -> bool {
     )
 }
 
+#[allow(clippy::result_large_err)]
+async fn maybe_load_series_details(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    record: &CatalogRecord,
+) -> Result<CatalogRecord, Response> {
+    let target_name = api_user.target.name.as_str();
+    let series_id = record.virtual_id();
+    if !series_needs_load(record) {
+        app_state.series_loads.clear_entry(target_name, series_id);
+        return Ok(record.clone());
+    }
+    if matches!(record, CatalogRecord::M3u(_)) {
+        // An M3U playlist holds no series episodes to fetch.
+        return Ok(record.clone());
+    }
+    let current_epoch = app_state.playlists.item_index_epoch(target_name);
+    if app_state.series_loads.is_failed(target_name, series_id, current_epoch) {
+        return Ok(record.clone());
+    }
+
+    let guard = app_state.series_loads.guard_for(target_name, series_id).await;
+    let _flight = guard.lock().await;
+
+    let epoch_before = app_state.playlists.item_index_epoch(target_name);
+    if app_state.series_loads.is_failed(target_name, series_id, epoch_before) {
+        return Ok(record.clone());
+    }
+
+    let access = CatalogAccess::new(app_state, api_user, CatalogKind::Series).await;
+    let current = match load_record(app_state, api_user, series_id, CatalogKind::Series).await {
+        Some(loaded) if loaded.record_visible(&access) => loaded,
+        Some(_) => return Err(not_found()),
+        None => return Ok(record.clone()),
+    };
+    if !series_needs_load(&current) {
+        app_state.series_loads.clear_entry(target_name, series_id);
+        return Ok(current);
+    }
+
+    let mut pli = current.to_xtream_item();
+    // Series details without episodes must not answer from the resolved-info cache.
+    pli.clear_series_details();
+    let _ =
+        load_stream_info_from_provider(app_state, &api_user.user, &api_user.target, &pli, XtreamCluster::Series, "")
+            .await;
+
+    let access = CatalogAccess::new(app_state, api_user, CatalogKind::Series).await;
+    match load_record(app_state, api_user, series_id, CatalogKind::Series).await {
+        Some(loaded) if loaded.record_visible(&access) => {
+            if series_needs_load(&loaded) {
+                if app_state.playlists.item_index_epoch(target_name) == epoch_before {
+                    app_state.series_loads.record_failure(target_name, series_id, epoch_before);
+                }
+            } else {
+                app_state.series_loads.clear_entry(target_name, series_id);
+            }
+            Ok(loaded)
+        }
+        Some(_) => Err(not_found()),
+        None => {
+            if app_state.playlists.item_index_epoch(target_name) == epoch_before {
+                app_state.series_loads.record_failure(target_name, series_id, epoch_before);
+            }
+            Ok(current)
+        }
+    }
+}
+
 /// Loads missing details from the provider when asked, through the shared Xtream
 /// stream-info path, and answers the reloaded stored record. Visibility is checked
 /// again on that record; a load failure keeps the stored record.
@@ -1242,23 +1311,15 @@ async fn maybe_load_details(
     if !load || is_head {
         return Ok(record.clone());
     }
-    let needs = match kind {
-        CatalogKind::Movies => movie_needs_load(record),
-        CatalogKind::Series => series_needs_load(record),
-    };
-    if !needs {
+    if kind == CatalogKind::Series {
+        return maybe_load_series_details(app_state, api_user, record).await;
+    }
+    if !movie_needs_load(record) {
         return Ok(record.clone());
     }
-    let mut pli = record.to_xtream_item();
-    if kind == CatalogKind::Series {
-        // Series details without episodes must not answer from the resolved-info cache.
-        pli.clear_series_details();
-    }
+    let pli = record.to_xtream_item();
     if matches!(record, CatalogRecord::M3u(_)) {
-        // An M3U playlist holds movies but no series entries.
-        if kind == CatalogKind::Movies {
-            load_m3u_vod_info_from_provider(app_state, &api_user.target, &pli).await;
-        }
+        load_m3u_vod_info_from_provider(app_state, &api_user.target, &pli).await;
     } else {
         let _ =
             load_stream_info_from_provider(app_state, &api_user.user, &api_user.target, &pli, kind.cluster(), "").await;
@@ -3171,5 +3232,100 @@ mod tests {
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(title_ids(&titles), vec![402, 403]);
         assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(402));
+    }
+
+    #[tokio::test]
+    async fn catalog_series_failed_read_is_cached_per_target_and_cleared_on_expiry_or_update() {
+        let env = setup_catalog_env();
+        let provider = CatalogProvider::start().await;
+        wire_provider(&env, &provider.url);
+        provider.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        seed_xtream_disk(&env, XtreamCluster::Series, vec![bare_series(301)]);
+        let router = catalog_router(&env);
+
+        // First failed load asks the provider once.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/301?load=true", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let dto: CatalogSeriesDetailsDto = serde_json::from_slice(&bytes).unwrap();
+        assert!(!dto.episodes_loaded);
+        assert_eq!(provider.take_actions(), vec!["get_series_info".to_string()]);
+
+        // Repeated view within the cooldown answers immediately with stored data without asking the provider.
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/301?load=true", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let dto: CatalogSeriesDetailsDto = serde_json::from_slice(&bytes).unwrap();
+        assert!(!dto.episodes_loaded);
+        assert_eq!(provider.take_actions(), Vec::<String>::new());
+
+        // A playlist update of the target clears the failed-read entry; a successful read loads episodes.
+        provider.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        env.app_state.playlists.bump_failover_group_generation("main");
+        let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/301?load=true", &env.bob_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let dto: CatalogSeriesDetailsDto = serde_json::from_slice(&bytes).unwrap();
+        assert!(dto.episodes_loaded);
+        assert_eq!(provider.take_actions(), vec!["get_series_info".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn catalog_series_concurrent_loads_coalesce_into_one_provider_request() {
+        for fail_provider in [false, true] {
+            let env = setup_catalog_env();
+            let (started_tx, mut started_rx) = tokio::sync::watch::channel(false);
+            let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_srv = Arc::clone(&calls);
+            let provider_router = axum::Router::new().fallback(move || {
+                let started_tx = started_tx.clone();
+                let mut release_rx = release_rx.clone();
+                let calls = Arc::clone(&calls_srv);
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = started_tx.send(true);
+                    let _ = release_rx.wait_for(|&released| released).await;
+                    if fail_provider {
+                        axum::Json(json!({})).into_response()
+                    } else {
+                        axum::Json(provider_series_info()).into_response()
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server_task = tokio::spawn(async move { axum::serve(listener, provider_router).await.unwrap() });
+            wire_provider(&env, &url);
+            seed_xtream_disk(&env, XtreamCluster::Series, vec![bare_series(301)]);
+            let router = catalog_router(&env);
+
+            let r1 = router.clone();
+            let t1 = env.bob_token.clone();
+            let h1 =
+                tokio::spawn(async move { request(&r1, "GET", "/api/v1/me/catalog/series/301?load=true", &t1).await });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.wait_for(|&started| started))
+                .await
+                .expect("first request reached provider")
+                .unwrap();
+
+            let r2 = router.clone();
+            let t2 = env.bob_token.clone();
+            let h2 =
+                tokio::spawn(async move { request(&r2, "GET", "/api/v1/me/catalog/series/301?load=true", &t2).await });
+
+            tokio::task::yield_now().await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let _ = release_tx.send(true);
+            let (s1, b1) = tokio::time::timeout(std::time::Duration::from_secs(5), h1).await.unwrap().unwrap();
+            let (s2, b2) = tokio::time::timeout(std::time::Duration::from_secs(5), h2).await.unwrap().unwrap();
+            assert_eq!(s1, StatusCode::OK);
+            assert_eq!(s2, StatusCode::OK);
+            let d1: CatalogSeriesDetailsDto = serde_json::from_slice(&b1).unwrap();
+            let d2: CatalogSeriesDetailsDto = serde_json::from_slice(&b2).unwrap();
+            assert_eq!(d1.episodes_loaded, !fail_provider);
+            assert_eq!(d2.episodes_loaded, !fail_provider);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            server_task.abort();
+        }
     }
 }

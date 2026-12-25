@@ -65,7 +65,7 @@ use std::{
     sync::{atomic::AtomicI8, Arc},
 };
 use tokio_util::sync::CancellationToken;
-use tower_governor::key_extractor::SmartIpKeyExtractor;
+use tower_governor::key_extractor::KeyExtractor;
 use tower_http::{
     compression::predicate::{DefaultPredicate, Predicate, SizeAbove},
     services::ServeDir,
@@ -484,6 +484,7 @@ async fn create_shared_data(
         shared_stream_manager: Arc::clone(&shared_stream_manager),
         hls: HlsState::new(hls_proxy),
         stalker_resolve_coordinator: crate::api::model::StalkerResolveCoordinator::default(),
+        series_loads: Arc::new(crate::api::model::SeriesLoadCoordinator::default()),
         epg_scans: crate::api::model::EpgScanCoordinator::default(),
         active_users,
         recording: crate::api::model::RecordingState::new(
@@ -1014,10 +1015,27 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrustedIpKeyExtractor;
+
+impl KeyExtractor for TrustedIpKeyExtractor {
+    type Key = std::net::IpAddr;
+
+    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, tower_governor::errors::GovernorError> {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip())
+            .or_else(|| req.extensions().get::<SocketAddr>().map(SocketAddr::ip))
+            .ok_or(tower_governor::errors::GovernorError::UnableToExtractKey)?;
+        Ok(tuliprox_core::model::fingerprint::trusted_addr_from_headers(req.headers(), peer))
+    }
+}
+
 fn add_rate_limiter(router: Router<Arc<AppState>>, rate_limit_cfg: &RateLimitConfig) -> Router<Arc<AppState>> {
     if rate_limit_cfg.enabled {
         let governor_conf = tower_governor::governor::GovernorConfigBuilder::default()
-            .key_extractor(SmartIpKeyExtractor)
+            .key_extractor(TrustedIpKeyExtractor)
             .per_millisecond(rate_limit_cfg.period_millis)
             .burst_size(rate_limit_cfg.burst_size)
             .finish();
@@ -1493,6 +1511,7 @@ mod tests {
                 shared_stream_manager,
                 hls: crate::api::model::HlsState::new(Arc::new(HlsProxyManager::new())),
                 stalker_resolve_coordinator: crate::api::model::StalkerResolveCoordinator::default(),
+                series_loads: Arc::new(crate::api::model::SeriesLoadCoordinator::default()),
                 epg_scans: crate::api::model::EpgScanCoordinator::default(),
                 active_users,
                 active_provider,
@@ -1840,5 +1859,87 @@ mod tests {
         })
         .await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_uses_trusted_proxies_and_ignores_forged_headers() {
+        use axum::{
+            body::Body,
+            extract::ConnectInfo,
+            http::{Request, StatusCode},
+            routing::get,
+            Router,
+        };
+        use tower::ServiceExt;
+
+        struct ResetTrustedProxies;
+        impl Drop for ResetTrustedProxies {
+            fn drop(&mut self) {
+                tuliprox_core::model::fingerprint::publish_trusted_proxies(
+                    tuliprox_core::model::fingerprint::TrustedProxyList::default(),
+                );
+            }
+        }
+
+        let state = crate::api::model::create_test_app_state(crate::model::Config::default());
+        let cfg = crate::model::RateLimitConfig { enabled: true, period_millis: 60_000, burst_size: 1 };
+        let router = super::add_rate_limiter(Router::new().route("/ping", get(|| async { StatusCode::OK })), &cfg)
+            .with_state(state);
+
+        let send = |peer: &str, forwarded: Option<&str>| {
+            let r = router.clone();
+            let peer_addr: std::net::SocketAddr = peer.parse().unwrap();
+            let mut builder = Request::builder().method("GET").uri("/ping");
+            if let Some(xff) = forwarded {
+                builder = builder.header("x-forwarded-for", xff);
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer_addr));
+            async move { r.oneshot(req).await.unwrap().status() }
+        };
+
+        // Direct peer without header hits rate limit after burst=1.
+        assert_eq!(send("203.0.113.7:5000", None).await, StatusCode::OK);
+        assert_eq!(send("203.0.113.7:5000", None).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("203.0.113.8:5000", None).await, StatusCode::OK);
+
+        // Forged X-Forwarded-For from an untrusted peer cannot bypass the limit.
+        assert_eq!(send("203.0.113.9:5000", Some("198.51.100.1")).await, StatusCode::OK);
+        assert_eq!(send("203.0.113.9:5000", Some("198.51.100.2")).await, StatusCode::TOO_MANY_REQUESTS);
+
+        // Behind a trusted proxy (loopback), every client keeps its own limit.
+        assert_eq!(send("127.0.0.1:5000", Some("198.51.100.10")).await, StatusCode::OK);
+        assert_eq!(send("127.0.0.1:5000", Some("198.51.100.10")).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("127.0.0.1:5000", Some("198.51.100.11")).await, StatusCode::OK);
+
+        // IPv6: direct peer, forged header from untrusted peer, and trusted IPv6 proxy.
+        assert_eq!(send("[2001:db8:2::7]:5000", None).await, StatusCode::OK);
+        assert_eq!(send("[2001:db8:2::7]:5000", None).await, StatusCode::TOO_MANY_REQUESTS);
+
+        assert_eq!(send("[2001:db8:2::8]:5000", Some("2001:db8:3::1")).await, StatusCode::OK);
+        assert_eq!(send("[2001:db8:2::8]:5000", Some("2001:db8:3::2")).await, StatusCode::TOO_MANY_REQUESTS);
+
+        assert_eq!(send("[::1]:5000", Some("2001:db8:4::1")).await, StatusCode::OK);
+        assert_eq!(send("[::1]:5000", Some("2001:db8:4::1")).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("[::1]:5000", Some("2001:db8:4::2")).await, StatusCode::OK);
+
+        // Explicit trusted_proxies list replaces the local default for IPv4 and IPv6.
+        let _reset = ResetTrustedProxies;
+        tuliprox_core::model::fingerprint::publish_trusted_proxies(
+            tuliprox_core::model::fingerprint::TrustedProxyList::from_networks(vec![
+                "203.0.113.0/24".parse().unwrap(),
+                "2001:db8:1::/48".parse().unwrap(),
+            ]),
+        );
+        // Listed public proxy's clients each get their own bucket.
+        assert_eq!(send("203.0.113.20:5000", Some("198.51.100.21")).await, StatusCode::OK);
+        assert_eq!(send("203.0.113.20:5000", Some("198.51.100.21")).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("203.0.113.20:5000", Some("198.51.100.22")).await, StatusCode::OK);
+        assert_eq!(send("[2001:db8:1::20]:5000", Some("2001:db8:5::1")).await, StatusCode::OK);
+        assert_eq!(send("[2001:db8:1::20]:5000", Some("2001:db8:5::1")).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(send("[2001:db8:1::20]:5000", Some("2001:db8:5::2")).await, StatusCode::OK);
+        // Unlisted local peer can no longer spoof X-Forwarded-For.
+        assert_eq!(send("172.18.0.2:5000", Some("198.51.100.30")).await, StatusCode::OK);
+        assert_eq!(send("172.18.0.2:5000", Some("198.51.100.31")).await, StatusCode::TOO_MANY_REQUESTS);
     }
 }

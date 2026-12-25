@@ -414,6 +414,38 @@ pub async fn remove_progress_unlocked(path: &Path) -> Result<(), WatchProgressEr
     Ok(remove_user_json_file_unlocked(path).await?)
 }
 
+/// Clears target-bound progress (`Movie`, `Episode`) while keeping `Recording` entries.
+/// Caller must hold the write lock for `path`.
+pub async fn remove_target_progress_unlocked(path: &Path, locks: &FileLockManager) -> Result<(), WatchProgressError> {
+    crate::user_settings_repository::safe_path(path).await.map_err(|_| WatchProgressError::UnsafeFile)?;
+    let path_buf = path.to_path_buf();
+    let content = tokio::task::spawn_blocking(move || {
+        let mut entries = load_user_json_entries_sync::<WatchProgressEntry>(&path_buf, "watch progress")?;
+        let prev_len = entries.len();
+        entries.retain(|entry| entry.kind == WatchProgressKind::Recording);
+        if entries.len() == prev_len {
+            return Ok::<_, WatchProgressError>(None);
+        }
+        if entries.is_empty() {
+            Ok(Some(Vec::new()))
+        } else {
+            Ok(Some(serde_json::to_vec(&entries)?))
+        }
+    })
+    .await??;
+
+    if let Some(bytes) = content {
+        if bytes.is_empty() {
+            remove_user_json_file_unlocked(path).await?;
+            locks.mark_internal_write_content(path, &[]).await;
+        } else {
+            write_file_atomic(path, &bytes).await?;
+            locks.mark_internal_write_content(path, &bytes).await;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,5 +784,57 @@ mod tests {
             update_progress(&file_path, &locks, WatchProgressKind::Movie, 42, update, 1_700_000_000, || false).await;
         assert!(matches!(res, Err(WatchProgressError::UserNotFound)));
         assert!(!file_path.exists(), "watch progress file must not be created for deleted user");
+    }
+
+    #[tokio::test]
+    async fn remove_target_progress_unlocked_keeps_recordings_and_removes_when_empty() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("alice.json");
+        let locks = FileLockManager::new();
+
+        // Missing file is a no-op.
+        remove_target_progress_unlocked(&file_path, &locks).await.unwrap();
+        assert!(!file_path.exists());
+
+        // Only recordings: file is not rewritten.
+        let rec_update = WatchProgressUpdateDto {
+            position_secs: 30,
+            duration_secs: Some(300),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
+        update_progress(&file_path, &locks, WatchProgressKind::Recording, 7, rec_update.clone(), 1000, || true)
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        let inode_before = std::fs::metadata(&file_path).unwrap().ino();
+        remove_target_progress_unlocked(&file_path, &locks).await.unwrap();
+        #[cfg(unix)]
+        assert_eq!(inode_before, std::fs::metadata(&file_path).unwrap().ino());
+
+        // Mixed entries: movie and episode are dropped, recording stays.
+        update_progress(&file_path, &locks, WatchProgressKind::Movie, 10, rec_update.clone(), 1001, || true)
+            .await
+            .unwrap();
+        update_progress(&file_path, &locks, WatchProgressKind::Episode, 11, rec_update, 1002, || true).await.unwrap();
+        remove_target_progress_unlocked(&file_path, &locks).await.unwrap();
+        let kept = get_progress_list(&file_path, &locks, None, None, 10).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].kind, WatchProgressKind::Recording);
+        assert_eq!(kept[0].item_id, 7);
+
+        // Only target-bound entries: file is removed.
+        delete_progress_one(&file_path, &locks, WatchProgressKind::Recording, 7).await.unwrap();
+        let movie_update = WatchProgressUpdateDto {
+            position_secs: 15,
+            duration_secs: Some(200),
+            watched: None,
+            series_id: None,
+            age_secs: None,
+        };
+        update_progress(&file_path, &locks, WatchProgressKind::Movie, 12, movie_update, 1003, || true).await.unwrap();
+        remove_target_progress_unlocked(&file_path, &locks).await.unwrap();
+        assert!(!file_path.exists());
     }
 }

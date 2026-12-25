@@ -3,6 +3,7 @@ mod epg_scan_coordinator;
 mod hls_playlist_handoff;
 mod hls_provisioning;
 mod proxy;
+mod series_load_coordinator;
 mod stalker_resolve_coordinator;
 mod streams;
 
@@ -24,6 +25,7 @@ pub use self::{
 };
 pub(crate) use self::{
     epg_scan_coordinator::{check_scan_cancelled, EpgFileStamp, EpgKeySet, EpgScanCoordinator},
+    series_load_coordinator::SeriesLoadCoordinator,
     stalker_resolve_coordinator::StalkerResolveCoordinator,
     streams::*,
 };

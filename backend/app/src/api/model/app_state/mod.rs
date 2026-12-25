@@ -1,7 +1,7 @@
 use crate::{
     api::model::{
         ActiveProviderManager, ActiveUserManager, ConnectionManager, EpgScanCoordinator, EventManager,
-        PlaylistStorageState, SharedStreamManager, StalkerResolveCoordinator,
+        PlaylistStorageState, SeriesLoadCoordinator, SharedStreamManager, StalkerResolveCoordinator,
     },
     model::{
         AppConfig, GracePeriodOptions, HdHomeRunDeviceConfig, HttpClients, MaintenanceRegistry, MaintenanceWrite,
@@ -76,6 +76,8 @@ pub struct AppState {
     pub hls: HlsState,
     pub recording: RecordingState,
     pub(crate) stalker_resolve_coordinator: StalkerResolveCoordinator,
+    /// Coalesces concurrent series detail loads and caches recent failures per target and series.
+    pub(crate) series_loads: Arc<SeriesLoadCoordinator>,
     /// Limits and caches the full scans of the per-target EPG databases (EPG inspection).
     pub(crate) epg_scans: EpgScanCoordinator,
     pub active_users: Arc<ActiveUserManager>,

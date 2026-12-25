@@ -325,6 +325,7 @@ impl AppState {
         let mask = EventKindMask::new().with(EventKind::PlaylistUpdate);
         let mut receiver = self.event_manager.subscribe_filtered(mask);
         let catalogs = Arc::clone(&self.music_target_catalogs);
+        let series_loads = Arc::clone(&self.series_loads);
         let cancel_token = cancel_token.clone();
         tokio::spawn(async move {
             loop {
@@ -336,10 +337,14 @@ impl AppState {
                     Ok(EventMessage::PlaylistUpdate(summary)) => {
                         for name in summary.processed_targets() {
                             catalogs.invalidate(Some(name));
+                            series_loads.clear_target(name);
                         }
                     }
                     Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => catalogs.invalidate(None),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        catalogs.invalidate(None);
+                        series_loads.clear_all();
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
