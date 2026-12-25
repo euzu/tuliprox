@@ -50,6 +50,34 @@ pub struct PersistedRevocations {
     pub global: i64,
 }
 
+impl PersistedRevocations {
+    /// `true` when this token has been revoked.
+    ///
+    /// The comparison is `<=`, not `<`: `iat` has one-second resolution, so a
+    /// token minted in the same second as the revocation would otherwise
+    /// survive it. Over-revoking by up to a second is the safe direction.
+    fn is_revoked(&self, claims: &Claims) -> bool {
+        if self.global > 0 && claims.iat <= self.global {
+            return true;
+        }
+        let subject = claims.subject_id.as_ref();
+        if subject.and_then(|subject| self.by_subject.get(&subject.0)).is_some_and(|at| claims.iat <= *at) {
+            return true;
+        }
+        // All administrators share one subject, so theirs are found by name. A web player that an administrator opened
+        // as a user ends with the tokens of either of them. The name in a token is written as it was typed at sign-in.
+        let signs_as_admin = subject.is_some_and(UserId::is_builtin_admin);
+        let (admin, iat) = match &claims.opened_by {
+            Some(opener) => (opener.username.as_str(), opener.iat),
+            None if signs_as_admin => (claims.username.as_str(), claims.iat),
+            None => return false,
+        };
+        let admin = UserId::web(admin);
+        iat <= self.global && self.global > 0
+            || self.by_subject.iter().any(|(revoked, at)| iat <= *at && revoked.eq_ignore_ascii_case(&admin.0))
+    }
+}
+
 /// Persisted revocation watermarks.
 pub struct TokenRevocations {
     state: RwLock<PersistedRevocations>,
@@ -113,31 +141,42 @@ impl TokenRevocations {
         Self::write(&self.path, &snapshot).await
     }
 
-    /// `true` when this token has been revoked.
+    /// Revoke every token issued for `subjects` up to this moment.
     ///
-    /// The comparison is `<=`, not `<`: `iat` has one-second resolution, so a
-    /// token minted in the same second as the revocation would otherwise
-    /// survive it. Over-revoking by up to a second is the safe direction.
-    pub async fn is_revoked(&self, claims: &Claims) -> bool {
-        let state = self.state.read().await;
-        if state.global > 0 && claims.iat <= state.global {
-            return true;
-        }
-        let subject = claims.subject_id.as_ref();
-        if subject.and_then(|subject| state.by_subject.get(&subject.0)).is_some_and(|at| claims.iat <= *at) {
-            return true;
-        }
-        // All administrators share one subject, so theirs are found by name. A web player that an administrator opened
-        // as a user ends with the tokens of either of them. The name in a token is written as it was typed at sign-in.
-        let signs_as_admin = subject.is_some_and(UserId::is_builtin_admin);
-        let (admin, iat) = match &claims.opened_by {
-            Some(opener) => (opener.username.as_str(), opener.iat),
-            None if signs_as_admin => (claims.username.as_str(), claims.iat),
-            None => return false,
+    /// The time is taken while nothing is renewed, see [`Self::renew`].
+    pub async fn revoke_subjects_now(&self, subjects: &[UserId]) -> Result<(), io::Error> {
+        let snapshot = {
+            let mut state = self.state.write().await;
+            let now = chrono::Utc::now().timestamp();
+            for subject in subjects {
+                let entry = state.by_subject.entry(subject.0.clone()).or_insert(now);
+                *entry = (*entry).max(now);
+            }
+            state.clone()
         };
-        let admin = UserId::web(admin);
-        iat <= state.global && state.global > 0
-            || state.by_subject.iter().any(|(revoked, at)| iat <= *at && revoked.eq_ignore_ascii_case(&admin.0))
+        Self::write(&self.path, &snapshot).await
+    }
+
+    /// Revoke every token for every subject issued up to this moment.
+    pub async fn revoke_all_now(&self) -> Result<(), io::Error> {
+        let snapshot = {
+            let mut state = self.state.write().await;
+            state.global = state.global.max(chrono::Utc::now().timestamp());
+            state.clone()
+        };
+        Self::write(&self.path, &snapshot).await
+    }
+
+    /// Whether this token has been revoked.
+    pub async fn is_revoked(&self, claims: &Claims) -> bool { self.state.read().await.is_revoked(claims) }
+
+    /// Issues the successor of a token with `issue`, unless the token has been revoked.
+    ///
+    /// No revocation comes between the check and the new token: an earlier one refuses it, a later one has a time that
+    /// covers it. `issue` must take the time of the new token itself.
+    pub async fn renew<T>(&self, claims: &Claims, issue: impl FnOnce() -> T) -> Option<T> {
+        let state = self.state.read().await;
+        (!state.is_revoked(claims)).then(issue)
     }
 
     async fn write(path: &Path, state: &PersistedRevocations) -> Result<(), io::Error> {
@@ -227,6 +266,27 @@ mod tests {
 
         store.revoke_all(5_000).await.expect("revoke all");
         assert!(store.is_revoked(&claims).await);
+    }
+
+    #[tokio::test]
+    async fn no_revocation_comes_between_the_check_and_the_new_token() {
+        let store = std::sync::Arc::new(TokenRevocations::empty(PathBuf::from("/nonexistent/x.json")));
+        let alice = claims_for("web:alice", 1_000);
+        let revoking = std::sync::Arc::clone(&store);
+        let renewed = store
+            .renew(&alice, || {
+                // Revoked while the new token is made, which takes until the next second.
+                let revoking = tokio::spawn(async move {
+                    let _ = revoking.revoke_subjects_now(&[UserId::from("web:alice")]).await;
+                });
+                std::thread::sleep(std::time::Duration::from_millis(1_100));
+                (revoking, chrono::Utc::now().timestamp())
+            })
+            .await;
+        let (revoking, issued) = renewed.expect("not revoked yet");
+        revoking.await.expect("revoke");
+        assert!(store.is_revoked(&claims_for("web:alice", issued)).await, "covers the token of the renewal");
+        assert_eq!(store.renew(&alice, || ()).await, None, "a revoked token has no successor");
     }
 
     #[tokio::test]

@@ -228,12 +228,9 @@ async fn revoke_user_tokens(
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
 
-    let now = chrono::Utc::now().timestamp();
-    for subject in &subjects {
-        if let Err(err) = app_state.auth.token_revocations.revoke_subject(subject, now).await {
-            error!("Cannot persist token revocation for '{username}': {err}");
-            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    if let Err(err) = app_state.auth.token_revocations.revoke_subjects_now(&subjects).await {
+        error!("Cannot persist token revocation for '{username}': {err}");
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     warn!("'{}' revoked every token issued to '{username}'", actor.username);
     axum::http::StatusCode::NO_CONTENT.into_response()
@@ -247,8 +244,7 @@ async fn revoke_all_tokens(
     AuthorizedClaims(actor): AuthorizedClaims<REVOKE_PERMISSION>,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
 ) -> impl axum::response::IntoResponse + Send {
-    let now = chrono::Utc::now().timestamp();
-    if let Err(err) = app_state.auth.token_revocations.revoke_all(now).await {
+    if let Err(err) = app_state.auth.token_revocations.revoke_all_now().await {
         error!("Cannot persist a global token revocation: {err}");
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -295,13 +291,13 @@ async fn token_refresh(
                     if validate_opener(web_auth, &claims).is_err() {
                         return axum::http::StatusCode::UNAUTHORIZED.into_response();
                     }
-                    let renewed = match &claims.opened_by {
+                    let issue = || match &claims.opened_by {
                         Some(opener) => {
                             create_jwt_opened_by(web_auth, &user.username, opener.clone(), claims.pwd_version)
                         }
                         None => create_jwt_api_user(web_auth, username, UserId::api(&user.username)),
                     };
-                    if let Ok(token) = renewed {
+                    if let Some(Ok(token)) = app_state.auth.token_revocations.renew(&claims, issue).await {
                         return axum::Json(TokenResponse { token, username: claims.username }).into_response();
                     }
                     return axum::http::StatusCode::UNAUTHORIZED.into_response();
@@ -328,18 +324,20 @@ async fn token_refresh(
                     "Web token refresh: username='{}', groups={:?}, is_admin={}, permissions={}",
                     username, user.groups, is_admin, resolved_permissions
                 );
-                let new_token = if is_admin {
-                    create_jwt_admin(web_auth, username, current_pwd_version)
-                } else {
-                    create_jwt_web_user(
-                        web_auth,
-                        username,
-                        resolved_permissions,
-                        current_pwd_version,
-                        UserId::web(&user.username),
-                    )
+                let issue = || {
+                    if is_admin {
+                        create_jwt_admin(web_auth, username, current_pwd_version)
+                    } else {
+                        create_jwt_web_user(
+                            web_auth,
+                            username,
+                            resolved_permissions,
+                            current_pwd_version,
+                            UserId::web(&user.username),
+                        )
+                    }
                 };
-                if let Ok(token) = new_token {
+                if let Some(Ok(token)) = app_state.auth.token_revocations.renew(&claims, issue).await {
                     return axum::Json(TokenResponse { token, username: user.username.clone() }).into_response();
                 }
             }
