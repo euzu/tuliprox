@@ -436,7 +436,8 @@ fn use_recording_progress(
                 let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
                 let (positions_h, state_h) = (positions_h.clone(), state_h.clone());
                 spawn_local(async move {
-                    let saves_finished = gate.saves_done().await;
+                    // Until then the player asks for the position itself.
+                    gate.when_saves_done().await;
                     if !guard.borrow().is_current(generation) {
                         return;
                     }
@@ -450,7 +451,7 @@ fn use_recording_progress(
                             if !guard.borrow().is_current(generation) {
                                 return;
                             }
-                            let next_state = recording_progress_state(saves_finished, items.len());
+                            let next_state = recording_progress_state(items.len());
                             let map =
                                 items.into_iter().map(|item| (item.item_id, Rc::new(item))).collect::<HashMap<_, _>>();
                             positions_h.set(Rc::new(map));
