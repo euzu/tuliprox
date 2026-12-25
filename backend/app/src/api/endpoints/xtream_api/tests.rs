@@ -1334,6 +1334,18 @@ async fn run_m3u_timeshift_consumer_mirror_test_with_hls_cache(
     fallback_body: &'static str,
     with_hls_cache: bool,
 ) -> (axum::http::StatusCode, String, MirrorHits, MirrorHits) {
+    let action_path = format!("120/{M3U_TIMESHIFT_START}");
+    let request = ApiStreamRequest::from(ApiStreamContext::Timeshift, "alice", "secret", "100.ts", &action_path);
+    let (primary, fallback) = ((primary_status, primary_body), (fallback_status, fallback_body));
+    run_m3u_timeshift_request(primary, fallback, with_hls_cache, request).await
+}
+
+async fn run_m3u_timeshift_request(
+    (primary_status, primary_body): (&'static str, &'static str),
+    (fallback_status, fallback_body): (&'static str, &'static str),
+    with_hls_cache: bool,
+    request: ApiStreamRequest<'_>,
+) -> (axum::http::StatusCode, String, MirrorHits, MirrorHits) {
     use std::sync::atomic::Ordering;
 
     let (primary_base, primary_hits, primary_targets) =
@@ -1406,14 +1418,13 @@ async fn run_m3u_timeshift_consumer_mirror_test_with_hls_cache(
     user.proxy = shared::model::ProxyType::Reverse(None);
     let user = Arc::new(user);
     let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:0".parse().unwrap());
-    let action_path = format!("120/{M3U_TIMESHIFT_START}");
 
     let response = xtream_player_api_stream(
         &fingerprint,
         &HeaderMap::new(),
         &app_state,
         &UserApiRequest::default(),
-        ApiStreamRequest::from(ApiStreamContext::Timeshift, "alice", "secret", "100.ts", &action_path),
+        request,
         Some((user, target)),
         false,
     )
@@ -1430,6 +1441,21 @@ async fn run_m3u_timeshift_consumer_mirror_test_with_hls_cache(
         (primary_hits.load(Ordering::SeqCst), primary_recorded_targets),
         (fallback_hits.load(Ordering::SeqCst), fallback_recorded_targets),
     )
+}
+
+#[tokio::test]
+async fn an_exact_archive_start_is_not_moved_by_the_clock_of_the_guide() {
+    let playlist = "#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let on_the_clock = format!("120/{}", M3U_TIMESHIFT_START + 3600);
+    let exact = format!("120/{M3U_TIMESHIFT_START}");
+    let mut request = ApiStreamRequest::from(ApiStreamContext::Timeshift, "alice", "secret", "100.ts", &on_the_clock);
+    request.own_archive = Some(&exact);
+    let (status, _, (_, targets), _) =
+        run_m3u_timeshift_request(("200 OK", playlist), ("200 OK", playlist), false, request).await;
+
+    let expected =
+        format!("/media/Channel_A/archive-{M3U_TIMESHIFT_START}-{M3U_TIMESHIFT_DURATION}.m3u8?{M3U_TIMESHIFT_QUERY}");
+    assert_eq!((status, targets), (axum::http::StatusCode::OK, vec![expected]));
 }
 
 #[tokio::test]

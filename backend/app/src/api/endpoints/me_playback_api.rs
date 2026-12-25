@@ -11,12 +11,13 @@ use crate::{
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
+            me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
             xtream_api::{xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
         model::{
-            AppState, Pace, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion, UserApiRequest,
-            PLAYER_HEARTBEAT_SECS,
+            AppState, Pace, PlayerArchive, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion,
+            UserApiRequest, PLAYER_HEARTBEAT_SECS,
         },
     },
     auth::Fingerprint,
@@ -215,7 +216,7 @@ fn max_streams(app_state: &AppState) -> usize { usize::from(web_player_config(ap
 const MAX_ARCHIVE_SECS: u32 = 24 * 60 * 60;
 
 /// Minutes and start as they stand in the address of an archive. `None` when there is nothing to show yet.
-fn archive_path(archive: &WebPlayerArchiveDto, now: i64, shift: &EpgTimeShift) -> Option<String> {
+fn archive_part(archive: &WebPlayerArchiveDto, now: i64, shift: &EpgTimeShift) -> Option<PlayerArchive> {
     let WebPlayerArchiveDto { start_ts, duration_secs, .. } = *archive;
     if !(0..now).contains(&start_ts) || !(1..=MAX_ARCHIVE_SECS).contains(&duration_secs) {
         return None;
@@ -223,7 +224,8 @@ fn archive_path(archive: &WebPlayerArchiveDto, now: i64, shift: &EpgTimeShift) -
     // The address has no seconds: the part begins with the minute and still reaches the end.
     let into_minute = u32::try_from(start_ts % 60).ok()?;
     let minutes = (into_minute + duration_secs).div_ceil(60);
-    Some(format!("{minutes}/{}", format_archive_start(start_ts, shift)?))
+    let path = |shift| Some(format!("{minutes}/{}", format_archive_start(start_ts, shift)?));
+    Some(PlayerArchive { path: path(shift)?, utc_path: path(&EpgTimeShift::None)? })
 }
 
 /// How a title is going to be played.
@@ -252,8 +254,8 @@ async fn plan_item(
             let has_archive = target.has_output(TargetType::Xtream)
                 && archive_info(item.header.additional_properties.as_ref(), &item.header.time_shift).0;
             let shift = parse_timeshift(user.epg_timeshift.as_deref());
-            let path = archive_path(archive, chrono::Utc::now().timestamp(), &shift).filter(|_| has_archive);
-            Some(path.ok_or(WebPlayerRefusalDto::NotFound)?)
+            let part = archive_part(archive, chrono::Utc::now().timestamp(), &shift).filter(|_| has_archive);
+            Some(part.ok_or(WebPlayerRefusalDto::NotFound)?)
         }
         None => None,
     };
@@ -364,6 +366,8 @@ async fn open_stream(
     headers: HeaderMap,
 ) -> Result<(Body, SoundConversion), WebPlayerRefusalDto> {
     let session = app_state.player_sessions.get(&session_id).ok_or(WebPlayerRefusalDto::SourceFailed)?;
+    let connection = OwnConnection::open(&app_state.connection_manager, &app_state.player_sessions, &session_id).await;
+    let fingerprint = connection.identify(fingerprint);
     let response = open_title(&app_state, &session_id, &session, &item, fingerprint, &headers, false)
         .await
         .map_err(|_| WebPlayerRefusalDto::SourceFailed)?;
@@ -373,7 +377,7 @@ async fn open_stream(
     }
     let max = allowed_conversions(&app_state).await;
     let gate = Arc::clone(&app_state.player_sessions.conversions);
-    Ok((response.into_body(), SoundConversion { gate, max }))
+    Ok((connection.carry(response.into_body()), SoundConversion { gate, max }))
 }
 
 /// Frees the place and the provider connection of a page that vanished without a stop. After a stop it closes what a
@@ -391,15 +395,23 @@ fn watch_session(app_state: &Arc<AppState>, username: String, session_id: String
 
 /// Ends every stream and playback session opened under the session id, which is the identity of its connections.
 async fn close_streams(app_state: &AppState, username: &str, session_id: &str) {
-    let identity = format!("tp:{session_id}");
+    // Archives put their kind in front of the identity.
+    let identities = ["", "catchup|", "m3u-catchup|"].map(|kind| format!("{kind}tp:{session_id}"));
     for stream in app_state.active_users.user_streams(username).await {
-        if stream.session_token.as_deref().is_some_and(|token| token.starts_with(&identity)) {
+        if stream
+            .session_token
+            .as_deref()
+            .is_some_and(|token| identities.iter().any(|identity| token.starts_with(identity)))
+        {
             kick_stream(app_state, &stream, 0, StreamEndedReason::Stopped).await;
         }
     }
-    for token in app_state.active_users.session_tokens_with_prefix(username, &identity).await {
-        terminate_session_token(app_state, username, &token).await;
+    for identity in &identities {
+        for token in app_state.active_users.session_tokens_with_prefix(username, identity).await {
+            terminate_session_token(app_state, username, &token).await;
+        }
     }
+    OwnConnection::wait_until_closed(&app_state.player_sessions, session_id).await;
 }
 
 async fn keep_session(
@@ -494,10 +506,12 @@ async fn open_title(
     let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(session_id)));
     let stream_id = format!("{}.{}", item.virtual_id, item.extension);
     let (context, action_path) = match &item.archive {
-        Some(path) => (ApiStreamContext::Timeshift, path.as_str()),
+        Some(archive) => (ApiStreamContext::Timeshift, archive.path.as_str()),
         None => (stream_context(item.item_type), ""),
     };
-    let request = ApiStreamRequest::from(context, "", "", &stream_id, action_path);
+    let mut request = ApiStreamRequest::from(context, "", "", &stream_id, action_path);
+    request.own_archive = item.archive.as_ref().map(|archive| archive.utc_path.as_str());
+    let headers = &source_headers(headers);
     Ok(if target.has_output(TargetType::Xtream) {
         xtream_player_api_stream(
             &fingerprint,
@@ -652,12 +666,15 @@ mod tests {
         let now = start + 7200;
         let path = |start_ts, duration_secs, shift: &str| {
             let archive = WebPlayerArchiveDto { virtual_id: 7, start_ts, duration_secs };
-            archive_path(&archive, now, &parse_timeshift(Some(shift)))
+            archive_part(&archive, now, &parse_timeshift(Some(shift))).map(|part| part.path)
         };
         assert_eq!(path(start, 3600, "").as_deref(), Some("61/2023-11-14:22-13"), "reaches the last second");
         assert_eq!(path(start - 20, 3600, "").as_deref(), Some("60/2023-11-14:22-13"));
         assert_eq!(path(start - 20, 1, "").as_deref(), Some("1/2023-11-14:22-13"));
         assert_eq!(path(start, 3600, "+1:00").as_deref(), Some("61/2023-11-14:23-13"), "as in the guide");
+        let ahead = WebPlayerArchiveDto { virtual_id: 7, start_ts: start, duration_secs: 3600 };
+        let part = archive_part(&ahead, now, &parse_timeshift(Some("+1:00"))).expect("over");
+        assert_eq!(part.utc_path, "61/2023-11-14:22-13", "the moment itself does not move");
         assert_eq!(path(now, 60, ""), None, "not shown yet");
         assert_eq!(path(-1, 60, ""), None);
         assert_eq!(path(start, 0, ""), None);

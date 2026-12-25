@@ -128,6 +128,10 @@ export function seekTo(video, seconds) {
     : seconds;
 }
 
+export function position(video) {
+  return Math.floor(video.currentTime || 0);
+}
+
 export function saveProgressOnLeave(url, token, bodyJson) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;

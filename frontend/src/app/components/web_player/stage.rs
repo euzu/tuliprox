@@ -436,6 +436,9 @@ pub struct WebPlayerStageProps {
     /// Hears what the picture shows. It has to stay the same callback while a title is on stage.
     #[prop_or_default]
     pub on_playback: Option<Callback<PlaybackReport>>,
+    /// Takes jumps by key, in seconds, that lead behind the start of the picture.
+    #[prop_or_default]
+    pub on_seek_by: Option<Callback<i32>>,
 }
 
 /// What the next-episode panel shows and answers.
@@ -622,7 +625,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
-        use_key_down((dialog_shown, is_live, pip), move |event: &KeyboardEvent| {
+        let on_seek_by = props.on_seek_by.clone();
+        use_key_down((dialog_shown, is_live, pip, on_seek_by.clone()), move |event: &KeyboardEvent| {
             if dialog_shown {
                 return;
             }
@@ -648,9 +652,12 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 PlayerAction::ToggleMute => {
                     media::toggle_mute(&video);
                 }
-                PlayerAction::SeekBy(delta) => {
-                    media::seek_by(&video, f64::from(delta));
-                }
+                PlayerAction::SeekBy(delta) => match &on_seek_by {
+                    Some(on_seek_by) if media::position(&video).checked_add_signed(delta).is_none() => {
+                        on_seek_by.emit(delta);
+                    }
+                    _ => media::seek_by(&video, f64::from(delta)),
+                },
                 PlayerAction::ToggleFullscreen => {
                     if let Some(stage) = stage_ref.cast::<Element>() {
                         media::toggle_fullscreen(&stage);

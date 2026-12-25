@@ -1,11 +1,12 @@
 use crate::services::SaveProgressOutcome;
-use futures::channel::oneshot;
+use futures::{channel::oneshot, future::select};
 use gloo_timers::future::TimeoutFuture;
 use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     future::Future,
+    pin::pin,
     rc::Rc,
 };
 
@@ -16,6 +17,7 @@ pub const SAVE_MIN_DELTA_SECS: u32 = 5;
 pub const PROGRESS_LIST_LIMIT: usize = 200;
 const SAVE_WAIT_STEP_MS: u32 = 50;
 const SAVE_WAIT_STEPS: usize = 40;
+const STUCK_SAVE_MS: u32 = 10_000;
 
 /// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
 pub const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
@@ -63,8 +65,12 @@ impl WebProgressGate {
         self.saves.get() == 0
     }
 
-    /// Waits until no save is open.
+    /// Waits until no save is open, or so long that the open one will not come back any more.
     pub async fn when_saves_done(&self) {
+        select(pin!(self.all_saves_done()), TimeoutFuture::new(STUCK_SAVE_MS)).await;
+    }
+
+    async fn all_saves_done(&self) {
         if self.saves.get() == 0 {
             return;
         }
@@ -677,7 +683,7 @@ mod tests {
         assert!(!done);
         assert_eq!(polls, SAVE_WAIT_STEPS);
 
-        let mut waiting = std::pin::pin!(gate.when_saves_done());
+        let mut waiting = pin!(gate.all_saves_done());
         assert_eq!(waiting.as_mut().now_or_never(), None);
         gate.save_ended();
         assert_eq!(waiting.as_mut().now_or_never(), Some(()));
