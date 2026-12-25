@@ -21,6 +21,7 @@ use crate::{
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
 };
 use futures::future::{select, Either};
+use gloo_events::EventListener;
 use gloo_timers::{callback::Interval, future::TimeoutFuture};
 use shared::model::{
     WatchProgressDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
@@ -30,7 +31,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
-use web_sys::Element;
+use web_sys::{window, Element};
 use yew::{platform::spawn_local, prelude::*};
 
 const REPORT_INTERVAL_MS: u32 = 1000;
@@ -529,6 +530,9 @@ pub struct WebPlayerStageProps {
     /// Buttons of the page around, shown first in the bar below the picture.
     #[prop_or_default]
     pub tools: Html,
+    /// Channels to choose from at the side of the picture in full screen.
+    #[prop_or_default]
+    pub channels: Option<Html>,
     /// Position bar for a stream whose length only the page around knows. It takes the place of the one of the browser.
     #[prop_or_default]
     pub position: Option<Html>,
@@ -675,6 +679,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     // The running countdown timer, so Cancel can stop it before the next render.
     let countdown_interval = use_mut_ref(|| None::<Interval>);
     let help_open = use_state(|| false);
+    let channels_open = use_state(|| false);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
         // The runner lives in the memo above; the mirror always holds the newest setters.
@@ -727,7 +732,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
         let on_seek_by = props.on_seek_by.clone();
-        use_key_down((dialog_shown, is_live, pip, on_seek_by.clone()), move |event: &KeyboardEvent| {
+        let channels_open = props.channels.is_some().then(|| channels_open.clone());
+        let is_open = channels_open.as_deref().copied();
+        use_key_down((dialog_shown, is_live, pip, on_seek_by.clone(), is_open), move |event: &KeyboardEvent| {
             if dialog_shown {
                 return;
             }
@@ -767,11 +774,30 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 PlayerAction::TogglePictureInPicture => {
                     media::toggle_picture_in_picture(&video);
                 }
+                PlayerAction::ToggleChannels => {
+                    if let Some(open) = channels_open.as_ref().filter(|_| media::is_fullscreen()) {
+                        open.set(!**open);
+                    }
+                }
                 PlayerAction::ChannelUp | PlayerAction::ChannelDown => {}
             }
         });
     }
 
+    {
+        // The list belongs to the full screen, so it is closed when that ends.
+        let channels_open = channels_open.setter();
+        use_effect_with((), move |()| {
+            let listener = window().and_then(|win| win.document()).map(|document| {
+                EventListener::new(&document, "fullscreenchange", move |_| {
+                    if !media::is_fullscreen() {
+                        channels_open.set(false);
+                    }
+                })
+            });
+            move || drop(listener)
+        });
+    }
     {
         let player = Rc::clone(&player);
         use_effect_with((props.item.clone(), props.progress), move |(item, progress)| {
@@ -991,6 +1017,13 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     } else {
         Html::default()
     };
+    let on_channels = {
+        let channels_open = channels_open.clone();
+        Callback::from(move |_: String| channels_open.set(!*channels_open))
+    };
+    let channels = props.channels.clone().filter(|_| *channels_open).map_or_else(Html::default, |channels| {
+        html! { <div class="tp__web-player-stage__channels">{ channels }</div> }
+    });
     let help_dialog = if *help_open {
         shortcuts_dialog(ShortcutsDialogArgs {
             translate: &translate,
@@ -1024,10 +1057,21 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 }
                 { next_panel }
+                { channels }
             </div>
             { position.unwrap_or_default() }
             <div class="tp__web-player-stage__toolbar">
                 { props.tools.clone() }
+                if props.channels.is_some() {
+                    <TextButton
+                        name="channels"
+                        icon="Live"
+                        title={translate.t("LABEL.WEB_PLAYER_HOME_CHANNELS")}
+                        class="tp__web-player-stage__channels-button"
+                        aria_pressed={Some(channels_open.to_string())}
+                        onclick={on_channels}
+                    />
+                }
                 {
                     if session.is_some() {
                         html! {

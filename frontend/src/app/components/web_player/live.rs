@@ -555,8 +555,15 @@ pub fn WebPlayerLive() -> Html {
             </>
         }
     });
+    let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
     let picture = match &*playing {
         Some(channel) => {
+            let side_channels = html! {
+                <div class="tp__web-live__menu">
+                    <ChannelMenu key={group_key.clone()} list={list.clone()} playing={playing_id}
+                        on_select={on_select.clone()} />
+                </div>
+            };
             let title = title.unwrap_or_else(|| {
                 html! {
                     <>
@@ -568,14 +575,14 @@ pub fn WebPlayerLive() -> Html {
             });
             html! {
                 <>
-                    <ChannelPlayer virtual_id={channel.virtual_id} past={(*past).clone()} tools={channel_buttons} />
+                    <ChannelPlayer virtual_id={channel.virtual_id} past={(*past).clone()} tools={channel_buttons}
+                        channels={Some(side_channels)} />
                     <div class="tp__web-live__title">{ title }</div>
                 </>
             }
         }
         None => html! { <NoContent icon="Live" text={translate.t("MESSAGES.WEB_PLAYER.CHOOSE_CHANNEL")} /> },
     };
-    let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
     let guide_open = list.guide.is_some();
     let channels = html! {
         <>

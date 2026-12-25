@@ -1,8 +1,9 @@
 //! Keyboard actions of the player and the next-episode countdown, as pure logic.
 
 use super::media;
-use crate::hooks::is_interactive_target;
-use web_sys::KeyboardEvent;
+use crate::hooks::{is_interactive_target, is_text_input_focused};
+use wasm_bindgen::JsCast;
+use web_sys::{Element, KeyboardEvent};
 
 /// Seconds the panel waits before the next episode starts on its own.
 pub const NEXT_EPISODE_COUNTDOWN_SECS: u32 = 10;
@@ -19,6 +20,8 @@ pub(super) enum PlayerAction {
     /// Relative seek in seconds; never offered for live.
     SeekBy(i32),
     TogglePictureInPicture,
+    /// Channel list beside the picture in full screen.
+    ToggleChannels,
     /// Previous channel of the loaded group.
     ChannelUp,
     /// Next channel of the loaded group.
@@ -33,8 +36,11 @@ pub(super) struct KeyGuard {
     pub meta: bool,
     /// A handler earlier in the chain already claimed the press.
     pub default_prevented: bool,
-    /// Focus sits on an input, textarea, select, button or editable element.
+    /// Focus sits where letters are typed, or a dialog is open.
     pub target_blocked: bool,
+    /// Focus sits on a button or the like. It uses Space, Enter and the arrows itself, so only
+    /// letters are free.
+    pub on_control: bool,
     /// A live channel plays, so seeking is off and channel keys are on.
     pub is_live: bool,
     /// The browser offers picture in picture.
@@ -49,16 +55,31 @@ impl KeyGuard {
             alt: event.alt_key(),
             meta: event.meta_key(),
             default_prevented: event.default_prevented(),
-            target_blocked: is_interactive_target(event) || media::dialog_open(),
+            target_blocked: takes_letters(event) || media::dialog_open(),
+            on_control: is_interactive_target(event),
             is_live,
             pip_enabled,
         }
     }
 
-    /// Whether the press is free for the player to claim.
-    const fn free(self) -> bool {
-        !self.ctrl && !self.alt && !self.meta && !self.default_prevented && !self.target_blocked
+    /// Whether the press of `key` is free for the player to claim.
+    fn free(self, key: &str) -> bool {
+        let letter = key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_alphabetic());
+        !self.ctrl
+            && !self.alt
+            && !self.meta
+            && !self.default_prevented
+            && !self.target_blocked
+            && (letter || !self.on_control)
     }
+}
+
+/// Whether the press started where letters are typed or search in a list.
+fn takes_letters(event: &KeyboardEvent) -> bool {
+    is_text_input_focused(event)
+        || event.target().and_then(|target| target.dyn_into::<Element>().ok()).is_some_and(|element| {
+            matches!(element.get_attribute("role").as_deref(), Some("combobox" | "textbox" | "searchbox" | "option"))
+        })
 }
 
 impl PlayerAction {
@@ -71,7 +92,7 @@ impl PlayerAction {
 /// Escape is never claimed here: the browser leaves full screen with it and
 /// the page handles going back itself.
 pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction> {
-    if !guard.free() {
+    if !guard.free(key) {
         return None;
     }
     match key {
@@ -81,6 +102,7 @@ pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction>
         "p" | "P" if guard.pip_enabled => Some(PlayerAction::TogglePictureInPicture),
         "ArrowLeft" if !guard.is_live => Some(PlayerAction::SeekBy(-SEEK_STEP_SECS)),
         "ArrowRight" if !guard.is_live => Some(PlayerAction::SeekBy(SEEK_STEP_SECS)),
+        "c" | "C" if guard.is_live => Some(PlayerAction::ToggleChannels),
         "PageUp" if guard.is_live => Some(PlayerAction::ChannelUp),
         "PageDown" if guard.is_live => Some(PlayerAction::ChannelDown),
         _ => None,
@@ -88,13 +110,14 @@ pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction>
 }
 
 /// One shortcut row of the help dialog: the keys and the i18n key of the action.
-pub(super) const SHORTCUT_HELP: [(&str, &str); 7] = [
+pub(super) const SHORTCUT_HELP: [(&str, &str); 8] = [
     ("Space, K", "LABEL.WEB_PLAYER_KEY_PAUSE"),
     ("F", "LABEL.WEB_PLAYER_FULLSCREEN"),
     ("M", "LABEL.WEB_PLAYER_KEY_MUTE"),
     ("\u{2190} \u{2192}", "LABEL.WEB_PLAYER_KEY_SEEK"),
     ("P", "LABEL.WEB_PLAYER_PICTURE_IN_PICTURE"),
     ("PageUp, PageDown", "LABEL.WEB_PLAYER_KEY_CHANNEL"),
+    ("C", "LABEL.WEB_PLAYER_KEY_CHANNELS"),
     ("Esc", "LABEL.WEB_PLAYER_KEY_ESCAPE"),
 ];
 
@@ -157,6 +180,8 @@ mod tests {
         assert_eq!(action_for_key("PageUp", live), Some(PlayerAction::ChannelUp));
         assert_eq!(action_for_key("PageDown", live), Some(PlayerAction::ChannelDown));
         assert_eq!(action_for_key("ArrowLeft", live), None);
+        assert_eq!(action_for_key("c", live), Some(PlayerAction::ToggleChannels));
+        assert_eq!(action_for_key("c", guard()), None);
         assert_eq!(action_for_key("ArrowRight", live), None);
         assert_eq!(action_for_key(" ", live), Some(PlayerAction::TogglePlay));
         assert_eq!(action_for_key("m", live), Some(PlayerAction::ToggleMute));
@@ -187,6 +212,18 @@ mod tests {
             assert_eq!(action_for_key("PageDown", live), None);
             assert_eq!(action_for_key("Escape", live), None);
         }
+    }
+
+    #[test]
+    fn a_focused_button_leaves_only_the_letters_free() {
+        let button = KeyGuard { on_control: true, is_live: true, pip_enabled: true, ..guard() };
+        assert_eq!(action_for_key("c", button), Some(PlayerAction::ToggleChannels));
+        assert_eq!(action_for_key("F", button), Some(PlayerAction::ToggleFullscreen));
+        for key in [" ", "Spacebar", "Enter", "PageDown"] {
+            assert_eq!(action_for_key(key, button), None, "{key}");
+        }
+        let film = KeyGuard { is_live: false, ..button };
+        assert_eq!(action_for_key("ArrowRight", film), None);
     }
 
     #[test]

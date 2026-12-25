@@ -137,6 +137,9 @@ pub struct ChannelPlayerProps {
     /// Buttons of the page around, shown first in the bar below the picture.
     #[prop_or_default]
     pub tools: Html,
+    /// Channels to choose from in full screen.
+    #[prop_or_default]
+    pub channels: Option<Html>,
 }
 
 /// Plays a channel live or one of its past programmes. Both use the same stage, so a change hands over the place on
@@ -192,6 +195,7 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
         <WebPlayerStage
             {item}
             {tools}
+            channels={props.channels.clone()}
             {position}
             on_playback={playback.map(|_| on_playback)}
             on_seek_by={playback.filter(|playback| playback.from_secs > 0).map(|_| on_seek_by)}
