@@ -4,7 +4,7 @@ use crate::{
 };
 use log::error;
 use shared::{
-    model::{CatalogDetailsDto, CatalogGroupDto, CatalogSeriesDetailsDto, CatalogTitlePageDto},
+    model::{CatalogDetailsDto, CatalogGroupDto, CatalogSeriesDetailsDto, CatalogTitleDto, CatalogTitlePageDto},
     utils::{concat_path_leading_slash, percent_encode_unreserved},
 };
 use std::fmt::Write;
@@ -51,6 +51,10 @@ pub fn catalog_page_path(
     url
 }
 
+pub fn catalog_related_path(base_href: &str, kind: TitleKind, virtual_id: u32) -> String {
+    format!("{}/{virtual_id}/related", catalog_base_path(base_href, kind))
+}
+
 pub fn catalog_details_path(base_href: &str, kind: TitleKind, virtual_id: u32, load: bool) -> String {
     let path = format!("{}/{virtual_id}", catalog_base_path(base_href, kind));
     if load {
@@ -90,6 +94,11 @@ impl WebCatalogService {
         request_get::<CatalogTitlePageDto>(&url, None, None).await.inspect_err(|err| error!("{err}"))
     }
 
+    pub async fn get_related(&self, kind: TitleKind, virtual_id: u32) -> Result<Option<Vec<CatalogTitleDto>>, Error> {
+        let url = catalog_related_path(&self.base_href, kind, virtual_id);
+        request_get::<Vec<CatalogTitleDto>>(&url, None, None).await.inspect_err(|err| error!("{err}"))
+    }
+
     pub async fn get_movie_details(&self, virtual_id: u32, load: bool) -> Result<Option<CatalogDetailsDto>, Error> {
         let url = catalog_details_path(&self.base_href, TitleKind::Movies, virtual_id, load);
         request_get::<CatalogDetailsDto>(&url, None, None).await.inspect_err(|err| error!("{err}"))
@@ -107,7 +116,7 @@ impl WebCatalogService {
 
 #[cfg(test)]
 mod tests {
-    use super::{catalog_details_path, catalog_groups_path, catalog_page_path, TitleKind};
+    use super::{catalog_details_path, catalog_groups_path, catalog_page_path, catalog_related_path, TitleKind};
 
     #[test]
     fn groups_path_respects_base_href_and_kind() {
@@ -129,6 +138,12 @@ mod tests {
             catalog_page_path("", TitleKind::Movies, Some("   "), Some(""), 120, 60),
             "/api/v1/me/catalog/movies?offset=120&limit=60"
         );
+    }
+
+    #[test]
+    fn related_path_follows_the_catalog_kind() {
+        assert_eq!(catalog_related_path("", TitleKind::Movies, 42), "/api/v1/me/catalog/movies/42/related");
+        assert_eq!(catalog_related_path("/tp", TitleKind::Series, 99), "/tp/api/v1/me/catalog/series/99/related");
     }
 
     #[test]

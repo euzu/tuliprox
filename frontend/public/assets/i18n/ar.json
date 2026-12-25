@@ -3607,6 +3607,7 @@
     "WEB_PLAYER_DETAIL_NOT_FOUND": "العنوان غير موجود",
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "فشل تحميل تفاصيل العنوان",
     "WEB_PLAYER_NO_EPISODES": "لا توجد حلقات متاحة",
+    "WEB_PLAYER_MORE_LIKE_THIS": "المزيد مثل هذا",
     "WEB_PLAYER_SEASON_NUMBER": "الموسم {season}",
     "WEB_PLAYER_PLAY_EPISODE": "تشغيل الحلقة {episode}: {title}",
     "WEB_PLAYER_HOME": "الرئيسية",

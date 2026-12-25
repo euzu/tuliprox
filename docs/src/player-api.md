@@ -201,67 +201,69 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 
 ### Endpoint map
 
-| Method   | Path                                         | Area               |
-| :------- | :------------------------------------------- | :----------------- |
-| `POST`   | `/auth/token`                                | Authentication     |
-| `POST`   | `/auth/refresh`                              | Authentication     |
-| `GET`    | `/api/v1/me/capabilities`                    | Feature discovery  |
-| `GET`    | `/api/v1/me/channels`                        | Channels           |
-| `GET`    | `/api/v1/me/epg`                             | EPG                |
-| `GET`    | `/api/v1/me/live/groups`                     | Web player live    |
-| `GET`    | `/api/v1/me/live/channels`                   | Web player live    |
-| `GET`    | `/api/v1/me/live/guide`                      | Web player live    |
-| `GET`    | `/api/v1/me/shelf/favourites`                | Web player shelf   |
-| `PUT`    | `/api/v1/me/shelf/favourites/{kind}/{vid}`   | Web player shelf   |
-| `DELETE` | `/api/v1/me/shelf/favourites/{kind}/{vid}`   | Web player shelf   |
-| `GET`    | `/api/v1/me/shelf/continue`                  | Web player shelf   |
-| `GET`    | `/api/v1/me/catalog/movies/groups`           | Catalog            |
-| `GET`    | `/api/v1/me/catalog/series/groups`           | Catalog            |
-| `GET`    | `/api/v1/me/catalog/movies`                  | Catalog            |
-| `GET`    | `/api/v1/me/catalog/series`                  | Catalog            |
-| `GET`    | `/api/v1/me/catalog/movies/newest`           | Catalog            |
-| `GET`    | `/api/v1/me/catalog/series/newest`           | Catalog            |
-| `GET`    | `/api/v1/me/catalog/movies/{virtual_id}`     | Catalog            |
-| `GET`    | `/api/v1/me/catalog/series/{virtual_id}`     | Catalog            |
-| `GET`    | `/api/v1/me/search`                          | Search             |
-| `GET`    | `/api/v1/me/streams`                         | Own streams        |
-| `GET`    | `/api/v1/me/streams/joinable`                | Shared streams     |
-| `DELETE` | `/api/v1/me/streams/{uid}`                   | Own streams        |
-| `GET`    | `/api/v1/me/streams/{uid}/failover-members`  | Failover           |
-| `POST`   | `/api/v1/me/streams/{uid}/failover-switch`   | Failover           |
-| `POST`   | `/api/v1/me/streams/{uid}/split`             | Own streams        |
-| `GET`    | `/api/v1/me/channels/{vid}/failover-members` | Failover           |
-| `GET`    | `/api/v1/me/events`                          | Events (WebSocket) |
-| `POST`   | `/api/v1/me/plugins/{id}/rpc/{method}`       | Plugin functions   |
-| `GET`    | `/api/v1/me/progress`                        | Watch progress     |
-| `DELETE` | `/api/v1/me/progress`                        | Watch progress     |
-| `GET`    | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
-| `PUT`    | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
-| `DELETE` | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
-| `GET`    | `/api/v1/me/sync/{id}`                       | Sync               |
-| `PUT`    | `/api/v1/me/sync/{id}`                       | Sync               |
-| `DELETE` | `/api/v1/me/sync/{id}`                       | Sync               |
-| `DELETE` | `/api/v1/me/sync/{id}/device`                | Sync               |
-| `GET`    | `/api/v1/me/sync/{id}/devices`               | Sync               |
-| `DELETE` | `/api/v1/me/sync/{id}/devices/{slot}`        | Sync               |
-| `GET`    | `/api/v1/user/playlist/categories`           | Bouquet            |
-| `GET`    | `/api/v1/user/playlist/bouquet`              | Bouquet            |
-| `POST`   | `/api/v1/user/playlist/bouquet`              | Bouquet            |
-| `POST`   | `/api/v1/recording/requests`                 | Recordings         |
-| `PATCH`  | `/api/v1/recording/requests/{id}`            | Recordings         |
-| `DELETE` | `/api/v1/recording/requests/{id}`            | Recordings         |
-| `POST`   | `/api/v1/recording/requests/{id}/cancel`     | Recordings         |
-| `POST`   | `/api/v1/recording/conflicts/preview`        | Recordings         |
-| `GET`    | `/api/v1/recording/availability`             | Recordings         |
-| `GET`    | `/api/v1/recording/rules`                    | Recording rules    |
-| `POST`   | `/api/v1/recording/rules`                    | Recording rules    |
-| `PATCH`  | `/api/v1/recording/rules/{id}`               | Recording rules    |
-| `DELETE` | `/api/v1/recording/rules/{id}`               | Recording rules    |
-| `GET`    | `/api/v1/library/recording/playback/{uuid}`  | Recording media    |
-| `GET`    | `/api/v1/library/recording/download/{uuid}`  | Recording media    |
-| `GET`    | `/api/v1/library/recording/thumbnail/{uuid}` | Recording media    |
-| `GET`    | `/ws`                                        | Recording snapshot |
-| `POST`   | `/mcp`                                       | MCP player tools   |
+| Method   | Path                                             | Area               |
+| :------- | :----------------------------------------------- | :----------------- |
+| `POST`   | `/auth/token`                                    | Authentication     |
+| `POST`   | `/auth/refresh`                                  | Authentication     |
+| `GET`    | `/api/v1/me/capabilities`                        | Feature discovery  |
+| `GET`    | `/api/v1/me/channels`                            | Channels           |
+| `GET`    | `/api/v1/me/epg`                                 | EPG                |
+| `GET`    | `/api/v1/me/live/groups`                         | Web player live    |
+| `GET`    | `/api/v1/me/live/channels`                       | Web player live    |
+| `GET`    | `/api/v1/me/live/guide`                          | Web player live    |
+| `GET`    | `/api/v1/me/shelf/favourites`                    | Web player shelf   |
+| `PUT`    | `/api/v1/me/shelf/favourites/{kind}/{vid}`       | Web player shelf   |
+| `DELETE` | `/api/v1/me/shelf/favourites/{kind}/{vid}`       | Web player shelf   |
+| `GET`    | `/api/v1/me/shelf/continue`                      | Web player shelf   |
+| `GET`    | `/api/v1/me/catalog/movies/groups`               | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/groups`               | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies`                      | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series`                      | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies/newest`               | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/newest`               | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies/{virtual_id}/related` | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/{virtual_id}/related` | Catalog            |
+| `GET`    | `/api/v1/me/catalog/movies/{virtual_id}`         | Catalog            |
+| `GET`    | `/api/v1/me/catalog/series/{virtual_id}`         | Catalog            |
+| `GET`    | `/api/v1/me/search`                              | Search             |
+| `GET`    | `/api/v1/me/streams`                             | Own streams        |
+| `GET`    | `/api/v1/me/streams/joinable`                    | Shared streams     |
+| `DELETE` | `/api/v1/me/streams/{uid}`                       | Own streams        |
+| `GET`    | `/api/v1/me/streams/{uid}/failover-members`      | Failover           |
+| `POST`   | `/api/v1/me/streams/{uid}/failover-switch`       | Failover           |
+| `POST`   | `/api/v1/me/streams/{uid}/split`                 | Own streams        |
+| `GET`    | `/api/v1/me/channels/{vid}/failover-members`     | Failover           |
+| `GET`    | `/api/v1/me/events`                              | Events (WebSocket) |
+| `POST`   | `/api/v1/me/plugins/{id}/rpc/{method}`           | Plugin functions   |
+| `GET`    | `/api/v1/me/progress`                            | Watch progress     |
+| `DELETE` | `/api/v1/me/progress`                            | Watch progress     |
+| `GET`    | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
+| `PUT`    | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
+| `DELETE` | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
+| `GET`    | `/api/v1/me/sync/{id}`                           | Sync               |
+| `PUT`    | `/api/v1/me/sync/{id}`                           | Sync               |
+| `DELETE` | `/api/v1/me/sync/{id}`                           | Sync               |
+| `DELETE` | `/api/v1/me/sync/{id}/device`                    | Sync               |
+| `GET`    | `/api/v1/me/sync/{id}/devices`                   | Sync               |
+| `DELETE` | `/api/v1/me/sync/{id}/devices/{slot}`            | Sync               |
+| `GET`    | `/api/v1/user/playlist/categories`               | Bouquet            |
+| `GET`    | `/api/v1/user/playlist/bouquet`                  | Bouquet            |
+| `POST`   | `/api/v1/user/playlist/bouquet`                  | Bouquet            |
+| `POST`   | `/api/v1/recording/requests`                     | Recordings         |
+| `PATCH`  | `/api/v1/recording/requests/{id}`                | Recordings         |
+| `DELETE` | `/api/v1/recording/requests/{id}`                | Recordings         |
+| `POST`   | `/api/v1/recording/requests/{id}/cancel`         | Recordings         |
+| `POST`   | `/api/v1/recording/conflicts/preview`            | Recordings         |
+| `GET`    | `/api/v1/recording/availability`                 | Recordings         |
+| `GET`    | `/api/v1/recording/rules`                        | Recording rules    |
+| `POST`   | `/api/v1/recording/rules`                        | Recording rules    |
+| `PATCH`  | `/api/v1/recording/rules/{id}`                   | Recording rules    |
+| `DELETE` | `/api/v1/recording/rules/{id}`                   | Recording rules    |
+| `GET`    | `/api/v1/library/recording/playback/{uuid}`      | Recording media    |
+| `GET`    | `/api/v1/library/recording/download/{uuid}`      | Recording media    |
+| `GET`    | `/api/v1/library/recording/thumbnail/{uuid}`     | Recording media    |
+| `GET`    | `/ws`                                            | Recording snapshot |
+| `POST`   | `/mcp`                                           | MCP player tools   |
 
 ## 2. Authentication
 
@@ -1216,6 +1218,7 @@ curl -s -G "$BASE_URL/api/v1/me/catalog/movies" \
     --data-urlencode "limit=60" | jq .
 curl -s "$BASE_URL/api/v1/me/catalog/series/301" -H "Authorization: Bearer $TOKEN" | jq .
 curl -s "$BASE_URL/api/v1/me/catalog/series/301?load=true" -H "Authorization: Bearer $TOKEN" | jq .
+curl -s "$BASE_URL/api/v1/me/catalog/movies/201/related" -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
 ```json
@@ -1260,6 +1263,14 @@ The newest routes (`/api/v1/me/catalog/movies/newest` and `/api/v1/me/catalog/se
 of visible titles ordered by the stored `added` value, highest first; equal values keep the higher `virtual_id`
 first. Titles without a readable `added` number are omitted. They accept one parameter: `limit` (default `20`,
 clamped to `1..50`). Like the other catalog routes they answer from stored data only and never contact the provider.
+
+The related routes (`/api/v1/me/catalog/movies/{virtual_id}/related` and `/api/v1/me/catalog/series/{virtual_id}/related`)
+answer a plain array of at most `20` visible titles of the same kind that share a genre with the named title, in the
+same item shape as the newest routes. The genres come from the stored details (`genre` text such as `Drama, Thriller`),
+split at `,`, `/`, `|`, `;` and `&`, trimmed and compared without case. Titles are ordered by the number of shared
+genres, then by the higher rating, then in playlist order; the named title itself is left out. A title without a
+stored genre, or without a match, answers an empty array. Like the other catalog routes they answer from stored data
+only and never contact the provider. An unknown or hidden title answers `404` like the detail routes.
 
 The detail routes answer the stored details of one visible title. Fields that are not stored are omitted:
 

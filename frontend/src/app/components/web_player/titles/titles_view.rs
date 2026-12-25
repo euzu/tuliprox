@@ -876,6 +876,7 @@ fn render_titles_view(v: TitlesViewRender) -> Html {
                     on_play={v.on_play}
                     on_backdrop={Some(v.detail_cb.backdrop)}
                     on_cache_details={Some(v.detail_cb.cache)}
+                    on_open_title={Some(v.card_cb.open.clone())}
                 />
             } else {
                 <TitlesMainBody
