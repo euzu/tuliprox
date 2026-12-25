@@ -127,7 +127,7 @@ export function attach(video, url, isHls, librarySrc, beginAt, onFailure) {
       const policy = Hls.DefaultConfig.manifestLoadPolicy.default;
       hls = new Hls({
         backBufferLength: 30,
-        maxBufferLength: 30,
+        maxBufferLength: 30 + beginAt,
         manifestLoadPolicy: {
           default: { ...policy, maxTimeToFirstByteMs: MANIFEST_WAIT, maxLoadTimeMs: MANIFEST_WAIT },
         },

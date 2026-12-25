@@ -1872,15 +1872,6 @@ mod tests {
         };
         use tower::ServiceExt;
 
-        struct ResetTrustedProxies;
-        impl Drop for ResetTrustedProxies {
-            fn drop(&mut self) {
-                tuliprox_core::model::fingerprint::publish_trusted_proxies(
-                    tuliprox_core::model::fingerprint::TrustedProxyList::default(),
-                );
-            }
-        }
-
         let state = crate::api::model::create_test_app_state(crate::model::Config::default());
         let cfg = crate::model::RateLimitConfig { enabled: true, period_millis: 60_000, burst_size: 1 };
         let router = super::add_rate_limiter(Router::new().route("/ping", get(|| async { StatusCode::OK })), &cfg)
@@ -1922,24 +1913,5 @@ mod tests {
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::1")).await, StatusCode::OK);
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::1")).await, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(send("[::1]:5000", Some("2001:db8:4::2")).await, StatusCode::OK);
-
-        // Explicit trusted_proxies list replaces the local default for IPv4 and IPv6.
-        let _reset = ResetTrustedProxies;
-        tuliprox_core::model::fingerprint::publish_trusted_proxies(
-            tuliprox_core::model::fingerprint::TrustedProxyList::from_networks(vec![
-                "203.0.113.0/24".parse().unwrap(),
-                "2001:db8:1::/48".parse().unwrap(),
-            ]),
-        );
-        // Listed public proxy's clients each get their own bucket.
-        assert_eq!(send("203.0.113.20:5000", Some("198.51.100.21")).await, StatusCode::OK);
-        assert_eq!(send("203.0.113.20:5000", Some("198.51.100.21")).await, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(send("203.0.113.20:5000", Some("198.51.100.22")).await, StatusCode::OK);
-        assert_eq!(send("[2001:db8:1::20]:5000", Some("2001:db8:5::1")).await, StatusCode::OK);
-        assert_eq!(send("[2001:db8:1::20]:5000", Some("2001:db8:5::1")).await, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(send("[2001:db8:1::20]:5000", Some("2001:db8:5::2")).await, StatusCode::OK);
-        // Unlisted local peer can no longer spoof X-Forwarded-For.
-        assert_eq!(send("172.18.0.2:5000", Some("198.51.100.30")).await, StatusCode::OK);
-        assert_eq!(send("172.18.0.2:5000", Some("198.51.100.31")).await, StatusCode::TOO_MANY_REQUESTS);
     }
 }

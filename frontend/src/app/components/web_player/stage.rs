@@ -38,6 +38,7 @@ use shared::model::{
 };
 use std::{
     cell::{Cell, RefCell},
+    pin::pin,
     rc::{Rc, Weak},
 };
 use wasm_bindgen::JsCast;
@@ -174,6 +175,11 @@ impl Wish {
         }
     }
 
+    /// Whether `part` was opened for `secs`, so that nothing is left to jump to.
+    fn begins_at(&self, part: Option<WebPlayerPartDto>, secs: u32) -> bool {
+        self.start_secs == Some(secs) && part.is_some_and(|part| part.offset_secs + self.begin_at(Some(part)) == secs)
+    }
+
     fn request(&self) -> Option<WebPlayerStartDto> {
         let title = self.picked.map(WebPlayerTitleDto::VirtualId).or_else(|| self.title.clone());
         Some(WebPlayerStartDto {
@@ -185,6 +191,9 @@ impl Wish {
         })
     }
 }
+
+/// How long the server may take to tell whether it still keeps the session.
+const GO_ON_WAIT_MS: u32 = 5_000;
 
 /// No film has keyframes further apart.
 const MAX_KEYFRAME_SECS: u32 = 60;
@@ -348,7 +357,9 @@ impl ProgressRunner {
                 // A film of unknown length can still go on at its saved position.
                 let length = part.map_or(payload.duration, |part| part.duration_secs.or(Some(u32::MAX)));
                 let seek = self.state.borrow_mut().on_video_duration(length);
-                if let Some(secs) = seek {
+                let begins_there =
+                    |secs| self.player.upgrade().is_some_and(|player| player.wish.borrow().begins_at(part, secs));
+                if let Some(secs) = seek.filter(|secs| !begins_there(*secs)) {
                     self.seek_to(secs);
                 }
             }
@@ -536,7 +547,10 @@ impl Player {
         };
         let player = Rc::clone(self);
         spawn_local(async move {
-            let gone = matches!(player.service.heartbeat(&session_id).await, Ok(false));
+            // An answer that does not come is no refusal.
+            let heartbeat = pin!(player.service.heartbeat(&session_id));
+            let answer = select(heartbeat, TimeoutFuture::new(GO_ON_WAIT_MS)).await;
+            let gone = matches!(answer, Either::Left((Ok(false), _)));
             let decision = player.wish.borrow().early_end(&session_id, secs, gone);
             match decision {
                 EarlyEnd::GoOn(secs) => player.jump(secs),
@@ -1676,6 +1690,13 @@ mod tests {
         assert_eq!(wish(Some(7000)).begin_at(part(0)), 0, "the server began the film again");
         assert_eq!(wish(None).begin_at(part(0)), 0);
         assert_eq!(wish(Some(30)).begin_at(None), 0, "a file finds the place by itself");
+
+        assert!(wish(Some(30)).begins_at(part(24), 30), "a second start would open the film twice");
+        assert!(wish(Some(30)).begins_at(part(30), 30));
+        assert!(!wish(Some(30)).begins_at(part(24), 40), "another place was saved meanwhile");
+        assert!(!wish(None).begins_at(part(0), 30), "the saved place was not known at the start");
+        assert!(!wish(Some(7000)).begins_at(part(0), 7000));
+        assert!(!wish(Some(30)).begins_at(None, 30));
     }
 
     #[test]

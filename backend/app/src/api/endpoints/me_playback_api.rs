@@ -542,7 +542,7 @@ async fn real_start(app_state: &Arc<AppState>, session_id: &str, asked: u32) -> 
         return asked;
     };
     // The page waits for this segment anyway. A failure reaches it with the playlist.
-    let _ = timeout(LENGTH_PATIENCE, segments.ready()).await;
+    let _ = timeout(FIRST_SEGMENT_PATIENCE, segments.ready()).await;
     segments
         .start_clock()
         .and_then(|clock| u32::try_from((clock + Duration::from_millis(500)).as_secs()).ok())
