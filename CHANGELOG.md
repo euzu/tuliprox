@@ -25,6 +25,14 @@
   with the arrow keys, `Home`, `End` and `Enter`.
 - **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each
   other with their address, country, duration, data rate and player in fixed columns. On phones they become blocks.
+- The streams view now shows the column headings of the clients for every stream, also with one client, and its counts
+  say clients instead of viewers. Switching the source of a failover stream is a button at the active source of the
+  card; the sources are loaded when the button is clicked.
+- A new order or policy of a failover group with rules is used right after saving, like that of a group of fixed channels.
+  Removing a corrected order works at once too. No playlist update is needed any more, only the playlist entry follows with
+  the next one.
+- The resolved members of a failover group show the playlist group a channel came from in a column of their own, next
+  to the title. The column can be hidden in the column settings.
 - **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so
   a running stream comes first. On servers with one or two cores, streams could stutter during large updates.
 - The EPG page shows all channels of a group. It loads more while scrolling instead of stopping at 1000.

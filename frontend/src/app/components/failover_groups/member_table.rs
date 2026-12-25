@@ -27,6 +27,7 @@ define_table_columns! {
         Position => ("position", "LABEL.FAILOVER_GROUPS_COL_POSITION") { can_hide: false },
         Input => ("input", "LABEL.FAILOVER_GROUPS_COL_INPUT"),
         Title => ("title", "LABEL.FAILOVER_GROUPS_COL_TITLE") { can_hide: false },
+        Group => ("group", "LABEL.GROUP"),
         Resolution => ("resolution", "LABEL.FAILOVER_GROUPS_COL_RESOLUTION"),
         Fps => ("fps", "LABEL.FAILOVER_GROUPS_COL_FPS"),
         Codec => ("codec", "LABEL.FAILOVER_GROUPS_COL_CODEC"),
@@ -153,6 +154,9 @@ pub fn member_rows(members: &[FailoverGroupMemberDto], health: Option<&FailoverG
 pub fn member_archive_icon(member: &FailoverGroupMemberDto) -> Option<&'static str> {
     member.has_archive.then_some("Clock")
 }
+
+/// Playlist group of a member, or a dash when the group is not known.
+pub fn member_group_label(member: &FailoverGroupMemberDto) -> String { or_dash(member.group.clone()) }
 
 const MEMBER_ROW_ATTR: &str = "data-member-key";
 
@@ -502,6 +506,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                         </span>
                                     }
                                 }
+                                Some(MemberColumn::Group) => html! { member_group_label(&row.member) },
                                 Some(MemberColumn::Resolution) => {
                                     let label =
                                         or_dash(health.and_then(|h| h.resolution.as_ref().map(ToString::to_string)));

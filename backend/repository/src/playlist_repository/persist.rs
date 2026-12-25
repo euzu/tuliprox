@@ -295,6 +295,7 @@ fn build_failover_group_records(
                         additional_properties: member.header.additional_properties.clone(),
                         input_url: Arc::clone(&member.header.input_url),
                         upstream_user_agent: member.header.upstream_user_agent.as_ref().map(Arc::clone),
+                        group: (!member.header.group.is_empty()).then(|| Arc::clone(&member.header.group)),
                     }
                 })
                 .collect();

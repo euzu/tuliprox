@@ -44,6 +44,7 @@ fn dto_member(input: &str, stream_id: &str) -> FailoverGroupMemberDto {
         input_name: input.to_string(),
         provider_id: 1,
         has_archive: false,
+        group: None,
     }
 }
 

@@ -556,6 +556,7 @@ async fn vod_catchup_member_and_alias_replay_the_published_group_epg() {
             additional_properties: live.additional_properties,
             input_url: live.input_url,
             upstream_user_agent: None,
+            group: None,
         }],
     };
     let path = get_target_storage_path(&fix.app.app_config.config.load(), &fix.target.name).unwrap();

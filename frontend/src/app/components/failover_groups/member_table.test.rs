@@ -12,10 +12,32 @@ fn member(input: &str, stream_id: &str) -> FailoverGroupMemberDto {
         title: format!("{input} {stream_id}"),
         provider_id: 1,
         has_archive: false,
+        group: None,
     }
 }
 
 fn keys(pairs: &[(&str, &str)]) -> Vec<String> { pairs.iter().map(|(i, s)| format!("{i}/{s}")).collect() }
+
+#[test]
+fn group_column_sits_after_title_and_can_be_hidden() {
+    assert_eq!(MemberColumn::from_index(3), Some(MemberColumn::Title));
+    assert_eq!(MemberColumn::from_index(4), Some(MemberColumn::Group));
+    assert_eq!(MemberColumn::Group.id(), "group");
+    assert_eq!(MemberColumn::Group.label(), "LABEL.GROUP");
+    assert!(MemberColumn::Group.definition().can_hide);
+}
+
+#[test]
+fn member_group_label_shows_the_group_or_a_dash() {
+    let mut member = member("a", "1");
+    assert_eq!(member_group_label(&member), NO_VALUE);
+
+    member.group = Some("News".to_string());
+    assert_eq!(member_group_label(&member), "News");
+
+    member.group = Some(String::new());
+    assert_eq!(member_group_label(&member), NO_VALUE);
+}
 
 #[test]
 fn member_row_key_and_member_keys_preserve_order() {

@@ -677,6 +677,7 @@ ui:
                     additional_properties: None,
                     input_url: Arc::from(""),
                     upstream_user_agent: None,
+                    group: None,
                 })
                 .collect(),
             orphaned: Vec::new(),

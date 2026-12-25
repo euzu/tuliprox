@@ -266,12 +266,6 @@
     overflow-wrap: anywhere;
   }
 
-  &__menu-divider {
-    height: 1px;
-    background: var(--card-border-color);
-    margin: var(--margin-mini) 0;
-  }
-
   &__menu-header {
     padding: var(--padding-micro) var(--padding-small);
     font-size: var(--font-size-xs);
@@ -279,6 +273,20 @@
     text-transform: uppercase;
     color: var(--modest-text-color);
     letter-spacing: 0.05em;
+  }
+
+  &__menu-note {
+    padding: var(--padding-micro) var(--padding-small);
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+  }
+
+  &__switch-source {
+    &.tp__text-button {
+      min-height: 0;
+      padding: var(--padding-mini) var(--padding-small);
+      font-size: var(--font-size-sm);
+    }
   }
 
   &__viewers {

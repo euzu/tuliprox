@@ -4,7 +4,7 @@
 use crate::{
     api::model::AppState,
     repository::{
-        get_target_id_mapping_file, get_target_storage_path, FailoverGroupMeta, FailoverGroupOrigin,
+        get_target_id_mapping_file, get_target_storage_path, CatalogRecord, FailoverGroupMeta, FailoverGroupOrigin,
         FailoverGroupRecord, FailoverGroupStore, FailoverGroupTargetData,
     },
 };
@@ -14,11 +14,15 @@ use shared::model::{
     TargetFailoverOverridesDto, VirtualId,
 };
 use std::{
+    cell::LazyCell,
     collections::{BTreeSet, HashMap, HashSet},
     hash::Hash,
     sync::Arc,
 };
 use tuliprox_core::model::{ConfigTarget, TargetOverridesEntry};
+use tuliprox_processing::processor::failover_group::{
+    resolve_failover_groups, CandidateOrigin, CatalogEntry, FailoverGroupResolution,
+};
 pub use tuliprox_repository::failover_group_repository::HotApplyGroupChange;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,47 +65,75 @@ fn find_record<'a>(
         .find(|record| record.key.as_ref() == key && (record.origin == FailoverGroupOrigin::Manual) == manual)
 }
 
-/// New order of a manual group: the `members` list order, which must cover the stored members.
-fn manual_order(record: &FailoverGroupRecord, members: &[MemberSelectorDto]) -> Option<Vec<VirtualId>> {
-    let order: Vec<VirtualId> =
-        members.iter().filter_map(|sel| sel.as_static_ref().and_then(|member| record.member_vid(&member))).collect();
-    (order.len() == record.members.len()).then_some(order)
+/// The groups `overrides` produces from the stored `catalog`, exactly as processing computes them.
+pub(crate) fn resolve_catalog(
+    config: &FailoverGroupsConfig,
+    overrides: Option<&TargetFailoverOverridesDto>,
+    catalog: &[CatalogRecord],
+) -> FailoverGroupResolution {
+    let entries: Vec<CatalogEntry<'_>> = catalog
+        .iter()
+        .map(|record| CatalogEntry {
+            member_ref: &record.member_ref,
+            natural_key: record.natural_key.as_deref(),
+            dsl_forced: record.dsl_forced,
+            epg_channel_id: record.epg_channel_id.as_deref(),
+            name: record.name.as_ref(),
+            title: record.title.as_ref(),
+            playlist_group: record.playlist_group.as_ref(),
+        })
+        .collect();
+    resolve_failover_groups(config, overrides, &entries)
 }
 
-/// New order of an auto group as processing computes it: members of `order` first, the rest in their
-/// natural order. The natural order is only known for the members that were not ordered by the applied
-/// section, so a rest member that the applied `order` placed explicitly forces a playlist update.
-fn auto_order(
+/// New order of a group whose selectors all name one channel; `None` when the stored members do not tell it.
+fn static_order(
     record: &FailoverGroupRecord,
-    applied_order: &[MemberSelectorDto],
-    next_order: &[MemberSelectorDto],
+    applied: &[MemberSelectorDto],
+    next: &[MemberSelectorDto],
 ) -> Option<Vec<VirtualId>> {
-    let mut order: Vec<VirtualId> = Vec::with_capacity(record.members.len());
-    let mut used: HashSet<VirtualId> = HashSet::with_capacity(record.members.len());
-    for sel in next_order {
-        if let Some(member) = sel.as_static_ref() {
-            if let Some(vid) = record.member_vid(&member) {
-                if used.insert(vid) {
-                    order.push(vid);
-                }
-            }
-        }
+    if applied.iter().chain(next).any(|selector| selector.as_static_ref().is_none()) {
+        return None;
+    }
+    let vids = |selectors: &[MemberSelectorDto]| -> Vec<VirtualId> {
+        selectors.iter().filter_map(|sel| sel.as_static_ref().and_then(|member| record.member_vid(&member))).collect()
+    };
+    if record.origin == FailoverGroupOrigin::Manual {
+        let order = vids(next);
+        return (order.len() == record.members.len()).then_some(order);
     }
 
-    let previously_ordered: HashSet<VirtualId> = applied_order
-        .iter()
-        .filter_map(|sel| sel.as_static_ref().and_then(|member| record.member_vid(&member)))
-        .collect();
-    for member in &record.members {
-        if used.contains(&member.member_vid) {
-            continue;
-        }
-        if previously_ordered.contains(&member.member_vid) {
+    // Members of `order` come first, the rest in their natural order. That is only stored for the members the
+    // applied section did not place.
+    let mut used: HashSet<VirtualId> = HashSet::with_capacity(record.members.len());
+    let mut order = vids(next);
+    order.retain(|vid| used.insert(*vid));
+    let previously_ordered: HashSet<VirtualId> = vids(applied).into_iter().collect();
+    for vid in record.members.iter().map(|member| member.member_vid).filter(|vid| !used.contains(vid)) {
+        if previously_ordered.contains(&vid) {
             return None;
         }
-        order.push(member.member_vid);
+        order.push(vid);
     }
     Some(order)
+}
+
+/// New order of `record` in the groups resolved from the catalog; `None` unless they hold exactly its members.
+fn resolved_order(
+    record: &FailoverGroupRecord,
+    catalog: &[CatalogRecord],
+    resolution: &FailoverGroupResolution,
+) -> Option<Vec<VirtualId>> {
+    let manual = record.origin == FailoverGroupOrigin::Manual;
+    let candidate = resolution.candidates.iter().find(|candidate| {
+        candidate.key == record.key.as_ref() && (candidate.origin == CandidateOrigin::Manual) == manual
+    })?;
+    let order: Vec<VirtualId> = candidate
+        .entries
+        .iter()
+        .map(|&entry| catalog.get(entry).and_then(|channel| record.member_vid(&channel.member_ref)))
+        .collect::<Option<_>>()?;
+    same_set(&order, &current_order(record)).then_some(order)
 }
 
 /// Everything of a manual group except order and policy.
@@ -165,6 +197,7 @@ fn plan_hot_apply(
     next: &TargetFailoverOverridesDto,
     groups: &FailoverGroupTargetData,
     config: &FailoverGroupsConfig,
+    catalog: impl FnOnce() -> Vec<CatalogRecord>,
 ) -> Option<HotApplyPlan> {
     if applied.target != next.target
         || applied.groups.len() != next.groups.len()
@@ -173,6 +206,18 @@ fn plan_hot_apply(
         return None;
     }
 
+    // Only read when an order cannot be told from the stored members.
+    let resolved = LazyCell::new(|| {
+        let catalog = catalog();
+        let resolution = resolve_catalog(config, Some(next), &catalog);
+        (catalog, resolution)
+    });
+    let new_order = |record: &FailoverGroupRecord, old: &[MemberSelectorDto], new: &[MemberSelectorDto]| {
+        if old == new {
+            return Some(current_order(record));
+        }
+        static_order(record, old, new).or_else(|| resolved_order(record, &resolved.0, &resolved.1))
+    };
     let mut builder = PlanBuilder::default();
 
     // Manual groups keep their position (it decides which group claims a channel), so they pair by id in order.
@@ -181,17 +226,11 @@ fn plan_hot_apply(
             return None;
         }
         let policy = new.policy.unwrap_or(config.policy);
-        let order_changed = old.members != new.members;
-        if !order_changed && old.policy.unwrap_or(config.policy) == policy {
+        if old.members == new.members && old.policy.unwrap_or(config.policy) == policy {
             continue;
         }
-        if old.members.iter().any(MemberSelectorDto::is_dynamic)
-            || new.members.iter().any(MemberSelectorDto::is_dynamic)
-        {
-            return None;
-        }
         let record = find_record(groups, true, &new.id)?;
-        let order = if order_changed { manual_order(record, &new.members)? } else { current_order(record) };
+        let order = new_order(record, &old.members, &new.members)?;
         let pinned = new.logo.is_some() && new.epg_channel_id.is_some() && new.playlist_group.is_some();
         builder.push(record, order, policy, pinned);
     }
@@ -208,15 +247,11 @@ fn plan_hot_apply(
             return None;
         }
         let policy = new.policy.unwrap_or(config.policy);
-        let order_changed = old.order != new.order;
-        if !order_changed && old.policy.unwrap_or(config.policy) == policy {
+        if old.order == new.order && old.policy.unwrap_or(config.policy) == policy {
             continue;
         }
-        if old.order.iter().any(MemberSelectorDto::is_dynamic) || new.order.iter().any(MemberSelectorDto::is_dynamic) {
-            return None;
-        }
         let record = find_record(groups, false, key)?;
-        let order = if order_changed { auto_order(record, &old.order, &new.order)? } else { current_order(record) };
+        let order = new_order(record, &old.order, &new.order)?;
         let pinned =
             new.name.is_some() && new.logo.is_some() && new.epg_channel_id.is_some() && new.playlist_group.is_some();
         builder.push(record, order, policy, pinned);
@@ -229,15 +264,17 @@ fn plan_hot_apply(
 ///
 /// `applied` is the section that produced `groups` (`FailoverGroupMeta::applied_overrides`); without it
 /// nothing can be compared and the answer is [`HotApplyDecision::NeedsReprocessing`]. `config` carries
-/// the policy that groups without an explicit one use.
+/// the policy that groups without an explicit one use. `catalog` reads the channels of the last playlist
+/// update; it is only called when a rule or the natural order decides about the new order.
 pub fn decide_hot_apply(
     applied: Option<&TargetFailoverOverridesDto>,
     next: &TargetFailoverOverridesDto,
     groups: &FailoverGroupTargetData,
     config: &FailoverGroupsConfig,
+    catalog: impl FnOnce() -> Vec<CatalogRecord>,
 ) -> HotApplyDecision {
     applied
-        .and_then(|applied| plan_hot_apply(applied, next, groups, config))
+        .and_then(|applied| plan_hot_apply(applied, next, groups, config, catalog))
         .map_or(HotApplyDecision::NeedsReprocessing, HotApplyDecision::Apply)
 }
 
@@ -290,8 +327,14 @@ pub async fn try_hot_apply(app_state: &AppState, target: &str, next: &TargetOver
     let etag = Arc::clone(&next.etag);
     let outcome = tokio::task::spawn_blocking(move || -> std::io::Result<Outcome> {
         let data = FailoverGroupStore::load_target_data(&target_path, 0)?;
+        let catalog = || {
+            FailoverGroupStore::read_catalog(&target_path).unwrap_or_else(|err| {
+                warn!("Failed to read the failover catalog in {}: {err}", target_path.display());
+                Vec::new()
+            })
+        };
         let HotApplyDecision::Apply(plan) =
-            decide_hot_apply(data.meta.applied_overrides.as_ref(), &section, &data, &groups_config)
+            decide_hot_apply(data.meta.applied_overrides.as_ref(), &section, &data, &groups_config, catalog)
         else {
             return Ok(Outcome::Refused);
         };
