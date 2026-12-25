@@ -61,7 +61,11 @@ async fn open_web_player(
     let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match create_jwt_opened_by(web_auth, &user.username, &admin.username, admin.pwd_version) {
+    // The sign-in accepts any case, but the tokens of the administrator are revoked under the configured name.
+    let Some(admin_name) = web_auth.configured_name(&admin.username) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match create_jwt_opened_by(web_auth, &user.username, admin_name, admin.pwd_version) {
         Ok(token) => {
             info!("'{}' opened the web player as '{}'", admin.username, user.username);
             Json(TokenResponse { token, username: user.username.clone() }).into_response()
@@ -266,6 +270,25 @@ mod tests {
         let (status, capabilities) = call(player, "GET", "/api/v1/me/capabilities", token, "").await;
         assert_eq!((status, &capabilities["web_player"]), (StatusCode::OK, &serde_json::json!(true)));
         assert_eq!(call(app(), "GET", "/web-player/users", token, "").await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_open_player_ends_when_the_tokens_of_the_admin_are_revoked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_state = state(dir.path());
+        let config = app_state.app_config.config.load();
+        let auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).expect("auth");
+        let admin = create_jwt_admin(auth, "ADMIN", crate::model::WebAuthConfig::pwd_version_from_hash(""));
+        let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
+        let opened = call(app, "POST", "/web-player/users", &admin.expect("token"), r#"{"username":"Alice"}"#).await.1;
+        let token = opened["token"].as_str().expect("token");
+        let player = || me_player_api_register("").layer(peer).with_state(Arc::clone(&app_state));
+        assert_eq!(call(player(), "GET", "/api/v1/me/capabilities", token, "").await.0, StatusCode::OK);
+
+        let now = chrono::Utc::now().timestamp();
+        app_state.auth.token_revocations.revoke_subject(&UserId::web("admin"), now).await.expect("revoke");
+        assert_eq!(call(player(), "GET", "/api/v1/me/capabilities", token, "").await.0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
