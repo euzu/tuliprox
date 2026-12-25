@@ -1,12 +1,10 @@
 use super::{
-    progress::{format_playback_time, PlaybackSample},
+    position_bar::PositionBar,
+    progress::PlaybackSample,
     stage::{PlaybackReport, WebPlayerStage},
     PastProgramme,
 };
-use crate::{
-    app::components::{NumericRangeSlider, TextButton},
-    i18n::use_translation,
-};
+use crate::{app::components::TextButton, i18n::use_translation};
 use shared::model::{WebPlayerArchiveDto, WebPlayerTitleDto};
 use std::rc::Rc;
 use yew::prelude::*;
@@ -28,15 +26,12 @@ struct ArchivePlayback {
     /// Second of the programme the part on stage was asked for.
     from_secs: u32,
     position_secs: u32,
-    /// Position under the finger while the bar is dragged.
-    preview_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ArchiveChange {
     Seek(u32),
     SeekBy(i32),
-    Preview(Option<u32>),
     Played(WebPlayerTitleDto, PlaybackSample),
 }
 
@@ -54,7 +49,7 @@ struct ArchivePlace(Option<ArchivePlayback>);
 impl ArchivePlayback {
     fn new(virtual_id: u32, start_ts: i64, stop_ts: i64) -> Self {
         let length_secs = u32::try_from(stop_ts.saturating_sub(start_ts)).unwrap_or_default().max(1);
-        Self { virtual_id, start_ts, length_secs, from_secs: 0, position_secs: 0, preview_secs: None }
+        Self { virtual_id, start_ts, length_secs, from_secs: 0, position_secs: 0 }
     }
 
     fn is_same_programme(&self, other: &Self) -> bool {
@@ -80,7 +75,6 @@ impl ArchivePlayback {
         let last = self.length_secs - 1;
         let target = target_secs.min(last);
         self.position_secs = target;
-        self.preview_secs = None;
         // The same second again would be the same title, which goes on instead of starting over.
         self.from_secs = if target != self.from_secs {
             target
@@ -99,8 +93,6 @@ impl ArchivePlayback {
             self.seek(self.position_secs);
         }
     }
-
-    fn shown_secs(&self) -> u32 { self.preview_secs.unwrap_or(self.position_secs) }
 }
 
 impl ArchivePlace {
@@ -121,7 +113,6 @@ impl Reducible for ArchivePlace {
                 match change {
                     ArchiveChange::Seek(secs) => next.seek(secs),
                     ArchiveChange::SeekBy(delta) => next.seek(next.position_secs.saturating_add_signed(delta)),
-                    ArchiveChange::Preview(secs) => next.preview_secs = secs,
                     // A report of the part before says nothing about the new one.
                     ArchiveChange::Played(title, sample) if title == next.title() => next.played(sample),
                     ArchiveChange::Played(..) => {}
@@ -134,46 +125,6 @@ impl Reducible for ArchivePlace {
         } else {
             Rc::new(Self(next))
         }
-    }
-}
-
-fn whole_secs(value: f64) -> u32 { value.clamp(0.0, f64::from(u32::MAX)) as u32 }
-
-#[derive(Properties, Clone, PartialEq)]
-struct ArchiveBarProps {
-    playback: ArchivePlayback,
-    on_change: Callback<ArchiveChange>,
-}
-
-/// The position in a past programme. Dragging shows the time, letting go jumps there.
-#[component]
-fn ArchiveBar(props: &ArchiveBarProps) -> Html {
-    let translate = use_translation();
-    let on_seek = props.on_change.reform(|secs: f64| ArchiveChange::Seek(whole_secs(secs)));
-    let on_preview = props.on_change.reform(|secs: f64| ArchiveChange::Preview(Some(whole_secs(secs))));
-    // A bar released where it was picked up reports no change.
-    let on_release = props.on_change.reform(|_: PointerEvent| ArchiveChange::Preview(None));
-    let on_blur = props.on_change.reform(|_: FocusEvent| ArchiveChange::Preview(None));
-    let playback = props.playback;
-    let (shown, length) = (format_playback_time(playback.shown_secs()), format_playback_time(playback.length_secs));
-    html! {
-        <div class="tp__web-player-archive">
-            <span class="tp__web-player-archive__time">{ &shown }</span>
-            <span class="tp__web-player-archive__bar" onpointerup={on_release} onfocusout={on_blur}>
-                <NumericRangeSlider
-                    name="archive-position"
-                    value={f64::from(playback.shown_secs())}
-                    min={0.0}
-                    max={f64::from(playback.length_secs)}
-                    integer={true}
-                    aria_label={translate.t("LABEL.WEB_PLAYER_POSITION")}
-                    aria_valuetext={format!("{shown} / {length}")}
-                    on_change={on_seek}
-                    on_input={Some(on_preview)}
-                />
-            </span>
-            <span class="tp__web-player-archive__time">{ &length }</span>
-        </div>
     }
 }
 
@@ -230,7 +181,12 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
             }
         </>
     };
-    let position = playback.map(|playback| html! { <ArchiveBar {playback} {on_change} /> });
+    let on_seek = on_change.reform(ArchiveChange::Seek);
+    let position = playback.map(|playback| {
+        html! {
+            <PositionBar position_secs={playback.position_secs} length_secs={Some(playback.length_secs)} {on_seek} />
+        }
+    });
     let item = playback.map_or(WebPlayerTitleDto::VirtualId(props.virtual_id), |playback| playback.title());
     html! {
         <WebPlayerStage

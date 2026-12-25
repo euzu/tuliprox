@@ -16,6 +16,9 @@
   switched on for the user, a recording goes on where it was left, also in another player of the same user.
 - **Watch past programmes in the Web UI.** On channels with an archive, the programme guide of the web player goes back
   day by day, and a click on a past programme plays it. A bar below the picture jumps to any point of the programme.
+- **Watch MKV films in the Web UI.** Films and episodes the browser cannot open, or whose sound it cannot play, are put
+  into HLS with ffmpeg while they play. The picture is never converted, so this needs little CPU. The bar below the
+  picture jumps to any point of the film.
 - The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.

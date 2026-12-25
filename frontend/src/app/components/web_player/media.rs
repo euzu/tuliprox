@@ -98,6 +98,9 @@ extern "C" {
     pub fn stop_on_leave(url: &str, token: Option<String>);
     #[wasm_bindgen(js_name = seekTo)]
     pub fn seek_to(video: &Element, seconds: f64);
+    /// Jumps when `seconds` is loaded already.
+    #[wasm_bindgen(js_name = seekLoaded)]
+    pub fn seek_loaded(video: &Element, seconds: f64) -> bool;
     pub fn position(video: &Element) -> u32;
     #[wasm_bindgen(js_name = togglePlay)]
     pub fn toggle_play(video: &Element);

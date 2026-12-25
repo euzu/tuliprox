@@ -47,6 +47,9 @@ export function capabilities() {
 // The first playlist of a channel can take as long as the server waits for the source.
 const MANIFEST_WAIT = 30000;
 
+// Every title gets a new video element, which would start at full volume.
+let sound;
+
 // onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one.
 export function attach(video, url, isHls, librarySrc, onFailure) {
   let hls;
@@ -55,13 +58,35 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
   const fail = answer => { if (!closed) { detach(); onFailure(answer); } };
   const play = () => { video.play().catch(() => {}); };
   const native = () => { video.src = url; play(); };
-  const onError = () => { if (!hls) fail(); };
+  // A place that cannot be decoded gets a second try and is then skipped, further each time.
+  let brokenAt = -Infinity;
+  let skip = 0;
+  let goOnAt;
+  const onError = () => {
+    if (!hls) { fail(); return; }
+    const at = video.currentTime;
+    skip = Math.abs(at - brokenAt) < 10 ? skip + 3 : 0;
+    brokenAt = at;
+    goOnAt = skip > 0 ? at + skip : undefined;
+  };
+  // The browser pauses a video it cannot decode; only a pause without an error is the wish of the viewer.
+  let wanted = true;
+  const onPlay = () => { wanted = true; };
+  const onPause = () => { if (!video.error) wanted = false; };
+  const onVolume = () => { sound = { volume: video.volume, muted: video.muted }; };
+  if (sound) Object.assign(video, sound);
   video.addEventListener('error', onError);
+  video.addEventListener('volumechange', onVolume);
+  video.addEventListener('play', onPlay);
+  video.addEventListener('pause', onPause);
 
   function detach() {
     if (closed) return;
     closed = true;
     video.removeEventListener('error', onError);
+    video.removeEventListener('volumechange', onVolume);
+    video.removeEventListener('play', onPlay);
+    video.removeEventListener('pause', onPause);
     hlsByVideo.delete(video);
     notifyTrackBinders(video, null);
     trackBinders.delete(video);
@@ -87,6 +112,12 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
         },
       });
       hls.on(Hls.Events.MANIFEST_PARSED, play);
+      // After an error the library attaches the video again, but leaves it paused.
+      hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (goOnAt !== undefined) hls.startLoad(goOnAt);
+        goOnAt = undefined;
+        if (wanted) play();
+      });
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal) return;
         const now = Date.now();
@@ -126,6 +157,19 @@ export function seekTo(video, seconds) {
   video.currentTime = Number.isFinite(duration) && duration > 0
     ? Math.min(seconds, Math.max(0, duration - 1))
     : seconds;
+}
+
+// Whether the video stands at `seconds` now. What is not loaded has to be asked for by the caller.
+export function seekLoaded(video, seconds) {
+  if (Math.abs(video.currentTime - seconds) < 1) return true;
+  const { buffered } = video;
+  for (let i = 0; i < buffered.length; i += 1) {
+    if (seconds >= buffered.start(i) && seconds < buffered.end(i)) {
+      video.currentTime = seconds;
+      return true;
+    }
+  }
+  return false;
 }
 
 export function position(video) {

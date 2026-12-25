@@ -2,10 +2,10 @@ use super::{
     controls::{action_for_key, AutoplayCountdown, KeyGuard, PlayerAction, NEXT_EPISODE_COUNTDOWN_SECS, SHORTCUT_HELP},
     home::is_forbidden_error,
     media::{
-        self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoSnapshot,
-        VideoTracksPayload,
+        self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoTracksPayload,
     },
-    progress::{PlayProgressTarget, PlaybackSample, ProgressSaveState, SAVE_INTERVAL_MS},
+    position_bar::FilmBar,
+    progress::{PartEnd, PlayProgressTarget, PlaybackSample, ProgressSaveState, SaveJob, SAVE_INTERVAL_MS},
     tracks::{
         store_audio_preference, store_subtitle_off, store_subtitle_preference, StoredChoice, StoredTrackPreferences,
         WebPlayerTracks,
@@ -20,10 +20,11 @@ use crate::{
 };
 use gloo_timers::{callback::Interval, future::TimeoutFuture};
 use shared::model::{
-    WatchProgressDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
+    WatchProgressDto, WebPlayerModeDto, WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto,
+    WebPlayerTitleDto,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 use web_sys::Element;
@@ -71,7 +72,8 @@ impl Problem {
 #[derive(Debug, Clone, PartialEq)]
 enum Shown {
     Idle,
-    Loading,
+    /// With the part a jump in a film leads to.
+    Loading(Option<WebPlayerPartDto>),
     Playing(Rc<WebPlayerSessionDto>),
     Failed(Problem),
 }
@@ -83,6 +85,8 @@ enum Shown {
 #[derive(Default)]
 struct Wish {
     title: Option<WebPlayerTitleDto>,
+    /// Second of a film to begin with.
+    start_secs: Option<u32>,
     /// What stays on the page when nothing shall play.
     problem: Option<Problem>,
     /// Grows with every wish, also for the same title again.
@@ -100,30 +104,35 @@ fn nothing(problem: Option<Problem>) -> Shown { problem.map_or(Shown::Idle, Show
 
 struct ProgressObserver {
     attached: AttachedProgress,
+    part: Option<WebPlayerPartDto>,
     _interval: Interval,
 }
 
+impl ProgressObserver {
+    fn sample(&self) -> Option<PlaybackSample> { Some(self.attached.snapshot()?.sample().in_film(self.part)) }
+}
+
 struct ProgressRunner {
+    player: Weak<Player>,
     service: WebProgressService,
     gate: WebProgressGate,
     state: RefCell<ProgressSaveState>,
-    video: RefCell<Option<Element>>,
     observer: RefCell<Option<Weak<ProgressObserver>>>,
     /// Told whether the picture ended (`true`) or plays again (`false`).
     ended_mirror: Rc<RefCell<Option<Callback<bool>>>>,
 }
 
 impl ProgressRunner {
-    fn new(gate: WebProgressGate) -> Self {
+    fn new(gate: WebProgressGate, player: Weak<Player>) -> Self {
         let mut state = ProgressSaveState::default();
         if gate.is_forbidden() {
             state.set_forbidden(true);
         }
         Self {
+            player,
             service: WebProgressService::new(),
             gate,
             state: RefCell::new(state),
-            video: RefCell::default(),
             observer: RefCell::default(),
             ended_mirror: Rc::default(),
         }
@@ -135,13 +144,14 @@ impl ProgressRunner {
         }
     }
 
-    fn active_sample(&self) -> Option<super::progress::PlaybackSample> {
-        self.observer
-            .borrow()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .and_then(|obs| obs.attached.snapshot())
-            .map(VideoSnapshot::sample)
+    fn active_sample(&self) -> Option<PlaybackSample> {
+        self.observer.borrow().as_ref().and_then(Weak::upgrade)?.sample()
+    }
+
+    fn seek_to(&self, secs: u32) {
+        if let Some(player) = self.player.upgrade() {
+            player.seek_to(secs);
+        }
     }
 
     fn start_title(self: &Rc<Self>, target: Option<PlayProgressTarget>) -> u64 {
@@ -162,9 +172,7 @@ impl ProgressRunner {
                     let mapped = runner.load_progress(target).await;
                     let seek = runner.state.borrow_mut().on_progress_loaded(generation, mapped);
                     if let Some(secs) = seek {
-                        if let Some(video) = runner.video.borrow().as_ref() {
-                            media::seek_to(video, f64::from(secs));
-                        }
+                        runner.seek_to(secs);
                     }
                 });
             }
@@ -187,22 +195,24 @@ impl ProgressRunner {
         Err(false)
     }
 
-    fn attach_session(self: &Rc<Self>, video: &Element, enabled: bool) -> Option<(u64, Rc<ProgressObserver>)> {
+    fn attach_session(
+        self: &Rc<Self>,
+        video: &Element,
+        part: Option<WebPlayerPartDto>,
+        enabled: bool,
+    ) -> Option<(u64, Rc<ProgressObserver>)> {
         if !enabled {
-            *self.video.borrow_mut() = None;
             *self.observer.borrow_mut() = None;
             return None;
         }
-        *self.video.borrow_mut() = Some(video.clone());
         let generation = self.state.borrow().current_generation();
         let runner_events = Rc::clone(self);
-        let video_events = video.clone();
         let attached = AttachedProgress::attach(video, move |payload: VideoProgressPayload| {
-            runner_events.handle_video_event(&video_events, payload);
+            runner_events.handle_video_event(part, payload);
         });
         let runner_tick = Rc::clone(self);
         let interval = Interval::new(SAVE_INTERVAL_MS, move || runner_tick.on_tick());
-        let observer = Rc::new(ProgressObserver { attached, _interval: interval });
+        let observer = Rc::new(ProgressObserver { attached, part, _interval: interval });
         *self.observer.borrow_mut() = Some(Rc::downgrade(&observer));
         Some((generation, observer))
     }
@@ -214,28 +224,45 @@ impl ProgressRunner {
         }
     }
 
-    fn handle_video_event(self: &Rc<Self>, video: &Element, payload: VideoProgressPayload) {
+    fn record(self: &Rc<Self>, sample: PlaybackSample) {
+        let job = self.state.borrow_mut().record_sample(sample);
+        if let Some(job) = job {
+            self.spawn_save(job);
+        }
+    }
+
+    fn handle_video_event(self: &Rc<Self>, part: Option<WebPlayerPartDto>, payload: VideoProgressPayload) {
         self.sync_forbidden();
+        if self.observer.borrow().is_none() {
+            return;
+        }
+        let sample = payload.sample().in_film(part);
         match payload.kind {
             VideoEventKind::Metadata => {
-                let seek = self.state.borrow_mut().on_video_duration(payload.duration);
+                // A film of unknown length can still go on at its saved position.
+                let length = part.map_or(payload.duration, |part| part.duration_secs.or(Some(u32::MAX)));
+                let seek = self.state.borrow_mut().on_video_duration(length);
                 if let Some(secs) = seek {
-                    media::seek_to(video, f64::from(secs));
+                    self.seek_to(secs);
                 }
             }
-            VideoEventKind::Pause | VideoEventKind::Seeked => {
-                let job = self.state.borrow_mut().record_sample(payload.sample());
-                if let Some(job) = job {
-                    self.spawn_save(job);
+            VideoEventKind::Pause | VideoEventKind::Seeked => self.record(sample),
+            VideoEventKind::Ended => match part.map_or(PartEnd::Over, |part| payload.sample().part_end(part)) {
+                PartEnd::Over => {
+                    self.record(sample);
+                    self.emit_ended(true);
                 }
-            }
-            VideoEventKind::Ended => {
-                let job = self.state.borrow_mut().record_sample(payload.sample());
-                if let Some(job) = job {
-                    self.spawn_save(job);
+                early => {
+                    self.record(PlaybackSample { ended: false, ..sample });
+                    if let Some(player) = self.player.upgrade() {
+                        if let PartEnd::GoOn(secs) = early {
+                            player.jump(secs);
+                        } else {
+                            player.change(None, None, Some(Problem::Playback));
+                        }
+                    }
                 }
-                self.emit_ended(true);
-            }
+            },
             VideoEventKind::Play => self.emit_ended(false),
         }
     }
@@ -249,22 +276,24 @@ impl ProgressRunner {
             return;
         };
         if snap.playing && !snap.ended {
-            let job = self.state.borrow_mut().record_sample(snap.sample());
-            if let Some(job) = job {
-                self.spawn_save(job);
-            }
+            self.record(snap.sample().in_film(observer.part));
         }
     }
 
+    /// The picture on stage makes room for the film from `secs` on, so where it stands does not count any more.
+    fn go_on_at(&self, secs: u32) {
+        *self.observer.borrow_mut() = None;
+        self.state.borrow_mut().go_on_at(secs);
+    }
+
     fn detach_session(self: &Rc<Self>, session_generation: u64, observer: Rc<ProgressObserver>) {
-        let sample = observer.attached.snapshot().map(VideoSnapshot::sample);
+        let sample = self.observer.borrow().as_ref().and_then(|_| observer.sample());
         if self.state.borrow().current_generation() == session_generation {
             let flush_job = self.state.borrow_mut().flush_active(sample);
             if let Some(job) = flush_job {
                 self.spawn_save(job);
             }
         }
-        *self.video.borrow_mut() = None;
         *self.observer.borrow_mut() = None;
         drop(observer);
     }
@@ -283,7 +312,7 @@ impl ProgressRunner {
         }
     }
 
-    fn spawn_save(self: &Rc<Self>, job: super::progress::SaveJob) {
+    fn spawn_save(self: &Rc<Self>, job: SaveJob) {
         let runner = Rc::clone(self);
         runner.gate.save_started();
         spawn_local(async move {
@@ -305,19 +334,69 @@ struct Player {
     wish: RefCell<Wish>,
     shown: UseStateSetter<Shown>,
     progress: Rc<ProgressRunner>,
+    /// The picture while a title plays.
+    video: RefCell<Option<Element>>,
+    /// Set for a film the browser cannot jump in by itself.
+    part: Cell<Option<WebPlayerPartDto>>,
 }
 
 impl Player {
     fn play(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, progress: Option<PlayProgressTarget>) {
         self.progress.start_title(title.as_ref().and(progress));
-        self.change(title, None);
+        self.part.set(None);
+        self.change(title, progress.and_then(|progress| progress.start_secs), None);
     }
 
-    fn change(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, problem: Option<Problem>) {
-        let shown = if title.is_some() { Shown::Loading } else { nothing(problem) };
+    /// Plays the title again after a problem, where it stopped.
+    fn retry(self: &Rc<Self>, title: WebPlayerTitleDto, progress: Option<PlayProgressTarget>) {
+        let reached = self.progress.state.borrow().reached_secs();
+        let progress =
+            progress.map(|target| PlayProgressTarget { start_secs: reached.or(target.start_secs), ..target });
+        self.play(Some(title), progress);
+    }
+
+    fn seek_to(self: &Rc<Self>, secs: u32) {
+        let video = self.video.borrow().clone();
+        let Some(part) = self.part.get() else {
+            if let Some(video) = video {
+                media::seek_to(&video, f64::from(secs));
+            }
+            return;
+        };
+        let secs = part.duration_secs.map_or(secs, |length| secs.min(length.saturating_sub(1)));
+        let is_loaded = video
+            .zip(secs.checked_sub(part.offset_secs))
+            .is_some_and(|(video, secs)| media::seek_loaded(&video, f64::from(secs)));
+        if !is_loaded {
+            self.jump(secs);
+        }
+    }
+
+    fn seek_by(self: &Rc<Self>, video: &Element, delta_secs: i32) {
+        if let Some(part) = self.part.get() {
+            let position = part.offset_secs.saturating_add(media::position(video));
+            self.seek_to(position.saturating_add_signed(delta_secs));
+        } else {
+            media::seek_by(video, f64::from(delta_secs));
+        }
+    }
+
+    /// Asks for the film from `secs` on.
+    fn jump(self: &Rc<Self>, secs: u32) {
+        let title = self.wish.borrow().title.clone();
+        if let Some(part) = self.part.get().filter(|_| title.is_some()) {
+            self.progress.go_on_at(secs);
+            self.part.set(Some(WebPlayerPartDto { offset_secs: secs, ..part }));
+            self.change(title, Some(secs), None);
+        }
+    }
+
+    fn change(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, start_secs: Option<u32>, problem: Option<Problem>) {
+        let shown = if title.is_some() { Shown::Loading(self.part.get()) } else { nothing(problem) };
         let start = {
             let mut wish = self.wish.borrow_mut();
             wish.title = title;
+            wish.start_secs = start_secs;
             wish.problem = problem;
             wish.number = wish.number.wrapping_add(1);
             !std::mem::replace(&mut wish.starting, true)
@@ -331,12 +410,12 @@ impl Player {
 
     async fn run(&self) {
         loop {
-            let (title, problem, number, previous) = {
+            let (title, start_secs, problem, number, previous) = {
                 let wish = self.wish.borrow();
-                (wish.title.clone(), wish.problem, wish.number, wish.session.clone())
+                (wish.title.clone(), wish.start_secs, wish.problem, wish.number, wish.session.clone())
             };
             let shown = if let Some(title) = title {
-                self.start(title, previous).await
+                self.start(title, start_secs, previous).await
             } else {
                 self.stop(previous).await;
                 nothing(problem)
@@ -345,14 +424,17 @@ impl Player {
             if wish.number == number {
                 wish.starting = false;
                 drop(wish);
+                if let Shown::Playing(session) = &shown {
+                    self.part.set(session.part);
+                }
                 self.shown.set(shown);
                 return;
             }
         }
     }
 
-    async fn start(&self, title: WebPlayerTitleDto, previous: Option<String>) -> Shown {
-        let request = WebPlayerStartDto { title, client: media::client(), replaces: previous.clone() };
+    async fn start(&self, title: WebPlayerTitleDto, start_secs: Option<u32>, previous: Option<String>) -> Shown {
+        let request = WebPlayerStartDto { title, client: media::client(), replaces: previous.clone(), start_secs };
         match self.service.start(&request).await {
             Ok(Some(session)) => {
                 self.wish.borrow_mut().session = Some(session.session_id.clone());
@@ -377,7 +459,7 @@ impl Player {
     fn fail(self: &Rc<Self>, session: &str, problem: Problem) {
         let plays = self.wish.borrow().plays(session);
         if plays {
-            self.change(None, Some(problem));
+            self.change(None, None, Some(problem));
         }
     }
 
@@ -558,11 +640,13 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let player = {
         let shown = shown.setter();
         use_memo(progress_gate, move |gate| {
-            Rc::new(Player {
+            Rc::new_cyclic(|player| Player {
                 service: WebPlayerService::new(),
                 wish: RefCell::default(),
                 shown,
-                progress: Rc::new(ProgressRunner::new(gate.clone())),
+                progress: Rc::new(ProgressRunner::new(gate.clone(), player.clone())),
+                video: RefCell::default(),
+                part: Cell::default(),
             })
         })
     };
@@ -621,7 +705,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         });
     }
     {
-        let (video_ref, stage_ref) = (video.clone(), stage_ref.clone());
+        let (player, video_ref, stage_ref) = (Rc::clone(&player), video.clone(), stage_ref.clone());
         let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
@@ -656,7 +740,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     Some(on_seek_by) if media::position(&video).checked_add_signed(delta).is_none() => {
                         on_seek_by.emit(delta);
                     }
-                    _ => media::seek_by(&video, f64::from(delta)),
+                    _ => player.seek_by(&video, delta),
                 },
                 PlayerAction::ToggleFullscreen => {
                     if let Some(stage) = stage_ref.cast::<Element>() {
@@ -724,7 +808,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                         }
                     });
                 });
-                let observer = player.progress.attach_session(&video, progress_enabled);
+                let observer = player.progress.attach_session(&video, session.part, progress_enabled);
+                *player.video.borrow_mut() = Some(video.clone());
                 let reporter = report.map(|(title, on_playback)| PlaybackReporter::attach(&video, title, on_playback));
                 let holder = Rc::clone(&tracks_holder);
                 let guard = Rc::clone(&tracks_guard);
@@ -753,14 +838,15 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 });
                 *holder.borrow_mut() = Some(attached_tracks);
-                (title, (heartbeat, reporter), observer, Rc::clone(&player.progress), holder)
+                (title, (heartbeat, reporter), observer, Rc::clone(&player), holder)
             });
             move || {
-                if let Some((title, timers, observer, progress, holder)) = running {
+                if let Some((title, timers, observer, player, holder)) = running {
                     *holder.borrow_mut() = None;
                     if let Some((session_gen, obs)) = observer {
-                        progress.detach_session(session_gen, obs);
+                        player.progress.detach_session(session_gen, obs);
                     }
+                    *player.video.borrow_mut() = None;
                     drop(timers);
                     drop(title);
                 }
@@ -800,7 +886,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
 
     let retry = {
         let (player, item, progress) = (Rc::clone(&player), props.item.clone(), props.progress);
-        Callback::from(move |()| player.play(Some(item.clone()), progress))
+        Callback::from(move |()| player.retry(item.clone(), progress))
     };
     let on_fullscreen = {
         let stage_ref = stage_ref.clone();
@@ -853,6 +939,19 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             countdown.set(AutoplayCountdown::default());
         })
     };
+    let on_seek = {
+        let player = Rc::clone(&player);
+        use_callback((), move |secs: u32, ()| player.seek_to(secs))
+    };
+    let part = match &*shown {
+        Shown::Playing(session) => session.part,
+        Shown::Loading(part) => *part,
+        Shown::Idle | Shown::Failed(_) => None,
+    };
+    let position = props
+        .position
+        .clone()
+        .or_else(|| part.map(|part| html! { <FilmBar {part} video={video.clone()} {on_seek} /> }));
     // Always one node: a child that comes and goes would make a new video element of the one before it.
     let next_panel = props.next_episode.as_ref().filter(|_| panel_active).map_or_else(Html::default, |next| {
         next_episode_panel(NextPanelArgs {
@@ -884,7 +983,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         Html::default()
     };
     html! {
-        <div class={classes!("tp__web-player-stage", props.position.as_ref().map(|_| "tp__web-player-stage--positioned"))}
+        <div class={classes!("tp__web-player-stage", position.as_ref().map(|_| "tp__web-player-stage--positioned"))}
             ref={stage_ref}>
             <div class="tp__web-player-stage__screen">
                 {
@@ -902,13 +1001,13 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                                 onaction={problem.can_retry().then_some(retry)}
                             />
                         },
-                        Shown::Loading => html! { <LoadingIndicator loading={true} /> },
+                        Shown::Loading(_) => html! { <LoadingIndicator loading={true} /> },
                         Shown::Idle => Html::default(),
                     }
                 }
                 { next_panel }
             </div>
-            { props.position.clone().unwrap_or_default() }
+            { position.unwrap_or_default() }
             <div class="tp__web-player-stage__toolbar">
                 { props.tools.clone() }
                 {

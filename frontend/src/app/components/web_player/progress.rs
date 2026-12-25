@@ -1,7 +1,7 @@
 use crate::services::SaveProgressOutcome;
 use futures::{channel::oneshot, future::select};
 use gloo_timers::future::TimeoutFuture;
-use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
+use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto, WebPlayerPartDto};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -96,6 +96,42 @@ pub struct PlaybackSample {
     pub position_secs: u32,
     pub duration_secs: Option<u32>,
     pub ended: bool,
+}
+
+/// What the end of the video means for a film that arrives in parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartEnd {
+    Over,
+    /// The source gave up, for example during a long pause. It is opened again at this second.
+    GoOn(u32),
+    /// It gave up right away, so another try would do the same.
+    Failed,
+}
+
+/// What a source must have shown before it is opened once more.
+const PLAYED_FOR_RESTART_SECS: u32 = 90;
+
+impl PlaybackSample {
+    /// The place in the whole film, when the video shows only a part of it.
+    pub fn in_film(self, part: Option<WebPlayerPartDto>) -> Self {
+        part.map_or(self, |part| Self {
+            position_secs: part.offset_secs.saturating_add(self.position_secs),
+            duration_secs: part.duration_secs,
+            ended: self.ended,
+        })
+    }
+
+    /// `self` is what the video shows, without the seconds before the part.
+    pub fn part_end(self, part: WebPlayerPartDto) -> PartEnd {
+        let film = self.in_film(Some(part));
+        if part.duration_secs.is_none() || is_watched_position(film.position_secs, film.duration_secs, false) {
+            PartEnd::Over
+        } else if self.position_secs >= PLAYED_FOR_RESTART_SECS {
+            PartEnd::GoOn(film.position_secs)
+        } else {
+            PartEnd::Failed
+        }
+    }
 }
 
 /// Queued or in-flight `PUT /api/v1/me/progress/{kind}/{item_id}` request.
@@ -267,6 +303,12 @@ impl ProgressSaveState {
 
     pub const fn current_generation(&self) -> u64 { self.generation }
 
+    /// Last known position of the title, once it went on at its saved one.
+    pub fn reached_secs(&self) -> Option<u32> {
+        let active = self.active.as_ref().filter(|active| active.resume_applied)?;
+        active.latest_sample.map(|sample| sample.position_secs)
+    }
+
     /// Switches to `target` (or stops when `None`). Returns `true` when `GET /me/progress` should be fetched.
     pub fn begin_title(&mut self, target: Option<PlayProgressTarget>) -> bool {
         self.generation = self.generation.wrapping_add(1).max(1);
@@ -313,6 +355,14 @@ impl ProgressSaveState {
         let active = self.active.as_mut()?;
         active.video_duration_secs = Some(duration);
         active.resolve_resume_if_ready()
+    }
+
+    /// The title goes on at another place, which counts as reached from now on.
+    pub fn go_on_at(&mut self, secs: u32) {
+        if let Some(active) = &mut self.active {
+            let sample = active.latest_sample.unwrap_or_default();
+            active.latest_sample = Some(PlaybackSample { position_secs: secs, ended: false, ..sample });
+        }
     }
 
     /// Records a playback sample (15s tick, pause, seek, end, or title leave) and returns a job to start if idle.
@@ -440,6 +490,31 @@ mod tests {
     }
 
     #[test]
+    fn going_on_elsewhere_never_saves_the_place_before() {
+        let mut state = ProgressSaveState::default();
+        assert!(state.begin_title(Some(movie_target(7, None))));
+        let generation = state.current_generation();
+        let stored = WatchProgressDto {
+            kind: WatchProgressKind::Movie,
+            item_id: 7,
+            position_secs: 300,
+            duration_secs: Some(5400),
+            watched: false,
+            series_id: None,
+            updated_at: 1,
+        };
+        assert_eq!(state.on_progress_loaded(generation, Ok(Some(stored))), None);
+        assert_eq!(state.on_video_duration(Some(5400)), Some(300));
+        state.go_on_at(300);
+        assert_eq!(state.flush_active(None), None, "the stored place stays");
+        assert_eq!(state.reached_secs(), Some(300));
+
+        state.go_on_at(1200);
+        let saved = state.flush_active(None).map(|job| job.dto.position_secs);
+        assert_eq!(saved, Some(1200));
+    }
+
+    #[test]
     fn format_playback_time_formats_h_mm_ss() {
         assert_eq!(format_playback_time(0), "0:00:00");
         assert_eq!(format_playback_time(30), "0:00:30");
@@ -470,6 +545,38 @@ mod tests {
         assert!(!is_watched_position(500, None, false));
         assert!(is_watched_position(500, None, true));
         assert!(is_watched_position(10, Some(0), true));
+    }
+
+    #[test]
+    fn a_part_counts_from_its_place_in_the_film() {
+        let part = WebPlayerPartDto { offset_secs: 600, duration_secs: Some(6000) };
+        assert_eq!(sample(30, Some(90), false).in_film(None), sample(30, Some(90), false));
+        assert_eq!(sample(30, Some(90), false).in_film(Some(part)), sample(630, Some(6000), false));
+        let unknown = WebPlayerPartDto { duration_secs: None, ..part };
+        assert_eq!(sample(30, Some(90), true).in_film(Some(unknown)), sample(630, None, true));
+    }
+
+    #[test]
+    fn a_part_that_ends_early_does_not_end_the_film() {
+        let part = WebPlayerPartDto { offset_secs: 600, duration_secs: Some(6000) };
+        assert_eq!(sample(5100, None, true).part_end(part), PartEnd::Over, "95 percent count as watched");
+        assert_eq!(sample(5099, None, true).part_end(part), PartEnd::GoOn(5699));
+        assert_eq!(sample(90, None, true).part_end(part), PartEnd::GoOn(690));
+        assert_eq!(sample(89, None, true).part_end(part), PartEnd::Failed);
+        let unknown = WebPlayerPartDto { duration_secs: None, ..part };
+        assert_eq!(sample(10, None, true).part_end(unknown), PartEnd::Over);
+    }
+
+    #[test]
+    fn the_reached_position_is_known_after_the_resume() {
+        let mut state = ProgressSaveState::default();
+        assert_eq!(state.reached_secs(), None);
+        state.begin_title(Some(movie_target(7, Some(300))));
+        state.record_sample(sample(0, Some(6000), false));
+        assert_eq!(state.reached_secs(), None, "still at the start of the video");
+        assert_eq!(state.on_video_duration(Some(6000)), Some(300));
+        state.record_sample(sample(420, Some(6000), false));
+        assert_eq!(state.reached_secs(), Some(420));
     }
 
     #[test]

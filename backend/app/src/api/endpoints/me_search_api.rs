@@ -287,7 +287,7 @@ mod tests {
             inputs: vec![Arc::new(provider)],
             sources: vec![
                 ConfigSource { inputs: vec!["provider".into()], targets: vec![Arc::clone(&main_target)] },
-                ConfigSource { inputs: Vec::new(), targets: vec![m3u_target] },
+                ConfigSource { inputs: vec!["provider".into()], targets: vec![m3u_target] },
             ],
             ..Default::default()
         };

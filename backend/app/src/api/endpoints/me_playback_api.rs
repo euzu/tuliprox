@@ -11,6 +11,7 @@ use crate::{
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
+            me_playback_repack::{can_repack, open_repacked, RepackRequest},
             me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
             xtream_api::{m3u_timeshift_resolves_to_hls, xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
@@ -37,12 +38,13 @@ use shared::{
     model::{
         archive_info, Claims, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties,
         TargetType, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto,
-        WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
-        XtreamPlaylistItem,
+        WebPlayerPartDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto,
+        XtreamCluster, XtreamPlaylistItem,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
 use std::{sync::Arc, time::Duration};
+use tokio::{sync::oneshot, time::timeout};
 use tuliprox_core::utils::epg_parser::{format_archive_start, parse_timeshift, EpgTimeShift};
 use tuliprox_repository::{load_target_playlist_item, target_stream_item::classify_virtual_id};
 
@@ -50,6 +52,9 @@ const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
 /// How long a player waits for the first segment. Sources with rare keyframes need most of it.
 const FIRST_SEGMENT_PATIENCE: Duration = Duration::from_secs(25);
 const RETRY_AFTER_SECS: HeaderValue = HeaderValue::from_static("30");
+
+/// How long the start of a film waits for its length, when the source did not name it.
+const LENGTH_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Registers the session routes below `/api/v1/me`.
 pub(super) fn me_playback_api_router() -> Router<Arc<AppState>> {
@@ -91,6 +96,7 @@ struct TitleFacts {
     container: Option<String>,
     video: Option<String>,
     audio: Option<String>,
+    duration_secs: Option<u32>,
 }
 
 fn codec_name(probed: Option<&Arc<str>>) -> Option<String> {
@@ -108,6 +114,15 @@ fn probed_codecs(properties: Option<&StreamProperties>) -> (Option<String>, Opti
         Some(StreamProperties::Series(_)) | None => (None, None),
     };
     (codec_name(video), codec_name(audio))
+}
+
+/// Length of a film as the source names it.
+fn stored_duration(properties: Option<&StreamProperties>) -> Option<u32> {
+    match properties? {
+        StreamProperties::Video(video) => video.details.as_ref()?.duration_secs.as_deref()?.trim().parse().ok(),
+        StreamProperties::Episode(_) | StreamProperties::Live(_) | StreamProperties::Series(_) => None,
+    }
+    .filter(|secs| *secs > 0)
 }
 
 fn title_facts(app_state: &AppState, item: &PlaylistItem) -> TitleFacts {
@@ -128,7 +143,8 @@ fn title_facts(app_state: &AppState, item: &PlaylistItem) -> TitleFacts {
         .and_then(StreamProperties::get_container_extension)
         .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
         .or(from_url);
-    TitleFacts { is_live, has_hls, container, video, audio }
+    let duration_secs = stored_duration(header.additional_properties.as_ref());
+    TitleFacts { is_live, has_hls, container, video, audio, duration_secs }
 }
 
 fn supports(list: &[String], name: Option<&str>) -> bool {
@@ -152,6 +168,8 @@ enum Way {
     SourceHls,
     /// HLS made here from the live transport stream.
     Segments,
+    /// HLS made here from a film in a container or with a sound the browser does not know.
+    Repack,
 }
 
 fn decide(facts: &TitleFacts, client: &WebPlayerClientDto) -> Result<Way, WebPlayerRefusalDto> {
@@ -161,22 +179,25 @@ fn decide(facts: &TitleFacts, client: &WebPlayerClientDto) -> Result<Way, WebPla
         (false, false) => Way::Direct,
     };
     let fits = match way {
-        Way::SourceHls | Way::Segments => client.hls,
+        Way::SourceHls | Way::Segments | Way::Repack => client.hls,
         Way::Direct => {
             facts.container.as_deref().is_some_and(|ext| supports(&client.containers, Some(container_family(ext))))
         }
     };
-    if !fits {
+    let repack = way == Way::Direct && client.hls && can_repack(facts.video.as_deref());
+    if !fits && !repack {
         return Err(WebPlayerRefusalDto::UnsupportedContainer);
     }
     if !supports(&client.video, facts.video.as_deref()) {
         return Err(WebPlayerRefusalDto::UnsupportedVideo);
     }
     // The sound of a transport stream is looked at when it runs, and converted if need be.
-    if way != Way::Segments && !supports(&client.audio, facts.audio.as_deref()) {
-        return Err(WebPlayerRefusalDto::UnsupportedAudio);
+    let sound_fits = way == Way::Segments || supports(&client.audio, facts.audio.as_deref());
+    match (fits && sound_fits, repack) {
+        (true, _) => Ok(way),
+        (false, true) => Ok(Way::Repack),
+        (false, false) => Err(WebPlayerRefusalDto::UnsupportedAudio),
     }
-    Ok(way)
 }
 
 /// The playlist entry behind `virtual_id` when the user may play it.
@@ -237,8 +258,19 @@ struct Planned {
     file: String,
     name: String,
     is_live: bool,
-    /// Set when this server cuts the stream.
-    cut: Option<PlayerItem>,
+    /// Set when this server makes the HLS.
+    made: Option<Made>,
+}
+
+/// HLS made on this server.
+enum Made {
+    /// The transport stream of the source is cut.
+    Cut(PlayerItem),
+    Repacked {
+        item: PlayerItem,
+        audio: Option<String>,
+        duration_secs: Option<u32>,
+    },
 }
 
 async fn plan_item(
@@ -282,7 +314,8 @@ async fn plan_item(
         }
     }
     let (mode, extension) = match way {
-        Way::Direct => (WebPlayerModeDto::Direct, facts.container.unwrap_or_default()),
+        Way::Direct => (WebPlayerModeDto::Direct, facts.container.clone().unwrap_or_default()),
+        Way::Repack => (WebPlayerModeDto::Hls, facts.container.clone().unwrap_or_default()),
         Way::SourceHls => (WebPlayerModeDto::Hls, HLS_EXT.trim_start_matches('.').to_string()),
         Way::Segments => (WebPlayerModeDto::Hls, "ts".to_string()),
     };
@@ -293,13 +326,31 @@ async fn plan_item(
     let is_live = facts.is_live && archive.is_none();
     let player_item = PlayerItem { virtual_id, item_type: item.header.item_type, extension, archive };
     Ok(Planned {
-        cut: (way == Way::Segments).then(|| player_item.clone()),
+        made: match way {
+            Way::Segments => Some(Made::Cut(player_item.clone())),
+            Way::Repack => Some(Made::Repacked {
+                item: player_item.clone(),
+                audio: facts.audio,
+                duration_secs: facts.duration_secs,
+            }),
+            Way::Direct | Way::SourceHls => None,
+        },
         title: PlayerTitle::Playlist(player_item),
         mode,
         file,
         name: item.header.title.to_string(),
         is_live,
     })
+}
+
+/// The last seconds of a film show nothing any more, so a wish behind them begins at the start.
+fn first_second(wanted: Option<u32>, duration_secs: Option<u32>) -> u32 {
+    wanted.filter(|secs| duration_secs.is_none_or(|duration| *secs < duration)).unwrap_or_default()
+}
+
+/// Sound that a transport stream can carry and the browser plays goes along unchanged.
+fn copies_sound(audio: Option<&str>, client: &WebPlayerClientDto) -> bool {
+    audio.is_some_and(|name| matches!(name, "aac" | "ac3" | "eac3") && supports(&client.audio, Some(name)))
 }
 
 async fn plan_recording(
@@ -314,7 +365,7 @@ async fn plan_recording(
         file: recording.entry_file(),
         name: recording.title().to_string(),
         is_live: false,
-        cut: None,
+        made: None,
         title: PlayerTitle::Recording(Arc::new(recording)),
     })
 }
@@ -341,7 +392,7 @@ async fn start_session(
             plan_recording(&app_state, api_user.claims.clone(), id, &request.client).await
         }
     };
-    let Planned { title, mode, file, name, is_live, cut } = match planned {
+    let Planned { title, mode, file, name, is_live, made } = match planned {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
@@ -355,11 +406,36 @@ async fn start_session(
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
         close_streams(&app_state, &user.username, previous).await;
     }
-    if let Some(item) = cut {
-        let pace = if is_live { Pace::Live } else { Pace::Viewer };
-        let source = open_stream(Arc::clone(&app_state), session_id.clone(), item, fingerprint, headers);
-        let segments = PlayerSegments::start(source, request.client, pace, FIRST_SEGMENT_PATIENCE);
-        app_state.player_sessions.attach(&session_id, segments);
+    let mut part = None;
+    match made {
+        Some(Made::Cut(item)) => {
+            let pace = if is_live { Pace::Live } else { Pace::Viewer };
+            let source = open_stream(Arc::clone(&app_state), session_id.clone(), item, fingerprint, headers);
+            let segments = PlayerSegments::start(source, request.client, pace, FIRST_SEGMENT_PATIENCE);
+            app_state.player_sessions.attach(&session_id, segments);
+        }
+        Some(Made::Repacked { item, audio, duration_secs }) => {
+            let offset_secs = first_second(request.start_secs, duration_secs);
+            let (length, told_length) = oneshot::channel();
+            let source = open_repacked(RepackRequest {
+                app_state: Arc::clone(&app_state),
+                session_id: session_id.clone(),
+                item,
+                fingerprint,
+                headers,
+                offset_secs,
+                copies_sound: copies_sound(audio.as_deref(), &request.client),
+                length,
+            });
+            let segments = PlayerSegments::start(source, request.client, Pace::Viewer, FIRST_SEGMENT_PATIENCE);
+            app_state.player_sessions.attach(&session_id, segments);
+            let duration_secs = match duration_secs {
+                Some(known) => Some(known),
+                None => timeout(LENGTH_PATIENCE, told_length).await.ok().and_then(Result::ok),
+            };
+            part = Some(WebPlayerPartDto { offset_secs, duration_secs });
+        }
+        None => {}
     }
 
     let config = app_state.app_config.config.load();
@@ -371,6 +447,7 @@ async fn start_session(
         title: name,
         is_live,
         heartbeat_secs: PLAYER_HEARTBEAT_SECS,
+        part,
     })
     .into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -512,7 +589,7 @@ fn stream_context(item_type: PlaylistItemType) -> ApiStreamContext {
 }
 
 /// Requests the title like a player of the user would, under the identity of the session.
-async fn open_title(
+pub(super) async fn open_title(
     app_state: &Arc<AppState>,
     session_id: &str,
     session: &PlayerSession,
@@ -670,10 +747,54 @@ mod tests {
         }
         assert_eq!(decide(&movie("mp4", Some("h264"), Some("aac")), &client()), Ok(Way::Direct));
         let refused = |facts| decide(&facts, &client()).expect_err("refused");
-        assert_eq!(refused(movie("mkv", None, None)), WebPlayerRefusalDto::UnsupportedContainer);
         assert_eq!(refused(movie("mp4", Some("hevc"), None)), WebPlayerRefusalDto::UnsupportedVideo);
-        assert_eq!(refused(movie("mp4", Some("h264"), Some("eac3"))), WebPlayerRefusalDto::UnsupportedAudio);
-        assert_eq!(refused(TitleFacts::default()), WebPlayerRefusalDto::UnsupportedContainer);
+        assert_eq!(refused(movie("mkv", Some("hevc"), None)), WebPlayerRefusalDto::UnsupportedVideo);
+    }
+
+    #[test]
+    fn a_film_the_browser_cannot_open_is_repacked() {
+        for (container, video, audio) in [
+            ("mkv", None, None),
+            ("mkv", Some("h264"), Some("dts")),
+            ("avi", Some("h264"), Some("aac")),
+            ("mp4", Some("h264"), Some("eac3")),
+        ] {
+            assert_eq!(decide(&movie(container, video, audio), &client()), Ok(Way::Repack), "{container} {audio:?}");
+        }
+        assert_eq!(decide(&TitleFacts::default(), &client()), Ok(Way::Repack), "nothing is known");
+
+        let refused = |facts, client: &WebPlayerClientDto| decide(&facts, client).expect_err("refused");
+        let without_hls = WebPlayerClientDto { hls: false, ..client() };
+        assert_eq!(refused(movie("mkv", None, None), &without_hls), WebPlayerRefusalDto::UnsupportedContainer);
+        assert_eq!(
+            refused(movie("mp4", Some("h264"), Some("eac3")), &without_hls),
+            WebPlayerRefusalDto::UnsupportedAudio
+        );
+        let old_picture = WebPlayerClientDto { video: vec!["mpeg4".to_string()], ..client() };
+        assert_eq!(
+            refused(movie("avi", Some("mpeg4"), None), &old_picture),
+            WebPlayerRefusalDto::UnsupportedContainer,
+            "a transport stream does not carry it"
+        );
+    }
+
+    #[test]
+    fn a_film_begins_inside_its_length() {
+        assert_eq!(first_second(None, Some(100)), 0);
+        assert_eq!(first_second(Some(99), Some(100)), 99);
+        assert_eq!(first_second(Some(100), Some(100)), 0);
+        assert_eq!(first_second(Some(100), None), 100);
+    }
+
+    #[test]
+    fn sound_goes_along_when_the_browser_takes_it() {
+        let list = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        let client = WebPlayerClientDto { audio: list(&["aac", "ac3", "flac"]), ..client() };
+        assert!(copies_sound(Some("aac"), &client));
+        assert!(copies_sound(Some("ac3"), &client));
+        assert!(!copies_sound(Some("eac3"), &client), "not played");
+        assert!(!copies_sound(Some("flac"), &client), "not carried by a transport stream");
+        assert!(!copies_sound(None, &client), "unknown");
     }
 
     #[test]

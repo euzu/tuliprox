@@ -6,6 +6,7 @@ mod favourites;
 mod home;
 mod live;
 mod media;
+mod position_bar;
 mod progress;
 mod recordings;
 mod stage;
