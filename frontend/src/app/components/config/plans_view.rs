@@ -593,6 +593,46 @@ pub fn PlansView() -> Html {
                                 />
                             }
                         }) }
+                        { config_field_child!(translate.t("LABEL.WEB_PLAYER"), "USER_PLAN.WEB_PLAYER", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.web_player).unwrap_or(false)}
+                                    on_change={handle_web_player_change.clone()}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t("LABEL.WATCH_PROGRESS"), "USER_PLAN.WATCH_PROGRESS", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.watch_progress).unwrap_or(false)}
+                                    on_change={handle_watch_progress_change.clone()}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t("LABEL.SYNC"), "USER_PLAN.SYNC", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.sync).unwrap_or(false)}
+                                    on_change={handle_sync_change.clone()}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t("LABEL.EVENT_STREAM"), "USER_PLAN.EVENT_STREAM", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.event_stream).unwrap_or(false)}
+                                    on_change={handle_event_stream_change.clone()}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t("LABEL.PLUGIN_RPC"), "USER_PLAN.PLUGIN_RPC", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.plugin_rpc).unwrap_or(false)}
+                                    on_change={handle_plugin_rpc_change.clone()}
+                                />
+                            }
+                        }) }
                         { config_field_child!(translate.t("LABEL.SOURCE_SWITCH"), "USER_PLAN.SOURCE_SWITCH", {
                             html! {
                                 <ToggleSwitch
@@ -609,6 +649,21 @@ pub fn PlansView() -> Html {
                                 />
                             }
                         }) }
+                        { config_field_child!(translate.t("LABEL.FREE_SHARED_JOINS"), "USER_PLAN.FREE_SHARED_JOINS", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.free_shared_joins).unwrap_or(false)}
+                                    on_change={handle_free_shared_joins_change.clone()}
+                                />
+                            }
+                        }) }
+                        <Input
+                            name="plan_max_free_shared_joins"
+                            field_id={Some("USER_PLAN.MAX_FREE_SHARED_JOINS".to_string())}
+                            label={Some(translate.t("LABEL.MAX_FREE_SHARED_JOINS"))}
+                            value={dialog_form.player_features.as_ref().and_then(|f| f.max_free_shared_joins).map(|v| v.to_string()).unwrap_or_default()}
+                            on_change={Some(handle_max_free_shared_joins_change.clone())}
+                        />
                         { config_field_child!(translate.t("LABEL.RECORDING"), "USER_PLAN.RECORDING", {
                             html! {
                                 <Select
@@ -648,66 +703,11 @@ pub fn PlansView() -> Html {
                             value={dialog_form.player_features.as_ref().and_then(|f| f.max_recording_rules).map(|v| v.to_string()).unwrap_or_default()}
                             on_change={Some(handle_max_recording_rules_change.clone())}
                         />
-                        { config_field_child!(translate.t("LABEL.FREE_SHARED_JOINS"), "USER_PLAN.FREE_SHARED_JOINS", {
-                            html! {
-                                <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.free_shared_joins).unwrap_or(false)}
-                                    on_change={handle_free_shared_joins_change.clone()}
-                                />
-                            }
-                        }) }
-                        <Input
-                            name="plan_max_free_shared_joins"
-                            field_id={Some("USER_PLAN.MAX_FREE_SHARED_JOINS".to_string())}
-                            label={Some(translate.t("LABEL.MAX_FREE_SHARED_JOINS"))}
-                            value={dialog_form.player_features.as_ref().and_then(|f| f.max_free_shared_joins).map(|v| v.to_string()).unwrap_or_default()}
-                            on_change={Some(handle_max_free_shared_joins_change.clone())}
-                        />
-                        { config_field_child!(translate.t("LABEL.WATCH_PROGRESS"), "USER_PLAN.WATCH_PROGRESS", {
-                            html! {
-                                <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.watch_progress).unwrap_or(false)}
-                                    on_change={handle_watch_progress_change.clone()}
-                                />
-                            }
-                        }) }
-                        { config_field_child!(translate.t("LABEL.EVENT_STREAM"), "USER_PLAN.EVENT_STREAM", {
-                            html! {
-                                <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.event_stream).unwrap_or(false)}
-                                    on_change={handle_event_stream_change.clone()}
-                                />
-                            }
-                        }) }
-                        { config_field_child!(translate.t("LABEL.PLUGIN_RPC"), "USER_PLAN.PLUGIN_RPC", {
-                            html! {
-                                <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.plugin_rpc).unwrap_or(false)}
-                                    on_change={handle_plugin_rpc_change.clone()}
-                                />
-                            }
-                        }) }
-                        { config_field_child!(translate.t("LABEL.SYNC"), "USER_PLAN.SYNC", {
-                            html! {
-                                <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.sync).unwrap_or(false)}
-                                    on_change={handle_sync_change.clone()}
-                                />
-                            }
-                        }) }
                         { config_field_child!(translate.t("LABEL.MUSIC"), "USER_PLAN.MUSIC", {
                             html! {
                                 <ToggleSwitch
                                     value={dialog_form.player_features.as_ref().and_then(|f| f.music).unwrap_or(false)}
                                     on_change={handle_music_change.clone()}
-                                />
-                            }
-                        }) }
-                        { config_field_child!(translate.t("LABEL.WEB_PLAYER"), "USER_PLAN.WEB_PLAYER", {
-                            html! {
-                                <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.web_player).unwrap_or(false)}
-                                    on_change={handle_web_player_change.clone()}
                                 />
                             }
                         }) }

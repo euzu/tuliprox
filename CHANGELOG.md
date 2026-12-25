@@ -26,6 +26,8 @@
 - The web player lets you choose the sound track and subtitles of a stream and remembers the languages for the next one.
 - The web player fits a phone: the picture on top, groups in one line, larger buttons. The programme guide can be used
   with the arrow keys, `Home`, `End` and `Enter`.
+- The player features of a user and of a plan stand in one order: API and web player with watch progress, streams,
+  recordings, music.
 - **Clearer streams view.** Every stream has the same layout, however many users watch it: the viewers stand below each
   other with their address, country, duration, data rate and player in fixed columns. On phones they become blocks.
 - **Streams keep running smoothly during playlist updates.** Updates run on threads of their own with a low priority, so
