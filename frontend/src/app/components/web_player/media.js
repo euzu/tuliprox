@@ -285,6 +285,38 @@ export function isFullscreen() {
   return Boolean(document.fullscreenElement);
 }
 
+export function isVideoFullscreen() {
+  return document.fullscreenElement?.tagName === 'VIDEO';
+}
+
+// A browser that ignores controlslist puts the video itself in full screen; the stage takes its place instead.
+export function moveFullscreenToStage(stage) {
+  if (!stage || !isVideoFullscreen()) return;
+  Promise.resolve(document.exitFullscreen?.()).catch(() => {}).then(() => {
+    stage.requestFullscreen?.()?.catch(() => {});
+  });
+}
+
+// What the pointer pressed last, until the keyboard moves the focus.
+let pressed = null;
+addEventListener('pointerdown', (event) => { pressed = event.target; }, true);
+addEventListener('keydown', (event) => { if (event.key === 'Tab') pressed = null; }, true);
+
+// Whether the focus came to `target` by a click. The browser shows such a focus as soon as any
+// key is pressed, so :focus-visible does not tell.
+export function wasClicked(target) {
+  return Boolean(pressed && target?.contains?.(pressed));
+}
+
+// A button keeps the focus after a click; only a focus the user moves with the keyboard counts.
+export function hasVisibleFocus(target) {
+  return Boolean(target?.matches?.(':focus-visible'));
+}
+
+export function popupMenuOpen() {
+  return Boolean(document.querySelector('.tp__popup-menu:not(.hidden)'));
+}
+
 export function togglePictureInPicture(video) {
   if (!video) return;
   if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});

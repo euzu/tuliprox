@@ -1815,7 +1815,9 @@ The player has these pages:
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from
   its start, and the bar below the picture jumps to any point of it. The source is asked again for every jump, so a jump
   takes a moment and lands on the full minute. The start does so too, so a programme that begins between two minutes shows
-  the seconds before it. The channel needs a target with an Xtream output.
+  the seconds before it. The channel needs a target with an Xtream output. In full screen the bar lies over the
+  picture and hides after a few seconds without input; the channel list beside the picture also chooses the group,
+  and a swipe up or down on a phone changes the channel.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title. Files the browser cannot
   open, such as MKV, and files with sound it cannot play are put into HLS by ffmpeg while they play. The picture is not
   converted, so it has to be H.264, or HEVC where the browser plays it. When the length is known, the bar below the picture jumps to any point.
@@ -1830,6 +1832,7 @@ series was opened from its details page, not from *Continue watching*.
 |:-------------------------|:------------------------------------------|
 | `Space`, `K`             | Play or pause                             |
 | `F`                      | Full screen                               |
+| Double-click             | Full screen on or off                     |
 | `M`                      | Mute or unmute                            |
 | `Left`, `Right`          | Back or forward 10 seconds, not for live  |
 | `P`                      | Picture in picture, if the browser has it |

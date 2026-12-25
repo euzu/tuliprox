@@ -64,6 +64,8 @@ struct EpisodeCardProps {
     series_virtual_id: u32,
     series_title: String,
     episode: CatalogEpisodeDto,
+    /// Pictures of the series, for an episode without one that loads.
+    series_pictures: Rc<Vec<String>>,
     progress_percent: Option<u32>,
     start_secs: Option<u32>,
     /// The episode after this one, ready to play.
@@ -82,20 +84,27 @@ impl PartialEq for EpisodeCardProps {
             && self.series_virtual_id == other.series_virtual_id
             && self.series_title == other.series_title
             && self.episode == other.episode
+            && self.series_pictures == other.series_pictures
             && self.progress_percent == other.progress_percent
             && self.start_secs == other.start_secs
             && self.on_play == other.on_play
     }
 }
 
+/// The picture of an episode after `broken` of them failed: its own one, then those of the series.
+fn episode_picture<'a>(still: Option<&'a str>, series: &'a [String], broken: usize) -> Option<&'a str> {
+    still.into_iter().chain(series.iter().map(String::as_str)).map(str::trim).filter(|url| !url.is_empty()).nth(broken)
+}
+
 #[component]
 fn EpisodeCard(props: &EpisodeCardProps) -> Html {
     let translate = use_translation();
-    let still_broken = use_state(|| false);
+    // How many of the pictures failed to load.
+    let broken = use_state(|| 0_usize);
     {
-        let still_broken = still_broken.clone();
-        use_effect_with(props.episode.still.clone(), move |_| {
-            still_broken.set(false);
+        let broken = broken.clone();
+        use_effect_with((props.episode.still.clone(), Rc::clone(&props.series_pictures)), move |_| {
+            broken.set(0);
             || ()
         });
     }
@@ -130,16 +139,16 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
         })
     };
     let onerror = {
-        let still_broken = still_broken.clone();
-        Callback::from(move |_: Event| still_broken.set(true))
+        let broken = broken.clone();
+        Callback::from(move |_: Event| broken.set(*broken + 1))
     };
-    let still_url = episode.still.as_deref().map(str::trim).filter(|url| !url.is_empty());
+    let picture = episode_picture(episode.still.as_deref(), &props.series_pictures, *broken);
 
     html! {
         <button type="button" class="tp__web-titles-details__episode" aria-label={aria_label} {onclick}>
             <div class="tp__web-titles-details__episode-still">
-                if let Some(url) = still_url.filter(|_| !*still_broken) {
-                    <img src={url.to_string()} alt="" loading="lazy" decoding="async" {onerror} />
+                if let Some(url) = picture {
+                    <img key={url.to_string()} src={url.to_string()} alt="" loading="lazy" decoding="async" {onerror} />
                 } else {
                     <div class="tp__web-titles-details__episode-fallback" aria-hidden="true">
                         <AppIcon name="Play" />
@@ -361,6 +370,9 @@ fn render_series_seasons(
             .into_iter()
             .filter_map(|request| Some((request.virtual_id()?, request.next_episode.clone())))
             .collect();
+    // The wide picture fits the frame of an episode, the poster is cut.
+    let series_pictures: Rc<Vec<String>> =
+        Rc::new(series.details.backdrops.first().into_iter().chain(&series.details.poster).cloned().collect());
     let tabs: Vec<TabItem> = series
         .seasons
         .iter()
@@ -384,6 +396,7 @@ fn render_series_seasons(
                                 series_virtual_id={series_id}
                                 series_title={series_title.clone()}
                                 episode={ep.clone()}
+                                series_pictures={Rc::clone(&series_pictures)}
                                 {progress_percent}
                                 {start_secs}
                                 {next_episode}
@@ -921,6 +934,16 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_episode_without_a_working_picture_shows_the_series() {
+        let series = ["/wide".to_string(), "/poster".to_string()];
+        assert_eq!(episode_picture(Some("/still"), &series, 0), Some("/still"));
+        assert_eq!(episode_picture(Some("/still"), &series, 1), Some("/wide"));
+        assert_eq!(episode_picture(Some(" "), &series, 0), Some("/wide"));
+        assert_eq!(episode_picture(None, &series, 1), Some("/poster"));
+        assert_eq!(episode_picture(None, &series, 2), None);
+    }
 
     #[test]
     fn shown_genre_only_counts_for_the_shown_title() {

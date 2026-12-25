@@ -1,5 +1,9 @@
 use super::{
-    controls::{action_for_key, AutoplayCountdown, KeyGuard, PlayerAction, NEXT_EPISODE_COUNTDOWN_SECS, SHORTCUT_HELP},
+    channels::ChannelStep,
+    controls::{
+        action_for_key, channel_step_for_swipe, AutoplayCountdown, BarVisibility, KeyGuard, PlayerAction,
+        NEXT_EPISODE_COUNTDOWN_SECS, SHORTCUT_HELP,
+    },
     home::is_forbidden_error,
     media::{
         self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoTracksPayload,
@@ -31,12 +35,19 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
-use web_sys::{window, Element};
+use wasm_bindgen::JsCast;
+use web_sys::{window, Element, FocusEvent, MouseEvent, PointerEvent};
 use yew::{platform::spawn_local, prelude::*};
 
 const REPORT_INTERVAL_MS: u32 = 1000;
 /// Waits between the tries to read a stored position.
 const LOAD_RETRY_MS: [u32; 3] = [500, 1_500, 4_000];
+/// Height of the strip at the lower edge of the picture where the browser controls live.
+const SWIPE_LOWER_EDGE_PX: f64 = 96.0;
+/// How long the name of a new channel shows in the full screen bar.
+const NOW_NAME_MS: u32 = 3_000;
+
+fn now_ms() -> u64 { window().and_then(|win| win.performance()).map_or(0, |perf| perf.now().max(0.0) as u64) }
 
 /// Why nothing plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +138,8 @@ struct ProgressRunner {
     has_played: Cell<bool>,
     /// Told whether the picture ended (`true`) or plays again (`false`).
     ended_mirror: Rc<RefCell<Option<Callback<bool>>>>,
+    /// Told whether the picture is paused (`true`) or playing (`false`).
+    paused_mirror: Rc<RefCell<Option<Callback<bool>>>>,
 }
 
 impl ProgressRunner {
@@ -143,6 +156,7 @@ impl ProgressRunner {
             observer: RefCell::default(),
             has_played: Cell::default(),
             ended_mirror: Rc::default(),
+            paused_mirror: Rc::default(),
         }
     }
 
@@ -217,6 +231,13 @@ impl ProgressRunner {
         (generation, observer)
     }
 
+    fn emit_paused(&self, paused: bool) {
+        let mirror = self.paused_mirror.borrow().clone();
+        if let Some(mirror) = mirror {
+            mirror.emit(paused);
+        }
+    }
+
     fn emit_ended(&self, ended: bool) {
         let mirror = self.ended_mirror.borrow().clone();
         if let Some(mirror) = mirror {
@@ -246,12 +267,16 @@ impl ProgressRunner {
                     self.seek_to(secs);
                 }
             }
-            VideoEventKind::Pause => self.record(sample),
+            VideoEventKind::Pause => {
+                self.emit_paused(true);
+                self.record(sample);
+            }
             // A jump alone saves nothing; 5s must play at the new place first.
             VideoEventKind::Seeked => self.state.borrow_mut().note_seek(sample.position_secs),
             VideoEventKind::Ended => match part.map_or(PartEnd::Over, |part| payload.sample().part_end(part)) {
                 PartEnd::Over => {
                     self.record(sample);
+                    self.emit_paused(true);
                     self.emit_ended(true);
                 }
                 early => {
@@ -267,6 +292,7 @@ impl ProgressRunner {
             },
             VideoEventKind::Play => {
                 self.has_played.set(true);
+                self.emit_paused(false);
                 self.emit_ended(false);
             }
         }
@@ -542,6 +568,9 @@ pub struct WebPlayerStageProps {
     /// Takes jumps by key, in seconds, that lead behind the start of the picture.
     #[prop_or_default]
     pub on_seek_by: Option<Callback<i32>>,
+    /// Steps to the previous or next channel; `None` outside live TV.
+    #[prop_or_default]
+    pub on_channel_step: Option<Callback<ChannelStep>>,
 }
 
 /// What the next-episode panel shows and answers.
@@ -575,21 +604,16 @@ fn next_episode_panel(args: NextPanelArgs<'_>) -> Html {
 struct StageToolbarArgs<'a> {
     translate: &'a YewI18n,
     pip_enabled: bool,
+    fullscreen: bool,
     on_fullscreen: Callback<String>,
     on_picture: Callback<String>,
     on_help: Callback<String>,
 }
 
 fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
-    let StageToolbarArgs { translate, pip_enabled, on_fullscreen, on_picture, on_help } = args;
+    let StageToolbarArgs { translate, pip_enabled, fullscreen, on_fullscreen, on_picture, on_help } = args;
     html! {
         <>
-            <TextButton
-                name="fullscreen"
-                icon="Expand"
-                title={translate.t("LABEL.WEB_PLAYER_FULLSCREEN")}
-                onclick={on_fullscreen}
-            />
             if pip_enabled {
                 <TextButton
                     name="picture-in-picture"
@@ -605,8 +629,54 @@ fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
                 title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
                 onclick={on_help}
             />
+            <TextButton
+                name="fullscreen"
+                icon="Expand"
+                title={translate.t(if fullscreen { "LABEL.WEB_PLAYER_EXIT_FULLSCREEN" } else { "LABEL.WEB_PLAYER_FULLSCREEN" })}
+                onclick={on_fullscreen}
+            />
         </>
     }
+}
+
+/// Facts the bar timer and handlers read. Refreshed on every render, so no closure goes stale.
+#[derive(Default)]
+struct BarFacts {
+    visibility: BarVisibility,
+    paused: bool,
+    channels_open: bool,
+    help_open: bool,
+}
+
+impl BarFacts {
+    fn visible(&self, now: u64, fullscreen: bool) -> bool {
+        let menu_open = self.help_open || media::popup_menu_open() || media::dialog_open();
+        self.visibility.visible(now, fullscreen, self.channels_open, menu_open, self.paused)
+    }
+}
+
+/// One touch swipe on the picture: its start, how many pointers are down and the click it must not become.
+#[derive(Default)]
+struct SwipeTrack {
+    start: Option<(i32, f64, f64)>,
+    active: usize,
+    multiple: bool,
+    blocked: bool,
+    suppress_click_at: u64,
+}
+
+fn swipe_blocked(event: &PointerEvent) -> bool {
+    let Some(target) = event.target().and_then(|target| target.dyn_into::<Element>().ok()) else {
+        return true;
+    };
+    if target.closest(".tp__web-player-stage__channels").ok().flatten().is_some() {
+        return true;
+    }
+    let bottom = event
+        .current_target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+        .map_or(f64::INFINITY, |element| element.get_bounding_client_rect().bottom());
+    f64::from(event.client_y()) > bottom - SWIPE_LOWER_EDGE_PX
 }
 
 /// What the shortcuts dialog shows and answers.
@@ -680,6 +750,13 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let countdown_interval = use_mut_ref(|| None::<Interval>);
     let help_open = use_state(|| false);
     let channels_open = use_state(|| false);
+    let paused = use_state(|| false);
+    let is_fullscreen = use_state(media::is_fullscreen);
+    let bar_shown = use_state_eq(|| true);
+    let bar_facts = use_mut_ref(BarFacts::default);
+    let swipe = use_mut_ref(SwipeTrack::default);
+    let now_name = use_state_eq(|| None::<String>);
+    let name_session = use_mut_ref(|| None::<String>);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
         // The runner lives in the memo above; the mirror always holds the newest setters.
@@ -691,6 +768,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 countdown.set(AutoplayCountdown::default());
             }
         }));
+        let paused = paused.clone();
+        *player.progress.paused_mirror.borrow_mut() =
+            Some(Callback::from(move |is_paused: bool| paused.set(is_paused)));
     }
     {
         let (ended, panel_cancelled, countdown) = (ended.clone(), panel_cancelled.clone(), countdown.clone());
@@ -728,74 +808,118 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     }
     {
         let (player, video_ref, stage_ref) = (Rc::clone(&player), video.clone(), stage_ref.clone());
+        let bar_facts = bar_facts.clone();
+        let bar_shown = bar_shown.clone();
         let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
         let on_seek_by = props.on_seek_by.clone();
+        let on_channel_step = props.on_channel_step.clone();
         let channels_open = props.channels.is_some().then(|| channels_open.clone());
         let is_open = channels_open.as_deref().copied();
-        use_key_down((dialog_shown, is_live, pip, on_seek_by.clone(), is_open), move |event: &KeyboardEvent| {
-            if dialog_shown {
-                return;
-            }
-            let Some(video) = video_ref.cast::<Element>() else {
-                return;
-            };
-            let guard = KeyGuard::of(event, is_live, pip);
-            let Some(action) = action_for_key(&event.key(), guard) else {
-                return;
-            };
-            // Claimed keys are kept from the native controls, so they never act twice.
-            if matches!(action, PlayerAction::ChannelUp | PlayerAction::ChannelDown) {
-                return;
-            }
-            event.prevent_default();
-            if event.repeat() && !action.repeats() {
-                return;
-            }
-            match action {
-                PlayerAction::TogglePlay => {
-                    media::toggle_play(&video);
+        use_key_down(
+            (dialog_shown, is_live, pip, on_seek_by.clone(), on_channel_step.clone(), is_open),
+            move |event: &KeyboardEvent| {
+                bar_facts.borrow_mut().visibility.activity(now_ms());
+                bar_shown.set(true);
+                if dialog_shown {
+                    return;
                 }
-                PlayerAction::ToggleMute => {
-                    media::toggle_mute(&video);
+                let Some(video) = video_ref.cast::<Element>() else {
+                    return;
+                };
+                let mut guard = KeyGuard::of(event, is_live, pip);
+                guard.channel_step = on_channel_step.is_some();
+                let Some(action) = action_for_key(&event.key(), guard) else {
+                    return;
+                };
+                event.prevent_default();
+                if event.repeat() && !action.repeats() {
+                    return;
                 }
-                PlayerAction::SeekBy(delta) => match &on_seek_by {
-                    Some(on_seek_by) if media::position(&video).checked_add_signed(delta).is_none() => {
-                        on_seek_by.emit(delta);
+                match action {
+                    PlayerAction::TogglePlay => {
+                        media::toggle_play(&video);
                     }
-                    _ => player.seek_by(&video, delta),
-                },
-                PlayerAction::ToggleFullscreen => {
-                    if let Some(stage) = stage_ref.cast::<Element>() {
-                        media::toggle_fullscreen(&stage);
+                    PlayerAction::ToggleMute => {
+                        media::toggle_mute(&video);
+                    }
+                    PlayerAction::SeekBy(delta) => match &on_seek_by {
+                        Some(on_seek_by) if media::position(&video).checked_add_signed(delta).is_none() => {
+                            on_seek_by.emit(delta);
+                        }
+                        _ => player.seek_by(&video, delta),
+                    },
+                    PlayerAction::ToggleFullscreen => {
+                        if let Some(stage) = stage_ref.cast::<Element>() {
+                            media::toggle_fullscreen(&stage);
+                        }
+                    }
+                    PlayerAction::TogglePictureInPicture => {
+                        media::toggle_picture_in_picture(&video);
+                    }
+                    PlayerAction::ToggleChannels => {
+                        if let Some(open) = channels_open.as_ref().filter(|_| media::is_fullscreen()) {
+                            open.set(!**open);
+                        }
+                    }
+                    PlayerAction::ChannelUp => {
+                        if let Some(on_channel_step) = &on_channel_step {
+                            on_channel_step.emit(ChannelStep::Up);
+                        }
+                    }
+                    PlayerAction::ChannelDown => {
+                        if let Some(on_channel_step) = &on_channel_step {
+                            on_channel_step.emit(ChannelStep::Down);
+                        }
                     }
                 }
-                PlayerAction::TogglePictureInPicture => {
-                    media::toggle_picture_in_picture(&video);
-                }
-                PlayerAction::ToggleChannels => {
-                    if let Some(open) = channels_open.as_ref().filter(|_| media::is_fullscreen()) {
-                        open.set(!**open);
-                    }
-                }
-                PlayerAction::ChannelUp | PlayerAction::ChannelDown => {}
-            }
-        });
+            },
+        );
     }
 
     {
-        // The list belongs to the full screen, so it is closed when that ends.
+        // The list belongs to the full screen, so it is closed when that ends. A browser that
+        // ignored controlslist is asked for the stage instead of the bare video, once per entry.
         let channels_open = channels_open.setter();
+        let is_fullscreen = is_fullscreen.setter();
+        let stage_ref = stage_ref.clone();
+        let bar_facts = bar_facts.clone();
+        let bar_shown = bar_shown.setter();
         use_effect_with((), move |()| {
             let listener = window().and_then(|win| win.document()).map(|document| {
                 EventListener::new(&document, "fullscreenchange", move |_| {
-                    if !media::is_fullscreen() {
+                    if media::fullscreen_is_video() {
+                        if let Some(stage) = stage_ref.cast::<Element>() {
+                            media::move_fullscreen_to_stage(&stage);
+                        }
+                        return;
+                    }
+                    let fullscreen = media::is_fullscreen();
+                    is_fullscreen.set(fullscreen);
+                    if fullscreen {
+                        bar_facts.borrow_mut().visibility.activity(now_ms());
+                        bar_shown.set(true);
+                    } else {
                         channels_open.set(false);
                     }
                 })
             });
             move || drop(listener)
+        });
+    }
+    {
+        // The timer only feeds the facts; BarVisibility decides.
+        let (bar_facts, bar_shown) = (bar_facts.clone(), bar_shown.clone());
+        use_effect_with(*is_fullscreen, move |fullscreen| {
+            let interval = (*fullscreen).then(|| {
+                let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
+                Interval::new(250, move || {
+                    let visible = facts.borrow().visible(now_ms(), true);
+                    shown.set(visible);
+                })
+            });
+            move || drop(interval)
         });
     }
     {
@@ -820,12 +944,41 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         Shown::Playing(session) => Some(Rc::clone(session)),
         _ => None,
     };
+    {
+        // The newest facts, so the bar timer never reads the render of an old closure.
+        let mut facts = bar_facts.borrow_mut();
+        facts.paused = *paused;
+        facts.channels_open = *channels_open && props.channels.is_some();
+        facts.help_open = *help_open;
+    }
+    {
+        let (now_name, name_session) = (now_name.clone(), name_session.clone());
+        let (bar_facts, bar_shown) = (bar_facts.clone(), bar_shown.setter());
+        let named = session.as_ref().map(|session| (session.session_id.clone(), session.title.clone()));
+        use_effect_with(named, move |named| {
+            let show = named.as_ref().filter(|(id, title)| {
+                let first = name_session.borrow().is_none();
+                *name_session.borrow_mut() = Some(id.clone());
+                !first && !title.is_empty()
+            });
+            let interval = show.map(|(_, title)| {
+                now_name.set(Some(title.clone()));
+                // A slow channel starts long after the last touch, its name shows anyway.
+                bar_facts.borrow_mut().visibility.activity(now_ms());
+                bar_shown.set(true);
+                let clear = now_name.setter();
+                Interval::new(NOW_NAME_MS, move || clear.set(None))
+            });
+            move || drop(interval)
+        });
+    }
     let report = props.on_playback.clone().map(|on_playback| (props.item.clone(), on_playback));
     {
         let player = Rc::clone(&player);
         let video = video.clone();
         let (tracks_holder, tracks_guard, tracks_state) =
             ((*tracks_holder).clone(), (*tracks_guard).clone(), tracks.clone());
+        let paused = paused.clone();
         use_effect_with(session.clone(), move |session| {
             let running = session.as_ref().zip(video.cast::<Element>()).map(|(session, video)| {
                 let failing = (Rc::clone(&player), session.session_id.clone());
@@ -859,6 +1012,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 let holder = Rc::clone(&tracks_holder);
                 let guard = Rc::clone(&tracks_guard);
                 let generation = guard.borrow_mut().begin();
+                paused.set(false);
                 tracks_state.set(Rc::new(VideoTracksPayload::default()));
                 let (callback_holder, callback_guard, callback_state) =
                     (Rc::clone(&holder), Rc::clone(&guard), tracks_state.clone());
@@ -927,6 +1081,159 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             }
         })
     };
+
+    let poke_bar = {
+        let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
+        Callback::from(move |_: PointerEvent| {
+            facts.borrow_mut().visibility.activity(now_ms());
+            shown.set(true);
+        })
+    };
+    let bar_enter = {
+        let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
+        Callback::from(move |_: PointerEvent| {
+            facts.borrow_mut().visibility.set_over_bar(true);
+            shown.set(true);
+        })
+    };
+    let bar_leave = {
+        let (facts, shown, fullscreen) = (bar_facts.clone(), bar_shown.clone(), *is_fullscreen);
+        Callback::from(move |_: PointerEvent| {
+            let visible = {
+                let mut facts = facts.borrow_mut();
+                facts.visibility.set_over_bar(false);
+                facts.visible(now_ms(), fullscreen)
+            };
+            shown.set(visible);
+        })
+    };
+    let bar_focus_in = {
+        let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
+        Callback::from(move |event: FocusEvent| {
+            facts.borrow_mut().visibility.set_focus_inside(media::has_visible_focus(event.target()));
+            shown.set(true);
+        })
+    };
+    let bar_focus_out = {
+        let (facts, shown, fullscreen) = (bar_facts.clone(), bar_shown.clone(), *is_fullscreen);
+        Callback::from(move |_: FocusEvent| {
+            let visible = {
+                let mut facts = facts.borrow_mut();
+                facts.visibility.set_focus_inside(false);
+                facts.visible(now_ms(), fullscreen)
+            };
+            shown.set(visible);
+        })
+    };
+    let on_swipe_down = {
+        let swipe = swipe.clone();
+        Callback::from(move |event: PointerEvent| {
+            let mut track = swipe.borrow_mut();
+            track.active = track.active.saturating_add(1);
+            if track.active > 1 {
+                track.multiple = true;
+            }
+            if track.start.is_none() && event.pointer_type() == "touch" {
+                let blocked = swipe_blocked(&event);
+                let (active, multiple, suppress) = (track.active, track.multiple, track.suppress_click_at);
+                *track = SwipeTrack {
+                    start: Some((event.pointer_id(), f64::from(event.client_x()), f64::from(event.client_y()))),
+                    active,
+                    multiple,
+                    blocked,
+                    suppress_click_at: suppress,
+                };
+            }
+        })
+    };
+    let on_swipe_up = {
+        let (swipe, step_cb, fullscreen) = (swipe.clone(), props.on_channel_step.clone(), *is_fullscreen);
+        Callback::from(move |event: PointerEvent| {
+            let (start, multiple, blocked) = {
+                let mut track = swipe.borrow_mut();
+                track.active = track.active.saturating_sub(1);
+                let start = track.start.filter(|(id, _, _)| *id == event.pointer_id());
+                if start.is_some() {
+                    track.start = None;
+                }
+                let values = (start, track.multiple, track.blocked);
+                if track.active == 0 {
+                    track.multiple = false;
+                    track.blocked = false;
+                }
+                values
+            };
+            let Some((_, start_x, start_y)) = start else { return };
+            if !fullscreen || event.pointer_type() != "touch" {
+                return;
+            }
+            let pointers = if multiple { 2 } else { 1 };
+            let step = channel_step_for_swipe(
+                f64::from(event.client_x()) - start_x,
+                f64::from(event.client_y()) - start_y,
+                pointers,
+                blocked,
+            );
+            if let Some(step) = step.filter(|_| step_cb.is_some()) {
+                if let Some(step_cb) = &step_cb {
+                    step_cb.emit(step);
+                }
+                swipe.borrow_mut().suppress_click_at = now_ms();
+            }
+        })
+    };
+    let on_swipe_cancel = {
+        let swipe = swipe.clone();
+        Callback::from(move |event: PointerEvent| {
+            let mut track = swipe.borrow_mut();
+            track.active = track.active.saturating_sub(1);
+            if track.start.as_ref().is_some_and(|(id, _, _)| *id == event.pointer_id()) {
+                track.start = None;
+            }
+            if track.active == 0 {
+                track.multiple = false;
+                track.blocked = false;
+            }
+        })
+    };
+    let on_screen_click = {
+        let swipe = swipe.clone();
+        Callback::from(move |event: MouseEvent| {
+            let mut track = swipe.borrow_mut();
+            if track.suppress_click_at > 0 && now_ms().saturating_sub(track.suppress_click_at) < 500 {
+                track.suppress_click_at = 0;
+                drop(track);
+                event.prevent_default();
+                event.stop_propagation();
+            }
+        })
+    };
+    let on_screen_dblclick = {
+        let stage_ref = stage_ref.clone();
+        Callback::from(move |event: MouseEvent| {
+            let in_channels = event
+                .target()
+                .and_then(|target| target.dyn_into::<Element>().ok())
+                .and_then(|element| element.closest(".tp__web-player-stage__channels").ok())
+                .flatten()
+                .is_some();
+            if !in_channels {
+                if let Some(stage) = stage_ref.cast::<Element>() {
+                    media::toggle_fullscreen(&stage);
+                }
+            }
+        })
+    };
+    let channel_steps = props.on_channel_step.as_ref().map_or_else(Html::default, |step| {
+        let up = step.reform(|_: String| ChannelStep::Up);
+        let down = step.reform(|_: String| ChannelStep::Down);
+        html! {
+            <>
+                <TextButton name="channel-up" icon="ChevronUp" title={translate.t("LABEL.WEB_PLAYER_CHANNEL_UP")} onclick={up} />
+                <TextButton name="channel-down" icon="ChevronDown" title={translate.t("LABEL.WEB_PLAYER_CHANNEL_DOWN")} onclick={down} />
+            </>
+        }
+    });
 
     let retry = {
         let (player, item, progress) = (Rc::clone(&player), props.item.clone(), props.progress);
@@ -1010,6 +1317,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         stage_toolbar(StageToolbarArgs {
             translate: &translate,
             pip_enabled: *pip_enabled,
+            fullscreen: *is_fullscreen,
             on_fullscreen,
             on_picture,
             on_help: on_help_open,
@@ -1034,14 +1342,18 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         Html::default()
     };
     html! {
-        <div class={classes!("tp__web-player-stage", position.as_ref().map(|_| "tp__web-player-stage--positioned"))}
-            ref={stage_ref}>
-            <div class="tp__web-player-stage__screen">
+        <div class={classes!(
+            "tp__web-player-stage",
+            position.as_ref().map(|_| "tp__web-player-stage--positioned"),
+            (*is_fullscreen && !*bar_shown).then_some("tp__web-player-stage--bar-hidden"),
+        )} ref={stage_ref} onpointermove={poke_bar.clone()} onpointerdown={poke_bar}>
+            <div class="tp__web-player-stage__screen" onpointerdown={on_swipe_down} onpointerup={on_swipe_up}
+                onpointercancel={on_swipe_cancel} onclick={on_screen_click} ondblclick={on_screen_dblclick}>
                 {
                     match &*shown {
                         Shown::Playing(session) => html! {
                             <video key={session.session_id.clone()} ref={video} controls={true} playsinline={true}
-                                aria-label={session.title.clone()} />
+                                controlslist="nofullscreen" aria-label={session.title.clone()} />
                         },
                         Shown::Failed(problem) => html! {
                             <NoContent
@@ -1059,19 +1371,23 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 { next_panel }
                 { channels }
             </div>
-            { position.unwrap_or_default() }
-            <div class="tp__web-player-stage__toolbar">
-                { props.tools.clone() }
+            <div class="tp__web-player-stage__bar" onpointerenter={bar_enter} onpointerleave={bar_leave}
+                onfocusin={bar_focus_in} onfocusout={bar_focus_out}>
+                <div class="tp__web-player-stage__now">{ (*now_name).clone().filter(|_| *is_fullscreen).unwrap_or_default() }</div>
+                { position.unwrap_or_default() }
+                <div class="tp__web-player-stage__toolbar">
+                { channel_steps }
                 if props.channels.is_some() {
                     <TextButton
                         name="channels"
-                        icon="Live"
+                        icon="Playlist"
                         title={translate.t("LABEL.WEB_PLAYER_HOME_CHANNELS")}
                         class="tp__web-player-stage__channels-button"
                         aria_pressed={Some(channels_open.to_string())}
                         onclick={on_channels}
                     />
                 }
+                { props.tools.clone() }
                 {
                     if session.is_some() {
                         html! {
@@ -1087,6 +1403,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 }
                 { toolbar }
+                </div>
             </div>
             { help_dialog }
         </div>
