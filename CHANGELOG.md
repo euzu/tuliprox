@@ -43,6 +43,7 @@
   finish, waiting ones stay. A pause survives a restart, and scheduled runs that fall into it are made up once.
 - **What's new on the dashboard.** A card shows the headlines of the newest changelog entries and marks the ones this
   browser has not shown yet.
+- The filter editor in the Web UI colours fields, operators, templates and plugin calls while typing.
 - New dark theme Graphite: neutral dark grey without a blue tint.
 - The Plugins page leaves more room for the plugins: the whole page scrolls on a phone, and the update settings are closed
   until needed.
