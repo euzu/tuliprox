@@ -238,7 +238,8 @@ struct ChannelFilter<'a> {
 
 impl ChannelFilter<'_> {
     fn accepts<R: StoredPlaylistRecord>(&self, record: &R) -> bool {
-        self.group.is_none_or(|group| record.group() == group)
+        // The group list leaves out channels without a group, so the list of all channels does it too.
+        self.group.map_or_else(|| self.channel.is_some() || !record.group().trim().is_empty(), |g| record.group() == g)
             && self.channel.is_none_or(|channel| record.virtual_id() == channel)
             && self.search.as_ref().is_none_or(|search| search.is_in(record.name()))
     }
