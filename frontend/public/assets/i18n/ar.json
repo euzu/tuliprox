@@ -3599,6 +3599,7 @@
     "WEB_PLAYER_KEY_MUTE": "كتم الصوت أو إلغاء الكتم",
     "WEB_PLAYER_KEY_SEEK": "رجوع أو تقدم 10 ثوانٍ",
     "WEB_PLAYER_KEY_CHANNEL": "القناة السابقة أو التالية",
+    "WEB_PLAYER_KEY_CHANNELS": "قائمة القنوات (ملء الشاشة)",
     "WEB_PLAYER_KEY_ESCAPE": "الخروج من ملء الشاشة ثم الرجوع",
     "WEB_PLAYER_NEXT_EPISODE_IN": "تبدأ الحلقة التالية بعد {seconds} ثوانٍ",
     "WEB_PLAYER_PLAY_NEXT_NOW": "تشغيل الحلقة التالية الآن",

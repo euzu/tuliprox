@@ -3599,6 +3599,7 @@
     "WEB_PLAYER_KEY_MUTE": "Silenciar o activar el sonido",
     "WEB_PLAYER_KEY_SEEK": "Retroceder o avanzar 10 segundos",
     "WEB_PLAYER_KEY_CHANNEL": "Canal anterior o siguiente",
+    "WEB_PLAYER_KEY_CHANNELS": "Lista de canales (pantalla completa)",
     "WEB_PLAYER_KEY_ESCAPE": "Salir de la pantalla completa y volver",
     "WEB_PLAYER_NEXT_EPISODE_IN": "El siguiente episodio empieza en {seconds} segundos",
     "WEB_PLAYER_PLAY_NEXT_NOW": "Reproducir el siguiente episodio ahora",

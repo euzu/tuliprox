@@ -11,7 +11,8 @@
   and offers to resume or to start from the beginning. Titles you have not finished stand first on the home page.
 - The home page of the web player also shows what is on TV now and your newest recordings.
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
-  and starts the next episode when one ends.
+  and starts the next episode when one ends. In full screen the channels of the group open beside the
+  picture.
 - **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport
   stream files can be watched from any position, and sound the browser cannot play is converted. With watch progress
   switched on for the user, a recording goes on where it was left, also in another player of the same user.

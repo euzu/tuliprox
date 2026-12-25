@@ -1834,6 +1834,7 @@ series was opened from its details page, not from *Continue watching*.
 | `Left`, `Right`          | Back or forward 10 seconds, not for live  |
 | `P`                      | Picture in picture, if the browser has it |
 | `Page Up`, `Page Down`   | Previous or next channel of the list      |
+| `C`                      | Channel list in full screen (live TV)     |
 | `Esc`                    | Leave full screen, then go back           |
 
 When a stream has several sound tracks or subtitles, they can be chosen below the picture. The browser remembers the

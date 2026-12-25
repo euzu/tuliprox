@@ -301,9 +301,8 @@ export function dialogOpen() {
 
 // Brings one loaded channel into view; the guide names its playing row instead of an id.
 export function scrollChannelIntoView(virtualId) {
-  const byId = document.querySelector(`[data-web-channel-id="${virtualId}"]`);
-  const active = byId ?? document.querySelector('.tp__epg__channel-active');
-  active?.scrollIntoView({ block: 'nearest' });
+  const listed = document.querySelectorAll(`[data-web-channel-id="${virtualId}"], .tp__epg__channel-active`);
+  listed.forEach((row) => row.scrollIntoView({ block: 'nearest' }));
 }
 
 // The name of a language in another language, or '' when the browser does not know the code.
