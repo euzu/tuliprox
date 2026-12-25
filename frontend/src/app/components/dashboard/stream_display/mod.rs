@@ -29,7 +29,7 @@ use shared::{
         StreamInfoConfigDto, StreamInfoFieldsSet, UserCommand, VirtualId,
     },
 };
-use std::{collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
+use std::{cell::Cell, collections::HashMap, rc::Rc, str::FromStr, sync::Arc};
 use yew::{platform::spawn_local, prelude::*};
 
 /// What the viewers of one shared stream have in common.
@@ -278,17 +278,19 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
         use_effect_with(
             failover_members_effect_deps(selected_dto.as_ref(), *switch_popup_is_open),
             move |(stream_id_opt, is_open)| {
+                // Set when another stream is chosen or the menu closes: the answer would list the wrong members.
+                let outdated = Rc::new(Cell::new(false));
                 if *is_open {
                     if can_switch {
                         if let Some(stream_id) = *stream_id_opt {
                             if selected_dto.as_ref().is_some_and(|dto| is_eligible_for_failover_switch(dto)) {
                                 let failover_members = failover_members.clone();
                                 let failover_members_loaded = failover_members_loaded.clone();
-                                let selected_dto = selected_dto.clone();
+                                let outdated = Rc::clone(&outdated);
                                 let streams_service = streams_service.clone();
                                 spawn_local(async move {
                                     let members = streams_service.get_failover_members(stream_id).await.ok().flatten();
-                                    if selected_dto.as_ref().map(|d| d.uid) == Some(stream_id) {
+                                    if !outdated.get() {
                                         failover_members.set(members);
                                         failover_members_loaded.set(true);
                                     }
@@ -306,7 +308,7 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                         failover_members_loaded.set(true);
                     }
                 }
-                || ()
+                move || outdated.set(true)
             },
         );
     }

@@ -119,6 +119,14 @@ mod tests {
         }
     }
 
+    fn web_user(username: &str, groups: &[&str]) -> crate::model::WebUiUser {
+        crate::model::WebUiUser {
+            username: username.to_string(),
+            password_hash: String::new(),
+            groups: groups.iter().map(ToString::to_string).collect(),
+        }
+    }
+
     fn state(storage: &std::path::Path) -> Arc<AppState> {
         let web_ui = WebUiConfigDto {
             enabled: true,
@@ -131,9 +139,13 @@ mod tests {
             }),
             ..Default::default()
         };
+        let mut web_ui = crate::model::WebUiConfig::from(&web_ui);
+        if let Some(auth) = &mut web_ui.auth {
+            auth.t_users = Some(vec![web_user("admin", &["admin"]), web_user("bob", &[])]);
+        }
         let app_state = create_test_app_state(Config {
             storage_dir: storage.to_string_lossy().to_string(),
-            web_ui: Some((&web_ui).into()),
+            web_ui: Some(web_ui),
             user_access_control: true,
             ..Default::default()
         });
@@ -211,8 +223,9 @@ mod tests {
         let app_state = state(dir.path());
         let config = app_state.app_config.config.load();
         let auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).expect("auth");
-        let admin = create_jwt_admin(auth, "admin", 0).expect("token");
-        let web_user = create_jwt_web_user(auth, "bob", PERM_ALL, 0, UserId::web("bob")).expect("token");
+        let version = crate::model::WebAuthConfig::pwd_version_from_hash("");
+        let admin = create_jwt_admin(auth, "admin", version).expect("token");
+        let web_user = create_jwt_web_user(auth, "bob", PERM_ALL, version, UserId::web("bob")).expect("token");
         let api_user = create_jwt_api_user(auth, "zoe", UserId::api("zoe")).expect("token");
         let peer = MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)));
         let app = || web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
@@ -284,6 +297,15 @@ mod tests {
             let body = r#"{"username":"Alice"}"#;
             assert_eq!(call(app.clone(), "GET", "/web-player/users", &token, "").await.0, expected);
             assert_eq!(call(app, "POST", "/web-player/users", &token, body).await.0, expected);
+        }
+
+        let auth = config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).expect("auth");
+        auth.t_users = Some(Vec::new());
+        app_state.app_config.config.store(Arc::new(config));
+        let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
+        for (method, body) in [("GET", ""), ("POST", r#"{"username":"Alice"}"#)] {
+            let status = call(app.clone(), method, "/web-player/users", &token, body).await.0;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} of a deleted administrator");
         }
     }
 }

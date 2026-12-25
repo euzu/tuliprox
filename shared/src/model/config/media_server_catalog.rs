@@ -183,6 +183,8 @@ impl MediaServerCollectionGroupDto {
 /// The captures a replacement text names, read the way `Captures::expand` does.
 fn capture_references(template: &str) -> impl Iterator<Item = &str> {
     let mut rest = template;
+    // Looked up once: a template may hold many braces that are never closed.
+    let last_close = template.rfind('}');
     std::iter::from_fn(move || loop {
         rest = &rest[rest.find('$')? + 1..];
         if let Some(text) = rest.strip_prefix('$') {
@@ -191,7 +193,9 @@ fn capture_references(template: &str) -> impl Iterator<Item = &str> {
         }
         let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
             // Without the closing brace the dollar sign is plain text.
-            let Some(reference) = braced.split_once('}') else { continue };
+            let start = template.len() - braced.len();
+            let closed = last_close.is_some_and(|close| close >= start);
+            let Some(reference) = closed.then(|| braced.split_once('}')).flatten() else { continue };
             reference
         } else {
             rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()))

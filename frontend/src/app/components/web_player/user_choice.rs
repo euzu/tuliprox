@@ -78,6 +78,12 @@ pub fn WebPlayerUserChoice() -> Html {
             opening.set(true);
             spawn_local(async move {
                 if let Ok(Some(user)) = WebPlayerService::new().open_as(&username).await {
+                    // An edit may have started while the server answered.
+                    if has_unsaved_changes() {
+                        services.toastr.error(translate.t("MESSAGES.WEB_PLAYER_UNSAVED_CHANGES"));
+                        opening.set(false);
+                        return;
+                    }
                     set_local_storage_item(LAST_USER_KEY, &username);
                     play_as_user(&user.token);
                 } else {
