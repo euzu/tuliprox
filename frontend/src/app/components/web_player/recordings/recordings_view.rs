@@ -297,6 +297,8 @@ fn use_recordings_feed(services: &Rc<crate::hooks::Services>, refresh_tick: u64,
                     reconnect_guard.borrow_mut().reset();
                     request_snapshot();
                 }
+                // Without a list there is nothing to show until the connection is back.
+                EventMessage::WebSocketStatus(false) if latest.borrow().0 == 0 => failed.set(true),
                 _ => {}
             });
             move || event.unsubscribe(sub_id)
