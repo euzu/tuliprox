@@ -224,6 +224,10 @@ pub(crate) fn validate_api_user_account(
     if let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) {
         validate_opener(web_auth, claims)?;
     }
+    // An administrator who opened the player as the user plays, the settings and lists belong to the user.
+    if access == ApiUserAccess::WebUi && claims.opened_by.is_some() {
+        return Err(AuthError::Forbidden);
+    }
     if !can_api_user_access(config.web_ui.as_ref(), &user, access) {
         return Err(AuthError::Forbidden);
     }

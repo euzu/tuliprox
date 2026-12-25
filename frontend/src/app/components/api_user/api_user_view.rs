@@ -144,7 +144,10 @@ pub fn ApiUserView() -> Html {
             tabs.push(tab(TAB_RECORDINGS, translate.t("LABEL.WEB_PLAYER_RECORDINGS"), "Record", recordings));
         }
     }
-    tabs.push(tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> }));
+    // The lists belong to the user, an administrator only plays.
+    if !playing_as_user {
+        tabs.push(tab(TAB_PLAYLIST, translate.t("LABEL.PLAYLIST"), "Playlist", html! { <ApiUserPlaylist /> }));
+    }
     if *music_available {
         tabs.push(tab(TAB_MUSIC, translate.t("LABEL.MUSIC"), "Music", html! { <MusicTab /> }));
     }
