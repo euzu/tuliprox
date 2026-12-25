@@ -9,7 +9,7 @@ use crate::{
     i18n::{I18nProvider, I18nProviderProps, LanguageInfo, LanguageManifest, LanguageState},
     model::WebConfig,
     provider::{IconContextProvider, ServiceContextProvider, UserSettingsProvider},
-    services::request_get,
+    services::{is_playing_as_user, request_get},
     utils::{get_local_storage_item, set_local_storage_item},
 };
 pub(crate) use components::{map_sources_to_playlist_rows, InputRow, TableColumnsPanel, TablePanelSpec};
@@ -82,7 +82,12 @@ fn app_providers(
                 <ContextProvider<LanguageState> context={language}>
                     <I18nProvider supported_languages={translations.supported_languages}
                         active_language={translations.active_language} translations={translations.translations}>
-                        <UserSettingsProvider>{children}</UserSettingsProvider>
+                        // The settings belong to the user an administrator plays as.
+                        if is_playing_as_user() {
+                            {children}
+                        } else {
+                            <UserSettingsProvider>{children}</UserSettingsProvider>
+                        }
                     </I18nProvider>
                 </ContextProvider<LanguageState>>
             </IconContextProvider>

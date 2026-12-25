@@ -30,7 +30,7 @@ const SHORTEST_SEGMENT: Duration = Duration::from_secs(2);
 const LONGEST_SEGMENT: Duration = Duration::from_secs(10);
 /// Films have their keyframes 10 seconds apart as a rule and some even further.
 const LONGEST_GROUP: Duration = Duration::from_secs(30);
-/// Holds such a group of a film with 20 Mbit/s.
+/// Holds ten seconds of a film with 25 Mbit/s.
 const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// Segments a playlist names.
 const LISTED_SEGMENTS: usize = 6;

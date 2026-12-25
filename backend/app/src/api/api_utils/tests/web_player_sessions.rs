@@ -197,7 +197,7 @@ async fn an_administrator_plays_an_entry_without_a_user_of_the_target() {
     let player = PlayerEnv::new(env.build().await, 1, false);
     // These routes ask for no sign-in, which is only so without web authentication.
     let mut config: Config = (**player.env.app_state.app_config.config.load()).clone();
-    config.web_ui.as_mut().expect("web ui").auth = None;
+    config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).expect("auth").enabled = false;
     player.env.app_state.app_config.config.store(Arc::new(config));
     let target_id = player.env.target.id;
     let body = |target_id: u16, title: &str| format!(r#"{{"target_id":{target_id},{title},"client":{CLIENT}}}"#);

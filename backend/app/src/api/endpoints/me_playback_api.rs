@@ -17,6 +17,7 @@ use crate::{
             stream_failover_api::build_user_failover_members_dto,
             xtream_api::{m3u_timeshift_resolves_to_hls, xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
+        main_api::is_web_auth_enabled,
         model::{
             AppState, Pace, PlayerArchive, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion,
             UserApiRequest, PLAYER_HEARTBEAT_SECS,
@@ -560,7 +561,7 @@ fn admin_name(admin: Option<&Extension<VerifiedClaims>>) -> String {
 async fn may_read_playlists(app_state: &Arc<AppState>, claims: Option<&Claims>) -> bool {
     match claims {
         Some(claims) => still_permits(app_state, claims, Permission::PlaylistRead).await,
-        None => app_state.app_config.config.load().web_ui.as_ref().is_none_or(|web_ui| web_ui.auth.is_none()),
+        None => !is_web_auth_enabled(&app_state.app_config.config.load(), true),
     }
 }
 
