@@ -104,7 +104,36 @@ pub async fn put_me_progress(
     Path((kind, item_id)): Path<(WatchProgressKind, u32)>,
     Json(body): Json<WatchProgressUpdateDto>,
 ) -> Response {
-    let progress_path = match resolve_progress_path(&app_state, &api_user) {
+    if body.age_secs.is_some() {
+        return (StatusCode::BAD_REQUEST, "late_report_needs_post").into_response();
+    }
+    store_progress(&app_state, &api_user, kind, item_id, body).await
+}
+
+/// Stores a position that was reached some time ago, unless a newer one is known.
+///
+/// It has a method of its own because servers that do not know late reports ignore the age and would replace the
+/// newer position. They answer `405` instead.
+pub async fn post_me_progress_late(
+    State(app_state): State<Arc<AppState>>,
+    api_user: ApiUserContext,
+    Path((kind, item_id)): Path<(WatchProgressKind, u32)>,
+    Json(body): Json<WatchProgressUpdateDto>,
+) -> Response {
+    if body.age_secs.is_none() {
+        return (StatusCode::BAD_REQUEST, "missing_age_secs").into_response();
+    }
+    store_progress(&app_state, &api_user, kind, item_id, body).await
+}
+
+async fn store_progress(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    kind: WatchProgressKind,
+    item_id: u32,
+    body: WatchProgressUpdateDto,
+) -> Response {
+    let progress_path = match resolve_progress_path(app_state, api_user) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -125,12 +154,16 @@ pub async fn put_me_progress(
     )
     .await
     {
-        Ok(ProgressWrite::Stored(record)) => {
-            let event = PlayerEvent::ProgressChanged(record);
-            app_state.event_manager.send_player_event(&api_user.user.username, event);
+        Ok(ProgressWrite::Stored { record, dropped }) => {
+            let removed = dropped
+                .into_iter()
+                .map(|(kind, item_id)| PlayerEvent::ProgressRemoved { kind: Some(kind), item_id: Some(item_id) });
+            for event in removed.chain([PlayerEvent::ProgressChanged(record)]) {
+                app_state.event_manager.send_player_event(&api_user.user.username, event);
+            }
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(ProgressWrite::Expired) => StatusCode::NO_CONTENT.into_response(),
+        Ok(ProgressWrite::Expired) => StatusCode::GONE.into_response(),
         Ok(ProgressWrite::Newer(record)) => (StatusCode::CONFLICT, Json(record)).into_response(),
         Err(tuliprox_repository::watch_progress_repository::WatchProgressError::UserNotFound) => {
             StatusCode::UNAUTHORIZED.into_response()
@@ -198,7 +231,10 @@ pub fn me_progress_api_router() -> Router<Arc<AppState>> {
         .route("/progress", axum::routing::get(get_me_progress_list).delete(delete_me_progress_all))
         .route(
             "/progress/{kind}/{item_id}",
-            axum::routing::get(get_me_progress_one).put(put_me_progress).delete(delete_me_progress_one),
+            axum::routing::get(get_me_progress_one)
+                .put(put_me_progress)
+                .post(post_me_progress_late)
+                .delete(delete_me_progress_one),
         )
         .layer(DefaultBodyLimit::max(4096))
 }
@@ -414,6 +450,7 @@ mod tests {
     async fn changes_are_announced_and_an_unchanged_list_is_not_sent_again() {
         const LIST: (&str, &str) = ("GET", "/api/v1/me/progress");
         const MOVIE: &str = "/api/v1/me/progress/movie/42";
+        const LATE: &str = r#"{"position_secs":10,"age_secs":3600}"#;
         let env = setup_test_env();
         let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
         let token = env.alice_token.as_str();
@@ -429,10 +466,17 @@ mod tests {
         assert_eq!((&frame["type"], &frame["item_id"]), (&"progress_changed".into(), &42.into()));
 
         // Reported late: the stored record comes back and nobody is told.
-        let late = send(&app, ("PUT", MOVIE), token, None, r#"{"position_secs":10,"age_secs":3600}"#).await;
+        let late = send(&app, ("POST", MOVIE), token, None, LATE).await;
         assert_eq!(late.status(), StatusCode::CONFLICT);
         let body = to_bytes(late.into_body(), usize::MAX).await.unwrap();
         assert_eq!(serde_json::from_slice::<WatchProgressDto>(&body).unwrap(), *record);
+        // Only the late report may carry an age, and it has to.
+        assert_eq!(send(&app, ("PUT", MOVIE), token, None, LATE).await.status(), StatusCode::BAD_REQUEST);
+        let without_age = send(&app, ("POST", MOVIE), token, None, r#"{"position_secs":10}"#).await;
+        assert_eq!(without_age.status(), StatusCode::BAD_REQUEST);
+        let forgotten = r#"{"position_secs":10,"age_secs":99999999}"#;
+        let too_old = send(&app, ("POST", "/api/v1/me/progress/movie/43"), token, None, forgotten).await;
+        assert_eq!(too_old.status(), StatusCode::GONE);
         assert!(events.try_recv().is_err());
 
         let list = send(&app, LIST, token, None, "").await;

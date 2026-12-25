@@ -224,10 +224,10 @@ async fn load_row(
         return;
     }
     let Ok((row, complete)) = fetched else {
-        page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Failed)));
+        page.dispatch(RowUpdate::Set(kind, ShelfRow::empty(kind, RowStatus::Failed)));
         return;
     };
-    page.dispatch(RowUpdate(kind, row));
+    page.dispatch(RowUpdate::Set(kind, row));
     if complete || gate.is_forbidden() {
         return;
     }
@@ -237,7 +237,7 @@ async fn load_row(
     }
     if let Ok((refreshed, _)) = fetch_row(service, live, gate, kind).await {
         if is_current() {
-            page.dispatch(RowUpdate(kind, refreshed));
+            page.dispatch(RowUpdate::Set(kind, refreshed));
         }
     }
 }
@@ -346,7 +346,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             } else {
                 ShelfRow::empty(HomeRowKind::Recordings, RowStatus::Loading)
             };
-            page.dispatch(RowUpdate(HomeRowKind::Recordings, row));
+            page.dispatch(RowUpdate::Set(HomeRowKind::Recordings, row));
             || ()
         });
     }
@@ -383,7 +383,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             let (service, live, gate, page, continue_guard) =
                 (Rc::clone(&service), Rc::clone(&live), gate.clone(), page.clone(), continue_guard.clone());
             let generation = (kind == HomeRowKind::ContinueWatching).then(|| continue_guard.borrow_mut().begin());
-            page.dispatch(RowUpdate(kind, ShelfRow::empty(kind, RowStatus::Loading)));
+            page.dispatch(RowUpdate::Set(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
                 load_row(&service, &live, &gate, &page, &continue_guard, kind, generation).await;
             });
@@ -409,12 +409,12 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             if let Some(guide) = guide.filter(|_| !document_hidden()) {
                 let now = chrono::Utc::now().timestamp();
                 if now < guide.until {
-                    page.dispatch(RowUpdate(HomeRowKind::OnNow, ShelfRow::on_now(guide, now)));
+                    page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, ShelfRow::on_now(guide, now)));
                 } else {
                     spawn_local(async move {
                         // Without an answer the old programmes stay until the next minute asks again.
                         let row = fetch_on_now(&live).await.unwrap_or_else(|_| ShelfRow::on_now(guide, now));
-                        page.dispatch(RowUpdate(HomeRowKind::OnNow, row));
+                        page.dispatch(RowUpdate::Set(HomeRowKind::OnNow, row));
                     });
                 }
             }
@@ -431,7 +431,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
             continue_guard.clone(),
         );
         use_effect_with((), move |()| {
-            let away_since = Cell::new(None::<f64>);
+            let away_since = Cell::new(document_hidden().then(js_sys::Date::now));
             let document = web_sys::window().and_then(|window| window.document());
             let listener = document.map(|document| {
                 EventListener::new(&document, "visibilitychange", move |_| {
@@ -448,11 +448,12 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                     let (page, continue_guard) = (dispatcher.clone(), continue_guard.clone());
                     let generation = continue_guard.borrow_mut().begin();
                     spawn_local(async move {
-                        // Without an answer the row stays as it is.
-                        if let Ok((row, _)) = fetch_row(&service, &live, &gate, HomeRowKind::ContinueWatching).await {
-                            if continue_guard.borrow().is_current(generation) {
-                                page.dispatch(RowUpdate(HomeRowKind::ContinueWatching, row));
-                            }
+                        let fetched = fetch_row(&service, &live, &gate, HomeRowKind::ContinueWatching).await;
+                        if continue_guard.borrow().is_current(generation) {
+                            page.dispatch(match fetched {
+                                Ok((row, _)) => RowUpdate::Set(HomeRowKind::ContinueWatching, row),
+                                Err(_) => RowUpdate::NoAnswer(HomeRowKind::ContinueWatching),
+                            });
                         }
                     });
                 })

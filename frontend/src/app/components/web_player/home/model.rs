@@ -145,12 +145,23 @@ pub fn is_forbidden_error(error: &Error) -> bool { matches!(error, Error::Forbid
 
 /// What activating a home card does.
 /// The new state of one row. The rows load at the same time, so each change applies to the newest page state.
-pub struct RowUpdate(pub HomeRowKind, pub ShelfRow);
+pub enum RowUpdate {
+    Set(HomeRowKind, ShelfRow),
+    /// Nothing came back. A row that shows something keeps it, one that still waits offers to try again.
+    NoAnswer(HomeRowKind),
+}
 
 impl Reducible for HomePageState {
     type Action = RowUpdate;
 
-    fn reduce(self: Rc<Self>, RowUpdate(kind, row): RowUpdate) -> Rc<Self> {
+    fn reduce(self: Rc<Self>, update: RowUpdate) -> Rc<Self> {
+        let (kind, row) = match update {
+            RowUpdate::Set(kind, row) => (kind, row),
+            RowUpdate::NoAnswer(kind) if self.row(kind).status == RowStatus::Loading => {
+                (kind, ShelfRow::empty(kind, RowStatus::Failed))
+            }
+            RowUpdate::NoAnswer(_) => return self,
+        };
         let mut next = (*self).clone();
         *next.row_mut(kind) = row;
         Rc::new(next)
@@ -501,10 +512,23 @@ mod tests {
     use yew::Reducible;
 
     #[test]
+    fn a_missing_answer_only_ends_a_row_that_still_waits() {
+        const KIND: HomeRowKind = HomeRowKind::ContinueWatching;
+        for (before, after) in [
+            (RowStatus::Loading, RowStatus::Failed),
+            (RowStatus::Hidden, RowStatus::Hidden),
+            (RowStatus::Failed, RowStatus::Failed),
+        ] {
+            let page = Rc::new(HomePageState::default()).reduce(RowUpdate::Set(KIND, ShelfRow::empty(KIND, before)));
+            assert_eq!(page.reduce(RowUpdate::NoAnswer(KIND)).row(KIND).status, after);
+        }
+    }
+
+    #[test]
     fn rows_that_load_at_the_same_time_keep_each_other() {
         let page = HomeRowKind::ORDER.into_iter().fold(Rc::new(HomePageState::default()), |page, kind| {
             assert!(!page.shows_empty_state());
-            page.reduce(RowUpdate(kind, ShelfRow::loaded(kind.title_key(), Rc::default())))
+            page.reduce(RowUpdate::Set(kind, ShelfRow::loaded(kind.title_key(), Rc::default())))
         });
         assert!(page.shows_empty_state());
     }

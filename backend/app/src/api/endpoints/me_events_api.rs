@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use shared::model::{
-    EventKind, EventKindMask, EventMessage, PlayerClientMessage, PlayerEvent, PlayerRecordingLevel,
+    Claims, EventKind, EventKindMask, EventMessage, PlayerClientMessage, PlayerEvent, PlayerRecordingLevel,
     RecordingVisibility, UserId,
 };
 use std::{
@@ -196,6 +196,11 @@ async fn handle_socket(
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
+                // Ends a socket of a revoked token also when nothing happens on the account.
+                if let Err(reason) = live_user(&app_state, &ctx.claims).await {
+                    close_socket(&mut socket, reason).await;
+                    break;
+                }
                 if !send_ws_message(&mut socket, Message::Ping(vec![].into())).await {
                     break;
                 }
@@ -231,18 +236,12 @@ async fn handle_socket(
                     continue;
                 }
 
-                let live_user = app_state.app_config.get_user_credentials(&ctx.claims.username);
-                if let Some(reason) = live_user_close_reason(&app_state, live_user.as_deref()) {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: POLICY_VIOLATION_CODE,
-                            reason: reason.into(),
-                        })))
-                        .await;
-                    break;
-                }
-                let Some(live_user) = live_user else {
-                    break;
+                let live_user = match live_user(&app_state, &ctx.claims).await {
+                    Ok(live_user) => live_user,
+                    Err(reason) => {
+                        close_socket(&mut socket, reason).await;
+                        break;
+                    }
                 };
 
                 if let Some(player_event) = filter_event_for_user(&app_state, &live_user, event).await {
@@ -261,16 +260,16 @@ async fn handle_socket(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => PlayerEvent::ResyncRequired,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
-                let live_user = app_state.app_config.get_user_credentials(&ctx.claims.username);
-                if let Some(reason) = live_user_close_reason(&app_state, live_user.as_deref()) {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame { code: POLICY_VIOLATION_CODE, reason: reason.into() })))
-                        .await;
-                    break;
-                }
+                let live_user = match live_user(&app_state, &ctx.claims).await {
+                    Ok(live_user) => live_user,
+                    Err(reason) => {
+                        close_socket(&mut socket, reason).await;
+                        break;
+                    }
+                };
                 let reports_progress =
                     matches!(event, PlayerEvent::ProgressChanged(_) | PlayerEvent::ProgressRemoved { .. });
-                if reports_progress && !live_user.is_some_and(|user| user.player_features.watch_progress) {
+                if reports_progress && !live_user.player_features.watch_progress {
                     continue;
                 }
                 let Ok(json) = serde_json::to_string(&event) else {
@@ -281,6 +280,19 @@ async fn handle_socket(
                 }
             }
         }
+    }
+}
+
+/// The user as configured right now, or why the socket has to close. The token was only checked when the socket
+/// opened, so everything that can be withdrawn since is checked again.
+async fn live_user(app_state: &AppState, claims: &Claims) -> Result<Arc<ProxyUserCredentials>, &'static str> {
+    if app_state.auth.token_revocations.is_revoked(claims).await {
+        return Err("Unauthorized");
+    }
+    let live_user = app_state.app_config.get_user_credentials(&claims.username);
+    match live_user_close_reason(app_state, live_user.as_deref()) {
+        Some(reason) => Err(reason),
+        None => live_user.ok_or("User deleted"),
     }
 }
 
@@ -300,6 +312,10 @@ fn live_user_close_reason(app_state: &AppState, live_user: Option<&ProxyUserCred
     None
 }
 
+async fn close_socket(socket: &mut WebSocket, reason: &'static str) {
+    let _ = socket.send(Message::Close(Some(CloseFrame { code: POLICY_VIOLATION_CODE, reason: reason.into() }))).await;
+}
+
 async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
     let res = tokio::time::timeout(SEND_TIMEOUT, socket.send(msg)).await;
     !matches!(res, Err(_) | Ok(Err(_)))
@@ -308,7 +324,7 @@ async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
 async fn send_error_and_close(socket: &mut WebSocket, code: &str, reason: &'static str) {
     let err_msg = serde_json::to_string(&PlayerEvent::Error { code: code.to_string() }).unwrap_or_default();
     let _ = socket.send(Message::Text(err_msg.into())).await;
-    let _ = socket.send(Message::Close(Some(CloseFrame { code: POLICY_VIOLATION_CODE, reason: reason.into() }))).await;
+    close_socket(socket, reason).await;
 }
 
 /// Cheap pre-filter to drop broadcast events that cannot belong to the connected user
@@ -1584,6 +1600,30 @@ mod tests {
             other => panic!("expected close frame with 'Player API disabled', got {other:?}"),
         }
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_closes_an_open_socket() {
+        let env = setup_env();
+        let token = env.create_user("alice_revoked_token", true, true, PlayerRecordingLevel::None);
+        let (addr, handle) = start_test_server(Arc::clone(&env.app_state)).await;
+        let mut req = format!("ws://{addr}/api/v1/me/events").into_client_request().unwrap();
+        req.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = connect_async(req).await.unwrap();
+        let _ = socket.next().await.unwrap().unwrap(); // Connected greeting
+
+        let subject = UserId::api("alice_revoked_token");
+        env.app_state.auth.token_revocations.revoke_subject(&subject, i64::MAX).await.unwrap();
+        let event = PlayerEvent::ProgressRemoved { kind: None, item_id: None };
+        env.app_state.event_manager.send_player_event("alice_revoked_token", event);
+
+        match tokio::time::timeout(Duration::from_millis(500), socket.next()).await.unwrap() {
+            Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
+                assert_eq!((u16::from(frame.code), frame.reason.as_str()), (POLICY_VIOLATION_CODE, "Unauthorized"));
+            }
+            other => panic!("expected a close frame, got {other:?}"),
+        }
         handle.abort();
     }
 

@@ -239,6 +239,7 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `DELETE` | `/api/v1/me/progress`                            | Watch progress     |
 | `GET`    | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
 | `PUT`    | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
+| `POST`   | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
 | `DELETE` | `/api/v1/me/progress/{kind}/{item_id}`           | Watch progress     |
 | `GET`    | `/api/v1/me/sync/{id}`                           | Sync               |
 | `PUT`    | `/api/v1/me/sync/{id}`                           | Sync               |
@@ -2033,6 +2034,7 @@ GET    /api/v1/me/progress
 DELETE /api/v1/me/progress
 GET    /api/v1/me/progress/{kind}/{item_id}
 PUT    /api/v1/me/progress/{kind}/{item_id}
+POST   /api/v1/me/progress/{kind}/{item_id}
 DELETE /api/v1/me/progress/{kind}/{item_id}
 ```
 
@@ -2056,7 +2058,7 @@ curl -s -X PUT "$BASE_URL/api/v1/me/progress/episode/4711" \
 | `duration_secs` | int  | no       | Total length; enables the automatic `watched` calculation |
 | `watched`       | bool | no       | Explicit override; wins over the automatic calculation    |
 | `series_id`     | int  | no       | Series id, so a client can group episodes                 |
-| `age_secs`      | int  | no       | How long ago the position was reached, for late reports   |
+| `age_secs`      | int  | no       | Only with `POST`: how long ago the position was reached   |
 
 Success is `204 No Content`. The request body limit is 4 KiB (`413` above it). A missing JSON content type answers `415`,
 malformed JSON `400`, and a well-formed body with the wrong field types `422`. If the user was deleted while the request
@@ -2064,10 +2066,18 @@ was being processed, the answer is `401`. Omitted `duration_secs` and `series_id
 update only the position.
 
 **Late reports.** The last report wins. A client that could not reach the server keeps the last position of each title
-and sends it later with `age_secs`, the seconds that passed since. The server works out the time from it, so the clock of
-the device does not matter. When a newer position is stored, for example from the living room TV, the report is dropped
-and the answer is `409 Conflict` with the stored record; use that one. A deleted record leaves no trace, so a late report
-creates it again.
+and sends it later with `POST` to the same address and `age_secs`, the seconds that passed since. The server works out
+the time from it, so the clock of the device does not matter.
+
+| Answer                   | Meaning                                                                                       |
+|:-------------------------|:----------------------------------------------------------------------------------------------|
+| `204 No Content`         | Stored                                                                                        |
+| `409 Conflict`           | A newer position is stored, for example by the living room TV. The body is that record        |
+| `410 Gone`               | Too old to be kept, drop it                                                                   |
+| `405 Method Not Allowed` | The server does not know late reports, drop it. Never send it with `PUT` instead              |
+
+A `PUT` with `age_secs` answers `400 late_report_needs_post`, a `POST` without it `400 missing_age_secs`. A deleted
+record leaves no trace, so a late report creates it again.
 
 `watched` is derived when the client does not send it:
 
@@ -2130,8 +2140,8 @@ recording rules.
 4. Send `PUT` every ~30 seconds and once when playback pauses, stops or ends, also when the app goes to the
    background. Include `duration_secs` so the server can set `watched` automatically, and `series_id` for episodes. Do
    not report before the title went on at its saved position, or the start overwrites it.
-5. Keep the last position on the device when a `PUT` fails for lack of a network, and send it with `age_secs` once the
-   server answers again. On `409` take the record of the answer.
+5. Keep the last position on the device when a `PUT` fails for lack of a network, and send it as a late report with
+   `POST` and `age_secs` once the server answers again. On `409` take the record of the answer.
 6. On `progress_changed` update the bars in the lists, but do not move a title that is playing on this device. The device
    that sent the report gets the event too. Drop an event whose `updated_at` is older than the record you have.
 7. Wipe an item with `DELETE .../{kind}/{item_id}` when the user chooses "start over"; use the collection `DELETE` for
@@ -2168,7 +2178,8 @@ There is no token in the query string; tokens in URLs end up in access logs. On 
 | ---                                              | `Invalid auth message` | First frame was not an `auth` message |
 
 A socket is closed with `1008` and the reason `Feature disabled` or `Permission denied` when the user loses the
-feature or the account while connected, and with `User deleted` when the user disappears.
+feature or the account while connected, and with `User deleted` when the user disappears, and with `Unauthorized` when its
+token is revoked. This is checked before every event and with every Ping of the server.
 
 #### Frames
 
@@ -2195,7 +2206,7 @@ Every frame is JSON text with a `type` tag. The first frame is always:
   are sent. Requires `source_switch`.
 - `progress_changed`: a watch position of the user was stored, by any device. The frame holds the record as in
   `GET /api/v1/me/progress/{kind}/{item_id}`. Requires `watch_progress`.
-- `progress_removed`: a watch position was removed. Without `kind` and `item_id` all of them were. Requires
+- `progress_removed`: a watch position was removed, by a device or because the limits dropped it. Without `kind` and `item_id` all of them were. Requires
   `watch_progress`.
 - `recording_finished`: a recording of the caller or a visible shared recording reached `completed` or `failed`.
   Requires recording level `read` or higher; the visibility rule is the same as for the recording snapshot.

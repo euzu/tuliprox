@@ -74,12 +74,14 @@ fn yaml_key(line: &str) -> Option<Range<usize>> {
     (end > start && closes).then_some(start..end)
 }
 
-/// The end of a quoted text. Double quotes know the backslash, single quotes are doubled in YAML.
-fn quoted_end(bytes: &[u8], start: usize) -> usize {
+/// The end of a quoted text. Double quotes know the backslash, single quotes are doubled in YAML. In a filter the
+/// backslash only counts before a quote.
+fn quoted_end(bytes: &[u8], start: usize, mode: Mode) -> usize {
     let quote = bytes[start];
     let mut at = start + 1;
     while at < bytes.len() {
-        if bytes[at] == b'\\' && quote == b'"' {
+        let escapes = mode == Mode::Lines || bytes.get(at + 1) == Some(&quote);
+        if bytes[at] == b'\\' && quote == b'"' && escapes {
             at += 2;
         } else if bytes[at] == quote {
             return at + 1;
@@ -185,13 +187,13 @@ fn scan(line: &str, mode: Mode) -> Vec<(TokenKind, Range<usize>)> {
                 (TokenKind::Comment, bytes.len())
             }
             b'"' => {
-                let end = quoted_end(bytes, at).min(bytes.len());
+                let end = quoted_end(bytes, at, mode).min(bytes.len());
                 out.push_text(bytes, at..end);
                 at = end;
                 continue;
             }
             b'\'' if opens => {
-                let end = quoted_end(bytes, at);
+                let end = quoted_end(bytes, at, mode);
                 out.push_text(bytes, at..end);
                 at = end;
                 continue;
@@ -413,6 +415,19 @@ mod tests {
                 (TokenKind::Text, r#""a\"b "#),
                 (TokenKind::Template, "!X!"),
                 (TokenKind::Text, r#" c""#),
+            ]
+        );
+        // The filter knows no escaped backslash: the second one belongs to the quote after it.
+        assert_eq!(
+            marked_filter(r#"Name = "\\"" OR Group = "x""#),
+            vec![
+                (TokenKind::Field, "Name"),
+                (TokenKind::Operator, "="),
+                (TokenKind::Text, r#""\\"""#),
+                (TokenKind::Reserved, "OR"),
+                (TokenKind::Field, "Group"),
+                (TokenKind::Operator, "="),
+                (TokenKind::Text, r#""x""#),
             ]
         );
         assert_eq!(

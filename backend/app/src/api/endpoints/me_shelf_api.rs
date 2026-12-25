@@ -465,17 +465,22 @@ impl<'a> ShelfItemResolver<'a> {
             })
     }
 
-    /// The card of an episode: the episode itself, or the next one after a watched one.
+    /// The series of an episode and its card: the episode itself, or the next one after a watched one.
     async fn continue_episode(
         &mut self,
         entry: &WatchProgressDto,
         history: &EpisodeHistory,
-    ) -> Option<ContinueWatchingItemDto> {
-        let episode = self.resolve_episode(entry.item_id, entry.series_id, &history.watched).await?;
+    ) -> (Option<u32>, Option<ContinueWatchingItemDto>) {
+        let Some(episode) = self.resolve_episode(entry.item_id, entry.series_id, &history.watched).await else {
+            return (None, None);
+        };
+        let series = episode.display.series_virtual_id;
         if !entry.watched {
-            return Some(continue_item(entry, episode.display));
+            return (series, Some(continue_item(entry, episode.display)));
         }
-        let next = episode.next?;
+        let Some(next) = episode.next else {
+            return (series, None);
+        };
         let mut display = episode.display;
         if !next.title.is_empty() {
             display.name = next.title;
@@ -493,7 +498,7 @@ impl<'a> ShelfItemResolver<'a> {
             item.duration_secs = next.duration_secs;
             item.next = true;
         }
-        Some(item)
+        (series, Some(item))
     }
 
     /// Completed recordings the caller can play, by their play id. Read once per request.
@@ -861,21 +866,26 @@ pub async fn get_me_shelf_continue(
     let mut series_done = HashSet::new();
     for entry in &progress_entries {
         // Only the episode of a series that was played last decides how it goes on.
-        if entry.series_id.is_some_and(|series_id| series_done.contains(&series_id)) {
+        let entry_series = entry.series_id.filter(|_| entry.kind == WatchProgressKind::Episode);
+        if entry_series.is_some_and(|series_id| series_done.contains(&series_id)) {
             continue;
         }
+        let mut found_series = None;
         let item = match entry.kind {
             WatchProgressKind::Movie if !entry.watched => resolver
                 .resolve_favourite(PlayerFavouriteKind::Movie, entry.item_id)
                 .await
                 .map(|display| continue_item(entry, display)),
             WatchProgressKind::Recording if !entry.watched => resolver.continue_recording(entry).await,
-            WatchProgressKind::Episode => resolver.continue_episode(entry, &history).await,
+            WatchProgressKind::Episode => {
+                let (series, item) = resolver.continue_episode(entry, &history).await;
+                found_series = series;
+                item
+            }
             WatchProgressKind::Movie | WatchProgressKind::Recording => None,
         };
-        let found_series = item.as_ref().and_then(|item| item.series_virtual_id);
         let repeated = found_series.is_some_and(|series_id| series_done.contains(&series_id));
-        series_done.extend(entry.series_id.into_iter().chain(found_series));
+        series_done.extend(entry_series.into_iter().chain(found_series));
         let Some(item) = item.filter(|_| !repeated) else {
             continue;
         };
@@ -924,7 +934,7 @@ mod tests {
         get_target_id_mapping_file, get_target_storage_path, m3u_get_file_path_for_db,
         player_favourites_repository::{add_favourite, favourites_path},
         playlist_cache_loader::load_target_into_memory_cache,
-        watch_progress_repository::update_progress,
+        watch_progress_repository::{delete_all_progress, update_progress},
         xtream_get_file_path, xtream_get_storage_path, BPlusTree, VirtualIdRecord,
     };
 
@@ -1672,6 +1682,27 @@ mod tests {
         assert_eq!(after_episode(&env, &app, &alice, (211, 2400, true), 1007).await, []);
         // Nothing follows a special but another special.
         assert_eq!(after_episode(&env, &app, &alice, (290, 2400, true), 1008).await, []);
+
+        // Only episodes decide about a series, and they do so without telling its id.
+        let path = watch_progress_path(env.dir.path(), "alice").unwrap();
+        delete_all_progress(&path, &env.app_state.app_config.file_locks).await.unwrap();
+        assert_eq!(after_episode(&env, &app, &alice, (201, 700, false), 1009).await, [(201, 700, false)]);
+        for (kind, item_id, series_id, now, expected) in
+            [(WatchProgressKind::Movie, 20, Some(200), 1010, 1), (WatchProgressKind::Episode, 211, None, 1011, 0)]
+        {
+            let update = WatchProgressUpdateDto {
+                position_secs: 2400,
+                duration_secs: Some(2400),
+                watched: Some(true),
+                series_id,
+                age_secs: None,
+            };
+            let locks = &env.app_state.app_config.file_locks;
+            update_progress(&path, locks, kind, item_id, update, now, || true).await.unwrap();
+            let (_, _, body) = call(&app, Method::GET, "/api/v1/me/shelf/continue", &alice).await;
+            let items: Vec<ContinueWatchingItemDto> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(items.len(), expected, "{kind:?}");
+        }
 
         let (favourites, _, _) = call(&app, Method::GET, "/api/v1/me/shelf/favourites", &alice).await;
         assert_eq!(favourites, StatusCode::FORBIDDEN);

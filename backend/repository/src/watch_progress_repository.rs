@@ -1,13 +1,20 @@
 use serde::{Deserialize, Serialize};
 use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use tuliprox_core::utils::{atomic_json_store::write_file_atomic, FileLockManager};
 
 pub const MAX_PROGRESS_ENTRIES_PER_USER: usize = 500;
 /// What a report did to the stored records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressWrite {
-    Stored(WatchProgressDto),
+    Stored {
+        record: WatchProgressDto,
+        /// Other records that had to go because of their age or the limit per user.
+        dropped: Vec<(WatchProgressKind, u32)>,
+    },
     /// The report is older than the stored record, which stays.
     Newer(WatchProgressDto),
     /// The report is older than the retention, nothing is kept.
@@ -330,9 +337,12 @@ where
                 updated_at: reached_at,
             });
         }
+        let mut dropped: Vec<_> = entries.iter().map(|e| (e.kind, e.item_id)).collect();
         apply_retention_and_limits(entries, server_now_secs);
+        let kept: HashSet<_> = entries.iter().map(|e| (e.kind, e.item_id)).collect();
+        dropped.retain(|key| !kept.contains(key));
         let stored = entries.iter().find(|e| same(e)).map(WatchProgressDto::from);
-        (true, stored.map_or(ProgressWrite::Expired, ProgressWrite::Stored))
+        (true, stored.map_or(ProgressWrite::Expired, |record| ProgressWrite::Stored { record, dropped }))
     })
     .await
 }
@@ -575,6 +585,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_report_names_the_records_the_limits_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.json");
+        let locks = FileLockManager::default();
+        let report = |item_id: u32, now: u64| {
+            let update = WatchProgressUpdateDto {
+                position_secs: 100,
+                duration_secs: None,
+                watched: None,
+                series_id: None,
+                age_secs: None,
+            };
+            let written = update_progress(&path, &locks, WatchProgressKind::Movie, item_id, update, now, || true);
+            async {
+                match written.await.unwrap() {
+                    ProgressWrite::Stored { record, dropped } => (record.item_id, dropped),
+                    other => panic!("not stored: {other:?}"),
+                }
+            }
+        };
+
+        assert_eq!(report(1, 1000).await, (1, vec![]));
+        assert_eq!(report(2, 2000).await, (2, vec![]));
+        let after_retention = 1001 + PROGRESS_RETENTION_SECS;
+        assert_eq!(report(3, after_retention).await, (3, vec![(WatchProgressKind::Movie, 1)]));
+    }
+
+    #[tokio::test]
     async fn a_late_report_never_replaces_a_newer_position() {
         const NOW: u64 = 1_700_000_000;
         let dir = tempfile::tempdir().unwrap();
@@ -591,7 +629,7 @@ mod tests {
             update_progress(&path, &locks, WatchProgressKind::Movie, 7, update, now, || true)
         };
         let stored = |written| match written {
-            ProgressWrite::Stored(dto) => (dto.position_secs, dto.updated_at),
+            ProgressWrite::Stored { record, .. } => (record.position_secs, record.updated_at),
             other => panic!("not stored: {other:?}"),
         };
 
