@@ -113,7 +113,7 @@ async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Resp
     // ffmpeg takes a stream that was ended for a broken connection and asks again.
     if ended.is_cancelled() {
         // Without its session the page shows that the film stopped, instead of asking for the rest of it.
-        player_sessions.stop(&source.session_id, &session.username);
+        player_sessions.stop(&source.session_id, &session.username, session.admin.as_deref());
         return StatusCode::GONE.into_response();
     }
     OwnConnection::wait_until_closed(player_sessions, &source.session_id).await;
@@ -316,7 +316,7 @@ mod tests {
             archive: None,
         };
         let title = PlayerTitle::Playlist(item.clone());
-        let session = PlayerSession { username: "ann".to_string(), is_internal: false, target_id: 1, title };
+        let session = PlayerSession { username: "ann".to_string(), admin: None, target_id: 1, title };
         let session_id = app_state.player_sessions.start(session, None, 1).expect("a free place");
         let source = Arc::new(FilmSource {
             app_state,
