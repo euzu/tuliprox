@@ -28,7 +28,10 @@ use tuliprox_mpegts::{
 
 const SHORTEST_SEGMENT: Duration = Duration::from_secs(2);
 const LONGEST_SEGMENT: Duration = Duration::from_secs(10);
-const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+/// Films have their keyframes 10 seconds apart as a rule and some even further.
+const LONGEST_GROUP: Duration = Duration::from_secs(30);
+/// Holds such a group of a film with 20 Mbit/s.
+const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// Segments a playlist names.
 const LISTED_SEGMENTS: usize = 6;
 /// Segments kept after they left the playlist, for a player that asks late.
@@ -298,7 +301,7 @@ impl Drop for Output {
     }
 }
 
-fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGMENT, MAX_SEGMENT_BYTES) }
+fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGMENT, LONGEST_GROUP, MAX_SEGMENT_BYTES) }
 
 fn has(list: &[String], name: &str) -> bool { list.iter().any(|entry| entry.eq_ignore_ascii_case(name)) }
 

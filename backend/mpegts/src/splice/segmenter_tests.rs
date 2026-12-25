@@ -23,7 +23,11 @@ fn seconds(count: u64, clock: u64) -> Vec<u8> {
     (0..count).flat_map(|index| second(clock + index * FRAMES_PER_GOP * FRAME)).collect::<Vec<_>>().concat()
 }
 
-fn segmenter() -> TsSegmenter { TsSegmenter::new(Duration::from_secs(2), Duration::from_secs(10), 1 << 20) }
+fn segmenter() -> TsSegmenter { limited(1 << 20) }
+
+fn limited(max_bytes: usize) -> TsSegmenter {
+    TsSegmenter::new(Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(30), max_bytes)
+}
 
 fn run(segmenter: &mut TsSegmenter, bytes: &[u8]) -> Vec<TsSegment> {
     let mut segments = segmenter.push(bytes);
@@ -93,10 +97,34 @@ fn a_stream_without_keyframes_is_cut_by_time() {
     assert!(starts_with_pat(&segments[0]));
 }
 
+/// A keyframe with `frames` frames of 40 ms up to the next one.
+fn long_group(frames: u64, clock: u64) -> Vec<u8> {
+    let mut packets = second(clock);
+    packets.extend(
+        (FRAMES_PER_GOP..frames).map(|frame| pes_with_pcr(VIDEO_PID, false, clock + frame * FRAME, &[&h264(1)])),
+    );
+    packets.concat()
+}
+
+#[test]
+fn keyframes_far_apart_are_no_reason_to_cut_between_them() {
+    let stream = [long_group(300, 0), long_group(300, 300 * FRAME)].concat();
+    let segments = run(&mut segmenter(), &stream);
+    assert_eq!(segments.iter().map(|segment| segment.data.len()).collect::<Vec<_>>(), [stream.len() / 2; 2]);
+    assert!(close_to(segments[0].duration, 12_000), "{:?}", segments[0].duration);
+}
+
+#[test]
+fn a_picture_group_without_an_end_is_cut_all_the_same() {
+    let segments = run(&mut segmenter(), &long_group(1000, 0));
+    assert_eq!(segments.len(), 2);
+    assert!(close_to(segments[0].duration, 30_000), "{:?}", segments[0].duration);
+}
+
 #[test]
 fn a_segment_never_grows_past_the_byte_limit() {
     let limit = 10 * TS_PACKET_SIZE;
-    let mut small = TsSegmenter::new(Duration::from_secs(2), Duration::from_secs(10), limit);
+    let mut small = limited(limit);
     let segments = run(&mut small, &seconds(3, 0));
     assert!(segments.len() > 5);
     assert!(segments.iter().all(|segment| segment.data.len() <= limit));
