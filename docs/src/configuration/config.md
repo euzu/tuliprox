@@ -1812,7 +1812,8 @@ The player has these pages:
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from
   its start, and the bar below the picture jumps to any point of it. The source is asked again for every jump, so a jump
-  takes a moment and lands on the full minute. The channel needs a target with an Xtream output.
+  takes a moment and lands on the full minute. The start does so too, so a programme that begins between two minutes shows
+  the seconds before it. The channel needs a target with an Xtream output.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title. Files the browser cannot
   open, such as MKV, and files with sound it cannot play are put into HLS by ffmpeg while they play. The picture is not
   converted, so it has to be H.264, or HEVC where the browser plays it. The bar below the picture jumps to any point.

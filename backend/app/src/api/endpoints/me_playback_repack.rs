@@ -1,7 +1,9 @@
 //! Films the browser cannot open, such as MKV: ffmpeg puts picture and sound into a transport stream, which is cut into
 //! HLS like a channel. The picture is never converted.
 
-use super::{me_playback_api::open_title, me_recording_playback::allowed_conversions};
+use super::{
+    me_playback_api::open_title, me_playback_source::OwnConnection, me_recording_playback::allowed_conversions,
+};
 use crate::{
     api::model::{AppState, PlayerItem, SoundConversion, TranscodePermit},
     auth::Fingerprint,
@@ -19,7 +21,7 @@ use log::debug;
 use shared::{model::WebPlayerRefusalDto, utils::generate_random_string};
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::Poll,
@@ -29,7 +31,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     net::TcpListener,
     process::{Child, ChildStdout, Command},
-    sync::oneshot,
+    sync::{oneshot, Mutex as AsyncMutex},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -89,6 +91,8 @@ struct FilmSource {
     fingerprint: Fingerprint,
     headers: HeaderMap,
     answer: OneAnswer,
+    /// The connection of the last answer.
+    connection: AsyncMutex<Option<(SocketAddr, CancellationToken)>>,
 }
 
 async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Response {
@@ -103,12 +107,24 @@ async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Resp
             headers.insert(name, value.clone());
         }
     }
-    let fingerprint = source.fingerprint.clone();
+    let manager = &source.app_state.connection_manager;
+    let mut last = source.connection.lock().await;
     source.answer.close();
+    if let Some((addr, ended)) = last.take() {
+        // Somebody ended the stream. ffmpeg takes that for a broken connection and asks again.
+        if ended.is_cancelled() {
+            *last = Some((addr, ended));
+            return StatusCode::GONE.into_response();
+        }
+        OwnConnection::wait_until_closed(manager, &addr).await;
+    }
+    let connection = OwnConnection::open(manager).await;
+    *last = Some(connection.watch());
+    let fingerprint = connection.identify(source.fingerprint.clone());
     open_title(&source.app_state, &source.session_id, &session, &source.item, fingerprint, &headers, false)
         .await
         .unwrap_or_else(IntoResponse::into_response)
-        .map(|body| source.answer.pass_on(body))
+        .map(|body| source.answer.pass_on(connection.carry(body)))
 }
 
 /// Serves the film to programs of this machine that know the path, until `stop`.
@@ -208,7 +224,15 @@ pub(super) async fn open_repacked(request: RepackRequest) -> Result<(Body, Sound
         WebPlayerRefusalDto::SourceFailed
     };
     let stop = CancellationToken::new();
-    let film = FilmSource { app_state, session_id, item, fingerprint, headers, answer: OneAnswer::default() };
+    let film = FilmSource {
+        app_state,
+        session_id,
+        item,
+        fingerprint,
+        headers,
+        answer: OneAnswer::default(),
+        connection: AsyncMutex::default(),
+    };
     let url = serve_film(film, stop.clone()).await.map_err(failed)?;
     let film = stop.drop_guard();
     let mut child = Command::new("ffmpeg")

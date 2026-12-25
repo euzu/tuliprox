@@ -215,6 +215,19 @@ async fn vod_catchup_published_guide_and_timeshift_agree() {
             if playable {
                 assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
                 assert_eq!(response_body_text(response).await.unwrap(), "feature");
+                let (stream_id, path) = (format!("{vid}.ts"), format!("60/{}", now + start));
+                let mut own = ApiStreamRequest::from(ApiStreamContext::Timeshift, "", "", &stream_id, &path);
+                own.own_archive = Some(&path);
+                let owner = Some((user.clone(), target.clone()));
+                let response =
+                    xtream_player_api_stream(&fp, &headers, &app, &UserApiRequest::default(), own, owner, false)
+                        .await
+                        .into_response();
+                assert_ne!(
+                    response_body_text(response).await.as_deref(),
+                    Ok("feature"),
+                    "the movie does not take over"
+                );
             } else {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
             }

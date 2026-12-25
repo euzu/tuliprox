@@ -226,6 +226,11 @@ impl ConnectionManager {
         rx
     }
 
+    /// Whether the owner of the connection has not finished its cleanup yet.
+    pub fn has_close_socket(&self, addr: &SocketAddr) -> bool {
+        self.socket_closers.lock().is_ok_and(|closers| closers.contains_key(addr))
+    }
+
     pub fn unregister_close_socket(&self, addr: &SocketAddr) {
         if let Ok(mut closers) = self.socket_closers.lock() {
             closers.remove(addr);
