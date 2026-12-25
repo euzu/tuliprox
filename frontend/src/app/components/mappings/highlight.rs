@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn filter_spans_cover_every_line_without_a_gap() {
-        assert!(filter_tokens("").is_empty());
+        assert_eq!(filter_tokens("").len(), 0);
         assert_eq!(
             marked_filter("Name = 'foo' OR Group = null"),
             vec![
