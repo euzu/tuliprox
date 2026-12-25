@@ -17,6 +17,7 @@ pub(in crate::api) mod mcp_api;
 mod mcp_redact;
 mod mcp_tools;
 pub(in crate::api) mod me_catalog_api;
+mod me_catalog_query;
 pub(in crate::api) mod me_events_api;
 pub(in crate::api) mod me_live_api;
 pub(in crate::api) mod me_playback_api;

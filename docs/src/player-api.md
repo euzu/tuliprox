@@ -1267,12 +1267,30 @@ omitted. The list routes accept these parameters:
 | Parameter | Type    | Default | Notes                                                              |
 |:----------|:--------|:--------|:-------------------------------------------------------------------|
 | `group`   | string  | none    | Exact group name; a blank value behaves like none                  |
-| `search`  | string  | none    | Case-insensitive match on name, title, or group                    |
+| `search`  | string  | none    | Text or number to compare with `field`; case does not matter       |
+| `field`   | string  | `any`   | What `search` is compared with, see below                          |
+| `regex`   | boolean | `false` | `search` is a regular expression; ignored for rating and year      |
+| `sort`    | string  | none    | `title`, `rating`, `year` or `added`; without it playlist order    |
+| `order`   | string  | `asc`   | `asc` or `desc`; ignored without `sort`                            |
 | `offset`  | integer | `0`     | Number of matching titles to skip                                  |
 | `limit`   | integer | `60`    | Page size, clamped to `1..200`                                     |
 
+`field` accepts these values:
+
+| Value                                  | A title matches when                                               |
+|:---------------------------------------|:-------------------------------------------------------------------|
+| `any`                                  | its name, title or group contains the text                         |
+| `title`                                | its name or title contains the text                                |
+| `rating_gt`, `rating_eq`, `rating_lt`  | its rating is above, equal to or below the number                  |
+| `year_gt`, `year_eq`, `year_lt`        | its year is after, equal to or before the number                   |
+
+Ratings are compared with one digit after the point. A whole number with `rating_eq` stands for the whole step: `7`
+matches 7.0 to 7.9, `7.3` only 7.3. Titles without a rating or year never match such a search. A sorted list puts
+titles without the value last in both directions, and titles with the same value stay in playlist order. A number that
+cannot be read or a wrong regular expression answers `400` with `invalid_search`.
+
 `search` works with or without `group`; both filters combine. A list answer carries the matching
-titles in playlist order as `items` and the `offset` of the next page as `next_offset`, which is `null`
+titles in playlist order, or in the order of `sort`, as `items` and the `offset` of the next page as `next_offset`, which is `null`
 when the page reaches the end. `rating` is the stored rating on a ten-point scale and
 `added` is the stored value as published by the Xtream listing, for a series the time of its last change; fields
 without a stored value are omitted.
@@ -1331,7 +1349,8 @@ provider is asked; a hidden title answers `404` as usual and no provider request
 |:-------|:-----------------------------|:-------------------------------------------------------------|
 | `200`  | groups, page, or details     | Visible catalog data                                         |
 | `400`  | `invalid_virtual_id`         | The detail id is `0`                                         |
-| `400`  | framework rejection          | A parameter is not a number (`limit`, `offset`, or the id)   |
+| `400`  | `invalid_search`             | The number or regular expression in `search` cannot be read  |
+| `400`  | framework rejection          | A parameter has a wrong type or an unknown value             |
 | `403`  | `{"error":"forbidden"}`      | The `web_player` right is missing                            |
 | `404`  | `{"error":"not_found"}`      | The title is absent, filtered, or its cluster is not allowed |
 | `500`  | `failed_reading_catalog`     | The stored target playlist could not be read                 |

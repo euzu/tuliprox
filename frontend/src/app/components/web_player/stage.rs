@@ -687,14 +687,14 @@ struct SwipeTrack {
     suppress_click_at: u64,
 }
 
-fn swipe_blocked(event: &PointerEvent) -> bool {
+/// Whether the event hit something on the picture that has a use of its own: the channel list, a button or the
+/// controls of the browser at the lower edge.
+fn beside_picture(event: &MouseEvent) -> bool {
     let Some(target) = event.target().and_then(|target| target.dyn_into::<Element>().ok()) else {
         return true;
     };
     if target
-        .closest(
-            ".tp__web-player-stage__channels, .tp__web-player-stage__guide-panel, .tp__web-player-stage__guide-button",
-        )
+        .closest(".tp__web-player-stage__channels, .tp__web-player-stage__guide-panel, button")
         .ok()
         .flatten()
         .is_some()
@@ -788,8 +788,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let now_name = use_state_eq(|| None::<String>);
     let name_session = use_mut_ref(|| None::<String>);
     let osd_shown = use_state_eq(|| None::<String>);
-    // The session and line the programme line over the picture was last shown for.
-    let osd_guard = use_mut_ref(|| None::<(String, String)>);
+    // The session the programme line over the picture was shown for.
+    let osd_guard = use_mut_ref(|| None::<String>);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
         // The runner lives in the memo above; the mirror always holds the newest setters.
@@ -1007,15 +1007,18 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 *name_session.borrow_mut() = Some(id.clone());
                 !first && !title.is_empty()
             });
-            let interval = show.map(|(_, title)| {
+            let timeout = show.map(|(_, title)| {
                 now_name.set(Some(title.clone()));
                 // A slow channel starts long after the last touch, its name shows anyway.
                 bar_facts.borrow_mut().visibility.activity(now_ms());
                 bar_shown.set(true);
                 let clear = now_name.setter();
-                Interval::new(NOW_NAME_MS, move || clear.set(None))
+                Timeout::new(NOW_NAME_MS, move || clear.set(None))
             });
-            move || drop(interval)
+            if timeout.is_none() {
+                now_name.set(None);
+            }
+            move || drop(timeout)
         });
     }
     {
@@ -1024,12 +1027,11 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let named = session.as_ref().map(|session| session.session_id.clone()).zip(props.live_osd.clone());
         use_effect_with(named, move |named| {
             let timeout = named.as_ref().and_then(|(session_id, text)| {
-                let key = (session_id.clone(), text.clone());
-                if osd_guard.borrow().as_ref() == Some(&key) {
+                if osd_guard.borrow().as_ref() == Some(session_id) {
                     osd_shown.set(None);
                     return None;
                 }
-                *osd_guard.borrow_mut() = Some(key);
+                *osd_guard.borrow_mut() = Some(session_id.clone());
                 osd_shown.set(Some(text.clone()));
                 let clear = osd_shown.setter();
                 Some(Timeout::new(OSD_SHOW_MS, move || clear.set(None)))
@@ -1193,13 +1195,17 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_swipe_down = {
         let swipe = swipe.clone();
         Callback::from(move |event: PointerEvent| {
+            // Only fingers count: the release of a mouse button may happen outside of the picture.
+            if event.pointer_type() != "touch" {
+                return;
+            }
             let mut track = swipe.borrow_mut();
             track.active = track.active.saturating_add(1);
             if track.active > 1 {
                 track.multiple = true;
             }
-            if track.start.is_none() && event.pointer_type() == "touch" {
-                let blocked = swipe_blocked(&event);
+            if track.start.is_none() {
+                let blocked = beside_picture(&event);
                 let (active, multiple, suppress) = (track.active, track.multiple, track.suppress_click_at);
                 *track = SwipeTrack {
                     start: Some((event.pointer_id(), f64::from(event.client_x()), f64::from(event.client_y()))),
@@ -1214,6 +1220,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_swipe_up = {
         let (swipe, step_cb, fullscreen) = (swipe.clone(), props.on_channel_step.clone(), *is_fullscreen);
         Callback::from(move |event: PointerEvent| {
+            if event.pointer_type() != "touch" {
+                return;
+            }
             let (start, multiple, blocked) = {
                 let mut track = swipe.borrow_mut();
                 track.active = track.active.saturating_sub(1);
@@ -1229,7 +1238,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 values
             };
             let Some((_, start_x, start_y)) = start else { return };
-            if !fullscreen || event.pointer_type() != "touch" {
+            if !fullscreen {
                 return;
             }
             let pointers = if multiple { 2 } else { 1 };
@@ -1250,6 +1259,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_swipe_cancel = {
         let swipe = swipe.clone();
         Callback::from(move |event: PointerEvent| {
+            if event.pointer_type() != "touch" {
+                return;
+            }
             let mut track = swipe.borrow_mut();
             track.active = track.active.saturating_sub(1);
             if track.start.as_ref().is_some_and(|(id, _, _)| *id == event.pointer_id()) {
@@ -1276,19 +1288,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_screen_dblclick = {
         let stage_ref = stage_ref.clone();
         Callback::from(move |event: MouseEvent| {
-            let in_channels = event
-                .target()
-                .and_then(|target| target.dyn_into::<Element>().ok())
-                .and_then(|element| {
-                    element
-                        .closest(
-                            ".tp__web-player-stage__channels, .tp__web-player-stage__guide-panel, .tp__web-player-stage__guide-button",
-                        )
-                        .ok()
-                })
-                .flatten()
-                .is_some();
-            if !in_channels {
+            if !beside_picture(&event) {
                 if let Some(stage) = stage_ref.cast::<Element>() {
                     media::toggle_fullscreen(&stage);
                 }

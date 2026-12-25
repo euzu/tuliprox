@@ -25,6 +25,8 @@
 - The web player has full screen, picture in picture, keyboard shortcuts and buttons for the previous and next channel,
   and starts the next episode when one ends. In full screen the bar lies over the picture, a double-click toggles
   full screen, a swipe changes the channel on a phone, and the list beside the picture chooses the group too.
+- Movies and series in the web player can be sorted by title, rating, year and the time they were added, and searched by
+  title, rating and year, also with a regular expression.
 - The details of a movie or series show more titles of the same genre or group.
 - **Watch recordings in the Web UI.** The web player has a page with the finished recordings a user may watch. Transport
   stream files can be watched from any position, and sound the browser cannot play is converted. With watch progress

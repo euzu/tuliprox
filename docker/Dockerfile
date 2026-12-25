@@ -5,7 +5,7 @@
 # =================================================================
 
 # Workspace skeleton shared by the backend and frontend dependency builds.
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS workspace-skeleton
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS workspace-skeleton
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -154,7 +154,7 @@ RUN set -eu; \
 # -----------------------------------------------------------------
 # Stage 4: Build official plugins
 # -----------------------------------------------------------------
-FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS plugin-build
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS plugin-build
 
 WORKDIR /src
 COPY . .
@@ -171,7 +171,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends unzip make pyth
 # -----------------------------------------------------------------
 # Final Image #1: Debugging Environment (Alpine-based)
 # -----------------------------------------------------------------
-FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS debug
+FROM rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS debug
 
 # Make the build-time argument available as a run-time environment variable
 ARG RUST_TARGET=x86_64-unknown-linux-musl
