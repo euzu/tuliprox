@@ -47,6 +47,13 @@
     background-color: var(--background-color);
   }
 
+  &__day {
+    align-self: center;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    white-space: nowrap;
+  }
+
   &__channel-wrap {
     display: block;
   }
@@ -156,6 +163,13 @@
     padding-block-start: var(--padding-small);
   }
 
+  // The browser only knows the loaded part of a stream without a length.
+  &--positioned video::-webkit-media-controls-timeline,
+  &--positioned video::-webkit-media-controls-time-remaining-display,
+  &--positioned video::-webkit-media-controls-current-time-display {
+    display: none;
+  }
+
   &__next-panel {
     position: absolute;
     inset-inline-end: var(--padding-default);
@@ -227,6 +241,33 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+  }
+}
+
+.tp__web-player-archive {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-default);
+  padding-block-start: var(--padding-small);
+
+  // The times beside the bar say it already.
+  .tp__range-slider {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tp__range-slider__value {
+    display: none;
+  }
+
+  &__bar {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  &__time {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    font-variant-numeric: tabular-nums;
   }
 }
 

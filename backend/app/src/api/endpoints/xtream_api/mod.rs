@@ -165,6 +165,9 @@ pub struct ApiStreamRequest<'a> {
     pub password: &'a str,
     pub stream_id: &'a str,
     pub action_path: &'a str,
+    /// The action path with its start in UTC, for a player that shows the archive of the channel itself. The start in
+    /// `action_path` follows the clock of the guide, and the movie of a configured replay does not take over.
+    pub own_archive: Option<&'a str>,
 }
 
 impl<'a> ApiStreamRequest<'a> {
@@ -175,7 +178,7 @@ impl<'a> ApiStreamRequest<'a> {
         stream_id: &'a str,
         action_path: &'a str,
     ) -> Self {
-        Self { context, access_token: false, username, password, stream_id, action_path }
+        Self { context, access_token: false, username, password, stream_id, action_path, own_archive: None }
     }
     pub const fn from_access_token(
         context: ApiStreamContext,
@@ -183,7 +186,7 @@ impl<'a> ApiStreamRequest<'a> {
         stream_id: &'a str,
         action_path: &'a str,
     ) -> Self {
-        Self { context, access_token: true, username: "", password, stream_id, action_path }
+        Self { context, access_token: true, username: "", password, stream_id, action_path, own_archive: None }
     }
 }
 
@@ -474,7 +477,7 @@ async fn xtream_player_api_stream_with_query(
 
     let provider_action_path;
     if stream_req.context == ApiStreamContext::Timeshift {
-        match super::vod_catchup::resolve_timeshift_movie(
+        let movie = super::vod_catchup::resolve_timeshift_movie(
             app_state,
             &target,
             &user,
@@ -482,8 +485,9 @@ async fn xtream_player_api_stream_with_query(
             &resolved_target,
             stream_req.action_path,
         )
-        .await
-        {
+        .await;
+        // What a configured replay refuses stays refused, but its movie is nothing the player could show here.
+        match movie.map(|movie| movie.filter(|_| stream_req.own_archive.is_none())) {
             Ok(Some(movie)) => {
                 // Continue through normal movie admission and playback, without the live URL or suffix.
                 pli = movie;
@@ -505,7 +509,8 @@ async fn xtream_player_api_stream_with_query(
                 // A single channel has no group selection behind it, so its positive
                 // catch-up limit is checked here on the shifted start the provider
                 // request uses. Group targets keep their per-member selection below.
-                if resolved_target.group().is_none() && timeshift_outside_catchup_limit(&pli, stream_req.action_path) {
+                let start_path = stream_req.own_archive.unwrap_or(stream_req.action_path);
+                if resolved_target.group().is_none() && timeshift_outside_catchup_limit(&pli, start_path) {
                     return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
                 }
             }
@@ -535,7 +540,8 @@ async fn xtream_player_api_stream_with_query(
         if stream_req.context == ApiStreamContext::Timeshift || pli.item_type == PlaylistItemType::Catchup {
             if let Some(group) = resolved_target.group() {
                 let start_ts = stream_req
-                    .action_path
+                    .own_archive
+                    .unwrap_or(stream_req.action_path)
                     .split_once('/')
                     .and_then(|(_, start)| crate::iptv::m3u::parse_xtream_bridge_start(start).ok())
                     .unwrap_or_else(|| chrono::Utc::now().timestamp());
@@ -576,10 +582,9 @@ async fn xtream_player_api_stream_with_query(
             .map_or(stream_ext, |input| override_live_hls_extension(stream_req.context, input, stream_ext));
         // Resolve M3U timeshift once before the admission/output gates so HLS-ness checks
         // observe the resolved archive URL extension while preserving error precedence.
+        let start_path = stream_req.own_archive.unwrap_or(stream_req.action_path);
         let m3u_timeshift_result = if stream_req.context == ApiStreamContext::Timeshift {
-            input_option
-                .as_deref()
-                .map_or(Ok(None), |input| resolve_m3u_xtream_timeshift(input, &pli, stream_req.action_path))
+            input_option.as_deref().map_or(Ok(None), |input| resolve_m3u_xtream_timeshift(input, &pli, start_path))
         } else {
             Ok(None)
         };

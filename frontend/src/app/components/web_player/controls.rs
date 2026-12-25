@@ -222,5 +222,12 @@ mod tests {
         let mut inert = AutoplayCountdown::start(0);
         assert_eq!(inert.remaining(), 0);
         assert!(!inert.tick());
+
+        // The stage resets with the default value on cancel; later ticks must stay inert.
+        let mut reset = AutoplayCountdown::default();
+        assert_eq!(reset.remaining(), 0);
+        for _ in 0..12 {
+            assert!(!reset.tick());
+        }
     }
 }

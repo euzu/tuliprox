@@ -275,6 +275,8 @@ impl LiveRecordVisitor for LiveChannelPageCollector<'_> {
                 .map(|rewritten| rewritten.to_string())
                 .unwrap_or_default()
         };
+        let (has_catchup, catchup_days) =
+            archive_info(record.additional_properties(), record.time_shift().unwrap_or_default());
         self.items.push(UserLiveChannelDto {
             virtual_id: record.virtual_id(),
             name: record.name().to_string(),
@@ -282,7 +284,8 @@ impl LiveRecordVisitor for LiveChannelPageCollector<'_> {
             logo,
             group: record.group().to_string(),
             epg_channel_id: record.epg_channel_id().filter(|id| !id.is_empty()).map(str::to_string),
-            has_catchup: archive_info(record.additional_properties(), record.time_shift().unwrap_or_default()).0,
+            has_catchup,
+            catchup_days,
         });
         ControlFlow::Continue(())
     }

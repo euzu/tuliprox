@@ -5,6 +5,7 @@ use crate::api::endpoints::me_recording_playback::RecordedTitle;
 use shared::model::PlaylistItemType;
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -36,6 +37,15 @@ pub struct PlayerItem {
     pub item_type: PlaylistItemType,
     /// Extension the title is requested with, without the dot.
     pub extension: String,
+    pub archive: Option<PlayerArchive>,
+}
+
+/// A past programme of a channel: its minutes and start as they stand in the address of an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerArchive {
+    /// Start on the clock of the guide, as other players of the user write it.
+    pub path: String,
+    pub utc_path: String,
 }
 
 struct Entry {
@@ -59,6 +69,8 @@ pub struct PlayerPlacesTaken;
 #[derive(Default)]
 pub struct PlayerSessions {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Connections the server holds for a session. They may outlive it until the source let go of them.
+    connections: Mutex<HashMap<SocketAddr, String>>,
     /// Counts the running sound conversions of all sessions.
     pub conversions: Arc<TranscodeGate>,
 }
@@ -67,6 +79,16 @@ impl PlayerSessions {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn connections(&self) -> MutexGuard<'_, HashMap<SocketAddr, String>> {
+        self.connections.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn connection_opened(&self, addr: SocketAddr, id: &str) { self.connections().insert(addr, id.to_string()); }
+
+    pub fn connection_closed(&self, addr: &SocketAddr) { self.connections().remove(addr); }
+
+    pub fn is_connected(&self, id: &str) -> bool { self.connections().values().any(|session| session == id) }
 
     /// Takes a place for `session` and returns its id. `replaces` gives its place back in the same step when it
     /// belongs to the same user, so changing the title never fails on a full server.
@@ -159,6 +181,7 @@ mod tests {
                 virtual_id,
                 item_type: PlaylistItemType::Video,
                 extension: "mp4".to_string(),
+                archive: None,
             }),
         }
     }

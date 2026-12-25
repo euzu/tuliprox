@@ -11,12 +11,13 @@ use crate::{
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
+            me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
             xtream_api::{xtream_player_api_stream, ApiStreamContext, ApiStreamRequest},
         },
         model::{
-            AppState, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion, UserApiRequest,
-            PLAYER_HEARTBEAT_SECS,
+            AppState, Pace, PlayerArchive, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion,
+            UserApiRequest, PLAYER_HEARTBEAT_SECS,
         },
     },
     auth::Fingerprint,
@@ -34,13 +35,14 @@ use log::debug;
 use shared::{
     defaults::HLS_EXT,
     model::{
-        PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties, TargetType, VirtualId,
-        WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto,
-        WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
+        archive_info, Claims, PlaylistItem, PlaylistItemType, ProxyType, StreamEndedReason, StreamProperties,
+        TargetType, VirtualId, WebPlayerArchiveDto, WebPlayerClientDto, WebPlayerErrorDto, WebPlayerModeDto,
+        WebPlayerRefusalDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerTitleDto, XtreamCluster,
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
 use std::{sync::Arc, time::Duration};
+use tuliprox_core::utils::epg_parser::{format_archive_start, parse_timeshift, EpgTimeShift};
 use tuliprox_repository::{load_target_playlist_item, target_stream_item::classify_virtual_id};
 
 const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
@@ -210,6 +212,22 @@ fn web_player_config(app_state: &AppState) -> WebPlayerConfig {
 
 fn max_streams(app_state: &AppState) -> usize { usize::from(web_player_config(app_state).max_streams) }
 
+/// Longest part of an archive that is played at once.
+const MAX_ARCHIVE_SECS: u32 = 24 * 60 * 60;
+
+/// Minutes and start as they stand in the address of an archive. `None` when there is nothing to show yet.
+fn archive_part(archive: &WebPlayerArchiveDto, now: i64, shift: &EpgTimeShift) -> Option<PlayerArchive> {
+    let WebPlayerArchiveDto { start_ts, duration_secs, .. } = *archive;
+    if !(0..now).contains(&start_ts) || !(1..=MAX_ARCHIVE_SECS).contains(&duration_secs) {
+        return None;
+    }
+    // The address has no seconds: the part begins with the minute and still reaches the end.
+    let into_minute = u32::try_from(start_ts % 60).ok()?;
+    let minutes = (into_minute + duration_secs).div_ceil(60);
+    let path = |shift| Some(format!("{minutes}/{}", format_archive_start(start_ts, shift)?));
+    Some(PlayerArchive { path: path(shift)?, utc_path: path(&EpgTimeShift::None)? })
+}
+
 /// How a title is going to be played.
 struct Planned {
     title: PlayerTitle,
@@ -218,8 +236,8 @@ struct Planned {
     file: String,
     name: String,
     is_live: bool,
-    /// Set when this server cuts the live stream.
-    cut_live: Option<PlayerItem>,
+    /// Set when this server cuts the stream.
+    cut: Option<PlayerItem>,
 }
 
 async fn plan_item(
@@ -227,9 +245,20 @@ async fn plan_item(
     user: &ProxyUserCredentials,
     target: &ConfigTarget,
     virtual_id: u32,
+    archive: Option<&WebPlayerArchiveDto>,
     client: &WebPlayerClientDto,
 ) -> Result<Planned, WebPlayerRefusalDto> {
     let item = visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
+    let archive = match archive {
+        Some(archive) => {
+            let has_archive = target.has_output(TargetType::Xtream)
+                && archive_info(item.header.additional_properties.as_ref(), &item.header.time_shift).0;
+            let shift = parse_timeshift(user.epg_timeshift.as_deref());
+            let part = archive_part(archive, chrono::Utc::now().timestamp(), &shift).filter(|_| has_archive);
+            Some(part.ok_or(WebPlayerRefusalDto::NotFound)?)
+        }
+        None => None,
+    };
     let facts = title_facts(app_state, &item);
     let way = decide(&facts, client)?;
     let (mode, extension) = match way {
@@ -241,15 +270,32 @@ async fn plan_item(
         WebPlayerModeDto::Hls => format!("{virtual_id}{HLS_EXT}"),
         WebPlayerModeDto::Direct => format!("{virtual_id}.{extension}"),
     };
-    let is_live = facts.is_live;
-    let player_item = PlayerItem { virtual_id, item_type: item.header.item_type, extension };
+    let is_live = facts.is_live && archive.is_none();
+    let player_item = PlayerItem { virtual_id, item_type: item.header.item_type, extension, archive };
     Ok(Planned {
-        cut_live: (way == Way::Segments).then(|| player_item.clone()),
+        cut: (way == Way::Segments).then(|| player_item.clone()),
         title: PlayerTitle::Playlist(player_item),
         mode,
         file,
         name: item.header.title.to_string(),
         is_live,
+    })
+}
+
+async fn plan_recording(
+    app_state: &AppState,
+    claims: Claims,
+    id: &str,
+    client: &WebPlayerClientDto,
+) -> Result<Planned, WebPlayerRefusalDto> {
+    let recording = RecordedTitle::open(app_state, claims, id, client).await?;
+    Ok(Planned {
+        mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
+        file: recording.entry_file(),
+        name: recording.title().to_string(),
+        is_live: false,
+        cut: None,
+        title: PlayerTitle::Recording(Arc::new(recording)),
     })
 }
 
@@ -266,22 +312,16 @@ async fn start_session(
     }
     let planned = match &request.title {
         WebPlayerTitleDto::VirtualId(virtual_id) => {
-            plan_item(&app_state, user, &api_user.target, *virtual_id, &request.client).await
+            plan_item(&app_state, user, &api_user.target, *virtual_id, None, &request.client).await
+        }
+        WebPlayerTitleDto::Archive(archive) => {
+            plan_item(&app_state, user, &api_user.target, archive.virtual_id, Some(archive), &request.client).await
         }
         WebPlayerTitleDto::RecordingId(id) => {
-            RecordedTitle::open(&app_state, api_user.claims.clone(), id, &request.client).await.map(|recording| {
-                Planned {
-                    mode: if recording.is_hls() { WebPlayerModeDto::Hls } else { WebPlayerModeDto::Direct },
-                    file: recording.entry_file(),
-                    name: String::new(),
-                    is_live: false,
-                    cut_live: None,
-                    title: PlayerTitle::Recording(Arc::new(recording)),
-                }
-            })
+            plan_recording(&app_state, api_user.claims.clone(), id, &request.client).await
         }
     };
-    let Planned { title, mode, file, name, is_live, cut_live } = match planned {
+    let Planned { title, mode, file, name, is_live, cut } = match planned {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
@@ -295,9 +335,10 @@ async fn start_session(
     if let Some(previous) = replaces.filter(|id| app_state.player_sessions.get(id).is_none()) {
         close_streams(&app_state, &user.username, previous).await;
     }
-    if let Some(item) = cut_live {
+    if let Some(item) = cut {
+        let pace = if is_live { Pace::Live } else { Pace::Viewer };
         let source = open_stream(Arc::clone(&app_state), session_id.clone(), item, fingerprint, headers);
-        let segments = PlayerSegments::start(source, request.client, FIRST_SEGMENT_PATIENCE);
+        let segments = PlayerSegments::start(source, request.client, pace, FIRST_SEGMENT_PATIENCE);
         app_state.player_sessions.attach(&session_id, segments);
     }
 
@@ -316,7 +357,7 @@ async fn start_session(
     response
 }
 
-/// Opens the live stream of the title for the cutter.
+/// Opens the stream of the title for the cutter.
 async fn open_stream(
     app_state: Arc<AppState>,
     session_id: String,
@@ -325,6 +366,8 @@ async fn open_stream(
     headers: HeaderMap,
 ) -> Result<(Body, SoundConversion), WebPlayerRefusalDto> {
     let session = app_state.player_sessions.get(&session_id).ok_or(WebPlayerRefusalDto::SourceFailed)?;
+    let connection = OwnConnection::open(&app_state.connection_manager, &app_state.player_sessions, &session_id).await;
+    let fingerprint = connection.identify(fingerprint);
     let response = open_title(&app_state, &session_id, &session, &item, fingerprint, &headers, false)
         .await
         .map_err(|_| WebPlayerRefusalDto::SourceFailed)?;
@@ -334,7 +377,7 @@ async fn open_stream(
     }
     let max = allowed_conversions(&app_state).await;
     let gate = Arc::clone(&app_state.player_sessions.conversions);
-    Ok((response.into_body(), SoundConversion { gate, max }))
+    Ok((connection.carry(response.into_body()), SoundConversion { gate, max }))
 }
 
 /// Frees the place and the provider connection of a page that vanished without a stop. After a stop it closes what a
@@ -352,15 +395,23 @@ fn watch_session(app_state: &Arc<AppState>, username: String, session_id: String
 
 /// Ends every stream and playback session opened under the session id, which is the identity of its connections.
 async fn close_streams(app_state: &AppState, username: &str, session_id: &str) {
-    let identity = format!("tp:{session_id}");
+    // Archives put their kind in front of the identity.
+    let identities = ["", "catchup|", "m3u-catchup|"].map(|kind| format!("{kind}tp:{session_id}"));
     for stream in app_state.active_users.user_streams(username).await {
-        if stream.session_token.as_deref().is_some_and(|token| token.starts_with(&identity)) {
+        if stream
+            .session_token
+            .as_deref()
+            .is_some_and(|token| identities.iter().any(|identity| token.starts_with(identity)))
+        {
             kick_stream(app_state, &stream, 0, StreamEndedReason::Stopped).await;
         }
     }
-    for token in app_state.active_users.session_tokens_with_prefix(username, &identity).await {
-        terminate_session_token(app_state, username, &token).await;
+    for identity in &identities {
+        for token in app_state.active_users.session_tokens_with_prefix(username, identity).await {
+            terminate_session_token(app_state, username, &token).await;
+        }
     }
+    OwnConnection::wait_until_closed(&app_state.player_sessions, session_id).await;
 }
 
 async fn keep_session(
@@ -454,7 +505,13 @@ async fn open_title(
     let user = app_state.check_network_access(&user, &fingerprint).map_err(|_| StatusCode::FORBIDDEN)?;
     let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(session_id)));
     let stream_id = format!("{}.{}", item.virtual_id, item.extension);
-    let request = ApiStreamRequest::from(stream_context(item.item_type), "", "", &stream_id, "");
+    let (context, action_path) = match &item.archive {
+        Some(archive) => (ApiStreamContext::Timeshift, archive.path.as_str()),
+        None => (stream_context(item.item_type), ""),
+    };
+    let mut request = ApiStreamRequest::from(context, "", "", &stream_id, action_path);
+    request.own_archive = item.archive.as_ref().map(|archive| archive.utc_path.as_str());
+    let headers = &source_headers(headers);
     Ok(if target.has_output(TargetType::Xtream) {
         xtream_player_api_stream(
             &fingerprint,
@@ -604,6 +661,27 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_is_asked_for_in_full_minutes() {
+        let start = 1_700_000_000; // 2023-11-14 22:13:20 UTC
+        let now = start + 7200;
+        let path = |start_ts, duration_secs, shift: &str| {
+            let archive = WebPlayerArchiveDto { virtual_id: 7, start_ts, duration_secs };
+            archive_part(&archive, now, &parse_timeshift(Some(shift))).map(|part| part.path)
+        };
+        assert_eq!(path(start, 3600, "").as_deref(), Some("61/2023-11-14:22-13"), "reaches the last second");
+        assert_eq!(path(start - 20, 3600, "").as_deref(), Some("60/2023-11-14:22-13"));
+        assert_eq!(path(start - 20, 1, "").as_deref(), Some("1/2023-11-14:22-13"));
+        assert_eq!(path(start, 3600, "+1:00").as_deref(), Some("61/2023-11-14:23-13"), "as in the guide");
+        let ahead = WebPlayerArchiveDto { virtual_id: 7, start_ts: start, duration_secs: 3600 };
+        let part = archive_part(&ahead, now, &parse_timeshift(Some("+1:00"))).expect("over");
+        assert_eq!(part.utc_path, "61/2023-11-14:22-13", "the moment itself does not move");
+        assert_eq!(path(now, 60, ""), None, "not shown yet");
+        assert_eq!(path(-1, 60, ""), None);
+        assert_eq!(path(start, 0, ""), None);
+        assert_eq!(path(start, MAX_ARCHIVE_SECS + 1, ""), None);
+    }
+
+    #[test]
     fn codec_names_come_from_the_stored_probe() {
         let probed: Arc<str> = Arc::from(r#"{"codec_name":"H264","width":1280}"#);
         assert_eq!(codec_name(Some(&probed)), Some("h264".to_string()));
@@ -611,5 +689,76 @@ mod tests {
             assert_eq!(codec_name(Some(&Arc::from(unusable))), None, "{unusable}");
         }
         assert_eq!(codec_name(None), None);
+    }
+
+    #[tokio::test]
+    async fn a_recording_session_carries_the_recording_title() {
+        use crate::{
+            api::model::{create_test_app_state, RecordingTask},
+            model::{Config, RecordingConfig, VideoConfig},
+        };
+        use shared::model::{
+            Permission, RecordingConfigDto, RecordingKind, RecordingMetadata, RecordingOwner, RecordingSource,
+            RecordingVisibility, RoleSet, UserId, CURRENT_PERMISSION_SCHEMA_VERSION,
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let recording = RecordingConfig::from(&RecordingConfigDto {
+            enabled: true,
+            directory: Some(dir.path().to_str().unwrap().to_string()),
+            ..Default::default()
+        });
+        let make_task = |id: &str, program_title: Option<&str>| {
+            let mut metadata = RecordingMetadata::new_live(
+                RecordingOwner::User(UserId::from("ann")),
+                RecordingVisibility::Private,
+                RecordingSource::new("target", "42", "provider"),
+                1000,
+                2000,
+                0,
+                0,
+            );
+            metadata.program_title = program_title.map(str::to_string);
+            let mut task = RecordingTask::new(
+                RecordingKind::Live,
+                "https://example.com/live",
+                id,
+                &recording,
+                Some(Arc::from("provider")),
+                recording.priority,
+                metadata,
+            )
+            .expect("valid task");
+            task.uuid = id.to_string();
+            task.recording.relative_path = Some(id.to_string());
+            task
+        };
+
+        let tasks = [make_task("news.mp4", Some("  Evening News  ")), make_task("film.mp4", Some("   "))];
+        let state = create_test_app_state(Config {
+            video: Some(VideoConfig { extensions: Vec::new(), web_search: None, recording: Some(recording) }),
+            ..Config::default()
+        });
+        state.recording.queue.finished.write().await.extend(tasks);
+        tokio::fs::write(dir.path().join("news.mp4"), b"0123456789").await.unwrap();
+        tokio::fs::write(dir.path().join("film.mp4"), b"0123456789").await.unwrap();
+
+        let claims = Claims {
+            username: "ann".to_string(),
+            iss: "tuliprox".to_string(),
+            iat: 0,
+            exp: 0,
+            roles: RoleSet::new(),
+            permissions: Permission::RecordingRead.into(),
+            pwd_version: 0,
+            subject_id: Some(UserId::from("ann")),
+            permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        };
+
+        let titled = plan_recording(&state, claims.clone(), "news.mp4", &client()).await.expect("planned");
+        assert_eq!(titled.name, "Evening News");
+
+        let fallback = plan_recording(&state, claims, "film.mp4", &client()).await.expect("planned");
+        assert_eq!(fallback.name, "film.mp4");
     }
 }

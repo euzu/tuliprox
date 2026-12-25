@@ -5,7 +5,7 @@ use super::{
         self, Attached, AttachedProgress, AttachedTracks, VideoEventKind, VideoProgressPayload, VideoSnapshot,
         VideoTracksPayload,
     },
-    progress::{PlayProgressTarget, ProgressSaveState, SAVE_INTERVAL_MS},
+    progress::{PlayProgressTarget, PlaybackSample, ProgressSaveState, SAVE_INTERVAL_MS},
     tracks::{
         store_audio_preference, store_subtitle_off, store_subtitle_preference, StoredChoice, StoredTrackPreferences,
         WebPlayerTracks,
@@ -29,6 +29,7 @@ use std::{
 use web_sys::Element;
 use yew::{platform::spawn_local, prelude::*};
 
+const REPORT_INTERVAL_MS: u32 = 1000;
 /// Waits between the tries to read a stored position.
 const LOAD_RETRY_MS: [u32; 3] = [500, 1_500, 4_000];
 
@@ -388,6 +389,31 @@ impl Player {
     }
 }
 
+/// What the picture shows, told once a second while a title is on stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackReport {
+    pub title: WebPlayerTitleDto,
+    pub sample: PlaybackSample,
+}
+
+struct PlaybackReporter {
+    _attached: Rc<AttachedProgress>,
+    _interval: Interval,
+}
+
+impl PlaybackReporter {
+    fn attach(video: &Element, title: WebPlayerTitleDto, on_playback: Callback<PlaybackReport>) -> Self {
+        let attached = Rc::new(AttachedProgress::attach(video, |_| ()));
+        let observed = Rc::clone(&attached);
+        let interval = Interval::new(REPORT_INTERVAL_MS, move || {
+            if let Some(snapshot) = observed.snapshot() {
+                on_playback.emit(PlaybackReport { title: title.clone(), sample: snapshot.sample() });
+            }
+        });
+        Self { _attached: attached, _interval: interval }
+    }
+}
+
 #[derive(Properties, Clone, PartialEq)]
 pub struct WebPlayerStageProps {
     /// The title to play.
@@ -404,6 +430,15 @@ pub struct WebPlayerStageProps {
     /// Buttons of the page around, shown first in the bar below the picture.
     #[prop_or_default]
     pub tools: Html,
+    /// Position bar for a stream whose length only the page around knows. It takes the place of the one of the browser.
+    #[prop_or_default]
+    pub position: Option<Html>,
+    /// Hears what the picture shows. It has to stay the same callback while a title is on stage.
+    #[prop_or_default]
+    pub on_playback: Option<Callback<PlaybackReport>>,
+    /// Takes jumps by key, in seconds, that lead behind the start of the picture.
+    #[prop_or_default]
+    pub on_seek_by: Option<Callback<i32>>,
 }
 
 /// What the next-episode panel shows and answers.
@@ -536,6 +571,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let ended = use_state(|| false);
     let panel_cancelled = use_state(|| false);
     let countdown = use_state(AutoplayCountdown::default);
+    // The running countdown timer, so Cancel can stop it before the next render.
+    let countdown_interval = use_mut_ref(|| None::<Interval>);
     let help_open = use_state(|| false);
     let pip_enabled = use_memo((), |()| media::picture_in_picture_enabled());
     {
@@ -563,8 +600,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     {
         let (countdown, next_episode, on_next_episode) =
             (countdown.clone(), props.next_episode.clone(), props.on_next_episode.clone());
+        let interval_ref = countdown_interval.clone();
         use_effect_with(panel_active, move |active| {
-            let mut interval = None;
             if *active {
                 // The state handle keeps the value of its render, so the timer counts on its own.
                 let mut current = AutoplayCountdown::start(NEXT_EPISODE_COUNTDOWN_SECS);
@@ -577,9 +614,10 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                         on_next_episode.emit((**next).clone());
                     }
                 };
-                interval = Some(Interval::new(1000, tick));
+                *interval_ref.borrow_mut() = Some(Interval::new(1000, tick));
             }
-            move || drop(interval)
+            let taken_ref = interval_ref.clone();
+            move || drop(taken_ref.borrow_mut().take())
         });
     }
     {
@@ -587,7 +625,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
-        use_key_down((dialog_shown, is_live, pip), move |event: &KeyboardEvent| {
+        let on_seek_by = props.on_seek_by.clone();
+        use_key_down((dialog_shown, is_live, pip, on_seek_by.clone()), move |event: &KeyboardEvent| {
             if dialog_shown {
                 return;
             }
@@ -613,9 +652,12 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 PlayerAction::ToggleMute => {
                     media::toggle_mute(&video);
                 }
-                PlayerAction::SeekBy(delta) => {
-                    media::seek_by(&video, f64::from(delta));
-                }
+                PlayerAction::SeekBy(delta) => match &on_seek_by {
+                    Some(on_seek_by) if media::position(&video).checked_add_signed(delta).is_none() => {
+                        on_seek_by.emit(delta);
+                    }
+                    _ => media::seek_by(&video, f64::from(delta)),
+                },
                 PlayerAction::ToggleFullscreen => {
                     if let Some(stage) = stage_ref.cast::<Element>() {
                         media::toggle_fullscreen(&stage);
@@ -652,6 +694,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         _ => None,
     };
     let progress_enabled = props.progress.is_some();
+    let report = props.on_playback.clone().map(|on_playback| (props.item.clone(), on_playback));
     {
         let player = Rc::clone(&player);
         let video = video.clone();
@@ -682,6 +725,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     });
                 });
                 let observer = player.progress.attach_session(&video, progress_enabled);
+                let reporter = report.map(|(title, on_playback)| PlaybackReporter::attach(&video, title, on_playback));
                 let holder = Rc::clone(&tracks_holder);
                 let guard = Rc::clone(&tracks_guard);
                 let generation = guard.borrow_mut().begin();
@@ -709,15 +753,15 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 });
                 *holder.borrow_mut() = Some(attached_tracks);
-                (title, heartbeat, observer, Rc::clone(&player.progress), holder)
+                (title, (heartbeat, reporter), observer, Rc::clone(&player.progress), holder)
             });
             move || {
-                if let Some((title, heartbeat, observer, progress, holder)) = running {
+                if let Some((title, timers, observer, progress, holder)) = running {
                     *holder.borrow_mut() = None;
                     if let Some((session_gen, obs)) = observer {
                         progress.detach_session(session_gen, obs);
                     }
-                    drop(heartbeat);
+                    drop(timers);
                     drop(title);
                 }
             }
@@ -789,7 +833,9 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let on_play_next = {
         let (next, on_next, ended, countdown) =
             (props.next_episode.clone(), props.on_next_episode.clone(), ended.clone(), countdown.clone());
+        let interval_ref = countdown_interval.clone();
         Callback::from(move |_: String| {
+            drop(interval_ref.borrow_mut().take());
             countdown.set(AutoplayCountdown::default());
             ended.set(false);
             if let Some(next) = &next {
@@ -799,7 +845,10 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     };
     let on_cancel_next = {
         let (panel_cancelled, countdown) = (panel_cancelled.clone(), countdown.clone());
+        let interval_ref = countdown_interval.clone();
         Callback::from(move |_: String| {
+            // Stop the timer now: its own count would otherwise fire until the cleanup runs.
+            drop(interval_ref.borrow_mut().take());
             panel_cancelled.set(true);
             countdown.set(AutoplayCountdown::default());
         })
@@ -835,7 +884,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         Html::default()
     };
     html! {
-        <div class="tp__web-player-stage" ref={stage_ref}>
+        <div class={classes!("tp__web-player-stage", props.position.as_ref().map(|_| "tp__web-player-stage--positioned"))}
+            ref={stage_ref}>
             <div class="tp__web-player-stage__screen">
                 {
                     match &*shown {
@@ -858,6 +908,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 }
                 { next_panel }
             </div>
+            { props.position.clone().unwrap_or_default() }
             <div class="tp__web-player-stage__toolbar">
                 { props.tools.clone() }
                 {

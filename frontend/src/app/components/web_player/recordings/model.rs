@@ -1,5 +1,7 @@
 use super::super::{
-    progress::{is_watched_position, progress_percent_clamped, resume_position_secs, PlayProgressTarget},
+    progress::{
+        is_watched_position, progress_list_complete, progress_percent_clamped, resume_position_secs, PlayProgressTarget,
+    },
     titles::PlayRequest,
 };
 use shared::model::{RecordingKind, RecordingTaskDto, TransferStatusDto, WatchProgressDto, WatchProgressKind};
@@ -196,13 +198,39 @@ pub fn recording_progress_percent(dto: &WatchProgressDto) -> Option<u32> {
     progress_percent_clamped(dto.position_secs, dto.duration_secs)
 }
 
+/// Load state of the recording positions list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordingProgressState {
+    /// Positions are being reloaded or could not be loaded yet; every entry is unknown.
+    #[default]
+    Loading,
+    /// Loaded, but a missing entry stays unknown, since the list was cut off.
+    Partial,
+    /// Loaded in full; a missing entry was never watched.
+    Complete,
+}
+
+/// Computes the load state for a fetched positions list.
+pub const fn recording_progress_state(received: usize) -> RecordingProgressState {
+    if progress_list_complete(received) {
+        RecordingProgressState::Complete
+    } else {
+        RecordingProgressState::Partial
+    }
+}
+
 /// Start position for the primary button: the resume position of a stored
-/// entry, `0` once loading proved there is none, `None` while still unknown.
-pub fn recording_resume_secs(dto: Option<&WatchProgressDto>, loaded: bool) -> Option<u32> {
-    dto.map_or_else(
-        || loaded.then_some(0),
-        |dto| Some(resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched)),
-    )
+/// entry once loaded, `0` once a complete load proved there is none, `None` while unknown.
+pub fn recording_resume_secs(dto: Option<&WatchProgressDto>, state: RecordingProgressState) -> Option<u32> {
+    match state {
+        RecordingProgressState::Loading => None,
+        RecordingProgressState::Partial => {
+            dto.map(|dto| resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched))
+        }
+        RecordingProgressState::Complete => {
+            dto.map_or(Some(0), |dto| Some(resume_position_secs(dto.position_secs, dto.duration_secs, dto.watched)))
+        }
+    }
 }
 
 /// Play request carrying the recording progress coordinates. `from_beginning`
@@ -210,10 +238,10 @@ pub fn recording_resume_secs(dto: Option<&WatchProgressDto>, loaded: bool) -> Op
 pub fn recording_play_request(
     task: &RecordingTaskDto,
     dto: Option<&WatchProgressDto>,
-    loaded: bool,
+    state: RecordingProgressState,
     from_beginning: bool,
 ) -> PlayRequest {
-    let start_secs = if from_beginning { Some(0) } else { recording_resume_secs(dto, loaded) };
+    let start_secs = if from_beginning { Some(0) } else { recording_resume_secs(dto, state) };
     PlayRequest::recording(
         task.id.clone(),
         headline(task),
@@ -518,38 +546,52 @@ mod tests {
     #[test]
     fn recording_resume_follows_the_movie_borders() {
         let dto = progress(29, Some(1000), false);
-        assert_eq!(recording_resume_secs(Some(&dto), true), Some(0));
+        assert_eq!(recording_resume_secs(Some(&dto), RecordingProgressState::Complete), Some(0));
         let dto = progress(30, Some(1000), false);
-        assert_eq!(recording_resume_secs(Some(&dto), true), Some(30));
+        assert_eq!(recording_resume_secs(Some(&dto), RecordingProgressState::Complete), Some(30));
         let dto = progress(950, Some(1000), false);
-        assert_eq!(recording_resume_secs(Some(&dto), true), Some(0));
+        assert_eq!(recording_resume_secs(Some(&dto), RecordingProgressState::Complete), Some(0));
         let dto = progress(300, Some(1000), true);
-        assert_eq!(recording_resume_secs(Some(&dto), true), Some(0));
-        assert_eq!(recording_resume_secs(None, true), Some(0));
-        assert_eq!(recording_resume_secs(None, false), None);
+        assert_eq!(recording_resume_secs(Some(&dto), RecordingProgressState::Complete), Some(0));
+        assert_eq!(recording_resume_secs(None, RecordingProgressState::Complete), Some(0));
+        assert_eq!(recording_resume_secs(None, RecordingProgressState::Loading), None);
+        assert_eq!(recording_resume_secs(None, RecordingProgressState::Partial), None);
         let dto = progress(500, None, false);
-        assert_eq!(recording_resume_secs(Some(&dto), false), Some(500));
+        assert_eq!(recording_resume_secs(Some(&dto), RecordingProgressState::Loading), None);
+        assert_eq!(recording_resume_secs(Some(&dto), RecordingProgressState::Partial), Some(500));
+    }
+
+    #[test]
+    fn a_full_page_of_positions_does_not_prove_a_missing_one() {
+        use super::super::super::progress::PROGRESS_LIST_LIMIT;
+
+        assert_eq!(recording_progress_state(0), RecordingProgressState::Complete);
+        assert_eq!(recording_progress_state(PROGRESS_LIST_LIMIT - 1), RecordingProgressState::Complete);
+        assert_eq!(recording_progress_state(PROGRESS_LIST_LIMIT), RecordingProgressState::Partial);
     }
 
     #[test]
     fn recording_play_request_carries_the_number_and_start_choice() {
         let mut item = finished("rec-9", RecordingKind::Vod, 1);
         item.program_title = Some("Film".to_string());
-        assert_eq!(recording_play_request(&item, None, true, false).progress, None);
+        assert_eq!(recording_play_request(&item, None, RecordingProgressState::Complete, false).progress, None);
         item.vod_id = Some(42);
         let dto = progress(600, Some(1200), false);
 
-        let resume = recording_play_request(&item, Some(&dto), true, false);
+        let resume = recording_play_request(&item, Some(&dto), RecordingProgressState::Complete, false);
         assert_eq!(resume.title, "Film");
         assert_eq!(
             resume.progress.map(|p| (p.kind, p.item_id, p.series_id, p.start_secs)),
             Some((WatchProgressKind::Recording, 42, None, Some(600)))
         );
 
-        let beginning = recording_play_request(&item, Some(&dto), true, true);
+        let beginning = recording_play_request(&item, Some(&dto), RecordingProgressState::Complete, true);
         assert_eq!(beginning.progress.map(|p| p.start_secs), Some(Some(0)));
 
-        let unloaded = recording_play_request(&item, None, false, false);
+        let unloaded = recording_play_request(&item, Some(&dto), RecordingProgressState::Loading, false);
         assert_eq!(unloaded.progress.map(|p| p.start_secs), Some(None));
+
+        let partial_missing = recording_play_request(&item, None, RecordingProgressState::Partial, false);
+        assert_eq!(partial_missing.progress.map(|p| p.start_secs), Some(None));
     }
 }

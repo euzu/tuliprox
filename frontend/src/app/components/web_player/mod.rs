@@ -1,3 +1,5 @@
+mod archive;
+mod archive_player;
 mod channels;
 mod controls;
 mod favourites;
@@ -12,6 +14,7 @@ mod titles_page;
 mod tracks;
 mod watching;
 
+pub use archive::*;
 pub use favourites::*;
 pub use home::*;
 pub use live::*;

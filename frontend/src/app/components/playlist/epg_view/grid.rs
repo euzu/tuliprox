@@ -9,7 +9,8 @@ use super::{
     row::{channel_cell_id, EpgRow},
 };
 use crate::{
-    i18n::{use_active_locale, use_translation},
+    app::components::web_player::is_playable_past,
+    i18n::use_translation,
     utils::{read_css_var_px, set_timeout},
 };
 use chrono::{Datelike, Local, TimeZone, Utc};
@@ -35,6 +36,10 @@ pub struct EpgGridProps {
     pub on_record: Callback<(usize, usize)>,
     /// `(channel key, Some(programme index))`, or `(channel key, None)` for the channel itself.
     pub on_focus: Callback<(usize, Option<usize>)>,
+    /// `(channel key, programme index)` of a playable past programme. Set: such programmes
+    /// are marked and their click or Enter goes here. Unset: they behave like every programme.
+    #[prop_or_default]
+    pub on_archive: Option<Callback<(usize, usize)>>,
     /// Key of the channel to mark, for example the one that plays.
     #[prop_or_default]
     pub active: Option<usize>,
@@ -56,6 +61,7 @@ impl std::fmt::Debug for EpgGridProps {
             .field("model", &self.model.as_ref().map(|m| Rc::as_ptr(&m.0)))
             .field("visible", &self.visible)
             .field("can_record", &self.can_record)
+            .field("on_archive", &self.on_archive.as_ref().map(|_| "set"))
             .field("active", &self.active)
             .field("resize_tick", &self.resize_tick)
             .finish_non_exhaustive()
@@ -69,6 +75,7 @@ impl PartialEq for EpgGridProps {
             && self.can_record == other.can_record
             && self.on_record == other.on_record
             && self.on_focus == other.on_focus
+            && self.on_archive == other.on_archive
             && self.active == other.active
             && self.on_end == other.on_end
             && self.resize_tick == other.resize_tick
@@ -157,7 +164,7 @@ fn update_now_line(
         return;
     };
     let now = Utc::now().timestamp();
-    if now >= start && now <= stop {
+    if now_in_window(now, start, stop) {
         let now_line_pos = min_to_px(now / 60 - start_window_min, pixels_per_min);
         let _ = now_line.style().set_property("width", &format!("{now_line_pos}px"));
         let _ = now_line.style().set_property("display", "block");
@@ -184,6 +191,22 @@ fn continues_load(previous: Option<&ModelRef>, current: Option<&ModelRef>) -> bo
 
 fn now_minute(start_window_min: i64) -> i64 { Utc::now().timestamp() / 60 - start_window_min }
 
+/// Whether now lies in the loaded window; outside it the now line stays hidden and nothing recenters.
+fn now_in_window(now: i64, start: i64, stop: i64) -> bool { now >= start && now <= stop }
+
+/// The current minute, so renders within it pass equal archive times to the rows.
+fn archive_now() -> i64 { Utc::now().timestamp() / 60 * 60 }
+
+/// The playable past programme at `pos`, when the cell holds one.
+fn archive_target(model: &EpgGridModel, visible: &[usize], pos: GridPos) -> Option<(usize, usize)> {
+    let index = pos.programme?;
+    let channel = model.channels.get(*visible.get(pos.row)?)?;
+    let programme = channel.programmes.get(index)?;
+    let playable =
+        is_playable_past(channel.has_catchup, channel.catchup_days, programme.start, programme.stop, archive_now());
+    playable.then_some((channel.key, index))
+}
+
 fn recompute_viewport(
     container_ref: &NodeRef,
     channels_ref: &NodeRef,
@@ -208,6 +231,8 @@ fn scroll_state(container: &HtmlElement) -> ScrollState {
 
 /// `(channel key, programme index)` a cell click or activation reports.
 type CellTarget = (usize, Option<usize>);
+/// Latest archive callback of the grid, when the parent set one.
+type ArchiveCallback = Rc<RefCell<Option<Callback<(usize, usize)>>>>;
 /// Visible row indices of the grid.
 type VisibleList = Rc<Vec<usize>>;
 /// Viewport recompute of the grid, called by the stable callbacks.
@@ -218,12 +243,12 @@ struct FocusContext {
     model: Rc<RefCell<Option<ModelRef>>>,
     visible: Rc<RefCell<VisibleList>>,
     on_focus: Rc<RefCell<Callback<CellTarget>>>,
+    on_archive: ArchiveCallback,
     on_end: Rc<RefCell<Option<Callback<()>>>>,
     recompute: Rc<RefCell<RecomputeFn>>,
     focus: Rc<RefCell<Option<GridPos>>>,
     pending: Rc<RefCell<Option<GridPos>>>,
     pending_end_total: Rc<RefCell<Option<usize>>>,
-    rtl: Rc<RefCell<bool>>,
     container: NodeRef,
     geometry: Rc<RefCell<Geometry>>,
 }
@@ -236,6 +261,15 @@ fn cell_element(container_ref: &NodeRef, pos: GridPos) -> Option<HtmlElement> {
     let root = container_ref.cast::<Element>()?;
     let element = root.query_selector(&cell_selector(pos)).ok().flatten()?;
     element.dyn_into::<HtmlElement>().ok()
+}
+
+/// Whether a press landed outside the grid, so pending keyboard focus is cancelled.
+fn press_is_outside_grid(container_ref: &NodeRef, target: Option<Element>) -> bool {
+    let Some(target) = target else { return false };
+    match container_ref.cast::<Element>() {
+        Some(root) => !root.contains(Some(&target)),
+        None => true,
+    }
 }
 
 /// Whether the grid may move the focus: it has it, or nothing has it because the focused cell is no
@@ -313,6 +347,12 @@ fn event_target_pos(event: &KeyboardEvent) -> Option<GridPos> {
 /// player keys behind the grid (Space pauses, Page keys change channel) stay calm.
 fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
     let key_name = event.key();
+    if key_name == "Tab" {
+        // Leaving the grid: a late render must not pull the focus back.
+        *ctx.pending.borrow_mut() = None;
+        *ctx.pending_end_total.borrow_mut() = None;
+        return;
+    }
     let activate = key_name == "Enter" || key_name == " " || key_name == "Spacebar";
     let grid_key = GridKey::from_key_name(&key_name);
     let combined = event.ctrl_key() || event.alt_key() || event.meta_key();
@@ -332,6 +372,13 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
         *ctx.focus.borrow_mut() = Some(current);
         apply_roving(&ctx.container, current);
         let channel_key = model.0.channels[visible[current.row]].key;
+        let on_archive = ctx.on_archive.borrow().clone();
+        if let Some(on_archive) = on_archive {
+            if let Some(target) = archive_target(&model.0, &visible, current) {
+                on_archive.emit(target);
+                return;
+            }
+        }
         ctx.on_focus.borrow().emit((channel_key, current.programme));
         return;
     }
@@ -345,15 +392,15 @@ fn handle_grid_key(event: KeyboardEvent, ctx: &FocusContext) {
     let from_min = ctx.container.cast::<HtmlElement>().map_or(0, |container| {
         (f64::from(container.scroll_left()) / ctx.geometry.borrow().pixels_per_min).floor() as i64
     });
-    let next = move_focus(visible.len(), times, current, key, *ctx.rtl.borrow(), from_min);
+    let next = move_focus(visible.len(), times, current, key, from_min);
     if next == current {
         // Past the last loaded row: ask for the next page and land on it when it arrives.
         if key == GridKey::Down && current.row + 1 == visible.len() {
-            if *ctx.pending_end_total.borrow() != Some(visible.len()) {
-                *ctx.pending_end_total.borrow_mut() = Some(visible.len());
-                if let Some(on_end) = ctx.on_end.borrow().clone() {
-                    on_end.emit(());
-                }
+            // Ask on every press: a page that failed or was dropped is asked for again,
+            // the parent ignores the ask while a page is already on its way.
+            *ctx.pending_end_total.borrow_mut() = Some(visible.len());
+            if let Some(on_end) = ctx.on_end.borrow().clone() {
+                on_end.emit(());
             }
             *ctx.pending.borrow_mut() = Some(GridPos { row: current.row + 1, programme: current.programme });
         }
@@ -410,7 +457,6 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     let viewport = use_state_eq(Viewport::default);
     let now_min = use_state_eq(|| 0i64);
     let translate = use_translation();
-    let is_rtl = use_active_locale().dir == "rtl";
     // Keyboard focus of the grid: the roving cell by visible position, a target the
     // scroll has yet to draw, and the latest values the stable callbacks read.
     let focus_cell = use_mut_ref(|| None::<GridPos>);
@@ -419,9 +465,9 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     let latest_model = use_mut_ref(|| None::<ModelRef>);
     let latest_visible: Rc<RefCell<VisibleList>> = use_mut_ref(|| Rc::new(Vec::new()));
     let latest_on_focus: Rc<RefCell<Callback<CellTarget>>> = use_mut_ref(Callback::<CellTarget>::noop);
+    let latest_on_archive = use_mut_ref(|| None::<Callback<(usize, usize)>>);
     let latest_on_end = use_mut_ref(|| None::<Callback<()>>);
     let latest_recompute: Rc<RefCell<RecomputeFn>> = use_mut_ref(|| Rc::new(|| {}) as RecomputeFn);
-    let latest_rtl = use_mut_ref(|| false);
 
     let epg_window: EpgWindow = props.model.as_ref().map(|m| (m.0.start, m.0.stop, m.0.start_window_min));
     let num_blocks = props.model.as_ref().map_or(0, |m| m.0.num_blocks);
@@ -446,12 +492,12 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
     *latest_model.borrow_mut() = props.model.clone();
     *latest_visible.borrow_mut() = Rc::clone(&props.visible);
     *latest_on_focus.borrow_mut() = props.on_focus.clone();
+    *latest_on_archive.borrow_mut() = props.on_archive.clone();
     *latest_on_end.borrow_mut() = props.on_end.clone();
     *latest_recompute.borrow_mut() = {
         let inner = Rc::clone(&recompute);
         Rc::new(move || inner()) as Rc<dyn Fn()>
     };
-    *latest_rtl.borrow_mut() = is_rtl;
     // The roving cell of this render, clamped to the loaded rows.
     let focus_pos: Option<GridPos> = match &props.model {
         Some(model_ref) if !props.visible.is_empty() => {
@@ -468,12 +514,12 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
         model: Rc::clone(&latest_model),
         visible: Rc::clone(&latest_visible),
         on_focus: Rc::clone(&latest_on_focus),
+        on_archive: Rc::clone(&latest_on_archive),
         on_end: Rc::clone(&latest_on_end),
         recompute: Rc::clone(&latest_recompute),
         focus: Rc::clone(&focus_cell),
         pending: Rc::clone(&pending_focus),
         pending_end_total: Rc::clone(&pending_end_total),
-        rtl: Rc::clone(&latest_rtl),
         container: container_ref.clone(),
         geometry: Rc::clone(&geometry),
     };
@@ -675,13 +721,14 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                         }
                     } else {
                         let clamped = clamp_grid_pos(&model_ref.0, &visible_render, Some(target), None);
+                        // Scroll first: a cell can be drawn yet sit below or past the fold.
+                        let geometry = *geometry_ref.borrow();
+                        scroll_to_cell(&container_ref, &geometry, &model_ref.0, &visible_render, clamped);
                         if apply_roving(&container_ref, clamped) {
                             *focus_cell_ref.borrow_mut() = Some(clamped);
                             *pending_focus_ref.borrow_mut() = None;
                             *pending_end_ref.borrow_mut() = None;
                         } else {
-                            let geometry = *geometry_ref.borrow();
-                            scroll_to_cell(&container_ref, &geometry, &model_ref.0, &visible_render, clamped);
                             recompute();
                         }
                     }
@@ -763,6 +810,52 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                     let _ = win.remove_event_listener_with_callback("resize", onresize.as_ref().unchecked_ref());
                 }
                 drop(onresize);
+            }
+        });
+    }
+
+    // A press outside the grid cancels pending keyboard focus, so a late render
+    // does not pull the focus back into the grid.
+    {
+        let container_ref = container_ref.clone();
+        let pending_focus_ref = pending_focus.clone();
+        let pending_end_ref = pending_end_total.clone();
+        use_effect_with((), move |()| {
+            let make_press = |container_ref: NodeRef,
+                              pending: Rc<RefCell<Option<GridPos>>>,
+                              pending_end: Rc<RefCell<Option<usize>>>| {
+                move |target: Option<Element>| {
+                    if press_is_outside_grid(&container_ref, target) {
+                        *pending.borrow_mut() = None;
+                        *pending_end.borrow_mut() = None;
+                    }
+                }
+            };
+            let on_mousedown = {
+                let press = make_press(container_ref.clone(), pending_focus_ref.clone(), pending_end_ref.clone());
+                Closure::wrap(Box::new(move |event: MouseEvent| {
+                    press(event.target().and_then(|t| t.dyn_into::<Element>().ok()));
+                }) as Box<dyn FnMut(MouseEvent)>)
+            };
+            let on_touchstart = {
+                let press = make_press(container_ref.clone(), pending_focus_ref.clone(), pending_end_ref.clone());
+                Closure::wrap(Box::new(move |event: TouchEvent| {
+                    press(event.target().and_then(|t| t.dyn_into::<Element>().ok()));
+                }) as Box<dyn FnMut(TouchEvent)>)
+            };
+            if let Some(win) = window() {
+                let _ = win.add_event_listener_with_callback("mousedown", on_mousedown.as_ref().unchecked_ref());
+                let _ = win.add_event_listener_with_callback("touchstart", on_touchstart.as_ref().unchecked_ref());
+            }
+            move || {
+                if let Some(win) = window() {
+                    // Detach before dropping the closures, as with the scroll listener.
+                    let _ = win.remove_event_listener_with_callback("mousedown", on_mousedown.as_ref().unchecked_ref());
+                    let _ =
+                        win.remove_event_listener_with_callback("touchstart", on_touchstart.as_ref().unchecked_ref());
+                }
+                drop(on_mousedown);
+                drop(on_touchstart);
             }
         });
     }
@@ -1132,6 +1225,7 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                 _ => None,
             };
             let visible = &props.visible[rows];
+            let archive_now_ts = archive_now();
             html! {
                 <>
                 <div class="tp__epg__channels" ref={channels_ref.clone()}>
@@ -1210,6 +1304,8 @@ pub fn EpgGrid(props: &EpgGridProps) -> Html {
                                     can_record={props.can_record}
                                     on_record={props.on_record.clone()}
                                     on_focus={props.on_focus.clone()}
+                                    on_archive={props.on_archive.clone()}
+                                    now_ts={archive_now_ts}
                                     row_index={row_pos}
                                     {tabbable_programme}
                                     on_cell_pressed={on_cell_pressed.clone()}
@@ -1257,6 +1353,7 @@ mod tests {
             can_record,
             on_record,
             on_focus,
+            on_archive: None,
             active: None,
             on_end: None,
             resize_tick,
@@ -1376,6 +1473,9 @@ mod tests {
             ),
             "on_focus"
         );
+        let mut with_archive = base();
+        with_archive.on_archive = Some(Callback::from(|_: (usize, usize)| {}));
+        assert_ne!(base(), with_archive, "on_archive");
         assert_ne!(
             base(),
             props(
@@ -1402,5 +1502,50 @@ mod tests {
             ),
             "children"
         );
+    }
+
+    #[test]
+    fn now_outside_the_window_is_not_in_it() {
+        assert!(now_in_window(100, 100, 200));
+        assert!(now_in_window(200, 100, 200));
+        assert!(now_in_window(150, 100, 200));
+        assert!(!now_in_window(99, 100, 200));
+        assert!(!now_in_window(201, 100, 200));
+    }
+
+    #[test]
+    fn archive_target_is_only_a_finished_playable_programme() {
+        use shared::model::{UserLiveGuideChannelDto, UserLiveGuideProgrammeDto};
+        let now = archive_now();
+        let programme = |start_ts: i64, stop_ts: i64| UserLiveGuideProgrammeDto {
+            start: String::new(),
+            start_ts,
+            stop: String::new(),
+            stop_ts,
+            title: "P".to_string(),
+        };
+        let row = UserLiveGuideChannelDto {
+            virtual_id: 7,
+            name: "Chan".to_string(),
+            channel_no: 7,
+            logo: String::new(),
+            group: "News".to_string(),
+            epg_channel_id: None,
+            has_catchup: true,
+            catchup_days: Some(7),
+            programmes: vec![
+                programme(now - 7200, now - 3600),
+                programme(now - 600, now + 600),
+                programme(now + 3600, now + 7200),
+            ],
+        };
+        let model = EpgGridModel::for_window(now - 7200, now + 7200).with_page(&[row], |_| 0);
+        let visible = vec![0];
+        let at = |programme: Option<usize>| GridPos { row: 0, programme };
+        assert_eq!(archive_target(&model, &visible, at(Some(0))), Some((0, 0)), "past");
+        assert_eq!(archive_target(&model, &visible, at(Some(1))), None, "running");
+        assert_eq!(archive_target(&model, &visible, at(Some(2))), None, "future");
+        assert_eq!(archive_target(&model, &visible, at(None)), None, "channel cell");
+        assert_eq!(archive_target(&model, &visible, GridPos { row: 9, programme: Some(0) }), None, "no row");
     }
 }

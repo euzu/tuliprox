@@ -1,7 +1,14 @@
 use crate::services::SaveProgressOutcome;
+use futures::{channel::oneshot, future::select};
 use gloo_timers::future::TimeoutFuture;
 use shared::model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto};
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::Future,
+    pin::pin,
+    rc::Rc,
+};
 
 pub const RESUME_MIN_SECS: u32 = 30;
 pub const WATCHED_PERCENT: u64 = 95;
@@ -10,12 +17,17 @@ pub const SAVE_MIN_DELTA_SECS: u32 = 5;
 pub const PROGRESS_LIST_LIMIT: usize = 200;
 const SAVE_WAIT_STEP_MS: u32 = 50;
 const SAVE_WAIT_STEPS: usize = 40;
+const STUCK_SAVE_MS: u32 = 10_000;
+
+/// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
+pub const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
 
 /// Page-visit gate stopping progress requests after the first `403 Forbidden`.
 #[derive(Debug, Clone, Default)]
 pub struct WebProgressGate {
     forbidden: Rc<Cell<bool>>,
     saves: Rc<Cell<usize>>,
+    waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
 }
 
 impl PartialEq for WebProgressGate {
@@ -29,16 +41,42 @@ impl WebProgressGate {
 
     pub fn save_started(&self) { self.saves.set(self.saves.get() + 1); }
 
-    pub fn save_ended(&self) { self.saves.set(self.saves.get().saturating_sub(1)); }
+    pub fn save_ended(&self) {
+        let next = self.saves.get().saturating_sub(1);
+        self.saves.set(next);
+        if next == 0 {
+            for tx in self.waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
+        }
+    }
 
     /// Lets the position of the title just left reach the server before it is read again.
-    pub async fn saves_done(&self) {
+    /// Returns `true` when all open saves ended before the wait ran out.
+    pub async fn saves_done(&self) -> bool { self.wait_saves_with(TimeoutFuture::new).await }
+
+    async fn wait_saves_with<F: Future<Output = ()>>(&self, mut wait: impl FnMut(u32) -> F) -> bool {
         for _ in 0..SAVE_WAIT_STEPS {
             if self.saves.get() == 0 {
-                return;
+                return true;
             }
-            TimeoutFuture::new(SAVE_WAIT_STEP_MS).await;
+            wait(SAVE_WAIT_STEP_MS).await;
         }
+        self.saves.get() == 0
+    }
+
+    /// Waits until no save is open, or so long that the open one will not come back any more.
+    pub async fn when_saves_done(&self) {
+        select(pin!(self.all_saves_done()), TimeoutFuture::new(STUCK_SAVE_MS)).await;
+    }
+
+    async fn all_saves_done(&self) {
+        if self.saves.get() == 0 {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiters.borrow_mut().push(tx);
+        let _ = rx.await;
     }
 }
 
@@ -627,5 +665,28 @@ mod tests {
         assert_eq!(state.record_sample(sample(5, Some(1000), false)), None);
         assert_eq!(state.flush_active(Some(sample(20, Some(1000), false))), None);
         assert!(state.prepare_leave_keepalive(Some(sample(25, Some(1000), false))).is_none());
+    }
+
+    #[test]
+    fn gate_saves_done_reports_whether_open_saves_finished() {
+        use futures::{executor::block_on, FutureExt};
+
+        let gate = WebProgressGate::default();
+        assert!(block_on(gate.wait_saves_with(|_| async {})));
+
+        gate.save_started();
+        let mut polls = 0usize;
+        let done = block_on(gate.wait_saves_with(|_| {
+            polls += 1;
+            async {}
+        }));
+        assert!(!done);
+        assert_eq!(polls, SAVE_WAIT_STEPS);
+
+        let mut waiting = pin!(gate.all_saves_done());
+        assert_eq!(waiting.as_mut().now_or_never(), None);
+        gate.save_ended();
+        assert_eq!(waiting.as_mut().now_or_never(), Some(()));
+        assert!(block_on(gate.wait_saves_with(|_| async {})));
     }
 }

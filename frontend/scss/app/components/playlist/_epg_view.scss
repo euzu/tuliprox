@@ -271,9 +271,28 @@ $epg-border-size: 4px;
     }
 
     &-title {
+      display: flex;
+      align-items: center;
+      gap: var(--gap-micro);
       overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+
+      &-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+
+    &-archive {
+      display: inline-flex;
+      flex: 0 0 auto;
+      color: var(--epg-program-time-color);
+
+      .svg-icon {
+        width: var(--font-size-sm);
+        height: var(--font-size-sm);
+        fill: currentColor;
+      }
     }
 
     &-active {

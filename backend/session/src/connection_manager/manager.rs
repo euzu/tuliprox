@@ -171,6 +171,11 @@ impl ConnectionManager {
         notify_capacity(self.capacity_notify.as_ref());
     }
 
+    /// Waits until no provider connection is counted for `addr` any more. False when that took longer than `timeout`.
+    pub async fn wait_for_provider_release(&self, addr: &SocketAddr, timeout: std::time::Duration) -> bool {
+        self.provider_manager.wait_for_addr_release(addr, timeout).await
+    }
+
     /// Cleans up user/session/stream state for a forced close without releasing the provider slot.
     /// The provider release is deferred to `release_provider_deferred` which waits for the TCP
     /// connection to close, preventing a race where a new request acquires the same provider

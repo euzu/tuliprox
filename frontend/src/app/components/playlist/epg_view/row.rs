@@ -2,7 +2,10 @@ use super::{
     layout::min_to_px,
     model::{visible_programme_range, EpgGridChannel},
 };
-use crate::app::components::IconButton;
+use crate::{
+    app::components::{web_player::is_playable_past, AppIcon, IconButton},
+    i18n::use_translation,
+};
 use std::rc::Rc;
 use web_sys::MouseEvent;
 use yew::{classes, component, html, AttrValue, Callback, Html, Properties};
@@ -31,6 +34,10 @@ pub(super) struct EpgRowProps {
     pub on_record: Callback<(usize, usize)>,
     /// `(channel key, Some(programme index))`: the programme the user clicked.
     pub on_focus: Callback<(usize, Option<usize>)>,
+    /// `(channel key, programme index)` of a playable past programme; `None` marks nothing.
+    pub on_archive: Option<Callback<(usize, usize)>>,
+    /// Current minute as unix seconds; the playable rule reads it.
+    pub now_ts: i64,
     /// Position of this row in the visible list, for the grid keyboard data.
     pub row_index: usize,
     /// Programme holding the roving tabindex 0 of this row, if any.
@@ -50,6 +57,8 @@ impl PartialEq for EpgRowProps {
             && self.can_record == other.can_record
             && self.on_record == other.on_record
             && self.on_focus == other.on_focus
+            && self.on_archive == other.on_archive
+            && self.now_ts == other.now_ts
             && self.row_index == other.row_index
             && self.tabbable_programme == other.tabbable_programme
             && self.on_cell_pressed == other.on_cell_pressed
@@ -58,6 +67,7 @@ impl PartialEq for EpgRowProps {
 
 #[component]
 pub(super) fn EpgRow(props: &EpgRowProps) -> Html {
+    let translate = use_translation();
     let channel = &props.channel;
     let ppm = props.pixels_per_min;
     let programmes = visible_programme_range(channel, props.from_min, props.to_min)
@@ -90,10 +100,28 @@ pub(super) fn EpgRow(props: &EpgRowProps) -> Html {
                 html! {}
             };
             let on_focus = props.on_focus.clone();
+            let on_archive = props.on_archive.clone();
             let on_cell_pressed = props.on_cell_pressed.clone();
             let focus_key = channel.key;
             let tabindex = if props.tabbable_programme == Some(idx) { 0 } else { -1 };
-            let accessible_name = format!("{}, {}", programme.title, programme.time_label);
+            let playable = on_archive.is_some()
+                && is_playable_past(
+                    channel.has_catchup,
+                    channel.catchup_days,
+                    programme.start,
+                    programme.stop,
+                    props.now_ts,
+                );
+            let accessible_name = if playable {
+                format!(
+                    "{}, {}, {}",
+                    programme.title,
+                    programme.time_label,
+                    translate.t("LABEL.WEB_PLAYER_PLAY_ARCHIVE")
+                )
+            } else {
+                format!("{}, {}", programme.title, programme.time_label)
+            };
             let row_index = props.row_index;
             html! {
                 <>
@@ -104,10 +132,21 @@ pub(super) fn EpgRow(props: &EpgRowProps) -> Html {
                      data-epg-row={row_index.to_string()} data-epg-prog={idx.to_string()}
                      onclick={Callback::from(move |_: MouseEvent| {
                          on_cell_pressed.emit((focus_key, Some(idx)));
-                         on_focus.emit((focus_key, Some(idx)));
+                         if playable {
+                             if let Some(on_archive) = &on_archive {
+                                 on_archive.emit((focus_key, idx));
+                             }
+                         } else {
+                             on_focus.emit((focus_key, Some(idx)));
+                         }
                      })}>
                     <div class="tp__epg__program-time">{ &*programme.time_label }</div>
-                    <div class="tp__epg__program-title">{ &*programme.title }</div>
+                    <div class="tp__epg__program-title">
+                        if playable {
+                            <span class="tp__epg__program-archive" aria-hidden="true"><AppIcon name="Play" /></span>
+                        }
+                        <span class="tp__epg__program-title-text">{ &*programme.title }</span>
+                    </div>
                 </div>
                 { record_button }
                 </>

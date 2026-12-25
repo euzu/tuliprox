@@ -128,6 +128,10 @@ export function seekTo(video, seconds) {
     : seconds;
 }
 
+export function position(video) {
+  return Math.floor(video.currentTime || 0);
+}
+
 export function saveProgressOnLeave(url, token, bodyJson) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -290,12 +294,15 @@ export function observeTracks(video, onChange) {
     .map((track, index) => ({ track, index }))
     .filter(({ track }) => TEXT_KINDS.includes(track.kind));
 
+  const hlsTrackId = (prefix, track, index) =>
+    `${prefix}-${encodeURIComponent(String(track.groupId ?? ''))}:${track.id ?? index}`;
+
   // The entries as the caller sees them; hls.js entries win over their textTrack doubles.
   function readEntries() {
     const hlsAudio = session?.hls.audioTracks ?? [];
     const audio = hlsAudio.length
       ? hlsAudio.map((track, index) => ({
-          id: `hls-audio-${track.id ?? index}`,
+          id: hlsTrackId('hls-audio', track, index),
           name: track.name ?? '',
           language: track.lang ?? '',
           selected: session.hls.audioTrack === index,
@@ -318,7 +325,7 @@ export function observeTracks(video, onChange) {
     const hlsSubtitles = session?.hls.subtitleTracks ?? [];
     const seen = new Set(hlsSubtitles.map(track => trackKey(track.lang, track.name)));
     const subtitles = hlsSubtitles.map((track, index) => ({
-      id: `hls-subtitle-${track.id ?? index}`,
+      id: hlsTrackId('hls-subtitle', track, index),
       name: track.name ?? '',
       language: track.lang ?? '',
       selected: session.hls.subtitleTrack === index,
@@ -328,7 +335,7 @@ export function observeTracks(video, onChange) {
       index,
     }));
     for (const { track, index } of readTextTracks()) {
-      if (seen.has(trackKey(track.language, track.label))) continue;
+      if (track.kind === 'subtitles' && seen.has(trackKey(track.language, track.label))) continue;
       subtitles.push({
         id: `text-${index}`,
         name: track.label ?? '',

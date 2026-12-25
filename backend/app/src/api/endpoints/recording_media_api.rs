@@ -170,10 +170,13 @@ pub(crate) struct ResolvedMedia {
     recording_root: PathBuf,
     size: u64,
     clip: Option<tuliprox_repository::recording_repository::RecordingClip>,
+    title: String,
 }
 
 impl ResolvedMedia {
     pub(crate) fn path(&self) -> &Path { &self.abs_path }
+
+    pub(crate) fn title(&self) -> &str { &self.title }
 
     /// The bytes of the file that belong to the recording.
     pub(crate) fn stretch(&self) -> std::ops::Range<u64> {
@@ -383,7 +386,13 @@ pub(crate) async fn resolve_for_open<'a>(
     } else {
         (file_meta.len(), None)
     };
-    Ok(ResolvedMedia { abs_path, recording_root, size, clip })
+    let title = meta
+        .program_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty())
+        .map_or_else(|| recording.filename.clone(), ToString::to_string);
+    Ok(ResolvedMedia { abs_path, recording_root, size, clip, title })
 }
 
 /// `GET /library/recording/playback/{uuid}` — supports HTTP Range

@@ -23,6 +23,9 @@ pub struct EpgGridChannel {
     pub title: Rc<str>,
     pub title_lc: String,
     pub icon: Option<Arc<str>>,
+    /// Archive of the channel, when the source data carries it (the web player guide).
+    pub has_catchup: bool,
+    pub catchup_days: Option<u32>,
     /// Sorted by start.
     pub programmes: Vec<EpgGridProgramme>,
     /// Running maximum of `right_min`, same length as `programmes`.
@@ -167,6 +170,8 @@ where
         title_lc: title.to_lowercase(),
         title,
         icon: src.icon,
+        has_catchup: false,
+        catchup_days: None,
         programmes,
         max_stop_prefix,
     }
@@ -269,6 +274,8 @@ impl EpgGridModel {
                 self.start_window_min,
                 &mut offset_secs,
             );
+            channel.has_catchup = row.has_catchup;
+            channel.catchup_days = row.catchup_days;
             // Programmes may begin before the window and end after it.
             for programme in &mut channel.programmes {
                 programme.left_min = programme.left_min.clamp(0, last_min);
@@ -408,6 +415,7 @@ mod tests {
             group: "News".to_string(),
             epg_channel_id: None,
             has_catchup: false,
+            catchup_days: None,
             programmes: programmes.iter().map(programme).collect(),
         }
     }
@@ -430,6 +438,18 @@ mod tests {
         assert!(second.continues(&first));
         assert!(!first.continues(&empty));
         assert!(!empty.with_page(&[guide_channel(7, &[])], |_| 0).continues(&first));
+    }
+
+    #[test]
+    fn a_guide_page_carries_the_archive_of_its_channels() {
+        let base = 36_000;
+        let mut row = guide_channel(7, &[]);
+        row.has_catchup = true;
+        row.catchup_days = Some(7);
+        let model = EpgGridModel::for_window(base, base + 7200).with_page(&[row], |_| 0);
+        assert_eq!((model.channels[0].has_catchup, model.channels[0].catchup_days), (true, Some(7)));
+        let plain = EpgGridModel::from_epg_tv(&tv(&[]), |_| 0);
+        assert_eq!((plain.channels[0].has_catchup, plain.channels[0].catchup_days), (false, None));
     }
 
     #[test]

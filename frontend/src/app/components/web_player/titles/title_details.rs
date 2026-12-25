@@ -2,8 +2,8 @@ use super::{
     super::{
         home::is_forbidden_error,
         progress::{
-            episode_progress_percent, format_playback_time, resume_position_secs, PlayProgressTarget,
-            PROGRESS_LIST_LIMIT,
+            episode_progress_percent, format_playback_time, progress_list_complete, resume_position_secs,
+            PlayProgressTarget, PROGRESS_LIST_LIMIT,
         },
         WebProgressGate,
     },
@@ -98,6 +98,7 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
 
     let episode = &props.episode;
     let play_title = episode_play_title(&props.series_title, episode);
+    let heading = format!("{}. {}", episode.episode, episode_name(episode));
     let aria_label = translate
         .t("LABEL.WEB_PLAYER_PLAY_EPISODE")
         .replace("{episode}", &episode.episode.to_string())
@@ -151,9 +152,7 @@ fn EpisodeCard(props: &EpisodeCardProps) -> Html {
             </div>
             <div class="tp__web-titles-details__episode-body">
                 <div class="tp__web-titles-details__episode-head">
-                    <span class="tp__web-titles-details__episode-title">
-                        { format!("{}. {}", episode.episode, episode_name(episode)) }
-                    </span>
+                    <span class="tp__web-titles-details__episode-title" title={heading.clone()}>{ heading }</span>
                     if let Some(duration) = episode.duration.as_deref().filter(|d| !d.trim().is_empty()) {
                         <span class="tp__web-titles-details__episode-duration">{ duration }</span>
                     }
@@ -618,9 +617,6 @@ fn use_title_detail_loader(
     (state, standalone_backdrop)
 }
 
-/// Whether a list of the newest positions holds all of them; a full page may have cut older ones off.
-const fn progress_list_complete(received: usize) -> bool { received < PROGRESS_LIST_LIMIT }
-
 /// Notes a user without the right to save positions; every other error leaves them unknown.
 fn forbidden(gate: &WebProgressGate, err: &Error) -> bool {
     let forbidden = is_forbidden_error(err);
@@ -663,7 +659,11 @@ fn use_title_progress_loader(
             let (guard, gate, service) = (guard.clone(), gate.clone(), Rc::clone(&service));
             let (movie_h, episodes_h, loaded_h) = (movie_h.clone(), episodes_h.clone(), loaded_h.clone());
             spawn_local(async move {
-                gate.saves_done().await;
+                // Until then the player asks for the position itself.
+                gate.when_saves_done().await;
+                if !guard.borrow().is_current(gen) {
+                    return;
+                }
                 // Only a full answer proves that nothing is stored. Without one the player asks again at the start.
                 let complete = match kind {
                     TitleKind::Movies => {
@@ -799,13 +799,6 @@ pub fn TitleDetails(props: &TitleDetailsProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_full_page_of_positions_does_not_prove_a_missing_one() {
-        assert!(progress_list_complete(0));
-        assert!(progress_list_complete(PROGRESS_LIST_LIMIT - 1));
-        assert!(!progress_list_complete(PROGRESS_LIST_LIMIT));
-    }
 
     #[test]
     fn only_a_refused_read_counts_as_an_answer() {

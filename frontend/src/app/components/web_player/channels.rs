@@ -82,6 +82,7 @@ pub(super) fn favourites_page_to_live_page(page: PlayerFavouritesPageDto) -> Use
             group: item.group,
             epg_channel_id: None,
             has_catchup: false,
+            catchup_days: None,
         })
         .collect();
     UserLivePageDto { items, next_offset: page.next_offset }
@@ -140,6 +141,8 @@ pub(super) enum Page {
 pub(super) enum ChannelAction {
     /// Opens a group, with programmes when there is a window for them.
     Open(LiveGroup, Option<GuideWindow>),
+    /// Shows another day of the open guide: the group starts over with this window.
+    Day(GuideWindow),
     /// The end of the list is in view.
     More,
     /// Asks again after a failure.
@@ -157,6 +160,7 @@ fn channel_of(row: UserLiveGuideChannelDto) -> UserLiveChannelDto {
         group: row.group,
         epg_channel_id: row.epg_channel_id,
         has_catchup: row.has_catchup,
+        catchup_days: row.catchup_days,
     }
 }
 
@@ -200,6 +204,20 @@ impl Reducible for ChannelList {
                 let (serial, guide) = (self.serial.wrapping_add(1), window.map(Guide::new));
                 Rc::new(Self { group: Some(group), guide, loading: Some(0), serial, ..Self::default() })
             }
+            ChannelAction::Day(window) => {
+                let Some(group) = self.group.clone() else { return self };
+                if self.guide.is_none() {
+                    return self;
+                }
+                let serial = self.serial.wrapping_add(1);
+                Rc::new(Self {
+                    group: Some(group),
+                    guide: Some(Guide::new(window)),
+                    loading: Some(0),
+                    serial,
+                    ..Self::default()
+                })
+            }
             ChannelAction::More => match self.more() {
                 Some(offset) => Rc::new(Self { loading: Some(offset), ..(*self).clone() }),
                 None => self,
@@ -237,6 +255,7 @@ mod tests {
             group: "News".to_string(),
             epg_channel_id: None,
             has_catchup: false,
+            catchup_days: None,
         };
         Page::Channels(UserLivePageDto { items: ids.map(channel).collect(), next_offset })
     }
@@ -320,6 +339,7 @@ mod tests {
                     group: "News".to_string(),
                     epg_channel_id: None,
                     has_catchup: false,
+                    catchup_days: None,
                 },
                 Vec::new(),
             )
@@ -347,6 +367,27 @@ mod tests {
         );
         let guide = list.guide.as_ref().expect("guide");
         assert_eq!((ids(&list), guide.model.0.channels.len(), guide.visible.len()), (vec![1, 2, 3], 3, 3));
+    }
+
+    #[test]
+    fn another_guide_day_starts_the_group_over_and_drops_late_pages() {
+        let list = after(
+            ChannelList::default(),
+            vec![ChannelAction::Open(named("News"), Some((0, 7200))), ChannelAction::Loaded(1, page(1..3, None))],
+        );
+        let list = after(list, vec![ChannelAction::Day((-86_400, -79_200))]);
+        assert_eq!(
+            list.request(),
+            Some(PageRequest { serial: 2, group: named("News"), offset: 0, window: Some((-86_400, -79_200)) })
+        );
+        assert_eq!(ids(&list), Vec::<u32>::new());
+
+        let list = after(list, vec![ChannelAction::Loaded(1, page(1..3, None))]);
+        assert_eq!(ids(&list), Vec::<u32>::new(), "the late page of the old day is dropped");
+
+        let channels_only = after(ChannelList::default(), vec![ChannelAction::Open(named("News"), None)]);
+        let unchanged = after(channels_only.clone(), vec![ChannelAction::Day((0, 7200))]);
+        assert_eq!(unchanged.request(), channels_only.request());
     }
 
     #[test]
@@ -415,6 +456,7 @@ mod tests {
                     group: "News".to_string(),
                     epg_channel_id: None,
                     has_catchup: false,
+                    catchup_days: None,
                 })
             })
             .collect();

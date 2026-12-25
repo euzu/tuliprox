@@ -51,6 +51,9 @@ pub struct UserLiveChannelDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epg_channel_id: Option<String>,
     pub has_catchup: bool,
+    /// Days the archive of the channel reaches back, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_days: Option<u32>,
 }
 
 /// Lean EPG programme entry returned inside `GET /api/v1/me/live/guide`.
@@ -74,6 +77,9 @@ pub struct UserLiveGuideChannelDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epg_channel_id: Option<String>,
     pub has_catchup: bool,
+    /// Days the archive of the channel reaches back, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_days: Option<u32>,
     pub programmes: Vec<UserLiveGuideProgrammeDto>,
 }
 
@@ -88,6 +94,7 @@ impl UserLiveGuideChannelDto {
             group: channel.group,
             epg_channel_id: channel.epg_channel_id,
             has_catchup: channel.has_catchup,
+            catchup_days: channel.catchup_days,
             programmes,
         }
     }

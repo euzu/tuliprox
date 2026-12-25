@@ -7,7 +7,7 @@ use crate::{
     utils::{get_local_storage_item, set_local_storage_item},
 };
 use std::rc::Rc;
-use web_sys::{Element, MouseEvent};
+use web_sys::{Element, HtmlElement, MouseEvent};
 use yew::prelude::*;
 
 /// localStorage key of the last chosen sound language.
@@ -16,6 +16,10 @@ pub(super) const AUDIO_LANGUAGE_KEY: &str = "tp-webplayer-audio-language";
 pub(super) const SUBTITLE_LANGUAGE_KEY: &str = "tp-webplayer-subtitle-language";
 /// The stored value when the user last chose subtitles off.
 const SUBTITLE_OFF: &str = "off";
+/// Prefix for a stored language code.
+const LANG_PREFIX: &str = "lang:";
+/// Prefix for a stored track name (used when the track has no language).
+const NAME_PREFIX: &str = "name:";
 /// Menu item name of the subtitles off entry.
 const OFF_ITEM: &str = "off";
 
@@ -27,17 +31,29 @@ pub(super) enum TrackPreference {
     Unset,
     /// Subtitles off.
     Off,
-    /// A language (normalized) or, for a track without one, its name in lower case.
+    /// A normalized language code.
     Language(String),
+    /// Lowercased name of a track without a language.
+    Name(String),
 }
 
 /// The preference for a stored value. Only subtitles know the off choice.
 pub(super) fn parse_preference(stored: Option<&str>, allow_off: bool) -> TrackPreference {
-    match stored.map(str::trim).filter(|value| !value.is_empty()) {
-        None => TrackPreference::Unset,
-        Some(value) if allow_off && value.eq_ignore_ascii_case(SUBTITLE_OFF) => TrackPreference::Off,
-        Some(value) => TrackPreference::Language(normalize_language(value)),
+    let Some(value) = stored.map(str::trim).filter(|value| !value.is_empty()) else {
+        return TrackPreference::Unset;
+    };
+    if allow_off && value.eq_ignore_ascii_case(SUBTITLE_OFF) {
+        return TrackPreference::Off;
     }
+    if let Some(rest) = value.strip_prefix(LANG_PREFIX) {
+        let lang = normalize_language(rest);
+        return if lang.is_empty() { TrackPreference::Unset } else { TrackPreference::Language(lang) };
+    }
+    if let Some(rest) = value.strip_prefix(NAME_PREFIX) {
+        let name = rest.trim().to_ascii_lowercase();
+        return if name.is_empty() { TrackPreference::Unset } else { TrackPreference::Name(name) };
+    }
+    TrackPreference::Unset
 }
 
 /// The primary language subtag in lower case, with common three-letter codes folded to two letters.
@@ -66,20 +82,27 @@ pub(super) fn normalize_language(code: &str) -> String {
 /// What is stored for a chosen track: its language, or its name when it has none.
 pub(super) fn preference_value(track: &VideoTrack) -> String {
     let language = normalize_language(&track.language);
-    if language.is_empty() {
-        track.name.trim().to_ascii_lowercase()
+    if !language.is_empty() {
+        return format!("{LANG_PREFIX}{language}");
+    }
+    let name = track.name.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        String::new()
     } else {
-        language
+        format!("{NAME_PREFIX}{name}")
     }
 }
 
-/// Whether `track` is the one `stored` asks for: by language, by stored value or by name.
-fn matches_stored(track: &VideoTrack, stored: &str) -> bool {
-    let wanted = normalize_language(stored);
-    !wanted.is_empty()
-        && (normalize_language(&track.language) == wanted
-            || preference_value(track) == wanted
-            || track.name.trim().to_ascii_lowercase() == wanted)
+/// Whether `track` matches the stored preference.
+fn matches_preference(track: &VideoTrack, wanted: &TrackPreference) -> bool {
+    match wanted {
+        TrackPreference::Unset | TrackPreference::Off => false,
+        TrackPreference::Language(lang) => {
+            let wanted = normalize_language(lang);
+            !wanted.is_empty() && normalize_language(&track.language) == wanted
+        }
+        TrackPreference::Name(name) => !name.is_empty() && track.name.trim().to_ascii_lowercase() == *name,
+    }
 }
 
 /// The index of the chosen entry, or `None` when no entry is chosen.
@@ -103,10 +126,14 @@ pub(super) fn track_label(track: &VideoTrack, language_name: Option<&str>, fallb
     }
 }
 
-/// The track a stored language asks for: the default one of that language, else a forced one, else the first.
-fn preferred_index(tracks: &[VideoTrack], stored: &str) -> Option<usize> {
-    let matching: Vec<usize> =
-        tracks.iter().enumerate().filter(|(_, track)| matches_stored(track, stored)).map(|(index, _)| index).collect();
+/// The track a stored preference asks for: the default one matching it, else a forced one, else the first.
+fn preferred_index(tracks: &[VideoTrack], wanted: &TrackPreference) -> Option<usize> {
+    let matching: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| matches_preference(track, wanted))
+        .map(|(index, _)| index)
+        .collect();
     matching
         .iter()
         .copied()
@@ -120,7 +147,7 @@ pub(super) fn desired_choice(tracks: &[VideoTrack], preference: &TrackPreference
     match preference {
         TrackPreference::Unset => None,
         TrackPreference::Off => selected_index(tracks).map(|_| None),
-        TrackPreference::Language(stored) => preferred_index(tracks, stored)
+        TrackPreference::Language(_) | TrackPreference::Name(_) => preferred_index(tracks, preference)
             .and_then(|index| (selected_index(tracks) != Some(index)).then(|| Some(tracks[index].id.clone()))),
     }
 }
@@ -216,38 +243,61 @@ pub(super) fn WebPlayerTracks(props: &WebPlayerTracksProps) -> Html {
     let popup_anchor = use_state(|| None::<Element>);
     let audio_anchor = use_node_ref();
     let subtitle_anchor = use_node_ref();
+    let audio_button_ref = use_node_ref();
+    let subtitle_button_ref = use_node_ref();
+    let return_focus = use_mut_ref(|| None::<NodeRef>);
 
     let on_close = {
-        let open_menu = open_menu.clone();
-        use_callback((), move |(), ()| open_menu.set(None))
+        let (open_menu, return_focus) = (open_menu.clone(), return_focus.clone());
+        use_callback((), move |(), ()| {
+            open_menu.set(None);
+            if let Some(button_ref) = return_focus.borrow_mut().take() {
+                if let Some(button) = button_ref.cast::<HtmlElement>() {
+                    let _ = button.focus();
+                }
+            }
+        })
     };
     let on_open_audio = {
-        let (open_menu, popup_anchor, audio_anchor) = (open_menu.clone(), popup_anchor.clone(), audio_anchor.clone());
+        let (open_menu, popup_anchor, audio_anchor, audio_button_ref, return_focus) = (
+            open_menu.clone(),
+            popup_anchor.clone(),
+            audio_anchor.clone(),
+            audio_button_ref.clone(),
+            return_focus.clone(),
+        );
         use_callback((), move |_: String, ()| {
+            *return_focus.borrow_mut() = Some(audio_button_ref.clone());
             popup_anchor.set(audio_anchor.cast::<Element>());
             open_menu.set(Some(TrackMenu::Audio));
         })
     };
     let on_open_subtitles = {
-        let (open_menu, popup_anchor, subtitle_anchor) =
-            (open_menu.clone(), popup_anchor.clone(), subtitle_anchor.clone());
+        let (open_menu, popup_anchor, subtitle_anchor, subtitle_button_ref, return_focus) = (
+            open_menu.clone(),
+            popup_anchor.clone(),
+            subtitle_anchor.clone(),
+            subtitle_button_ref.clone(),
+            return_focus.clone(),
+        );
         use_callback((), move |_: String, ()| {
+            *return_focus.borrow_mut() = Some(subtitle_button_ref.clone());
             popup_anchor.set(subtitle_anchor.cast::<Element>());
             open_menu.set(Some(TrackMenu::Subtitles));
         })
     };
     let on_audio_picked = {
-        let (emit, open_menu) = (props.on_choose_audio.clone(), open_menu.clone());
+        let (emit, on_close) = (props.on_choose_audio.clone(), on_close.clone());
         use_callback(props.on_choose_audio.clone(), move |(name, _event): (String, MouseEvent), _| {
             emit.emit(name);
-            open_menu.set(None);
+            on_close.emit(());
         })
     };
     let on_subtitle_picked = {
-        let (emit, open_menu) = (props.on_choose_subtitle.clone(), open_menu.clone());
+        let (emit, on_close) = (props.on_choose_subtitle.clone(), on_close.clone());
         use_callback(props.on_choose_subtitle.clone(), move |(name, _event): (String, MouseEvent), _| {
             emit.emit(if name == OFF_ITEM { None } else { Some(name) });
-            open_menu.set(None);
+            on_close.emit(());
         })
     };
 
@@ -260,6 +310,7 @@ pub(super) fn WebPlayerTracks(props: &WebPlayerTracksProps) -> Html {
         html! {
             <span class="tp__web-player-tracks__anchor" ref={audio_anchor.clone()}>
                 <TextButton
+                    button_ref={Some(audio_button_ref.clone())}
                     name="audio-track"
                     icon="Volume"
                     title={title}
@@ -275,6 +326,7 @@ pub(super) fn WebPlayerTracks(props: &WebPlayerTracksProps) -> Html {
         html! {
             <span class="tp__web-player-tracks__anchor" ref={subtitle_anchor.clone()}>
                 <TextButton
+                    button_ref={Some(subtitle_button_ref.clone())}
                     name="subtitle-track"
                     icon="Language"
                     title={format!("{}: {}", translate.t("LABEL.WEB_PLAYER_SUBTITLES"), chosen)}
@@ -410,14 +462,19 @@ mod tests {
         assert_eq!(parse_preference(Some("  "), false), TrackPreference::Unset);
         assert_eq!(parse_preference(Some("off"), true), TrackPreference::Off);
         assert_eq!(parse_preference(Some("OFF"), true), TrackPreference::Off);
-        assert_eq!(parse_preference(Some("off"), false), TrackPreference::Language("off".to_string()));
-        assert_eq!(parse_preference(Some("en-US"), true), TrackPreference::Language("en".to_string()));
+        assert_eq!(parse_preference(Some("lang:"), true), TrackPreference::Unset);
+        assert_eq!(parse_preference(Some("name: "), true), TrackPreference::Unset);
+        assert_eq!(parse_preference(Some("lang:en-US"), true), TrackPreference::Language("en".to_string()));
+        assert_eq!(parse_preference(Some("name:English-AD"), true), TrackPreference::Name("english-ad".to_string()));
+        assert_eq!(parse_preference(Some("name:off"), true), TrackPreference::Name("off".to_string()));
+        assert_eq!(parse_preference(Some("off"), false), TrackPreference::Unset);
+        assert_eq!(parse_preference(Some("en-US"), true), TrackPreference::Unset, "neither a language nor a name");
     }
 
     #[test]
     fn preference_value_uses_language_else_name() {
-        assert_eq!(preference_value(&track("a", "German", "deu")), "de");
-        assert_eq!(preference_value(&track("a", "German", "")), "german");
+        assert_eq!(preference_value(&track("a", "German", "deu")), "lang:de");
+        assert_eq!(preference_value(&track("a", "English-AD", "")), "name:english-ad");
         assert_eq!(preference_value(&track("a", "  ", "")), "");
     }
 
@@ -463,12 +520,16 @@ mod tests {
     }
 
     #[test]
-    fn desired_choice_matches_a_track_by_its_name() {
-        let stored = TrackPreference::Language("french".to_string());
-        assert_eq!(desired_choice(&audio_tracks(), &stored), Some(Some("a-fr".to_string())));
-        let unnamed = vec![selected("a-en", "", "en"), track("a-x", "German", "")];
-        let stored = TrackPreference::Language("german".to_string());
-        assert_eq!(desired_choice(&unnamed, &stored), Some(Some("a-x".to_string())));
+    fn desired_choice_matches_a_track_by_its_name_without_cutting_subtags() {
+        let ad = track("a-ad", "English-AD", "");
+        let stored = parse_preference(Some(&preference_value(&ad)), false);
+        assert_eq!(stored, TrackPreference::Name("english-ad".to_string()));
+        let tracks = vec![selected("a-en", "English", "en"), ad.clone()];
+        assert_eq!(desired_choice(&tracks, &stored), Some(Some("a-ad".to_string())));
+
+        // A language preference stays on languages and does not match a track name.
+        let named_like_code = vec![selected("a-de", "", "de"), track("a-en-name", "en", "")];
+        assert_eq!(desired_choice(&named_like_code, &TrackPreference::Language("en".to_string())), None);
     }
 
     #[test]
