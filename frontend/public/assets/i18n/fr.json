@@ -3617,6 +3617,7 @@
     "WEB_PLAYER_LOAD_FAILED": "Échec du chargement du catalogue",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Titre introuvable",
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "Échec du chargement des détails du titre",
+    "WEB_PLAYER_NOW": "Maintenant",
     "WEB_PLAYER_NO_EPISODES": "Aucun épisode disponible",
     "WEB_PLAYER_MORE_LIKE_THIS": "Plus comme ceci",
     "WEB_PLAYER_SEASON_NUMBER": "Saison {season}",
@@ -3639,6 +3640,8 @@
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "Aucun enregistrement trouvé",
     "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "Échec du chargement des enregistrements",
     "WEB_PLAYER_AUDIO_TRACK": "Son",
+    "WEB_PLAYER_SHOW_PROGRAMME_ON_START": "Afficher le programme au démarrage d'une chaîne",
+    "WEB_PLAYER_STOP": "Arrêter",
     "WEB_PLAYER_SUBTITLES": "Sous-titres",
     "WEB_PLAYER_SUBTITLES_OFF": "Désactivés",
     "WEB_PLAYER_TRACK_NUMBER": "Piste {number}"
@@ -3646,6 +3649,7 @@
   "MESSAGES": {
     "WEB_PLAYER": {
       "NO_CHANNELS": "Aucune chaîne n'est disponible pour vous.",
+      "NO_PROGRAMME_INFO": "Aucune information de programme n'est disponible pour cette chaîne.",
       "CHOOSE_CHANNEL": "Choisissez une chaîne.",
       "FEATURE_DISABLED": "Votre compte ne peut pas utiliser le lecteur web.",
       "NOT_FOUND": "Ce titre n'est pas disponible.",

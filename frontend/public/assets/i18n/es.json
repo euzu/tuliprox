@@ -3609,6 +3609,7 @@
     "WEB_PLAYER_LOAD_FAILED": "No se pudo cargar el catálogo",
     "WEB_PLAYER_DETAIL_NOT_FOUND": "Título no encontrado",
     "WEB_PLAYER_DETAIL_LOAD_FAILED": "No se pudieron cargar los detalles del título",
+    "WEB_PLAYER_NOW": "Ahora",
     "WEB_PLAYER_NO_EPISODES": "No hay episodios disponibles",
     "WEB_PLAYER_MORE_LIKE_THIS": "Más como esto",
     "WEB_PLAYER_SEASON_NUMBER": "Temporada {season}",
@@ -3631,6 +3632,8 @@
     "WEB_PLAYER_RECORDINGS_SEARCH_EMPTY": "No se encontraron grabaciones",
     "WEB_PLAYER_RECORDINGS_LOAD_FAILED": "No se pudieron cargar las grabaciones",
     "WEB_PLAYER_AUDIO_TRACK": "Sonido",
+    "WEB_PLAYER_SHOW_PROGRAMME_ON_START": "Mostrar el programa cuando empieza un canal",
+    "WEB_PLAYER_STOP": "Detener",
     "WEB_PLAYER_SUBTITLES": "Subtítulos",
     "WEB_PLAYER_SUBTITLES_OFF": "Desactivados",
     "WEB_PLAYER_TRACK_NUMBER": "Pista {number}"
@@ -3638,6 +3641,7 @@
   "MESSAGES": {
     "WEB_PLAYER": {
       "NO_CHANNELS": "No hay canales disponibles para ti.",
+      "NO_PROGRAMME_INFO": "No hay información de programas disponible para este canal.",
       "CHOOSE_CHANNEL": "Elige un canal.",
       "FEATURE_DISABLED": "Tu cuenta no puede usar el reproductor web.",
       "NOT_FOUND": "Este título no está disponible.",

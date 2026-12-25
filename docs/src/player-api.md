@@ -967,9 +967,10 @@ curl -s "$BASE_URL/api/v1/me/live/groups" \
 
 #### Web player live channels
 
-Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order.
-Logo URLs are rewritten to `{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without
-exposing upstream URLs. `next_offset` is `null` at the end of the group.
+Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order,
+or of all groups in playlist order when `group` is missing. Logo URLs are rewritten to
+`{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without exposing upstream URLs.
+`next_offset` is `null` at the end of the result.
 
 ```bash
 curl -s -G "$BASE_URL/api/v1/me/live/channels" \
@@ -1001,15 +1002,17 @@ curl -s -G "$BASE_URL/api/v1/me/live/channels" \
 
 | Parameter | Type    | Default | Notes                                       |
 |:----------|:--------|:--------|:--------------------------------------------|
-| `group`   | string  | none    | Required, non-blank exact group name        |
+| `group`   | string  | none    | Exact group name; missing lists all groups  |
+| `search`  | string  | none    | Case-insensitive text in the channel name   |
 | `offset`  | integer | `0`     | Zero-based item offset                      |
 | `limit`   | integer | `100`   | Positive integer, clamped to `1..500`       |
 
 #### Web player live guide
 
-Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order,
-each with programmes overlapping `[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a
-guide return an empty `programmes` list.
+Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order
+(or of all groups when `group` is missing, or of the one channel given by `channel`), each with programmes overlapping
+`[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a guide return an empty
+`programmes` list. With `channel`, a programme also carries its `description` when the guide has one.
 
 ```bash
 curl -s -G "$BASE_URL/api/v1/me/live/guide" \
@@ -1039,7 +1042,8 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
           "start_ts": 1763679600,
           "stop": "2026-11-20T22:00:00+01:00",
           "stop_ts": 1763683200,
-          "title": "Morning Match"
+          "title": "Morning Match",
+          "description": "The match of the day."
         }
       ]
     }
@@ -1050,14 +1054,17 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
 
 | Parameter | Type    | Default      | Notes                                                   |
 |:----------|:--------|:-------------|:--------------------------------------------------------|
-| `group`   | string  | none         | Required, non-blank exact group name                    |
+| `group`   | string  | none         | Exact group name; missing lists all groups              |
+| `search`  | string  | none         | Case-insensitive text in the channel name               |
+| `channel` | integer | none         | Virtual id of one channel; combines with the above      |
 | `from`    | integer | `now - 2h`   | Window start in Unix timestamp seconds                  |
 | `to`      | integer | `from + 14h` | Window end in Unix seconds (`to > from`, max 48h span)  |
 | `offset`  | integer | `0`          | Zero-based item offset                                  |
 | `limit`   | integer | `50`         | Positive integer, clamped to `1..200`                   |
 
 Error responses on `/api/v1/me/live/*` return JSON `{"error":"<code>"}`: `403 feature_disabled`, `400 invalid_group`,
-`400 invalid_offset`, `400 invalid_limit`, `400 invalid_from`, `400 invalid_to`, `400 to_must_be_after_from`,
+`400 invalid_offset`, `400 invalid_limit`, `400 invalid_channel`, `400 invalid_from`, `400 invalid_to`,
+`400 to_must_be_after_from`,
 `400 window_exceeds_48_hours`, `500 failed_reading_channels`, `500 failed_reading_epg`. Hidden groups and missing live
 cluster access answer `200` with empty results so hidden items cannot be inferred.
 

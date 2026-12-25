@@ -171,7 +171,7 @@ async fn fetch_on_now(live: &WebLiveService) -> Result<ShelfRow, Error> {
     };
     let now = chrono::Utc::now().timestamp();
     let until = now + ON_NOW_GUIDE_SECS;
-    let page = live.guide(&first.name, 0, (now, until)).await?;
+    let page = live.guide(Some(&first.name), None, None, 0, (now, until)).await?;
     let channels = page.map(|page| page.items).unwrap_or_default().into_iter().take(HOME_ROW_LIMIT).collect();
     Ok(ShelfRow::on_now(Rc::new(OnNowGuide { channels, until }), now))
 }

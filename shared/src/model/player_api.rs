@@ -64,6 +64,8 @@ pub struct UserLiveGuideProgrammeDto {
     pub stop: String,
     pub stop_ts: i64,
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 /// Live TV channel with its overlapping guide programmes returned by `GET /api/v1/me/live/guide`.
