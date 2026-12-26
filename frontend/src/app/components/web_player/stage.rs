@@ -1032,6 +1032,10 @@ impl BarFacts {
     }
 }
 
+/// Told by the channel list over the picture that a channel was chosen, so the list closes. Groups leave it open.
+#[derive(Clone, PartialEq)]
+pub(super) struct ChannelChosen(pub Callback<()>);
+
 /// One touch swipe on the picture: its start, how many pointers are down and the click it must not become.
 #[derive(Default)]
 struct SwipeTrack {
@@ -1140,6 +1144,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let help_open = use_state(|| false);
     let guide_open = use_state(|| false);
     let channels_open = use_state(|| false);
+    let channels_ref = use_node_ref();
     let paused = use_state(|| true);
     let is_fullscreen = use_state(media::is_fullscreen);
     let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
@@ -1321,6 +1326,21 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 })
             });
             move || drop(listener)
+        });
+    }
+    {
+        // The list closes with every choice, so it opens where the running channel is.
+        let channels_ref = channels_ref.clone();
+        use_effect_with(*channels_open, move |open| {
+            let list = channels_ref.cast::<Element>().filter(|_| *open);
+            let row =
+                list.as_ref().and_then(|list| list.query_selector(".tp__web-live__channel.active").ok().flatten());
+            if let (Some(list), Some(row)) = (list, row) {
+                let (list_rect, row_rect) = (list.get_bounding_client_rect(), row.get_bounding_client_rect());
+                // A third from the top, so the first rows still leave the group button in view.
+                #[allow(clippy::cast_possible_truncation)]
+                list.set_scroll_top((row_rect.top() - list_rect.top() - list_rect.height() / 3.0) as i32);
+            }
         });
     }
     {
@@ -1805,8 +1825,16 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let channels_open = channels_open.clone();
         Callback::from(move |_: String| channels_open.set(!*channels_open))
     };
+    let on_chosen = {
+        let channels_open = channels_open.setter();
+        use_callback((), move |(), ()| channels_open.set(false))
+    };
     let channels = props.channels.clone().filter(|_| *channels_open).map_or_else(Html::default, |channels| {
-        html! { <div class="tp__web-player-stage__channels">{ channels }</div> }
+        html! {
+            <div class="tp__web-player-stage__channels" ref={channels_ref}>
+                <ContextProvider<ChannelChosen> context={ChannelChosen(on_chosen)}>{ channels }</ContextProvider<ChannelChosen>>
+            </div>
+        }
     });
     let on_play_pause = with_video(&video, media::toggle_play);
     let on_mute = with_video(&video, media::toggle_mute);

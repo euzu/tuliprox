@@ -50,8 +50,16 @@
     -webkit-backdrop-filter: blur(8px);
   }
 
-  &__toolbar {
+  // Search and guide button share one line, also on a phone.
+  &__toolbar.tp__web-titles__toolbar {
+    flex-wrap: nowrap;
     padding-block-end: var(--padding-small);
+
+    .tp__web-live__search {
+      flex: 1 1 0;
+      min-width: 0;
+      margin-inline-start: 0;
+    }
   }
 
   // Heading, search and guide buttons stay while the list scrolls under them.
@@ -200,6 +208,7 @@
   min-height: 0;
 
   &__screen {
+    container: player-screen / inline-size;
     position: relative;
     box-sizing: border-box;
     display: flex;
@@ -322,6 +331,7 @@
     top: var(--padding-default);
     inset-inline-start: var(--padding-default);
     z-index: 3;
+    box-sizing: border-box;
     max-width: calc(100% - 2 * var(--padding-default));
     padding: var(--padding-small) var(--padding-default);
     overflow: hidden;
@@ -494,17 +504,36 @@
       display: none;
     }
 
+    // The list lies over the picture, which keeps its size and shows through.
     .tp__web-player-stage__channels {
       display: block;
-      flex: 0 0 auto;
-      align-self: stretch;
-      width: min(20rem, 45%);
+      position: absolute;
+      inset-block: 0;
+      inset-inline-end: 0;
+      // Under the bar, which lies over the lower end of the list.
+      z-index: 1;
+      box-sizing: border-box;
+      width: fit-content;
+      min-width: min(12rem, 100%);
+      max-width: min(20rem, 60%);
       padding: var(--padding-small);
-      // The bar lies over the lower end, the last channels can be scrolled out from under it.
+      // The last channels can be scrolled out from under the bar.
       padding-block-end: 40vh;
+      background-color: color-mix(in srgb, var(--background-color) 50%, transparent);
+      text-shadow: 0 0 3px var(--background-color), 0 0 3px var(--background-color);
       touch-action: pan-y;
       overflow-y: auto;
       overscroll-behavior: contain;
+    }
+
+    // A row that left the view keeps its width, so the list does not get narrower while it scrolls.
+    .tp__web-player-stage__channels .tp__web-live__channel {
+      contain-intrinsic-inline-size: auto 0;
+      gap: var(--gap-small);
+    }
+
+    .tp__web-player-stage__channels .tp__web-live__number {
+      min-width: 1.5rem;
     }
 
     .tp__web-player-stage__channels-button {
@@ -706,27 +735,28 @@
   }
 }
 
-@media (hover: none) and (pointer: coarse) {
+// Beside a wide guide the picture is small: every button stays in reach, the mute button is left of the sound.
+@container player-screen (max-width: 32rem) {
+  .tp__web-player-stage__live-bar {
+    gap: 0;
+    padding-inline: var(--padding-micro);
+
+    .tp__text-button {
+      flex: 1 1 0;
+      padding-inline: 0;
+    }
+  }
+
   .tp__web-player-stage__loudness,
-  .tp__web-player-stage__shortcuts {
+  .tp__web-player-stage__live-title {
     display: none;
   }
 }
 
-// On a narrow portrait screen the list lies over the picture, which keeps its size.
-@media (max-width: size.$mobile-breakpoint) and (orientation: portrait) {
-  .tp__web-player-stage:fullscreen .tp__web-player-stage__channels {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    inset-inline-end: 0;
-    // Under the bar, which lies over the lower end of the list.
-    z-index: 1;
-    width: min(20rem, 100%);
-    box-sizing: border-box;
-    background-color: color-mix(in srgb, var(--background-color) 88%, transparent);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+@media (hover: none) and (pointer: coarse) {
+  .tp__web-player-stage__loudness,
+  .tp__web-player-stage__shortcuts {
+    display: none;
   }
 }
 
