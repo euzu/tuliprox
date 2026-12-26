@@ -386,24 +386,43 @@ fn device_identity_query(config: &StalkerInputConfig) -> Vec<(&'static str, &str
     query
 }
 
-/// What a `get_profile` answer says about the access, without any account data.
+/// What a `get_profile` answer says about the access, without any account data. The portal writes its messages freely
+/// and may quote a login in them, so only the words listed here are logged.
 fn profile_summary(profile: &Value) -> String {
     use std::fmt::Write as _;
 
-    const MAX_MESSAGE_CHARS: usize = 200;
-    let text = |key: &str| match profile.get(key) {
-        Some(Value::String(value)) => value.trim().chars().take(MAX_MESSAGE_CHARS).collect(),
-        Some(Value::Number(value)) => value.to_string(),
-        Some(Value::Bool(value)) => value.to_string(),
-        _ => String::new(),
-    };
-    let account = if text("id").is_empty() { "no account" } else { "account found" };
-    let mut summary = account.to_string();
-    for key in ["status", "blocked", "msg", "block_msg"] {
-        let value = text(key);
-        if !value.is_empty() {
-            let _ = write!(summary, ", {key}={value:?}");
+    const MESSAGE_WORDS: &[&str] =
+        &["access", "account", "blocked", "conflict", "denied", "device", "disabled", "expired", "limit", "mac"];
+    let has_account = ["id", "account_number"].iter().any(|key| match profile.get(key) {
+        Some(Value::String(value)) => !value.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    });
+    let mut summary = String::from(if has_account { "account found" } else { "no account" });
+    for key in ["status", "blocked"] {
+        let code = match profile.get(key) {
+            Some(Value::String(value)) => value.trim().parse::<i64>().ok(),
+            Some(Value::Number(value)) => value.as_i64(),
+            Some(Value::Bool(value)) => Some(i64::from(*value)),
+            _ => None,
+        };
+        if let Some(code) = code {
+            let _ = write!(summary, ", {key}={code}");
         }
+    }
+    for key in ["msg", "block_msg"] {
+        let Some(message) = profile.get(key).and_then(Value::as_str).filter(|message| !message.trim().is_empty())
+        else {
+            continue;
+        };
+        let message = message.to_lowercase();
+        let known: Vec<&str> = message
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|word| MESSAGE_WORDS.iter().find(|known| **known == word).copied())
+            .take(MESSAGE_WORDS.len())
+            .collect();
+        let _ =
+            write!(summary, ", {key}: {}", if known.is_empty() { "other text".to_string() } else { known.join(" ") });
     }
     summary
 }
@@ -591,9 +610,14 @@ mod tests {
     #[test]
     fn the_profile_summary_names_no_account_data() {
         let profile = serde_json::json!({
-            "id": 7, "status": "1", "login": "bob", "password": "secret", "msg": "Device conflict", "blocked": 0
+            "id": 7, "status": "1", "login": "bob", "password": "secret", "msg": "Device conflict, login=bob password=secret",
+            "block_msg": "bob owes 5", "blocked": 0
         });
-        assert_eq!(profile_summary(&profile), r#"account found, status="1", blocked="0", msg="Device conflict""#);
+        assert_eq!(
+            profile_summary(&profile),
+            "account found, status=1, blocked=0, msg: device conflict, block_msg: other text"
+        );
+        assert_eq!(profile_summary(&serde_json::json!({"account_number": "123", "status": "bob"})), "account found");
         assert_eq!(profile_summary(&serde_json::json!({"id": null})), "no account");
         assert_eq!(profile_summary(&serde_json::json!([])), "no account");
     }
