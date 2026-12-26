@@ -138,6 +138,8 @@ struct Wish {
     progress: Option<PlayProgressTarget>,
     /// The page was hidden and its session stopped; the next show starts the title again.
     left: bool,
+    /// `progress` names a place the picture had reached, not one saved before.
+    reached: bool,
     /// Grows with every wish, also for the same title again.
     number: u32,
     session: Option<String>,
@@ -211,6 +213,7 @@ impl Wish {
         if let Some(progress) = self.progress.as_mut() {
             progress.start_secs = reached.or(progress.start_secs);
         }
+        self.reached |= reached.is_some();
         self.left = true;
         self.session.clone()
     }
@@ -553,6 +556,7 @@ impl Player {
         {
             let mut wish = self.wish.borrow_mut();
             wish.progress = progress;
+            wish.reached = false;
             wish.left = false;
         }
         self.choose(None);
@@ -750,13 +754,16 @@ impl Player {
 
     /// Starts the stopped title again when the page comes back, with the source that was chosen.
     fn return_page(self: &Rc<Self>) {
-        let (left, title, progress) = {
+        let (left, reached, title, progress) = {
             let mut wish = self.wish.borrow_mut();
-            (std::mem::take(&mut wish.left), wish.title.clone(), wish.progress)
+            (std::mem::take(&mut wish.left), wish.reached, wish.title.clone(), wish.progress)
         };
         if let Some(title) = title.filter(|title| restarts_on_return(left, Some(title))) {
             self.progress.start_title(progress);
-            self.progress.state.borrow_mut().start_exactly();
+            // Left before anything played, the saved place counts as at the first start.
+            if reached {
+                self.progress.state.borrow_mut().start_exactly();
+            }
             self.part.set(None);
             self.change(Some(title), progress.and_then(|progress| progress.start_secs), None);
         }
@@ -2067,12 +2074,15 @@ mod tests {
             session: Some("s1".to_string()),
             ..Wish::default()
         };
+        wish.leave(None);
+        assert!(!wish.reached, "nothing played yet, the saved place counts as at the first start");
         assert_eq!(wish.leave(Some(800)).as_deref(), Some("s1"));
         assert_eq!(wish.progress.and_then(|progress| progress.start_secs), Some(800));
         let request = wish.request().expect("still wanted");
         assert_eq!((request.title, request.replaces.as_deref()), (WebPlayerTitleDto::VirtualId(8), Some("s1")));
         wish.leave(None);
         assert_eq!(wish.progress.and_then(|progress| progress.start_secs), Some(800), "no picture, the place stays");
+        assert!(wish.reached, "the place is still the one that was reached");
     }
 
     #[test]
