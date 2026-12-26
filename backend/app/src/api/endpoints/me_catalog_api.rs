@@ -856,8 +856,15 @@ fn catalog_year(properties: Option<&StreamProperties>) -> Option<u32> {
     }
 }
 
+/// When a title was added, in unix seconds; for a series when it last changed.
 fn catalog_added(properties: Option<&StreamProperties>) -> Option<String> {
-    properties.and_then(StreamProperties::get_added).map(|added| added.to_string())
+    // The list of series only names the last change; the episodes are known after they were resolved.
+    let changed = match properties? {
+        StreamProperties::Series(series) => series.last_modified.as_deref().map(str::trim),
+        _ => None,
+    }
+    .filter(|changed| changed.parse::<i64>().is_ok_and(|seconds| seconds > 0));
+    changed.map(ToString::to_string).or_else(|| properties?.get_added().map(|added| added.to_string()))
 }
 
 pub(super) fn title_dto(record: &CatalogRecord, pictures: &CatalogPictures, replace_rating: bool) -> CatalogTitleDto {
@@ -2810,6 +2817,11 @@ mod tests {
                 bare,
             ],
         );
+        // A series that was never resolved has no episodes, only the date of its last change.
+        let mut changed = series_item(304, "Series", "Changed Show", 4, None);
+        if let Some(StreamProperties::Series(series)) = changed.additional_properties.as_mut() {
+            series.last_modified = Some("20".into());
+        }
         seed_xtream_disk(
             &env,
             XtreamCluster::Series,
@@ -2817,6 +2829,7 @@ mod tests {
                 series_item_added(301, "Series", "Old Show", 2, "10"),
                 series_item_added(302, "Series", "New Show", 1, "30"),
                 series_item(303, "Series", "Undated Show", 3, None),
+                changed,
             ],
         );
         let router = catalog_router(&env);
@@ -2844,9 +2857,10 @@ mod tests {
         let (status, bytes) = request(&router, "GET", "/api/v1/me/catalog/series/newest", &env.bob_token).await;
         assert_eq!(status, StatusCode::OK);
         let titles: Vec<CatalogTitleDto> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(title_ids(&titles), vec![302, 301]);
+        assert_eq!(title_ids(&titles), vec![302, 304, 301]);
         assert_eq!(titles[0].added.as_deref(), Some("30"));
-        assert_eq!(titles[1].added.as_deref(), Some("10"));
+        assert_eq!(titles[1].added.as_deref(), Some("20"));
+        assert_eq!(titles[2].added.as_deref(), Some("10"));
         assert_eq!(titles[0].year, Some(2023));
         assert_eq!(opened_picture(&env, titles[0].poster.as_deref().unwrap()), poster_url(302));
 
