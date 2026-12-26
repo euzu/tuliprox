@@ -1141,7 +1141,7 @@ token, because a video element cannot send one, so treat the session id like a p
 
 A live channel whose source delivers a plain transport stream is cut into HLS segments on the server. The picture is
 never converted. Sound that the browser cannot play becomes AAC with ffmpeg, up to `web_player.max_conversions` streams
-at a time. For such a channel the first request of the playlist waits until a segment is there, up to 25 seconds. When the channel
+at a time. For such a channel the first request of the playlist waits until a segment is there, up to 45 seconds. When the channel
 cannot be played after all, the playlist request answers with the errors of this table.
 
 A film or an episode the browser cannot open, or whose sound it cannot play, goes through ffmpeg and counts as one of

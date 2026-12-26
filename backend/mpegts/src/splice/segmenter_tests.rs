@@ -1,6 +1,9 @@
 use super::{
     segmenter::{TsSegment, TsSegmenter},
-    test_support::{h264, join, packets, pat, pcr_packet, pes, pes_with_pcr, pid_of, radio_pmt, video_pmt, VIDEO_PID},
+    test_support::{
+        h264, join, packets, pat, pcr_packet, pes, pes_with_pcr, pid_of, pmt, radio_pmt, video_pmt, AAC, AUDIO_PID,
+        VIDEO_PID,
+    },
 };
 use crate::packet::TS_PACKET_SIZE;
 use std::time::Duration;
@@ -91,6 +94,16 @@ fn a_jump_of_the_clock_starts_a_marked_segment_at_once() {
 fn a_stream_without_keyframes_is_cut_by_time() {
     let mut stream = [pat(0), radio_pmt()].concat();
     stream.extend((0..600).flat_map(|frame| pes_with_pcr(VIDEO_PID, false, frame * FRAME, &[&h264(1)])));
+    let segments = run(&mut segmenter(), &stream);
+    assert_eq!(segments.len(), 3);
+    assert!(close_to(segments[0].duration, 10_000), "{:?}", segments[0].duration);
+    assert!(starts_with_pat(&segments[0]));
+}
+
+#[test]
+fn sound_alone_is_cut_by_time_after_a_single_program_map() {
+    let mut stream = [pat(0), pmt(0, &[(AAC, AUDIO_PID)])].concat();
+    stream.extend((0..600).flat_map(|frame| pcr_packet(AUDIO_PID, frame * FRAME)));
     let segments = run(&mut segmenter(), &stream);
     assert_eq!(segments.len(), 3);
     assert!(close_to(segments[0].duration, 10_000), "{:?}", segments[0].duration);

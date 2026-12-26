@@ -44,8 +44,8 @@ export function capabilities() {
   });
 }
 
-// The first playlist of a channel can take as long as the server waits for the source.
-const MANIFEST_WAIT = 30000;
+// The first playlist of a channel can take as long as the server waits for the source, which is 45 seconds.
+const MANIFEST_WAIT = 50000;
 
 // How long the picture may stand still until the wanted place of a film is loaded.
 const BEGIN_WAIT = 5000;

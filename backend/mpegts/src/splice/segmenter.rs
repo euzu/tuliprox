@@ -49,6 +49,8 @@ pub struct TsSegmenter {
     jump: Option<u64>,
     last_clock_position: u64,
     newest_start: Option<CutPoint>,
+    /// Whether `newest_start` is a keyframe. Without pictures it is only a repeated program map.
+    has_keyframes: bool,
     /// Bytes before the first start point are of no use to a player.
     started: bool,
     next_is_discontinuous: bool,
@@ -72,6 +74,7 @@ impl TsSegmenter {
             jump: None,
             last_clock_position: 0,
             newest_start: None,
+            has_keyframes: false,
             started: false,
             next_is_discontinuous: false,
         }
@@ -144,6 +147,7 @@ impl TsSegmenter {
         }
         if let Some(position) = found {
             self.newest_start = Some(self.cut_point(position));
+            self.has_keyframes = self.scanner.has_video();
         }
         if let Some(start) = self.newest_start {
             if !self.started {
@@ -154,7 +158,7 @@ impl TsSegmenter {
                 segments.push(self.cut(start));
             }
         }
-        let longest = if self.newest_start.is_some() { self.longest_group } else { self.longest };
+        let longest = if self.has_keyframes { self.longest_group } else { self.longest };
         if self.elapsed + self.after_jump >= longest || self.open.len() >= self.max_bytes {
             self.started = true;
             let end = self.cut_point(self.position());

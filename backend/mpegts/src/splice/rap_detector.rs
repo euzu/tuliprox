@@ -41,6 +41,9 @@ impl RapDetector {
     }
 
     #[must_use]
+    pub(crate) fn has_video(&self) -> bool { self.programs.video().is_some() }
+
+    #[must_use]
     pub(crate) fn pending_pat(&self) -> Option<u64> {
         if self.pes_open {
             self.pes_pat

@@ -20,7 +20,7 @@ use crate::{
         main_api::is_web_auth_enabled,
         model::{
             AppState, Pace, PlayerArchive, PlayerItem, PlayerSegments, PlayerSession, PlayerTitle, SoundConversion,
-            UserApiRequest, PLAYER_HEARTBEAT_SECS,
+            UserApiRequest, FIRST_SEGMENT_PATIENCE, PLAYER_HEARTBEAT_SECS,
         },
     },
     auth::Fingerprint,
@@ -56,8 +56,6 @@ use tuliprox_repository::{
 };
 
 const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
-/// How long a player waits for the first segment. Sources with rare keyframes need most of it.
-const FIRST_SEGMENT_PATIENCE: Duration = Duration::from_secs(25);
 const RETRY_AFTER_SECS: HeaderValue = HeaderValue::from_static("30");
 
 /// How long the start of a film waits for its length, when the source did not name it.

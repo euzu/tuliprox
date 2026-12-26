@@ -30,6 +30,10 @@ const SHORTEST_SEGMENT: Duration = Duration::from_secs(2);
 const LONGEST_SEGMENT: Duration = Duration::from_secs(10);
 /// Films have their keyframes 10 seconds apart as a rule and some even further.
 const LONGEST_GROUP: Duration = Duration::from_secs(30);
+/// How long a player waits for the first segment: a source may first show the rest of a picture group and then a whole
+/// one. The page waits a little longer for the first playlist.
+pub const FIRST_SEGMENT_PATIENCE: Duration =
+    Duration::from_secs(LONGEST_SEGMENT.as_secs() + LONGEST_GROUP.as_secs() + 5);
 /// Holds ten seconds of a film with 25 Mbit/s.
 const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// Segments a playlist names.
