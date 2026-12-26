@@ -1808,8 +1808,8 @@ Proxy users sign in to the Web UI with their own name and password and land in t
 the menu entry **Web player** and choose the proxy user to watch as. The player then shows what this user may see, its
 streams count for this user, and favourites and positions are stored for this user. **Administration** in the head of the
 player leads back. The choice is only there for the `admin` group and needs `web_ui.auth`. The allowed networks and
-countries of the user apply to the administrator as well. The playlist selection and the table settings of the user
-cannot be seen or changed this way.
+countries of the user apply to the administrator as well. The administrator only watches: music, synced data, the
+playlist selection and the table settings of the user stay closed, and recordings can be played but not changed.
 
 The player has these pages:
 
