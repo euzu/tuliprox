@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed: the web player no longer holds its place at the provider while the tab is in the back/forward cache. It stops
+  the stream and saves the position on leaving, and starts the title again where it was on coming back.
 - Fixed: a deleted Web UI user loses access at once. Requests with its token are refused from the deletion on instead of
   staying valid until the token expires.
 - Fixed: the `/ws` and `/ws/logs` sockets check a token like the HTTP requests do. A revocation, a changed password, a

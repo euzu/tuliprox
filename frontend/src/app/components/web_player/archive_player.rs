@@ -2,6 +2,7 @@ use super::{
     channels::ChannelStep,
     guide_panel::{osd_enabled, osd_line, panel_window, store_osd_enabled, ProgrammePanel},
     home::running_programme,
+    media::Attached,
     position_bar::PositionBar,
     progress::PlaybackSample,
     stage::{PlaybackReport, WebPlayerStage},
@@ -140,7 +141,7 @@ impl Reducible for ArchivePlace {
 const GUIDE_RETRY_SECS: i64 = 300;
 
 /// The moment the panel data goes stale: the end of the running programme, or the start of the next one.
-fn refresh_moment(programmes: &[UserLiveGuideProgrammeDto], now: i64) -> Option<i64> {
+pub(super) fn refresh_moment(programmes: &[UserLiveGuideProgrammeDto], now: i64) -> Option<i64> {
     running_programme(programmes, now).map_or_else(
         || programmes.iter().filter(|programme| programme.stop_ts > now).map(|programme| programme.start_ts).min(),
         |programme| Some(programme.stop_ts),
@@ -272,6 +273,21 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
     };
     let on_seek_by = on_change.reform(ArchiveChange::SeekBy);
     let on_beginning = on_change.reform(|_: String| ArchiveChange::Seek(0));
+    // A past programme starts again at its place when the page comes back from the cache.
+    let returning = use_mut_ref(|| None::<(u32, Callback<ArchiveChange>)>);
+    *returning.borrow_mut() = playback.map(|playback| (playback.position_secs, on_change.clone()));
+    {
+        let returning = returning.clone();
+        use_effect_with((), move |()| {
+            let page = Attached::page_return(move || {
+                let playing = returning.borrow().clone();
+                if let Some((secs, on_change)) = playing {
+                    on_change.emit(ArchiveChange::Seek(secs));
+                }
+            });
+            move || drop(page)
+        });
+    }
     let tools = html! {
         <>
             { props.tools.clone() }

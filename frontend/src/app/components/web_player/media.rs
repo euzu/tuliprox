@@ -102,6 +102,8 @@ extern "C" {
     ) -> Handle;
     #[wasm_bindgen(js_name = onLeave)]
     fn on_leave(callback: &Callback) -> Handle;
+    #[wasm_bindgen(js_name = onReturn)]
+    fn on_return(callback: &Callback) -> Handle;
     #[wasm_bindgen(js_name = stopOnLeave)]
     pub fn stop_on_leave(url: &str, token: Option<String>);
     #[wasm_bindgen(js_name = seekTo)]
@@ -218,6 +220,12 @@ impl Attached {
     pub fn page_leave(mut on_leave_page: impl FnMut() + 'static) -> Self {
         let callback = Callback::new(move |_| on_leave_page());
         Self { handle: on_leave(&callback), _callback: callback }
+    }
+
+    /// Calls back when the page comes back from the back/forward cache.
+    pub fn page_return(mut on_return_page: impl FnMut() + 'static) -> Self {
+        let callback = Callback::new(move |_| on_return_page());
+        Self { handle: on_return(&callback), _callback: callback }
     }
 }
 
