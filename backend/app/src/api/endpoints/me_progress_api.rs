@@ -1,7 +1,9 @@
 use crate::api::{
     api_utils::visible_recording_by_vod_id,
     auth_middleware::ApiUserContext,
-    endpoints::{list_etag::if_none_match_matches, recording_api::AppRecordingVisibility},
+    endpoints::{
+        list_etag::if_none_match_matches, me_shelf_api::episode_series_id, recording_api::AppRecordingVisibility,
+    },
     model::AppState,
 };
 use axum::{
@@ -163,14 +165,19 @@ async fn is_wanted(
                 .map(|item| item.to_playlist_item())
         }
     };
-    let item = match (kind, series_id) {
-        (WatchProgressKind::Movie, _) => load(item_id, XtreamCluster::Video).await,
-        (WatchProgressKind::Episode, Some(series_id)) => match load(series_id, XtreamCluster::Series).await {
-            Some(series) => Some(series),
-            None => load(item_id, XtreamCluster::Series).await,
-        },
-        (WatchProgressKind::Episode, None) => load(item_id, XtreamCluster::Series).await,
-        (WatchProgressKind::Recording, _) => {
+    let item = match kind {
+        WatchProgressKind::Movie => load(item_id, XtreamCluster::Video).await,
+        WatchProgressKind::Episode => {
+            let series = match episode_series_id(app_state, &api_user.target, item_id).await.or(series_id) {
+                Some(series_id) => load(series_id, XtreamCluster::Series).await,
+                None => None,
+            };
+            match series {
+                Some(series) => Some(series),
+                None => load(item_id, XtreamCluster::Series).await,
+            }
+        }
+        WatchProgressKind::Recording => {
             let visibility = AppRecordingVisibility::new(app_state);
             visible_recording_by_vod_id(app_state, &api_user.user, item_id, &visibility)
                 .await
