@@ -2,6 +2,13 @@
 
 ![tuliprox logo](https://github.com/user-attachments/assets/8ef9ea79-62ff-4298-978f-22326c5c3d02)
 
+[![Release](https://img.shields.io/github/v/release/euzu/tuliprox)](https://github.com/euzu/tuliprox/releases/latest)
+[![Docker pulls](https://img.shields.io/badge/docker_pulls-165k%2B-2496ED?logo=docker&logoColor=white)](https://github.com/euzu/tuliprox/pkgs/container/tuliprox)
+[![Downloads](https://img.shields.io/github/downloads/euzu/tuliprox/total)](https://github.com/euzu/tuliprox/releases)
+[![Stars](https://img.shields.io/github/stars/euzu/tuliprox?style=flat)](https://github.com/euzu/tuliprox/stargazers)
+[![CI](https://img.shields.io/github/actions/workflow/status/euzu/tuliprox/ci.yaml?branch=develop&label=CI)](https://github.com/euzu/tuliprox/actions/workflows/ci.yaml)
+[![License](https://img.shields.io/github/license/euzu/tuliprox)](https://github.com/euzu/tuliprox/blob/develop/LICENSE)
+
 **All your sources. One clean catalog. Every player - and your browser.**
 
 tuliprox is a self-hosted media gateway for people who run their own IPTV, media-server, and music setups.

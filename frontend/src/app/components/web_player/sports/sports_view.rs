@@ -185,11 +185,9 @@ impl LoadContext {
                             asked_league: asked.clone(),
                             loaded_at_ms,
                         });
-                        if asked.is_none() && truncated {
-                            if chosen.is_some() {
-                                asked = chosen;
-                                continue;
-                            }
+                        if asked.is_none() && truncated && chosen.is_some() {
+                            asked = chosen;
+                            continue;
                         }
                         return;
                     }
@@ -383,12 +381,11 @@ pub fn WebPlayerSports() -> Html {
                 return;
             }
             spawn_local(async move {
-                let teams: Vec<PlayerTeamDto> = match service.list_teams().await {
-                    Ok(teams) => teams.unwrap_or_default(),
-                    Err(_) => {
-                        requested.set(false);
-                        return;
-                    }
+                let teams: Vec<PlayerTeamDto> = if let Ok(teams) = service.list_teams().await {
+                    teams.unwrap_or_default()
+                } else {
+                    requested.set(false);
+                    return;
                 };
                 if !alive.get() {
                     return;

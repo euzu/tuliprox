@@ -623,7 +623,7 @@ mod tests {
             chips.iter().map(|league| (league.code.as_str(), league.short_label())).collect::<Vec<_>>(),
             vec![("nfl", "nfl"), ("nba", "nba")]
         );
-        assert!(chip_leagues(None, &SportsEventsAnswer::default(), &[]).is_empty());
+        assert_eq!(chip_leagues(None, &SportsEventsAnswer::default(), &[]), Vec::new());
     }
 
     #[test]
