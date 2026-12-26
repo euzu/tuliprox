@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Stalker portals get the configured device identity.** Serial number, device ID, device ID 2, signature and device
+  profile of a Stalker input are now sent with `get_profile`; until now they were saved but had no effect. Empty fields are
+  not sent and not made up. The debug log tells whether the portal answered with an empty profile.
 - **Expiring accounts at a glance.** The dashboard has a card with the provider accounts and users that expire within
   the next days (`web_ui.expiry_days`, default 7). The messages `user.expiring` and `user.expired` tell about users once
   per date, and `messaging.expiry.daily_summary` sends one summary a day with both. `messaging.expiry.warn_days` sets how
