@@ -10,11 +10,12 @@ use super::{
     guide_panel::programme_range,
     home::running_programme,
     media, search_query_from_request,
+    stage::ChannelChosen,
 };
 use crate::{
     app::components::{
-        menu_item::MenuItem, music::library::InfiniteScrollTrigger, playlist::EpgGrid, LoadingIndicator, NoContent,
-        Search, SplitPane, TextButton,
+        collapse_panel::CollapsePanel, menu_item::MenuItem, music::library::InfiniteScrollTrigger, playlist::EpgGrid,
+        LoadingIndicator, NoContent, Search, SplitPane, TextButton,
     },
     hooks::use_key_down,
     i18n::{use_active_locale, use_translation, YewI18n},
@@ -35,6 +36,19 @@ use web_sys::KeyboardEvent;
 use yew::{platform::spawn_local, prelude::*};
 
 const GUIDE_KEY: &str = "tp-web-live-guide";
+const TOOLS_KEY: &str = "tp-web-live-tools";
+/// `$mobile-breakpoint` of the styles.
+const PHONE_WIDTH: f64 = 780.0;
+
+/// Whether search and guide buttons start open. A phone needs the room for the channels until the user opens them.
+fn tools_open_at_start(stored: Option<&str>, width: Option<f64>) -> bool {
+    stored.map_or_else(|| width.is_none_or(|width| width > PHONE_WIDTH), |value| value == "1")
+}
+
+/// What the panel holds, and the day of the guide when it is not today: folded, nothing else tells it.
+fn tools_title(names: &[String], day: Option<&str>) -> String {
+    names.iter().map(String::as_str).chain(day).collect::<Vec<_>>().join(", ")
+}
 
 /// The time the guide of a group covers. The favourites are listed without programmes.
 fn guide_window(shown: bool, group: &LiveGroup) -> Option<GuideWindow> { guide_window_day(shown, group, 0) }
@@ -289,6 +303,13 @@ fn ChannelMenu(props: &ChannelMenuProps) -> Html {
         let list = list.dispatcher();
         Callback::from(move |()| list.dispatch(ChannelAction::More))
     };
+    let chosen = use_context::<ChannelChosen>();
+    let on_select = use_callback((props.on_select.clone(), chosen), |channel, (on_select, chosen)| {
+        on_select.emit(channel);
+        if let Some(ChannelChosen(close)) = chosen {
+            close.emit(());
+        }
+    });
     html! {
         <>
             { for list.items.iter().map(|channel| html! {
@@ -296,7 +317,7 @@ fn ChannelMenu(props: &ChannelMenuProps) -> Html {
                     key={channel.virtual_id}
                     channel={Rc::clone(channel)}
                     active={props.playing == Some(channel.virtual_id)}
-                    on_select={props.on_select.clone()}
+                    on_select={on_select.clone()}
                 />
             }) }
             if let Some(offset) = list.more() {
@@ -403,6 +424,10 @@ pub fn WebPlayerLive() -> Html {
     let attempt = use_state(|| 0_u32);
     let list = use_reducer(ChannelList::default);
     let playing = use_state(|| None::<Rc<UserLiveChannelDto>>);
+    let tools_open = use_state(|| {
+        let width = web_sys::window().and_then(|window| window.inner_width().ok()?.as_f64());
+        tools_open_at_start(get_local_storage_item(TOOLS_KEY).as_deref(), width)
+    });
     let guide_shown = use_state(|| get_local_storage_item(GUIDE_KEY).is_some_and(|value| value == "1"));
     let guide_day = use_state(|| 0_i64);
     let groups_expanded = use_state(|| false);
@@ -750,16 +775,24 @@ pub fn WebPlayerLive() -> Html {
         None => html! { <NoContent icon="Live" text={translate.t("MESSAGES.WEB_PLAYER.CHOOSE_CHANNEL")} /> },
     };
     let guide_open = list.guide.is_some();
+    let on_tools = {
+        let tools_open = tools_open.clone();
+        Callback::from(move |open: bool| {
+            set_local_storage_item(TOOLS_KEY, if open { "1" } else { "0" });
+            tools_open.set(open);
+        })
+    };
+    let tools_title = tools_title(
+        &[translate.t("LABEL.SEARCH"), translate.t("LABEL.PLAYLIST_EPG")],
+        (guide_open && *guide_day != 0).then_some(day_label.as_str()),
+    );
     let channels = html! {
         <>
-          <div class="tp__web-live__head">
+          <CollapsePanel class="tp__web-live__head" title={tools_title} expanded={*tools_open} on_state_change={on_tools}>
             <div class="tp__web-titles__toolbar tp__web-live__toolbar">
-                <h2 class="tp__web-titles__group-heading">{ group_label(&list.group, &translate) }</h2>
                 <div class="tp__web-titles__search tp__web-live__search">
                     <Search min_length={1} regex={false} onsearch={Some(on_search.clone())} />
                 </div>
-            </div>
-            <div class="tp__web-live__tools">
                 if list.group != Some(LiveGroup::Favourites) {
                     <TextButton
                         name="guide"
@@ -769,32 +802,34 @@ pub fn WebPlayerLive() -> Html {
                         class={if *guide_shown { "primary" } else { "" }}
                         onclick={on_guide}
                     />
-                    if *guide_shown {
-                        <TextButton
-                            name="previous-day"
-                            icon="ChevronLeft"
-                            title={translate.t("LABEL.WEB_PLAYER_PROGRAMME_PREVIOUS_DAY")}
-                            disabled={*guide_day <= -max_back}
-                            onclick={on_day_step.clone()}
-                        />
-                        <span class="tp__web-live__day">{ day_label }</span>
-                        <TextButton
-                            name="now"
-                            icon="Clock"
-                            title={translate.t("LABEL.WEB_PLAYER_NOW")}
-                            onclick={on_now}
-                        />
-                        <TextButton
-                            name="next-day"
-                            icon="ChevronRight"
-                            title={translate.t("LABEL.WEB_PLAYER_PROGRAMME_NEXT_DAY")}
-                            disabled={*guide_day >= 0}
-                            onclick={on_day_step}
-                        />
-                    }
                 }
             </div>
-          </div>
+            if *guide_shown && list.group != Some(LiveGroup::Favourites) {
+                <div class="tp__web-live__tools">
+                    <TextButton
+                        name="previous-day"
+                        icon="ChevronLeft"
+                        title={translate.t("LABEL.WEB_PLAYER_PROGRAMME_PREVIOUS_DAY")}
+                        disabled={*guide_day <= -max_back}
+                        onclick={on_day_step.clone()}
+                    />
+                    <span class="tp__web-live__day">{ day_label }</span>
+                    <TextButton
+                        name="now"
+                        icon="Clock"
+                        title={translate.t("LABEL.WEB_PLAYER_NOW")}
+                        onclick={on_now}
+                    />
+                    <TextButton
+                        name="next-day"
+                        icon="ChevronRight"
+                        title={translate.t("LABEL.WEB_PLAYER_PROGRAMME_NEXT_DAY")}
+                        disabled={*guide_day >= 0}
+                        onclick={on_day_step}
+                    />
+                </div>
+            }
+          </CollapsePanel>
             // A new list starts at its top.
             if let Some(guide) = &list.guide {
                 <GuidePane key={group_key} guide={guide.clone()} list={list.clone()} playing={playing_id} {on_select}
@@ -854,7 +889,8 @@ pub fn WebPlayerLive() -> Html {
 #[cfg(test)]
 mod tests {
     use super::{
-        channel_for_key, line_delay_ms, select_outcome, update_known_back_days, LiveGroup, PlayerAction, SelectOutcome,
+        channel_for_key, line_delay_ms, select_outcome, tools_open_at_start, tools_title, update_known_back_days,
+        LiveGroup, PlayerAction, SelectOutcome,
     };
     use shared::model::{UserLiveChannelDto, UserLiveGuideProgrammeDto};
     use std::rc::Rc;
@@ -881,6 +917,22 @@ mod tests {
             title: "P".to_string(),
             description: String::new(),
         }
+    }
+
+    #[test]
+    fn the_tools_start_folded_on_a_phone_until_the_user_chooses() {
+        assert!(!tools_open_at_start(None, Some(780.0)));
+        assert!(tools_open_at_start(None, Some(781.0)));
+        assert!(tools_open_at_start(None, None));
+        assert!(tools_open_at_start(Some("1"), Some(400.0)));
+        assert!(!tools_open_at_start(Some("0"), Some(1920.0)));
+    }
+
+    #[test]
+    fn the_folded_tools_name_a_day_other_than_today() {
+        let names = ["Search".to_string(), "EPG".to_string()];
+        assert_eq!(tools_title(&names, None), "Search, EPG");
+        assert_eq!(tools_title(&names, Some("Friday")), "Search, EPG, Friday");
     }
 
     #[test]

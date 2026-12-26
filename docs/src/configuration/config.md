@@ -1820,13 +1820,14 @@ The player has these pages:
   *Recordings* shows the twenty newest finished recordings. The search covers channels, movies
   and series.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
+  Search and guide buttons fold away, on a phone they start folded; the browser remembers both choices.
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from
   its start, and the bar below the picture jumps to any point of it. The source is asked again for every jump, so a jump
   takes a moment and lands on the full minute. The start does so too, so a programme that begins between two minutes shows
   the seconds before it. The channel needs a target with an Xtream output. A bar over the lower edge of
   the picture shows when the mouse moves and hides after three seconds. It has pause, stop, sound, the previous and next channel,
   the programme guide and full screen, and the choice of the source for a failover group. A channel has no length, so
-  there is no position and no time. In full screen the bar also opens the channel list beside the picture, which chooses
+  there is no position and no time. In full screen the bar also opens the channel list over the picture, which chooses
   the group too, and a swipe up or down on a phone changes the channel.
 * **Movies** and **Series**: groups and posters, with details and episodes for a selected title. Files the browser cannot
   open, such as MKV, and files with sound it cannot play are put into HLS by ffmpeg while they play. The picture is not

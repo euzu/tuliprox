@@ -236,19 +236,19 @@ fn CredentialGenEdit(props: &CredentialGenEditProps) -> Html {
 
         html! {
             <div class="tp__api-config-view__credential-gen__segment" key={idx}>
-                <div class="tp__api-config-view__credential-gen__segment-header">
-                    <span class="tp__api-config-view__credential-gen__segment-title">
-                        {format!("{} {}", translate.t(LABEL_CREDENTIAL_SEGMENT), idx + 1)}
-                    </span>
-                    { html_if!(count > 1, {
+                { html_if!(count > 1, {
+                    <div class="tp__api-config-view__credential-gen__segment-header">
+                        <span class="tp__api-config-view__credential-gen__segment-title">
+                            {format!("{} {}", translate.t(LABEL_CREDENTIAL_SEGMENT), idx + 1)}
+                        </span>
                         <IconButton
                             icon="Delete"
                             name={format!("{name}_{idx}_remove")}
                             hint={translate.t(LABEL_CREDENTIAL_REMOVE_SEGMENT)}
                             onclick={on_remove}
                         />
-                    }) }
-                </div>
+                    </div>
+                }) }
                 <div class="tp__api-config-view__credential-gen__segment-fields">
                     <div class="tp__form-field tp__form-field__number">
                         <NumberInput
@@ -301,7 +301,7 @@ fn CredentialGenEdit(props: &CredentialGenEditProps) -> Html {
     };
 
     html! {
-        <div class="tp__api-config-view__credential-gen">
+        <Card class="tp__api-config-view__credential-gen">
             <div class="tp__api-config-view__credential-gen__header">
                 <div class="tp__api-config-view__section-title">{props.title.clone()}</div>
                 <span class="tp__api-config-view__credential-gen__badge">
@@ -323,7 +323,7 @@ fn CredentialGenEdit(props: &CredentialGenEditProps) -> Html {
                     onclick={on_add}
                 />
             </div>
-        </div>
+        </Card>
     }
 }
 
@@ -709,35 +709,30 @@ pub fn ApiConfigView() -> Html {
         ];
 
         html! {
-            <Card class="tp__api-config-card">
-                <div class="tp__api-config-view__section-title">
-                    {translate.t(LABEL_CREDENTIAL_GENERATION)}
-                </div>
-                <div class="tp__api-config-view__credential-gen-list">
-                    {
-                        fields.into_iter().map(|item| {
-                            let (state, generation) = (form_state_api_proxy_config.clone(), generation.clone());
-                            let select = item.select;
-                            let on_change = Callback::from(move |next: CredentialFieldGenDto| {
-                                let mut generation = generation.clone();
-                                *select(&mut generation) = next;
-                                state.dispatch(ApiProxyConfigFormAction::CredentialGeneration(generation));
-                            });
-                            html! {
-                                <CredentialGenEdit
-                                    key={item.name}
-                                    name={item.name}
-                                    title={translate.t(item.label)}
-                                    default_chars={item.default_chars}
-                                    value={item.value}
-                                    error={item.error}
-                                    {on_change}
-                                />
-                            }
-                        }).collect::<Html>()
-                    }
-                </div>
-            </Card>
+            <div class="tp__api-config-view__credential-gen-list">
+                {
+                    fields.into_iter().map(|item| {
+                        let (state, generation) = (form_state_api_proxy_config.clone(), generation.clone());
+                        let select = item.select;
+                        let on_change = Callback::from(move |next: CredentialFieldGenDto| {
+                            let mut generation = generation.clone();
+                            *select(&mut generation) = next;
+                            state.dispatch(ApiProxyConfigFormAction::CredentialGeneration(generation));
+                        });
+                        html! {
+                            <CredentialGenEdit
+                                key={item.name}
+                                name={item.name}
+                                title={translate.t(item.label)}
+                                default_chars={item.default_chars}
+                                value={item.value}
+                                error={item.error}
+                                {on_change}
+                            />
+                        }
+                    }).collect::<Html>()
+                }
+            </div>
         }
     };
 
@@ -789,58 +784,55 @@ pub fn ApiConfigView() -> Html {
         ];
 
         html! {
-            <Card class="tp__api-config-card">
-                <div class="tp__api-config-view__section-title">
-                    {translate.t(LABEL_CREDENTIAL_GENERATION)}
-                </div>
-                <div class="tp__api-config-view__credential-gen-list">
-                    {
-                        fields.into_iter().map(|item| {
-                            let segments = item.value.to_segments();
-                            let total_length: u32 = segments.iter().map(|s| u32::from(s.length)).sum();
-                            let default_chars = item.default_chars;
-                            html! {
-                                <div class="tp__api-config-view__credential-gen" key={item.label}>
-                                    <div class="tp__api-config-view__credential-gen__header">
-                                        <div class="tp__api-config-view__section-title">{translate.t(item.label)}</div>
-                                        <span class="tp__api-config-view__credential-gen__badge">
-                                            {format!("{}: {total_length}", translate.t(LABEL_TOTAL))}
-                                        </span>
-                                    </div>
-                                    <div class="tp__api-config-view__credential-gen__segments">
-                                        { for segments.iter().enumerate().map(|(idx, segment)| {
-                                            let chars_display = if segment.chars.is_empty() {
-                                                format!("{} ({})", default_chars, translate.t(LABEL_CREDENTIAL_DEFAULT))
-                                            } else {
-                                                segment.chars.clone()
-                                            };
-                                            let exclude_display = if segment.exclude.is_empty() {
-                                                "-".to_string()
-                                            } else {
-                                                segment.exclude.clone()
-                                            };
-                                            html! {
-                                                <div class="tp__api-config-view__credential-gen__segment" key={idx}>
+            <div class="tp__api-config-view__credential-gen-list">
+                {
+                    fields.into_iter().map(|item| {
+                        let segments = item.value.to_segments();
+                        let total_length: u32 = segments.iter().map(|s| u32::from(s.length)).sum();
+                        let default_chars = item.default_chars;
+                        html! {
+                            <Card class="tp__api-config-view__credential-gen" key={item.label}>
+                                <div class="tp__api-config-view__credential-gen__header">
+                                    <div class="tp__api-config-view__section-title">{translate.t(item.label)}</div>
+                                    <span class="tp__api-config-view__credential-gen__badge">
+                                        {format!("{}: {total_length}", translate.t(LABEL_TOTAL))}
+                                    </span>
+                                </div>
+                                <div class="tp__api-config-view__credential-gen__segments">
+                                    { for segments.iter().enumerate().map(|(idx, segment)| {
+                                        let chars_display = if segment.chars.is_empty() {
+                                            format!("{} ({})", default_chars, translate.t(LABEL_CREDENTIAL_DEFAULT))
+                                        } else {
+                                            segment.chars.clone()
+                                        };
+                                        let exclude_display = if segment.exclude.is_empty() {
+                                            "-".to_string()
+                                        } else {
+                                            segment.exclude.clone()
+                                        };
+                                        html! {
+                                            <div class="tp__api-config-view__credential-gen__segment" key={idx}>
+                                                { html_if!(segments.len() > 1, {
                                                     <div class="tp__api-config-view__credential-gen__segment-header">
                                                         <span class="tp__api-config-view__credential-gen__segment-title">
                                                             {format!("{} {}", translate.t(LABEL_CREDENTIAL_SEGMENT), idx + 1)}
                                                         </span>
                                                     </div>
-                                                    <div class="tp__api-config-view__credential-gen__segment-fields">
-                                                        { config_field_child!(translate.t(LABEL_CREDENTIAL_LENGTH), "API_PROXY_CONFIG.CREDENTIAL_LENGTH", { html! { <span class="tp__form-field__value">{segment.length.to_string()}</span> } }) }
-                                                        { config_field_child!(translate.t(LABEL_CREDENTIAL_CHARS), "API_PROXY_CONFIG.CREDENTIAL_CHARS", { html! { <span class="tp__form-field__value">{chars_display}</span> } }) }
-                                                        { config_field_child!(translate.t(LABEL_CREDENTIAL_EXCLUDE), "API_PROXY_CONFIG.CREDENTIAL_EXCLUDE", { html! { <span class="tp__form-field__value">{exclude_display}</span> } }) }
-                                                    </div>
+                                                }) }
+                                                <div class="tp__api-config-view__credential-gen__segment-fields">
+                                                    { config_field_child!(translate.t(LABEL_CREDENTIAL_LENGTH), "API_PROXY_CONFIG.CREDENTIAL_LENGTH", { html! { <span class="tp__form-field__value">{segment.length.to_string()}</span> } }) }
+                                                    { config_field_child!(translate.t(LABEL_CREDENTIAL_CHARS), "API_PROXY_CONFIG.CREDENTIAL_CHARS", { html! { <span class="tp__form-field__value">{chars_display}</span> } }) }
+                                                    { config_field_child!(translate.t(LABEL_CREDENTIAL_EXCLUDE), "API_PROXY_CONFIG.CREDENTIAL_EXCLUDE", { html! { <span class="tp__form-field__value">{exclude_display}</span> } }) }
                                                 </div>
-                                            }
-                                        }) }
-                                    </div>
+                                            </div>
+                                        }
+                                    }) }
                                 </div>
-                            }
-                        }).collect::<Html>()
-                    }
-                </div>
-            </Card>
+                            </Card>
+                        }
+                    }).collect::<Html>()
+                }
+            </div>
         }
     };
 
