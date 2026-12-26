@@ -212,6 +212,40 @@ struct ShelfItemResolver<'a> {
     recordings: Option<HashMap<u32, RecordingVodEntry>>,
 }
 
+/// The series an episode belongs to, also for an episode that is stored on its own as well.
+pub(super) async fn episode_series_id(app_state: &AppState, target: &ConfigTarget, episode_vid: u32) -> Option<u32> {
+    if target.use_memory_cache {
+        let playlists = app_state.playlists.data.read().await;
+        if let Some(record) = playlists
+            .get(target.name.as_str())
+            .and_then(|s| s.id_mapping.as_ref())
+            .and_then(|m| m.query(&VirtualId::new(episode_vid)))
+        {
+            if record.item_type.is_series() && record.parent_virtual_id.get() > 0 {
+                return Some(record.parent_virtual_id.get());
+            }
+            return None;
+        }
+    }
+    let mapping_file = {
+        let config = app_state.app_config.config.load();
+        let target_path = get_target_storage_path(&config, target.name.as_str())?;
+        get_target_id_mapping_file(&target_path)
+    };
+    if !mapping_file.exists() {
+        return None;
+    }
+    let file_lock = app_state.app_config.file_locks.read_lock(&mapping_file).await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = file_lock;
+        let mut query = BPlusTreeQuery::<u32, VirtualIdRecord>::try_new(&mapping_file).ok()?;
+        let record = query.query_zero_copy(&episode_vid).ok()??;
+        (record.item_type.is_series() && record.parent_virtual_id.get() > 0).then_some(record.parent_virtual_id.get())
+    })
+    .await
+    .ok()?
+}
+
 impl<'a> ShelfItemResolver<'a> {
     fn new(app_state: &'a AppState, api_user: &'a ApiUserContext) -> Self {
         let resource_url = {
@@ -405,40 +439,6 @@ impl<'a> ShelfItemResolver<'a> {
         Some(self.display_from_m3u(&item, None))
     }
 
-    async fn lookup_episode_parent_vid(&self, episode_vid: u32) -> Option<u32> {
-        if self.target.use_memory_cache {
-            let playlists = self.app_state.playlists.data.read().await;
-            if let Some(record) = playlists
-                .get(self.target.name.as_str())
-                .and_then(|s| s.id_mapping.as_ref())
-                .and_then(|m| m.query(&VirtualId::new(episode_vid)))
-            {
-                if record.item_type.is_series() && record.parent_virtual_id.get() > 0 {
-                    return Some(record.parent_virtual_id.get());
-                }
-                return None;
-            }
-        }
-        let mapping_file = {
-            let config = self.app_state.app_config.config.load();
-            let target_path = get_target_storage_path(&config, self.target.name.as_str())?;
-            get_target_id_mapping_file(&target_path)
-        };
-        if !mapping_file.exists() {
-            return None;
-        }
-        let file_lock = self.app_state.app_config.file_locks.read_lock(&mapping_file).await;
-        tokio::task::spawn_blocking(move || {
-            let _guard = file_lock;
-            let mut query = BPlusTreeQuery::<u32, VirtualIdRecord>::try_new(&mapping_file).ok()?;
-            let record = query.query_zero_copy(&episode_vid).ok()??;
-            (record.item_type.is_series() && record.parent_virtual_id.get() > 0)
-                .then_some(record.parent_virtual_id.get())
-        })
-        .await
-        .ok()?
-    }
-
     /// The first episode after `episode_vid` that was not watched. Specials never follow a regular season.
     fn next_episode(
         &self,
@@ -532,7 +532,7 @@ impl<'a> ShelfItemResolver<'a> {
         stored_series_id: Option<u32>,
         watched: &HashSet<u32>,
     ) -> Option<ResolvedEpisode> {
-        let parent_vid = self.lookup_episode_parent_vid(episode_vid).await;
+        let parent_vid = episode_series_id(self.app_state, self.target, episode_vid).await;
         let series_virtual_id = parent_vid.or_else(|| stored_series_id.filter(|&id| id > 0));
         if self.target.has_output(TargetType::Xtream) {
             return self.resolve_xtream_episode(episode_vid, parent_vid, series_virtual_id, watched).await;
@@ -1641,7 +1641,11 @@ mod tests {
             let movie =
                 |id, group| xtream_item(id, XtreamCluster::Video, PlaylistItemType::Video, group, "Movie", "", None);
             store_xtream(&cfg, "main", XtreamCluster::Video, vec![movie(20, "Cinema"), movie(21, "Kids")]);
-            store_xtream(&cfg, "main", XtreamCluster::Series, vec![series_with_episodes(200, &[(201, 1, 1)])]);
+            // One episode is stored on its own as well, in a group of its own.
+            let single =
+                xtream_item(202, XtreamCluster::Series, PlaylistItemType::Series, "Shows", "Episode", "", None);
+            let series = series_with_episodes(200, &[(201, 1, 1), (202, 1, 2)]);
+            store_xtream(&cfg, "main", XtreamCluster::Series, vec![series, single]);
             let record = |id, item_type, parent| {
                 VirtualIdRecord::new(id, VirtualId::new(id), item_type, VirtualId::new(parent), UUIDType::default())
             };
@@ -1653,6 +1657,7 @@ mod tests {
                     record(21, PlaylistItemType::Video, 0),
                     record(200, PlaylistItemType::SeriesInfo, 0),
                     record(201, PlaylistItemType::Series, 200),
+                    record(202, PlaylistItemType::Series, 200),
                 ],
             );
             if cached {
@@ -1663,9 +1668,10 @@ mod tests {
 
             // Which reports leave a record, for the group that is wanted.
             for (group, stored) in [
-                ("Cinema", [true, false, false, false, true]),
-                ("Drama", [false, false, true, true, true]),
-                ("", [true; 5]),
+                ("Cinema", [true, false, false, false, false, false, true]),
+                ("Drama", [false, false, true, true, true, true, true]),
+                ("Shows", [false, false, false, false, false, false, true]),
+                ("", [true; 7]),
             ] {
                 cfg.web_player = Some(tuliprox_core::model::WebPlayerConfig {
                     progress_filter_text: (!group.is_empty()).then(|| format!("Group = \"{group}\"")),
@@ -1679,6 +1685,8 @@ mod tests {
                     ("movie/21", ""),
                     ("episode/201", ""),
                     ("episode/201", r#","series_id":200"#),
+                    ("episode/202", ""),
+                    ("episode/202", r#","series_id":200"#),
                     ("movie/999", ""),
                 ];
                 for ((title, series), stored) in reports.into_iter().zip(stored) {

@@ -2119,7 +2119,8 @@ curl -s -X PUT "$BASE_URL/api/v1/me/progress/episode/4711" \
 | `age_secs`      | int  | no       | Only with `POST`: how long ago the position was reached   |
 
 The operator can limit which titles are tracked (`web_player.progress_filter`). A report for any other title answers
-`204 No Content` as well and nothing is stored, so a later `GET` answers `404`. A client needs no special case for it.
+`204 No Content` as well and nothing is stored. A later `GET` answers `404`, or with the position that was stored before
+the filter was set. A client needs no special case for it.
 
 Success is `204 No Content`. The request body limit is 4 KiB (`413` above it). A missing JSON content type answers `415`,
 malformed JSON `400`, and a well-formed body with the wrong field types `422`. If the user was deleted while the request
