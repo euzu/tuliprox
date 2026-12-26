@@ -1052,6 +1052,34 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
         (Some(found), Some(current)) if !found.is_empty() => {
             let current = (*current).clone();
             let cursor_target = *cursor;
+            let file_options = Rc::new(
+                found
+                    .iter()
+                    .map(|file| {
+                        let selected = file.name == selected_name;
+                        DropDownOption {
+                            id: file.name.clone(),
+                            label: html! {
+                                <span class="tp__mappings__file-head">
+                                    <span class="tp__mappings__file-name">{ file.name.clone() }</span>
+                                    if selected && current_dirty {
+                                        <span class="tp__mappings__dirty-dot" title={translate.t("LABEL.MAPPINGS_UNSAVED")}></span>
+                                    }
+                                </span>
+                            },
+                            selected,
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let on_pick_file = {
+                let on_select_file = on_select_file.clone();
+                Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                    if let Some(name) = selection_first_owned(selection) {
+                        on_select_file.emit(name);
+                    }
+                })
+            };
             html! {
                 <SplitPane
                     class="tp__mappings__body"
@@ -1061,6 +1089,9 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                     storage_key={kind.storage_key()}
                     stack_on_mobile={true}
                     first={html! {
+                        <>
+                        <Select class="tp__mappings__file-select" name="config-file" aria_label={Some(translate.t("LABEL.FILE"))}
+                            options={file_options} on_select={on_pick_file}/>
                         <ul class="tp__mappings__files">
                             { for found.iter().map(|file| {
                                 let selected = file.name == selected_name;
@@ -1091,6 +1122,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                                 }
                             }) }
                         </ul>
+                        </>
                     }}
                     second={html! {
                         <div class="tp__mappings__editor-pane">

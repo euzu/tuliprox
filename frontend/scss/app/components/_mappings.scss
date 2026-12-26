@@ -102,6 +102,11 @@
     font-size: var(--font-size-sm);
   }
 
+  // The list gives way to a select where it would sit above the text.
+  &__file-select {
+    display: none;
+  }
+
   &__files {
     display: flex;
     flex-flow: column;
@@ -241,7 +246,7 @@
     min-width: 0;
   }
 
-  // Stacked layout: the list sits above the text and keeps a bounded height.
+  // Stacked layout: a select for the file sits above the text.
   // The page scrolls, otherwise the buttons and the test run leave no room to edit.
   @media (max-width: size.$mobile-breakpoint) {
     height: auto;
@@ -250,7 +255,6 @@
       flex: none;
     }
 
-    // Both panes keep their own height, otherwise the editor squeezes the list down to one file.
     &__body.tp__split-pane > .tp__split-pane__pane {
       flex: none;
     }
@@ -259,9 +263,12 @@
       height: 60vh;
     }
 
+    &__file-select {
+      display: block;
+    }
+
     &__files {
-      height: auto;
-      max-height: var(--max-dialog-card-height);
+      display: none;
     }
   }
 }

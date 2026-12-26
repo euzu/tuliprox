@@ -7,7 +7,8 @@
   per date, and `messaging.expiry.daily_summary` sends one summary a day with both. `messaging.expiry.warn_days` sets how
   early the messages come, also for provider accounts (default 3 as before).
 - **All mapping and template files can be selected on a phone.** A file with many names pushed the other files out of
-  the list. The list now shows two lines of names per file and keeps its height above the editor.
+  the list. On small screens the file is now picked from a select, on larger ones the list shows two lines of names
+  per file.
 - **The web player remembers a member it cannot decode.** The server keeps the codecs it saw in a live channel for
   seven days and skips such a member at the next start of its failover group, instead of trying it again and
   failing in the browser. The browser itself also remembers a member it could not decode until that member plays
