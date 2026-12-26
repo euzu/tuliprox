@@ -136,6 +136,7 @@ impl Runner {
                 replaces: replaces.clone(),
                 start_secs: None,
                 failed_sources: self.playback.borrow().failed_sources.clone(),
+                avoid_sources: Vec::new(),
             },
         };
         self.phase.set(Phase::Loading);

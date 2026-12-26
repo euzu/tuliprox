@@ -1,4 +1,5 @@
 use super::{
+    avoid_sources::{forget_avoid_source, played_long_enough, remember_avoid_source, stored_avoid_source_ids},
     channels::ChannelStep,
     controls::{
         action_for_key, channel_step_for_swipe, AutoplayCountdown, BarVisibility, KeyGuard, PlayerAction,
@@ -129,6 +130,8 @@ struct Wish {
     picked: Option<u32>,
     /// What the browser could not play of the group.
     failed_sources: Vec<u32>,
+    /// Members this browser could not decode in earlier sessions; a new start skips them.
+    avoid_sources: Vec<u32>,
     /// What stays on the page when nothing shall play.
     problem: Option<Problem>,
     /// Progress coordinates of `title`, for starting it again after the page was kept.
@@ -198,6 +201,7 @@ impl Wish {
             replaces: self.session.clone(),
             start_secs: self.start_secs,
             failed_sources: self.failed_sources.clone(),
+            avoid_sources: self.avoid_sources.clone(),
         })
     }
 
@@ -210,6 +214,14 @@ impl Wish {
         self.left = true;
         self.session.clone()
     }
+}
+
+/// The member to remember for this browser: the session played one member of a group and the browser could not
+/// decode it, although the server expected it to play. One that ran for `played_secs` before only had a bad moment.
+fn undecodable_member(session: &WebPlayerSessionDto, failure: &TitleFailure, played_secs: u32) -> Option<u32> {
+    (matches!(failure, TitleFailure::Undecodable) && session.fixed_source && !played_long_enough(played_secs))
+        .then_some(session.source)
+        .flatten()
 }
 
 /// How long the server may take to tell whether it still keeps the session.
@@ -524,6 +536,8 @@ impl ProgressRunner {
 struct Player {
     service: WebPlayerService,
     wish: RefCell<Wish>,
+    /// Seconds the running member of a group has played in this session.
+    played_secs: Cell<u32>,
     shown: UseStateSetter<Shown>,
     progress: Rc<ProgressRunner>,
     /// The picture while a title plays.
@@ -710,6 +724,10 @@ impl Player {
             let mut wish = self.wish.borrow_mut();
             if !wish.plays(&session.session_id) {
                 return;
+            }
+            if let Some(member) = undecodable_member(session, &failure, self.played_secs.get()) {
+                remember_avoid_source(member);
+                wish.avoid_sources = stored_avoid_source_ids();
             }
             wish.title.clone().filter(|_| wish.next_source_for(&failure, session.fixed_source, session.source))
         };
@@ -1122,7 +1140,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         use_memo(progress_gate, move |gate| {
             Rc::new_cyclic(|player| Player {
                 service: WebPlayerService::new(),
-                wish: RefCell::default(),
+                wish: RefCell::new(Wish { avoid_sources: stored_avoid_source_ids(), ..Wish::default() }),
+                played_secs: Cell::new(0),
                 shown,
                 progress: Rc::new(ProgressRunner::new(gate.clone(), player.clone())),
                 video: RefCell::default(),
@@ -1458,6 +1477,27 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     Attached::loudness(&video, move |percent| loudness.set(percent))
                 };
                 let observer = player.progress.attach_session(&video, session.part);
+                // A member that plays here for a few seconds can be decoded after all, so it leaves the avoid list.
+                player.played_secs.set(0);
+                let played_forget = session.fixed_source.then_some(session.source).flatten().map(|member| {
+                    let observed = Rc::clone(&observer.1);
+                    let player_forget = Rc::clone(&player);
+                    Interval::new(1000, move || {
+                        if !observed.attached.snapshot().is_some_and(|snapshot| snapshot.playing && !snapshot.ended) {
+                            return;
+                        }
+                        let played_secs = player_forget.played_secs.get().saturating_add(1);
+                        player_forget.played_secs.set(played_secs);
+                        if played_long_enough(played_secs) {
+                            let mut wish = player_forget.wish.borrow_mut();
+                            if wish.avoid_sources.contains(&member) {
+                                wish.avoid_sources.retain(|stored| *stored != member);
+                                drop(wish);
+                                forget_avoid_source(member);
+                            }
+                        }
+                    })
+                });
                 *player.video.borrow_mut() = Some(video.clone());
                 let reporter = report.map(|(title, on_playback)| PlaybackReporter::attach(&video, title, on_playback));
                 let holder = Rc::clone(&tracks_holder);
@@ -1494,7 +1534,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 });
                 *holder.borrow_mut() = Some(attached_tracks);
-                (title, (heartbeat, reporter, sound), observer, Rc::clone(&player), holder)
+                (title, (heartbeat, reporter, sound, played_forget), observer, Rc::clone(&player), holder)
             });
             move || {
                 if let Some((title, timers, observer, player, holder)) = running {
@@ -2083,11 +2123,52 @@ mod tests {
         assert!(!wish.give_up(Some(8)), "a source that failed twice ends the search");
         let request = wish.request().expect("request");
         assert_eq!((request.title, request.failed_sources), (WebPlayerTitleDto::VirtualId(7), vec![7, 8]));
+        assert_eq!(request.avoid_sources, Vec::<u32>::new());
+
+        wish.avoid_sources = vec![9, 10];
+        let request = wish.request().expect("request");
+        assert_eq!(request.avoid_sources, vec![9, 10], "avoided members are sent with every start");
+        assert_eq!(request.failed_sources, vec![7, 8], "the failed sources of this wish stay as they are");
 
         wish.picked = Some(9);
         assert_eq!(wish.request().map(|request| request.title), Some(WebPlayerTitleDto::VirtualId(9)));
         wish.title = None;
         assert_eq!(wish.request(), None);
+    }
+
+    #[test]
+    fn web_only_an_undecodable_fixed_member_is_remembered() {
+        let session = |fixed_source: bool, source: Option<u32>| WebPlayerSessionDto {
+            session_id: "s1".to_string(),
+            mode: WebPlayerModeDto::Hls,
+            url: "/stream/s1/7.m3u8".to_string(),
+            title: "Channel".to_string(),
+            is_live: true,
+            heartbeat_secs: 20,
+            part: None,
+            source,
+            sources: Vec::new(),
+            fixed_source,
+        };
+        assert_eq!(undecodable_member(&session(true, Some(8)), &TitleFailure::Undecodable, 4), Some(8));
+        assert_eq!(
+            undecodable_member(&session(false, Some(7)), &TitleFailure::Undecodable, 4),
+            None,
+            "the group itself"
+        );
+        assert_eq!(undecodable_member(&session(true, None), &TitleFailure::Undecodable, 4), None);
+        let refused = TitleFailure::Ended(Some(WebPlayerErrorDto { error: WebPlayerRefusalDto::UnsupportedVideo }));
+        assert_eq!(
+            undecodable_member(&session(true, Some(8)), &refused, 0),
+            None,
+            "a refusal of the server is not remembered"
+        );
+        assert_eq!(undecodable_member(&session(true, Some(8)), &TitleFailure::Ended(None), 0), None);
+        assert_eq!(
+            undecodable_member(&session(true, Some(8)), &TitleFailure::Undecodable, 5),
+            None,
+            "it played, so the browser can decode it"
+        );
     }
 
     #[test]

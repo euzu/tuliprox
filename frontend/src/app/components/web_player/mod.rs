@@ -1,5 +1,6 @@
 mod archive;
 mod archive_player;
+mod avoid_sources;
 mod channels;
 mod controls;
 mod favourites;

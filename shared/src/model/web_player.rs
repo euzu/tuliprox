@@ -51,6 +51,10 @@ pub struct WebPlayerStartDto {
     /// Values of `source` from earlier sessions that the browser could not play.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_sources: Vec<u32>,
+    /// Members an earlier session could not decode in this browser. They are skipped for this start only,
+    /// unlike `failed_sources` this still counts as a new start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avoid_sources: Vec<u32>,
 }
 
 /// `POST /api/v1/playlist/player/sessions`: an administrator plays an entry of a target.
@@ -83,16 +87,29 @@ struct WebPlayerStartFields {
     start_secs: Option<u32>,
     #[serde(default)]
     failed_sources: Vec<u32>,
+    #[serde(default)]
+    avoid_sources: Vec<u32>,
 }
 
 impl TryFrom<WebPlayerStartFields> for WebPlayerStartDto {
     type Error = &'static str;
 
     fn try_from(fields: WebPlayerStartFields) -> Result<Self, Self::Error> {
-        let WebPlayerStartFields { virtual_id, recording_id, archive, client, replaces, start_secs, failed_sources } =
-            fields;
+        let WebPlayerStartFields {
+            virtual_id,
+            recording_id,
+            archive,
+            client,
+            replaces,
+            start_secs,
+            failed_sources,
+            avoid_sources,
+        } = fields;
         if failed_sources.len() > MAX_FAILED_SOURCES {
             return Err("too many failed sources");
+        }
+        if avoid_sources.len() > MAX_FAILED_SOURCES {
+            return Err("too many avoid sources");
         }
         let title = match (virtual_id, recording_id, archive) {
             (Some(id), None, None) => WebPlayerTitleDto::VirtualId(id),
@@ -100,7 +117,7 @@ impl TryFrom<WebPlayerStartFields> for WebPlayerStartDto {
             (None, None, Some(archive)) => WebPlayerTitleDto::Archive(archive),
             _ => return Err("exactly one of virtual_id, recording_id and archive is needed"),
         };
-        Ok(Self { title, client, replaces, start_secs, failed_sources })
+        Ok(Self { title, client, replaces, start_secs, failed_sources, avoid_sources })
     }
 }
 
@@ -204,8 +221,26 @@ mod tests {
             serde_json::from_str(r#"{"replaces":null,"recording_id":"a"}"#).expect("null replaces");
         assert_eq!(null_replaces.replaces, None);
         assert_eq!(null_replaces.failed_sources, Vec::<u32>::new());
+        assert_eq!(null_replaces.avoid_sources, Vec::<u32>::new());
         let serialized = serde_json::to_value(&null_replaces).expect("json");
         assert!(serialized.get("failed_sources").is_none());
+        assert!(serialized.get("avoid_sources").is_none());
+    }
+
+    #[test]
+    fn avoid_sources_round_trip_and_respect_limit() {
+        let within: Vec<u32> = (1..=64).collect();
+        let json = serde_json::json!({"virtual_id": 7, "avoid_sources": within}).to_string();
+        let parsed: WebPlayerStartDto = serde_json::from_str(&json).expect("64 avoid sources");
+        assert_eq!(parsed.avoid_sources, (1..=64).collect::<Vec<u32>>());
+        assert_eq!(parsed.failed_sources, Vec::<u32>::new());
+        let round_trip = serde_json::to_value(&parsed).expect("json");
+        assert_eq!(round_trip["avoid_sources"].as_array().map(Vec::len), Some(64));
+        assert!(round_trip.get("failed_sources").is_none());
+
+        let too_many: Vec<u32> = (1..=65).collect();
+        let over_limit = serde_json::json!({"virtual_id": 7, "avoid_sources": too_many}).to_string();
+        assert!(serde_json::from_str::<WebPlayerStartDto>(&over_limit).is_err());
     }
 
     #[test]
