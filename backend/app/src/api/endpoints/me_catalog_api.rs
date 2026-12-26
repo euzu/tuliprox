@@ -552,7 +552,7 @@ async fn scan_sorted_page(
     for virtual_id in ids {
         // An update may have replaced the playlist since the scan.
         if let Some(record) = load_record(app_state, api_user, virtual_id, access.kind).await {
-            if record.record_visible(access) {
+            if record.record_visible(access) && accepts(record.view()) {
                 records.push(record);
             }
         }

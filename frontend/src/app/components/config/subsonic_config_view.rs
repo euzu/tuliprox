@@ -2,6 +2,7 @@ use crate::{
     app::components::{
         config::{
             config_page::{ConfigForm, ConfigPage},
+            config_tabs::{ConfigTab, ConfigTabs},
             config_view_context::ConfigViewContext,
             use_emit_mapped,
         },
@@ -15,6 +16,7 @@ use crate::{
 use shared::model::{
     ArtistImagesConfigDto, LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto, SubsonicConfigDto,
 };
+use std::rc::Rc;
 use yew::prelude::*;
 
 const LABEL_ENABLED: &str = "LABEL.ENABLED";
@@ -33,6 +35,13 @@ const LABEL_FANART_API_KEY: &str = "LABEL.FANART_API_KEY";
 const LABEL_ARTIST_IMAGES_CACHE_DAYS: &str = "LABEL.ARTIST_IMAGES_CACHE_DAYS";
 const INFO_LEGACY_PLAINTEXT_RISK: &str = "INFO.SUBSONIC_LEGACY_PLAINTEXT_RISK";
 const INFO_ENABLED_HINT: &str = "INFO.SUBSONIC_ENABLED_HINT";
+const LABEL_TAB_GENERAL: &str = "LABEL.SUBSONIC_TAB_GENERAL";
+const LABEL_TAB_SCROBBLING: &str = "LABEL.SUBSONIC_TAB_SCROBBLING";
+const TAB_GENERAL: &str = "general";
+const TAB_SCROBBLING: &str = "scrobbling";
+const TAB_ARTIST_IMAGES: &str = "artist-images";
+#[cfg(test)]
+pub(crate) const SUBSONIC_TAB_IDS: [&str; 3] = [TAB_GENERAL, TAB_SCROBBLING, TAB_ARTIST_IMAGES];
 
 generate_form_reducer!(
     state: SubsonicConfigFormState { form: SubsonicConfigDto },
@@ -147,14 +156,13 @@ pub fn SubsonicConfigView() -> Html {
         }
     };
 
-    let render_view_mode =
+    let render_view_tabs =
         |translate: &crate::i18n::YewI18n,
          subsonic_state: &UseReducerHandle<SubsonicConfigFormState>,
          listenbrainz_state: &UseReducerHandle<ListenBrainzConfigFormState>,
          lastfm_state: &UseReducerHandle<LastFmConfigFormState>,
          artist_images_state: &UseReducerHandle<ArtistImagesConfigFormState>| {
-            html! {
-                <>
+            let general = html! {
                     <Card class="tp__config-view__card">
                         { config_field_bool!(subsonic_state.form, translate.t(LABEL_ENABLED), enabled) }
                         { render_enabled_hint(translate) }
@@ -164,35 +172,41 @@ pub fn SubsonicConfigView() -> Html {
                         { config_field_bool!(subsonic_state.form, translate.t(LABEL_TRANSCODING), transcoding) }
                         { config_field!(subsonic_state.form, translate.t(LABEL_MAX_TRANSCODES), max_transcodes) }
                     </Card>
+            };
+            let listenbrainz = html! {
                     <Card class="tp__config-view__card">
                         <h1>{ translate.t(LABEL_LISTENBRAINZ) }</h1>
                         { config_field_bool!(listenbrainz_state.form, translate.t(LABEL_ENABLED), enabled) }
                         { config_field!(listenbrainz_state.form, translate.t(LABEL_LISTENBRAINZ_API_URL), api_url) }
                     </Card>
+            };
+            let lastfm = html! {
                     <Card class="tp__config-view__card">
                         <h1>{ translate.t(LABEL_LASTFM) }</h1>
                         { config_field_bool!(lastfm_state.form, translate.t(LABEL_ENABLED), enabled) }
                         { config_field_optional!(lastfm_state.form, translate.t(LABEL_LASTFM_API_KEY), api_key) }
                         { config_field_hide!(lastfm_state.form, translate.t(LABEL_LASTFM_API_SECRET), api_secret) }
                     </Card>
+            };
+            let artist_images = html! {
                     <Card class="tp__config-view__card">
                         <h1>{ translate.t(LABEL_ARTIST_IMAGES) }</h1>
                         { config_field_optional!(artist_images_state.form, translate.t(LABEL_THEAUDIODB_API_KEY), theaudiodb_api_key) }
                         { config_field_optional!(artist_images_state.form, translate.t(LABEL_FANART_API_KEY), fanart_api_key) }
                         { config_field!(artist_images_state.form, translate.t(LABEL_ARTIST_IMAGES_CACHE_DAYS), cache_days) }
                     </Card>
-                </>
-            }
+            };
+            let scrobbling = html! { <>{ listenbrainz }{ lastfm }</> };
+            (general, scrobbling, artist_images)
         };
 
-    let render_edit_mode =
+    let render_edit_tabs =
         |translate: &crate::i18n::YewI18n,
          subsonic_state: &UseReducerHandle<SubsonicConfigFormState>,
          listenbrainz_state: &UseReducerHandle<ListenBrainzConfigFormState>,
          lastfm_state: &UseReducerHandle<LastFmConfigFormState>,
          artist_images_state: &UseReducerHandle<ArtistImagesConfigFormState>| {
-            html! {
-                <>
+            let general = html! {
                     <Card class="tp__config-view__card">
                         { edit_field_bool!(subsonic_state, translate.t(LABEL_ENABLED), enabled, SubsonicConfigFormAction::Enabled) }
                         { render_enabled_hint(translate) }
@@ -202,39 +216,49 @@ pub fn SubsonicConfigView() -> Html {
                         { edit_field_bool!(subsonic_state, translate.t(LABEL_TRANSCODING), transcoding, SubsonicConfigFormAction::Transcoding) }
                         { edit_field_number_u16!(subsonic_state, translate.t(LABEL_MAX_TRANSCODES), max_transcodes, SubsonicConfigFormAction::MaxTranscodes) }
                     </Card>
+            };
+            let listenbrainz = html! {
                     <Card class="tp__config-view__card">
                         <h1>{ translate.t(LABEL_LISTENBRAINZ) }</h1>
                         { edit_field_bool!(listenbrainz_state, translate.t(LABEL_ENABLED), enabled, ListenBrainzConfigFormAction::Enabled) }
                         { edit_field_text!(listenbrainz_state, translate.t(LABEL_LISTENBRAINZ_API_URL), api_url, ListenBrainzConfigFormAction::ApiUrl) }
                     </Card>
+            };
+            let lastfm = html! {
                     <Card class="tp__config-view__card">
                         <h1>{ translate.t(LABEL_LASTFM) }</h1>
                         { edit_field_bool!(lastfm_state, translate.t(LABEL_ENABLED), enabled, LastFmConfigFormAction::Enabled) }
                         { edit_field_text_option!(lastfm_state, translate.t(LABEL_LASTFM_API_KEY), api_key, LastFmConfigFormAction::ApiKey) }
                         { edit_field_text_option!(lastfm_state, translate.t(LABEL_LASTFM_API_SECRET), api_secret, LastFmConfigFormAction::ApiSecret, true, "LAST_FM_CONFIG.API_SECRET") }
                     </Card>
+            };
+            let artist_images = html! {
                     <Card class="tp__config-view__card">
                         <h1>{ translate.t(LABEL_ARTIST_IMAGES) }</h1>
                         { edit_field_text_option!(artist_images_state, translate.t(LABEL_THEAUDIODB_API_KEY), theaudiodb_api_key, ArtistImagesConfigFormAction::TheaudiodbApiKey) }
                         { edit_field_text_option!(artist_images_state, translate.t(LABEL_FANART_API_KEY), fanart_api_key, ArtistImagesConfigFormAction::FanartApiKey) }
                         { edit_field_number_u32!(artist_images_state, translate.t(LABEL_ARTIST_IMAGES_CACHE_DAYS), cache_days, ArtistImagesConfigFormAction::CacheDays) }
                     </Card>
-                </>
-            }
+            };
+            let scrobbling = html! { <>{ listenbrainz }{ lastfm }</> };
+            (general, scrobbling, artist_images)
         };
+
+    let (general, scrobbling, artist_images) = if *config_view_ctx.edit_mode {
+        render_edit_tabs(&translate, &subsonic_state, &listenbrainz_state, &lastfm_state, &artist_images_state)
+    } else {
+        render_view_tabs(&translate, &subsonic_state, &listenbrainz_state, &lastfm_state, &artist_images_state)
+    };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "Headphones", children: general },
+        ConfigTab { id: TAB_SCROBBLING, title_key: LABEL_TAB_SCROBBLING, icon: "Stats", children: scrobbling },
+        ConfigTab { id: TAB_ARTIST_IMAGES, title_key: LABEL_ARTIST_IMAGES, icon: "Gallery", children: artist_images },
+    ]);
 
     html! {
         <div class="tp__subsonic-config-view tp__config-view-page">
             <div class="tp__config-view-page__title">{ translate.t(ConfigPage::Subsonic.title_key()) }</div>
-            <div class="tp__subsonic-config-view__body tp__config-view-page__body">
-            {
-                if *config_view_ctx.edit_mode {
-                    render_edit_mode(&translate, &subsonic_state, &listenbrainz_state, &lastfm_state, &artist_images_state)
-                } else {
-                    render_view_mode(&translate, &subsonic_state, &listenbrainz_state, &lastfm_state, &artist_images_state)
-                }
-            }
-            </div>
+            <ConfigTabs tabs={tabs} />
         </div>
     }
 }

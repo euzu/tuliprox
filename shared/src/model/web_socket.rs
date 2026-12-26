@@ -143,6 +143,8 @@ pub enum ProtocolMessage {
     JobChangedResponse(crate::model::JobEventDto),
     /// Metadata queue counts changed. Counts only; the client re-reads the list.
     MetadataQueueChangedResponse(crate::model::MetadataQueueCountsDto),
+    /// The sign-in counts, but the right for the request is missing. The page stays signed in.
+    Forbidden,
 }
 
 impl ProtocolMessage {

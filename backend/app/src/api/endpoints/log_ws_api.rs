@@ -43,15 +43,30 @@ fn log_access_allowed(app_state: &Arc<AppState>, claims: &Claims) -> bool {
 }
 
 /// The full check of a log token: the same authentication as an HTTP request, then the live rights. The claims go back
-/// to the caller for the rechecks of the running socket.
-async fn check_token_auth(app_state: &Arc<AppState>, token: &str) -> Option<Claims> {
-    let claims = authenticate_with_account(app_state, token).await.ok()?;
-    log_access_allowed(app_state, &claims).then_some(claims)
+/// to the caller for the rechecks of the running socket. A refusal is the message for the client.
+async fn check_token_auth(app_state: &Arc<AppState>, token: &str) -> Result<Claims, LogWsMessage> {
+    let claims = authenticate_with_account(app_state, token).await.map_err(|_| LogWsMessage::Unauthorized)?;
+    if log_access_allowed(app_state, &claims) {
+        Ok(claims)
+    } else {
+        Err(LogWsMessage::Forbidden)
+    }
 }
 
-/// Whether a running log socket may go on: the sign-in still counts and the live rights still include the stream.
-async fn log_session_still_allowed(app_state: &Arc<AppState>, claims: &Claims) -> bool {
-    sign_in_still_valid(app_state, claims).await && log_access_allowed(app_state, claims)
+/// Why a running log socket has to end: the sign-in no longer counts, or the live rights lost the stream.
+async fn log_session_refusal(app_state: &Arc<AppState>, claims: &Claims) -> Option<LogWsMessage> {
+    if !sign_in_still_valid(app_state, claims).await {
+        Some(LogWsMessage::Unauthorized)
+    } else if log_access_allowed(app_state, claims) {
+        None
+    } else {
+        Some(LogWsMessage::Forbidden)
+    }
+}
+
+async fn refuse_log_socket(socket: &mut WebSocket, refusal: &LogWsMessage) {
+    let _ = socket.send(Message::Text(serde_json::to_string(refusal).unwrap_or_default().into())).await;
+    close_unauthorized(socket).await;
 }
 
 async fn wait_for_socket_auth(socket: &mut WebSocket, app_state: &Arc<AppState>) -> Option<Claims> {
@@ -74,15 +89,17 @@ async fn wait_for_socket_auth(socket: &mut WebSocket, app_state: &Arc<AppState>)
                 match msg {
                     Message::Text(text) => {
                         if let Ok(LogWsMessage::Auth(token)) = serde_json::from_str::<LogWsMessage>(&text) {
-                            if let Some(claims) = check_token_auth(app_state, &token).await {
-                                let auth_ok = serde_json::to_string(&LogWsMessage::Authorized).unwrap_or_default();
-                                let _ = socket.send(Message::Text(auth_ok.into())).await;
-                                return Some(claims);
+                            match check_token_auth(app_state, &token).await {
+                                Ok(claims) => {
+                                    let auth_ok = serde_json::to_string(&LogWsMessage::Authorized).unwrap_or_default();
+                                    let _ = socket.send(Message::Text(auth_ok.into())).await;
+                                    return Some(claims);
+                                }
+                                Err(refusal) => {
+                                    refuse_log_socket(socket, &refusal).await;
+                                    return None;
+                                }
                             }
-                            let auth_fail = serde_json::to_string(&LogWsMessage::Unauthorized).unwrap_or_default();
-                            let _ = socket.send(Message::Text(auth_fail.into())).await;
-                            close_unauthorized(socket).await;
-                            return None;
                         }
                     }
                     Message::Ping(p) => {
@@ -96,6 +113,20 @@ async fn wait_for_socket_auth(socket: &mut WebSocket, app_state: &Arc<AppState>)
     }
 }
 
+/// The claims of a `token` in the address, or of the first `Auth` message. `None` means the socket is refused or gone.
+async fn sign_in_log_socket(socket: &mut WebSocket, app_state: &Arc<AppState>, token: Option<&str>) -> Option<Claims> {
+    let Some(token) = token else {
+        return wait_for_socket_auth(socket, app_state).await;
+    };
+    match check_token_auth(app_state, token).await {
+        Ok(claims) => Some(claims),
+        Err(refusal) => {
+            refuse_log_socket(socket, &refusal).await;
+            None
+        }
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_required: bool, query: LogWsQuery) {
     let mut stored_claims: Option<Claims> = None;
     let mut min_level: Option<LogLevel> = query.min_level.as_deref().and_then(|s| s.parse().ok());
@@ -103,14 +134,9 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
     let target_filter = query.target.as_deref().and_then(LogTargetFilter::parse);
 
     if auth_required {
-        if let Some(token) = query.token.as_deref() {
-            stored_claims = check_token_auth(&app_state, token).await;
-        }
+        stored_claims = sign_in_log_socket(&mut socket, &app_state, query.token.as_deref()).await;
         if stored_claims.is_none() {
-            stored_claims = wait_for_socket_auth(&mut socket, &app_state).await;
-            if stored_claims.is_none() {
-                return;
-            }
+            return;
         }
     }
 
@@ -142,8 +168,8 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
                     let Some(claims) = stored_claims.as_ref() else {
                         break;
                     };
-                    if !log_session_still_allowed(&app_state, claims).await {
-                        close_unauthorized(&mut socket).await;
+                    if let Some(refusal) = log_session_refusal(&app_state, claims).await {
+                        refuse_log_socket(&mut socket, &refusal).await;
                         break;
                     }
                 }
@@ -180,8 +206,8 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
                                 let Some(claims) = stored_claims.as_ref() else {
                                     break;
                                 };
-                                if !log_session_still_allowed(&app_state, claims).await {
-                                    close_unauthorized(&mut socket).await;
+                                if let Some(refusal) = log_session_refusal(&app_state, claims).await {
+                                    refuse_log_socket(&mut socket, &refusal).await;
                                     break;
                                 }
                             }
@@ -264,32 +290,32 @@ mod tests {
         assert!(auth_config.t_users.is_none());
 
         let admin_token = create_jwt_admin(&auth_config, "admin", 0).unwrap();
-        assert!(check_token_auth(&app_state, &admin_token).await.is_some());
+        assert!(check_token_auth(&app_state, &admin_token).await.is_ok());
 
         let mut perms = PermissionSet::new();
         perms.set(Permission::SystemRead);
         let user_token =
             create_jwt_web_user(&auth_config, "user", perms, 0, shared::model::UserId::from("web:user")).unwrap();
-        assert!(check_token_auth(&app_state, &user_token).await.is_some());
+        assert!(check_token_auth(&app_state, &user_token).await.is_ok());
 
         // Missing system read
         let empty_perms = PermissionSet::new();
         let token_no_perm =
             create_jwt_web_user(&auth_config, "user2", empty_perms, 0, shared::model::UserId::from("web:user2"))
                 .unwrap();
-        assert!(check_token_auth(&app_state, &token_no_perm).await.is_none());
+        assert!(matches!(check_token_auth(&app_state, &token_no_perm).await, Err(LogWsMessage::Forbidden)));
 
         // Invalid secret
         let mut wrong_secret_config = auth_config.clone();
         wrong_secret_config.secret = "wrongsecretwrongsecretwrongsecret".to_string();
         let wrong_secret_token = create_jwt_admin(&wrong_secret_config, "admin", 0).unwrap();
-        assert!(check_token_auth(&app_state, &wrong_secret_token).await.is_none());
+        assert!(matches!(check_token_auth(&app_state, &wrong_secret_token).await, Err(LogWsMessage::Unauthorized)));
 
         // Right secret, wrong issuer: the token must not verify.
         let mut wrong_issuer_config = auth_config;
         wrong_issuer_config.issuer = "somebody-else".to_string();
         let wrong_issuer_token = create_jwt_admin(&wrong_issuer_config, "admin", 0).unwrap();
-        assert!(check_token_auth(&app_state, &wrong_issuer_token).await.is_none());
+        assert!(matches!(check_token_auth(&app_state, &wrong_issuer_token).await, Err(LogWsMessage::Unauthorized)));
     }
 
     fn log_socket_state() -> (Arc<AppState>, crate::model::WebAuthConfig) {
@@ -384,7 +410,12 @@ mod tests {
         state.auth.token_revocations.revoke_subject(&shared::model::UserId::web("bob"), i64::MAX).await.unwrap();
 
         let (addr, handle) = start_log_server(Arc::clone(&state)).await;
-        for token in [alice_token, bob_token, carol_token, deleted_token] {
+        for (token, refusal) in [
+            (alice_token, LogWsMessage::Forbidden),
+            (bob_token, LogWsMessage::Unauthorized),
+            (carol_token, LogWsMessage::Unauthorized),
+            (deleted_token, LogWsMessage::Unauthorized),
+        ] {
             let url = format!("ws://{addr}/ws/logs");
             let request = url.into_client_request().unwrap();
             let (mut socket, _) = connect_async(request).await.unwrap();
@@ -399,7 +430,7 @@ mod tests {
             let TungMessage::Text(text) = frame else {
                 panic!("expected unauthorized text, got: {frame:?}");
             };
-            assert_eq!(text.as_str(), serde_json::to_string(&LogWsMessage::Unauthorized).unwrap().as_str());
+            assert_eq!(text.as_str(), serde_json::to_string(&refusal).unwrap().as_str());
 
             let frame = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
                 .await
@@ -414,8 +445,36 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn log_running_socket_closes_after_revocation() {
+    #[tokio::test]
+    async fn log_socket_answers_a_refused_token_of_the_address_at_once() {
+        use futures::StreamExt as _;
+
+        let (state, web_auth) = log_socket_state();
+        let (addr, handle) = start_log_server(state).await;
+        for (name, version, expected) in [("alice", 0, LogWsMessage::Forbidden), ("bob", 1, LogWsMessage::Unauthorized)]
+        {
+            let token = crate::auth::create_jwt_web_user(
+                &web_auth,
+                name,
+                shared::model::PERM_ALL,
+                crate::model::WebAuthConfig::pwd_version_from_hash(&format!("{name}-secret")) + version,
+                shared::model::UserId::web(name),
+            )
+            .unwrap();
+            let url = format!("ws://{addr}/ws/logs?token={token}");
+            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+                .await
+                .expect("the answer must not wait for a message")
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.to_text().unwrap(), serde_json::to_string(&expected).unwrap());
+        }
+        handle.abort();
+    }
+
+    /// Opens a running log socket for bob, takes something away from him and answers with the next frames.
+    async fn frames_after(take_away: impl AsyncFnOnce(&Arc<AppState>)) -> (LogWsMessage, u16) {
         use futures::StreamExt as _;
         use tokio_tungstenite::{connect_async, tungstenite::Message as TungMessage};
 
@@ -428,36 +487,58 @@ mod tests {
             shared::model::UserId::web("bob"),
         )
         .unwrap();
-
         let (addr, handle) = start_log_server(Arc::clone(&state)).await;
         let (mut socket, _) = connect_async(format!("ws://{addr}/ws/logs?token={bob_token}")).await.unwrap();
-
         let frame = socket.next().await.expect("history frame").unwrap();
-        let TungMessage::Text(text) = frame else {
-            panic!("expected history text, got: {frame:?}");
-        };
-        let message: LogWsMessage = serde_json::from_str(&text).unwrap();
+        let message: LogWsMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
         assert!(matches!(message, LogWsMessage::History(_)), "got: {message:?}");
 
-        state.auth.token_revocations.revoke_subject(&shared::model::UserId::web("bob"), i64::MAX).await.unwrap();
+        take_away(&state).await;
         tokio::time::advance(std::time::Duration::from_secs(6)).await;
 
-        // Other tests log into the same stream, their lines may arrive before the close.
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                let frame = socket.next().await.unwrap().unwrap();
-                if !matches!(frame, TungMessage::Text(_)) {
-                    break frame;
-                }
+        let mut refusal = None;
+        let code = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), socket.next())
+                .await
+                .expect("socket must close")
+                .unwrap()
+                .unwrap();
+            match frame {
+                TungMessage::Text(text) => match serde_json::from_str(&text).unwrap() {
+                    // Parallel tests write into the same log.
+                    LogWsMessage::Entry(_) => {}
+                    message => refusal = Some(message),
+                },
+                TungMessage::Close(Some(close)) => break u16::from(close.code),
+                other => panic!("expected text or close, got: {other:?}"),
             }
-        })
-        .await
-        .expect("socket must close after the revocation");
-        match frame {
-            TungMessage::Close(Some(close)) => assert_eq!(u16::from(close.code), 1008),
-            other => panic!("expected policy close, got: {other:?}"),
-        }
-
+        };
         handle.abort();
+        (refusal.expect("the reason comes before the close"), code)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn log_running_socket_closes_after_revocation() {
+        let (refusal, code) = frames_after(async |state: &Arc<AppState>| {
+            state.auth.token_revocations.revoke_subject(&shared::model::UserId::web("bob"), i64::MAX).await.unwrap();
+        })
+        .await;
+        assert!(matches!(refusal, LogWsMessage::Unauthorized), "got: {refusal:?}");
+        assert_eq!(code, 1008);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn log_running_socket_tells_a_lost_right_from_a_lost_sign_in() {
+        let (refusal, code) = frames_after(async |state: &Arc<AppState>| {
+            let mut config = (*state.app_config.config.load_full()).clone();
+            let auth = config.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()).unwrap();
+            for group in auth.t_groups.iter_mut().flatten() {
+                group.permissions = Permission::ConfigRead.into();
+            }
+            state.app_config.config.store(Arc::new(config));
+        })
+        .await;
+        assert!(matches!(refusal, LogWsMessage::Forbidden), "got: {refusal:?}");
+        assert_eq!(code, 1008);
     }
 }

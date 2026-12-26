@@ -4,6 +4,7 @@ use crate::{
             build_tri_state_options,
             config::{
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 use_emit_mapped, HasFormData,
             },
@@ -20,6 +21,7 @@ use crate::{
 use shared::model::{
     view_type::ViewType, ContentSecurityPolicyConfigDto, StreamInfoConfigDto, WebAuthConfigDto, WebUiConfigDto,
 };
+use std::rc::Rc;
 use strum::IntoEnumIterator;
 use yew::prelude::*;
 
@@ -52,6 +54,16 @@ const LABEL_HIDE_TRANSFERRED: &str = "LABEL.HIDE_TRANSFERRED";
 const LABEL_HIDE_PLAYER: &str = "LABEL.HIDE_PLAYER";
 const LABEL_HIDE_USER_COMMENT: &str = "LABEL.HIDE_USER_COMMENT";
 const LABEL_HIDE_EPG: &str = "LABEL.HIDE_EPG";
+const LABEL_TAB_GENERAL: &str = "LABEL.WEBUI_TAB_GENERAL";
+const LABEL_TAB_LOGIN: &str = "LABEL.LOGIN";
+const LABEL_TAB_SECURITY: &str = "LABEL.WEBUI_TAB_SECURITY";
+const LABEL_TAB_STREAM_TABLE: &str = "LABEL.WEBUI_TAB_STREAM_TABLE";
+const TAB_GENERAL: &str = "general";
+const TAB_LOGIN: &str = "login";
+const TAB_SECURITY: &str = "security";
+const TAB_STREAM_TABLE: &str = "stream-table";
+#[cfg(test)]
+pub(crate) const WEBUI_TAB_IDS: [&str; 4] = [TAB_GENERAL, TAB_LOGIN, TAB_SECURITY, TAB_STREAM_TABLE];
 
 // Reducers for form states
 generate_form_reducer!(
@@ -220,9 +232,8 @@ pub fn WebUiConfigView() -> Html {
     }
 
     // View mode
-    let render_view_mode = || {
-        html! {
-        <>
+    let render_view_tabs = || {
+        let general = html! {
             <Card class="tp__config-view__card">
             { config_field_bool!(webui_state.form, translate.t(LABEL_ENABLED), enabled) }
             { config_field_child!(translate.t(LABEL_LANDING_PAGE), "WEB_UI_CONFIG.LANDING_PAGE", {
@@ -242,12 +253,12 @@ pub fn WebUiConfigView() -> Html {
                 };
                 html! { <span class="tp__form-field__value">{text}</span> }
             }) }
-            { config_field_bool!(webui_state.form, translate.t(LABEL_COMBINE_VIEWS_STATS_STREAMS), combine_views_stats_streams) }
             { config_field_optional!(webui_state.form, translate.t(LABEL_PATH), path) }
             { config_field_optional!(webui_state.form, translate.t(LABEL_PLAYER_SERVER), player_server) }
             { config_field!(webui_state.form, translate.t(LABEL_KICK_DURATION), kick_secs) }
             </Card>
-
+        };
+        let security = html! {
             <Card class="tp__config-view__card">
                 <h1>{translate.t(LABEL_CONTENT_SECURITY_POLICY)}</h1>
                 { config_field_bool!(csp_state.form, translate.t(LABEL_ENABLED), enabled) }
@@ -265,6 +276,8 @@ pub fn WebUiConfigView() -> Html {
                     }
                 }) }
             </Card>
+        };
+        let login = html! {
            <Card class="tp__config-view__card">
             <h1>{translate.t(LABEL_AUTH)}</h1>
             { config_field_bool!(auth_state.form, translate.t(LABEL_ENABLED), enabled) }
@@ -274,8 +287,11 @@ pub fn WebUiConfigView() -> Html {
             { config_field_optional!(auth_state.form, translate.t(LABEL_USERFILE), userfile) }
             { config_field_optional!(auth_state.form, translate.t(LABEL_GROUPFILE), groupfile) }
            </Card>
+        };
+        let stream_table = html! {
            <Card class="tp__config-view__card">
             <h1>{translate.t(LABEL_STREAM_INFO)}</h1>
+            { config_field_bool!(webui_state.form, translate.t(LABEL_COMBINE_VIEWS_STATS_STREAMS), combine_views_stats_streams) }
             { config_field_bool!(stream_info_state.form, translate.t(LABEL_HIDE_GROUP), hide_group) }
             { config_field_bool!(stream_info_state.form, translate.t(LABEL_HIDE_IP), hide_ip) }
             { config_field_bool!(stream_info_state.form, translate.t(LABEL_HIDE_COUNTRY), hide_country) }
@@ -287,15 +303,14 @@ pub fn WebUiConfigView() -> Html {
             { config_field_bool!(stream_info_state.form, translate.t(LABEL_HIDE_USER_COMMENT), hide_user_comment) }
             { config_field_bool!(stream_info_state.form, translate.t(LABEL_HIDE_EPG), hide_epg) }
            </Card>
-        </>
-        }
+        };
+        (general, login, security, stream_table)
     };
 
     // Edit mode
-    let render_edit_mode = || {
+    let render_edit_tabs = || {
         let webui_state_clone = webui_state.clone();
-        html! {
-            <>
+        let general = html! {
             <Card class="tp__config-view__card">
                 { edit_field_bool!(webui_state, translate.t(LABEL_ENABLED), enabled, WebUiConfigFormAction::Enabled) }
                 { config_field_child!(translate.t(LABEL_LANDING_PAGE), "WEB_UI_CONFIG.LANDING_PAGE", {
@@ -339,16 +354,19 @@ pub fn WebUiConfigView() -> Html {
                         />
                     }
                 }) }
-                { edit_field_bool!(webui_state, translate.t(LABEL_COMBINE_VIEWS_STATS_STREAMS), combine_views_stats_streams, WebUiConfigFormAction::CombineViewsStatsStreams) }
                 { edit_field_text_option!(webui_state, translate.t(LABEL_PATH), path, WebUiConfigFormAction::Path) }
                 { edit_field_text_option!(webui_state, translate.t(LABEL_PLAYER_SERVER), player_server, WebUiConfigFormAction::PlayerServer) }
                 { edit_field_number_u64!(webui_state, translate.t(LABEL_KICK_DURATION), kick_secs, WebUiConfigFormAction::KickSecs) }
             </Card>
+        };
+        let security = html! {
             <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_CONTENT_SECURITY_POLICY)}</h1>
                     { edit_field_bool!(csp_state, translate.t(LABEL_ENABLED), enabled, CspConfigFormAction::Enabled) }
                     { edit_field_list_option!(csp_state, translate.t(LABEL_CONTENT_SECURITY_POLICY_CUSTOM_ATTRIBUTES), custom_attributes, CspConfigFormAction::CustomAttributes, translate.t("LABEL.ADD_ATTRIBUTE")) }
                 </Card>
+        };
+        let login = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_AUTH)}</h1>
                     { edit_field_bool!(auth_state, translate.t(LABEL_ENABLED), enabled, WebUiAuthConfigFormAction::Enabled) }
@@ -358,8 +376,11 @@ pub fn WebUiConfigView() -> Html {
                     { edit_field_text_option!(auth_state, translate.t(LABEL_USERFILE), userfile, WebUiAuthConfigFormAction::Userfile) }
                     { edit_field_text_option!(auth_state, translate.t(LABEL_GROUPFILE), groupfile, WebUiAuthConfigFormAction::Groupfile) }
                 </Card>
+        };
+        let stream_table = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_STREAM_INFO)}</h1>
+                    { edit_field_bool!(webui_state, translate.t(LABEL_COMBINE_VIEWS_STATS_STREAMS), combine_views_stats_streams, WebUiConfigFormAction::CombineViewsStatsStreams) }
                     { edit_field_bool!(stream_info_state, translate.t(LABEL_HIDE_GROUP), hide_group, StreamInfoConfigFormAction::HideGroup) }
                     { edit_field_bool!(stream_info_state, translate.t(LABEL_HIDE_IP), hide_ip, StreamInfoConfigFormAction::HideIp) }
                     { edit_field_bool!(stream_info_state, translate.t(LABEL_HIDE_COUNTRY), hide_country, StreamInfoConfigFormAction::HideCountry) }
@@ -371,9 +392,18 @@ pub fn WebUiConfigView() -> Html {
                     { edit_field_bool!(stream_info_state, translate.t(LABEL_HIDE_USER_COMMENT), hide_user_comment, StreamInfoConfigFormAction::HideUserComment) }
                     { edit_field_bool!(stream_info_state, translate.t(LABEL_HIDE_EPG), hide_epg, StreamInfoConfigFormAction::HideEpg) }
                 </Card>
-            </>
-        }
+        };
+        (general, login, security, stream_table)
     };
+
+    let (general, login, security, stream_table) =
+        if *config_view_ctx.edit_mode { render_edit_tabs() } else { render_view_tabs() };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "WebUiConfig", children: general },
+        ConfigTab { id: TAB_LOGIN, title_key: LABEL_TAB_LOGIN, icon: "Lock", children: login },
+        ConfigTab { id: TAB_SECURITY, title_key: LABEL_TAB_SECURITY, icon: "Shield", children: security },
+        ConfigTab { id: TAB_STREAM_TABLE, title_key: LABEL_TAB_STREAM_TABLE, icon: "Columns", children: stream_table },
+    ]);
 
     html! {
         <div class="tp__webui-config-view tp__config-view-page">
@@ -384,15 +414,7 @@ pub fn WebUiConfigView() -> Html {
                     <AppIcon name="Warn"/> <span class="info">{translate.t("INFO.RESTART_TO_APPLY_CHANGES")}</span>
                   </div>
             })}
-            <div class="tp__webui-config-view__body tp__config-view-page__body">
-            {
-                if *config_view_ctx.edit_mode {
-                    render_edit_mode()
-                } else {
-                    render_view_mode()
-                }
-            }
-            </div>
+            <ConfigTabs tabs={tabs} />
         </div>
     }
 }

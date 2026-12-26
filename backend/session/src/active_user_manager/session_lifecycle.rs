@@ -675,8 +675,7 @@ impl ActiveUserManager {
         for connection_data in user_connections.by_key.values_mut() {
             let mut tokens = Vec::new();
             for stream in &mut connection_data.streams {
-                let channel = &stream.channel;
-                if channel.shared && channel.target_id == target_id && channel.client_virtual_id() == group_vid {
+                if stream.channel.reads_shared_group_stream(target_id, group_vid) {
                     stream.provider = Arc::clone(&provider);
                     if let Some(info) = &member_info {
                         stream.member_info = Some(info.clone());
@@ -700,10 +699,8 @@ impl ActiveUserManager {
         let user_connections = self.connections.read().await;
         user_connections.by_key.values().flat_map(|connection| &connection.streams).find_map(|stream| {
             let channel = &stream.channel;
-            let same_group = channel.target_id == target_id && channel.client_virtual_id() == group_vid;
-            (channel.shared && same_group && !stream.preserved)
-                .then(|| stream.member_info.as_ref().and_then(|member| member.member_vid))
-                .flatten()
+            let member = stream.member_info.as_ref().filter(|_| !stream.preserved)?;
+            channel.reads_shared_group_stream(target_id, group_vid).then_some(member.member_vid).flatten()
         })
     }
 

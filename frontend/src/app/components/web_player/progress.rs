@@ -180,6 +180,23 @@ pub fn is_watched_position(position_secs: u32, duration_secs: Option<u32>, ended
     }
 }
 
+/// The sample to save when leaving. A video that ended early reads `ended` in a fresh sample, but the
+/// sample recorded at that end already counts as not ended at the same place, and that place counts.
+pub fn effective_leave_sample(fresh: Option<PlaybackSample>, latest: Option<PlaybackSample>) -> Option<PlaybackSample> {
+    match (fresh, latest) {
+        (Some(fresh), Some(latest))
+            if fresh.ended
+                && !latest.ended
+                && fresh.position_secs == latest.position_secs
+                && fresh.duration_secs == latest.duration_secs =>
+        {
+            Some(latest)
+        }
+        (Some(fresh), _) => Some(fresh),
+        (None, latest) => latest,
+    }
+}
+
 /// Computes the resume position in seconds, returning `0` when the title should start from the beginning.
 pub fn resume_position_secs(position_secs: u32, duration_secs: Option<u32>, watched: bool) -> u32 {
     if watched || position_secs < RESUME_MIN_SECS {
@@ -259,6 +276,8 @@ impl ActiveTitle {
         let effective_dur = Some(duration).or(saved_dur);
         let target = resume_position_secs(saved_pos, effective_dur, watched);
         self.last_saved_pos = Some(target);
+        // What was seen before the jump stands at the start of the video and is no reached place.
+        self.latest_sample = None;
         (target > 0).then_some(target)
     }
 
@@ -341,6 +360,19 @@ impl ProgressSaveState {
     pub fn reached_secs(&self) -> Option<u32> {
         let active = self.active.as_ref().filter(|active| active.resume_applied)?;
         active.latest_sample.map(|sample| sample.position_secs)
+    }
+
+    /// Where the title is on leaving the page. A `fresh` sample of the video counts before the last recorded one,
+    /// which may be some seconds old, but not at the very start of the `part` it shows, where it may not have
+    /// loaded its place yet.
+    pub fn leaving_secs(&self, fresh: Option<PlaybackSample>, part: Option<WebPlayerPartDto>) -> Option<u32> {
+        self.active
+            .as_ref()
+            .filter(|active| active.resume_applied)
+            .and(fresh)
+            .filter(|sample| sample.position_secs > 0)
+            .map(|sample| sample.in_film(part).position_secs)
+            .or_else(|| self.reached_secs())
     }
 
     /// Switches to `target` (or stops when `None`). Returns `true` when `GET /me/progress` should be fetched.
@@ -427,7 +459,7 @@ impl ProgressSaveState {
         }
         let generation = self.generation;
         let active = self.active.as_mut()?;
-        let effective = sample.or(active.latest_sample)?;
+        let effective = effective_leave_sample(sample, active.latest_sample)?;
         active.note_sample(effective);
         let job = active.build_save_job(generation, effective)?;
         self.enqueue_job(job)
@@ -445,8 +477,8 @@ impl ProgressSaveState {
         let queued = self.take_pending_for(kind, item_id);
         let generation = self.generation;
         let active = self.active.as_mut()?;
-        let sample_job =
-            sample.or(active.latest_sample).and_then(|effective| active.build_save_job(generation, effective));
+        let sample_job = effective_leave_sample(sample, active.latest_sample)
+            .and_then(|effective| active.build_save_job(generation, effective));
         let chosen = sample_job.or(queued)?;
         active.last_saved_pos = Some(chosen.dto.position_secs);
         active.last_saved_watched = chosen.dto.watched.unwrap_or(false);
@@ -646,8 +678,16 @@ mod tests {
         state.record_sample(sample(0, Some(6000), false));
         assert_eq!(state.reached_secs(), None, "still at the start of the video");
         assert_eq!(state.on_video_duration(Some(6000)), Some(300));
+        assert_eq!(state.reached_secs(), None, "the place before the resume does not count");
         state.record_sample(sample(420, Some(6000), false));
         assert_eq!(state.reached_secs(), Some(420));
+        let fresh = |position_secs| Some(PlaybackSample { position_secs, ..PlaybackSample::default() });
+        assert_eq!(state.leaving_secs(fresh(431), None), Some(431), "newer than the last recorded place");
+        assert_eq!(state.leaving_secs(fresh(0), None), Some(420), "the video has not loaded its place");
+        assert_eq!(state.leaving_secs(None, None), Some(420));
+        let part = Some(WebPlayerPartDto { offset_secs: 390, duration_secs: Some(6000) });
+        assert_eq!(state.leaving_secs(fresh(41), part), Some(431));
+        assert_eq!(state.leaving_secs(fresh(0), part), Some(420), "the start of a part is not the place either");
     }
 
     #[test]
@@ -929,6 +969,54 @@ mod tests {
         state.note_seek(200);
         assert_eq!(state.record_sample(sample(204, Some(1000), false)), None, "backwards jump held too");
         assert_eq!(state.record_sample(sample(205, Some(1000), false)).map(|job| job.dto.position_secs), Some(205));
+    }
+
+    #[test]
+    fn an_early_end_counts_on_leaving_and_a_real_end_still_watches() {
+        let early = sample(500, Some(1000), false);
+        let ended = sample(500, Some(1000), true);
+        assert_eq!(effective_leave_sample(Some(ended), Some(early)), Some(early), "the early end counts");
+        assert_eq!(effective_leave_sample(Some(ended), Some(ended)), Some(ended), "a real end stays");
+        assert_eq!(
+            effective_leave_sample(Some(sample(700, Some(1000), true)), Some(early)),
+            Some(sample(700, Some(1000), true))
+        );
+        assert_eq!(effective_leave_sample(Some(sample(500, None, true)), Some(early)), Some(sample(500, None, true)));
+        assert_eq!(
+            effective_leave_sample(Some(sample(600, Some(1000), false)), Some(early)),
+            Some(sample(600, Some(1000), false))
+        );
+        assert_eq!(effective_leave_sample(None, Some(early)), Some(early));
+        assert_eq!(effective_leave_sample(None, None), None);
+
+        // Leaving by switch after the early end saves that place unwatched.
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let first = state.record_sample(sample(100, Some(1000), false)).expect("save at 100");
+        assert_eq!(state.record_sample(early), None, "queued behind the save at 100");
+        assert_eq!(state.flush_active(Some(ended)), None, "flushing replaces the queued save");
+        let queued = state.finish_save(&first, SaveProgressOutcome::Saved).expect("flushed save");
+        assert_eq!((queued.dto.position_secs, queued.dto.watched), (500, Some(false)));
+
+        // Leaving the page by keepalive counts the same way.
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let first = state.record_sample(sample(100, Some(1000), false)).expect("save at 100");
+        assert_eq!(state.finish_save(&first, SaveProgressOutcome::Saved), None);
+        let _at_end = state.record_sample(early).expect("save at the early end");
+        let leave = state.prepare_leave_keepalive(Some(ended)).expect("keepalive");
+        assert_eq!((leave.dto.position_secs, leave.dto.watched), (500, Some(false)));
+        assert_eq!(state.prepare_leave_keepalive(None), None, "no second save");
+
+        // The real end of the film still counts as watched on the way out.
+        let mut state = ProgressSaveState::default();
+        state.begin_title(Some(movie_target(10, Some(0))));
+        let first = state.record_sample(sample(100, Some(1000), false)).expect("save at 100");
+        assert_eq!(state.finish_save(&first, SaveProgressOutcome::Saved), None);
+        let real = state.record_sample(ended).expect("save at the end");
+        assert_eq!((real.dto.position_secs, real.dto.watched), (500, Some(true)));
+        assert_eq!(state.finish_save(&real, SaveProgressOutcome::Saved), None);
+        assert_eq!(state.flush_active(Some(ended)), None, "already saved watched");
     }
 
     #[test]

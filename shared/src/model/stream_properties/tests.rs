@@ -894,6 +894,23 @@ fn from_series_info_keeps_imdb_fields_of_existing_item() {
 }
 
 #[test]
+fn from_series_info_keeps_the_time_of_the_list_when_the_details_have_none() {
+    let time_after = |info: serde_json::Value| {
+        let info: XtreamSeriesInfo =
+            serde_json::from_value(json!({ "info": info, "episodes": {} })).expect("series info");
+        let mut existing = existing_video_item();
+        existing.additional_properties = Some(StreamProperties::Series(Box::new(SeriesStreamProperties {
+            last_modified: Some("1700000000".into()),
+            ..SeriesStreamProperties::default()
+        })));
+        SeriesStreamProperties::from_info(&info, &existing).last_modified
+    };
+    assert_eq!(time_after(json!({ "name": "Show" })).as_deref(), Some("1700000000"));
+    assert_eq!(time_after(json!({ "name": "Show", "last_modified": "" })).as_deref(), Some("1700000000"));
+    assert_eq!(time_after(json!({ "name": "Show", "last_modified": "1800000000" })).as_deref(), Some("1800000000"));
+}
+
+#[test]
 fn video_provider_json_year_deserializes_string_number_and_ignores_invalid() {
     let from_str: VideoStreamProperties =
         serde_json::from_str(r#"{"name":"M","stream_id":1,"year":"2019"}"#).expect("string year decodes");

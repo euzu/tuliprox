@@ -34,10 +34,10 @@ impl WebLiveService {
         }
     }
 
-    /// Query parameters: a group only when named, a search only when it has text.
+    /// Query parameters: a group only when named, as it stands, a search only when it has text.
     fn named_params(group: Option<&str>, search: Option<&str>) -> Vec<String> {
         let mut params = Vec::new();
-        if let Some(group) = group.map(str::trim).filter(|group| !group.is_empty()) {
+        if let Some(group) = group.filter(|group| !group.trim().is_empty()) {
             params.push(format!("group={}", encode_query_value(group)));
         }
         if let Some(search) = search.map(str::trim).filter(|search| !search.is_empty()) {
@@ -115,6 +115,27 @@ mod tests {
             service.guide_url(Some("News & Sport"), None, None, 50, (100, 200)),
             "/tp/api/v1/me/live/guide?group=News%20%26%20Sport&from=100&to=200&offset=50&limit=50"
         );
+    }
+
+    #[test]
+    fn group_names_keep_their_blanks() {
+        let service = WebLiveService::with_base("/tp");
+        // The server compares the name exactly, so blanks at its ends are sent as they stand.
+        assert_eq!(
+            service.channels_url(Some("News "), None, 0),
+            "/tp/api/v1/me/live/channels?group=News%20&offset=0&limit=200"
+        );
+        assert_eq!(
+            service.channels_url(Some(" News"), None, 0),
+            "/tp/api/v1/me/live/channels?group=%20News&offset=0&limit=200"
+        );
+        assert_eq!(
+            service.guide_url(Some("News "), None, None, 0, (100, 200)),
+            "/tp/api/v1/me/live/guide?group=News%20&from=100&to=200&offset=0&limit=50"
+        );
+        // A name of blanks alone still means no group.
+        assert_eq!(service.channels_url(Some("  "), None, 0), "/tp/api/v1/me/live/channels?offset=0&limit=200");
+        assert_eq!(service.channels_url(Some(""), None, 0), "/tp/api/v1/me/live/channels?offset=0&limit=200");
     }
 
     #[test]

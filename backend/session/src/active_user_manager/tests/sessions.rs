@@ -2064,6 +2064,80 @@ async fn bind_member_sessionless_stream_reaches_stream_info() {
 }
 
 #[tokio::test]
+async fn a_joining_viewer_keeps_the_member_of_the_shared_group_stream_known() {
+    let manager = provider_header_test_manager();
+    let mut channel = test_channel(100);
+    channel.group_virtual_id = Some(100);
+    channel.shared = true;
+    let target_id = channel.target_id;
+    let binding = crate::MemberBinding {
+        group_vid: 100,
+        member_vid: 200,
+        member_index: 0,
+        input_name: "member-input".into(),
+        member_title: "Member 1".into(),
+        provider: "provider-1".into(),
+    };
+    manager.bind_member("alice", "tok-alice", binding).await;
+
+    let mut addrs = Vec::new();
+    let hls = shared::model::StreamChannel { item_type: shared::model::PlaylistItemType::LiveHls, ..channel.clone() };
+    for (uid, name, token, channel, member) in [
+        (1, "alice", "tok-alice", &channel, Some(200)),
+        (2, "bob", "tok-bob", &channel, Some(200)),
+        (3, "carol", "tok-carol", &hls, None),
+        (4, "alice", "tok-alice-hls", &hls, None),
+    ] {
+        let user = super::test_user_credentials(name, 2, 0);
+        let addr: SocketAddr = format!("127.0.0.1:{}", 55430 + uid).parse().unwrap();
+        let fingerprint = Fingerprint::new(format!("fp-{uid}"), "127.0.0.1".to_string(), addr);
+        manager.add_connection(&addr).await;
+        let stream = manager
+            .update_connection(ActiveUserConnectionParams {
+                uid,
+                meter_uid: 0,
+                username: name,
+                max_connections: user.max_connections,
+                soft_connections: user.soft_connections,
+                connection_kind: ConnectionKind::Normal,
+                priority: user.priority,
+                soft_priority: user.soft_priority,
+                fingerprint: &fingerprint,
+                provider: "provider-1".intern(),
+                stream_channel: channel,
+                user_agent: Cow::Borrowed("ua"),
+                session_token: Some(token),
+                history: HistoryDecision::default(),
+            })
+            .await
+            .expect("stream should register");
+        assert_eq!(stream.member_info.and_then(|member| member.member_vid), member, "{token}");
+        addrs.push(addr);
+    }
+
+    let moved = shared::model::StreamMemberInfo {
+        title: "Member 2".into(),
+        input_name: "member-input".into(),
+        provider: "provider-2".into(),
+        member_vid: Some(201),
+    };
+    manager.update_shared_group_provider(target_id, 100, "provider-2".into(), Some(moved)).await;
+    let mut members: Vec<_> = manager
+        .active_streams()
+        .await
+        .into_iter()
+        .map(|stream| (stream.uid, stream.member_info.and_then(|member| member.member_vid)))
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members.iter().map(|(_, member)| *member).collect::<Vec<_>>(), [Some(201), Some(201), None, None]);
+
+    manager.release_connection(&addrs[0]).await;
+    assert_eq!(manager.shared_group_member(target_id, 100).await, Some(201));
+    manager.release_connection(&addrs[1]).await;
+    assert_eq!(manager.shared_group_member(target_id, 100).await, None);
+}
+
+#[tokio::test]
 async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation_and_preserves_state() {
     let manager = Arc::new(provider_header_test_manager());
     let user = super::test_user_credentials("alice", 2, 0);

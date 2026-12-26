@@ -205,6 +205,17 @@ impl Config {
         )
     }
 
+    /// Replaces `${env:VAR}` in the filter texts. A config read from the file has them replaced already, one
+    /// that the Web UI sends has not.
+    pub fn resolve_filter_texts(&mut self) {
+        let history = self.reverse_proxy.as_mut().and_then(|proxy| proxy.stream_history.as_mut());
+        let history = history.and_then(|history| history.filter_text.as_mut());
+        let progress = self.web_player.as_mut().and_then(|player| player.progress_filter_text.as_mut());
+        for text in [history, progress].into_iter().flatten() {
+            *text = utils::resolve_env_var(text);
+        }
+    }
+
     pub fn has_filters(&self) -> bool { self.filter_texts() != (None, None) }
 
     pub fn compile_filters(&self, templates: Option<&[PatternTemplate]>) -> Result<ConfigFilters, TuliproxError> {
@@ -221,6 +232,23 @@ impl Config {
         }
         if let Some(web_player) = self.web_player.as_mut() {
             web_player.progress_filter = filters.progress;
+        }
+    }
+
+    /// Takes over the filters of a checked config, everything else stays.
+    pub fn copy_filters_from(&mut self, saved: &Self) {
+        if let Some(history) = self.reverse_proxy.as_mut().and_then(|proxy| proxy.stream_history.as_mut()) {
+            let saved = saved.reverse_proxy.as_ref().and_then(|proxy| proxy.stream_history.as_ref());
+            history.filter_text = saved.and_then(|saved| saved.filter_text.clone());
+            history.filter = saved.and_then(|saved| saved.filter.clone());
+        }
+        let saved = saved.web_player.as_ref();
+        if self.web_player.is_none() && saved.is_some_and(|saved| saved.progress_filter.is_some()) {
+            self.web_player = Some(WebPlayerConfig::default());
+        }
+        if let Some(web_player) = self.web_player.as_mut() {
+            web_player.progress_filter_text = saved.and_then(|saved| saved.progress_filter_text.clone());
+            web_player.progress_filter = saved.and_then(|saved| saved.progress_filter.clone());
         }
     }
 

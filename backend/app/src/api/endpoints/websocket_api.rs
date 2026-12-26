@@ -258,7 +258,7 @@ async fn handle_protocol_message(
                     };
 
                     if !effective_permissions(app_state, &claims).contains(Permission::SystemRead) {
-                        return Some(ProtocolMessage::Unauthorized);
+                        return Some(ProtocolMessage::Forbidden);
                     }
 
                     if !set_websocket_auth(mem, auth_token, claims) {
@@ -336,9 +336,10 @@ async fn handle_active_provider_count_request(
         let Ok(claims) = authenticate_with_account(app_state, &auth_token).await else {
             return ProtocolMessage::Unauthorized;
         };
-        if effective_permissions(app_state, &claims).contains(Permission::SystemRead)
-            && set_websocket_auth(mem, auth_token, claims)
-        {
+        if !effective_permissions(app_state, &claims).contains(Permission::SystemRead) {
+            return ProtocolMessage::Forbidden;
+        }
+        if set_websocket_auth(mem, auth_token, claims) {
             refresh_live_permissions(app_state, mem);
             let connections = app_state.active_provider.get_provider_connections_count();
             ProtocolMessage::ActiveProviderCountResponse(connections)
@@ -1896,7 +1897,7 @@ mod tests {
             &fp,
         )
         .await;
-        assert!(matches!(res, Some(ProtocolMessage::Unauthorized)), "got: {res:?}");
+        assert!(matches!(res, Some(ProtocolMessage::Forbidden)), "got: {res:?}");
         Ok(())
     }
 

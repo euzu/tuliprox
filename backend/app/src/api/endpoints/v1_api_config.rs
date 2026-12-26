@@ -686,6 +686,29 @@ fn restore_written_scrobbling(incoming: &mut ConfigDto, written: &ConfigDto) {
     }
 }
 
+/// Puts `${env:VAR}` back into a filter that is the written one with its values filled in, so neither the page nor
+/// the file gets the value. An edited filter passes through untouched.
+fn restore_written_filters(incoming: &mut ConfigDto, written: &ConfigDto) {
+    fn filters(config: &mut ConfigDto) -> [Option<&mut Option<String>>; 2] {
+        let history = config.reverse_proxy.as_mut().and_then(|proxy| proxy.stream_history.as_mut());
+        [
+            history.map(|history| &mut history.filter),
+            config.web_player.as_mut().map(|player| &mut player.progress_filter),
+        ]
+    }
+    let mut written = written.clone();
+    for (incoming, written) in filters(incoming).into_iter().zip(filters(&mut written)) {
+        if let (Some(incoming), Some(written)) = (incoming, written) {
+            if written.as_deref().is_some_and(|text| {
+                text.contains("${env:")
+                    && incoming.as_deref().map(str::trim) == Some(tuliprox_core::utils::resolve_env_var(text).trim())
+            }) {
+                *incoming = written.take();
+            }
+        }
+    }
+}
+
 /// Restores stored scrobbling secrets on a save where the page sends
 /// them back masked, and keeps a written `${env:VAR}` reference when
 /// a client echoes its resolved value back. A genuinely edited value
@@ -918,18 +941,41 @@ fn mask_sources_plugin_config(
     }
 }
 
-/// The filters of the main config use templates, so they are compiled here and not by `prepare`.
-async fn check_config_filters(app_state: &Arc<AppState>, cfg: &ConfigDto) -> Result<(), TuliproxError> {
-    let config = crate::model::Config::from(cfg);
+/// The filters of the main config use templates, so they are compiled here and not by `prepare`. `${env:VAR}`
+/// is replaced like the file reader does it. The answer is the config with its filters.
+async fn compile_config_filters(
+    app_state: &Arc<AppState>,
+    cfg: &ConfigDto,
+) -> Result<crate::model::Config, TuliproxError> {
+    let mut config = crate::model::Config::from(cfg);
+    let as_sent = config.clone();
+    config.resolve_filter_texts();
     if !config.has_filters() {
-        return Ok(());
+        return Ok(config);
     }
     // The paths of the saved config count, they can change together with a filter.
     let mut paths = (*app_state.app_config.paths.load_full()).clone();
     paths.template_file_path = None;
     paths.mapping_file_path = None;
     let templates = ConfigFile::load_prepared_global_templates_with_config(&paths, &config).await?;
-    config.compile_filters(templates.as_deref()).map(|_| ())
+    // The message quotes the filter, so it is made from the text as it was sent, without the values of variables.
+    let filters = config.compile_filters(templates.as_deref()).map_err(|_| {
+        as_sent.compile_filters(templates.as_deref()).err().unwrap_or_else(|| {
+            TuliproxError::ConfigBase("A filter is invalid after its `${env:VAR}` references are replaced".to_string())
+        })
+    })?;
+    config.set_filters(filters);
+    Ok(config)
+}
+
+fn apply_config_filters(app_state: &Arc<AppState>, saved: &crate::model::Config) {
+    let history = saved.reverse_proxy.as_ref().and_then(|proxy| proxy.stream_history.as_ref());
+    app_state.connection_manager.set_history_filter(history.and_then(|history| history.filter.clone()));
+    app_state.app_config.config.rcu(|current| {
+        let mut next = current.as_ref().clone();
+        next.copy_filters_from(saved);
+        Arc::new(next)
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -979,6 +1025,7 @@ async fn save_config_main(
             Ok(Ok(written)) => {
                 restore_written_plugin_lists(&mut cfg, &written);
                 restore_subsonic_secrets_from_written(&mut cfg, &written);
+                restore_written_filters(&mut cfg, &written);
             }
             Ok(Err(err)) => {
                 error!("Failed to read config.yml '{file_path}': {err}");
@@ -1013,9 +1060,13 @@ async fn save_config_main(
     if let Err(err) = cfg.prepare(false) {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
-    if let Err(err) = check_config_filters(&app_state, &cfg).await {
-        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
-    }
+    let config_with_filters = match compile_config_filters(&app_state, &cfg).await {
+        Ok(config) => config,
+        Err(err) => {
+            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                .into_response();
+        }
+    };
     if !cfg.is_valid() {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid content"}))).into_response();
     }
@@ -1078,6 +1129,8 @@ async fn save_config_main(
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                 .into_response();
         }
+        // Checked above, so they count at once, also when general hot reload is disabled.
+        apply_config_filters(&app_state, &config_with_filters);
         if let Some(hls) = cfg.reverse_proxy.as_ref().and_then(|proxy| proxy.hls_cache.as_ref()) {
             let minimum = hls.min_origin_target_duration_secs;
             // Apply these validated preferences even when general hot reload is disabled.
@@ -1546,6 +1599,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
         Ok(mut app_config) => {
             restore_written_plugin_lists(&mut app_config.config, &written);
             restore_written_scrobbling(&mut app_config.config, &written);
+            restore_written_filters(&mut app_config.config, &written);
             if let Ok(written_sources) =
                 crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
                     .await
@@ -5167,12 +5221,54 @@ mod tests {
             let filter = Some(filter.to_string());
             let player = shared::model::WebPlayerConfigDto { progress_filter: filter.clone(), ..Default::default() };
             let cfg = super::ConfigDto { web_player: Some(player), ..Default::default() };
-            assert_eq!(super::check_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
+            assert_eq!(super::compile_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
             let history = shared::model::StreamHistoryConfigDto { filter: filter.clone(), ..Default::default() };
             let proxy = shared::model::ReverseProxyConfigDto { stream_history: Some(history), ..Default::default() };
             let cfg = super::ConfigDto { reverse_proxy: Some(proxy), ..Default::default() };
-            assert_eq!(super::check_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
+            assert_eq!(super::compile_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_filter_counts_without_a_reload() {
+        std::env::set_var("TULIPROX_TEST_FILTER_GROUP", "Movies");
+        let dir = tempfile::tempdir().unwrap();
+        let app = config_endpoint_app(dir.path(), CONFIG_ENDPOINT_SOURCE_YAML).await;
+        let config = |filter: Option<&str>| {
+            let player =
+                shared::model::WebPlayerConfigDto { progress_filter: filter.map(str::to_string), ..Default::default() };
+            super::ConfigDto { web_player: Some(player), ..Default::default() }
+        };
+        let live = || app.app_config.config.load().web_player.as_ref().and_then(|p| p.progress_filter_text.clone());
+
+        let sent = config(Some("Group = \"${env:TULIPROX_TEST_FILTER_GROUP}\""));
+        super::apply_config_filters(&app, &super::compile_config_filters(&app, &sent).await.unwrap());
+        assert_eq!(live().as_deref(), Some("Group = \"Movies\""));
+        assert!(app.app_config.config.load().web_player.as_ref().unwrap().progress_filter.is_some());
+
+        // The page gets the reference back, not the value.
+        let mut read = config(Some("Group = \"Movies\""));
+        super::restore_written_filters(&mut read, &sent);
+        assert_eq!(read, sent);
+        // A block text of the file ends with a line break, which reading cuts off.
+        let block = config(Some("Group = \"${env:TULIPROX_TEST_FILTER_GROUP}\"\n"));
+        let mut read = config(Some("Group = \"Movies\""));
+        super::restore_written_filters(&mut read, &block);
+        assert_eq!(read, block);
+        let mut edited = config(Some("Group = \"Series\""));
+        super::restore_written_filters(&mut edited, &sent);
+        assert_eq!(edited, config(Some("Group = \"Series\"")), "an edit stays");
+        let mut read = config(Some("Group = \"Movies\""));
+        super::restore_written_filters(&mut read, &config(Some("Group = \"Movies\"")));
+        assert_eq!(read, config(Some("Group = \"Movies\"")));
+
+        let broken = config(Some("Group = \"${env:TULIPROX_TEST_FILTER_GROUP}\" AND Group ~ \"[\""));
+        let message = super::compile_config_filters(&app, &broken).await.unwrap_err().to_string();
+        assert!(!message.contains("Movies"), "{message}");
+
+        super::apply_config_filters(&app, &super::compile_config_filters(&app, &config(None)).await.unwrap());
+        assert_eq!(live(), None);
+        assert!(app.app_config.config.load().web_player.as_ref().unwrap().progress_filter.is_none());
     }
 
     #[tokio::test]

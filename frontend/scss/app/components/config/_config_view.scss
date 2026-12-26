@@ -363,23 +363,29 @@
   }
 }
 
-.tp__reverse-proxy-config-view {
-  // Compound selector: must win over the base `.tp__tab-set` (`height: 100%; overflow: hidden`) regardless of
-  // stylesheet order, otherwise the tabset shrinks to the page height and clips its content.
-  &__tabset.tp__tab-set {
-    flex: 0 0 auto;
+// Compound selector: must win over the base `.tp__tab-set` (`height: 100%; overflow: hidden`) regardless of
+// stylesheet order, otherwise the tabset shrinks to the page height and clips its content.
+.tp__config-tabs.tp__tab-set {
+  flex: 0 0 auto;
+  height: auto;
+  overflow: visible;
+
+  .tp__tab-set__body,
+  .tp__tab-set__panel {
     height: auto;
     overflow: visible;
+  }
 
-    .tp__tab-set__body,
-    .tp__tab-set__panel {
-      height: auto;
-      overflow: visible;
-    }
+  .tp__tab-set__body {
+    padding-top: var(--padding-default);
+  }
+}
 
-    .tp__tab-set__body {
-      padding-top: var(--padding-default);
-    }
+// A page header that stood above the body grid keeps the full width inside a tab.
+.tp__config-tabs__body {
+  > .tp__config-view-page__header,
+  > .tp__library-config-view__header {
+    grid-column: 1 / -1;
   }
 }
 

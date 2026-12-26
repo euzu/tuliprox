@@ -216,7 +216,8 @@ pub struct CatalogQueryKey {
 
 impl CatalogQueryKey {
     pub fn new(kind: TitleKind, group: Option<String>, search: Option<TitleSearch>, sort: TitleSort) -> Self {
-        let group = group.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+        // The server compares the name as it stands.
+        let group = group.filter(|value| !value.trim().is_empty());
         Self { kind, group, search, sort }
     }
 }

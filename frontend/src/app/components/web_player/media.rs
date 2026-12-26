@@ -102,6 +102,8 @@ extern "C" {
     ) -> Handle;
     #[wasm_bindgen(js_name = onLeave)]
     fn on_leave(callback: &Callback) -> Handle;
+    #[wasm_bindgen(js_name = onReturn)]
+    fn on_return(callback: &Callback) -> Handle;
     #[wasm_bindgen(js_name = stopOnLeave)]
     pub fn stop_on_leave(url: &str, token: Option<String>);
     #[wasm_bindgen(js_name = seekTo)]
@@ -114,6 +116,11 @@ extern "C" {
     pub fn toggle_play(video: &Element);
     #[wasm_bindgen(js_name = toggleMute)]
     pub fn toggle_mute(video: &Element);
+    /// Sets the loudness in percent; 0 mutes.
+    #[wasm_bindgen(js_name = setLoudness)]
+    pub fn set_loudness(video: &Element, percent: u8);
+    #[wasm_bindgen(js_name = observeLoudness)]
+    fn observe_loudness(video: &Element, on_change: &Callback) -> Handle;
     #[wasm_bindgen(js_name = seekBy)]
     pub fn seek_by(video: &Element, delta_seconds: f64);
     #[wasm_bindgen(js_name = toggleFullscreen)]
@@ -122,8 +129,6 @@ extern "C" {
     pub fn is_fullscreen() -> bool;
     #[wasm_bindgen(js_name = isVideoFullscreen)]
     pub fn fullscreen_is_video() -> bool;
-    #[wasm_bindgen(js_name = moveFullscreenToStage)]
-    pub fn move_fullscreen_to_stage(element: &Element);
     #[wasm_bindgen(js_name = wasClicked)]
     pub fn was_clicked(target: Option<EventTarget>) -> bool;
     #[wasm_bindgen(js_name = hasVisibleFocus)]
@@ -215,9 +220,24 @@ impl Attached {
         Self { handle: attach(video, url, is_hls, library, begin_at, is_live, &callback), _callback: callback }
     }
 
+    /// Tells the loudness of `video` in percent, now and on every change; 0 while muted.
+    pub fn loudness(video: &Element, mut on_change: impl FnMut(u8) + 'static) -> Self {
+        let callback = Callback::new(move |percent: JsValue| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            on_change(percent.as_f64().unwrap_or_default().clamp(0.0, 100.0) as u8);
+        });
+        Self { handle: observe_loudness(video, &callback), _callback: callback }
+    }
+
     pub fn page_leave(mut on_leave_page: impl FnMut() + 'static) -> Self {
         let callback = Callback::new(move |_| on_leave_page());
         Self { handle: on_leave(&callback), _callback: callback }
+    }
+
+    /// Calls back when the page comes back from the back/forward cache.
+    pub fn page_return(mut on_return_page: impl FnMut() + 'static) -> Self {
+        let callback = Callback::new(move |_| on_return_page());
+        Self { handle: on_return(&callback), _callback: callback }
     }
 }
 

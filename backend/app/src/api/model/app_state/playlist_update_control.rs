@@ -630,6 +630,7 @@ async fn run_playlist_update_job(
     .with_sources(prepared.sources)
     .with_acquired_permit(permit);
     let outcome = run_on_update_threads(exec_processing(run)).await;
+    crate::api::api_utils::failover_group_hot_apply::reapply_newer_overrides(app_state).await;
     if outcome.cancelled {
         return JobOutcome {
             state: tuliprox_jobs::JobOutcomeState::Cancelled,

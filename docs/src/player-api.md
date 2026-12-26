@@ -1106,7 +1106,8 @@ the name of the group.
 The id of a member can be played directly, for example after the user picked it from `sources`. It is only replaced by
 another member once it is in `failed_sources`. When the shared stream of the group plays a different member at that
 moment, the picked one opens a connection of its own. With the HLS cache on, `failover-switch`
-refuses to move such a session (`409`), start a new one instead.
+refuses to move a session (`409`) while other viewers watch the same stream, or while the session has a source of its
+own next to the running stream of the group. Start a new one instead.
 
 ```json
 {

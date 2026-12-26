@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
+  page went back to the sign-in.
+- Fixed: a new order or policy of a failover group that was saved while a playlist update ran is used right after the
+  update, not only after the next one.
+- Fixed: the source of a shared failover stream stays known after the viewer who started it has left. After a switch by
+  hand every web player on this stream goes on with the new source.
+- Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web
+  UI, and count at once, also with `config_hot_reload` off.
+- Fixed: the user list shows the connections of the plan for users without an own limit, not an unlimited sign. In the user
+  form the field is empty while the limit comes from the plan.
+- Fixed: live TV in the web player has a slim bar of its own over the picture, with pause, stop, sound, previous and next
+  channel, source, programme guide and full screen. It takes the place of the buttons below the picture and hides after
+  three seconds; before it stayed in full screen and covered much of the picture. The position and the time, which mean
+  nothing for a channel, are gone.
+- Fixed: the full screen button of the browser works for movies and recordings in Firefox, before it went back at once.
+- Fixed: a search by rating finds what is shown, also for ratings like 6.35. Series keep the time they were changed when
+  the provider leaves it out of the details.
+- Fixed: the web player no longer holds its place at the provider while the tab is in the back/forward cache. It stops
+  the stream and saves the position on leaving, and starts the title again where it was on coming back.
 - Fixed: a deleted Web UI user loses access at once. Requests with its token are refused from the deletion on instead of
   staying valid until the token expires.
 - Fixed: the `/ws` and `/ws/logs` sockets check a token like the HTTP requests do. A revocation, a changed password, a
@@ -12,6 +31,9 @@
   with `reverse_proxy.trusted_proxies`.
 - Fixed: the web player no longer stops in films whose keyframes are more than ten seconds apart. The server cut them
   between two keyframes, where a browser cannot start.
+- **The long config pages now use tabs.** Main, API, log, messaging, Web UI, recording, metadata update, library and
+  Subsonic group their settings into tabs, like the reverse proxy page. Every setting stays on its page, and the
+  active tab stays when you switch between viewing and editing.
 - **Play an entry right from the lists.** Administrators with the playlist read permission get a Play button on the
   cards of the streams view and a Play entry in the menu of the playlist explorer. It opens the channel, movie or
   episode in a dialog with the player of the Web UI. Nothing is loaded from the provider before the button is pressed,

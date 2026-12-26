@@ -488,6 +488,9 @@ impl WebSocketService {
             ProtocolMessage::Error(err) => {
                 error!("{err}");
             }
+            ProtocolMessage::Forbidden => {
+                warn!("The server refused a request, the right for it is missing");
+            }
             ProtocolMessage::ActiveUserResponse(event) => {
                 event_service.broadcast(EventMessage::ActiveUser(event));
             }

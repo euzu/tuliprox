@@ -159,17 +159,16 @@ impl AutoplayCountdown {
     }
 }
 
-/// Milliseconds the full screen bar stays after the last activity.
+/// Milliseconds the bar over the picture stays after the last activity.
 pub(super) const BAR_HIDE_AFTER_MS: u64 = 3_000;
 
 /// Smallest vertical way of a channel swipe, in pixels.
 pub(super) const SWIPE_MIN_PX: f64 = 60.0;
 
-/// When the full screen bar shows. The timer only feeds the facts; this decides.
+/// When the bar over the picture shows. A pointer that rests on it does not hold it. The timer only feeds the facts; this decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct BarVisibility {
     last_activity_ms: u64,
-    over_bar: bool,
     focus_inside: bool,
 }
 
@@ -177,17 +176,14 @@ impl BarVisibility {
     /// Pointer, tap or key activity at `now_ms`.
     pub fn activity(&mut self, now_ms: u64) { self.last_activity_ms = now_ms; }
 
-    pub fn set_over_bar(&mut self, over: bool) { self.over_bar = over; }
-
     pub fn set_focus_inside(&mut self, inside: bool) { self.focus_inside = inside; }
 
-    /// Outside full screen the bar below the picture always shows.
-    pub fn visible(self, now_ms: u64, fullscreen: bool, channels_open: bool, menu_open: bool, paused: bool) -> bool {
-        !fullscreen
+    /// A bar below the picture always shows; only one `over_picture` hides.
+    pub fn visible(self, now_ms: u64, over_picture: bool, channels_open: bool, menu_open: bool, paused: bool) -> bool {
+        !over_picture
             || channels_open
             || menu_open
             || paused
-            || self.over_bar
             || self.focus_inside
             || now_ms.saturating_sub(self.last_activity_ms) < BAR_HIDE_AFTER_MS
     }
@@ -339,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_always_shows_outside_full_screen() {
+    fn bar_below_the_picture_always_shows() {
         let bar = BarVisibility::default();
         assert!(bar.visible(1_000_000, false, false, false, false));
     }
@@ -363,12 +359,6 @@ mod tests {
         assert!(idle.visible(100_000, true, true, false, false), "channel list open");
         assert!(idle.visible(100_000, true, false, true, false), "menu or dialog open");
         assert!(idle.visible(100_000, true, false, false, true), "video paused");
-
-        let mut over = BarVisibility::default();
-        over.set_over_bar(true);
-        assert!(over.visible(100_000, true, false, false, false), "pointer over the bar");
-        over.set_over_bar(false);
-        assert!(!over.visible(100_000, true, false, false, false));
 
         let mut focused = BarVisibility::default();
         focused.set_focus_inside(true);

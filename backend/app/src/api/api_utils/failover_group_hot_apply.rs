@@ -2,7 +2,7 @@
 //! failover groups directly to the stored records, without a playlist update.
 
 use crate::{
-    api::model::AppState,
+    api::model::{AppState, EventMessage},
     repository::{
         get_target_id_mapping_file, get_target_storage_path, CatalogRecord, FailoverGroupMeta, FailoverGroupOrigin,
         FailoverGroupRecord, FailoverGroupStore, FailoverGroupTargetData,
@@ -289,6 +289,26 @@ pub(crate) fn enabled_failover_target(
     let groups_config =
         app_state.app_config.config.load().failover_groups.for_target(found.execution_plan.failover_groups.as_ref()?);
     Some((Arc::clone(found), groups_config))
+}
+
+/// Applies the sections that were saved while a playlist update ran. The update grouped with the section it read
+/// at its start and its publication replaces what a hot apply wrote meanwhile.
+pub(crate) async fn reapply_newer_overrides(app_state: &AppState) {
+    let failover = app_state.app_config.failover.load_full();
+    let mut applied = Vec::new();
+    for (target_name, entry) in &failover.sections {
+        let Some((target, _)) = enabled_failover_target(app_state, target_name) else { continue };
+        let stored =
+            app_state.playlists.failover_groups.get_or_load(&app_state.app_config, &app_state.playlists, &target).await;
+        if stored.meta.overrides_etag.as_deref() != Some(entry.etag.as_ref())
+            && try_hot_apply(app_state, target_name, entry).await
+        {
+            applied.push(target_name.to_string());
+        }
+    }
+    if !applied.is_empty() {
+        app_state.event_manager.send_event(EventMessage::FailoverOverridesChanged { targets: applied });
+    }
 }
 
 enum Outcome {

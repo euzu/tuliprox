@@ -53,7 +53,7 @@ any other input. Open the block and use the stations table on the main page:
 - The row action menu edits or deletes a station. Names must stay unique and the bitrate must stay
   between 64 and 320; the dialog reports violations before you save.
 
-The global cap for station encoders lives in **Settings > Config > Library** as `max_radio_transcodes`
+The global cap for station encoders lives in **Settings > Config > Library** (General tab) as `max_radio_transcodes`
 (default 4, see [Limits](#limits)).
 
 ## Where stations play

@@ -56,6 +56,7 @@ pub(super) fn WebPlayerSources(props: &WebPlayerSourcesProps) -> Html {
                     name="switch-source"
                     icon="Failover"
                     title={translate.t("LABEL.SWITCH_SOURCE")}
+                    hint={translate.t("LABEL.SWITCH_SOURCE")}
                     aria_haspopup="menu"
                     onclick={on_open}
                 />

@@ -77,6 +77,16 @@ impl StreamChannel {
     #[must_use]
     pub fn client_virtual_id(&self) -> u32 { self.group_virtual_id.unwrap_or(self.virtual_id) }
 
+    /// Whether a viewer reads the shared transport stream of the group. Its ids count within the target only.
+    /// A cached HLS session counts as shared too, but it has a source of its own.
+    #[must_use]
+    pub fn reads_shared_group_stream(&self, target_id: u16, group_vid: u32) -> bool {
+        self.shared
+            && self.item_type == PlaylistItemType::Live
+            && self.target_id == target_id
+            && self.client_virtual_id() == group_vid
+    }
+
     /// Returns a copy of this channel with the supplied EPG reference timestamp
     /// installed. Used by the M3U non-HLS path to thread an archive/catchup
     /// timestamp parsed from the request URL into the `StreamChannel` that the

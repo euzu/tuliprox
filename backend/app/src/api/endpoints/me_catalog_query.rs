@@ -71,7 +71,7 @@ impl NumberSearch {
 
     fn accepts(&self, value: f64) -> bool {
         // Ratings are shown with one digit; what the user sees is what is compared.
-        let shown = (value * 10.0).round_ties_even() / 10.0;
+        let shown = format!("{value:.1}").parse().unwrap_or(value);
         let shown = if self.whole && self.wanted == Ordering::Equal { shown.floor() } else { shown };
         let compared = if (shown - self.value).abs() < 1e-6 { Ordering::Equal } else { shown.total_cmp(&self.value) };
         compared == self.wanted
@@ -249,6 +249,8 @@ mod tests {
         // 6.96 is shown as 7.0.
         assert_eq!(matching(CatalogSearchField::RatingEq, "7"), vec![6.96, 7.0, 7.34, 7.9]);
         assert_eq!(matching(CatalogSearchField::RatingEq, "7.3"), vec![7.34]);
+        // 6.35 lies just below the middle and is shown as 6.3.
+        assert!(number(CatalogSearchField::RatingEq, "6.3").accepts(6.35));
         assert_eq!(matching(CatalogSearchField::RatingGt, "7"), vec![7.34, 7.9, 8.0]);
         assert_eq!(matching(CatalogSearchField::RatingGt, "7.9"), vec![8.0]);
         assert_eq!(matching(CatalogSearchField::RatingLt, "7"), vec![6.9]);

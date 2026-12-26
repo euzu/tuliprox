@@ -1,10 +1,11 @@
 use super::{
     archive::{guide_day_window, max_back_days, stepped_day, PastProgramme, DAY_SECS},
-    archive_player::ChannelPlayer,
+    archive_player::{refresh_moment, ChannelPlayer},
     channels::{
         channel_stepped, favourites_page_to_live_page, initial_live_group, search_in_page, show_favourites_group,
         total_live_count, ChannelAction, ChannelList, ChannelStep, Guide, GuideWindow, LiveGroup, Page,
     },
+    controls::{action_for_key, KeyGuard, PlayerAction},
     favourites::{use_live_favourites_count, FavouriteButton, WebFavouritesContext},
     guide_panel::programme_range,
     home::running_programme,
@@ -15,18 +16,22 @@ use crate::{
         menu_item::MenuItem, music::library::InfiniteScrollTrigger, playlist::EpgGrid, LoadingIndicator, NoContent,
         Search, SplitPane, TextButton,
     },
+    hooks::use_key_down,
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use chrono::TimeZone;
+use gloo_timers::callback::Timeout;
 use shared::model::{
     PlayerFavouriteKind, SearchRequest, UserLiveChannelDto, UserLiveGroupDto, UserLiveGuideChannelDto,
+    UserLiveGuideProgrammeDto,
 };
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
+use web_sys::KeyboardEvent;
 use yew::{platform::spawn_local, prelude::*};
 
 const GUIDE_KEY: &str = "tp-web-live-guide";
@@ -90,6 +95,48 @@ fn format_guide_datetime(ts: i64, locale: &str) -> String {
         let _ = locale;
         shared::utils::unix_ts_to_str(ts).unwrap_or_default()
     }
+}
+
+/// What clicking a channel does with the playback and the guide line below the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectOutcome {
+    /// The channel already plays: playback and guide stay, a past programme ends.
+    KeepPlaying,
+    /// Another channel starts, its guide line is asked for again.
+    Restart,
+}
+
+fn select_outcome(playing_id: Option<u32>, clicked_id: u32) -> SelectOutcome {
+    if playing_id == Some(clicked_id) {
+        SelectOutcome::KeepPlaying
+    } else {
+        SelectOutcome::Restart
+    }
+}
+
+/// How long until the running programme line must be drawn again, at most a minute.
+fn line_delay_ms(programmes: &[UserLiveGuideProgrammeDto], now: i64) -> u32 {
+    const MAX_DELAY_MS: u32 = 60_000;
+    refresh_moment(programmes, now).map_or(MAX_DELAY_MS, |at| {
+        u32::try_from(at.saturating_sub(now).saturating_mul(1000)).unwrap_or(MAX_DELAY_MS).clamp(250, MAX_DELAY_MS)
+    })
+}
+
+/// The channel a page key chooses while nothing plays; the stage owns the keys once a channel plays.
+fn channel_for_key(
+    items: &[Rc<UserLiveChannelDto>],
+    playing_id: Option<u32>,
+    action: Option<PlayerAction>,
+) -> Option<Rc<UserLiveChannelDto>> {
+    if playing_id.is_some() {
+        return None;
+    }
+    let step = match action {
+        Some(PlayerAction::ChannelUp) => ChannelStep::Up,
+        Some(PlayerAction::ChannelDown) => ChannelStep::Down,
+        _ => return None,
+    };
+    channel_stepped(items, None, step)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +412,8 @@ pub fn WebPlayerLive() -> Html {
     let channel_guide = use_state(|| None::<Rc<UserLiveGuideChannelDto>>);
     let resize_tick = use_state(|| 0_u64);
     let now_tick = use_state(|| 0_u64);
+    // Draws the running programme line again when the running programme ends.
+    let line_tick = use_state(|| 0_u64);
 
     {
         let (service, groups, list, fav_ctx) =
@@ -473,14 +522,18 @@ pub fn WebPlayerLive() -> Html {
             playing.set(None);
         })
     };
+    let playing_id = playing.as_ref().map(|channel| channel.virtual_id);
     let on_select = {
         let playing = playing.setter();
         let past = past.setter();
         let channel_guide = channel_guide.setter();
-        use_callback((), move |channel, ()| {
+        use_callback(playing_id, move |channel: Rc<UserLiveChannelDto>, current| {
+            // Clicking the playing channel ends a past programme, but keeps playback and guide.
             past.set(None);
-            channel_guide.set(None);
-            playing.set(Some(channel));
+            if select_outcome(*current, channel.virtual_id) == SelectOutcome::Restart {
+                channel_guide.set(None);
+                playing.set(Some(channel));
+            }
         })
     };
     let on_archive = {
@@ -491,13 +544,46 @@ pub fn WebPlayerLive() -> Html {
             past.set(Some(programme));
         })
     };
-    let playing_id = playing.as_ref().map(|channel| channel.virtual_id);
     {
         use_effect_with(playing_id, move |channel_id| {
             if let Some(channel_id) = channel_id {
                 media::scroll_channel_into_view(*channel_id);
             }
             || ()
+        });
+    }
+    // Without a chosen channel there is no stage for the keys; the first or last channel answers.
+    let key_current = use_mut_ref(|| None::<(Vec<Rc<UserLiveChannelDto>>, Callback<Rc<UserLiveChannelDto>>)>);
+    *key_current.borrow_mut() = Some((list.items.clone(), on_select.clone()));
+    {
+        let key_current = key_current.clone();
+        use_key_down(playing_id, move |event: &KeyboardEvent| {
+            let guard = KeyGuard::of(event, true, false);
+            let action = action_for_key(&event.key(), guard);
+            let found = {
+                let borrowed = key_current.borrow();
+                borrowed.as_ref().and_then(|(items, on_select)| {
+                    channel_for_key(items, playing_id, action).map(|channel| (channel, on_select.clone()))
+                })
+            };
+            if let Some((channel, on_select)) = found {
+                event.prevent_default();
+                on_select.emit(channel);
+            }
+        });
+    }
+    {
+        // One timer aimed at the end of the running programme, so its line changes by itself.
+        let guide = (*channel_guide).clone();
+        let tick = *line_tick;
+        let line_tick = line_tick.clone();
+        use_effect_with((guide, tick), move |(guide, count)| {
+            let count = *count;
+            let timer = guide.as_ref().map(|guide| {
+                let delay = line_delay_ms(&guide.programmes, chrono::Utc::now().timestamp());
+                Timeout::new(delay, move || line_tick.set(count.wrapping_add(1)))
+            });
+            move || drop(timer)
         });
     }
     let loaded = match &*groups {
@@ -767,8 +853,70 @@ pub fn WebPlayerLive() -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{update_known_back_days, LiveGroup};
+    use super::{
+        channel_for_key, line_delay_ms, select_outcome, update_known_back_days, LiveGroup, PlayerAction, SelectOutcome,
+    };
+    use shared::model::{UserLiveChannelDto, UserLiveGuideProgrammeDto};
     use std::rc::Rc;
+
+    fn channel(virtual_id: u32) -> Rc<UserLiveChannelDto> {
+        Rc::new(UserLiveChannelDto {
+            virtual_id,
+            name: format!("Channel {virtual_id}"),
+            channel_no: virtual_id,
+            logo: String::new(),
+            group: "News".to_string(),
+            epg_channel_id: None,
+            has_catchup: false,
+            catchup_days: None,
+        })
+    }
+
+    fn programme(start_ts: i64, stop_ts: i64) -> UserLiveGuideProgrammeDto {
+        UserLiveGuideProgrammeDto {
+            start: String::new(),
+            start_ts,
+            stop: String::new(),
+            stop_ts,
+            title: "P".to_string(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn clicking_the_playing_channel_keeps_playback_and_guide() {
+        assert_eq!(select_outcome(Some(7), 7), SelectOutcome::KeepPlaying);
+        assert_eq!(select_outcome(Some(7), 8), SelectOutcome::Restart);
+        assert_eq!(select_outcome(None, 7), SelectOutcome::Restart);
+    }
+
+    #[test]
+    fn the_programme_line_timer_aims_at_the_end_of_the_running_programme() {
+        let programmes = vec![programme(100, 200), programme(200, 300)];
+        assert_eq!(line_delay_ms(&programmes, 150), 50_000, "aimed at 200");
+        assert_eq!(line_delay_ms(&programmes, 199), 1_000, "aimed at 200, one second left");
+        assert_eq!(line_delay_ms(&programmes, 50), 50_000, "aimed at the next start 100");
+        assert_eq!(line_delay_ms(&programmes, 200), 60_000, "300 is a minute away, capped");
+        assert_eq!(line_delay_ms(&programmes, 300), 60_000, "nothing runs, ask again in a minute");
+        assert_eq!(line_delay_ms(&[], 150), 60_000);
+        assert_eq!(line_delay_ms(&[programme(100_000, 200_000)], 0), 60_000, "far ends do not overflow");
+    }
+
+    #[test]
+    fn page_keys_choose_the_first_or_last_channel_only_while_nothing_plays() {
+        let items = vec![channel(10), channel(20), channel(30)];
+        let id = |found: Option<Rc<UserLiveChannelDto>>| found.map(|channel| channel.virtual_id);
+        assert_eq!(id(channel_for_key(&items, None, Some(PlayerAction::ChannelDown))), Some(10));
+        assert_eq!(id(channel_for_key(&items, None, Some(PlayerAction::ChannelUp))), Some(30));
+        assert_eq!(
+            id(channel_for_key(&items, Some(10), Some(PlayerAction::ChannelDown))),
+            None,
+            "the stage owns the keys"
+        );
+        assert_eq!(id(channel_for_key(&items, None, Some(PlayerAction::TogglePlay))), None);
+        assert_eq!(id(channel_for_key(&items, None, None)), None);
+        assert_eq!(id(channel_for_key(&[], None, Some(PlayerAction::ChannelDown))), None);
+    }
 
     fn named(name: &str) -> Option<LiveGroup> { Some(LiveGroup::Named(Rc::from(name))) }
 

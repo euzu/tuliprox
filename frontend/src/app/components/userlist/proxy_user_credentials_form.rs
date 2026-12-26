@@ -2,8 +2,10 @@ use crate::{
     app::{
         components::{
             build_recording_options, build_tri_state_options,
-            config::HasFormData,
+            config::{number_field_i64_props, resolve_number_input, HasFormData},
+            dto_field_id,
             input::Input,
+            number_input::NumberInput,
             parse_optional_input, parse_positive_byte_size, parse_tri_state_selection, parse_user_recording_level,
             recording_level_label,
             select::Select,
@@ -14,8 +16,8 @@ use crate::{
         },
         ConfigContext, TargetUser,
     },
-    config_field_child, edit_field_bool, edit_field_date, edit_field_list_option, edit_field_number,
-    edit_field_number_i8, edit_field_number_u16, edit_field_text_option, generate_form_reducer,
+    config_field_child, edit_field_bool, edit_field_date, edit_field_list_option, edit_field_number_i8,
+    edit_field_text_option, generate_form_reducer,
     hooks::{use_clipboard_copy, use_service_context},
     html_if,
     i18n::use_translation,
@@ -32,6 +34,30 @@ use yew::prelude::*;
 
 const DEFAULT_EXPIRATION_DAYS: i64 = 365;
 const DEFAULT_MAX_CONNECTIONS: u32 = 1;
+
+/// A connection limit of the user. With a plan the field is empty while the limit comes from there, `0` would read
+/// as no connection at all.
+fn connection_limit_html<T>(
+    label: String,
+    name: &'static str,
+    field_id: String,
+    value: T,
+    max: i64,
+    has_plan: bool,
+    on_change: Callback<T>,
+) -> Html
+where
+    T: Copy + Default + Into<i64> + TryFrom<i64> + 'static,
+{
+    let shown = Some(value.into()).filter(|value| *value != 0 || !has_plan);
+    let on_change = Callback::from(move |value: Option<i64>| {
+        if let Some(value) = resolve_number_input(value, Some(T::default())) {
+            on_change.emit(value);
+        }
+    });
+    let props = number_field_i64_props(Some(label), name, field_id, shown, Some(0), Some(max), true, on_change);
+    html! { <div class="tp__form-field tp__form-field__number"><NumberInput ..props /></div> }
+}
 
 #[derive(Clone, PartialEq, Default)]
 struct UserFormFieldErrors {
@@ -1364,7 +1390,18 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
             { edit_field_date!(form_state,  translate.t("LABEL.EXP_DATE"), exp_date, UserFormAction::ExpDate) }
             { edit_field_bool!(form_state, translate.t("LABEL.EXP_DATE_FROM_INPUTS"), exp_date_from_inputs, UserFormAction::ExpDateFromInputs) }
             <div>
-                { edit_field_number!(form_state,  translate.t("LABEL.MAX_CONNECTIONS"), max_connections, UserFormAction::MaxConnections) }
+                { connection_limit_html(
+                    translate.t("LABEL.MAX_CONNECTIONS"),
+                    "max_connections",
+                    dto_field_id(&form_state.form, "max_connections"),
+                    form_state.form.max_connections,
+                    i64::from(u32::MAX),
+                    active_plan.is_some(),
+                    {
+                        let form_state = form_state.clone();
+                        Callback::from(move |value| form_state.dispatch(UserFormAction::MaxConnections(value)))
+                    },
+                ) }
                 { if let Some(plan) = active_plan {
                     let plan_max_str = if plan.max_connections == 0 {
                         translate.t("LABEL.UNLIMITED")
@@ -1376,7 +1413,18 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 } else { html! {} } }
             </div>
             <div>
-                { edit_field_number_u16!(form_state,  translate.t("LABEL.SOFT_CONNECTIONS"), soft_connections, UserFormAction::SoftConnections) }
+                { connection_limit_html(
+                    translate.t("LABEL.SOFT_CONNECTIONS"),
+                    "soft_connections",
+                    dto_field_id(&form_state.form, "soft_connections"),
+                    form_state.form.soft_connections,
+                    i64::from(u16::MAX),
+                    active_plan.is_some(),
+                    {
+                        let form_state = form_state.clone();
+                        Callback::from(move |value| form_state.dispatch(UserFormAction::SoftConnections(value)))
+                    },
+                ) }
                 { if let Some(plan) = active_plan {
                     if plan.soft_connections > 0 {
                         let inherited = form_state.data().soft_connections == 0;

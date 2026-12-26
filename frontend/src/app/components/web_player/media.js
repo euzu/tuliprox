@@ -170,11 +170,18 @@ function answerText(request) {
   return ['', 'text'].includes(request?.responseType) ? request.responseText : undefined;
 }
 
-// Gives the place back when the tab closes: a normal request would be cut off.
+// Gives the place back when the tab closes or goes into the back/forward cache: a normal request would be cut off.
 export function onLeave(callback) {
-  const listener = event => { if (!event.persisted) callback(); };
+  const listener = () => callback();
   window.addEventListener('pagehide', listener);
   return { detach: () => window.removeEventListener('pagehide', listener) };
+}
+
+// The page comes back from the back/forward cache, its session already gone.
+export function onReturn(callback) {
+  const listener = event => { if (event.persisted) callback(); };
+  window.addEventListener('pageshow', listener);
+  return { detach: () => window.removeEventListener('pageshow', listener) };
 }
 
 export function stopOnLeave(url, token) {
@@ -298,6 +305,20 @@ export function toggleMute(video) {
   if (video) video.muted = !video.muted;
 }
 
+// The loudness in percent, 0 while muted.
+export function setLoudness(video, percent) {
+  if (!video) return;
+  video.muted = percent === 0;
+  if (percent > 0) video.volume = Math.min(percent, 100) / 100;
+}
+
+export function observeLoudness(video, onChange) {
+  const report = () => onChange(video.muted ? 0 : Math.round(video.volume * 100));
+  report();
+  video.addEventListener('volumechange', report);
+  return { detach: () => video.removeEventListener('volumechange', report) };
+}
+
 export function seekBy(video, deltaSeconds) {
   if (!video || !Number.isFinite(deltaSeconds)) return;
   const duration = video.duration;
@@ -310,7 +331,9 @@ export function seekBy(video, deltaSeconds) {
 export function toggleFullscreen(element) {
   if (!element) return;
   if (document.fullscreenElement) document.exitFullscreen()?.catch(() => {});
-  else element.requestFullscreen?.()?.catch(() => {});
+  else if (element.requestFullscreen) element.requestFullscreen()?.catch(() => {});
+  // An iPhone shows only the video itself in full screen.
+  else element.querySelector('video')?.webkitEnterFullscreen?.();
 }
 
 export function isFullscreen() {
@@ -319,14 +342,6 @@ export function isFullscreen() {
 
 export function isVideoFullscreen() {
   return document.fullscreenElement?.tagName === 'VIDEO';
-}
-
-// A browser that ignores controlslist puts the video itself in full screen; the stage takes its place instead.
-export function moveFullscreenToStage(stage) {
-  if (!stage || !isVideoFullscreen()) return;
-  Promise.resolve(document.exitFullscreen?.()).catch(() => {}).then(() => {
-    stage.requestFullscreen?.()?.catch(() => {});
-  });
 }
 
 // What the pointer pressed last, until the keyboard moves the focus.

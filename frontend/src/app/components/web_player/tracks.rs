@@ -313,7 +313,8 @@ pub(super) fn WebPlayerTracks(props: &WebPlayerTracksProps) -> Html {
                     button_ref={Some(audio_button_ref.clone())}
                     name="audio-track"
                     icon="Volume"
-                    title={title}
+                    title={title.clone()}
+                    hint={title}
                     aria_haspopup="menu"
                     onclick={on_open_audio.clone()}
                 />
@@ -323,13 +324,15 @@ pub(super) fn WebPlayerTracks(props: &WebPlayerTracksProps) -> Html {
     let subtitle_button = show_subtitle_menu(&props.tracks.subtitles).then(|| {
         let chosen = chosen_label(&translate, &props.locale, &props.tracks.subtitles)
             .unwrap_or_else(|| translate.t("LABEL.WEB_PLAYER_SUBTITLES_OFF"));
+        let title = format!("{}: {}", translate.t("LABEL.WEB_PLAYER_SUBTITLES"), chosen);
         html! {
             <span class="tp__web-player-tracks__anchor" ref={subtitle_anchor.clone()}>
                 <TextButton
                     button_ref={Some(subtitle_button_ref.clone())}
                     name="subtitle-track"
                     icon="Language"
-                    title={format!("{}: {}", translate.t("LABEL.WEB_PLAYER_SUBTITLES"), chosen)}
+                    title={title.clone()}
+                    hint={title}
                     aria_haspopup="menu"
                     onclick={on_open_subtitles.clone()}
                 />

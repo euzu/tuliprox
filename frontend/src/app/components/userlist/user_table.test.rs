@@ -40,3 +40,25 @@ fn scrobbling_action_visible_from_masked_config_flag() {
     assert!(!music_scrobbling_usable(None), "without a config no control shows");
     assert!(!music_scrobbling_usable(Some(&shared::model::AppConfigDto::default())));
 }
+
+#[test]
+fn a_user_without_an_own_limit_shows_the_one_of_the_plan() {
+    let plans = [
+        UserPlanDto { name: "two".to_string(), max_connections: 2, soft_connections: 1, ..Default::default() },
+        UserPlanDto { name: "open".to_string(), ..Default::default() },
+    ];
+    let limits = |plan: Option<&str>, max_connections, soft_connections| {
+        let user = ProxyUserCredentialsDto {
+            plan: plan.map(str::to_string),
+            max_connections,
+            soft_connections,
+            ..Default::default()
+        };
+        (effective_max_connections(&user, &plans), effective_soft_connections(&user, &plans))
+    };
+    assert_eq!(limits(Some("two"), 0, 0), (Some(2), Some(1)));
+    assert_eq!(limits(Some("two"), 5, 3), (Some(5), Some(3)), "an own limit goes first");
+    assert_eq!(limits(Some("open"), 0, 0), (Some(0), Some(0)), "a plan without a limit");
+    assert_eq!(limits(None, 0, 0), (Some(0), Some(0)));
+    assert_eq!(limits(Some("gone"), 0, 0), (None, None), "never shown as unlimited");
+}
