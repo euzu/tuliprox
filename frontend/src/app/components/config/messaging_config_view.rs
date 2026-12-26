@@ -3,6 +3,7 @@ use crate::{
         components::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 use_emit_mapped,
             },
@@ -41,6 +42,15 @@ const LABEL_DISK_ALERT: &str = "LABEL.DISK_ALERT";
 const LABEL_DISK_ALERT_WARN_PERCENT: &str = "LABEL.DISK_ALERT_WARN_PERCENT";
 const LABEL_DISK_ALERT_CRITICAL_PERCENT: &str = "LABEL.DISK_ALERT_CRITICAL_PERCENT";
 const LABEL_DISK_ALERT_REPEAT_INTERVAL_SECS: &str = "LABEL.DISK_ALERT_REPEAT_INTERVAL_SECS";
+const LABEL_TAB_GENERAL: &str = "LABEL.MESSAGING_TAB_GENERAL";
+const LABEL_TAB_REST: &str = "LABEL.MESSAGING_TAB_REST";
+const TAB_GENERAL: &str = "general";
+const TAB_TELEGRAM: &str = "telegram";
+const TAB_DISCORD: &str = "discord";
+const TAB_PUSHOVER: &str = "pushover";
+const TAB_REST: &str = "rest";
+#[cfg(test)]
+pub(crate) const MESSAGING_TAB_IDS: [&str; 5] = [TAB_GENERAL, TAB_TELEGRAM, TAB_DISCORD, TAB_PUSHOVER, TAB_REST];
 
 generate_form_reducer!(
     state: TelegramMessagingConfigFormState { form: TelegramMessagingConfigDto },
@@ -355,7 +365,7 @@ pub fn MessagingConfigView() -> Html {
         None => html! {},
     };
 
-    let render_view_mode = || {
+    let render_view_tabs = || {
         let msg_state = messaging_state.clone();
         let notify_on_chips = notify_on_options
             .iter()
@@ -366,7 +376,7 @@ pub fn MessagingConfigView() -> Html {
                 html! { <Chip {label} class={class}/> }
             })
             .collect::<Html>();
-        html! {
+        let general = html! {
           <>
         <div class="tp__messaging-config-view__header tp__config-view-page__header">
           { config_field_child!(translate.t(LABEL_NOTIFY_ON), "MESSAGING_CONFIG.NOTIFY_ON", {
@@ -376,18 +386,17 @@ pub fn MessagingConfigView() -> Html {
               }
           })}
         </div>
-        <div class="tp__messaging-config-view__body tp__config-view-page__body">
-          {render_telegram(msg_state.form.telegram.as_ref())}
-          {render_rest(msg_state.form.rest.as_ref())}
-          {render_pushover(msg_state.form.pushover.as_ref())}
-          {render_discord(msg_state.form.discord.as_ref())}
-          {render_disk_alert(msg_state.form.disk_alert.as_ref())}
-        </div>
-        </>
-        }
+        {render_disk_alert(msg_state.form.disk_alert.as_ref())}
+          </>
+        };
+        let telegram = render_telegram(msg_state.form.telegram.as_ref());
+        let discord = render_discord(msg_state.form.discord.as_ref());
+        let pushover = render_pushover(msg_state.form.pushover.as_ref());
+        let rest = render_rest(msg_state.form.rest.as_ref());
+        (general, telegram, discord, pushover, rest)
     };
 
-    let render_edit_mode = || {
+    let render_edit_tabs = || {
         let msg_state = messaging_state.clone();
         let notify_on_selections = Rc::new(msg_state.form.notify_on.clone());
         let telegram_template_fields = notify_on_options
@@ -468,8 +477,7 @@ pub fn MessagingConfigView() -> Html {
                 }
             })
             .collect::<Html>();
-        html! {
-            <>
+        let general_head = html! {
             <div class="tp__messaging-config-view__header tp__config-view-page__header">
                 { config_field_child!(translate.t(LABEL_NOTIFY_ON), "MESSAGING_CONFIG.NOTIFY_ON", {
                    let dispatch_handle = msg_state.clone();
@@ -485,7 +493,8 @@ pub fn MessagingConfigView() -> Html {
                     />
                 }})}
             </div>
-            <div class="tp__messaging-config-view__body tp__config-view-page__body">
+        };
+        let telegram = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_TELEGRAM)}</h1>
                     { edit_field_text!(telegram_state, translate.t(LABEL_BOT_TOKEN), bot_token, TelegramMessagingConfigFormAction::BotToken, true) }
@@ -496,7 +505,8 @@ pub fn MessagingConfigView() -> Html {
                         { telegram_template_fields }
                     </div>
                 </Card>
-
+        };
+        let rest = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_REST)}</h1>
                     { edit_field_text!(rest_state, translate.t(LABEL_URL), url, RestMessagingConfigFormAction::Url) }
@@ -507,14 +517,16 @@ pub fn MessagingConfigView() -> Html {
                         { rest_template_fields }
                     </div>
                 </Card>
-
+        };
+        let pushover = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_PUSHOVER)}</h1>
                     { edit_field_text_option!(pushover_state, translate.t(LABEL_URL), url, PushoverMessagingConfigFormAction::Url) }
                     { edit_field_text!(pushover_state, translate.t(LABEL_TOKEN), token, PushoverMessagingConfigFormAction::Token, true) }
                     { edit_field_text!(pushover_state, translate.t(LABEL_USER), user, PushoverMessagingConfigFormAction::User) }
                 </Card>
-
+        };
+        let discord = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_DISCORD)}</h1>
                     { edit_field_text!(discord_state, translate.t(LABEL_WEBHOOK_URL), url, DiscordMessagingConfigFormAction::Url, true) }
@@ -523,22 +535,33 @@ pub fn MessagingConfigView() -> Html {
                         { discord_template_fields }
                     </div>
                 </Card>
-
+        };
+        let disk_alert = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_DISK_ALERT)}</h1>
                     { edit_field_number_f64!(disk_alert_state, translate.t(LABEL_DISK_ALERT_WARN_PERCENT), warn_percent, DiskAlertConfigFormAction::WarnPercent) }
                     { edit_field_number_f64!(disk_alert_state, translate.t(LABEL_DISK_ALERT_CRITICAL_PERCENT), critical_percent, DiskAlertConfigFormAction::CriticalPercent) }
                     { edit_field_number_u64!(disk_alert_state, translate.t(LABEL_DISK_ALERT_REPEAT_INTERVAL_SECS), repeat_interval_secs, DiskAlertConfigFormAction::RepeatIntervalSecs) }
                 </Card>
-            </div>
-            </>
-        }
+        };
+        let general = html! { <>{ general_head }{ disk_alert }</> };
+        (general, telegram, discord, pushover, rest)
     };
+
+    let (general, telegram, discord, pushover, rest) =
+        if *config_view_ctx.edit_mode { render_edit_tabs() } else { render_view_tabs() };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "MessagingConfig", children: general },
+        ConfigTab { id: TAB_TELEGRAM, title_key: LABEL_TELEGRAM, icon: "Rocket", children: telegram },
+        ConfigTab { id: TAB_DISCORD, title_key: LABEL_DISCORD, icon: "Discord", children: discord },
+        ConfigTab { id: TAB_PUSHOVER, title_key: LABEL_PUSHOVER, icon: "Popup", children: pushover },
+        ConfigTab { id: TAB_REST, title_key: LABEL_TAB_REST, icon: "Link", children: rest },
+    ]);
 
     html! {
         <div class="tp__messaging-config_view tp__config-view-page">
            <div class="tp__config-view-page__title">{translate.t(ConfigPage::Messaging.title_key())}</div>
-            { if *config_view_ctx.edit_mode { render_edit_mode() } else { render_view_mode() } }
+           <ConfigTabs tabs={tabs} />
         </div>
     }
 }

@@ -558,7 +558,7 @@ Log shipping behavior is governed by a three-level filter model:
 #### Configuration and Filter Rules
 
 * **Default Disabled:** The feature is opt-in (`enabled: false`). It can be toggled on or off in the Web UI under
-  **Config → Log** (in the Syslog card) or directly in `config.yml`. When disabled, no worker thread is spawned, no
+  **Config → Log** (in the Syslog tab) or directly in `config.yml`. When disabled, no worker thread is spawned, no
   UDP socket is bound, and no syslog datagram formatting occurs.
 * **Host Requirement:** Setting `enabled: true` requires `host` to be non-empty; saving an empty host triggers a
   configuration validation error.

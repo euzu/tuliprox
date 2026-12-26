@@ -168,17 +168,15 @@ pub fn RecordingConfigView() -> Html {
     html! {
         <div class="tp__recording-config-view tp__config-view-page">
             <div class="tp__config-view-page__title">{translate.t(ConfigPage::Recording.title_key())}</div>
-            <div class="tp__recording-config-view__body tp__config-view-page__body">
-                <RecordingConfigCards
-                    recording={state.form.clone()}
-                    reload_generation={*reload_generation}
-                    edit_mode={edit_mode}
-                    on_change={handle_recording}
-                    on_error={{ let toastr = services.toastr.clone(); Callback::from(move |message| toastr.error(message)) }}
-                    after_general={if edit_mode { queue_edit } else { queue_view }}
-                    after_retention_disk={if edit_mode { transfer_edit } else { transfer_view }}
-                />
-            </div>
+            <RecordingConfigCards
+                recording={state.form.clone()}
+                reload_generation={*reload_generation}
+                edit_mode={edit_mode}
+                on_change={handle_recording}
+                on_error={{ let toastr = services.toastr.clone(); Callback::from(move |message| toastr.error(message)) }}
+                after_general={if edit_mode { queue_edit } else { queue_view }}
+                after_retention_disk={if edit_mode { transfer_edit } else { transfer_view }}
+            />
         </div>
     }
 }

@@ -3,6 +3,7 @@ use crate::{
         components::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 use_emit_mapped,
             },
@@ -82,6 +83,19 @@ const LABEL_IMDB_RATING_SOURCE_IMDB_THEN_TMDB_THEN_PROVIDER: &str =
 const LABEL_IMDB_RATING_SOURCE_IMDB: &str = "LABEL.IMDB_RATING_SOURCE_IMDB";
 const LABEL_IMDB_RATING_SOURCE_PROVIDER: &str = "LABEL.IMDB_RATING_SOURCE_PROVIDER";
 const LABEL_IMDB_REPLACE_RATING: &str = "LABEL.IMDB_REPLACE_RATING";
+const LABEL_TAB_GENERAL: &str = "LABEL.METADATA_TAB_GENERAL";
+const LABEL_TAB_MOVIES_SERIES: &str = "LABEL.METADATA_TAB_MOVIES_SERIES";
+const LABEL_TAB_ANALYSIS: &str = "LABEL.METADATA_TAB_ANALYSIS";
+const LABEL_TAB_MUSIC: &str = "LABEL.MUSIC";
+const LABEL_TAB_QUEUE_RETRIES: &str = "LABEL.METADATA_TAB_QUEUE_RETRIES";
+const TAB_GENERAL: &str = "general";
+const TAB_MOVIES_SERIES: &str = "movies-series";
+const TAB_ANALYSIS: &str = "analysis";
+const TAB_MUSIC: &str = "music";
+const TAB_QUEUE_RETRIES: &str = "queue-retries";
+#[cfg(test)]
+pub(crate) const METADATA_TAB_IDS: [&str; 5] =
+    [TAB_GENERAL, TAB_MOVIES_SERIES, TAB_ANALYSIS, TAB_MUSIC, TAB_QUEUE_RETRIES];
 const BACKOFF_JITTER_PERCENT_VALIDATION_KEY: &str = "BACKOFF_JITTER_PERCENT_VALIDATION";
 
 fn imdb_rating_source_id(source: ImdbRatingSource) -> &'static str {
@@ -356,7 +370,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         });
     }
 
-    let render_view_mode = || {
+    let render_view_tabs = || {
         let log = &log_state.form;
         let resolve = &resolve_state.form;
         let probe = &probe_state.form;
@@ -367,9 +381,7 @@ pub fn MetadataUpdateConfigView() -> Html {
         let lastfm = &lastfm_state.form;
         let imdb = &imdb_state.form;
 
-        html! {
-            <>
-
+        let ffprobe_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_FFPROBE)}</h1>
                     { config_field_bool!(ffprobe, translate.t(LABEL_FFPROBE_ENABLED), enabled) }
@@ -379,7 +391,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(ffprobe, translate.t(LABEL_FFPROBE_LIVE_ANALYZE_DURATION), live_analyze_duration) }
                     { config_field!(ffprobe, translate.t(LABEL_FFPROBE_LIVE_PROBE_SIZE), live_probe_size) }
                 </Card>
-
+        };
+        let probe_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_PROBE)}</h1>
                     { config_field!(probe, translate.t(LABEL_MAX_ATTEMPTS_PROBE), max_attempts) }
@@ -391,7 +404,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(probe, translate.t(LABEL_PROBE_RETRY_LOAD_RETRY_DELAY), retry_load_retry_delay) }
                     { config_field!(probe, translate.t(LABEL_PROBE_COOLDOWN), cooldown) }
                 </Card>
-
+        };
+        let tmdb_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_TMDB)}</h1>
                     { config_field_bool!(tmdb, translate.t(LABEL_ENABLED), enabled) }
@@ -403,7 +417,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(tmdb, translate.t(LABEL_TMDB_MATCH_THRESHOLD), match_threshold) }
 
                 </Card>
-
+        };
+        let deezer_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_DEEZER)}</h1>
                     { config_field_bool!(deezer, translate.t(LABEL_ENABLED), enabled) }
@@ -411,13 +426,15 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(deezer, translate.t(LABEL_RATE_LIMIT_PER_SEC), rate_limit_per_sec, "DEEZER_CONFIG.RATE_LIMIT_PER_SEC") }
                     { config_field!(deezer, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, "DEEZER_CONFIG.CACHE_DAYS") }
                 </Card>
-
+        };
+        let musicbrainz_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_MUSICBRAINZ)}</h1>
                     { config_field_bool!(musicbrainz, translate.t(LABEL_ENABLED), enabled) }
                     { config_field!(musicbrainz, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days) }
                 </Card>
-
+        };
+        let lastfm_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_LASTFM)}</h1>
                     { config_field_bool!(lastfm, translate.t(LABEL_ENABLED), enabled) }
@@ -425,7 +442,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(lastfm, translate.t(LABEL_LANGUAGE), language) }
                     <div class="tp__metadata-update-config-view__hint">{translate.t(LABEL_LASTFM_API_KEY_HINT)}</div>
                 </Card>
-
+        };
+        let imdb_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_IMDB_RATINGS)}</h1>
                     { config_field_bool!(imdb, translate.t(LABEL_IMDB_ENABLED), enabled) }
@@ -436,23 +454,31 @@ pub fn MetadataUpdateConfigView() -> Html {
                     }) }
                     { config_field_bool!(imdb, translate.t(LABEL_IMDB_REPLACE_RATING), replace_rating) }
                 </Card>
-
+        };
+        let settings_general = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_SETTINGS)}</h1>
                     { config_field!(form_state.form, translate.t(LABEL_METADATA_PATH), cache_path) }
+                    { config_field!(form_state.form, translate.t(LABEL_NO_CHANGE_CACHE_TTL_SECS), no_change_cache_ttl_secs) }
+                </Card>
+        };
+        let settings_queue = html! {
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_SETTINGS)}</h1>
                     { config_field!(form_state.form, translate.t(LABEL_RETRY_DELAY), retry_delay) }
                     { config_field!(form_state.form, translate.t(LABEL_MAX_QUEUE_SIZE), max_queue_size) }
                     { config_field!(form_state.form, translate.t(LABEL_WORKER_IDLE_TIMEOUT), worker_idle_timeout) }
-                    { config_field!(form_state.form, translate.t(LABEL_NO_CHANGE_CACHE_TTL_SECS), no_change_cache_ttl_secs) }
                     { config_field!(form_state.form, translate.t(LABEL_PROBE_FAIRNESS_RESOLVE_BURST), probe_fairness_resolve_burst) }
                 </Card>
-
+        };
+        let log_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_LOG)}</h1>
                     { config_field!(log, translate.t(LABEL_QUEUE_LOG_INTERVAL), queue_interval) }
                     { config_field!(log, translate.t(LABEL_PROGRESS_LOG_INTERVAL), progress_interval) }
                 </Card>
-
+        };
+        let resolve_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_RESOLVE)}</h1>
                     { config_field!(resolve, translate.t(LABEL_MAX_ATTEMPTS_RESOLVE), max_attempts) }
@@ -460,12 +486,16 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { config_field!(resolve, translate.t(LABEL_MAX_RESOLVE_RETRY_BACKOFF), max_retry_backoff) }
                     { config_field!(resolve, translate.t(LABEL_RESOLVE_EXHAUSTION_RESET_GAP), exhaustion_reset_gap) }
                 </Card>
-
-            </>
-        }
+        };
+        let general = html! { <>{ settings_general }{ log_card }</> };
+        let movies_and_series = html! { <>{ tmdb_card }{ imdb_card }</> };
+        let analysis = html! { <>{ ffprobe_card }{ probe_card }</> };
+        let music = html! { <>{ deezer_card }{ musicbrainz_card }{ lastfm_card }</> };
+        let queue_and_retries = html! { <>{ settings_queue }{ resolve_card }</> };
+        (general, movies_and_series, analysis, music, queue_and_retries)
     };
 
-    let render_edit_mode = || {
+    let render_edit_tabs = || {
         let jitter_error_text = (*backoff_jitter_error).clone();
         let jitter_error_state = backoff_jitter_error.clone();
         let jitter_probe_state = probe_state.clone();
@@ -523,9 +553,7 @@ pub fn MetadataUpdateConfigView() -> Html {
             })
         };
 
-        html! {
-            <>
-
+        let ffprobe_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_FFPROBE)}</h1>
                     { edit_field_bool!(ffprobe_state, translate.t(LABEL_FFPROBE_ENABLED), enabled, FfprobeConfigFormAction::Enabled) }
@@ -535,7 +563,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(ffprobe_state, translate.t(LABEL_FFPROBE_LIVE_ANALYZE_DURATION), live_analyze_duration, FfprobeConfigFormAction::LiveAnalyzeDuration) }
                     { edit_field_text!(ffprobe_state, translate.t(LABEL_FFPROBE_LIVE_PROBE_SIZE), live_probe_size, FfprobeConfigFormAction::LiveProbeSize) }
                 </Card>
-
+        };
+        let probe_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_PROBE)}</h1>
                     { edit_field_number_u8!(probe_state, translate.t(LABEL_MAX_ATTEMPTS_PROBE), max_attempts, ProbeConfigFormAction::MaxAttempts) }
@@ -578,7 +607,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(probe_state, translate.t(LABEL_PROBE_RETRY_LOAD_RETRY_DELAY), retry_load_retry_delay, ProbeConfigFormAction::RetryLoadRetryDelay) }
                     { edit_field_text!(probe_state, translate.t(LABEL_PROBE_COOLDOWN), cooldown, ProbeConfigFormAction::Cooldown) }
                 </Card>
-
+        };
+        let tmdb_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_TMDB)}</h1>
                     { edit_field_bool!(tmdb_state, translate.t(LABEL_ENABLED), enabled, TmdbConfigFormAction::Enabled) }
@@ -589,7 +619,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(tmdb_state, translate.t(LABEL_TMDB_COOLDOWN), cooldown, TmdbConfigFormAction::Cooldown) }
                     { edit_field_number_u16!(tmdb_state, translate.t(LABEL_TMDB_MATCH_THRESHOLD), match_threshold, TmdbConfigFormAction::MatchThreshold) }
                 </Card>
-
+        };
+        let deezer_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_DEEZER)}</h1>
                     { edit_field_bool!(deezer_state, translate.t(LABEL_ENABLED), enabled, DeezerConfigFormAction::Enabled) }
@@ -618,13 +649,15 @@ pub fn MetadataUpdateConfigView() -> Html {
                         />
                     </div>
                 </Card>
-
+        };
+        let musicbrainz_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_MUSICBRAINZ)}</h1>
                     { edit_field_bool!(musicbrainz_state, translate.t(LABEL_ENABLED), enabled, MusicBrainzConfigFormAction::Enabled) }
                     { edit_field_number_u32!(musicbrainz_state, translate.t(LABEL_CACHE_DURATION_DAYS), cache_days, MusicBrainzConfigFormAction::CacheDays) }
                 </Card>
-
+        };
+        let lastfm_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_LASTFM)}</h1>
                     { edit_field_bool!(lastfm_state, translate.t(LABEL_ENABLED), enabled, LastFmInfoConfigFormAction::Enabled) }
@@ -632,7 +665,8 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(lastfm_state, translate.t(LABEL_LANGUAGE), language, LastFmInfoConfigFormAction::Language) }
                     <div class="tp__metadata-update-config-view__hint">{translate.t(LABEL_LASTFM_API_KEY_HINT)}</div>
                 </Card>
-
+        };
+        let imdb_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_IMDB_RATINGS)}</h1>
                     { edit_field_bool!(imdb_state, translate.t(LABEL_IMDB_ENABLED), enabled, ImdbConfigFormAction::Enabled) }
@@ -643,23 +677,31 @@ pub fn MetadataUpdateConfigView() -> Html {
                     }) }
                     { edit_field_bool!(imdb_state, translate.t(LABEL_IMDB_REPLACE_RATING), replace_rating, ImdbConfigFormAction::ReplaceRating) }
                 </Card>
-
+        };
+        let settings_general = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_SETTINGS)}</h1>
                     { edit_field_text!(form_state, translate.t(LABEL_METADATA_PATH), cache_path, MetadataUpdateConfigFormAction::Path) }
+                    { edit_field_number_u64!(form_state, translate.t(LABEL_NO_CHANGE_CACHE_TTL_SECS), no_change_cache_ttl_secs, MetadataUpdateConfigFormAction::NoChangeCacheTtlSecs) }
+                </Card>
+        };
+        let settings_queue = html! {
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_SETTINGS)}</h1>
                     { edit_field_text!(form_state, translate.t(LABEL_RETRY_DELAY), retry_delay, MetadataUpdateConfigFormAction::RetryDelay) }
                     { edit_field_number_usize!(form_state, translate.t(LABEL_MAX_QUEUE_SIZE), max_queue_size, MetadataUpdateConfigFormAction::MaxQueueSize) }
                     { edit_field_text!(form_state, translate.t(LABEL_WORKER_IDLE_TIMEOUT), worker_idle_timeout, MetadataUpdateConfigFormAction::WorkerIdleTimeout) }
-                    { edit_field_number_u64!(form_state, translate.t(LABEL_NO_CHANGE_CACHE_TTL_SECS), no_change_cache_ttl_secs, MetadataUpdateConfigFormAction::NoChangeCacheTtlSecs) }
                     { edit_field_number_usize!(form_state, translate.t(LABEL_PROBE_FAIRNESS_RESOLVE_BURST), probe_fairness_resolve_burst, MetadataUpdateConfigFormAction::ProbeFairnessResolveBurst) }
                 </Card>
-
+        };
+        let log_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_LOG)}</h1>
                     { edit_field_text!(log_state, translate.t(LABEL_QUEUE_LOG_INTERVAL), queue_interval, MetadataLogConfigFormAction::QueueInterval) }
                     { edit_field_text!(log_state, translate.t(LABEL_PROGRESS_LOG_INTERVAL), progress_interval, MetadataLogConfigFormAction::ProgressInterval) }
                 </Card>
-
+        };
+        let resolve_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_RESOLVE)}</h1>
                     { edit_field_number_u8!(resolve_state, translate.t(LABEL_MAX_ATTEMPTS_RESOLVE), max_attempts, ResolveConfigFormAction::MaxAttempts) }
@@ -667,23 +709,39 @@ pub fn MetadataUpdateConfigView() -> Html {
                     { edit_field_text!(resolve_state, translate.t(LABEL_MAX_RESOLVE_RETRY_BACKOFF), max_retry_backoff, ResolveConfigFormAction::MaxRetryBackoff) }
                     { edit_field_text!(resolve_state, translate.t(LABEL_RESOLVE_EXHAUSTION_RESET_GAP), exhaustion_reset_gap, ResolveConfigFormAction::ExhaustionResetGap) }
                 </Card>
-
-            </>
-        }
+        };
+        let general = html! { <>{ settings_general }{ log_card }</> };
+        let movies_and_series = html! { <>{ tmdb_card }{ imdb_card }</> };
+        let analysis = html! { <>{ ffprobe_card }{ probe_card }</> };
+        let music = html! { <>{ deezer_card }{ musicbrainz_card }{ lastfm_card }</> };
+        let queue_and_retries = html! { <>{ settings_queue }{ resolve_card }</> };
+        (general, movies_and_series, analysis, music, queue_and_retries)
     };
+
+    let (general, movies_and_series, analysis, music, queue_and_retries) =
+        if *config_view_ctx.edit_mode { render_edit_tabs() } else { render_view_tabs() };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "Metadata", children: general },
+        ConfigTab {
+            id: TAB_MOVIES_SERIES,
+            title_key: LABEL_TAB_MOVIES_SERIES,
+            icon: "Movie",
+            children: movies_and_series,
+        },
+        ConfigTab { id: TAB_ANALYSIS, title_key: LABEL_TAB_ANALYSIS, icon: "Search", children: analysis },
+        ConfigTab { id: TAB_MUSIC, title_key: LABEL_TAB_MUSIC, icon: "Music", children: music },
+        ConfigTab {
+            id: TAB_QUEUE_RETRIES,
+            title_key: LABEL_TAB_QUEUE_RETRIES,
+            icon: "Refresh",
+            children: queue_and_retries,
+        },
+    ]);
 
     html! {
         <div class="tp__metadata-update-config-view tp__config-view-page">
             <div class="tp__config-view-page__title">{translate.t(ConfigPage::MetadataUpdate.title_key())}</div>
-            <div class="tp__metadata-update-config-view__body tp__config-view-page__body">
-                {
-                    if *config_view_ctx.edit_mode {
-                        render_edit_mode()
-                    } else {
-                        render_view_mode()
-                    }
-                }
-            </div>
+            <ConfigTabs tabs={tabs} />
         </div>
     }
 }

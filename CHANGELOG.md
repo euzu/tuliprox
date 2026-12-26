@@ -26,6 +26,9 @@
   with `reverse_proxy.trusted_proxies`.
 - Fixed: the web player no longer stops in films whose keyframes are more than ten seconds apart. The server cut them
   between two keyframes, where a browser cannot start.
+- **The long config pages now use tabs.** Main, API, log, messaging, Web UI, recording, metadata update, library and
+  Subsonic group their settings into tabs, like the reverse proxy page. Every setting stays on its page, and the
+  active tab stays when you switch between viewing and editing.
 - **Play an entry right from the lists.** Administrators with the playlist read permission get a Play button on the
   cards of the streams view and a Play entry in the menu of the playlist explorer. It opens the channel, movie or
   episode in a dialog with the player of the Web UI. Nothing is loaded from the provider before the button is pressed,

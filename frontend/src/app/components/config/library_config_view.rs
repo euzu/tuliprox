@@ -3,6 +3,7 @@ use crate::{
         components::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 use_emit_mapped,
             },
@@ -84,6 +85,12 @@ const LABEL_MAX_RADIO_TRANSCODE: &str = "LABEL.MAX_RADIO_TRANSCODE";
 const LABEL_THUMBNAILS: &str = "LABEL.THUMBNAILS";
 const LABEL_WIDTH: &str = "LABEL.WIDTH";
 const LABEL_HEIGHT: &str = "LABEL.HEIGHT";
+const LABEL_TAB_GENERAL: &str = "LABEL.LIBRARY_TAB_GENERAL";
+const TAB_GENERAL: &str = "general";
+const TAB_METADATA: &str = "metadata";
+const TAB_PLAYLIST: &str = "playlist";
+#[cfg(test)]
+pub(crate) const LIBRARY_TAB_IDS: [&str; 3] = [TAB_GENERAL, TAB_METADATA, TAB_PLAYLIST];
 const TYPE_AUTO: &str = "Auto";
 const TYPE_MOVIE: &str = "Movie";
 const TYPE_SERIES: &str = "Series";
@@ -517,22 +524,24 @@ pub fn LibraryConfigView() -> Html {
         }
     };
 
-    let render_view_mode = || {
+    let render_view_tabs = || {
         let metadata = &metadata_state.form;
         let playlist = &playlist_state.form;
         let read_existing = &metadata_read_state.form;
         let thumbnails = &thumbnail_state.form;
 
-        html! {
+        let general = html! {
             <>
             <div class="tp__library-config-view__header">
                 { config_field_bool!(form_state.form, translate.t(LABEL_ENABLED), enabled) }
                 { config_field!(form_state.form, translate.t(LABEL_MAX_RADIO_TRANSCODE), max_radio_transcodes) }
                 { render_scan_directories_view() }
             </div>
-            <div class="tp__library-config-view__body tp__config-view-page__body">
                 { render_extensions(&form_state.form.supported_vod_extensions, LABEL_SUPPORTED_VOD_EXTENSIONS, "LIBRARY_CONFIG.SUPPORTED_VOD_EXTENSIONS") }
                 { render_extensions(&form_state.form.supported_audio_extensions, LABEL_SUPPORTED_AUDIO_EXTENSIONS, "LIBRARY_CONFIG.SUPPORTED_AUDIO_EXTENSIONS") }
+            </>
+        };
+        let metadata_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_METADATA)}</h1>
                     { config_field_bool!(metadata, translate.t(LABEL_FALLBACK_TO_FILENAME), fallback_to_filename) }
@@ -544,34 +553,37 @@ pub fn LibraryConfigView() -> Html {
                         }
                     }) }
                 </Card>
-
+        };
+        let read_existing_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_READ_EXISTING)}</h1>
                     { config_field_bool!(read_existing, translate.t(LABEL_KODI), kodi) }
                     { config_field_bool!(read_existing, translate.t(LABEL_JELLYFIN), jellyfin) }
                     { config_field_bool!(read_existing, translate.t(LABEL_PLEX), plex) }
                 </Card>
-
+        };
+        let playlist_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_PLAYLIST)}</h1>
                      { config_field!(playlist, translate.t(LABEL_MOVIE_CATEGORY), movie_category) }
                      { config_field!(playlist, translate.t(LABEL_SERIES_CATEGORY), series_category) }
                      { config_field!(playlist, translate.t(LABEL_MUSIC_CATEGORY), music_category) }
                 </Card>
-
+        };
+        let thumbnails_card = html! {
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_THUMBNAILS)}</h1>
                     { config_field_bool!(thumbnails, translate.t(LABEL_ENABLED), enabled) }
                     { config_field!(thumbnails, translate.t(LABEL_WIDTH), width) }
                     { config_field!(thumbnails, translate.t(LABEL_HEIGHT), height) }
                 </Card>
-            </div>
-            </>
-        }
+        };
+        let metadata_tab = html! { <>{ metadata_card }{ read_existing_card }{ thumbnails_card }</> };
+        (general, metadata_tab, playlist_card)
     };
 
-    let render_edit_mode = || {
-        html! {
+    let render_edit_tabs = || {
+        let general = html! {
             <>
              <div class="tp__library-config-view__header">
                 { edit_field_bool!(form_state, translate.t(LABEL_ENABLED), enabled, LibraryConfigFormAction::Enabled) }
@@ -595,12 +607,13 @@ pub fn LibraryConfigView() -> Html {
                 </div>
                 { render_scan_directories_edit() }
              </div>
-             <div class="tp__library-config-view__body tp__config-view-page__body">
                  <Card class="tp__config-view__card">
                     { edit_field_list!(form_state, translate.t(LABEL_SUPPORTED_VOD_EXTENSIONS), supported_vod_extensions, LibraryConfigFormAction::SupportedVodExtensions, translate.t(LABEL_ADD_EXTENSION), "LIBRARY_CONFIG.SUPPORTED_VOD_EXTENSIONS") }
                     { edit_field_list!(form_state, translate.t(LABEL_SUPPORTED_AUDIO_EXTENSIONS), supported_audio_extensions, LibraryConfigFormAction::SupportedAudioExtensions, translate.t(LABEL_ADD_EXTENSION), "LIBRARY_CONFIG.SUPPORTED_AUDIO_EXTENSIONS") }
                 </Card>
-
+            </>
+        };
+        let metadata_card = html! {
                  <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_METADATA)}</h1>
                     { edit_field_bool!(metadata_state, translate.t(LABEL_FALLBACK_TO_FILENAME), fallback_to_filename, LibraryMetadataConfigFormAction::FallbackToFilename) }
@@ -635,36 +648,47 @@ pub fn LibraryConfigView() -> Html {
                         }
                     }) }
                 </Card>
-
+        };
+        let read_existing_card = html! {
                  <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_READ_EXISTING)}</h1>
                     { edit_field_bool!(metadata_read_state, translate.t(LABEL_KODI), kodi, LibraryMetadataReadConfigFormAction::Kodi) }
                     { edit_field_bool!(metadata_read_state, translate.t(LABEL_JELLYFIN), jellyfin, LibraryMetadataReadConfigFormAction::Jellyfin) }
                     { edit_field_bool!(metadata_read_state, translate.t(LABEL_PLEX), plex, LibraryMetadataReadConfigFormAction::Plex) }
                 </Card>
-
+        };
+        let playlist_card = html! {
                  <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_PLAYLIST)}</h1>
                      { edit_field_text!(playlist_state, translate.t(LABEL_MOVIE_CATEGORY), movie_category, LibraryPlaylistConfigFormAction::MovieCategory) }
                      { edit_field_text!(playlist_state, translate.t(LABEL_SERIES_CATEGORY), series_category, LibraryPlaylistConfigFormAction::SeriesCategory) }
                      { edit_field_text!(playlist_state, translate.t(LABEL_MUSIC_CATEGORY), music_category, LibraryPlaylistConfigFormAction::MusicCategory) }
                  </Card>
-
+        };
+        let thumbnails_card = html! {
                  <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_THUMBNAILS)}</h1>
                     { edit_field_bool!(thumbnail_state, translate.t(LABEL_ENABLED), enabled, ThumbnailConfigFormAction::Enabled) }
                     { edit_field_number_u32!(thumbnail_state, translate.t(LABEL_WIDTH), width, ThumbnailConfigFormAction::Width) }
                     { edit_field_number_u32!(thumbnail_state, translate.t(LABEL_HEIGHT), height, ThumbnailConfigFormAction::Height) }
                  </Card>
-            </div>
-            </>
-        }
+        };
+        let metadata_tab = html! { <>{ metadata_card }{ read_existing_card }{ thumbnails_card }</> };
+        (general, metadata_tab, playlist_card)
     };
+
+    let (general, metadata_tab, playlist) =
+        if *config_view_ctx.edit_mode { render_edit_tabs() } else { render_view_tabs() };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "VideoLibrary", children: general },
+        ConfigTab { id: TAB_METADATA, title_key: LABEL_METADATA, icon: "Metadata", children: metadata_tab },
+        ConfigTab { id: TAB_PLAYLIST, title_key: LABEL_PLAYLIST, icon: "Playlist", children: playlist },
+    ]);
 
     html! {
         <div class="tp__library-config-view tp__config-view-page">
             <div class="tp__config-view-page__title">{translate.t(ConfigPage::Library.title_key())}</div>
-            { if *config_view_ctx.edit_mode { render_edit_mode() } else { render_view_mode() } }
+            <ConfigTabs tabs={tabs} />
         </div>
     }
 }

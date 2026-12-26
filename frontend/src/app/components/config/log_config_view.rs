@@ -3,6 +3,7 @@ use crate::{
         components::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 use_emit_mapped,
             },
@@ -41,6 +42,11 @@ const LABEL_SYSLOG_QUEUE_CAPACITY: &str = "LABEL.SYSLOG_QUEUE_CAPACITY";
 const LABEL_SYSLOG_MAX_MESSAGE_LEN: &str = "LABEL.SYSLOG_MAX_MESSAGE_LEN";
 const LABEL_SYSLOG_INHERIT_ROOT: &str = "LABEL.SYSLOG_INHERIT_ROOT";
 const LABEL_SYSLOG_INFO: &str = "LABEL.SYSLOG_INFO";
+const LABEL_TAB_GENERAL: &str = "LABEL.LOG_TAB_GENERAL";
+const TAB_GENERAL: &str = "general";
+const TAB_SYSLOG: &str = "syslog";
+#[cfg(test)]
+pub(crate) const LOG_TAB_IDS: [&str; 2] = [TAB_GENERAL, TAB_SYSLOG];
 
 const LOG_LEVELS: [&str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
 const SYSLOG_LOG_LEVELS: [&str; 4] = ["DEBUG", "INFO", "WARN", "ERROR"];
@@ -135,10 +141,10 @@ pub fn LogConfigView() -> Html {
         });
     }
 
-    let render_view_mode = || {
+    let render_view_tabs = || {
         let log_state = form_state.clone();
         let syslog_view_state = syslog_state.clone();
-        html! {
+        let general = html! {
           <>
             <Card class="tp__config-view__card">
             { config_field_bool!(log_state.form, translate.t(LABEL_LOG_ACTIVE_USER), log_active_user) }
@@ -162,6 +168,9 @@ pub fn LogConfigView() -> Html {
                 })}
             </div>
            </Card>
+          </>
+        };
+        let syslog = html! {
             <Card class="tp__config-view__card">
                 <h1>{translate.t(LABEL_SYSLOG)}</h1>
                 { config_field_bool!(syslog_view_state.form, translate.t(LABEL_SYSLOG_ENABLED), enabled) }
@@ -197,17 +206,17 @@ pub fn LogConfigView() -> Html {
                     }
                 }
             </Card>
-          </>
-        }
+        };
+        (general, syslog)
     };
 
-    let render_edit_mode = || {
+    let render_edit_tabs = || {
         let forms = form_state.clone();
         let forms_clone = form_state.clone();
         let log_level_selection =
             Rc::new(forms.form.log_level.as_ref().map_or_else(Vec::new, |l| vec![l.to_uppercase()]));
         let runtime_report_format_selection = Rc::new(vec![forms.form.runtime_config_report_format.to_string()]);
-        html! {
+        let general = html! {
             <>
             <Card class="tp__config-view__card">
             { edit_field_bool!(form_state, translate.t(LABEL_LOG_ACTIVE_USER), log_active_user, LogConfigFormAction::LogActiveUser) }
@@ -241,6 +250,9 @@ pub fn LogConfigView() -> Html {
                 />
             }})}
             </Card>
+            </>
+        };
+        let syslog = html! {
             <Card class="tp__config-view__card">
                 <h1>{translate.t(LABEL_SYSLOG)}</h1>
                 { edit_field_bool!(syslog_state, translate.t(LABEL_SYSLOG_ENABLED), enabled, SyslogConfigFormAction::Enabled) }
@@ -371,22 +383,20 @@ pub fn LogConfigView() -> Html {
                     }
                 }
             </Card>
-            </>
-        }
+        };
+        (general, syslog)
     };
+
+    let (general, syslog) = if *config_view_ctx.edit_mode { render_edit_tabs() } else { render_view_tabs() };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "Log", children: general },
+        ConfigTab { id: TAB_SYSLOG, title_key: LABEL_SYSLOG, icon: "Dns", children: syslog },
+    ]);
 
     html! {
       <div class="tp__log-config-view tp__config-view-page">
         <div class="tp__config-view-page__title">{translate.t(ConfigPage::Log.title_key())}</div>
-        <div class="tp__log-config-view__body tp__config-view-page__body">
-        {
-           if *config_view_ctx.edit_mode {
-              render_edit_mode()
-           } else {
-              render_view_mode()
-           }
-        }
-        </div>
+        <ConfigTabs tabs={tabs} />
       </div>
     }
 }

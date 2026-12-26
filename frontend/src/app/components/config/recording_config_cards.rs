@@ -1,7 +1,13 @@
 use crate::{
     app::components::{
-        config::use_emit_mapped, input::Input, number_input::UnsignedInputError, parse_positive_byte_size, Card,
-        DropDownOption, DropDownSelection, FieldLabel, KeyValueEditor, Select, ToggleSwitch, MSG_BYTE_SIZE_INVALID,
+        config::{
+            config_tabs::{ConfigTab, ConfigTabs},
+            use_emit_mapped,
+        },
+        input::Input,
+        number_input::UnsignedInputError,
+        parse_positive_byte_size, Card, DropDownOption, DropDownSelection, FieldLabel, KeyValueEditor, Select,
+        ToggleSwitch, MSG_BYTE_SIZE_INVALID,
     },
     generate_form_reducer,
     i18n::use_translation,
@@ -169,6 +175,21 @@ pub struct RecordingFieldDescriptor {
     pub card: usize,
 }
 
+const LABEL_TAB_QUEUE_RETRIES: &str = "LABEL.RECORDING_TAB_QUEUE_RETRIES";
+const LABEL_TAB_TRANSFER: &str = "LABEL.RECORDING_TAB_TRANSFER";
+const TAB_QUEUE: &str = "recording-queue";
+const TAB_TRANSFER: &str = "recording-transfer";
+#[cfg(test)]
+pub(crate) const RECORDING_TAB_IDS: [&str; 7] = [
+    "recording-general",
+    TAB_QUEUE,
+    "recording-retention-disk",
+    TAB_TRANSFER,
+    "recording-padding",
+    "recording-quotas",
+    "recording-notifications",
+];
+
 pub const RECORDING_CARDS: [RecordingCardDescriptor; 5] = [
     RecordingCardDescriptor { id: "recording-general", label: "LABEL.RECORDING_GENERAL" },
     RecordingCardDescriptor { id: "recording-retention-disk", label: "LABEL.RECORDING_RETENTION_DISK" },
@@ -227,10 +248,10 @@ pub struct RecordingConfigCardsProps {
     pub edit_mode: bool,
     pub on_change: Callback<(bool, RecordingConfigDto)>,
     pub on_error: Callback<String>,
-    /// Rendered directly after the general card.
+    /// Shown in the queue and retries tab.
     #[prop_or_default]
     pub after_general: Html,
-    /// Rendered directly after the retention and disk card.
+    /// Shown in the transfer tab.
     #[prop_or_default]
     pub after_retention_disk: Html,
 }
@@ -717,27 +738,63 @@ pub fn RecordingConfigCards(props: &RecordingConfigCardsProps) -> Html {
         html! { <div data-recording-field={field.id}>{content}</div> }
     };
 
-    html! {
-        <>
-            { for RECORDING_CARDS.iter().enumerate().map(|(card_index, card)| html! {
-                <>
-                    <div id={card.id}>
-                        <Card class="tp__config-view__card">
-                            <h1>{translate.t(card.label)}</h1>
-                            { for RECORDING_FIELDS.iter().filter(|field| field.card == card_index).map(|field| if props.edit_mode { render_edit_field(field) } else { render_view_field(field) }) }
-                        </Card>
-                    </div>
-                    {
-                        match card_index {
-                            0 => props.after_general.clone(),
-                            1 => props.after_retention_disk.clone(),
-                            _ => Html::default(),
-                        }
-                    }
-                </>
-            }) }
-        </>
-    }
+    let render_card = |card_index: usize, card: &RecordingCardDescriptor| {
+        html! {
+            <div id={card.id}>
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(card.label)}</h1>
+                    { for RECORDING_FIELDS.iter().filter(|field| field.card == card_index).map(|field| if props.edit_mode { render_edit_field(field) } else { render_view_field(field) }) }
+                </Card>
+            </div>
+        }
+    };
+    let [general_card, retention_card, padding_card, quotas_card, notifications_card] = RECORDING_CARDS;
+    let tabs = Rc::new(vec![
+        ConfigTab {
+            id: general_card.id,
+            title_key: general_card.label,
+            icon: "Record",
+            children: render_card(0, &general_card),
+        },
+        ConfigTab {
+            id: TAB_QUEUE,
+            title_key: LABEL_TAB_QUEUE_RETRIES,
+            icon: "Refresh",
+            children: props.after_general.clone(),
+        },
+        ConfigTab {
+            id: retention_card.id,
+            title_key: retention_card.label,
+            icon: "DeleteSweep",
+            children: render_card(1, &retention_card),
+        },
+        ConfigTab {
+            id: TAB_TRANSFER,
+            title_key: LABEL_TAB_TRANSFER,
+            icon: "Download",
+            children: props.after_retention_disk.clone(),
+        },
+        ConfigTab {
+            id: padding_card.id,
+            title_key: padding_card.label,
+            icon: "Clock",
+            children: render_card(2, &padding_card),
+        },
+        ConfigTab {
+            id: quotas_card.id,
+            title_key: quotas_card.label,
+            icon: "Storage",
+            children: render_card(3, &quotas_card),
+        },
+        ConfigTab {
+            id: notifications_card.id,
+            title_key: notifications_card.label,
+            icon: "Popup",
+            children: render_card(4, &notifications_card),
+        },
+    ]);
+
+    html! { <ConfigTabs tabs={tabs} /> }
 }
 
 #[cfg(test)]
