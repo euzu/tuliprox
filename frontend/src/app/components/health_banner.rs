@@ -1,5 +1,11 @@
 use crate::{
-    app::context::{ConfigContext, StatusContext},
+    app::{
+        components::provider_capacity::{
+            build_provider_capacity_lookup, capacity_signal, format_provider_value, group_provider_rows, ProviderRow,
+            Signal,
+        },
+        context::{ConfigContext, StatusContext},
+    },
     hooks::use_websocket_status,
     i18n::use_translation,
     model::ViewType,
@@ -35,150 +41,6 @@ impl Health {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Signal {
-    Ok,
-    Warn,
-    Bad,
-}
-
-impl Signal {
-    fn modifier(self) -> &'static str {
-        match self {
-            Signal::Ok => "tp__health-banner__signal--ok",
-            Signal::Warn => "tp__health-banner__signal--warn",
-            Signal::Bad => "tp__health-banner__signal--bad",
-        }
-    }
-}
-
-// A provider is considered "near capacity" (amber) at or above this usage ratio.
-const CAPACITY_WARN_RATIO: f64 = 0.8;
-
-struct ProviderRow {
-    name: Arc<str>,
-    current: usize,
-    /// `None` when the account is not in the capacity lookup (its limit is unknown), `Some(0)` when unlimited.
-    max: Option<u16>,
-    signal: Signal,
-}
-
-/// One input's pool: its accounts are judged together, so one saturated alias with free capacity
-/// elsewhere in the pool does not raise a warning.
-struct ProviderGroupRow {
-    name: Arc<str>,
-    current: usize,
-    /// Pool limit: `None` when a member limit is unknown, `Some(0)` when unlimited.
-    max: Option<u32>,
-    signal: Signal,
-    /// The active accounts of a pool; empty when the pool row already shows the only member.
-    members: Vec<ProviderRow>,
-}
-
-/// Groups the active account rows by pool. The capacity of a pool sums every enabled member, including
-/// idle ones, so the pool's share reflects what it can carry.
-fn group_provider_rows(
-    provider_rows: &[ProviderRow],
-    capacity_lookup: &HashMap<Arc<str>, u16>,
-    group_lookup: &HashMap<Arc<str>, Arc<str>>,
-) -> Vec<ProviderGroupRow> {
-    let group_of = |name: &Arc<str>| group_lookup.get(name).cloned().unwrap_or_else(|| name.clone());
-    let mut keys: Vec<Arc<str>> = Vec::new();
-    for row in provider_rows {
-        let key = group_of(&row.name);
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-
-    keys.into_iter()
-        .map(|key| {
-            let members: Vec<&ProviderRow> = provider_rows.iter().filter(|row| group_of(&row.name) == key).collect();
-            let lookup_limits: Vec<u16> =
-                capacity_lookup.iter().filter(|(name, _)| group_of(name) == key).map(|(_, max)| *max).collect();
-            let uses_lookup = !lookup_limits.is_empty();
-            let capacity_names: Vec<Arc<str>> = if uses_lookup {
-                capacity_lookup.keys().filter(|name| group_of(name) == key).cloned().collect()
-            } else {
-                Vec::new()
-            };
-            // No lookup entry (e.g. its input was reloaded): judge the pool by its active members.
-            // An unknown member limit stays unknown for the pool sum and never counts as unlimited.
-            let unknown_limit = !uses_lookup && members.iter().any(|row| row.max.is_none());
-            let (max, unlimited): (Option<u32>, bool) = if unknown_limit {
-                (None, false)
-            } else if uses_lookup {
-                (Some(lookup_limits.iter().map(|limit| u32::from(*limit)).sum()), lookup_limits.contains(&0))
-            } else {
-                let limits: Vec<u16> = members.iter().map(|row| row.max.unwrap_or(0)).collect();
-                (Some(limits.iter().map(|limit| u32::from(*limit)).sum()), limits.contains(&0))
-            };
-            let max_value = max.unwrap_or(0);
-            let capacity_len = if uses_lookup { capacity_names.len() } else { members.len() };
-            // Connections still draining on an account that no longer offers capacity (a root disabled while
-            // streaming) are not part of the pool's utilization; they stay visible as member rows.
-            let current: usize = members
-                .iter()
-                .filter(|row| !uses_lookup || capacity_lookup.contains_key(&row.name))
-                .map(|row| row.current)
-                .sum();
-            // Grace connections over one member limit do not take the whole pool with them: the pool is
-            // only bad when every usable member is at its own limit.
-            let capped: usize = if uses_lookup {
-                capacity_names
-                    .iter()
-                    .map(|name| {
-                        let member_current = members.iter().find(|row| &row.name == name).map_or(0, |row| row.current);
-                        let member_max = capacity_lookup.get(name).copied().unwrap_or(0);
-                        member_current.min(usize::from(member_max))
-                    })
-                    .sum()
-            } else {
-                members.iter().map(|row| row.current.min(usize::from(row.max.unwrap_or(0)))).sum()
-            };
-            let signal = if unknown_limit {
-                Signal::Warn
-            } else if unlimited {
-                Signal::Ok
-            } else if max_value > 0 && capped >= max_value as usize {
-                Signal::Bad
-            } else if max_value > 0 && current.saturating_mul(10) >= (max_value as usize).saturating_mul(8) {
-                Signal::Warn
-            } else {
-                Signal::Ok
-            };
-            let single_capacity = if uses_lookup && capacity_names.len() == 1 { capacity_names.first() } else { None };
-            let show_members = unknown_limit
-                || capacity_len > 1
-                || members.iter().any(|row| single_capacity.is_some_and(|name| &row.name != name));
-            let members = if show_members {
-                members
-                    .into_iter()
-                    .map(|row| ProviderRow {
-                        name: row.name.clone(),
-                        current: row.current,
-                        max: row.max,
-                        signal: row.signal,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            ProviderGroupRow { name: key, current, max, signal, members }
-        })
-        .collect()
-}
-
-/// Formats one provider value. `None` is an unknown limit (the account is not in the capacity
-/// lookup), `Some(0)` is unlimited, and `Some(limit)` is a finite limit.
-fn format_provider_value(current: usize, max: Option<u32>) -> String {
-    match max {
-        None => format!("{current} / -"),
-        Some(0) => format!("{current} / \u{221e}"),
-        Some(limit) => format!("{current} / {limit}"),
-    }
-}
-
 /// Slots are built from the configured enabled members, not from the live
 /// connection rows: an idle fallback still offers capacity and must keep its
 /// group from being marked saturated.
@@ -209,31 +71,6 @@ fn compute_health(ws_connected: Option<bool>, has_status: bool, backend_ok: bool
     } else {
         Health::Healthy
     }
-}
-
-fn build_provider_capacity_lookup(config_ctx: &Option<ConfigContext>) -> HashMap<Arc<str>, u16> {
-    let now_secs = i64::try_from(shared::utils::current_time_secs()).unwrap_or(i64::MAX);
-    build_provider_capacity_lookup_at(config_ctx, now_secs)
-}
-
-fn build_provider_capacity_lookup_at(config_ctx: &Option<ConfigContext>, now_secs: i64) -> HashMap<Arc<str>, u16> {
-    config_ctx
-        .as_ref()
-        .and_then(|ctx| ctx.config.as_ref())
-        .map(|cfg| {
-            let mut map = HashMap::new();
-            for input in &cfg.sources.inputs {
-                if !input.enabled {
-                    continue;
-                }
-                // Only usable slots add capacity: a disabled or expired account takes no new streams.
-                for slot in input.account_slots().filter(|slot| slot.is_usable_at(now_secs)) {
-                    map.insert(slot.name.clone(), slot.max_connections);
-                }
-            }
-            map
-        })
-        .unwrap_or_default()
 }
 
 fn build_input_group_lookup(config_ctx: &Option<ConfigContext>) -> HashMap<Arc<str>, Arc<str>> {
@@ -311,19 +148,7 @@ pub fn HealthBanner() -> Html {
                     if *current == 0 && max.is_none_or(|limit| limit == 0) {
                         continue;
                     }
-                    let signal = match max {
-                        Some(limit) if limit > 0 => {
-                            let ratio = *current as f64 / f64::from(limit);
-                            if ratio >= 1.0 {
-                                Signal::Bad
-                            } else if ratio >= CAPACITY_WARN_RATIO {
-                                Signal::Warn
-                            } else {
-                                Signal::Ok
-                            }
-                        }
-                        _ => Signal::Ok,
-                    };
+                    let signal = capacity_signal(*current, max.map(u32::from));
                     provider_rows.push(ProviderRow { name: name.clone(), current: *current, max, signal });
                 }
             }
@@ -683,7 +508,7 @@ mod tests {
 
     #[test]
     fn saturated_alias_with_free_pool_capacity_is_not_a_pool_warning() {
-        use super::{group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{group_provider_rows, ProviderRow, Signal};
         use std::sync::Arc;
         let name = |text: &str| -> Arc<str> { Arc::from(text) };
         let capacity = std::collections::HashMap::from([(name("pool"), 5_u16), (name("pool_alias"), 1_u16)]);
@@ -701,7 +526,7 @@ mod tests {
 
     #[test]
     fn draining_connections_of_a_disabled_root_do_not_count_against_the_pool() {
-        use super::{group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{group_provider_rows, ProviderRow, Signal};
         use std::sync::Arc;
         let name = |text: &str| -> Arc<str> { Arc::from(text) };
         // The root is account-disabled: no capacity entry, but two streams are still draining on it.
@@ -718,7 +543,7 @@ mod tests {
 
     #[test]
     fn single_account_input_has_no_member_rows() {
-        use super::{group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{group_provider_rows, ProviderRow, Signal};
         use std::sync::Arc;
         let name: Arc<str> = Arc::from("solo");
         let capacity = std::collections::HashMap::from([(name.clone(), 2_u16)]);
@@ -732,7 +557,7 @@ mod tests {
 
     #[test]
     fn draining_root_stays_visible_when_only_one_alias_offers_capacity() {
-        use super::{group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{group_provider_rows, ProviderRow, Signal};
         use std::sync::Arc;
         let name = |text: &str| -> Arc<str> { Arc::from(text) };
         // The root is account-disabled and still draining two streams; the idle alias is the only capacity.
@@ -757,7 +582,7 @@ mod tests {
 
     #[test]
     fn grace_overage_with_a_free_root_slot_is_warn_not_bad() {
-        use super::{group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{group_provider_rows, ProviderRow, Signal};
         use std::sync::Arc;
         let name = |text: &str| -> Arc<str> { Arc::from(text) };
         let capacity = std::collections::HashMap::from([(name("pool"), 1_u16), (name("pool_alias"), 1_u16)]);
@@ -778,7 +603,7 @@ mod tests {
 
     #[test]
     fn every_member_at_its_limit_is_bad() {
-        use super::{group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{group_provider_rows, ProviderRow, Signal};
         use std::sync::Arc;
         let name = |text: &str| -> Arc<str> { Arc::from(text) };
         let capacity = std::collections::HashMap::from([(name("pool"), 1_u16), (name("pool_alias"), 1_u16)]);
@@ -797,8 +622,7 @@ mod tests {
 
     #[test]
     fn expired_root_adds_no_capacity_but_usable_alias_does() {
-        use super::build_provider_capacity_lookup_at;
-        use crate::app::context::ConfigContext;
+        use crate::app::{components::provider_capacity::build_provider_capacity_lookup_at, context::ConfigContext};
         use shared::model::{AppConfigDto, ConfigInputAliasDto, ConfigInputDto};
         use std::{rc::Rc, sync::Arc};
         let input = ConfigInputDto {
@@ -839,7 +663,9 @@ mod tests {
 
     #[test]
     fn pool_without_usable_capacity_shows_unknown_limit_and_keeps_member_row() {
-        use super::{format_provider_value, group_provider_rows, ProviderRow, Signal};
+        use crate::app::components::provider_capacity::{
+            format_provider_value, group_provider_rows, ProviderRow, Signal,
+        };
         use std::sync::Arc;
         let name = |text: &str| -> Arc<str> { Arc::from(text) };
         // No member offers capacity (for example the account is disabled) and two streams still drain.
@@ -859,7 +685,7 @@ mod tests {
 
     #[test]
     fn provider_value_without_a_limit_is_not_shown_as_unlimited() {
-        use super::format_provider_value;
+        use crate::app::components::provider_capacity::format_provider_value;
         assert_eq!(format_provider_value(2, None), "2 / -");
         assert_eq!(format_provider_value(2, Some(0)), "2 / \u{221e}");
         assert_eq!(format_provider_value(2, Some(5)), "2 / 5");

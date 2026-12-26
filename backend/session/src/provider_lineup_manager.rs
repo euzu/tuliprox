@@ -104,13 +104,6 @@ fn ordered_providers(
 
 /// Adds an account's live connections under the account's own name. Accounts with no
 /// connections are skipped so the map only lists active accounts.
-fn add_account_connections(result: &mut HashMap<Arc<str>, usize>, provider: &ProviderConfigWrapper) {
-    let count = provider.get_current_connections();
-    if count > 0 {
-        *result.entry(Arc::clone(&provider.name)).or_insert(0) += count;
-    }
-}
-
 fn get_or_create_provider_connection(
     provider_connections: &DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
     provider_name: &Arc<str>,
@@ -699,38 +692,6 @@ impl MultiProviderLineup {
                 }
             }
         }
-    }
-
-    /// Adds each account's live connections under that account's own name.
-    fn collect_active_connections(&self, result: &mut HashMap<Arc<str>, usize>) {
-        for group in &self.providers {
-            match group {
-                ProviderPriorityGroup::SingleProviderGroup(provider) => add_account_connections(result, provider),
-                ProviderPriorityGroup::MultiProviderGroup(_, providers) => {
-                    for provider in providers {
-                        add_account_connections(result, provider);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn get_total_connections(&self) -> usize {
-        let mut total_connections = 0;
-
-        for group in &self.providers {
-            match group {
-                ProviderPriorityGroup::SingleProviderGroup(provider) => {
-                    total_connections += provider.get_current_connections();
-                }
-                ProviderPriorityGroup::MultiProviderGroup(_, providers) => {
-                    for provider in providers {
-                        total_connections += provider.get_current_connections();
-                    }
-                }
-            }
-        }
-        total_connections
     }
 }
 
@@ -1394,39 +1355,25 @@ impl ProviderLineupManager {
     }
 
     /// Live connections keyed by each account's own name (root or alias), matching the
-    /// names that WebSocket `ActiveProvider` events and the readiness check use.
+    /// names that WebSocket `ActiveProvider` events and the readiness check use. An account that was
+    /// disabled or removed stays in it until its last connection ends.
     pub fn active_connections(&self) -> Option<HashMap<Arc<str>, usize>> {
-        let mut result = HashMap::<Arc<str>, usize>::new();
-        let snapshot = self.snapshot.load_full();
-        for lineup in &snapshot.providers {
-            match lineup {
-                ProviderLineup::Single(provider_lineup) => {
-                    add_account_connections(&mut result, &provider_lineup.provider);
-                }
-                ProviderLineup::Multi(provider_lineup) => provider_lineup.collect_active_connections(&mut result),
-            }
-        }
-        if result.is_empty() {
-            None
-        } else {
-            Some(result)
-        }
+        // The locks are cloned out first: no shard of the map is held while waiting for one of them.
+        let connections: Vec<_> =
+            self.provider_connections.iter().map(|entry| (entry.key().clone(), Arc::clone(entry.value()))).collect();
+        let result: HashMap<_, _> = connections
+            .into_iter()
+            .map(|(name, connection)| {
+                let count = connection.read().unwrap_or_else(std::sync::PoisonError::into_inner).current_connections;
+                (name, count)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        (!result.is_empty()).then_some(result)
     }
 
     pub fn active_connection_count(&self) -> usize {
-        let mut count = 0;
-        let snapshot = self.snapshot.load_full();
-        for lineup in &snapshot.providers {
-            match lineup {
-                ProviderLineup::Single(provider_lineup) => {
-                    count += provider_lineup.provider.get_current_connections();
-                }
-                ProviderLineup::Multi(provider_lineup) => {
-                    count += provider_lineup.get_total_connections();
-                }
-            }
-        }
-        count
+        self.active_connections().map_or(0, |connections| connections.values().sum())
     }
 
     pub fn provider_capacity(&self, provider_name: &Arc<str>) -> Option<(usize, usize)> {
@@ -2017,27 +1964,26 @@ mod tests {
     }
 
     #[test]
-    fn active_connections_are_keyed_by_each_account_name() {
-        let mut input = create_config_input(1, &"provider3_1".intern(), 1, 1);
-        let alias1 = create_config_input_alias(2, "http://alias1.com", 1, 2);
-        let alias2 = create_config_input_alias(3, "http://alias2.com", 0, 1);
-        input.aliases = Some(vec![alias1, alias2]);
-        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
-        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
-        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async move {
-            // Alias 3 has one slot, so the second allocation falls through to the root (id 1).
-            should_available!(lineup, 3, 5);
-            should_available!(lineup, 1, 5);
+    fn active_connections_keep_an_account_that_was_disabled_until_its_stream_ends() {
+        let mut input = create_config_input(1, &"root".intern(), 1, 1);
+        input.aliases = Some(vec![create_config_input_alias(2, "http://alias", 0, 1)]);
+        let events = Arc::new(EventManager::new());
+        let lineup = ProviderLineupManager::new(vec![Arc::new(input.clone())], GracePeriodOptions::default(), &events);
+        let on_alias = lineup.acquire_connection_with_grace_override(&"root".intern(), false);
+        let on_root = lineup.acquire_connection_with_grace_override(&"root".intern(), false);
+        let both = HashMap::from([("alias_2".intern(), 1), ("root".intern(), 1)]);
+        assert_eq!(lineup.active_connections(), Some(both.clone()), "each account counts under its own name");
 
-            let mut active = HashMap::<Arc<str>, usize>::new();
-            lineup.collect_active_connections(&mut active);
-            assert_eq!(active.len(), 2, "each account is reported under its own name: {active:?}");
-            assert_eq!(active.get("alias_3").copied(), Some(1));
-            assert_eq!(active.get("provider3_1").copied(), Some(1));
-            assert_eq!(active.values().sum::<usize>(), lineup.get_total_connections());
-        });
+        input.aliases.as_mut().unwrap()[0].enabled = false;
+        lineup.update_config(vec![Arc::new(input)], &GracePeriodOptions::default());
+        assert_eq!(lineup.active_connections(), Some(both));
+        assert_eq!(lineup.active_connection_count(), 2);
+
+        on_alias.release();
+        assert_eq!(lineup.active_connections(), Some(HashMap::from([("root".intern(), 1)])));
+        on_root.release();
+        assert_eq!(lineup.active_connections(), None);
+        assert_eq!(lineup.active_connection_count(), 0);
     }
 
     #[test]
