@@ -36,7 +36,7 @@ pub(super) fn initial_live_group(live_favourites_count: usize, groups: &[UserLiv
 
 /// Direction of a channel step through the loaded list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChannelStep {
+pub(crate) enum ChannelStep {
     /// `PageUp`: the entry before the current one.
     Up,
     /// `PageDown`: the entry after the current one.

@@ -2,7 +2,7 @@ use super::progress::PlaybackSample;
 use serde::Deserialize;
 use shared::model::{WebPlayerClientDto, WebPlayerErrorDto};
 use wasm_bindgen::prelude::*;
-use web_sys::Element;
+use web_sys::{Element, EventTarget};
 
 type Callback = Closure<dyn FnMut(JsValue)>;
 
@@ -112,6 +112,16 @@ extern "C" {
     pub fn toggle_fullscreen(element: &Element);
     #[wasm_bindgen(js_name = isFullscreen)]
     pub fn is_fullscreen() -> bool;
+    #[wasm_bindgen(js_name = isVideoFullscreen)]
+    pub fn fullscreen_is_video() -> bool;
+    #[wasm_bindgen(js_name = moveFullscreenToStage)]
+    pub fn move_fullscreen_to_stage(element: &Element);
+    #[wasm_bindgen(js_name = wasClicked)]
+    pub fn was_clicked(target: Option<EventTarget>) -> bool;
+    #[wasm_bindgen(js_name = hasVisibleFocus)]
+    pub fn has_visible_focus(target: Option<EventTarget>) -> bool;
+    #[wasm_bindgen(js_name = popupMenuOpen)]
+    pub fn popup_menu_open() -> bool;
     #[wasm_bindgen(js_name = togglePictureInPicture)]
     pub fn toggle_picture_in_picture(video: &Element);
     #[wasm_bindgen(js_name = pictureInPictureEnabled)]

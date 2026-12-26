@@ -1259,7 +1259,8 @@ omitted. The list routes accept these parameters:
 `search` works with or without `group`; both filters combine. A list answer carries the matching
 titles in playlist order as `items` and the `offset` of the next page as `next_offset`, which is `null`
 when the page reaches the end. `rating` is the stored rating on a ten-point scale and
-`added` is the stored value as published by the Xtream listing; fields without a stored value are omitted.
+`added` is the stored value as published by the Xtream listing, for a series the time of its last change; fields
+without a stored value are omitted.
 
 The newest routes (`/api/v1/me/catalog/movies/newest` and `/api/v1/me/catalog/series/newest`) answer a plain array
 of visible titles ordered by the stored `added` value, highest first; equal values keep the higher `virtual_id`

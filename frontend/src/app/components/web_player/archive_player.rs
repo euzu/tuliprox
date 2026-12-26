@@ -1,4 +1,5 @@
 use super::{
+    channels::ChannelStep,
     position_bar::PositionBar,
     progress::PlaybackSample,
     stage::{PlaybackReport, WebPlayerStage},
@@ -140,6 +141,9 @@ pub struct ChannelPlayerProps {
     /// Channels to choose from in full screen.
     #[prop_or_default]
     pub channels: Option<Html>,
+    /// Steps to the previous or next channel in full screen.
+    #[prop_or_default]
+    pub on_channel_step: Option<Callback<ChannelStep>>,
 }
 
 /// Plays a channel live or one of its past programmes. Both use the same stage, so a change hands over the place on
@@ -196,6 +200,7 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
             {item}
             {tools}
             channels={props.channels.clone()}
+            on_channel_step={props.on_channel_step.clone()}
             {position}
             on_playback={playback.map(|_| on_playback)}
             on_seek_by={playback.filter(|playback| playback.from_secs > 0).map(|_| on_seek_by)}

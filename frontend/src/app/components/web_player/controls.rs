@@ -1,6 +1,6 @@
 //! Keyboard actions of the player and the next-episode countdown, as pure logic.
 
-use super::media;
+use super::{channels::ChannelStep, media};
 use crate::hooks::{is_interactive_target, is_text_input_focused};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, KeyboardEvent};
@@ -38,26 +38,30 @@ pub(super) struct KeyGuard {
     pub default_prevented: bool,
     /// Focus sits where letters are typed, or a dialog is open.
     pub target_blocked: bool,
-    /// Focus sits on a button or the like. It uses Space, Enter and the arrows itself, so only
-    /// letters are free.
+    /// The keyboard is on a button or the like. It uses Space, Enter and the arrows itself, so
+    /// letters and the page keys are free. A button that was clicked keeps the focus, but its
+    /// keys belong to the player.
     pub on_control: bool,
     /// A live channel plays, so seeking is off and channel keys are on.
     pub is_live: bool,
+    /// The page steps channels through the stage, so its keys are on without seeking being off.
+    pub channel_step: bool,
     /// The browser offers picture in picture.
     pub pip_enabled: bool,
 }
 
 impl KeyGuard {
-    /// The guard of a press that reached the window. An open dialog keeps the keys for itself.
+    /// The guard of a press that reached the window. An open dialog or menu keeps the keys for itself.
     pub fn of(event: &KeyboardEvent, is_live: bool, pip_enabled: bool) -> Self {
         Self {
             ctrl: event.ctrl_key(),
             alt: event.alt_key(),
             meta: event.meta_key(),
             default_prevented: event.default_prevented(),
-            target_blocked: takes_letters(event) || media::dialog_open(),
-            on_control: is_interactive_target(event),
+            target_blocked: takes_letters(event) || media::dialog_open() || media::popup_menu_open(),
+            on_control: is_interactive_target(event) && !media::was_clicked(event.target()),
             is_live,
+            channel_step: false,
             pip_enabled,
         }
     }
@@ -70,7 +74,7 @@ impl KeyGuard {
             && !self.meta
             && !self.default_prevented
             && !self.target_blocked
-            && (letter || !self.on_control)
+            && (letter || !self.on_control || matches!(key, "PageUp" | "PageDown"))
     }
 }
 
@@ -103,16 +107,17 @@ pub(super) fn action_for_key(key: &str, guard: KeyGuard) -> Option<PlayerAction>
         "ArrowLeft" if !guard.is_live => Some(PlayerAction::SeekBy(-SEEK_STEP_SECS)),
         "ArrowRight" if !guard.is_live => Some(PlayerAction::SeekBy(SEEK_STEP_SECS)),
         "c" | "C" if guard.is_live => Some(PlayerAction::ToggleChannels),
-        "PageUp" if guard.is_live => Some(PlayerAction::ChannelUp),
-        "PageDown" if guard.is_live => Some(PlayerAction::ChannelDown),
+        "PageUp" if guard.is_live || guard.channel_step => Some(PlayerAction::ChannelUp),
+        "PageDown" if guard.is_live || guard.channel_step => Some(PlayerAction::ChannelDown),
         _ => None,
     }
 }
 
 /// One shortcut row of the help dialog: the keys and the i18n key of the action.
-pub(super) const SHORTCUT_HELP: [(&str, &str); 8] = [
+pub(super) const SHORTCUT_HELP: [(&str, &str); 9] = [
     ("Space, K", "LABEL.WEB_PLAYER_KEY_PAUSE"),
     ("F", "LABEL.WEB_PLAYER_FULLSCREEN"),
+    ("Double-click", "LABEL.WEB_PLAYER_KEY_DOUBLE_CLICK"),
     ("M", "LABEL.WEB_PLAYER_KEY_MUTE"),
     ("\u{2190} \u{2192}", "LABEL.WEB_PLAYER_KEY_SEEK"),
     ("P", "LABEL.WEB_PLAYER_PICTURE_IN_PICTURE"),
@@ -152,6 +157,59 @@ impl AutoplayCountdown {
         self.remaining_secs -= 1;
         false
     }
+}
+
+/// Milliseconds the full screen bar stays after the last activity.
+pub(super) const BAR_HIDE_AFTER_MS: u64 = 3_000;
+
+/// Smallest vertical way of a channel swipe, in pixels.
+pub(super) const SWIPE_MIN_PX: f64 = 60.0;
+
+/// When the full screen bar shows. The timer only feeds the facts; this decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct BarVisibility {
+    last_activity_ms: u64,
+    over_bar: bool,
+    focus_inside: bool,
+}
+
+impl BarVisibility {
+    /// Pointer, tap or key activity at `now_ms`.
+    pub fn activity(&mut self, now_ms: u64) { self.last_activity_ms = now_ms; }
+
+    pub fn set_over_bar(&mut self, over: bool) { self.over_bar = over; }
+
+    pub fn set_focus_inside(&mut self, inside: bool) { self.focus_inside = inside; }
+
+    /// Outside full screen the bar below the picture always shows.
+    pub fn visible(self, now_ms: u64, fullscreen: bool, channels_open: bool, menu_open: bool, paused: bool) -> bool {
+        !fullscreen
+            || channels_open
+            || menu_open
+            || paused
+            || self.over_bar
+            || self.focus_inside
+            || now_ms.saturating_sub(self.last_activity_ms) < BAR_HIDE_AFTER_MS
+    }
+}
+
+/// The step of a swipe on the picture, or `None` when it was no clear vertical swipe.
+/// A swipe up asks for the next channel, a swipe down for the previous one. `blocked` covers a
+/// start on the bar, the list or near the lower edge.
+pub(super) fn channel_step_for_swipe(
+    delta_x: f64,
+    delta_y: f64,
+    pointers: usize,
+    blocked: bool,
+) -> Option<ChannelStep> {
+    if blocked || pointers != 1 || !delta_x.is_finite() || !delta_y.is_finite() {
+        return None;
+    }
+    let vertical = delta_y.abs();
+    if vertical < SWIPE_MIN_PX || vertical <= 2.0 * delta_x.abs() {
+        return None;
+    }
+    Some(if delta_y < 0.0 { ChannelStep::Down } else { ChannelStep::Up })
 }
 
 #[cfg(test)]
@@ -215,11 +273,12 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_button_leaves_only_the_letters_free() {
+    fn a_focused_button_leaves_letters_and_page_keys_free() {
         let button = KeyGuard { on_control: true, is_live: true, pip_enabled: true, ..guard() };
         assert_eq!(action_for_key("c", button), Some(PlayerAction::ToggleChannels));
         assert_eq!(action_for_key("F", button), Some(PlayerAction::ToggleFullscreen));
-        for key in [" ", "Spacebar", "Enter", "PageDown"] {
+        assert_eq!(action_for_key("PageDown", button), Some(PlayerAction::ChannelDown));
+        for key in [" ", "Spacebar", "Enter"] {
             assert_eq!(action_for_key(key, button), None, "{key}");
         }
         let film = KeyGuard { is_live: false, ..button };
@@ -266,5 +325,80 @@ mod tests {
         for _ in 0..12 {
             assert!(!reset.tick());
         }
+    }
+
+    #[test]
+    fn channel_keys_work_with_a_step_callback_without_live_seek_block() {
+        let stepped = KeyGuard { channel_step: true, ..guard() };
+        assert_eq!(action_for_key("PageUp", stepped), Some(PlayerAction::ChannelUp));
+        assert_eq!(action_for_key("PageDown", stepped), Some(PlayerAction::ChannelDown));
+        assert_eq!(action_for_key("ArrowRight", stepped), Some(PlayerAction::SeekBy(10)));
+        assert_eq!(action_for_key("c", stepped), None);
+        let blocked = KeyGuard { target_blocked: true, ..stepped };
+        assert_eq!(action_for_key("PageDown", blocked), None);
+    }
+
+    #[test]
+    fn bar_always_shows_outside_full_screen() {
+        let bar = BarVisibility::default();
+        assert!(bar.visible(1_000_000, false, false, false, false));
+    }
+
+    #[test]
+    fn bar_hides_three_seconds_after_the_last_activity() {
+        let mut bar = BarVisibility::default();
+        assert!(!bar.visible(BAR_HIDE_AFTER_MS, true, false, false, false));
+        bar.activity(10_000);
+        assert!(bar.visible(10_000, true, false, false, false));
+        assert!(bar.visible(10_000 + BAR_HIDE_AFTER_MS - 1, true, false, false, false));
+        assert!(!bar.visible(10_000 + BAR_HIDE_AFTER_MS, true, false, false, false));
+        bar.activity(20_000);
+        assert!(bar.visible(20_000, true, false, false, false), "new activity shows it again");
+    }
+
+    #[test]
+    fn bar_stays_for_each_holding_fact() {
+        let idle = BarVisibility::default();
+        assert!(!idle.visible(100_000, true, false, false, false));
+        assert!(idle.visible(100_000, true, true, false, false), "channel list open");
+        assert!(idle.visible(100_000, true, false, true, false), "menu or dialog open");
+        assert!(idle.visible(100_000, true, false, false, true), "video paused");
+
+        let mut over = BarVisibility::default();
+        over.set_over_bar(true);
+        assert!(over.visible(100_000, true, false, false, false), "pointer over the bar");
+        over.set_over_bar(false);
+        assert!(!over.visible(100_000, true, false, false, false));
+
+        let mut focused = BarVisibility::default();
+        focused.set_focus_inside(true);
+        assert!(focused.visible(100_000, true, false, false, false), "focus inside the bar");
+        focused.set_focus_inside(false);
+        assert!(!focused.visible(100_000, true, false, false, false));
+    }
+
+    #[test]
+    fn swipe_up_is_the_next_and_down_the_previous_channel() {
+        assert_eq!(channel_step_for_swipe(0.0, -60.0, 1, false), Some(ChannelStep::Down));
+        assert_eq!(channel_step_for_swipe(0.0, 60.0, 1, false), Some(ChannelStep::Up));
+        assert_eq!(channel_step_for_swipe(4.0, -200.0, 1, false), Some(ChannelStep::Down));
+    }
+
+    #[test]
+    fn swipe_needs_sixty_pixels_and_more_than_twice_the_horizontal_way() {
+        assert_eq!(channel_step_for_swipe(0.0, -59.0, 1, false), None);
+        assert_eq!(channel_step_for_swipe(0.0, 0.0, 1, false), None);
+        assert_eq!(channel_step_for_swipe(31.0, -62.0, 1, false), None, "exactly twice is not more than twice");
+        assert_eq!(channel_step_for_swipe(31.0, -63.0, 1, false), Some(ChannelStep::Down));
+        assert_eq!(channel_step_for_swipe(-100.0, 150.0, 1, false), None);
+    }
+
+    #[test]
+    fn swipe_needs_one_unblocked_finger() {
+        assert_eq!(channel_step_for_swipe(0.0, -120.0, 0, false), None);
+        assert_eq!(channel_step_for_swipe(0.0, -120.0, 2, false), None);
+        assert_eq!(channel_step_for_swipe(0.0, -120.0, 1, true), None, "bar, list or lower edge");
+        assert_eq!(channel_step_for_swipe(f64::NAN, -120.0, 1, false), None);
+        assert_eq!(channel_step_for_swipe(0.0, f64::INFINITY, 1, false), None);
     }
 }

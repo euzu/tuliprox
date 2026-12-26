@@ -5,7 +5,6 @@ use super::{
         channel_stepped, favourites_page_to_live_page, initial_live_group, show_favourites_group, ChannelAction,
         ChannelList, ChannelStep, Guide, GuideWindow, LiveGroup, Page,
     },
-    controls::{action_for_key, KeyGuard, PlayerAction},
     favourites::{use_live_favourites_count, FavouriteButton, WebFavouritesContext},
     media,
 };
@@ -14,7 +13,6 @@ use crate::{
         menu_item::MenuItem, music::library::InfiniteScrollTrigger, playlist::EpgGrid, LoadingIndicator, NoContent,
         SplitPane, TextButton,
     },
-    hooks::use_key_down,
     i18n::{use_active_locale, use_translation},
     services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
@@ -334,6 +332,7 @@ pub fn WebPlayerLive() -> Html {
     let playing = use_state(|| None::<Rc<UserLiveChannelDto>>);
     let guide_shown = use_state(|| get_local_storage_item(GUIDE_KEY).is_some_and(|value| value == "1"));
     let guide_day = use_state(|| 0_i64);
+    let groups_expanded = use_state(|| false);
     let known_back_days = use_mut_ref(|| (None::<LiveGroup>, None::<i64>));
     let past = use_state(|| None::<PastProgramme>);
     let resize_tick = use_state(|| 0_u64);
@@ -431,27 +430,6 @@ pub fn WebPlayerLive() -> Html {
     };
     let playing_id = playing.as_ref().map(|channel| channel.virtual_id);
     {
-        // Reaches the newest loaded rows whenever the playing channel or the list length changes.
-        let (items, current, on_select_key) = (list.items.clone(), playing_id, on_select.clone());
-        let list_len = items.len();
-        let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
-        use_key_down((current, list_len, group_key), move |event: &KeyboardEvent| {
-            let guard = KeyGuard::of(event, true, false);
-            let step = match action_for_key(&event.key(), guard) {
-                Some(PlayerAction::ChannelUp) => ChannelStep::Up,
-                Some(PlayerAction::ChannelDown) => ChannelStep::Down,
-                _ => return,
-            };
-            event.prevent_default();
-            if event.repeat() {
-                return;
-            }
-            if let Some(channel) = channel_stepped(&items, current, step) {
-                on_select_key.emit(channel);
-            }
-        });
-    }
-    {
         use_effect_with(playing_id, move |channel_id| {
             if let Some(channel_id) = channel_id {
                 media::scroll_channel_into_view(*channel_id);
@@ -479,39 +457,14 @@ pub fn WebPlayerLive() -> Html {
         Groups::Loaded(loaded) => Rc::clone(loaded),
     };
 
-    let on_channel_up = {
+    // The stage steps with its buttons, its keys and a swipe through this one callback.
+    let on_channel_step = {
         let (items, current, on_select) = (list.items.clone(), playing_id, on_select.clone());
-        Callback::from(move |_: String| {
-            if let Some(channel) = channel_stepped(&items, current, ChannelStep::Up) {
+        Callback::from(move |step: ChannelStep| {
+            if let Some(channel) = channel_stepped(&items, current, step) {
                 on_select.emit(channel);
             }
         })
-    };
-    let on_channel_down = {
-        let (items, current, on_select) = (list.items.clone(), playing_id, on_select.clone());
-        Callback::from(move |_: String| {
-            if let Some(channel) = channel_stepped(&items, current, ChannelStep::Down) {
-                on_select.emit(channel);
-            }
-        })
-    };
-    let channel_buttons = html! {
-        <>
-                <TextButton
-                    name="channel-up"
-                    icon="ChevronUp"
-                    title={translate.t("LABEL.WEB_PLAYER_CHANNEL_UP")}
-                    disabled={list.items.is_empty()}
-                    onclick={on_channel_up}
-                />
-                <TextButton
-                    name="channel-down"
-                    icon="ChevronDown"
-                    title={translate.t("LABEL.WEB_PLAYER_CHANNEL_DOWN")}
-                    disabled={list.items.is_empty()}
-                    onclick={on_channel_down}
-                />
-        </>
     };
     let max_back = {
         let mut known = known_back_days.borrow_mut();
@@ -558,8 +511,47 @@ pub fn WebPlayerLive() -> Html {
     let group_key = list.group.as_ref().map(LiveGroup::key).unwrap_or_default();
     let picture = match &*playing {
         Some(channel) => {
+            // The group list is inline instead of a popup: a popup portals into the body, which
+            // full screen does not draw. Collapsed it only names the open group.
+            let current_group = match &list.group {
+                Some(LiveGroup::Favourites) => translate.t("LABEL.FAVOURITES"),
+                Some(LiveGroup::Named(name)) => name.to_string(),
+                None => translate.t("LABEL.WEB_PLAYER_GROUP"),
+            };
+            let on_toggle_groups = {
+                let expanded = groups_expanded.clone();
+                Callback::from(move |_: String| expanded.set(!*expanded))
+            };
+            let on_open_group = {
+                let (on_open, expanded) = (on_open.clone(), groups_expanded.clone());
+                Callback::from(move |group: LiveGroup| {
+                    expanded.set(false);
+                    on_open.emit(group);
+                })
+            };
             let side_channels = html! {
                 <div class="tp__web-live__menu">
+                    <div class="tp__web-live__group-picker">
+                        <TextButton
+                            name="fullscreen-group"
+                            icon={if *groups_expanded { "ExpandLess" } else { "ExpandMore" }}
+                            title={current_group}
+                            aria_label={Some(translate.t("LABEL.WEB_PLAYER_GROUP"))}
+                            aria_pressed={Some(groups_expanded.to_string())}
+                            onclick={on_toggle_groups}
+                        />
+                        if *groups_expanded {
+                            <div class="tp__web-live__groups">
+                                <GroupMenu
+                                    groups={loaded.clone()}
+                                    favourites_count={live_favourites_count}
+                                    open={list.group.clone()}
+                                    on_open={on_open_group}
+                                />
+                            </div>
+                        }
+                    </div>
+                    // Plain channels also while the guide is on: ChannelMenu reads the same items.
                     <ChannelMenu key={group_key.clone()} list={list.clone()} playing={playing_id}
                         on_select={on_select.clone()} />
                 </div>
@@ -575,8 +567,8 @@ pub fn WebPlayerLive() -> Html {
             });
             html! {
                 <>
-                    <ChannelPlayer virtual_id={channel.virtual_id} past={(*past).clone()} tools={channel_buttons}
-                        channels={Some(side_channels)} />
+                    <ChannelPlayer virtual_id={channel.virtual_id} past={(*past).clone()}
+                        on_channel_step={Some(on_channel_step.clone())} channels={Some(side_channels)} />
                     <div class="tp__web-live__title">{ title }</div>
                 </>
             }
