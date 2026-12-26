@@ -6,11 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Calendar days from `now_secs` until `expires_at` for a clock `offset_secs` east of UTC: later on the same day
-/// is `0`, the next morning is `1`.
+/// Calendar days from `now_secs` until `expires_at`: later on the same day is `0`, the next morning is `1`.
+/// `offset_at` gives the seconds east of UTC at a moment, the two can differ across a clock change.
 #[must_use]
-pub fn expiry_days_left(expires_at: i64, now_secs: i64, offset_secs: i64) -> i64 {
-    let day = |secs: i64| secs.saturating_add(offset_secs).div_euclid(86_400);
+pub fn expiry_days_left(expires_at: i64, now_secs: i64, offset_at: impl Fn(i64) -> i64) -> i64 {
+    let day = |secs: i64| secs.saturating_add(offset_at(secs)).div_euclid(86_400);
     day(expires_at) - day(now_secs)
 }
 
@@ -121,14 +121,20 @@ mod tests {
     fn days_left_counts_calendar_days() {
         // 22:13:20 UTC
         let now = 1_700_000_000;
-        assert_eq!(expiry_days_left(now, now, 0), 0);
-        assert_eq!(expiry_days_left(now + 6_399, now, 0), 0, "23:59:59 is today");
-        assert_eq!(expiry_days_left(now + 6_400, now, 0), 1, "midnight is tomorrow");
-        assert_eq!(expiry_days_left(now + 3 * 86_400, now, 0), 3);
-        assert_eq!(expiry_days_left(now - 86_400, now, 0), -1);
+        let utc = |_| 0;
+        let east = |_| 7_200;
+        assert_eq!(expiry_days_left(now, now, utc), 0);
+        assert_eq!(expiry_days_left(now + 6_399, now, utc), 0, "23:59:59 is today");
+        assert_eq!(expiry_days_left(now + 6_400, now, utc), 1, "midnight is tomorrow");
+        assert_eq!(expiry_days_left(now + 3 * 86_400, now, utc), 3);
+        assert_eq!(expiry_days_left(now - 86_400, now, utc), -1);
         // Two hours further east it is past midnight already.
-        assert_eq!(expiry_days_left(now + 6_400, now, 7_200), 0);
-        assert_eq!(expiry_days_left(now - 3_600, now, 7_200), -1);
+        assert_eq!(expiry_days_left(now + 6_400, now, east), 0);
+        assert_eq!(expiry_days_left(now - 3_600, now, east), -1);
+        // The clock goes back an hour in between: 23:30 stays on its day.
+        let change = now + 86_400;
+        let berlin = |secs| if secs < change { 7_200 } else { 3_600 };
+        assert_eq!(expiry_days_left(now + 2 * 86_400 + 1_000, now, berlin), 1);
     }
 
     #[test]

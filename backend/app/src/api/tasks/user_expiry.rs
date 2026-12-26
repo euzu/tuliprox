@@ -9,14 +9,19 @@
 
 use super::expirations::build_expiry_summary;
 use crate::api::{model::AppState, tasks::build_expirations};
-use chrono::{Local, Timelike};
+use chrono::{Local, NaiveDate, TimeZone, Timelike};
 use log::warn;
 use shared::{
     error::TuliproxError,
     model::{EventMessage, ExpirySummaryEvent, ProxyUserStatus, UserExpiryEvent, UserExpiryState as UserExpiryKind},
     utils::unix_ts_to_str_with_format,
 };
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 use tuliprox_core::model::{ConfigInput, TargetUser};
 
@@ -44,14 +49,18 @@ struct UserExpiryState {
 }
 
 impl UserExpiryState {
-    /// Drop the notes of users that no longer exist, have no date any
-    /// more, or carry a changed date. Returns whether anything changed.
-    fn prune(&mut self, current: &HashMap<(String, String), Option<i64>>) -> bool {
+    /// Drop the notes of users that have no date any more or a changed one. A
+    /// missing user keeps the note until a day after the date, so a user list
+    /// that is empty for a moment repeats nothing. Returns whether anything
+    /// changed.
+    fn prune(&mut self, current: &HashMap<(String, String), Option<i64>>, now_secs: i64) -> bool {
         let before = self.records.len();
         self.records.retain(|record| {
             current
                 .get(&(record.target.clone(), record.username.clone()))
-                .is_some_and(|exp_date| *exp_date == Some(record.exp_date))
+                .map_or(record.exp_date > now_secs.saturating_sub(DAY_SECS), |exp_date| {
+                    *exp_date == Some(record.exp_date)
+                })
         });
         self.records.len() != before
     }
@@ -79,17 +88,10 @@ pub fn exec_user_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationTok
     let app_state = Arc::clone(app_state);
     let cancel = cancel.clone();
     tokio::spawn(async move {
-        let mut path = state_path(&app_state);
-        let mut state = load_state(&path).await;
+        let mut path = PathBuf::new();
+        let mut state = UserExpiryState::default();
         loop {
-            // A changed storage_dir after a reload moves the state file:
-            // read the new location instead of carrying the old notes over.
-            let current_path = state_path(&app_state);
-            if current_path != path {
-                path = current_path;
-                state = load_state(&path).await;
-            }
-            tick(&app_state, &mut state, &path).await;
+            tick(&app_state, &mut state, &mut path).await;
             tokio::select! {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(CHECK_INTERVAL) => {},
@@ -98,12 +100,13 @@ pub fn exec_user_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationTok
     });
 }
 
-fn state_path(app_state: &AppState) -> std::path::PathBuf {
-    std::path::PathBuf::from(&app_state.app_config.config.load().storage_dir).join(STATE_FILE)
-}
-
-async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &Path) {
+async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &mut PathBuf) {
     let config = app_state.app_config.config.load_full();
+    let current_path = Path::new(&config.storage_dir).join(STATE_FILE);
+    if current_path != *path {
+        *path = current_path;
+        load_state(path, state).await;
+    }
     let warn_days = config.expiry_warn_days();
     let summary = config
         .messaging
@@ -118,8 +121,8 @@ async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &Pat
     let now = local.timestamp();
     let moment = Moment {
         secs: now,
-        offset_secs: i64::from(local.offset().local_minus_utc()),
-        date: local.format("%Y-%m-%d").to_string(),
+        offset_at: local_offset_secs,
+        date: local.date_naive(),
         minutes: u16::try_from(local.hour() * 60 + local.minute()).unwrap_or(0),
     };
 
@@ -143,14 +146,24 @@ async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &Pat
 /// The time of one pass, as the clock on the wall shows it.
 struct Moment {
     secs: i64,
-    offset_secs: i64,
-    date: String,
+    offset_at: fn(i64) -> i64,
+    date: NaiveDate,
     minutes: u16,
 }
 
+fn local_offset_secs(secs: i64) -> i64 {
+    Local.timestamp_opt(secs, 0).single().map_or(0, |time| i64::from(time.offset().local_minus_utc()))
+}
+
+/// Whether a summary went out for this day. A clock set back over midnight sees a note of tomorrow, that day counts
+/// too. A note further ahead comes from a wrong clock and must not silence the summary.
+fn summary_sent(last: Option<&str>, today: NaiveDate) -> bool {
+    last.and_then(|last| last.parse::<NaiveDate>().ok())
+        .is_some_and(|last| last == today || Some(last) == today.succ_opt())
+}
+
 /// One planning pass over the users in memory. Pure over its inputs: the
-/// caller supplies the moment, so tests need no
-/// clock. Mutates `state`, returns the events to emit and whether the
+/// caller supplies the moment, so tests need no clock. Mutates `state`, returns the events to emit and whether the
 /// state changed.
 fn plan_tick(
     state: &mut UserExpiryState,
@@ -169,7 +182,7 @@ fn plan_tick(
             })
         })
         .collect();
-    let mut changed = state.prune(&current);
+    let mut changed = state.prune(&current, now_secs);
 
     let warn_secs = i64::from(warn_days).saturating_mul(DAY_SECS);
     let mut events = Vec::new();
@@ -216,11 +229,11 @@ fn plan_tick(
     }
 
     if let Some((scheduled_minutes, summary_days)) = summary {
-        if moment.minutes >= scheduled_minutes && state.last_summary_date.as_deref() != Some(moment.date.as_str()) {
+        if moment.minutes >= scheduled_minutes && !summary_sent(state.last_summary_date.as_deref(), moment.date) {
             let entries = build_expirations(inputs, users, now_secs, summary_days);
             if !entries.is_empty() {
-                let summary: ExpirySummaryEvent = build_expiry_summary(&entries, now_secs, moment.offset_secs);
-                state.last_summary_date = Some(moment.date.clone());
+                let summary: ExpirySummaryEvent = build_expiry_summary(&entries, now_secs, moment.offset_at);
+                state.last_summary_date = Some(moment.date.to_string());
                 changed = true;
                 events.push(EventMessage::AccountExpirySummary(summary));
             }
@@ -251,21 +264,22 @@ fn expired_event(target: &str, username: &str, exp_date: i64) -> UserExpiryEvent
     }
 }
 
-async fn load_state(path: &Path) -> UserExpiryState {
+/// Reads the notes at `path`. Without a file there the notes in memory stay, so a changed `storage_dir` repeats
+/// nothing.
+async fn load_state(path: &Path, state: &mut UserExpiryState) {
     match load_state_from_path(path).await {
-        Ok(state) => state,
-        Err(err) => {
-            warn!("Ignoring unreadable user expiry state: {err}");
-            UserExpiryState::default()
-        }
+        Ok(Some(loaded)) => *state = loaded,
+        Ok(None) => {}
+        Err(err) => warn!("Ignoring unreadable user expiry state: {err}"),
     }
 }
 
-async fn load_state_from_path(path: &Path) -> Result<UserExpiryState, TuliproxError> {
+async fn load_state_from_path(path: &Path) -> Result<Option<UserExpiryState>, TuliproxError> {
     match tokio::fs::read(path).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
             .map_err(|err| TuliproxError::ConfigInput(format!("Invalid user expiry state: {err}"))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(UserExpiryState::default()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(TuliproxError::Io(format!("Failed to read user expiry state: {err}"))),
     }
 }
@@ -316,7 +330,7 @@ mod tests {
     }
 
     fn at(secs: i64, date: &str, minutes: u16) -> Moment {
-        Moment { secs, offset_secs: 0, date: date.to_string(), minutes }
+        Moment { secs, offset_at: |_| 0, date: date.parse().unwrap(), minutes }
     }
 
     fn kinds(events: &[EventMessage]) -> Vec<EventKind> { events.iter().map(EventMessage::kind).collect() }
@@ -392,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn renewal_and_deletion_reset_the_note() {
+    fn renewal_and_a_removed_date_reset_the_note() {
         let mut state = UserExpiryState::default();
         let users = vec![user("alice", Some(NOW + DAY), None)];
         let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW, "2023-11-14", 0), 3, None);
@@ -402,14 +416,6 @@ mod tests {
         let renewed = vec![user("alice", Some(NOW + 10 * DAY), None)];
         let (events, _) = plan_tick(&mut state, &[], &renewed, &at(NOW, "2023-11-14", 0), 3, None);
         assert!(events.is_empty());
-        assert!(state.records.is_empty());
-        let (events, _) = plan_tick(&mut state, &[], &renewed, &at(NOW + 9 * DAY, "2023-11-23", 0), 3, None);
-        assert_eq!(kinds(&events), [EventKind::UserExpiring]);
-
-        // Deleted: the note is pruned, a recreation is told again.
-        let (events, changed) = plan_tick(&mut state, &[], &[], &at(NOW + 9 * DAY, "2023-11-23", 0), 3, None);
-        assert!(events.is_empty());
-        assert!(changed);
         assert!(state.records.is_empty());
         let (events, _) = plan_tick(&mut state, &[], &renewed, &at(NOW + 9 * DAY, "2023-11-23", 0), 3, None);
         assert_eq!(kinds(&events), [EventKind::UserExpiring]);
@@ -472,7 +478,7 @@ mod tests {
         assert!(path.exists());
         assert!(!path.with_extension("json.tmp").exists());
 
-        let mut loaded = load_state_from_path(&path).await.expect("load");
+        let mut loaded = load_state_from_path(&path).await.expect("load").expect("saved notes");
         assert_eq!(loaded, state);
         let (events, changed) = plan_tick(&mut loaded, &[], &users, &at(NOW + 3_600, "2023-11-14", 60), 3, None);
         assert!(events.is_empty());
@@ -483,12 +489,19 @@ mod tests {
     async fn missing_and_damaged_state_start_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("missing.json");
-        assert_eq!(load_state_from_path(&missing).await.expect("missing is default"), UserExpiryState::default());
+        assert_eq!(load_state_from_path(&missing).await.expect("missing is fine"), None);
 
         let damaged = dir.path().join(STATE_FILE);
         tokio::fs::write(&damaged, b"not json").await.expect("write");
         assert!(load_state_from_path(&damaged).await.is_err());
-        assert_eq!(load_state(&damaged).await, UserExpiryState::default());
+
+        // Without a readable file the notes in memory stay.
+        let noted = UserExpiryState { last_summary_date: Some("2023-11-14".to_string()), ..UserExpiryState::default() };
+        for path in [&missing, &damaged] {
+            let mut state = noted.clone();
+            load_state(path, &mut state).await;
+            assert_eq!(state, noted);
+        }
     }
 
     #[test]
@@ -529,6 +542,37 @@ mod tests {
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW + DAY, "2023-11-15", 480), 3, Some((480, 7)));
         assert_eq!(kinds(&events), [EventKind::AccountExpirySummary]);
         assert_eq!(state.last_summary_date.as_deref(), Some("2023-11-15"));
+    }
+
+    #[test]
+    fn a_clock_set_back_over_midnight_repeats_no_summary() {
+        let inputs = vec![provider_input(NOW + DAY)];
+        let mut state =
+            UserExpiryState { last_summary_date: Some("2023-11-14".to_string()), ..UserExpiryState::default() };
+        for (date, sent) in [("2023-11-13", false), ("2023-11-14", false), ("2023-11-15", true)] {
+            let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW, date, 700), 3, Some((480, 7)));
+            assert_eq!(!events.is_empty(), sent, "{date}");
+        }
+
+        // A date far ahead came from a wrong clock.
+        state.last_summary_date = Some("2030-01-01".to_string());
+        let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW, "2023-11-14", 700), 3, Some((480, 7)));
+        assert_eq!(kinds(&events), [EventKind::AccountExpirySummary]);
+    }
+
+    #[test]
+    fn a_user_list_empty_for_a_moment_repeats_nothing() {
+        let mut state = UserExpiryState::default();
+        let users = vec![user("alice", Some(NOW + DAY), None)];
+        plan_tick(&mut state, &[], &users, &at(NOW, "2023-11-14", 0), 3, None);
+        let (_, changed) = plan_tick(&mut state, &[], &[], &at(NOW + 600, "2023-11-14", 10), 3, None);
+        assert!(!changed);
+        let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW + 1_200, "2023-11-14", 20), 3, None);
+        assert!(events.is_empty());
+
+        // A day after the date the note of a deleted user goes.
+        plan_tick(&mut state, &[], &[], &at(NOW + 2 * DAY, "2023-11-16", 0), 3, None);
+        assert!(state.records.is_empty());
     }
 
     #[test]

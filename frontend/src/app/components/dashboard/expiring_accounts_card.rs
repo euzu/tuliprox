@@ -120,16 +120,17 @@ fn expiry_row(entry: &ExpirationEntryDto, index: usize, now_secs: i64, translate
         ExpirationKind::Provider => ViewType::SourceEditor,
         ExpirationKind::User => ViewType::Users,
     };
-    let remaining = if entry.expired {
+    let expired = entry.expired || entry.expires_at <= now_secs;
+    let remaining = if expired {
         translate.t("LABEL.EXPIRY_EXPIRED")
     } else {
-        match expiry_days_left(entry.expires_at, now_secs, i64::from(local_offset_secs(now_secs))) {
+        match expiry_days_left(entry.expires_at, now_secs, |secs| i64::from(local_offset_secs(secs))) {
             0 => translate.t("LABEL.EXPIRY_TODAY"),
             1 => translate.t("LABEL.EXPIRY_IN_ONE_DAY"),
             days => translate.t("LABEL.EXPIRY_IN_DAYS").replace("{days}", &days.to_string()),
         }
     };
-    let class = if entry.expired {
+    let class = if expired {
         "tp__expiring-card__row tp__expiring-card__row--expired"
     } else {
         "tp__expiring-card__row tp__expiring-card__row--soon"

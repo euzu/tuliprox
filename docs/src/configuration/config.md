@@ -1334,8 +1334,8 @@ messaging:
 ```
 
 * `user.expiring` and `user.expired` are sent once per user and expiry date, also across restarts. A new date starts
-  over. Users with the status `Banned`, `Disabled` or `Pending` are left out, and so is a user who had expired more than
-  24 hours before Tuliprox first saw it.
+  over, a user deleted and created again with the same date does not. Users with the status `Banned`, `Disabled` or
+  `Pending` are left out, and so is a user who had expired more than 24 hours before Tuliprox first saw it.
 * `account.expiry.summary` is one message per day at or after `daily_summary`, only when something is due. It names the
   provider accounts first and then the users, with the date and the days left.
 * Only the dates in the configuration are read. No provider is asked for this, and `warn_days` does not change how often

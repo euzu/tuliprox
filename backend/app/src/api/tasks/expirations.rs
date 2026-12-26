@@ -30,9 +30,14 @@ pub fn build_expirations(
     days: u32,
 ) -> Vec<ExpirationEntryDto> {
     let mut entries = Vec::new();
-    for input in inputs.iter().filter(|input| input.enabled) {
+    for input in inputs {
+        // An account that expired is switched off at the next load and still counts.
+        let by_expiry = |name: &str| input.disabled_by_expiry.iter().any(|expired| expired.as_ref() == name);
+        if !input.enabled && !by_expiry(&input.name) {
+            continue;
+        }
         for slot in input.account_slots() {
-            if slot.manually_disabled || (!slot.is_root && !slot.account_enabled) {
+            if slot.manually_disabled || (!slot.is_root && !slot.account_enabled && !by_expiry(slot.name)) {
                 continue;
             }
             let Some(expires_at) = slot.exp_date else { continue };
@@ -88,15 +93,20 @@ const fn kind_rank(kind: ExpirationKind) -> u8 {
 
 /// The daily summary payload for a built list: providers first, then
 /// users, with the built-in lines capped at [`SUMMARY_MAX_LINES`]. Dates are
-/// those of a clock `offset_secs` east of UTC.
+/// local, `offset_at` gives the seconds east of UTC at a moment.
 #[must_use]
-pub fn build_expiry_summary(entries: &[ExpirationEntryDto], now_secs: i64, offset_secs: i64) -> ExpirySummaryEvent {
+pub fn build_expiry_summary(
+    entries: &[ExpirationEntryDto],
+    now_secs: i64,
+    offset_at: impl Fn(i64) -> i64,
+) -> ExpirySummaryEvent {
     let to_entry = |entry: &ExpirationEntryDto| ExpirySummaryEntry {
         name: entry.name.clone(),
         group: entry.group.clone(),
         expires_at: entry.expires_at,
-        date: unix_ts_to_str_with_format(entry.expires_at.saturating_add(offset_secs), "%Y-%m-%d").unwrap_or_default(),
-        days_left: expiry_days_left(entry.expires_at, now_secs, offset_secs),
+        date: unix_ts_to_str_with_format(entry.expires_at.saturating_add(offset_at(entry.expires_at)), "%Y-%m-%d")
+            .unwrap_or_default(),
+        days_left: expiry_days_left(entry.expires_at, now_secs, &offset_at),
         expired: entry.expired,
     };
     let providers: Vec<ExpirySummaryEntry> =
@@ -228,6 +238,29 @@ mod tests {
     }
 
     #[test]
+    fn accounts_switched_off_by_their_date_stay_listed() {
+        let mut expired = (*input("expired", Some(NOW - DAY))).clone();
+        expired.enabled = false;
+        expired.disabled_by_expiry = vec![Arc::from("expired")];
+
+        let mut switched_off = (*input("switched-off", Some(NOW - DAY))).clone();
+        switched_off.enabled = false;
+
+        let mut with_aliases = (*input("with-aliases", None)).clone();
+        with_aliases.aliases = Some(vec![
+            alias("alias-expired", Some(NOW - DAY / 2), false, None),
+            alias("alias-off", Some(NOW - DAY / 2), false, None),
+        ]);
+        with_aliases.disabled_by_expiry = vec![Arc::from("alias-expired")];
+
+        let inputs = vec![Arc::new(expired), Arc::new(switched_off), Arc::new(with_aliases)];
+        let entries = build_expirations(&inputs, &[], NOW, 7);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["expired", "alias-expired"]);
+        assert!(entries.iter().all(|entry| entry.expired));
+    }
+
+    #[test]
     fn user_statuses_are_filtered() {
         let users = vec![
             user("tv", "active", Some(NOW + DAY), Some(ProxyUserStatus::Active)),
@@ -306,7 +339,7 @@ mod tests {
                 expired: false,
             },
         ];
-        let summary = build_expiry_summary(&entries, NOW, 0);
+        let summary = build_expiry_summary(&entries, NOW, |_| 0);
         assert_eq!(summary.total, 4);
         assert_eq!(summary.providers.len(), 2);
         assert_eq!(summary.users.len(), 2);
@@ -324,7 +357,7 @@ mod tests {
         assert_eq!(summary.providers[1].date, "2023-11-17");
         assert_eq!(summary.users[0].days_left, 0);
 
-        let east = build_expiry_summary(&entries[1..2], NOW - 3_600, 7_200);
+        let east = build_expiry_summary(&entries[1..2], NOW - 3_600, |_| 7_200);
         assert_eq!(east.message, "bob (tv): 2023-11-15, in 1 day", "date and days of the local clock");
 
         let many: Vec<ExpirationEntryDto> = (0..51)
@@ -336,7 +369,7 @@ mod tests {
                 expired: false,
             })
             .collect();
-        let summary = build_expiry_summary(&many, NOW, 0);
+        let summary = build_expiry_summary(&many, NOW, |_| 0);
         assert_eq!(summary.total, 51);
         let lines: Vec<&str> = summary.message.lines().collect();
         assert_eq!(lines.len(), 51);
