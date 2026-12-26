@@ -1084,7 +1084,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                                                 }
                                             </span>
                                             if !file.names.is_empty() {
-                                                <span class="tp__mappings__file-ids">{ file.names.join(", ") }</span>
+                                                <span class="tp__mappings__file-ids" title={file.names.join(", ")}>{ file.names.join(", ") }</span>
                                             }
                                         </button>
                                     </li>

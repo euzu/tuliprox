@@ -161,10 +161,15 @@
     background-color: var(--warn-color);
   }
 
+  // A file can hold hundreds of names. Two lines are enough to tell the files apart, the tooltip has all.
   &__file-ids {
+    display: -webkit-box;
+    overflow: hidden;
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
     overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
   }
 
   &__test-panel {
@@ -243,7 +248,15 @@
 
     &__body {
       flex: none;
-      height: 75vh;
+    }
+
+    // Both panes keep their own height, otherwise the editor squeezes the list down to one file.
+    &__body.tp__split-pane > .tp__split-pane__pane {
+      flex: none;
+    }
+
+    &__body.tp__split-pane > .tp__split-pane__pane--other {
+      height: 60vh;
     }
 
     &__files {
