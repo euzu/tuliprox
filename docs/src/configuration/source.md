@@ -253,6 +253,12 @@ Stalker supports four authentication modes:
 * `credentials_only`: requires username and password; no MAC address is required.
 * `mac_plus_credentials`: requires both a MAC address and username/password.
 
+Some portals also check the identity of the box. Under `stalker.device` you can set `serial_number`, `device_id`,
+`device_id2`, `signature` and `device_profile` (the model, such as `MAG254`). They are sent with `get_profile` as `sn`,
+`device_id`, `device_id2`, `signature` and `stb_type`. If one of the first four is set without a model, the model of the
+MAG preset is sent. Empty values are not sent, and tuliprox does not derive them from the MAC address: a portal can bind the
+MAC address to the first device ID it sees. If a portal knows your box already, enter the values of that box.
+
 #### Input URL Schemes (`inputs[].url`)
 
 Tuliprox utilizes a flexible URI-based system to define where input data originates.

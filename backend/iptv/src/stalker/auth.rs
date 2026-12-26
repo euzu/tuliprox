@@ -13,7 +13,7 @@ use log::{debug, info, warn};
 use serde::Deserialize;
 use serde_json::Value;
 use shared::model::stalker::{StalkerAuthMode, StalkerBootstrapRecipe, StalkerPortalCapabilitiesDto};
-use tuliprox_core::utils::Clock;
+use tuliprox_core::{model::StalkerInputConfig, utils::Clock};
 
 /// The fields we expect in a successful handshake response. The portal wraps the result
 /// in `{"js": {...}}` — we accept both wrapped and unwrapped shapes for robustness.
@@ -362,6 +362,52 @@ async fn perform_portal_handshake<Tr: StalkerTransport, C: Clock>(
     }
 }
 
+/// The configured identity of the device, as a box sends it with `get_profile`. Values left empty are not sent and
+/// never made up: a portal may bind the MAC to the first device id it sees.
+fn device_identity_query(config: &StalkerInputConfig) -> Vec<(&'static str, &str)> {
+    let Some(device) = config.device.as_ref() else {
+        return Vec::new();
+    };
+    let set = |value: &'_ Option<String>| value.as_deref().map(str::trim).is_some_and(|value| !value.is_empty());
+    let mut query: Vec<(&'static str, &str)> = [
+        ("sn", &device.serial_number),
+        ("device_id", &device.device_id),
+        ("device_id2", &device.device_id2),
+        ("signature", &device.signature),
+        ("stb_type", &device.device_profile),
+    ]
+    .into_iter()
+    .filter(|(_, value)| set(value))
+    .filter_map(|(name, value)| value.as_deref().map(|value| (name, value.trim())))
+    .collect();
+    if !query.is_empty() && !set(&device.device_profile) {
+        query.push(("stb_type", stalker_mag_preset_spec(config.mag_preset).default_device_model));
+    }
+    query
+}
+
+/// What a `get_profile` answer says about the access, without any account data.
+fn profile_summary(profile: &Value) -> String {
+    use std::fmt::Write as _;
+
+    const MAX_MESSAGE_CHARS: usize = 200;
+    let text = |key: &str| match profile.get(key) {
+        Some(Value::String(value)) => value.trim().chars().take(MAX_MESSAGE_CHARS).collect(),
+        Some(Value::Number(value)) => value.to_string(),
+        Some(Value::Bool(value)) => value.to_string(),
+        _ => String::new(),
+    };
+    let account = if text("id").is_empty() { "no account" } else { "account found" };
+    let mut summary = account.to_string();
+    for key in ["status", "blocked", "msg", "block_msg"] {
+        let value = text(key);
+        if !value.is_empty() {
+            let _ = write!(summary, ", {key}={value:?}");
+        }
+    }
+    summary
+}
+
 async fn fetch_profile<Tr: StalkerTransport, C: Clock>(
     client: &StalkerApiClient<Tr, C>,
     session: &StalkerSession,
@@ -373,6 +419,7 @@ async fn fetch_profile<Tr: StalkerTransport, C: Clock>(
         ("action", "get_profile"),
         ("HttpRequest", "1-xml"),
     ]);
+    builder = builder.query(&device_identity_query(client.config()));
     builder = client.apply_mac_query(builder);
     builder = client.apply_bearer(builder, Some(session), spec.token_in_query);
     let raw: serde_json::Value = client.send_json(builder, StalkerAction::GetProfile).await?;
@@ -393,6 +440,7 @@ async fn fetch_profile<Tr: StalkerTransport, C: Clock>(
         }
         other => other,
     };
+    debug!("Stalker get_profile from {}: {}", safe_stalker_url(&load_url.load_url), profile_summary(&merged));
     serde_json::from_value::<StalkerRawProviderProfile>(merged)
         .map_err(|err| StalkerError::BodyDecode { message: format!("get_profile decode: {err}") })
 }
@@ -426,7 +474,7 @@ mod tests {
     use super::*;
     use crate::stalker::transport::testing::{FakeTransport, Reply};
     use std::sync::Arc;
-    use tuliprox_core::{model::StalkerInputConfig, utils::ManualClock};
+    use tuliprox_core::{model::StalkerDeviceProfile, utils::ManualClock};
 
     fn client(transport: Arc<FakeTransport>) -> StalkerApiClient<Arc<FakeTransport>, ManualClock> {
         StalkerApiClient::with_parts(
@@ -450,6 +498,104 @@ mod tests {
         assert_eq!(handshake.profile.max_connections, Some(2));
         assert_eq!(handshake.profile.bootstrap_recipe, StalkerBootstrapRecipe::GenericSafe);
         assert_eq!(transport.requested().len(), 3);
+    }
+
+    async fn requested_with(device: StalkerDeviceProfile) -> Vec<String> {
+        let transport = Arc::new(FakeTransport::new([
+            Reply::ok(r#"{"js":{"token":"token"}}"#),
+            Reply::ok(r#"{"js":{"id":"1"}}"#),
+            Reply::ok("{}"),
+        ]));
+        let config = StalkerInputConfig { device: Some(device), ..StalkerInputConfig::default() };
+        StalkerApiClient::with_parts(
+            Arc::clone(&transport),
+            ManualClock::new(10_000_000),
+            "http://portal.example/stalker_portal/c/".to_string(),
+            config,
+        )
+        .expect("portal URL is valid")
+        .handshake()
+        .await
+        .expect("handshake succeeds");
+        transport.requested()
+    }
+
+    fn query_of(url: &str) -> Vec<(String, String)> {
+        url::Url::parse(url).expect("request URL is valid").query_pairs().into_owned().collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect()
+    }
+
+    #[tokio::test]
+    async fn get_profile_sends_the_configured_device_identity() {
+        let requested = requested_with(StalkerDeviceProfile {
+            mac_address: Some("00:1A:79:01:02:03".to_string()),
+            serial_number: Some(" SN 1 ".to_string()),
+            device_id: Some("ID1".to_string()),
+            device_id2: Some("ID2".to_string()),
+            signature: Some("SIG".to_string()),
+            ..StalkerDeviceProfile::default()
+        })
+        .await;
+        assert_eq!(
+            query_of(&requested[1]),
+            pairs(&[
+                ("type", "stb"),
+                ("action", "get_profile"),
+                ("HttpRequest", "1-xml"),
+                ("sn", "SN 1"),
+                ("device_id", "ID1"),
+                ("device_id2", "ID2"),
+                ("signature", "SIG"),
+                ("stb_type", "MAG250"),
+                ("mac", "00:1A:79:01:02:03"),
+            ])
+        );
+        for other in [&requested[0], &requested[2]] {
+            assert!(!other.contains("device_id") && !other.contains("sn="), "only get_profile carries it: {other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_profile_stays_plain_without_a_configured_identity() {
+        let requested = requested_with(StalkerDeviceProfile {
+            mac_address: Some("00:1A:79:01:02:03".to_string()),
+            serial_number: Some("  ".to_string()),
+            ..StalkerDeviceProfile::default()
+        })
+        .await;
+        assert_eq!(
+            query_of(&requested[1]),
+            pairs(&[
+                ("type", "stb"),
+                ("action", "get_profile"),
+                ("HttpRequest", "1-xml"),
+                ("mac", "00:1A:79:01:02:03"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_configured_device_profile_names_the_device_type() {
+        let device = StalkerDeviceProfile {
+            device_profile: Some("MAG322".to_string()),
+            serial_number: Some("SN1".to_string()),
+            ..StalkerDeviceProfile::default()
+        };
+        let config = StalkerInputConfig { device: Some(device), ..StalkerInputConfig::default() };
+        assert_eq!(device_identity_query(&config), [("sn", "SN1"), ("stb_type", "MAG322")]);
+    }
+
+    #[test]
+    fn the_profile_summary_names_no_account_data() {
+        let profile = serde_json::json!({
+            "id": 7, "status": "1", "login": "bob", "password": "secret", "msg": "Device conflict", "blocked": 0
+        });
+        assert_eq!(profile_summary(&profile), r#"account found, status="1", blocked="0", msg="Device conflict""#);
+        assert_eq!(profile_summary(&serde_json::json!({"id": null})), "no account");
+        assert_eq!(profile_summary(&serde_json::json!([])), "no account");
     }
 
     #[tokio::test]
