@@ -108,8 +108,8 @@ mod tests {
     };
     use shared::model::{
         permission::{Permission, PermissionSet, PERM_ALL},
-        ApiProxyConfigDto, Opener, PlayerFeaturesDto, PlaylistItemType, ProxyUserCredentialsDto, ProxyUserStatus,
-        TargetUserDto, UserId, WebAuthConfigDto, WebUiConfigDto,
+        ApiProxyConfigDto, Opener, PlayerFeaturesDto, PlayerRecordingLevel, PlaylistItemType, ProxyUserCredentialsDto,
+        ProxyUserStatus, TargetUserDto, UserId, WebAuthConfigDto, WebUiConfigDto,
     };
     use std::{collections::HashMap, net::SocketAddr, sync::Arc};
     use tower::ServiceExt;
@@ -123,6 +123,10 @@ mod tests {
             player_features: Some(PlayerFeaturesDto {
                 web_player: Some(web_player),
                 source_switch: Some(true),
+                recording: Some(PlayerRecordingLevel::Shared),
+                music: Some(true),
+                sync: Some(true),
+                plugin_rpc: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -310,8 +314,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_opened_player_leaves_the_settings_and_lists_of_the_user_alone() {
-        use crate::api::auth_middleware::{authenticate, validate_api_user_account, ApiUserAccess};
+    async fn an_opened_player_only_watches() {
+        use crate::api::auth_middleware::{
+            api_user_context, authenticate, effective_permissions, validate_api_user_account, ApiUserAccess,
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         let app_state = state(dir.path());
         let config = app_state.app_config.config.load();
@@ -330,6 +336,21 @@ mod tests {
             let entry = validate_api_user_account(&app_state, &claims, access);
             assert_eq!(entry.is_ok(), allowed, "{access:?}, opened by {:?}", claims.opened_by);
         }
+        let fingerprint = crate::auth::Fingerprint::new("key".into(), "127.0.0.1".into(), ([127, 0, 0, 1], 1).into());
+        for (token, own) in [(&own, true), (&delegated, false)] {
+            let claims = authenticate(&app_state, token).await.expect("claims");
+            let permissions = effective_permissions(&app_state, &claims);
+            assert!(permissions.contains(Permission::RecordingRead));
+            assert_eq!(permissions.contains(Permission::RecordingCreate), own);
+            assert_eq!(permissions.contains(Permission::RecordingDelete), own);
+            let context = api_user_context(&app_state, claims, &fingerprint).expect("context");
+            assert_eq!(context.claims.permissions, permissions);
+            let features = &context.user.player_features;
+            assert!(features.web_player && features.source_switch);
+            assert_eq!([features.music, features.sync, features.plugin_rpc], [own; 3]);
+        }
+        let stored = app_state.app_config.get_user_credentials("Alice").expect("user");
+        assert!(stored.player_features.music, "the user keeps the features");
     }
 
     #[tokio::test]
