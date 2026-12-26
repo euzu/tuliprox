@@ -276,6 +276,8 @@ impl ActiveTitle {
         let effective_dur = Some(duration).or(saved_dur);
         let target = resume_position_secs(saved_pos, effective_dur, watched);
         self.last_saved_pos = Some(target);
+        // What was seen before the jump stands at the start of the video and is no reached place.
+        self.latest_sample = None;
         (target > 0).then_some(target)
     }
 
@@ -360,15 +362,16 @@ impl ProgressSaveState {
         active.latest_sample.map(|sample| sample.position_secs)
     }
 
-    /// Where the title is on leaving the page. A `fresh` sample counts before the last recorded one, which may be
-    /// some seconds old, but not at the very start, where the video may not have loaded its place yet.
-    pub fn leaving_secs(&self, fresh: Option<PlaybackSample>) -> Option<u32> {
+    /// Where the title is on leaving the page. A `fresh` sample of the video counts before the last recorded one,
+    /// which may be some seconds old, but not at the very start of the `part` it shows, where it may not have
+    /// loaded its place yet.
+    pub fn leaving_secs(&self, fresh: Option<PlaybackSample>, part: Option<WebPlayerPartDto>) -> Option<u32> {
         self.active
             .as_ref()
             .filter(|active| active.resume_applied)
             .and(fresh)
-            .map(|sample| sample.position_secs)
-            .filter(|secs| *secs > 0)
+            .filter(|sample| sample.position_secs > 0)
+            .map(|sample| sample.in_film(part).position_secs)
             .or_else(|| self.reached_secs())
     }
 
@@ -675,12 +678,16 @@ mod tests {
         state.record_sample(sample(0, Some(6000), false));
         assert_eq!(state.reached_secs(), None, "still at the start of the video");
         assert_eq!(state.on_video_duration(Some(6000)), Some(300));
+        assert_eq!(state.reached_secs(), None, "the place before the resume does not count");
         state.record_sample(sample(420, Some(6000), false));
         assert_eq!(state.reached_secs(), Some(420));
         let fresh = |position_secs| Some(PlaybackSample { position_secs, ..PlaybackSample::default() });
-        assert_eq!(state.leaving_secs(fresh(431)), Some(431), "newer than the last recorded place");
-        assert_eq!(state.leaving_secs(fresh(0)), Some(420), "the video has not loaded its place");
-        assert_eq!(state.leaving_secs(None), Some(420));
+        assert_eq!(state.leaving_secs(fresh(431), None), Some(431), "newer than the last recorded place");
+        assert_eq!(state.leaving_secs(fresh(0), None), Some(420), "the video has not loaded its place");
+        assert_eq!(state.leaving_secs(None, None), Some(420));
+        let part = Some(WebPlayerPartDto { offset_secs: 390, duration_secs: Some(6000) });
+        assert_eq!(state.leaving_secs(fresh(41), part), Some(431));
+        assert_eq!(state.leaving_secs(fresh(0), part), Some(420), "the start of a part is not the place either");
     }
 
     #[test]

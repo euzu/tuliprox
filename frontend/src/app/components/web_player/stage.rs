@@ -303,6 +303,12 @@ impl ProgressRunner {
         }
     }
 
+    fn leaving_secs(&self) -> Option<u32> {
+        let observer = self.observer.borrow().as_ref().and_then(Weak::upgrade);
+        let shown = observer.as_ref().and_then(|observer| Some(observer.attached.snapshot()?.sample()));
+        self.state.borrow().leaving_secs(shown, observer.and_then(|observer| observer.part))
+    }
+
     fn active_sample(&self) -> Option<PlaybackSample> {
         self.observer.borrow().as_ref().and_then(Weak::upgrade)?.sample()
     }
@@ -716,7 +722,7 @@ impl Player {
 
     fn leave_page(&self) {
         // Saving the place forgets it, so it is read first.
-        let reached = self.progress.state.borrow().leaving_secs(self.progress.active_sample());
+        let reached = self.progress.leaving_secs();
         self.progress.leave_page();
         let session = self.wish.borrow_mut().leave(reached);
         if let Some(session) = session {
