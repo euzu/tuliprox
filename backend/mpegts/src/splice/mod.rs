@@ -11,6 +11,7 @@ mod segmenter;
 
 pub use aligner::{SpliceOutput, TsSpliceAligner};
 pub use live_edge::{TrimOutput, TsLiveEdgeTrim};
+pub use pcr_clock::first_clock;
 pub(crate) use pcr_clock::PCR_MODULUS;
 pub use random_access::TsRandomAccessScanner;
 pub use realtime::RealtimeMeter;

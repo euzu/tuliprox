@@ -369,7 +369,8 @@ mod tests {
             let claims = crate::api::auth_middleware::authenticate(&app_state, token).await.expect("claims");
             let session = PlayerSession {
                 username: "Alice".to_string(),
-                claims: Arc::new(claims),
+                admin: None,
+                claims: Some(Arc::new(claims)),
                 target_id: 1,
                 title: PlayerTitle::Playlist(PlayerItem {
                     virtual_id: 1,
@@ -485,7 +486,8 @@ mod tests {
         let app = web_player_access_api_register(&app_state).layer(peer).with_state(Arc::clone(&app_state));
         for (method, body) in [("GET", ""), ("POST", r#"{"username":"Alice"}"#)] {
             let status = call(app.clone(), method, "/web-player/users", &token, body).await.0;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} of a deleted administrator");
+            // A deleted administrator is refused by the authentication itself, before the admin check of the route.
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} of a deleted administrator");
         }
     }
 }

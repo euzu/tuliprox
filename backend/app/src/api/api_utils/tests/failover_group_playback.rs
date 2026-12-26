@@ -693,6 +693,7 @@ async fn group_member_bind_rejects_stale_binding_generation_and_releases_member_
                 group: group_record,
                 mode: tuliprox_session::failover_group::SelectionMode::Live,
                 prefer: None,
+                member_requested: false,
             },
             None,
             &HeaderMap::new(),

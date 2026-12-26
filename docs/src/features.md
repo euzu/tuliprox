@@ -86,6 +86,9 @@ Tuliprox supports role-based access control (RBAC) for the Web UI:
 - compact bitmask encoding in JWT claims for low-overhead permission checks
 - backward-compatible user file format
 - Web UI admin panel for user and group management
+- deleting a Web UI user refuses its tokens from that moment on, not only after they expire. Open `/ws` and `/ws/logs`
+  sockets recheck their sign-in every five seconds and before an action; a revoked, deleted or password-changed sign-in
+  closes them with a policy close
 
 ## Personal table layouts
 

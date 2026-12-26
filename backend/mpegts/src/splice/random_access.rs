@@ -57,6 +57,10 @@ impl TsRandomAccessScanner {
         newest_rap
     }
 
+    /// Whether the program has pictures, so that its random access points are keyframes.
+    #[must_use]
+    pub(crate) fn has_video(&self) -> bool { self.detector.has_video() }
+
     fn observe_synced(
         &mut self,
         chunk: &[u8],

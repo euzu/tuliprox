@@ -5,10 +5,9 @@ use crate::{
         WriteFailure,
     },
 };
+use serde::Serialize;
 use shared::{
-    model::{
-        TokenResponse, WebPlayerErrorDto, WebPlayerOpenDto, WebPlayerSessionDto, WebPlayerStartDto, WebPlayerUserDto,
-    },
+    model::{TokenResponse, WebPlayerErrorDto, WebPlayerOpenDto, WebPlayerSessionDto, WebPlayerUserDto},
     utils::concat_path_leading_slash,
 };
 
@@ -28,6 +27,15 @@ impl Default for WebPlayerService {
 impl WebPlayerService {
     pub fn new() -> Self { Self::with_base(&get_base_href()) }
 
+    /// For an administrator who plays an entry of a target. `start` takes the DTO with the target then.
+    pub fn for_playlist() -> Self {
+        let base_href = get_base_href();
+        Self {
+            sessions_path: concat_path_leading_slash(&base_href, "api/v1/playlist/player/sessions"),
+            ..Self::with_base(&base_href)
+        }
+    }
+
     fn with_base(base_href: &str) -> Self {
         Self {
             sessions_path: concat_path_leading_slash(base_href, "api/v1/me/player/sessions"),
@@ -43,16 +51,16 @@ impl WebPlayerService {
 
     fn heartbeat_path(&self, session_id: &str) -> String { format!("{}/heartbeat", self.session_path(session_id)) }
 
-    pub async fn start(
+    pub async fn start<T: Serialize + std::fmt::Debug>(
         &self,
-        start: &WebPlayerStartDto,
+        start: &T,
     ) -> Result<Option<WebPlayerSessionDto>, WriteFailure<WebPlayerErrorDto>> {
         request_post_with_error_body(&self.sessions_path, start).await
     }
 
-    /// `false` when the server no longer knows the session.
+    /// `false` when the server no longer knows the session, no longer allows it or refuses the sign-in.
     pub async fn heartbeat(&self, session_id: &str) -> Result<bool, Error> {
-        request_post_raw(&self.heartbeat_path(session_id), ()).await.map(|response| response.status != 404)
+        still_plays(request_post_raw(&self.heartbeat_path(session_id), ()).await.map(|response| response.status))
     }
 
     /// The users an administrator can open the player as.
@@ -69,6 +77,15 @@ impl WebPlayerService {
     }
 }
 
+/// A request that failed on its way says nothing about the session, a refused sign-in ends it.
+fn still_plays(answer: Result<u16, Error>) -> Result<bool, Error> {
+    match answer {
+        Ok(status) => Ok(!matches!(status, 403 | 404)),
+        Err(Error::Unauthorized) => Ok(false),
+        Err(failure) => Err(failure),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +97,15 @@ mod tests {
         assert_eq!(service.heartbeat_path("a1"), "/tp/api/v1/me/player/sessions/a1/heartbeat");
         assert_eq!(service.library_path(), "/tp/assets/vendor/hls.min.js");
         assert_eq!(WebPlayerService::with_base("").session_path("a1"), "/api/v1/me/player/sessions/a1");
+    }
+
+    #[test]
+    fn a_refused_sign_in_ends_the_picture_like_a_lost_session() {
+        assert_eq!(still_plays(Ok(204)), Ok(true));
+        assert_eq!(still_plays(Ok(404)), Ok(false));
+        assert_eq!(still_plays(Ok(403)), Ok(false));
+        assert_eq!(still_plays(Ok(500)), Ok(true));
+        assert_eq!(still_plays(Err(Error::Unauthorized)), Ok(false));
+        assert!(still_plays(Err(Error::RequestError)).is_err(), "tried again with the next beat");
     }
 }

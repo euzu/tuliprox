@@ -12,7 +12,9 @@ use self::{
 };
 use crate::{
     app::{
-        components::{menu_item::MenuItem, popup_menu::PopupMenu, NoContent},
+        components::{
+            menu_item::MenuItem, popup_menu::PopupMenu, NoContent, PlayPreviewDialog, PlayTarget, PLAY_PERMISSION,
+        },
         ConfigContext,
     },
     hooks::{use_clipboard_copy, use_service_context},
@@ -146,6 +148,15 @@ pub(crate) fn failover_members_effect_deps(
     (selected_dto.map(|d| d.uid), popup_is_open)
 }
 
+/// The entry of a stream card to preview, when the account may ask for its
+/// address and the entry can be played. A recording or background transfer
+/// is not a playlist entry to open.
+pub(crate) fn stream_play_target(stream: &StreamInfo, has_permission: bool) -> Option<PlayTarget> {
+    (has_permission && !is_recording_stream(stream) && !is_background_transfer_stream(stream))
+        .then(|| PlayTarget::for_stream(stream))
+        .flatten()
+}
+
 pub fn is_eligible_for_failover_switch(stream: &StreamInfo) -> bool {
     stream.channel.item_type == PlaylistItemType::Live
         && !is_background_transfer_stream(stream)
@@ -158,6 +169,7 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
     let translate = use_translation();
     let service_ctx = use_service_context();
     let can_switch = service_ctx.auth.has_permission(Permission::SystemWrite);
+    let can_play = service_ctx.auth.has_permission(PLAY_PERMISSION);
     let copy_to_clipboard = use_clipboard_copy();
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
@@ -165,6 +177,7 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
     let switch_anchor_ref = use_state(|| None::<web_sys::Element>);
     let switch_popup_is_open = use_state(|| false);
     let selected_dto = use_state(|| None::<Rc<StreamInfo>>);
+    let play_target = use_state(|| None::<PlayTarget>);
     let failover_members = use_state(|| None::<shared::model::StreamFailoverMembersDto>);
     let failover_members_loaded = use_state(|| false);
     let adaptive_last_seen = use_state(HashMap::<u32, u64>::new);
@@ -312,6 +325,20 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
             },
         );
     }
+
+    let handle_play_click = {
+        let play_target = play_target.clone();
+        Callback::from(move |dto: Rc<StreamInfo>| {
+            if let Some(target) = stream_play_target(&dto, can_play) {
+                play_target.set(Some(target));
+            }
+        })
+    };
+
+    let handle_play_close = {
+        let play_target = play_target.clone();
+        Callback::from(move |()| play_target.set(None))
+    };
 
     let handle_popup_close = {
         let set_is_open = popup_is_open.clone();
@@ -517,6 +544,7 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                             .collect();
                                         let show_switch_source =
                                             can_switch && is_eligible_for_failover_switch(&stream);
+                                        let show_play = stream_play_target(&stream, can_play).is_some();
                                         Some(html! {
                                             <StreamDisplayItem
                                                 key={key}
@@ -527,6 +555,8 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                                 viewers={viewers}
                                                 show_switch_source={show_switch_source}
                                                 on_switch_click={handle_switch_click.clone()}
+                                                show_play={show_play}
+                                                on_play_click={handle_play_click.clone()}
                                             />
                                         })
                                     })}
@@ -572,6 +602,13 @@ pub fn StreamDisplay(props: &StreamDisplayProps) -> Html {
                                         }
                                     }
                                 </PopupMenu>
+                                {
+                                    if let Some(target) = (*play_target).as_ref() {
+                                        html! { <PlayPreviewDialog target={target.clone()} on_close={handle_play_close.clone()} /> }
+                                    } else {
+                                        Html::default()
+                                    }
+                                }
                             </>
                         }
                     }
@@ -677,6 +714,28 @@ mod tests {
         let second = test_stream(2, None, PlaylistItemType::Catchup);
 
         assert_ne!(stream_display_key(&first), stream_display_key(&second));
+    }
+
+    #[test]
+    fn play_target_only_for_playable_entries_with_the_permission() {
+        let live = test_stream(1, None, PlaylistItemType::Live);
+        assert!(super::stream_play_target(&live, true).is_some());
+        assert!(super::stream_play_target(&live, false).is_none(), "the routes need the playlist read permission");
+
+        let dash = test_stream(2, None, PlaylistItemType::LiveDash);
+        assert!(super::stream_play_target(&dash, true).is_none());
+
+        let catchup = test_stream(3, None, PlaylistItemType::Catchup);
+        assert!(super::stream_play_target(&catchup, true).is_none());
+
+        let mut recording = test_stream(4, None, PlaylistItemType::Live);
+        recording.user_agent = shared::model::RECORDING_STREAM_USER_AGENT.to_string();
+        assert!(super::stream_play_target(&recording, true).is_none());
+
+        let mut transfer = test_stream(5, None, PlaylistItemType::Live);
+        transfer.client_ip = crate::model::BACKGROUND_TRANSFER_CLIENT_IP.to_string();
+        transfer.provider = crate::model::BACKGROUND_TRANSFER_PROVIDER.intern();
+        assert!(super::stream_play_target(&transfer, true).is_none());
     }
 
     #[test]

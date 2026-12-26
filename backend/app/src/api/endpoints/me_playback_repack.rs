@@ -113,7 +113,7 @@ async fn film(State(source): State<Arc<FilmSource>>, request: HeaderMap) -> Resp
     // ffmpeg takes a stream that was ended for a broken connection and asks again.
     if ended.is_cancelled() {
         // Without its session the page shows that the film stopped, instead of asking for the rest of it.
-        player_sessions.stop(&source.session_id, &session.username);
+        player_sessions.stop(&source.session_id, &session.username, session.admin.as_deref());
         return StatusCode::GONE.into_response();
     }
     OwnConnection::wait_until_closed(player_sessions, &source.session_id).await;
@@ -151,8 +151,8 @@ fn repack_args(url: &str, offset_secs: u32, copies_sound: bool) -> Vec<String> {
     args.extend(["-reconnect", "1", "-reconnect_delay_max", "5"]);
     let offset = offset_secs.to_string();
     if offset_secs > 0 {
-        // The picture begins with the keyframe before, the sound shall do so too.
-        args.extend(["-noaccurate_seek", "-ss", &offset]);
+        // The picture begins with the keyframe before, the sound shall do so too. The clock of the film tells where.
+        args.extend(["-noaccurate_seek", "-ss", &offset, "-copyts", "-start_at_zero"]);
     }
     args.extend(["-i", url, "-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-map_metadata", "-1", "-c:v", "copy"]);
     args.extend(if copies_sound {
@@ -279,7 +279,7 @@ mod tests {
         assert!(!args.contains("-ss"), "{args}");
         assert!(args.contains("-c:v copy -c:a copy"), "{args}");
         let args = repack_args("http://127.0.0.1:1/x", 90, false).join(" ");
-        assert!(args.contains("-noaccurate_seek -ss 90 -i http://127.0.0.1:1/x"), "{args}");
+        assert!(args.contains("-noaccurate_seek -ss 90 -copyts -start_at_zero -i http://127.0.0.1:1/x"), "{args}");
         assert!(args.contains("-c:v copy -c:a aac"), "{args}");
     }
 
@@ -318,7 +318,8 @@ mod tests {
         let title = PlayerTitle::Playlist(item.clone());
         let claims =
             Arc::new(tuliprox_core::model::api_user_claims(&tuliprox_core::model::ProxyUserCredentials::default()));
-        let session = PlayerSession { username: "ann".to_string(), claims, target_id: 1, title };
+        let session =
+            PlayerSession { username: "ann".to_string(), admin: None, claims: Some(claims), target_id: 1, title };
         let session_id = app_state.player_sessions.start(session, None, 1).expect("a free place");
         let source = Arc::new(FilmSource {
             app_state,

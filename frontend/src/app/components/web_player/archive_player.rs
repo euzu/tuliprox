@@ -1,14 +1,21 @@
 use super::{
     channels::ChannelStep,
+    guide_panel::{osd_enabled, osd_line, panel_window, store_osd_enabled, ProgrammePanel},
+    home::running_programme,
     position_bar::PositionBar,
     progress::PlaybackSample,
     stage::{PlaybackReport, WebPlayerStage},
     PastProgramme,
 };
-use crate::{app::components::TextButton, i18n::use_translation};
-use shared::model::{WebPlayerArchiveDto, WebPlayerTitleDto};
-use std::rc::Rc;
-use yew::prelude::*;
+use crate::{
+    app::components::TextButton,
+    i18n::{use_active_locale, use_translation},
+    services::WebLiveService,
+};
+use gloo_timers::callback::Interval;
+use shared::model::{UserLiveGuideChannelDto, UserLiveGuideProgrammeDto, WebPlayerArchiveDto, WebPlayerTitleDto};
+use std::{cell::RefCell, rc::Rc};
+use yew::{platform::spawn_local, prelude::*};
 
 /// A source that ends this close to the end of the programme is done.
 const END_TOLERANCE_SECS: u32 = 60;
@@ -129,6 +136,86 @@ impl Reducible for ArchivePlace {
     }
 }
 
+/// Wait before an empty or failed guide is asked for again.
+const GUIDE_RETRY_SECS: i64 = 300;
+
+/// The moment the panel data goes stale: the end of the running programme, or the start of the next one.
+fn refresh_moment(programmes: &[UserLiveGuideProgrammeDto], now: i64) -> Option<i64> {
+    running_programme(programmes, now).map_or_else(
+        || programmes.iter().filter(|programme| programme.stop_ts > now).map(|programme| programme.start_ts).min(),
+        |programme| Some(programme.stop_ts),
+    )
+}
+
+fn fetch_live_guide(
+    service: &Rc<WebLiveService>,
+    virtual_id: u32,
+    mine: u32,
+    serial: &Rc<RefCell<u32>>,
+    refresh_at: &Rc<RefCell<Option<i64>>>,
+    guide: &UseStateHandle<Option<Rc<UserLiveGuideChannelDto>>>,
+) {
+    let (service, serial, refresh_at, guide) =
+        (Rc::clone(service), Rc::clone(serial), Rc::clone(refresh_at), guide.clone());
+    spawn_local(async move {
+        let window = panel_window(chrono::Utc::now().timestamp());
+        let loaded = service.guide(None, None, Some(virtual_id), 0, window).await.ok().flatten();
+        if *serial.borrow() != mine {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let channel = loaded.and_then(|page| page.items.into_iter().next());
+        // Without a programme to wait for, or after a failed request, it asks again a little later.
+        let moment = channel.as_ref().and_then(|channel| refresh_moment(&channel.programmes, now));
+        *refresh_at.borrow_mut() = Some(moment.unwrap_or(now + GUIDE_RETRY_SECS));
+        guide.set(channel.map(Rc::new));
+    });
+}
+
+/// Makes every answer that is still under way a late one.
+fn next_serial(serial: &RefCell<u32>) -> u32 {
+    let mut serial = serial.borrow_mut();
+    *serial = serial.wrapping_add(1);
+    *serial
+}
+
+/// The guide of one live channel over about a day, refreshed when the running programme ends.
+/// A late answer of an earlier channel is dropped by the serial.
+#[hook]
+fn use_live_guide(virtual_id: Option<u32>) -> UseStateHandle<Option<Rc<UserLiveGuideChannelDto>>> {
+    let guide = use_state(|| None::<Rc<UserLiveGuideChannelDto>>);
+    let serial = use_mut_ref(|| 0_u32);
+    let refresh_at = use_mut_ref(|| None::<i64>);
+    let service = use_memo((), |()| Rc::new(WebLiveService::new()));
+    {
+        let (guide, serial, refresh_at, service) =
+            (guide.clone(), serial.clone(), refresh_at.clone(), Rc::clone(&service));
+        use_effect_with(virtual_id, move |virtual_id| {
+            let mine = next_serial(&serial);
+            guide.set(None);
+            *refresh_at.borrow_mut() = None;
+            if let Some(id) = *virtual_id {
+                fetch_live_guide(&service, id, mine, &serial, &refresh_at, &guide);
+            }
+            let interval = virtual_id.map(|id| {
+                let (serial, refresh_at, guide, service) =
+                    (serial.clone(), refresh_at.clone(), guide.clone(), service.clone());
+                Interval::new(1000, move || {
+                    if refresh_at.borrow().is_some_and(|at| chrono::Utc::now().timestamp() >= at) {
+                        *refresh_at.borrow_mut() = None;
+                        fetch_live_guide(&service, id, mine, &serial, &refresh_at, &guide);
+                    }
+                })
+            });
+            move || {
+                drop(interval);
+                next_serial(&serial);
+            }
+        });
+    }
+    guide
+}
+
 #[derive(Properties, Clone, PartialEq)]
 pub struct ChannelPlayerProps {
     pub virtual_id: u32,
@@ -144,6 +231,15 @@ pub struct ChannelPlayerProps {
     /// Steps to the previous or next channel in full screen.
     #[prop_or_default]
     pub on_channel_step: Option<Callback<ChannelStep>>,
+    /// Name of the live channel, for the heading of its programme panel while the guide loads.
+    #[prop_or_default]
+    pub channel_name: String,
+    /// Called when the stop button of the stage ends the playback here.
+    #[prop_or_default]
+    pub on_stopped: Callback<()>,
+    /// Hears the guide of the live channel, for the line below the picture.
+    #[prop_or_default]
+    pub on_programmes: Callback<Option<Rc<UserLiveGuideChannelDto>>>,
 }
 
 /// Plays a channel live or one of its past programmes. Both use the same stage, so a change hands over the place on
@@ -151,6 +247,7 @@ pub struct ChannelPlayerProps {
 #[component]
 pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
     let translate = use_translation();
+    let locale = use_active_locale();
     let place = use_reducer_eq(ArchivePlace::default);
     let beginning =
         props.past.as_ref().map(|past| ArchivePlayback::new(past.channel.virtual_id, past.start_ts, past.stop_ts));
@@ -195,6 +292,36 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
         }
     });
     let item = playback.map_or(WebPlayerTitleDto::VirtualId(props.virtual_id), |playback| playback.title());
+    // Only the live picture carries a programme panel and line; an archive programme does not.
+    let live_guide = use_live_guide(playback.is_none().then_some(props.virtual_id));
+    let show_osd = use_state(osd_enabled);
+    let on_osd_change = {
+        let show_osd = show_osd.clone();
+        Callback::from(move |enabled: bool| {
+            store_osd_enabled(enabled);
+            show_osd.set(enabled);
+        })
+    };
+    {
+        let on_programmes = props.on_programmes.clone();
+        use_effect_with((*live_guide).clone(), move |guide| {
+            on_programmes.emit(guide.clone());
+            || ()
+        });
+    }
+    let now_ts = chrono::Utc::now().timestamp();
+    let live_osd = (*show_osd)
+        .then(|| live_guide.as_ref().and_then(|guide| osd_line(&guide.name, &guide.programmes, now_ts, &locale.code)))
+        .flatten();
+    let guide_panel = playback.is_none().then(|| {
+        let (channel_name, programmes) = match &*live_guide {
+            Some(guide) => (guide.name.clone(), Rc::new(guide.programmes.clone())),
+            None => (props.channel_name.clone(), Rc::new(Vec::new())),
+        };
+        html! {
+            <ProgrammePanel {channel_name} {programmes} osd_enabled={*show_osd} {on_osd_change} />
+        }
+    });
     html! {
         <WebPlayerStage
             {item}
@@ -204,6 +331,9 @@ pub fn ChannelPlayer(props: &ChannelPlayerProps) -> Html {
             {position}
             on_playback={playback.map(|_| on_playback)}
             on_seek_by={playback.filter(|playback| playback.from_secs > 0).map(|_| on_seek_by)}
+            {guide_panel}
+            {live_osd}
+            on_stopped={props.on_stopped.clone()}
         />
     }
 }
@@ -225,6 +355,12 @@ mod tests {
             WebPlayerTitleDto::Archive(part) => (part.start_ts - START, part.duration_secs),
             other => panic!("no archive: {other:?}"),
         }
+    }
+
+    #[test]
+    fn every_guide_request_gets_its_own_number() {
+        let serial = RefCell::new(u32::MAX);
+        assert_eq!((next_serial(&serial), next_serial(&serial)), (0, 1));
     }
 
     #[test]
@@ -308,6 +444,24 @@ mod tests {
         let back = change(&jumped, first, ArchiveChange::SeekBy(-10)).of(first);
         assert_eq!((back.position_secs, part(&back).0), (1790, 1790));
         assert_eq!(change(&Rc::default(), first, ArchiveChange::SeekBy(-10)).of(first).position_secs, 0);
+    }
+
+    #[test]
+    fn the_refresh_moment_is_the_end_of_the_running_or_the_start_of_the_next_programme() {
+        let programme = |start_ts, stop_ts| UserLiveGuideProgrammeDto {
+            start: String::new(),
+            start_ts,
+            stop: String::new(),
+            stop_ts,
+            title: "P".to_string(),
+            description: String::new(),
+        };
+        let programmes = vec![programme(100, 200), programme(200, 300)];
+        assert_eq!(refresh_moment(&programmes, 150), Some(200));
+        assert_eq!(refresh_moment(&programmes, 200), Some(300));
+        assert_eq!(refresh_moment(&programmes, 50), Some(100));
+        assert_eq!(refresh_moment(&programmes, 300), None);
+        assert_eq!(refresh_moment(&[], 150), None);
     }
 
     #[test]

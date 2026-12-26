@@ -1231,11 +1231,13 @@ fn live_group_playback_source(resolved_target: &ResolvedStreamTarget) -> Option<
             group: Arc::clone(group),
             mode: tuliprox_session::failover_group::SelectionMode::Live,
             prefer: None,
+            member_requested: false,
         }),
         ResolvedStreamTarget::Member { group, index } => Some(PlaybackSource::Group {
             group: Arc::clone(group),
             mode: tuliprox_session::failover_group::SelectionMode::Live,
             prefer: Some(*index),
+            member_requested: true,
         }),
         ResolvedStreamTarget::Item => None,
     }

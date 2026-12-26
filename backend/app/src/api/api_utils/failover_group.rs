@@ -3,7 +3,7 @@ use super::{
     should_refresh_stalker_playback, stalker_stream_kind,
 };
 use crate::{
-    api::model::{AppState, BoxedProviderStream, ProviderStreamCustomReason, StreamDetails, StreamError},
+    api::model::{AppState, BoxedProviderStream, PlayerTitle, ProviderStreamCustomReason, StreamDetails, StreamError},
     auth::Fingerprint,
     model::{ConfigInput, ConfigTarget, ProxyUserCredentials},
     repository::{m3u_get_item_for_stream_id, xtream_get_item_for_stream_id},
@@ -12,9 +12,9 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures::StreamExt;
 use shared::model::{
-    FailoverGroupOrigin, FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig, M3uPlaylistItem,
-    MemberSelectorDto, PlaylistItemType, StreamChannel, UserConnectionPermission, VirtualId, XtreamCluster,
-    XtreamPlaylistItem,
+    DisconnectReason, FailoverGroupOrigin, FailoverGroupPlayback, FailoverGroupPolicy, FailoverGroupStartConfig,
+    M3uPlaylistItem, MemberSelectorDto, PlaylistItemType, StreamChannel, UserConnectionPermission, VirtualId,
+    XtreamCluster, XtreamPlaylistItem,
 };
 use std::{borrow::Cow, collections::VecDeque, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Notify;
@@ -35,8 +35,17 @@ use tuliprox_session::{
 
 #[derive(Clone)]
 pub(crate) enum PlaybackSource<'a> {
-    Single { input: &'a Arc<ConfigInput>, stream_url: &'a str },
-    Group { group: Arc<FailoverGroupRecord>, mode: SelectionMode, prefer: Option<usize> },
+    Single {
+        input: &'a Arc<ConfigInput>,
+        stream_url: &'a str,
+    },
+    Group {
+        group: Arc<FailoverGroupRecord>,
+        mode: SelectionMode,
+        prefer: Option<usize>,
+        /// The client asked for the preferred member itself, not for the group.
+        member_requested: bool,
+    },
 }
 
 pub(crate) fn resolve_playback_source<'a>(
@@ -50,12 +59,18 @@ pub(crate) fn resolve_playback_source<'a>(
         return PlaybackSource::Single { input, stream_url };
     }
     match resolved_target {
-        ResolvedStreamTarget::Group(group) => {
-            PlaybackSource::Group { group: Arc::clone(group), mode: SelectionMode::Live, prefer: bound_prefer }
-        }
-        ResolvedStreamTarget::Member { group, index } => {
-            PlaybackSource::Group { group: Arc::clone(group), mode: SelectionMode::Live, prefer: Some(*index) }
-        }
+        ResolvedStreamTarget::Group(group) => PlaybackSource::Group {
+            group: Arc::clone(group),
+            mode: SelectionMode::Live,
+            prefer: bound_prefer,
+            member_requested: false,
+        },
+        ResolvedStreamTarget::Member { group, index } => PlaybackSource::Group {
+            group: Arc::clone(group),
+            mode: SelectionMode::Live,
+            prefer: Some(*index),
+            member_requested: true,
+        },
         ResolvedStreamTarget::Item => PlaybackSource::Single { input, stream_url },
     }
 }
@@ -87,7 +102,111 @@ pub(crate) struct ResolvedGroupPlayback {
     pub stream_url: Arc<str>,
 }
 
+/// Whether the client asked for one member while the shared stream of the group plays another one.
+/// Such a request gets a connection of its own, otherwise it would show the member it did not ask for.
+pub(crate) async fn shared_group_plays_other_member(
+    app_state: &AppState,
+    target_id: u16,
+    source: &PlaybackSource<'_>,
+) -> bool {
+    let PlaybackSource::Group { group, prefer: Some(index), member_requested: true, .. } = source else {
+        return false;
+    };
+    let Some(wanted) = group.members.get(*index) else { return false };
+    let playing = running_group_member(app_state, target_id, group.group_vid.get()).await;
+    playing.is_some_and(|member_vid| member_vid != wanted.member_vid.get())
+}
+
+/// The member the shared stream of a group plays now, `None` without such a stream.
+pub(crate) async fn running_group_member(app_state: &AppState, target_id: u16, group_vid: u32) -> Option<u32> {
+    let key = group_shared_key(target_id, group_vid);
+    app_state.shared_stream_manager.get_shared_state(&key).await?;
+    app_state.active_users.shared_group_member(target_id, group_vid).await
+}
+
 pub(crate) fn group_shared_key(target_id: u16, group_vid: u32) -> String { format!("group:{target_id}:{group_vid}") }
+
+/// The member a web player session plays or nothing, when its title is a member of `group` without an archive.
+pub(crate) fn fixed_member_index(app_state: &AppState, group: &FailoverGroupRecord, session_id: &str) -> Option<usize> {
+    if group.members.len() < 2 {
+        return None;
+    }
+    let session = app_state.player_sessions.get(session_id)?;
+    let PlayerTitle::Playlist(item) = &session.title else { return None };
+    if item.archive.is_some() {
+        return None;
+    }
+    group.members.iter().position(|member| member.member_vid.get() == item.virtual_id)
+}
+
+/// The web player session id a session token carries as `tp:<id>`, at its start or after a `|`.
+pub(crate) fn tp_session_id_from_token(token: &str) -> Option<&str> {
+    token
+        .split('|')
+        .find_map(|part| part.strip_prefix("tp:"))
+        .map(|id| id.split('@').next().unwrap_or(id))
+        .filter(|id| !id.is_empty())
+}
+
+/// The fixed member from the session id in `fingerprint`, or from one in `token` for later requests.
+/// A lookup that finds no session means no fixed member, whatever sent the id.
+pub(crate) fn fixed_member_index_for(
+    app_state: &AppState,
+    group: &FailoverGroupRecord,
+    fingerprint: Option<&Fingerprint>,
+    token: Option<&str>,
+) -> Option<usize> {
+    fingerprint
+        .and_then(|fingerprint| fingerprint.tp_session_id.as_deref())
+        .and_then(|session_id| fixed_member_index(app_state, group, session_id))
+        .or_else(|| token.and_then(tp_session_id_from_token).and_then(|id| fixed_member_index(app_state, group, id)))
+}
+
+/// Whether the title of a web player session is one member of the group `group_vid` and not the group itself.
+pub(crate) fn plays_fixed_member(app_state: &AppState, group_vid: Option<u32>, fingerprint: &Fingerprint) -> bool {
+    let session = fingerprint.tp_session_id.as_deref().and_then(|id| app_state.player_sessions.get(id));
+    let Some((group_vid, session)) = group_vid.zip(session) else { return false };
+    matches!(&session.title, PlayerTitle::Playlist(item) if item.archive.is_none() && item.virtual_id != group_vid)
+}
+
+/// Whether a viewer reads the shared transport stream of the group. Its ids count within the target only.
+/// A cached HLS session counts as shared too, but it has a source of its own.
+pub(crate) fn reads_shared_group_stream(channel: &StreamChannel, target_id: u16, group_vid: u32) -> bool {
+    channel.shared
+        && channel.item_type == PlaylistItemType::Live
+        && channel.target_id == target_id
+        && channel.client_virtual_id() == group_vid
+}
+
+/// After a switch by hand the web player session plays the new member, so that one is fixed from now on.
+pub(crate) fn fix_switched_member(app_state: &AppState, group: &FailoverGroupRecord, token: &str, member_vid: u32) {
+    let Some(session_id) = tp_session_id_from_token(token) else { return };
+    if fixed_member_index(app_state, group, session_id).is_some() {
+        app_state.player_sessions.play_member(session_id, member_vid);
+    }
+}
+
+/// Ends the shared streams of web player sessions fixed to another member of `group` than the one that plays now.
+pub(crate) async fn end_fixed_member_streams(
+    app_state: &AppState,
+    target_id: u16,
+    group: &FailoverGroupRecord,
+    playing_vid: u32,
+) {
+    for stream in app_state.active_users.get_all_active_streams().await {
+        if !reads_shared_group_stream(&stream.channel, target_id, group.group_vid.get()) {
+            continue;
+        }
+        let Some(token) = stream.session_token.as_deref() else { continue };
+        let Some(index) = fixed_member_index_for(app_state, group, None, Some(token)) else { continue };
+        if group.members[index].member_vid.get() == playing_vid {
+            continue;
+        }
+        // Closing the connection ends only this viewer's stream. The shared stream and its
+        // provider slot stay for the other viewers.
+        app_state.connection_manager.close_connection_with_reason(&stream.addr, DisconnectReason::ClientKicked);
+    }
+}
 
 pub(crate) struct GroupSelectionRequest<'a> {
     pub target_name: &'a str,
@@ -104,6 +223,8 @@ pub(crate) struct GroupSelectionRequest<'a> {
     pub exclude: &'a [usize],
     pub demoted_inputs: &'a [Arc<str>],
     pub prefer: Option<usize>,
+    /// Only this member may be selected, a fixed web player member or nothing.
+    pub only: Option<usize>,
     /// HLS recordings play inputs in maintenance, as for single-source playback.
     pub bypass_maintenance: bool,
     /// Runtime switches must not evict other playbacks; only a start may preempt.
@@ -136,6 +257,7 @@ impl<'a> GroupSelectionRequest<'a> {
             exclude: &[],
             demoted_inputs: &[],
             prefer: None,
+            only: None,
             bypass_maintenance: false,
             allow_preempt: true,
         }
@@ -242,7 +364,9 @@ fn check_member_circuit(
     match admission {
         CircuitAdmission::Closed => (true, None),
         CircuitAdmission::HalfOpen(guard) => (true, Some(guard)),
-        CircuitAdmission::Open => (all_circuits_open && cand_idx == first_remaining_idx, None),
+        CircuitAdmission::Open => {
+            ((all_circuits_open && cand_idx == first_remaining_idx) || req.only == Some(cand_idx), None)
+        }
     }
 }
 
@@ -357,6 +481,9 @@ async fn select_member_loop<F: FnOnce(&Arc<AppState>)>(
     );
 
     ranked.retain(|c| !req.exclude.contains(&c.index));
+    if let Some(only) = req.only {
+        ranked.retain(|c| c.index == only);
+    }
     if ranked.is_empty() {
         return Err(GroupSelectionFailure::NoCandidate);
     }

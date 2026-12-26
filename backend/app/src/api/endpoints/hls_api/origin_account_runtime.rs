@@ -1461,6 +1461,9 @@ async fn execute_hls_group_member_handoff(
             HlsGroupHandoffChoice::Automatic(_) => None,
             HlsGroupHandoffChoice::Manual { target_index } => Some(target_index),
         },
+        // A cached group session is shared: it keeps its automatic failover for every viewer.
+        // Web player sessions fixed to another member get no further playlist after the switch.
+        only: None,
         lease: Some(PlaybackLeaseRef::new(&session_owner, playback_kind)),
         allow_provider_grace: playback.allow_provider_grace,
         bypass_maintenance: false,

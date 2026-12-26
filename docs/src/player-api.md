@@ -959,9 +959,10 @@ curl -s "$BASE_URL/api/v1/me/live/groups" \
 
 #### Web player live channels
 
-Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order.
-Logo URLs are rewritten to `{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without
-exposing upstream URLs. `next_offset` is `null` at the end of the group.
+Requires `player_features.web_player: true`. Returns paged visible live channels of `group` in playlist order,
+or of all groups in playlist order when `group` is missing. Logo URLs are rewritten to
+`{web_ui_path}/api/v1/playlist/resource/{sealed}` so playlist users can load them without exposing upstream URLs.
+`next_offset` is `null` at the end of the result.
 
 ```bash
 curl -s -G "$BASE_URL/api/v1/me/live/channels" \
@@ -993,15 +994,17 @@ curl -s -G "$BASE_URL/api/v1/me/live/channels" \
 
 | Parameter | Type    | Default | Notes                                       |
 |:----------|:--------|:--------|:--------------------------------------------|
-| `group`   | string  | none    | Required, non-blank exact group name        |
+| `group`   | string  | none    | Exact group name; missing lists all groups  |
+| `search`  | string  | none    | Case-insensitive text in the channel name   |
 | `offset`  | integer | `0`     | Zero-based item offset                      |
 | `limit`   | integer | `100`   | Positive integer, clamped to `1..500`       |
 
 #### Web player live guide
 
-Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order,
-each with programmes overlapping `[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a
-guide return an empty `programmes` list.
+Requires `player_features.web_player: true`. Returns the same visible channels of `group` in the same playlist order
+(or of all groups when `group` is missing, or of the one channel given by `channel`), each with programmes overlapping
+`[from, to)`. `start` and `stop` apply the user's `epg_timeshift`; channels without a guide return an empty
+`programmes` list. With `channel`, a programme also carries its `description` when the guide has one.
 
 ```bash
 curl -s -G "$BASE_URL/api/v1/me/live/guide" \
@@ -1031,7 +1034,8 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
           "start_ts": 1763679600,
           "stop": "2026-11-20T22:00:00+01:00",
           "stop_ts": 1763683200,
-          "title": "Morning Match"
+          "title": "Morning Match",
+          "description": "The match of the day."
         }
       ]
     }
@@ -1042,14 +1046,17 @@ curl -s -G "$BASE_URL/api/v1/me/live/guide" \
 
 | Parameter | Type    | Default      | Notes                                                   |
 |:----------|:--------|:-------------|:--------------------------------------------------------|
-| `group`   | string  | none         | Required, non-blank exact group name                    |
+| `group`   | string  | none         | Exact group name; missing lists all groups              |
+| `search`  | string  | none         | Case-insensitive text in the channel name               |
+| `channel` | integer | none         | Virtual id of one channel; combines with the above      |
 | `from`    | integer | `now - 2h`   | Window start in Unix timestamp seconds                  |
 | `to`      | integer | `from + 14h` | Window end in Unix seconds (`to > from`, max 48h span)  |
 | `offset`  | integer | `0`          | Zero-based item offset                                  |
 | `limit`   | integer | `50`         | Positive integer, clamped to `1..200`                   |
 
 Error responses on `/api/v1/me/live/*` return JSON `{"error":"<code>"}`: `403 feature_disabled`, `400 invalid_group`,
-`400 invalid_offset`, `400 invalid_limit`, `400 invalid_from`, `400 invalid_to`, `400 to_must_be_after_from`,
+`400 invalid_offset`, `400 invalid_limit`, `400 invalid_channel`, `400 invalid_from`, `400 invalid_to`,
+`400 to_must_be_after_from`,
 `400 window_exceeds_48_hours`, `500 failed_reading_channels`, `500 failed_reading_epg`. Hidden groups and missing live
 cluster access answer `200` with empty results so hidden items cannot be inferred.
 
@@ -1070,7 +1077,8 @@ and the session takes one of the places of `web_player.max_streams` until it end
     "video": ["h264", "hevc"],
     "audio": ["aac", "ac3"]
   },
-  "replaces": "id-of-the-session-before"
+  "replaces": "id-of-the-session-before",
+  "failed_sources": [2001]
 }
 ```
 
@@ -1083,7 +1091,22 @@ Instead of `virtual_id`, a request can name one of these:
 
 `client` says what the browser can play, codecs carry their ffprobe names. `start_secs` is optional and names the second
 a film or an episode shall begin with. It only counts when the answer has a `part`. `replaces` is optional: that session ends and
-the new one takes over its place. Send it when the user switches titles.
+the new one takes over its place. Send it when the user switches titles. `failed_sources` is optional and lists up to 64
+values of `source` from earlier answers that the browser could not play (more entries are rejected as an invalid request
+body).
+
+A live channel can be a failover group. While the browser can play every member of the group in the same way (`mode`,
+and whether the server cuts the stream), the group plays as such and keeps its shared stream and its order by quality.
+Otherwise the server picks the member that plays already, when the browser can play it, or else the first one it can
+play. When the picture fails although the server expected it to play, add the `source` of the answer to `failed_sources`
+and start again with `replaces`: the server then goes through the members in order and skips the ones in the list. If no
+member is left, the answer is the refusal of the first member that was checked, or `source_failed`. The `title` stays
+the name of the group.
+
+The id of a member can be played directly, for example after the user picked it from `sources`. It is only replaced by
+another member once it is in `failed_sources`. When the shared stream of the group plays a different member at that
+moment, the picked one opens a connection of its own. With the HLS cache on, `failover-switch`
+refuses to move such a session (`409`), start a new one instead.
 
 ```json
 {
@@ -1102,6 +1125,15 @@ second `offset_secs` of the film, which lasts `duration_secs`. That field is mis
 stream begins with the picture group around that second. It cannot be searched beyond what has been loaded: to jump,
 start a new session with another `start_secs` and `replaces`.
 
+`source` (integer, only for a failover group or one of its members) says what plays: the id of the group or of a member.
+`sources` (array, omitted when empty) lists the members of the group in the shape of `members` in
+`GET /api/v1/me/channels/{vid}/failover-members`. It needs the right `player_features.source_switch` and a group with more
+than one member. `current` marks the member that plays; no member is marked while the group has not picked one yet.
+`fixed_source` (boolean, omitted when false) is only there when the session plays one member of a group with more than
+one member, because the request asked for it or the server picked it. That member plays or nothing: when it cannot be
+opened or fails while running, add its `source` to `failed_sources` and start again, like for a format the browser
+cannot play. A session of the group itself keeps the server failover and does not try the members one by one.
+
 `mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
 token, because a video element cannot send one, so treat the session id like a password.
 
@@ -1115,7 +1147,7 @@ token, because a video element cannot send one, so treat the session id like a p
 
 A live channel whose source delivers a plain transport stream is cut into HLS segments on the server. The picture is
 never converted. Sound that the browser cannot play becomes AAC with ffmpeg, up to `web_player.max_conversions` streams
-at a time. For such a channel the first request of the playlist waits until a segment is there, up to 25 seconds. When the channel
+at a time. For such a channel the first request of the playlist waits until a segment is there, up to 45 seconds. When the channel
 cannot be played after all, the playlist request answers with the errors of this table.
 
 A film or an episode the browser cannot open, or whose sound it cannot play, goes through ffmpeg and counts as one of
@@ -1131,6 +1163,24 @@ the session has ended.
 ##### `DELETE /api/v1/me/player/sessions/{id}`
 
 Ends the session and its streams and gives the place back.
+
+#### Playing an entry as an administrator
+
+The streams view and the playlist explorer of the administrator Web UI offer a Play button on entries that can be
+played. It opens the entry in a dialog and asks for nothing from the provider before the button is pressed.
+
+The dialog uses the same sessions as the web player, under `/api/v1/playlist/player/sessions`. These routes take the
+sign-in token of the Web UI and demand the playlist read permission instead of a user of the target:
+
+| Request                                                | Purpose                                                           |
+|--------------------------------------------------------|-------------------------------------------------------------------|
+| `POST /api/v1/playlist/player/sessions`                | Starts, with the body described above and a `target_id` beside it |
+| `POST /api/v1/playlist/player/sessions/{id}/heartbeat` | Keeps the session, `404` when it is gone                          |
+| `DELETE /api/v1/playlist/player/sessions/{id}`         | Ends the session and its streams                                  |
+
+The title is a `virtual_id` or an `archive` of the target, a `recording_id` answers `404`. Filters and limits of users
+do not apply. The session counts towards `web_player.max_streams`. Series containers and DASH entries are not offered.
+Closing the dialog, leaving the page or picking another entry ends the playback at once.
 
 #### Web player shelf (favourites and continue watching)
 
@@ -1252,12 +1302,32 @@ omitted. The list routes accept these parameters:
 | Parameter | Type    | Default | Notes                                                              |
 |:----------|:--------|:--------|:-------------------------------------------------------------------|
 | `group`   | string  | none    | Exact group name; a blank value behaves like none                  |
-| `search`  | string  | none    | Case-insensitive match on name, title, or group                    |
+| `search`  | string  | none    | Text or number to compare with `field`; case does not matter       |
+| `field`   | string  | `any`   | What `search` is compared with, see below                          |
+| `regex`   | boolean | `false` | `search` is a regular expression; ignored for rating and year      |
+| `sort`    | string  | none    | `title`, `rating`, `year` or `added`; without it playlist order    |
+| `order`   | string  | `asc`   | `asc` or `desc`; ignored without `sort`                            |
 | `offset`  | integer | `0`     | Number of matching titles to skip                                  |
 | `limit`   | integer | `60`    | Page size, clamped to `1..200`                                     |
 
+`field` accepts these values:
+
+| Value                                  | A title matches when                                               |
+|:---------------------------------------|:-------------------------------------------------------------------|
+| `any`                                  | its name, title or group contains the text                         |
+| `title`                                | its name or title contains the text                                |
+| `rating_gt`, `rating_eq`, `rating_lt`  | its rating is above, equal to or below the number                  |
+| `year_gt`, `year_eq`, `year_lt`        | its year is after, equal to or before the number                   |
+
+Ratings are compared with one digit after the point. A whole number with `rating_eq` stands for the whole step: `7`
+matches 7.0 to 7.9, `7.3` only 7.3. Titles without a rating or year never match such a search. When the
+stored details name no year, search and order use a year in brackets in the title, for example `Orbit Nine (2005)`; the
+`year` of the answer stays empty then. A sorted list puts
+titles without the value last in both directions, and titles with the same value stay in playlist order. A number that
+cannot be read or a wrong regular expression answers `400` with `invalid_search`.
+
 `search` works with or without `group`; both filters combine. A list answer carries the matching
-titles in playlist order as `items` and the `offset` of the next page as `next_offset`, which is `null`
+titles in playlist order, or in the order of `sort`, as `items` and the `offset` of the next page as `next_offset`, which is `null`
 when the page reaches the end. `rating` is the stored rating on a ten-point scale and
 `added` is the stored value as published by the Xtream listing, for a series the time of its last change; fields
 without a stored value are omitted.
@@ -1316,7 +1386,8 @@ provider is asked; a hidden title answers `404` as usual and no provider request
 |:-------|:-----------------------------|:-------------------------------------------------------------|
 | `200`  | groups, page, or details     | Visible catalog data                                         |
 | `400`  | `invalid_virtual_id`         | The detail id is `0`                                         |
-| `400`  | framework rejection          | A parameter is not a number (`limit`, `offset`, or the id)   |
+| `400`  | `invalid_search`             | The number or regular expression in `search` cannot be read  |
+| `400`  | framework rejection          | A parameter has a wrong type or an unknown value             |
 | `403`  | `{"error":"forbidden"}`      | The `web_player` right is missing                            |
 | `404`  | `{"error":"not_found"}`      | The title is absent, filtered, or its cluster is not allowed |
 | `500`  | `failed_reading_catalog`     | The stored target playlist could not be read                 |

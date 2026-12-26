@@ -1,14 +1,27 @@
 use crate::{
     error::Error,
-    services::{get_base_href, request_get, request_put_raw},
+    services::{get_base_href, request_get, request_raw},
 };
+use gloo_net::http::Request;
 use shared::{
     model::{WatchProgressDto, WatchProgressKind, WatchProgressUpdateDto},
     utils::concat_path_leading_slash,
 };
 use std::fmt::Write;
+use web_sys::AbortController;
 
 const PROGRESS_BASE: &str = "api/v1/me/progress";
+
+/// Takes a request back when nobody waits for its answer any more.
+struct AbortOnDrop(Option<AbortController>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.0 {
+            controller.abort();
+        }
+    }
+}
 
 /// Result of saving playback progress to `/api/v1/me/progress/{kind}/{item_id}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,14 +87,20 @@ impl WebProgressService {
         request_get::<Vec<WatchProgressDto>>(&url, None, None).await.map(Option::unwrap_or_default)
     }
 
+    /// Dropping the future takes the request back.
     pub async fn save(
         &self,
         kind: WatchProgressKind,
         item_id: u32,
         update: &WatchProgressUpdateDto,
     ) -> SaveProgressOutcome {
-        let url = self.item_path(kind, item_id);
-        match request_put_raw(&url, update).await {
+        let Ok(body) = serde_json::to_string(update) else {
+            return SaveProgressOutcome::Failed;
+        };
+        let request = AbortOnDrop(AbortController::new().ok());
+        let signal = request.0.as_ref().map(AbortController::signal);
+        let put = Request::put(&self.item_path(kind, item_id)).abort_signal(signal.as_ref());
+        match request_raw(put, Some(body)).await {
             Ok(resp) if (200..300).contains(&resp.status) => SaveProgressOutcome::Saved,
             Ok(resp) if resp.status == 403 => SaveProgressOutcome::Forbidden,
             Ok(_) | Err(_) => SaveProgressOutcome::Failed,

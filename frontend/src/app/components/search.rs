@@ -32,6 +32,9 @@ pub struct SearchProps {
     pub class: String,
     #[prop_or_default]
     pub options: Option<Rc<Vec<DropDownOption>>>,
+    /// Whether several fields can be searched at once. A single one is named in front of the text.
+    #[prop_or(true)]
+    pub multi_fields: bool,
     pub onsearch: Option<Callback<SearchRequest>>,
     /// Called, besides `onsearch`, with the request of an explicit submit (Enter) of a valid, non-empty search.
     #[prop_or_default]
@@ -43,7 +46,10 @@ pub struct SearchProps {
     /// Offers the regular expression mode; off where the server only matches plain text.
     #[prop_or(true)]
     pub regex: bool,
-    /// Text put into the field, with the regular expression mode off, whenever this prop changes (for
+    /// Regular expression mode of `value`.
+    #[prop_or_default]
+    pub value_is_regex: bool,
+    /// Text put into the field, with the mode `value_is_regex`, whenever this prop changes (for
     /// example by a deep link). Typing is not affected by it.
     #[prop_or_default]
     pub value: Option<String>,
@@ -84,10 +90,11 @@ pub fn Search(props: &SearchProps) -> Html {
     {
         let input = input_ref.clone();
         let regex_active = regex_active.clone();
+        let value_is_regex = props.value_is_regex;
         use_effect_with(props.value.clone(), move |value| {
             if let (Some(value), Some(input)) = (value, input.cast::<HtmlInputElement>()) {
                 input.set_value(value);
-                regex_active.set(RegexState::Inactive);
+                regex_active.set(if value_is_regex { RegexState::Active } else { RegexState::Inactive });
             }
             || ()
         });
@@ -157,6 +164,7 @@ pub fn Search(props: &SearchProps) -> Html {
     let handle_key_down = {
         let emit_search = emit_search.clone();
         let search_fields = search_fields.clone();
+        let debounce_timeout = debounce_timeout.clone();
         Callback::from(move |e: KeyboardEvent| {
             if let Some(timeout) = debounce_timeout.borrow_mut().take() {
                 timeout.cancel();
@@ -179,6 +187,10 @@ pub fn Search(props: &SearchProps) -> Html {
         let emit_search = emit_search.clone();
         let on_fields_change = props.on_fields_change.clone();
         Callback::from(move |(_name, selections)| {
+            // The waiting search still knows the fields before this choice.
+            if let Some(timeout) = debounce_timeout.borrow_mut().take() {
+                timeout.cancel();
+            }
             let selected = match selections {
                 DropDownSelection::Empty => None,
                 DropDownSelection::Multi(options) => Some(Rc::new(options)),
@@ -192,6 +204,13 @@ pub fn Search(props: &SearchProps) -> Html {
         })
     };
 
+    let single_field = (!props.multi_fields)
+        .then(|| {
+            let id = search_fields.as_ref()?.first()?;
+            props.options.as_ref()?.iter().find(|option| option.id == *id).map(|option| option.label.clone())
+        })
+        .flatten();
+
     // The menu attaches to the bordered field, not to the button inside it, like `Select`.
     let field_ref = use_node_ref();
 
@@ -199,6 +218,7 @@ pub fn Search(props: &SearchProps) -> Html {
         <div class={classes!("tp__search", if *invalid_search { "invalid" } else { "" })}>
             <div class="tp__search-wrapper" ref={field_ref.clone()}>
                <AppIcon name="Search" />
+               { single_field.map_or_else(Html::default, |label| html! { <span class="tp__search-field">{ label }</span> }) }
                 <input ref={input_ref.clone()} type="text"
                     name="search"
                     autocomplete={"on"}
@@ -221,7 +241,7 @@ pub fn Search(props: &SearchProps) -> Html {
                   html_if!(
                     props.options.is_some(),
                      {
-                      <DropDownIconButton multi_select={true}
+                      <DropDownIconButton multi_select={props.multi_fields}
                         class={if search_fields.as_ref().is_some_and(|fields| !fields.is_empty()) { "option-active" } else { "" }}
                         aria_label={translate.t("LABEL.SEARCH_FIELDS")}
                         close_on_resize=true

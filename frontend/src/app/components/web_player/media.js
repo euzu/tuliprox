@@ -44,31 +44,53 @@ export function capabilities() {
   });
 }
 
-// The first playlist of a channel can take as long as the server waits for the source.
-const MANIFEST_WAIT = 30000;
+// The first playlist of a channel can take as long as the server waits for the source, which is 45 seconds.
+const MANIFEST_WAIT = 50000;
+
+// How long the picture may stand still until the wanted place of a film is loaded.
+const BEGIN_WAIT = 5000;
+
+const UNDECODABLE = 'undecodable';
 
 // Every title gets a new video element, which would start at full volume.
 let sound;
 
-// onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one.
-export function attach(video, url, isHls, librarySrc, onFailure) {
+// onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one,
+// or with UNDECODABLE when the browser cannot show the picture or play the sound.
+// A film that is cut by the server starts at the keyframe before the wanted place, which is `beginAt` seconds further.
+// A channel has no end (`isLive`), so its source broke off when the browser reports one.
+export function attach(video, url, isHls, librarySrc, beginAt, isLive, onFailure) {
+  let waiting = beginAt > 0;
   let hls;
   let closed = false;
   let recoveries = [];
   const fail = answer => { if (!closed) { detach(); onFailure(answer); } };
   const play = () => { video.play().catch(() => {}); };
-  const native = () => { video.src = url; play(); };
+  const native = () => {
+    if (waiting) video.addEventListener('loadedmetadata', () => { video.currentTime = beginAt; }, { once: true });
+    video.src = url;
+    play();
+  };
+  // Plays once the wanted place is loaded, or from the keyframe on when that takes too long.
+  let patience;
+  const begin = () => {
+    if (!waiting) return;
+    waiting = false;
+    clearTimeout(patience);
+    if (wanted) play();
+  };
   // A place that cannot be decoded gets a second try and is then skipped, further each time.
   let brokenAt = -Infinity;
   let skip = 0;
   let goOnAt;
   const onError = () => {
-    if (!hls) { fail(); return; }
+    if (!hls) { fail([3, 4].includes(video.error?.code) ? UNDECODABLE : undefined); return; }
     const at = video.currentTime;
     skip = Math.abs(at - brokenAt) < 10 ? skip + 3 : 0;
     brokenAt = at;
     goOnAt = skip > 0 ? at + skip : undefined;
   };
+  const onEnd = () => { if (isLive) fail(); };
   // The browser pauses a video it cannot decode; only a pause without an error is the wish of the viewer.
   let wanted = true;
   const onPlay = () => { wanted = true; };
@@ -76,6 +98,7 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
   const onVolume = () => { sound = { volume: video.volume, muted: video.muted }; };
   if (sound) Object.assign(video, sound);
   video.addEventListener('error', onError);
+  video.addEventListener('ended', onEnd);
   video.addEventListener('volumechange', onVolume);
   video.addEventListener('play', onPlay);
   video.addEventListener('pause', onPause);
@@ -83,7 +106,9 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
   function detach() {
     if (closed) return;
     closed = true;
+    clearTimeout(patience);
     video.removeEventListener('error', onError);
+    video.removeEventListener('ended', onEnd);
     video.removeEventListener('volumechange', onVolume);
     video.removeEventListener('play', onPlay);
     video.removeEventListener('pause', onPause);
@@ -106,23 +131,29 @@ export function attach(video, url, isHls, librarySrc, onFailure) {
       const policy = Hls.DefaultConfig.manifestLoadPolicy.default;
       hls = new Hls({
         backBufferLength: 30,
-        maxBufferLength: 30,
+        maxBufferLength: 30 + beginAt,
         manifestLoadPolicy: {
           default: { ...policy, maxTimeToFirstByteMs: MANIFEST_WAIT, maxLoadTimeMs: MANIFEST_WAIT },
         },
       });
-      hls.on(Hls.Events.MANIFEST_PARSED, () => { if (wanted) play(); });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (waiting) patience = setTimeout(begin, BEGIN_WAIT);
+        else if (wanted) play();
+      });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => { if (waiting && seekLoaded(video, beginAt)) begin(); });
       // After an error the library attaches the video again, but leaves it paused.
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         if (goOnAt !== undefined) hls.startLoad(goOnAt);
         goOnAt = undefined;
-        if (wanted) play();
+        if (wanted && !waiting) play();
       });
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (!data.fatal) return;
         const now = Date.now();
         recoveries = [...recoveries.filter(at => now - at < 30000), now];
-        if (recoveries.length <= 3 && data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        const undecodable = data.type === Hls.ErrorTypes.MEDIA_ERROR;
+        if (recoveries.length <= 3 && undecodable) hls.recoverMediaError();
+        else if (undecodable) fail(UNDECODABLE);
         else fail(answerText(data.networkDetails));
       });
       hls.loadSource(url);
@@ -224,7 +255,8 @@ export function observeProgress(video, onEvent) {
   const onPause = () => {
     if (!video.ended) emit('pause');
   };
-  const onSeeked = () => emit('seeked');
+  // At the start already, so that a viewer who leaves before the picture is there saves no place that was not played.
+  const onSeeking = () => emit('seeking');
   const onEnded = () => emit('ended');
   const onPlay = () => emit('play');
 
@@ -232,7 +264,7 @@ export function observeProgress(video, onEvent) {
   video.addEventListener('durationchange', onDurationChange);
   video.addEventListener('timeupdate', onTimeUpdate);
   video.addEventListener('pause', onPause);
-  video.addEventListener('seeked', onSeeked);
+  video.addEventListener('seeking', onSeeking);
   video.addEventListener('ended', onEnded);
   video.addEventListener('play', onPlay);
 
@@ -247,7 +279,7 @@ export function observeProgress(video, onEvent) {
     video.removeEventListener('durationchange', onDurationChange);
     video.removeEventListener('timeupdate', onTimeUpdate);
     video.removeEventListener('pause', onPause);
-    video.removeEventListener('seeked', onSeeked);
+    video.removeEventListener('seeking', onSeeking);
     video.removeEventListener('ended', onEnded);
     video.removeEventListener('play', onPlay);
   }

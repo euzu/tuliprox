@@ -26,10 +26,12 @@ struct CutPoint {
 /// Cuts a live MPEG-TS stream at its keyframes into segments for HLS.
 ///
 /// Every segment starts at the PAT before a keyframe, so nothing is decoded or rewritten. A stream without
-/// keyframes, such as radio, or with very rare ones is cut at `longest` or `max_bytes`, which bounds the memory.
+/// keyframes, such as radio, is cut at `longest`. Browsers stop at a segment that starts between two keyframes, so a
+/// stream that has them is only cut there at `longest_group` or `max_bytes`, which bounds the memory.
 pub struct TsSegmenter {
     shortest: Duration,
     longest: Duration,
+    longest_group: Duration,
     max_bytes: usize,
     scanner: TsRandomAccessScanner,
     clock: PcrClock,
@@ -47,6 +49,8 @@ pub struct TsSegmenter {
     jump: Option<u64>,
     last_clock_position: u64,
     newest_start: Option<CutPoint>,
+    /// Whether `newest_start` is a keyframe. Without pictures it is only a repeated program map.
+    has_keyframes: bool,
     /// Bytes before the first start point are of no use to a player.
     started: bool,
     next_is_discontinuous: bool,
@@ -54,10 +58,11 @@ pub struct TsSegmenter {
 
 impl TsSegmenter {
     #[must_use]
-    pub fn new(shortest: Duration, longest: Duration, max_bytes: usize) -> Self {
+    pub fn new(shortest: Duration, longest: Duration, longest_group: Duration, max_bytes: usize) -> Self {
         Self {
             shortest,
             longest,
+            longest_group,
             max_bytes: max_bytes.max(TS_PACKET_SIZE),
             scanner: TsRandomAccessScanner::new(),
             clock: PcrClock::new(),
@@ -69,6 +74,7 @@ impl TsSegmenter {
             jump: None,
             last_clock_position: 0,
             newest_start: None,
+            has_keyframes: false,
             started: false,
             next_is_discontinuous: false,
         }
@@ -141,6 +147,7 @@ impl TsSegmenter {
         }
         if let Some(position) = found {
             self.newest_start = Some(self.cut_point(position));
+            self.has_keyframes = self.scanner.has_video();
         }
         if let Some(start) = self.newest_start {
             if !self.started {
@@ -151,7 +158,8 @@ impl TsSegmenter {
                 segments.push(self.cut(start));
             }
         }
-        if self.elapsed + self.after_jump >= self.longest || self.open.len() >= self.max_bytes {
+        let longest = if self.has_keyframes { self.longest_group } else { self.longest };
+        if self.elapsed + self.after_jump >= longest || self.open.len() >= self.max_bytes {
             self.started = true;
             let end = self.cut_point(self.position());
             segments.push(self.cut(end));

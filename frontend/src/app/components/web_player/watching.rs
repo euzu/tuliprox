@@ -61,6 +61,7 @@ pub fn WebPlayerWatching(props: &WebPlayerWatchingProps) -> Html {
                 progress={props.request.progress}
                 next_episode={props.request.next_episode.clone()}
                 on_next_episode={props.on_play.clone()}
+                on_stopped={props.on_back.clone()}
             />
         </div>
     }

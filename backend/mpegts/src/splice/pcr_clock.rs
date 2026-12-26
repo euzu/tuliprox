@@ -1,4 +1,7 @@
-use crate::{packet::TsPacket, transport_stream_buffer::decode_pcr};
+use crate::{
+    packet::{TsPacket, TS_PACKET_SIZE},
+    transport_stream_buffer::decode_pcr,
+};
 use std::time::Duration;
 
 pub(crate) const PCR_HZ: u64 = 27_000_000;
@@ -15,6 +18,16 @@ pub(crate) enum PcrProgress {
     Advance { delta: Duration, media_time: Duration },
     /// Discontinuity (> 1 s forward or backward); timeline was reset to 0 with this PCR as new baseline.
     Discontinuity { pcr: u64 },
+}
+
+/// The clock at the start of `packets`, which are whole packets.
+#[must_use]
+pub fn first_clock(packets: &[u8]) -> Option<Duration> {
+    let mut clock = PcrClock::new();
+    packets.as_chunks::<TS_PACKET_SIZE>().0.iter().find_map(|packet| match clock.observe(TsPacket(packet)) {
+        PcrProgress::First { pcr } => Some(Duration::from_millis(pcr / (PCR_HZ / 1_000))),
+        _ => None,
+    })
 }
 
 /// Tracks the PCR clock timeline across packets for a single stream or member.

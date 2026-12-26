@@ -344,7 +344,7 @@ pub(crate) async fn create_active_client_stream(
     // A recording must not capture a notice video.
     let plays_notices = response_mode == StreamResponseMode::Stream && !user.is_recording_proxy_user();
     let custom_video_timeout_secs = cfg.config.load().custom_stream_response_timeout_secs;
-    let custom_video = custom_response.as_ref().filter(|_| plays_notices).map_or(
+    let mut custom_video = custom_response.as_ref().filter(|_| plays_notices).map_or(
         CustomVideoBuffers {
             user_exhausted: None,
             provider_exhausted: None,
@@ -360,6 +360,12 @@ pub(crate) async fn create_active_client_stream(
             low_priority_preempted: c.low_priority_preempted.clone(),
         },
     );
+    let group_vid = stream_channel.group_virtual_id;
+    if crate::api::api_utils::failover_group::plays_fixed_member(app_state, group_vid, fingerprint) {
+        // The web player goes on with its next source instead of showing why this one ended.
+        custom_video.unavailable = None;
+        custom_video.provider_exhausted = None;
+    }
 
     let stream: Option<BoxedProviderStream> = match stream_taken {
         None => {

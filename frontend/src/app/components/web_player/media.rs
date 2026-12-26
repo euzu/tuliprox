@@ -1,6 +1,6 @@
 use super::progress::PlaybackSample;
 use serde::Deserialize;
-use shared::model::{WebPlayerClientDto, WebPlayerErrorDto};
+use shared::model::{WebPlayerClientDto, WebPlayerErrorDto, WebPlayerRefusalDto};
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, EventTarget};
 
@@ -11,7 +11,7 @@ type Callback = Closure<dyn FnMut(JsValue)>;
 pub enum VideoEventKind {
     Metadata,
     Pause,
-    Seeked,
+    Seeking,
     Ended,
     Play,
 }
@@ -91,7 +91,15 @@ extern "C" {
     fn choose_subtitle(this: &TracksHandle, id: Option<&str>);
 
     fn capabilities() -> String;
-    fn attach(video: &Element, url: &str, is_hls: bool, library: &str, on_failure: &Callback) -> Handle;
+    fn attach(
+        video: &Element,
+        url: &str,
+        is_hls: bool,
+        library: &str,
+        begin_at: u32,
+        is_live: bool,
+        on_failure: &Callback,
+    ) -> Handle;
     #[wasm_bindgen(js_name = onLeave)]
     fn on_leave(callback: &Callback) -> Handle;
     #[wasm_bindgen(js_name = stopOnLeave)]
@@ -149,19 +157,62 @@ pub struct Attached {
     _callback: Callback,
 }
 
+/// Why a title ended early.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitleFailure {
+    /// The browser cannot show the picture or play the sound.
+    Undecodable,
+    /// The source or the server gave up, with the error of the server if there is one.
+    Ended(Option<WebPlayerErrorDto>),
+}
+
+impl TitleFailure {
+    fn parse(answer: Option<&str>) -> Self {
+        match answer {
+            Some("undecodable") => Self::Undecodable,
+            answer => Self::Ended(answer.and_then(|text| serde_json::from_str(text).ok())),
+        }
+    }
+
+    /// Whether the format is the reason, so another source of the same channel can play. The server finds some formats
+    /// only when it opens the stream.
+    pub const fn is_about_format(&self) -> bool {
+        match self {
+            Self::Undecodable => true,
+            Self::Ended(Some(answer)) => matches!(
+                answer.error,
+                WebPlayerRefusalDto::UnsupportedContainer
+                    | WebPlayerRefusalDto::UnsupportedVideo
+                    | WebPlayerRefusalDto::UnsupportedAudio
+            ),
+            Self::Ended(None) => false,
+        }
+    }
+
+    /// Whether the source failed or ended, with no format reason.
+    pub const fn is_source_failure(&self) -> bool {
+        match self {
+            Self::Ended(Some(answer)) => matches!(answer.error, WebPlayerRefusalDto::SourceFailed),
+            Self::Ended(None) => true,
+            Self::Undecodable => false,
+        }
+    }
+}
+
 impl Attached {
-    /// `on_failure` gets the error the server answered, if any.
     pub fn title(
         video: &Element,
         url: &str,
         is_hls: bool,
         library: &str,
-        mut on_failure: impl FnMut(Option<WebPlayerErrorDto>) + 'static,
+        begin_at: u32,
+        is_live: bool,
+        mut on_failure: impl FnMut(TitleFailure) + 'static,
     ) -> Self {
         let callback = Callback::new(move |answer: JsValue| {
-            on_failure(answer.as_string().and_then(|text| serde_json::from_str(&text).ok()));
+            on_failure(TitleFailure::parse(answer.as_string().as_deref()));
         });
-        Self { handle: attach(video, url, is_hls, library, &callback), _callback: callback }
+        Self { handle: attach(video, url, is_hls, library, begin_at, is_live, &callback), _callback: callback }
     }
 
     pub fn page_leave(mut on_leave_page: impl FnMut() + 'static) -> Self {

@@ -695,6 +695,18 @@ impl ActiveUserManager {
         }
     }
 
+    /// The member that the shared stream of a failover group plays now, when a viewer of it is known.
+    pub async fn shared_group_member(&self, target_id: u16, group_vid: u32) -> Option<u32> {
+        let user_connections = self.connections.read().await;
+        user_connections.by_key.values().flat_map(|connection| &connection.streams).find_map(|stream| {
+            let channel = &stream.channel;
+            let same_group = channel.target_id == target_id && channel.client_virtual_id() == group_vid;
+            (channel.shared && same_group && !stream.preserved)
+                .then(|| stream.member_info.as_ref().and_then(|member| member.member_vid))
+                .flatten()
+        })
+    }
+
     pub async fn clear_unbound_session_addr(&self, username: &str, token: &str, addr: &SocketAddr) {
         let now = current_time_secs();
         let mut user_connections = self.write_connections().await;

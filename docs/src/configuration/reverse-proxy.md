@@ -91,9 +91,9 @@ node -e "console.log(require('crypto').randomBytes(16).toString('hex').toUpperCa
 ## Trusted Proxies (`trusted_proxies`)
 
 Some checks trust the client address a request reports: per-user `network_access` rules (including the
-GeoIP country check), `proxy_by_network`, the sign-in throttle, and the audit log. A client must not be
-able to name its own address with `X-Forwarded-For` or `X-Real-IP`, so those headers only count from a
-peer that is a trusted proxy:
+GeoIP country check), `proxy_by_network`, the sign-in throttle, the request rate limiter (`rate_limit`), and the audit
+log. A client must not be able to name its own address with `X-Forwarded-For` or `X-Real-IP`, so those headers only
+count from a peer that is a trusted proxy:
 
 * Without this setting, a peer is a trusted proxy when its address is local: loopback, private, or
   link-local.
@@ -114,13 +114,12 @@ How the client is found behind a trusted proxy:
 * IPv4-mapped IPv6 addresses count as their IPv4 address.
 
 For an unknown client `network_access` denies the request, no `proxy_by_network` rule matches, and the
-sign-in throttle uses the address of the proxy. Tuliprox logs a warning, at most once per proxy per hour.
+sign-in throttle and `rate_limit` use the address of the proxy. Tuliprox logs a warning, at most once per proxy per
+hour.
 
 The proxy must set `X-Real-IP` itself or append the address it saw to `X-Forwarded-For`. A proxy that passes
 the headers of the client on unchanged lets the client choose its address, and a proxy that sends no headers
 is seen as the client itself.
-
-The general request limit (`rate_limit`) does not use this setting.
 
 ### Example: local nginx
 
@@ -519,8 +518,10 @@ reverse_proxy:
 
 * **Mechanism:** A client starts with a full "bucket" of `burst_size` tokens. Every request consumes one token.
   Once empty, the client must wait `period_millis` for a new token to be generated.
-* **IP-Detection:** Tuliprox identifies clients by their IP address.
-  If you are running Tuliprox behind a proxy (Nginx, Traefik), ensure headers like `X-Forwarded-For` or `X-Real-IP` are passed correctly.
+* **IP-Detection:** Tuliprox identifies clients using the same [Trusted Proxies](#trusted-proxies-trusted_proxies) check
+  as the rest of the server. `X-Forwarded-For` and `X-Real-IP` are trusted only from a peer in `trusted_proxies` (or
+  a local address when `trusted_proxies` is unset); headers from any other peer are ignored and the connection address
+  is used instead. If a trusted proxy's headers do not identify a client, the limiter falls back to the proxy address.
 * **Behavior:** When a client exceeds the limit, Tuliprox returns an `HTTP 429 (Too Many Requests)` status,
   protecting your CPU and provider bandwidth.
 

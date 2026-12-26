@@ -169,6 +169,11 @@ pub struct StreamDisplayItemProps {
     pub show_switch_source: bool,
     #[prop_or_default]
     pub on_switch_click: Callback<(Rc<StreamInfo>, NodeRef)>,
+    /// Whether the card offers playing this entry.
+    #[prop_or_default]
+    pub show_play: bool,
+    #[prop_or_default]
+    pub on_play_click: Callback<Rc<StreamInfo>>,
 }
 
 /// Holds the fetched EPG data and its fetch timestamp for staleness checking.
@@ -320,6 +325,11 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
         let stream = stream.clone();
         let switch_button_ref = switch_button_ref.clone();
         Callback::from(move |_name: String| on_switch_click.emit((stream.clone(), switch_button_ref.clone())))
+    };
+    let on_play_click = {
+        let on_play_click = props.on_play_click.clone();
+        let stream = stream.clone();
+        Callback::from(move |_name: String| on_play_click.emit(Rc::clone(&stream)))
     };
 
     let epg_channel_id = stream.channel.epg_channel_id.clone();
@@ -577,6 +587,15 @@ pub fn StreamDisplayItem(props: &StreamDisplayItemProps) -> Html {
                         label={viewers_label}
                         class={Some("tp__stream-display__chip")}
                     />
+                    if props.show_play {
+                        <TextButton
+                            name="play-preview"
+                            icon="Play"
+                            title={translate.t("LABEL.WEB_PLAYER_PLAY")}
+                            class="tp__stream-display__play"
+                            onclick={on_play_click.clone()}
+                        />
+                    }
                 </div>
             </div>
             if has_meta {

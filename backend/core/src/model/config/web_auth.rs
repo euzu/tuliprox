@@ -202,6 +202,14 @@ impl WebAuthConfig {
         users.find(|user| user.username.eq_ignore_ascii_case(username)).map(|user| user.username.as_str())
     }
 
+    /// Whether a loaded user list has no entry for `username`. Without a loaded list there is nothing to compare
+    /// against, and the answer is `false`.
+    pub fn lacks_user(&self, username: &str) -> bool {
+        self.t_users
+            .as_ref()
+            .is_some_and(|users| !users.iter().any(|user| user.username.eq_ignore_ascii_case(username)))
+    }
+
     /// The live permissions for `username`, or `None` when the principal is
     /// not a web user at all.
     ///

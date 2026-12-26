@@ -1,6 +1,9 @@
 use crate::{
     api::{
-        auth_middleware::{api_user_context, authenticate, can_api_user_access, ApiUserAccess, ApiUserContext},
+        auth_middleware::{
+            api_user_context, authenticate, can_api_user_access, opened_by_admin_without_web_player, ApiUserAccess,
+            ApiUserContext,
+        },
         model::{AppState, UserPlayerEvent},
     },
     auth::{validate_opener, AuthBearer, AuthError, Fingerprint},
@@ -16,7 +19,7 @@ use axum::{
 };
 use shared::model::{
     Claims, EventKind, EventKindMask, EventMessage, PlayerClientMessage, PlayerEvent, PlayerRecordingLevel,
-    RecordingVisibility, UserId,
+    RecordingVisibility, UserId, WsCloseCode,
 };
 use std::{
     collections::HashMap,
@@ -35,7 +38,6 @@ const MAX_SOCKETS_PER_USER: usize = 4;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-const POLICY_VIOLATION_CODE: u16 = 1008;
 
 /// RAII guard that tracks an open event stream socket for a specific user.
 #[derive(Debug)]
@@ -123,7 +125,7 @@ async fn handle_socket(
         tokio::select! {
             () = &mut auth_timeout => {
                 let _ = socket.send(Message::Close(Some(CloseFrame {
-                    code: POLICY_VIOLATION_CODE,
+                    code: WsCloseCode::Policy.code(),
                     reason: "Auth timeout".into(),
                 }))).await;
                 return;
@@ -131,14 +133,14 @@ async fn handle_socket(
             msg = socket.recv() => {
                 let Some(Ok(Message::Text(text))) = msg else {
                     let _ = socket.send(Message::Close(Some(CloseFrame {
-                        code: POLICY_VIOLATION_CODE,
+                        code: WsCloseCode::Policy.code(),
                         reason: "Expected text frame".into(),
                     }))).await;
                     return;
                 };
                 let Ok(PlayerClientMessage::Auth { token }) = serde_json::from_str::<PlayerClientMessage>(&text) else {
                     let _ = socket.send(Message::Close(Some(CloseFrame {
-                        code: POLICY_VIOLATION_CODE,
+                        code: WsCloseCode::Policy.code(),
                         reason: "Invalid auth message".into(),
                     }))).await;
                     return;
@@ -290,7 +292,7 @@ async fn live_user(app_state: &AppState, claims: &Claims) -> Result<Arc<ProxyUse
         return Err("Unauthorized");
     }
     let live_user = app_state.app_config.get_user_credentials(&claims.username);
-    match live_user_close_reason(app_state, live_user.as_deref()) {
+    match live_user_close_reason(app_state, claims, live_user.as_deref()) {
         Some(reason) => Err(reason),
         None => live_user.ok_or("User deleted"),
     }
@@ -306,12 +308,19 @@ pub(super) async fn sign_in_counts(app_state: &AppState, claims: &Claims) -> boo
     web_auth.is_none_or(|web_auth| validate_opener(web_auth, claims).is_ok())
 }
 
-fn live_user_close_reason(app_state: &AppState, live_user: Option<&ProxyUserCredentials>) -> Option<&'static str> {
+fn live_user_close_reason(
+    app_state: &AppState,
+    claims: &Claims,
+    live_user: Option<&ProxyUserCredentials>,
+) -> Option<&'static str> {
     let Some(live_user) = live_user else {
         return Some("User deleted");
     };
     if live_user.permission_denied(&app_state.app_config) {
         return Some("Permission denied");
+    }
+    if opened_by_admin_without_web_player(claims, live_user) {
+        return Some("Feature disabled");
     }
     if !can_api_user_access(app_state.app_config.config.load().web_ui.as_ref(), live_user, ApiUserAccess::PlayerApi) {
         return Some("Player API disabled");
@@ -323,7 +332,8 @@ fn live_user_close_reason(app_state: &AppState, live_user: Option<&ProxyUserCred
 }
 
 async fn close_socket(socket: &mut WebSocket, reason: &'static str) {
-    let _ = socket.send(Message::Close(Some(CloseFrame { code: POLICY_VIOLATION_CODE, reason: reason.into() }))).await;
+    let _ =
+        socket.send(Message::Close(Some(CloseFrame { code: WsCloseCode::Policy.code(), reason: reason.into() }))).await;
 }
 
 async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
@@ -1116,7 +1126,7 @@ mod tests {
         match closed {
             None | Some(Ok(TungsteniteMessage::Close(None))) => {}
             Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), POLICY_VIOLATION_CODE);
+                assert_eq!(u16::from(frame.code), WsCloseCode::Policy.code());
             }
             other => panic!("expected close frame or EOF, got {other:?}"),
         }
@@ -1183,7 +1193,7 @@ mod tests {
             .unwrap()
             .unwrap();
         if let TungsteniteMessage::Close(Some(close)) = frame {
-            assert_eq!(u16::from(close.code), POLICY_VIOLATION_CODE);
+            assert_eq!(u16::from(close.code), WsCloseCode::Policy.code());
             assert_eq!(close.reason, "Auth timeout");
         } else {
             panic!("expected close frame with policy violation code");
@@ -1421,9 +1431,12 @@ mod tests {
     #[tokio::test]
     async fn test_live_user_close_reason_all_cases() {
         let env = setup_env();
+        let mut signed_in = ProxyUserCredentials::default();
+        signed_in.username = "ok_user".to_string();
+        let claims = tuliprox_core::model::api_user_claims(&signed_in);
 
         // 1. User deleted (None) -> "User deleted"
-        assert_eq!(live_user_close_reason(&env.app_state, None), Some("User deleted"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, None), Some("User deleted"));
 
         // 2. Permission denied (permission_denied returns true) -> "Permission denied"
         let denied_dto = ProxyUserCredentialsDto {
@@ -1434,7 +1447,7 @@ mod tests {
         };
         let mut denied_user = ProxyUserCredentials::from(&denied_dto);
         denied_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&denied_user)), Some("Permission denied"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&denied_user)), Some("Permission denied"));
 
         // 3. Player API disabled (can_api_user_access returns false) -> "Player API disabled"
         let papi_dto = ProxyUserCredentialsDto {
@@ -1450,7 +1463,10 @@ mod tests {
         };
         let mut papi_disabled_user = ProxyUserCredentials::from(&papi_dto);
         papi_disabled_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&papi_disabled_user)), Some("Player API disabled"));
+        assert_eq!(
+            live_user_close_reason(&env.app_state, &claims, Some(&papi_disabled_user)),
+            Some("Player API disabled")
+        );
 
         // 4. Feature disabled (event_stream: false) -> "Feature disabled"
         let feat_dto = ProxyUserCredentialsDto {
@@ -1462,7 +1478,7 @@ mod tests {
         };
         let mut feature_off_user = ProxyUserCredentials::from(&feat_dto);
         feature_off_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&feature_off_user)), Some("Feature disabled"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&feature_off_user)), Some("Feature disabled"));
 
         // 5. Allowed -> None
         let ok_dto = ProxyUserCredentialsDto {
@@ -1474,7 +1490,18 @@ mod tests {
         };
         let mut ok_user = ProxyUserCredentials::from(&ok_dto);
         ok_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&ok_user)), None);
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&ok_user)), None);
+
+        // 6. Opened by an administrator: only while the user has the web player.
+        let opened = Claims {
+            opened_by: Some(shared::model::Opener { username: "admin".to_string(), iat: claims.iat }),
+            ..claims.clone()
+        };
+        ok_user.player_features.web_player = false;
+        assert_eq!(live_user_close_reason(&env.app_state, &opened, Some(&ok_user)), Some("Feature disabled"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&ok_user)), None, "the user themselves");
+        ok_user.player_features.web_player = true;
+        assert_eq!(live_user_close_reason(&env.app_state, &opened, Some(&ok_user)), None);
     }
 
     #[tokio::test]
@@ -1604,7 +1631,7 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_millis(500), socket.next()).await.unwrap();
         match closed {
             Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), POLICY_VIOLATION_CODE);
+                assert_eq!(u16::from(frame.code), WsCloseCode::Policy.code());
                 assert_eq!(frame.reason.as_str(), "Player API disabled");
             }
             other => panic!("expected close frame with 'Player API disabled', got {other:?}"),
@@ -1630,7 +1657,10 @@ mod tests {
 
         match tokio::time::timeout(Duration::from_millis(500), socket.next()).await.unwrap() {
             Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
-                assert_eq!((u16::from(frame.code), frame.reason.as_str()), (POLICY_VIOLATION_CODE, "Unauthorized"));
+                assert_eq!(
+                    (u16::from(frame.code), frame.reason.as_str()),
+                    (WsCloseCode::Policy.code(), "Unauthorized")
+                );
             }
             other => panic!("expected a close frame, got {other:?}"),
         }

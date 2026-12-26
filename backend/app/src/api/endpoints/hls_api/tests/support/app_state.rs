@@ -358,6 +358,7 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(hls_proxy),
         stalker_resolve_coordinator: crate::api::model::StalkerResolveCoordinator::default(),
+        series_loads: Arc::new(crate::api::model::SeriesLoadCoordinator::default()),
         epg_scans: crate::api::model::EpgScanCoordinator::default(),
         active_users,
         active_provider,

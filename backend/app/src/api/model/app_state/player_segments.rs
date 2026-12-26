@@ -23,12 +23,19 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tuliprox_mpegts::{
     codecs::{ts_codecs, TsCodecs},
-    splice::{TsSegment, TsSegmenter},
+    splice::{first_clock, TsSegment, TsSegmenter},
 };
 
 const SHORTEST_SEGMENT: Duration = Duration::from_secs(2);
 const LONGEST_SEGMENT: Duration = Duration::from_secs(10);
-const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+/// Films have their keyframes 10 seconds apart as a rule and some even further.
+const LONGEST_GROUP: Duration = Duration::from_secs(30);
+/// How long a player waits for the first segment: a source may first show the rest of a picture group and then a whole
+/// one. The page waits a little longer for the first playlist.
+pub const FIRST_SEGMENT_PATIENCE: Duration =
+    Duration::from_secs(LONGEST_SEGMENT.as_secs() + LONGEST_GROUP.as_secs() + 5);
+/// Holds ten seconds of a film with 25 Mbit/s.
+const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// Segments a playlist names.
 const LISTED_SEGMENTS: usize = 6;
 /// Segments kept after they left the playlist, for a player that asks late.
@@ -67,6 +74,8 @@ struct Window {
     passed_discontinuities: u64,
     /// Whole seconds of the longest segment so far; a playlist may not lower it.
     target_secs: u64,
+    /// The clock of the source where the first segment begins.
+    start_clock: Option<Duration>,
     ended: bool,
 }
 
@@ -233,6 +242,9 @@ impl PlayerSegments {
         }
     }
 
+    /// The clock of the source at the first segment, once that is there.
+    pub fn start_clock(&self) -> Option<Duration> { lock(&self.window).start_clock }
+
     /// Ends the reader, also while somebody still waits for a segment.
     pub fn end(&self) { self.stop.cancel(); }
 
@@ -293,7 +305,7 @@ impl Drop for Output {
     }
 }
 
-fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGMENT, MAX_SEGMENT_BYTES) }
+fn segmenter() -> TsSegmenter { TsSegmenter::new(SHORTEST_SEGMENT, LONGEST_SEGMENT, LONGEST_GROUP, MAX_SEGMENT_BYTES) }
 
 fn has(list: &[String], name: &str) -> bool { list.iter().any(|entry| entry.eq_ignore_ascii_case(name)) }
 
@@ -324,6 +336,7 @@ where
         };
         if let Some(first) = segments.first().filter(|_| !checked) {
             checked = true;
+            lock(&output.window).start_clock = first_clock(&first.data);
             let codecs = ts_codecs(&first.data).unwrap_or_default();
             match plan(&codecs, &client, &sound).await {
                 Ok(None) => {}
@@ -639,6 +652,25 @@ mod tests {
         let segments = start(async { Ok((ok, sound(0))) });
         assert_eq!(segments.ready().await, Ok(()));
         assert!(segments.segment("seg-0.ts").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_clock_of_the_source_tells_where_the_first_segment_begins() {
+        let mut film = short_ts(0x1B, 0x0F);
+        for second in [24_u32, 25] {
+            let mut clock = vec![0x47, 0x01, 0x00, 0x20, 183, 0x10];
+            clock.extend((second * 90_000 / 2).to_be_bytes());
+            clock.extend([0x7E, 0]);
+            clock.resize(188, 0xFF);
+            film.extend(clock);
+        }
+        let segments = start(async { Ok((Body::from(film), sound(0))) });
+        assert_eq!(segments.ready().await, Ok(()));
+        assert_eq!(segments.start_clock(), Some(Duration::from_secs(24)));
+
+        let without_clock = start(async { Ok((Body::from(short_ts(0x1B, 0x0F)), sound(0))) });
+        assert_eq!(without_clock.ready().await, Ok(()));
+        assert_eq!(without_clock.start_clock(), None);
     }
 
     #[tokio::test]

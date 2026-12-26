@@ -66,16 +66,34 @@ fn verify_claims(app_state: &Arc<AppState>, token: &str) -> Result<Claims, AuthE
     let claims = token_data.claims;
     validate_token_claims(&claims)?;
 
-    // Only web users have a password on file here. A proxy API user
-    // authenticates against `api_proxy.yml` and carries no password version, so
-    // there is nothing to compare and nothing to enforce.
-    if !claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
-        if let Some(current) = web_auth_config.pwd_version_for(&claims.username) {
-            validate_password_version(&claims, current)?;
-        }
-    }
-
+    validate_current_password(web_auth_config, &claims)?;
     Ok(claims)
+}
+
+/// Only web users have a password on file here. A proxy API user
+/// authenticates against `api_proxy.yml` and carries no password version, so
+/// there is nothing to compare and nothing to enforce. A loaded user list
+/// without the name ends the sign-in: the account is gone. Without a loaded
+/// list there is nothing to compare against.
+fn validate_current_password(
+    web_auth_config: &tuliprox_core::model::WebAuthConfig,
+    claims: &Claims,
+) -> Result<(), AuthError> {
+    if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
+        return Ok(());
+    }
+    if web_auth_config.lacks_user(&claims.username) {
+        return Err(AuthError::InvalidToken);
+    }
+    if let Some(current) = web_auth_config.pwd_version_for(&claims.username) {
+        validate_password_version(claims, current)?;
+    }
+    Ok(())
+}
+
+/// Whether a sign-in that was checked before would still be let in and has `permission`, apart from its expiry.
+pub(crate) async fn still_permits(app_state: &Arc<AppState>, claims: &Claims, permission: Permission) -> bool {
+    sign_in_still_valid(app_state, claims).await && effective_permissions(app_state, claims).contains(permission)
 }
 
 /// The permissions that actually apply to this request.
@@ -91,7 +109,8 @@ fn verify_claims(app_state: &Arc<AppState>, token: &str) -> Result<Claims, AuthE
 /// Tokens minted for API users carry no permissions; their effective permissions
 /// reflect their current plan and user `player_features` immediately upon config
 /// update, allowing instant activation and revocation without re-minting tokens.
-/// If the user is unknown or the subject does not match, an empty set is returned.
+/// If the user is unknown or the subject does not match, an empty set is returned. A web user missing from a loaded
+/// user list also gets nothing; without a loaded list the token set stands.
 pub(crate) fn effective_permissions(app_state: &Arc<AppState>, claims: &Claims) -> PermissionSet {
     if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
         if let Ok(user) = validate_api_user_account(app_state, claims, ApiUserAccess::Any) {
@@ -101,12 +120,51 @@ pub(crate) fn effective_permissions(app_state: &Arc<AppState>, claims: &Claims) 
     }
 
     let config = app_state.app_config.config.load();
-    config
-        .web_ui
-        .as_ref()
-        .and_then(|c| c.auth.as_ref())
-        .and_then(|web_auth| web_auth.resolve_permissions_if_known(&claims.username))
-        .map_or(claims.permissions, |live| claims.permissions & live)
+    config.web_ui.as_ref().and_then(|c| c.auth.as_ref()).map_or(claims.permissions, |web_auth| {
+        if web_auth.lacks_user(&claims.username) {
+            PermissionSet::new()
+        } else {
+            web_auth
+                .resolve_permissions_if_known(&claims.username)
+                .map_or(claims.permissions, |live| claims.permissions & live)
+        }
+    })
+}
+
+/// Authenticate a token and, for a proxy API user, check the account too.
+///
+/// The WebSocket paths need both: `authenticate` alone accepts an API token
+/// whose account is gone, disabled or opened by an administrator who lost
+/// that right.
+pub(crate) async fn authenticate_with_account(app_state: &Arc<AppState>, token: &str) -> Result<Claims, AuthError> {
+    let claims = authenticate(app_state, token).await?;
+    if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
+        validate_api_user_account(app_state, &claims, ApiUserAccess::Any)?;
+    }
+    Ok(claims)
+}
+
+/// Whether a sign-in checked before still counts, apart from its expiry.
+///
+/// A running socket keeps the claims from its handshake while the page may
+/// already hold a newer token, so expiry must not be tested again. Revocation,
+/// the password version, a deleted web user, the opener and the API account
+/// are tested instead.
+pub(crate) async fn sign_in_still_valid(app_state: &Arc<AppState>, claims: &Claims) -> bool {
+    if app_state.auth.token_revocations.is_revoked(claims).await {
+        return false;
+    }
+    let config = app_state.app_config.config.load();
+    let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) else {
+        return false;
+    };
+    if validate_current_password(web_auth, claims).is_err() || validate_opener(web_auth, claims).is_err() {
+        return false;
+    }
+    if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
+        return validate_api_user_account(app_state, claims, ApiUserAccess::Any).is_ok();
+    }
+    true
 }
 
 /// Build a stable, recognizable rejection response. Refresh-required
@@ -209,6 +267,11 @@ pub(crate) fn player_api_path(config: &tuliprox_core::model::Config, user: &Prox
     }
 }
 
+/// Whether an administrator opened the player as the user and the user has the web player off.
+pub(crate) fn opened_by_admin_without_web_player(claims: &Claims, user: &ProxyUserCredentials) -> bool {
+    claims.opened_by.is_some() && !user.player_features.web_player
+}
+
 /// Validates that an authenticated API user is known, active, and permitted by configuration.
 pub(crate) fn validate_api_user_account(
     app_state: &AppState,
@@ -223,6 +286,10 @@ pub(crate) fn validate_api_user_account(
     let config = app_state.app_config.config.load();
     if let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) {
         validate_opener(web_auth, claims)?;
+    }
+    // An administrator who opened the player as the user needs the web player right of the user.
+    if opened_by_admin_without_web_player(claims, &user) {
+        return Err(AuthError::Forbidden);
     }
     // An administrator who opened the player as the user plays, the settings and lists belong to the user.
     if access == ApiUserAccess::WebUi && claims.opened_by.is_some() {
@@ -1377,5 +1444,170 @@ mod tests {
         // ui x -> None
         config.web_ui.as_mut().unwrap().path = Some("ui x".to_string());
         assert_eq!(player_api_path(&config, &user), None);
+    }
+
+    fn state_with_web_users(users: Option<Vec<tuliprox_core::model::WebUiUser>>) -> Arc<AppState> {
+        let config = Config {
+            web_ui: Some(
+                WebUiConfigDto {
+                    enabled: true,
+                    user_ui_enabled: true,
+                    auth: Some(WebAuthConfigDto {
+                        enabled: true,
+                        secret: "0123456789abcdef0123456789abcdef".to_string(),
+                        issuer: "tuliprox".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let app_state = create_test_app_state(config);
+        let mut stored = (*app_state.app_config.config.load_full()).clone();
+        if let Some(auth) = stored.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+            auth.t_users = users;
+        }
+        app_state.app_config.config.store(Arc::new(stored));
+        app_state
+    }
+
+    fn web_user(username: &str, hash: &str, groups: &[&str]) -> tuliprox_core::model::WebUiUser {
+        tuliprox_core::model::WebUiUser {
+            username: username.to_string(),
+            password_hash: hash.to_string(),
+            groups: groups.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_web_user_token_is_refused_and_has_no_permissions() {
+        use crate::auth::create_jwt_web_user;
+
+        let bob_version = tuliprox_core::model::WebAuthConfig::pwd_version_from_hash("bob-secret");
+        let app_state = state_with_web_users(Some(vec![web_user("bob", "bob-secret", &["viewer"])]));
+        let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+
+        let deleted_token = create_jwt_web_user(
+            &web_auth,
+            "alice",
+            Permission::ConfigRead.into(),
+            111,
+            shared::model::UserId::web("alice"),
+        )
+        .unwrap();
+        let refused = authenticate(&app_state, &deleted_token).await;
+        assert!(matches!(refused, Err(crate::auth::AuthError::InvalidToken)), "got: {refused:?}");
+
+        let deleted_upper_token = create_jwt_web_user(
+            &web_auth,
+            "ALICE",
+            Permission::ConfigRead.into(),
+            111,
+            shared::model::UserId::web("alice"),
+        )
+        .unwrap();
+        let refused = authenticate(&app_state, &deleted_upper_token).await;
+        assert!(matches!(refused, Err(crate::auth::AuthError::InvalidToken)), "got: {refused:?}");
+
+        let deleted_claims = Claims {
+            username: "alice".to_string(),
+            roles: RoleSet::new(),
+            permissions: Permission::ConfigRead.into(),
+            exp: i64::MAX,
+            iss: "tuliprox".to_string(),
+            iat: 1,
+            permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            subject_id: Some(UserId::web("alice")),
+            pwd_version: 111,
+            opened_by: None,
+        };
+        assert_eq!(effective_permissions(&app_state, &deleted_claims), PermissionSet::new());
+
+        // A listed user typed in another case still signs in.
+        let bob_token =
+            create_jwt_web_user(&web_auth, "BOB", PermissionSet::new(), bob_version, UserId::web("bob")).unwrap();
+        let accepted = authenticate(&app_state, &bob_token).await;
+        assert!(accepted.is_ok(), "got: {accepted:?}");
+        assert_eq!(accepted.unwrap().subject_id, Some(UserId::web("bob")));
+    }
+
+    #[tokio::test]
+    async fn web_user_token_without_loaded_user_list_still_works() {
+        use crate::auth::create_jwt_web_user;
+
+        let app_state = state_with_web_users(None);
+        let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        let token =
+            create_jwt_web_user(&web_auth, "alice", Permission::ConfigRead.into(), 5, UserId::web("alice")).unwrap();
+        let accepted = authenticate(&app_state, &token).await;
+        assert!(accepted.is_ok(), "got: {accepted:?}");
+
+        let claims = Claims {
+            username: "alice".to_string(),
+            roles: RoleSet::new(),
+            permissions: Permission::ConfigRead | Permission::ConfigWrite,
+            exp: i64::MAX,
+            iss: "tuliprox".to_string(),
+            iat: 1,
+            permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            subject_id: Some(UserId::web("alice")),
+            pwd_version: 5,
+            opened_by: None,
+        };
+        assert_eq!(effective_permissions(&app_state, &claims), Permission::ConfigRead | Permission::ConfigWrite);
+    }
+
+    #[tokio::test]
+    async fn api_user_token_is_unaffected_by_the_web_user_list() {
+        use crate::auth::create_jwt_api_user;
+
+        let (app_state, claims) = setup_api_user_state(Some(PlayerRecordingLevel::Shared));
+        let mut stored = (*app_state.app_config.config.load_full()).clone();
+        if let Some(auth) = stored.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+            auth.t_users = Some(vec![web_user("bob", "bob-secret", &[])]);
+        }
+        app_state.app_config.config.store(Arc::new(stored));
+
+        let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        let token = create_jwt_api_user(&web_auth, "alice", UserId::api("alice")).unwrap();
+        let accepted = authenticate(&app_state, &token).await;
+        assert!(accepted.is_ok(), "got: {accepted:?}");
+
+        let expected = Permission::RecordingRead
+            | Permission::RecordingCreate
+            | Permission::RecordingManage
+            | Permission::RecordingDelete
+            | Permission::RecordingShare;
+        assert_eq!(effective_permissions(&app_state, &claims), expected);
+    }
+
+    #[tokio::test]
+    async fn opened_api_user_needs_the_web_player_the_user_themselves_do_not() {
+        let (app_state, claims) = setup_api_user_state(None);
+        let admin_version = tuliprox_core::model::WebAuthConfig::pwd_version_from_hash("admin-secret");
+        let mut stored = (*app_state.app_config.config.load_full()).clone();
+        if let Some(auth) = stored.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+            auth.t_users = Some(vec![web_user("Admin", "admin-secret", &["admin"])]);
+        }
+        app_state.app_config.config.store(Arc::new(stored));
+
+        let mut opened = claims.clone();
+        opened.pwd_version = admin_version;
+        opened.opened_by = Some(shared::model::Opener { username: "Admin".to_string(), iat: 1 });
+
+        // alice has no web player in this setup.
+        let refused = validate_api_user_account(&app_state, &opened, ApiUserAccess::Any);
+        assert!(matches!(refused, Err(crate::auth::AuthError::Forbidden)), "got: {refused:?}");
+
+        let own = validate_api_user_account(&app_state, &claims, ApiUserAccess::Any);
+        assert_eq!(own.unwrap().username, "alice");
+
+        let mut api_proxy = (*app_state.app_config.api_proxy.load_full().unwrap()).clone();
+        Arc::make_mut(&mut api_proxy.user[0].credentials[0]).player_features.web_player = true;
+        app_state.app_config.set_api_proxy(api_proxy).unwrap();
+        let accepted = validate_api_user_account(&app_state, &opened, ApiUserAccess::Any);
+        assert_eq!(accepted.unwrap().username, "alice");
     }
 }
