@@ -3,6 +3,7 @@ mod config_files_service;
 mod config_service;
 mod dialog_service;
 mod event_service;
+mod expirations_service;
 mod failover_service;
 mod flags_service;
 mod job_service;
@@ -29,11 +30,11 @@ mod websocket_service;
 
 pub use self::{
     auth_service::*, config_files_service::*, config_service::*, dialog_service::*, event_service::*,
-    failover_service::*, flags_service::*, job_service::*, maintenance_service::*, metadata_queue_service::*,
-    music_service::*, playlist_service::*, plugin_service::*, plugin_ui_service::*, rbac_service::*,
-    recording_service::*, requests::*, status_service::*, stream_history_service::*, streams_service::*,
-    target_bouquet_service::*, toastr_service::*, tv_channels_service::*, user_api_service::*, user_service::*,
-    web_live_service::*, web_player_service::*, websocket_service::*,
+    expirations_service::*, failover_service::*, flags_service::*, job_service::*, maintenance_service::*,
+    metadata_queue_service::*, music_service::*, playlist_service::*, plugin_service::*, plugin_ui_service::*,
+    rbac_service::*, recording_service::*, requests::*, status_service::*, stream_history_service::*,
+    streams_service::*, target_bouquet_service::*, toastr_service::*, tv_channels_service::*, user_api_service::*,
+    user_service::*, web_live_service::*, web_player_service::*, websocket_service::*,
 };
 
 mod user_settings_service;

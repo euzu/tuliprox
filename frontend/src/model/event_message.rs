@@ -2,7 +2,7 @@ use crate::model::BusyStatus;
 use shared::model::{
     ActiveUserConnectionChange, ConfigType, JobEventDto, LibraryScanProgressEvent, PlaylistUpdateProgressEvent,
     PlaylistUpdateRunStateEvent, PluginImportProgressEvent, RecordingTaskDto, StatusCheck, StreamMeterEntry,
-    SystemInfo,
+    SystemInfo, UserExpiryEvent,
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -48,4 +48,6 @@ pub enum EventMessage {
     /// The metadata queue counts changed on the server. Views re-read
     /// the list and statistics over HTTP.
     MetadataQueueChanged,
+    /// An API-proxy user is approaching or past their expiry date.
+    UserExpiry(UserExpiryEvent),
 }

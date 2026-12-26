@@ -322,6 +322,13 @@ pub fn context_for(event: &NotificationEvent) -> serde_json::Value {
             root.insert("recording".to_string(), fields.clone());
             root.insert("message".to_string(), event.title.clone().into());
         }
+        id if id == registry::ACCOUNT_EXPIRY_SUMMARY => {
+            for key in ["providers", "users", "total"] {
+                if let Some(value) = fields.get(key) {
+                    root.insert(key.to_string(), value.clone());
+                }
+            }
+        }
         _ => {}
     }
     serde_json::Value::Object(root)

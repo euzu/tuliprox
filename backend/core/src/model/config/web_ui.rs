@@ -66,10 +66,21 @@ pub struct WebUiConfig {
     pub landing_page: Option<ViewType>,
     pub stream_info: Option<StreamInfoConfig>,
     pub player_api_enabled: Option<bool>,
+    pub expiry_days: u32,
 }
 
 impl WebUiConfig {
     pub fn player_api_enabled(&self) -> bool { self.player_api_enabled.unwrap_or(self.user_ui_enabled) }
+
+    /// Period in days of the dashboard "Expiring soon" card.
+    #[must_use]
+    pub fn expiry_days(&self) -> u32 {
+        if self.expiry_days == 0 {
+            shared::defaults::default_expiry_days()
+        } else {
+            self.expiry_days
+        }
+    }
 
     pub fn prepare(&mut self, config_path: &str) -> Result<(), TuliproxError> {
         if let Some(web_auth) = &mut self.auth {
@@ -149,6 +160,7 @@ impl From<&WebUiConfigDto> for WebUiConfig {
             landing_page: dto.landing_page,
             stream_info: dto.stream_info.as_ref().map(Into::into),
             player_api_enabled: dto.player_api_enabled,
+            expiry_days: dto.expiry_days,
         }
     }
 }
@@ -168,6 +180,7 @@ impl From<&WebUiConfig> for WebUiConfigDto {
             combine_views_stats_streams: instance.combine_views_stats_streams,
             landing_page: instance.landing_page,
             stream_info,
+            expiry_days: instance.expiry_days,
         }
     }
 }

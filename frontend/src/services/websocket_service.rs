@@ -568,6 +568,9 @@ impl WebSocketService {
                 // The metadata queue view re-reads list and counts over HTTP.
                 event_service.broadcast(EventMessage::MetadataQueueChanged);
             }
+            ProtocolMessage::UserExpiryResponse(event) => {
+                event_service.broadcast(EventMessage::UserExpiry(event));
+            }
         }
         None
     }

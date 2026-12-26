@@ -3,6 +3,7 @@ use crate::{
         api_utils::{internal_server_error, json_or_bin_response, try_unwrap_body},
         auth_middleware::permission_layer,
         endpoints::{
+            expirations_api::{expirations_api_register_unprotected, expirations_api_register_with_permissions},
             extract_accept_header::ExtractAcceptHeader,
             failover_api::{failover_api_register_unprotected, failover_api_register_with_permissions},
             library_api::library_api_register,
@@ -254,6 +255,7 @@ pub fn v1_api_register(
             .merge(super::jobs_api::jobs_api_register_with_permissions(app_state))
             .merge(subsonic_scrobbling_api_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(super::maintenance_api::maintenance_api_register_with_permissions(app_state))
+            .merge(expirations_api_register_with_permissions(app_state))
             .merge(super::metadata_queue_api::metadata_queue_api_register_with_permissions(app_state))
             .merge(super::plugins_api::plugins_api_register_with_permissions(app_state))
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_with_permissions(app_state))
@@ -288,6 +290,7 @@ pub fn v1_api_register(
             .merge(super::jobs_api::jobs_api_register_unprotected())
             .merge(subsonic_scrobbling_api_register(axum::routing::Router::new()))
             .merge(super::maintenance_api::maintenance_api_register_unprotected())
+            .merge(expirations_api_register_unprotected())
             .merge(super::metadata_queue_api::metadata_queue_api_register_unprotected())
             .merge(super::plugins_api::plugins_api_register_unprotected())
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_unprotected())

@@ -225,6 +225,7 @@ web_ui:
 | `player_server`               | String | `default`   | Determines which virtual server block from `api-proxy.yml` is used to construct the streaming URLs when playing a channel directly within the Web UI player.                                                                                                                                                                                                                                                         |
 | `kick_secs`                   | Int    | `90`        | **Background:** When you kick a user via the Dashboard, they are not only disconnected but hard-blocked at the IP/User level for X seconds. This prevents their IPTV player's auto-reconnect logic from instantly stealing the provider slot back.                                                                                                                                                                   |
 | `combine_views_stats_streams` | Bool   | `false`     | Combines the "Server Stats" and "Active Streams" views into a single unified window in the UI.                                                                                                                                                                                                                                                                                                                       |
+| `expiry_days`                 | Int    | `7`         | Period of the "Expiring soon" card on the dashboard in days (1 to 90). It lists provider accounts and users whose date is inside the period, expired ones stay for the same time.                                                                                                                                                                                                                                    |
 | `landing_page`                | String | `dashboard` | Set the initial landing page for the webui. Possible values are `dashboard`, `stats`, `streams`, `stream_history`, `users`, `plans`, `config`, `source_editor`, `mappings`, `templates`, `playlist_update`, `playlist_stats`, `playlist_settings`, `playlist_explorer`, `playlist_epg`, `failover_groups`, `recording_library`, `recording_rules`, `plugins`, `metadata_queue`, `logs`, `jobs`, `rbac`, `web_player` |
 | `stream_info`                 | Object | `null`      | Optional visibility controls for fields shown in the active stream display. If omitted, or if all nested `hide_*` flags are `false`, the default dashboard view is unchanged.                                                                                                                                                                                                                                        |
 
@@ -887,6 +888,9 @@ negative pattern does, so `["*", "!system.info"]` reads the way it looks.
 | `user.created`                    | info             | An API-proxy user account was created.                                                                                                           |
 | `user.updated`                    | info             | An API-proxy user account was changed.                                                                                                           |
 | `user.deleted`                    | warn             | An API-proxy user account was deleted.                                                                                                           |
+| `user.expiring`                   | warn             | An API-proxy user account is approaching its expiry date.                                                                                        |
+| `user.expired`                    | warn             | An API-proxy user account has expired.                                                                                                           |
+| `account.expiry.summary`          | info             | A daily summary of provider accounts and users expiring soon.                                                                                    |
 | `auth.sign_in.succeeded`          | info             | A principal signed in and was issued a token.                                                                                                    |
 | `auth.sign_in.failed`             | warn             | A sign-in was rejected. Deduplicated per principal and address, so a password-guessing run notifies once rather than per attempt.                |
 | `auth.sign_in.throttled`          | warn             | A sign-in was refused without checking credentials because the caller is backing off after repeated failures.                                    |
@@ -1314,6 +1318,41 @@ Channel secrets - the Telegram bot token, Pushover token and user key, ntfy and 
 secret, and any `Authorization`-style REST header - are masked as `********` when the configuration is read back
 through the API. Leaving a masked value untouched when you save keeps the stored secret; replacing it writes the new
 one through.
+
+### 5.7 Expiring Accounts (`messaging.expiry`)
+
+Tuliprox tells you before a provider account or an API-proxy user expires. The block is optional, without it the
+defaults apply.
+
+```yaml
+messaging:
+  notify_on: [ "provider.account.*", "user.expiring", "user.expired", "account.expiry.summary" ]
+  expiry:
+    warn_days: 3            # lead time of provider.account.expiring and user.expiring, 1 to 90
+    daily_summary: "08:00"  # local time, leave it out to send no summary (default)
+    summary_days: 7         # what the summary covers, 1 to 90
+```
+
+* `user.expiring` and `user.expired` are sent once per user and expiry date, also across restarts. A new date starts
+  over. Users with the status `Banned`, `Disabled` or `Pending` are left out, and so is a user who had expired more than
+  24 hours before Tuliprox first saw it.
+* `account.expiry.summary` is one message per day at or after `daily_summary`, only when something is due. It names the
+  provider accounts first and then the users, with the date and the days left.
+* Only the dates in the configuration are read. No provider is asked for this, and `warn_days` does not change how often
+  Tuliprox refreshes the dates.
+
+Templates of the user events read `{{body}}` or the single values `event.fields.state`, `event.fields.username`,
+`event.fields.target` and `event.fields.expires_at`. The summary has its lines in `{{body}}`, and also the lists
+`providers` and `users` (each entry with `name`, `group`, `expires_at`, `date`, `days_left` and `expired`) and `total`:
+
+```yaml
+messaging:
+  telegram:
+    templates:
+      account.expiry.summary: "{{total}} accounts:{{#each providers}} {{name}} {{date}}{{/each}}{{#each users}} {{name}} {{date}}{{/each}}"
+```
+
+The dashboard card "Expiring soon" shows the same accounts, its period is `web_ui.expiry_days`.
 
 ## 6. Video & Web Search (`video`)
 

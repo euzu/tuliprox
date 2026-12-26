@@ -1,6 +1,9 @@
 use crate::{
     apply_flags, create_bitset,
-    defaults::{default_as_true, default_kick_secs, is_default_kick_secs, is_false, is_true},
+    defaults::{
+        default_as_true, default_expiry_days, default_kick_secs, is_default_expiry_days, is_default_kick_secs,
+        is_false, is_true,
+    },
     error::TuliproxError,
     model::{view_type::ViewType, WebAuthConfigDto},
     utils::{is_blank_optional_str, is_blank_optional_string},
@@ -172,6 +175,10 @@ pub struct WebUiConfigDto {
     pub landing_page: Option<ViewType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_info: Option<StreamInfoConfigDto>,
+    /// Period in days of the dashboard "Expiring soon" card. Must be in
+    /// [1, 90]. Defaults to `7`.
+    #[serde(default = "default_expiry_days", skip_serializing_if = "is_default_expiry_days")]
+    pub expiry_days: u32,
 }
 
 impl Default for WebUiConfigDto {
@@ -188,6 +195,7 @@ impl Default for WebUiConfigDto {
             combine_views_stats_streams: false,
             landing_page: None,
             stream_info: None,
+            expiry_days: default_expiry_days(),
         }
     }
 }
@@ -207,6 +215,7 @@ impl WebUiConfigDto {
                 || self.content_security_policy.as_ref().is_some_and(ContentSecurityPolicyConfigDto::is_empty))
             && (self.auth.is_none() || self.auth.as_ref().is_some_and(super::web_auth::WebAuthConfigDto::is_empty))
             && (self.stream_info.is_none() || self.stream_info.as_ref().is_some_and(StreamInfoConfigDto::is_empty))
+            && self.expiry_days == default_expiry_days()
     }
 
     pub fn clean(&mut self) {
@@ -255,6 +264,12 @@ impl WebUiConfigDto {
         }
         if let Some(csp) = &self.content_security_policy {
             csp.validate()?;
+        }
+        if !(1..=90).contains(&self.expiry_days) {
+            return Err(TuliproxError::ConfigWebUi(format!(
+                "web_ui.expiry_days must be in [1, 90], got {}",
+                self.expiry_days
+            )));
         }
         Ok(())
     }
@@ -311,6 +326,25 @@ mod tests {
         let dto = WebUiConfigDto::default();
 
         assert_eq!(dto.landing_page, None);
+    }
+
+    #[test]
+    fn web_ui_expiry_days_defaults_and_validates() {
+        let dto = WebUiConfigDto::default();
+        assert_eq!(dto.expiry_days, 7);
+        assert!(dto.is_empty());
+
+        let mut dto = WebUiConfigDto { expiry_days: 30, ..WebUiConfigDto::default() };
+        assert!(!dto.is_empty());
+        dto.prepare().expect("prepare");
+        let round_trip: WebUiConfigDto =
+            serde_json::from_str(&serde_json::to_string(&dto).expect("serialize")).expect("deserialize");
+        assert_eq!(round_trip.expiry_days, 30);
+
+        for days in [0, 91] {
+            let mut dto = WebUiConfigDto { expiry_days: days, ..WebUiConfigDto::default() };
+            assert!(dto.prepare().is_err(), "days={days}");
+        }
     }
 
     #[test]

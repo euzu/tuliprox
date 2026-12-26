@@ -58,6 +58,11 @@ pub const USER_CONNECTION_DENIED: EventId = EventId::new("user.connection.denied
 pub const USER_CREATED: EventId = EventId::new("user.created");
 pub const USER_UPDATED: EventId = EventId::new("user.updated");
 pub const USER_DELETED: EventId = EventId::new("user.deleted");
+pub const USER_EXPIRING: EventId = EventId::new("user.expiring");
+pub const USER_EXPIRED: EventId = EventId::new("user.expired");
+
+// ---- expiry summary ---------------------------------------------------
+pub const ACCOUNT_EXPIRY_SUMMARY: EventId = EventId::new("account.expiry.summary");
 
 // ---- authentication --------------------------------------------------
 pub const AUTH_SIGN_IN_SUCCEEDED: EventId = EventId::new("auth.sign_in.succeeded");
@@ -230,6 +235,21 @@ pub const ALL: &[EventDescriptor] = &[
             id: USER_DELETED,
             severity: Severity::Warn,
             description: "An API-proxy user account was deleted.",
+        },
+        EventDescriptor {
+            id: USER_EXPIRING,
+            severity: Severity::Warn,
+            description: "An API-proxy user account is approaching its expiry date.",
+        },
+        EventDescriptor {
+            id: USER_EXPIRED,
+            severity: Severity::Warn,
+            description: "An API-proxy user account has expired.",
+        },
+        EventDescriptor {
+            id: ACCOUNT_EXPIRY_SUMMARY,
+            severity: Severity::Info,
+            description: "A daily summary of provider accounts and users expiring soon.",
         },
         EventDescriptor {
             id: AUTH_SIGN_IN_SUCCEEDED,
