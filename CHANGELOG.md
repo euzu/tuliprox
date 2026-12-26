@@ -4,8 +4,8 @@
 
 - Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
   page went back to the sign-in.
-- Fixed: rules of a failover group that were saved while a playlist update ran are used right after the update, not only
-  after the next one.
+- Fixed: a new order or policy of a failover group that was saved while a playlist update ran is used right after the
+  update, not only after the next one.
 - Fixed: the source of a shared failover stream stays known after the viewer who started it has left. After a switch by
   hand every web player on this stream goes on with the new source.
 - Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web

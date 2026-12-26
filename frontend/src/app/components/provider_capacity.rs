@@ -367,7 +367,7 @@ pub fn build_connection_rows(
     if let Some(map) = live {
         for (name, current) in map {
             // The live map keeps an account that was removed; it only matters while connections run on it.
-            if config.is_some() && (*current == 0 || configured.contains(name)) {
+            if *current == 0 || configured.contains(name) {
                 continue;
             }
             rows.push(ConnectionRow {
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn without_configuration_only_the_live_accounts_are_listed() {
-        let map = live(&[("beta", 2), ("alpha", 1)]);
+        let map = live(&[("beta", 2), ("alpha", 1), ("ended", 0)]);
 
         let rows = build_connection_rows(None, Some(&map), 1_000);
 

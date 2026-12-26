@@ -275,7 +275,10 @@ impl ActiveUserManager {
                 if stream_info.member_info.is_none() && stream_info.channel.shared {
                     if let Some(group_vid) = stream_info.channel.group_virtual_id {
                         let existing_member_info = connection_data.streams.iter().find_map(|s| {
+                            // A cached HLS session plays a member of its own.
                             if s.channel.shared
+                                && !s.preserved
+                                && s.channel.item_type == stream_info.channel.item_type
                                 && s.channel.target_id == stream_info.channel.target_id
                                 && s.channel.client_virtual_id() == group_vid
                             {

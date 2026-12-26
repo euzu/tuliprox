@@ -53,7 +53,7 @@ pub fn catalog_page_path(
 ) -> String {
     let CatalogPageFilter { group, search, field, regex, sort } = filter;
     let mut url = format!("{}?offset={offset}&limit={limit}", catalog_base_path(base_href, kind));
-    if let Some(group) = group.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(group) = group.filter(|value| !value.trim().is_empty()) {
         let _ = write!(url, "&group={}", percent_encode_unreserved(group));
     }
     if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {

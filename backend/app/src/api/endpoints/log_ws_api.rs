@@ -121,7 +121,13 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
 
     if auth_required {
         if let Some(token) = query.token.as_deref() {
-            stored_claims = check_token_auth(&app_state, token).await.ok();
+            match check_token_auth(&app_state, token).await {
+                Ok(claims) => stored_claims = Some(claims),
+                Err(refusal) => {
+                    refuse_log_socket(&mut socket, &refusal).await;
+                    return;
+                }
+            }
         }
         if stored_claims.is_none() {
             stored_claims = wait_for_socket_auth(&mut socket, &app_state).await;
@@ -432,6 +438,34 @@ mod tests {
                 TungMessage::Close(Some(close)) => assert_eq!(u16::from(close.code), 1008),
                 other => panic!("expected policy close, got: {other:?}"),
             }
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn log_socket_answers_a_refused_token_of_the_address_at_once() {
+        use futures::StreamExt as _;
+
+        let (state, web_auth) = log_socket_state();
+        let (addr, handle) = start_log_server(state).await;
+        for (name, version, expected) in [("alice", 0, LogWsMessage::Forbidden), ("bob", 1, LogWsMessage::Unauthorized)]
+        {
+            let token = crate::auth::create_jwt_web_user(
+                &web_auth,
+                name,
+                shared::model::PERM_ALL,
+                crate::model::WebAuthConfig::pwd_version_from_hash(&format!("{name}-secret")) + version,
+                shared::model::UserId::web(name),
+            )
+            .unwrap();
+            let url = format!("ws://{addr}/ws/logs?token={token}");
+            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+                .await
+                .expect("the answer must not wait for a message")
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.to_text().unwrap(), serde_json::to_string(&expected).unwrap());
         }
         handle.abort();
     }

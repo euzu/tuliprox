@@ -2081,7 +2081,13 @@ async fn a_joining_viewer_keeps_the_member_of_the_shared_group_stream_known() {
     manager.bind_member("alice", "tok-alice", binding).await;
 
     let mut addrs = Vec::new();
-    for (uid, name, token) in [(1, "alice", "tok-alice"), (2, "bob", "tok-bob")] {
+    let hls = shared::model::StreamChannel { item_type: shared::model::PlaylistItemType::LiveHls, ..channel.clone() };
+    for (uid, name, token, channel, member) in [
+        (1, "alice", "tok-alice", &channel, Some(200)),
+        (2, "bob", "tok-bob", &channel, Some(200)),
+        (3, "carol", "tok-carol", &hls, None),
+        (4, "alice", "tok-alice-hls", &hls, None),
+    ] {
         let user = super::test_user_credentials(name, 2, 0);
         let addr: SocketAddr = format!("127.0.0.1:{}", 55430 + uid).parse().unwrap();
         let fingerprint = Fingerprint::new(format!("fp-{uid}"), "127.0.0.1".to_string(), addr);
@@ -2098,19 +2104,35 @@ async fn a_joining_viewer_keeps_the_member_of_the_shared_group_stream_known() {
                 soft_priority: user.soft_priority,
                 fingerprint: &fingerprint,
                 provider: "provider-1".intern(),
-                stream_channel: &channel,
+                stream_channel: channel,
                 user_agent: Cow::Borrowed("ua"),
                 session_token: Some(token),
                 history: HistoryDecision::default(),
             })
             .await
             .expect("stream should register");
-        assert_eq!(stream.member_info.and_then(|member| member.member_vid), Some(200), "{name}");
+        assert_eq!(stream.member_info.and_then(|member| member.member_vid), member, "{token}");
         addrs.push(addr);
     }
 
+    let moved = shared::model::StreamMemberInfo {
+        title: "Member 2".into(),
+        input_name: "member-input".into(),
+        provider: "provider-2".into(),
+        member_vid: Some(201),
+    };
+    manager.update_shared_group_provider(target_id, 100, "provider-2".into(), Some(moved)).await;
+    let mut members: Vec<_> = manager
+        .active_streams()
+        .await
+        .into_iter()
+        .map(|stream| (stream.uid, stream.member_info.and_then(|member| member.member_vid)))
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members.iter().map(|(_, member)| *member).collect::<Vec<_>>(), [Some(201), Some(201), None, None]);
+
     manager.release_connection(&addrs[0]).await;
-    assert_eq!(manager.shared_group_member(target_id, 100).await, Some(200));
+    assert_eq!(manager.shared_group_member(target_id, 100).await, Some(201));
     manager.release_connection(&addrs[1]).await;
     assert_eq!(manager.shared_group_member(target_id, 100).await, None);
 }

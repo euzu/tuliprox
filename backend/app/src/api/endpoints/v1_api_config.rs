@@ -686,6 +686,25 @@ fn restore_written_scrobbling(incoming: &mut ConfigDto, written: &ConfigDto) {
     }
 }
 
+/// Shows `${env:VAR}` in the filters as written, so a later save keeps the reference and not its value.
+fn restore_written_filters(incoming: &mut ConfigDto, written: &ConfigDto) {
+    fn filters(config: &mut ConfigDto) -> [Option<&mut Option<String>>; 2] {
+        let history = config.reverse_proxy.as_mut().and_then(|proxy| proxy.stream_history.as_mut());
+        [
+            history.map(|history| &mut history.filter),
+            config.web_player.as_mut().map(|player| &mut player.progress_filter),
+        ]
+    }
+    let mut written = written.clone();
+    for (incoming, written) in filters(incoming).into_iter().zip(filters(&mut written)) {
+        if let (Some(incoming), Some(written)) = (incoming, written) {
+            if written.as_deref().is_some_and(|text| text.contains("${env:")) {
+                *incoming = written.take();
+            }
+        }
+    }
+}
+
 /// Restores stored scrobbling secrets on a save where the page sends
 /// them back masked, and keeps a written `${env:VAR}` reference when
 /// a client echoes its resolved value back. A genuinely edited value
@@ -925,6 +944,7 @@ async fn compile_config_filters(
     cfg: &ConfigDto,
 ) -> Result<crate::model::Config, TuliproxError> {
     let mut config = crate::model::Config::from(cfg);
+    let as_sent = config.clone();
     config.resolve_filter_texts();
     if !config.has_filters() {
         return Ok(config);
@@ -934,7 +954,12 @@ async fn compile_config_filters(
     paths.template_file_path = None;
     paths.mapping_file_path = None;
     let templates = ConfigFile::load_prepared_global_templates_with_config(&paths, &config).await?;
-    let filters = config.compile_filters(templates.as_deref())?;
+    // The message quotes the filter, so it is made from the text as it was sent, without the values of variables.
+    let filters = config.compile_filters(templates.as_deref()).map_err(|_| {
+        as_sent.compile_filters(templates.as_deref()).err().unwrap_or_else(|| {
+            TuliproxError::ConfigBase("A filter is invalid after its `${env:VAR}` references are replaced".to_string())
+        })
+    })?;
     config.set_filters(filters);
     Ok(config)
 }
@@ -1569,6 +1594,7 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
         Ok(mut app_config) => {
             restore_written_plugin_lists(&mut app_config.config, &written);
             restore_written_scrobbling(&mut app_config.config, &written);
+            restore_written_filters(&mut app_config.config, &written);
             if let Ok(written_sources) =
                 crate::config_loader::read_sources_file_from_path(Path::new(&sources_file_path), false, false, None)
                     .await
@@ -5214,6 +5240,18 @@ mod tests {
         super::apply_config_filters(&app, &super::compile_config_filters(&app, &sent).await.unwrap());
         assert_eq!(live().as_deref(), Some("Group = \"Movies\""));
         assert!(app.app_config.config.load().web_player.as_ref().unwrap().progress_filter.is_some());
+
+        // The page gets the reference back, not the value.
+        let mut read = config(Some("Group = \"Movies\""));
+        super::restore_written_filters(&mut read, &sent);
+        assert_eq!(read, sent);
+        let mut read = config(Some("Group = \"Movies\""));
+        super::restore_written_filters(&mut read, &config(Some("Group = \"Movies\"")));
+        assert_eq!(read, config(Some("Group = \"Movies\"")));
+
+        let broken = config(Some("Group = \"${env:TULIPROX_TEST_FILTER_GROUP}\" AND Group ~ \"[\""));
+        let message = super::compile_config_filters(&app, &broken).await.unwrap_err().to_string();
+        assert!(!message.contains("Movies"), "{message}");
 
         super::apply_config_filters(&app, &super::compile_config_filters(&app, &config(None)).await.unwrap());
         assert_eq!(live(), None);

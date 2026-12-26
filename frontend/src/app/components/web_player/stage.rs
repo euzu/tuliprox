@@ -200,6 +200,16 @@ impl Wish {
             failed_sources: self.failed_sources.clone(),
         })
     }
+
+    /// The page goes away: notes the place for the return and gives the session to stop. The session stays noted, so
+    /// that the next start replaces it when the stop is still on its way.
+    fn leave(&mut self, reached: Option<u32>) -> Option<String> {
+        if let Some(progress) = self.progress.as_mut() {
+            progress.start_secs = reached.or(progress.start_secs);
+        }
+        self.left = true;
+        self.session.clone()
+    }
 }
 
 /// How long the server may take to tell whether it still keeps the session.
@@ -653,7 +663,15 @@ impl Player {
     async fn start(&self, request: WebPlayerStartDto) -> Shown {
         match self.service.start(&request).await {
             Ok(Some(session)) => {
-                self.wish.borrow_mut().session = Some(session.session_id.clone());
+                let left = {
+                    let mut wish = self.wish.borrow_mut();
+                    wish.session = Some(session.session_id.clone());
+                    wish.left
+                };
+                if left {
+                    // The page went away while this start was on its way.
+                    media::stop_on_leave(&self.service.session_path(&session.session_id), get_token());
+                }
                 Shown::Playing(Rc::new(session))
             }
             Ok(None) => Shown::Failed(Problem::Server),
@@ -697,25 +715,25 @@ impl Player {
     }
 
     fn leave_page(&self) {
+        // Saving the place forgets it, so it is read first.
+        let reached = self.progress.state.borrow().reached_secs();
         self.progress.leave_page();
-        let session = {
-            let mut wish = self.wish.borrow_mut();
-            wish.left = true;
-            wish.session.take()
-        };
+        let session = self.wish.borrow_mut().leave(reached);
         if let Some(session) = session {
             media::stop_on_leave(&self.service.session_path(&session), get_token());
         }
     }
 
-    /// Starts the stopped title again when the page comes back.
+    /// Starts the stopped title again when the page comes back, with the source that was chosen.
     fn return_page(self: &Rc<Self>) {
         let (left, title, progress) = {
             let mut wish = self.wish.borrow_mut();
             (std::mem::take(&mut wish.left), wish.title.clone(), wish.progress)
         };
         if let Some(title) = title.filter(|title| restarts_on_return(left, Some(title))) {
-            self.retry(title, progress);
+            self.progress.start_title(progress);
+            self.part.set(None);
+            self.change(Some(title), progress.and_then(|progress| progress.start_secs), None);
         }
     }
 }
@@ -1769,6 +1787,29 @@ mod tests {
         assert!(!restarts_on_return(false, Some(&film)), "never left");
         assert!(!restarts_on_return(true, None), "no title wanted");
         assert!(!restarts_on_return(true, Some(&archive)), "the archive player starts it");
+    }
+
+    #[test]
+    fn leaving_keeps_the_place_the_source_and_the_session_to_replace() {
+        let target = PlayProgressTarget {
+            kind: shared::model::WatchProgressKind::Movie,
+            item_id: 7,
+            series_id: None,
+            start_secs: Some(500),
+        };
+        let mut wish = Wish {
+            title: Some(WebPlayerTitleDto::VirtualId(7)),
+            progress: Some(target),
+            picked: Some(8),
+            session: Some("s1".to_string()),
+            ..Wish::default()
+        };
+        assert_eq!(wish.leave(Some(800)).as_deref(), Some("s1"));
+        assert_eq!(wish.progress.and_then(|progress| progress.start_secs), Some(800));
+        let request = wish.request().expect("still wanted");
+        assert_eq!((request.title, request.replaces.as_deref()), (WebPlayerTitleDto::VirtualId(8), Some("s1")));
+        wish.leave(None);
+        assert_eq!(wish.progress.and_then(|progress| progress.start_secs), Some(800), "no picture, the place stays");
     }
 
     #[test]
