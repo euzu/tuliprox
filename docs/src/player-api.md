@@ -1099,7 +1099,7 @@ A live channel can be a failover group. While the browser can play every member 
 such and keeps its shared stream and its order by quality. Otherwise the server picks the first member the browser can
 play. When the picture fails although the server expected it to play, add the `source` of the answer to `failed_sources`
 and start again with `replaces`: the server then goes through the members in order and skips the ones in the list. If no
-member is left, the answer is the refusal of the first member that was checked, or `unsupported_video`. The `title` stays
+member is left, the answer is the refusal of the first member that was checked, or `source_failed`. The `title` stays
 the name of the group.
 
 The id of a member can be played directly, for example after the user picked it from `sources`. It is only replaced by

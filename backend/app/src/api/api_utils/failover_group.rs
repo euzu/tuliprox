@@ -128,6 +128,9 @@ pub(crate) fn group_shared_key(target_id: u16, group_vid: u32) -> String { forma
 
 /// The member a web player session plays or nothing, when its title is a member of `group` without an archive.
 pub(crate) fn fixed_member_index(app_state: &AppState, group: &FailoverGroupRecord, session_id: &str) -> Option<usize> {
+    if group.members.len() < 2 {
+        return None;
+    }
     let session = app_state.player_sessions.get(session_id)?;
     let PlayerTitle::Playlist(item) = &session.title else { return None };
     if item.archive.is_some() {
@@ -166,10 +169,15 @@ pub(crate) fn plays_fixed_member(app_state: &AppState, group_vid: Option<u32>, f
     matches!(&session.title, PlayerTitle::Playlist(item) if item.archive.is_none() && item.virtual_id != group_vid)
 }
 
+/// A cached HLS session counts as shared too, but it has a source of its own.
+pub(crate) fn reads_shared_transport_stream(channel: &StreamChannel) -> bool {
+    channel.shared && channel.item_type == PlaylistItemType::Live
+}
+
 /// Ends the shared streams of web player sessions fixed to another member of `group` than the one that plays now.
 pub(crate) async fn end_fixed_member_streams(app_state: &AppState, group: &FailoverGroupRecord, playing_vid: u32) {
     for stream in app_state.active_users.get_all_active_streams().await {
-        if !stream.channel.shared {
+        if !reads_shared_transport_stream(&stream.channel) {
             continue;
         }
         let Some(token) = stream.session_token.as_deref() else { continue };

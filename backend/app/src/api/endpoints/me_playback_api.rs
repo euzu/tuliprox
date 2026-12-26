@@ -369,7 +369,8 @@ async fn plan_group_live(
         None
     };
     if playable.is_empty() {
-        return Err(first_refusal.unwrap_or(WebPlayerRefusalDto::UnsupportedVideo));
+        // Without a refusal every member has failed before, which a later try may change.
+        return Err(first_refusal.unwrap_or(WebPlayerRefusalDto::SourceFailed));
     }
     let chosen = playable.swap_remove(as_group.unwrap_or_default());
     Ok(if as_group.is_some() { ChosenSource { played_vid: group_vid, member_vid: running, ..chosen } } else { chosen })

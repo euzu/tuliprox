@@ -438,7 +438,7 @@ async fn failover_group_plays_as_such_until_it_failed_then_member_by_member() {
 }
 
 #[tokio::test]
-async fn failover_group_with_all_members_failed_returns_unsupported_video() {
+async fn failover_group_with_all_members_failed_returns_source_failed() {
     let env =
         GroupPlaybackEnv::builder(&["solis", "xandar"]).hls().with_member_video_codecs(&[Some("h264"), Some("h264")]);
     let player = PlayerEnv::new(env.build().await, 2, true);
@@ -446,7 +446,7 @@ async fn failover_group_with_all_members_failed_returns_unsupported_video() {
     let xandar_vid = player.env.member_vid("xandar");
 
     let response = player.start_with_failed_sources(player.env.group_vid, None, &[solis_vid, xandar_vid]).await;
-    assert_eq!(refusal(response).await, (StatusCode::UNPROCESSABLE_ENTITY, WebPlayerRefusalDto::UnsupportedVideo));
+    assert_eq!(refusal(response).await, (StatusCode::BAD_GATEWAY, WebPlayerRefusalDto::SourceFailed));
 
     // When only the first member failed and the remaining member is refused, its refusal is returned.
     let no_hls_client = r#"{"hls":false,"containers":["mp4"],"video":["h264"],"audio":["aac"]}"#;

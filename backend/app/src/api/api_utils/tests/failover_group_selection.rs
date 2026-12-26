@@ -11,8 +11,8 @@ use arc_swap::ArcSwap;
 use shared::{
     model::{
         AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, FailoverGroupsConfig, InputType,
-        MemberSelectorDto, PlaylistItemType, ReverseProxyConfigDto, StreamConfigDto, TargetFailoverOverridesDto,
-        VirtualId, XtreamCluster,
+        MemberSelectorDto, PlaylistItemType, ReverseProxyConfigDto, StreamChannel, StreamConfigDto,
+        TargetFailoverOverridesDto, VirtualId, XtreamCluster,
     },
     utils::Internable,
 };
@@ -511,4 +511,15 @@ async fn only_member_in_exclude_fails_at_once() {
     let result = acquire_group_member(&env.app_state, req).await;
     assert!(matches!(result, Err(GroupSelectionFailure::NoCandidate)));
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn only_viewers_of_the_shared_transport_stream_follow_its_member() {
+    let reads = |shared, item_type| {
+        let channel = StreamChannel { shared, item_type, ..StreamChannel::default() };
+        crate::api::api_utils::failover_group::reads_shared_transport_stream(&channel)
+    };
+    assert!(reads(true, PlaylistItemType::Live));
+    assert!(!reads(false, PlaylistItemType::Live));
+    assert!(!reads(true, PlaylistItemType::LiveHls), "cached HLS switches on its own");
 }
