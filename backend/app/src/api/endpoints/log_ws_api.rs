@@ -442,11 +442,17 @@ mod tests {
         state.auth.token_revocations.revoke_subject(&shared::model::UserId::web("bob"), i64::MAX).await.unwrap();
         tokio::time::advance(std::time::Duration::from_secs(6)).await;
 
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), socket.next())
-            .await
-            .expect("socket must close after the revocation")
-            .unwrap()
-            .unwrap();
+        // Other tests log into the same stream, their lines may arrive before the close.
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                if !matches!(frame, TungMessage::Text(_)) {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("socket must close after the revocation");
         match frame {
             TungMessage::Close(Some(close)) => assert_eq!(u16::from(close.code), 1008),
             other => panic!("expected policy close, got: {other:?}"),
