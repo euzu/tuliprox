@@ -1,13 +1,30 @@
-use crate::api::{auth_middleware::ApiUserContext, endpoints::list_etag::if_none_match_matches, model::AppState};
+use crate::api::{
+    api_utils::visible_recording_by_vod_id,
+    auth_middleware::ApiUserContext,
+    endpoints::{
+        list_etag::if_none_match_matches, me_shelf_api::episode_series_id, recording_api::AppRecordingVisibility,
+    },
+    model::AppState,
+};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json, Router,
 };
-use shared::model::{PlayerEvent, WatchProgressKind, WatchProgressUpdateDto};
+use shared::{
+    foundation::ValueProvider,
+    model::{
+        PlayerEvent, PlaylistItem, PlaylistItemHeader, PlaylistItemType, WatchProgressKind, WatchProgressUpdateDto,
+        XtreamCluster,
+    },
+};
 use std::sync::Arc;
-use tuliprox_repository::watch_progress_repository::{ProgressWrite, MAX_PROGRESS_ENTRIES_PER_USER};
+use tuliprox_dvr::recording::recording_queue::RecordingVodEntry;
+use tuliprox_repository::{
+    load_target_playlist_item,
+    watch_progress_repository::{ProgressWrite, MAX_PROGRESS_ENTRIES_PER_USER},
+};
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ProgressListQuery {
@@ -126,6 +143,65 @@ pub async fn post_me_progress_late(
     store_progress(&app_state, &api_user, kind, item_id, body).await
 }
 
+/// Whether `web_player.progress_filter` lets the position of a title be stored.
+///
+/// An episode is judged by its series. A title that is not found is stored, the filter says nothing about it.
+async fn is_wanted(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    kind: WatchProgressKind,
+    item_id: u32,
+    series_id: Option<u32>,
+) -> bool {
+    let config = app_state.app_config.config.load_full();
+    let Some(filter) = config.web_player.as_ref().and_then(|web_player| web_player.progress_filter.clone()) else {
+        return true;
+    };
+    let load = |virtual_id, cluster| {
+        let target = &api_user.target;
+        async move {
+            load_target_playlist_item(virtual_id, &app_state.app_config, &app_state.playlists, target, Some(cluster))
+                .await
+                .map(|item| item.to_playlist_item())
+        }
+    };
+    let item = match kind {
+        WatchProgressKind::Movie => load(item_id, XtreamCluster::Video).await,
+        WatchProgressKind::Episode => {
+            let series = match episode_series_id(app_state, &api_user.target, item_id).await.or(series_id) {
+                Some(series_id) => load(series_id, XtreamCluster::Series).await,
+                None => None,
+            };
+            match series {
+                Some(series) => Some(series),
+                None => load(item_id, XtreamCluster::Series).await,
+            }
+        }
+        WatchProgressKind::Recording => {
+            let visibility = AppRecordingVisibility::new(app_state);
+            visible_recording_by_vod_id(app_state, &api_user.user, item_id, &visibility)
+                .await
+                .map(|entry| recorded_item(&entry))
+        }
+    };
+    item.is_none_or(|item| filter.filter(&ValueProvider { pli: &item, match_as_ascii: false }))
+}
+
+/// What a filter can read of a recording: its title, the name of the channel and the group.
+fn recorded_item(entry: &RecordingVodEntry) -> PlaylistItem {
+    let recording = &entry.recording;
+    PlaylistItem {
+        header: PlaylistItemHeader {
+            title: entry.title.as_str().into(),
+            name: recording.channel_name.as_deref().unwrap_or(&entry.title).into(),
+            group: recording.group.as_deref().unwrap_or_default().into(),
+            item_type: PlaylistItemType::Video,
+            xtream_cluster: XtreamCluster::Video,
+            ..Default::default()
+        },
+    }
+}
+
 async fn store_progress(
     app_state: &AppState,
     api_user: &ApiUserContext,
@@ -139,6 +215,9 @@ async fn store_progress(
     };
     if item_id == 0 {
         return (StatusCode::BAD_REQUEST, "invalid_item_id").into_response();
+    }
+    if !is_wanted(app_state, api_user, kind, item_id, body.series_id).await {
+        return StatusCode::NO_CONTENT.into_response();
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let app_config = Arc::clone(&app_state.app_config);

@@ -11,7 +11,7 @@ use bytes::Bytes;
 use shared::{model::UserConnectionPermission, utils::Internable};
 use std::{borrow::Cow, net::SocketAddr, sync::Arc, time::Duration};
 use tuliprox_core::model::{SharedSubscriberId, RECORDING_PROXY_USERNAME};
-use tuliprox_session::{PlaybackLifecycle, SharedStreamCtx, SharedStreamManager};
+use tuliprox_session::{HistoryDecision, PlaybackLifecycle, SharedStreamCtx, SharedStreamManager};
 
 async fn register_test_shared_stream(
     app_state: &Arc<crate::api::model::AppState>,
@@ -108,6 +108,7 @@ async fn test_free_shared_join_admission_and_max_limit() {
             stream_channel: &channel_a,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-a"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream A should register");
@@ -220,6 +221,7 @@ async fn test_free_shared_join_feature_off_fallback() {
             stream_channel: &channel_a,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-a-off"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream A should register");
@@ -294,6 +296,7 @@ async fn test_paid_viewer_leaves_conversion_with_free_slot() {
             stream_channel: &channel_a,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-a-conv"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream A should register");
@@ -393,6 +396,7 @@ async fn test_paid_viewer_leaves_conversion_without_free_slot() {
             stream_channel: &channel_a,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-a-noslot"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream A should register");
@@ -510,6 +514,7 @@ async fn test_recording_subscriber_keeps_free_joiner_free() {
             stream_channel: &channel_a,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-a-rec"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream A should register");
@@ -600,6 +605,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_with_free_slots_converts_exact
             stream_channel: &channel_b_other,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-b-other"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream B other should register");
@@ -666,6 +672,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_with_free_slots_converts_exact
             stream_channel: &channel_c_other,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-c-other"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream C other should register");
@@ -797,6 +804,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_without_free_slots_releases_on
             stream_channel: &channel_b_other,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-b-other-noslot"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream B other should register");
@@ -863,6 +871,7 @@ async fn test_paid_viewer_leaves_two_free_joiners_without_free_slots_releases_on
             stream_channel: &channel_c_other,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-c-other-noslot"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream C other should register");
@@ -983,6 +992,7 @@ async fn test_departed_free_joiner_before_settlement_not_admitted() {
             stream_channel: &channel_other,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("session-departed-other"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream other should register");

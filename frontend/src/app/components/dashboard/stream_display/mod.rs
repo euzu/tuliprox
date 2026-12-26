@@ -641,6 +641,7 @@ mod tests {
             preserved: false,
             previous_session_id: None,
             member_info: None,
+            record_history: false,
         }
     }
 

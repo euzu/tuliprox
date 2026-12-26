@@ -940,7 +940,8 @@
       "STREAM_HISTORY_ENABLED": "Enables persistent stream lifecycle telemetry. Tuliprox records successful connects, disconnects, and startup failures into daily history files.",
       "STREAM_HISTORY_BATCH_SIZE": "Number of history records buffered before a writer block is flushed to disk. Higher values reduce write frequency, lower values make records visible sooner.",
       "STREAM_HISTORY_RETENTION_DAYS": "How many UTC day partitions of stream history are kept before old files are pruned.",
-      "STREAM_HISTORY_DIRECTORY": "Directory used for stream history files. Relative paths are resolved against storage_dir."
+      "STREAM_HISTORY_DIRECTORY": "Directory used for stream history files. Relative paths are resolved against storage_dir.",
+      "STREAM_HISTORY_FILTER": "Hangi yayınların yayın geçmişine yazılacağını ve QoS'ta sayılacağını sınırlayan filtre ifadesi. Tüm yayınları kaydetmek için boş bırakın. Eklenti çağrılarına izin verilmez."
     },
     "QOS_AGGREGATION_CONFIG": {
       "ENABLED": "Enables the background QoS aggregation worker. It only has an effect when stream history is enabled.",
@@ -1326,6 +1327,7 @@
       "MAX_TRANSCODES": "Aynı anda kaç ffmpeg kod dönüştürmesinin çalışabileceği. En az 1 olmalıdır."
     },
     "WEB_PLAYER_CONFIG": {
+      "PROGRESS_FILTER": "Konumlar yalnızca bu filtreye uyan filmler, diziler ve kayıtlar için saklanır. Bir bölüm, dizisine göre değerlendirilir. Tümünü saklamak için boş bırakın. Eklenti çağrılarına izin verilmez.",
       "MAX_STREAMS": "Toplamda aynı anda kaç web oynatıcı akışının çalışabileceği. En az 1 olmalıdır.",
       "MAX_CONVERSIONS": "Aynı anda kaç web oynatıcı akışının ffmpeg dönüştürmesi kullanabileceği. 0 dönüştürmeyi devre dışı bırakır."
     },
@@ -2528,7 +2530,9 @@
     "STREAM_HISTORY_RUNTIME_ABORTS": "Runtime Aborts",
     "STREAM_HISTORY_FIRST_BYTE": "First Byte",
     "STREAM_HISTORY_QOS_DETAIL": "QoS Detail",
+    "PROGRESS_FILTER": "Kaydedilen konumlar için filtre",
     "STREAM_HISTORY_RETENTION_DAYS": "Retention days",
+    "STREAM_HISTORY_FILTER": "Yayın geçmişi filtresi",
     "STREAM_HISTORY_SCORE": "Score",
     "STREAM_HISTORY_SESSIONS": "Sessions",
     "STREAM_HISTORY_SUMMARY": "Summary",

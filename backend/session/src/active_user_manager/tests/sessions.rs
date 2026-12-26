@@ -1,7 +1,7 @@
 use super::{
     create_provider_header_session, provider_header_test_manager, session_identity, test_adaptive_channel,
     test_channel, test_series_channel, ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams,
-    GraceResolutionFence, PendingProviderReason, PendingProviderState, PendingProviderWakeSource,
+    GraceResolutionFence, HistoryDecision, PendingProviderReason, PendingProviderState, PendingProviderWakeSource,
     PlaceholderCleanupGuard, PlaybackLifecycle, PlaybackSessionRegistration, UserConnectionData, UserSession,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
@@ -367,6 +367,7 @@ async fn terminate_session_promotes_soft_stream_after_releasing_capacity() {
             stream_channel: &test_channel(8101),
             user_agent: Cow::Borrowed("ua-normal"),
             session_token: Some(&normal_token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("normal stream should be registered");
@@ -385,6 +386,7 @@ async fn terminate_session_promotes_soft_stream_after_releasing_capacity() {
             stream_channel: &test_channel(8102),
             user_agent: Cow::Borrowed("ua-soft"),
             session_token: Some(&soft_token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("soft stream should be registered");
@@ -403,6 +405,7 @@ async fn terminate_session_promotes_soft_stream_after_releasing_capacity() {
             stream_channel: &test_channel(8103),
             user_agent: Cow::Borrowed("ua-soft-2"),
             session_token: Some(&soft_token_two),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("second soft stream should be registered");
@@ -524,6 +527,7 @@ async fn activate_pending_provider_clears_pending_metadata() {
             stream_channel: &test_adaptive_channel(1002),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-pending-activate"),
+            history: HistoryDecision::default(),
         })
         .await;
     let transition_version = manager
@@ -1207,6 +1211,7 @@ async fn test_kicked_release_invalidates_removed_session_tokens() {
             stream_channel: &test_channel(2015),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-kicked"),
+            history: HistoryDecision::default(),
         })
         .await;
     manager
@@ -1224,6 +1229,7 @@ async fn test_kicked_release_invalidates_removed_session_tokens() {
             stream_channel: &test_channel(2016),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-survivor"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -1266,6 +1272,7 @@ async fn test_same_session_token_refreshes_meter_metadata_on_reuse() {
             stream_channel: &test_adaptive_channel(3001),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-meter"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("initial stream should register");
@@ -1287,6 +1294,7 @@ async fn test_same_session_token_refreshes_meter_metadata_on_reuse() {
             stream_channel: &test_adaptive_channel(3002),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-meter"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("reused stream should register");
@@ -1343,6 +1351,7 @@ async fn unlimited_user_can_open_same_and_different_live_streams_from_same_ip() 
                 stream_channel: &test_channel(virtual_id),
                 user_agent: Cow::Borrowed("ua"),
                 session_token: Some(&token),
+                history: HistoryDecision::default(),
             })
             .await
             .expect("unlimited stream should register");
@@ -1389,6 +1398,7 @@ async fn pr1_two_bodies_same_display_uid_both_cleanups_must_succeed() {
             stream_channel: &test_adaptive_channel(3006),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-pr1"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("first body should register");
@@ -1409,6 +1419,7 @@ async fn pr1_two_bodies_same_display_uid_both_cleanups_must_succeed() {
             stream_channel: &test_adaptive_channel(3006),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-pr1"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("second body should register");
@@ -1465,6 +1476,7 @@ async fn connection_counts_are_broadcast_when_active_user_logging_is_disabled() 
             stream_channel: &test_series_channel(3048),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("direct Series stream should register");
@@ -1492,6 +1504,7 @@ async fn connection_counts_are_broadcast_when_active_user_logging_is_disabled() 
             stream_channel: &test_series_channel(3048),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("same direct Series stream should be reused");
@@ -1717,6 +1730,7 @@ async fn binding_reserved_sessions_keeps_hard_and_soft_counts_stable() {
             stream_channel: &test_adaptive_channel(9203),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-normal"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("reserved normal session should bind");
@@ -1747,6 +1761,7 @@ async fn binding_reserved_sessions_keeps_hard_and_soft_counts_stable() {
             stream_channel: &test_adaptive_channel(9204),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-soft"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("reserved soft session should bind");
@@ -1857,6 +1872,7 @@ pub(in crate::active_user_manager::tests) async fn register_guarded_resource(
                 stream_channel: &test_adaptive_channel(7010),
                 user_agent: Cow::Borrowed("guarded-player"),
                 session_token: Some(token),
+                history: HistoryDecision::default(),
             },
             Some(requirement),
         )
@@ -2033,6 +2049,7 @@ async fn bind_member_sessionless_stream_reaches_stream_info() {
             stream_channel: &channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some(session_token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should register");

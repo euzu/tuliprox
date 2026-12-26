@@ -1,6 +1,12 @@
 use super::{PROVIDER_END_CLOSED, PROVIDER_END_ERROR, PROVIDER_END_PREEMPTED};
 use arc_swap::ArcSwapOption;
-use shared::model::{CustomVideoStreamType, DisconnectReason, FailureStage, StreamInfo};
+use shared::{
+    foundation::{Filter, ValueProvider},
+    model::{
+        CustomVideoStreamType, DisconnectReason, FailureStage, PlaylistItem, PlaylistItemHeader, StreamChannel,
+        StreamInfo, VirtualId,
+    },
+};
 use std::{str::FromStr, sync::Arc};
 use tuliprox_core::model::{DisconnectQos, PlaybackRequestOutcome, StreamHistoryConfig, StreamHistoryRecord};
 use tuliprox_repository::{recover_pending_files, StreamHistoryWriter};
@@ -109,7 +115,41 @@ pub(super) fn playback_outcome_for_reason(reason: DisconnectReason) -> PlaybackR
     }
 }
 
+/// Cheap playlist item carrying exactly the fields a running stream has.
+/// `additional_properties` stays empty, so year, rating, votes and genre read as absent.
+fn history_filter_item(channel: &StreamChannel) -> PlaylistItem {
+    PlaylistItem {
+        header: PlaylistItemHeader {
+            name: channel.title.clone(),
+            title: channel.title.clone(),
+            group: channel.group.clone(),
+            url: channel.url.clone(),
+            input_name: channel.input_name.clone(),
+            epg_channel_id: channel.epg_channel_id.clone(),
+            item_type: channel.item_type,
+            xtream_cluster: channel.cluster,
+            virtual_id: VirtualId::new(channel.virtual_id),
+            ..Default::default()
+        },
+    }
+}
+
+/// The one check in front of every history writer. No filter passes every stream.
+pub(super) fn history_filter_allows(filter: Option<&Filter>, channel: &StreamChannel) -> bool {
+    let Some(filter) = filter else { return true };
+    let item = history_filter_item(channel);
+    filter.filter(&ValueProvider { pli: &item, match_as_ascii: false })
+}
+
+/// The connect-time decision stored on the stream: history on, and the filter allows the channel.
+pub(super) fn decide_history_record(writer_present: bool, filter: Option<&Filter>, channel: &StreamChannel) -> bool {
+    writer_present && history_filter_allows(filter, channel)
+}
+
 pub(super) fn emit_connect_record(writer: &ArcSwapOption<StreamHistoryWriter>, info: &StreamInfo) {
+    if !info.record_history {
+        return;
+    }
     let guard = writer.load();
     let Some(w) = guard.as_ref() else { return };
     w.send_record(StreamHistoryRecord::from_connect(info));
@@ -123,6 +163,9 @@ pub(super) fn emit_disconnect_record(
     provider_error_class: Option<&str>,
     provider_http_status: Option<u16>,
 ) {
+    if !info.record_history {
+        return;
+    }
     let guard = writer.load();
     let Some(w) = guard.as_ref() else { return };
     w.send_record(
@@ -147,5 +190,71 @@ pub(super) fn resolve_disconnect_failure_stage(
         DisconnectReason::Preempted => Some(FailureStage::Streaming),
         DisconnectReason::SessionExpired => Some(FailureStage::SessionReconnect),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::{foundation::get_filter, model::PlaylistItemType, utils::Internable};
+
+    fn channel() -> StreamChannel {
+        StreamChannel {
+            input_name: "provider-a".intern(),
+            item_type: PlaylistItemType::Live,
+            cluster: PlaylistItemType::Live.cluster(),
+            group: "News".intern(),
+            title: "Channel One".intern(),
+            url: "http://provider.example/live/one.ts".intern(),
+            epg_channel_id: Some("one.epg".intern()),
+            ..Default::default()
+        }
+    }
+
+    fn allows(text: &str, channel: &StreamChannel) -> bool {
+        let compiled = get_filter(text, None).expect("filter compiles");
+        history_filter_allows(Some(&compiled), channel)
+    }
+
+    #[test]
+    fn no_filter_allows_every_stream() {
+        assert!(history_filter_allows(None, &channel()));
+        assert!(decide_history_record(true, None, &channel()));
+        assert!(!decide_history_record(false, None, &channel()));
+    }
+
+    #[test]
+    fn each_channel_field_decides() {
+        let channel = channel();
+        for (text, expected) in [
+            ("Group = \"News\"", true),
+            ("Group = \"Sports\"", false),
+            ("Title = \"Channel One\"", true),
+            ("Title = \"Other\"", false),
+            ("Name = \"Channel One\"", true),
+            ("Name = \"Other\"", false),
+            ("Input = \"provider-a\"", true),
+            ("Input = \"provider-b\"", false),
+            ("Type = live", true),
+            ("Type = movie", false),
+            ("EpgId = \"one.epg\"", true),
+            ("EpgId = \"other.epg\"", false),
+            ("Url ~ \"one.ts\"", true),
+            ("Url ~ \"two.ts\"", false),
+        ] {
+            assert_eq!(allows(text, &channel), expected, "filter: {text}");
+        }
+    }
+
+    #[test]
+    fn fields_a_running_stream_does_not_have_read_as_absent() {
+        let channel = channel();
+        assert!(!allows("Genre = \"News\"", &channel));
+        assert!(!allows("Year = 2024", &channel));
+        assert!(!allows("Rating > 8", &channel));
+        assert!(!allows("Votes > 100", &channel));
+        let mut without_epg = channel;
+        without_epg.epg_channel_id = None;
+        assert!(!allows("EpgId = \"one.epg\"", &without_epg));
     }
 }

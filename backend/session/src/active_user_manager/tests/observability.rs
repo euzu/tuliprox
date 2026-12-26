@@ -1,8 +1,8 @@
 use super::{
     assert_no_real_connection_slots, assert_preserved_session_is_uncounted, commit_and_preserve_adaptive_session,
     divergence_key, test_channel, test_user_credentials, ActiveUserConnectionParams, ActiveUserManager,
-    CreateUserSessionParams, DivergenceKind, PendingProviderReason, PendingProviderState, PlaybackLifecycle,
-    UserConnectionData, UserSession,
+    CreateUserSessionParams, DivergenceKind, HistoryDecision, PendingProviderReason, PendingProviderState,
+    PlaybackLifecycle, UserConnectionData, UserSession,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -58,6 +58,7 @@ async fn test_release_stream_preserved_path_emits_connection_update_event() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(8001) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-event"),
+            history: HistoryDecision::default(),
         })
         .await;
     let _ = events.try_recv();
@@ -330,6 +331,7 @@ async fn test_user_has_stream_predicate_cases() {
             stream_channel: &StreamChannel { virtual_id: 42, ..test_channel(42) },
             user_agent: Cow::Borrowed("vlc"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await;
 

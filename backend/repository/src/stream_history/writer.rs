@@ -506,6 +506,8 @@ mod tests {
             stream_history_batch_size: batch_size,
             stream_history_retention_days: 30,
             stream_history_directory: dir.to_string(),
+            filter_text: None,
+            filter: None,
         }
     }
 

@@ -146,6 +146,7 @@ reverse_proxy:
   #   stream_history_batch_size: 128
   #   stream_history_retention_days: 30
   #   stream_history_directory: ${env:TULIPROX_HOME}/stream_history
+  #   filter: Group = "News" # optional; empty records every stream
   # qos_aggregation:
   #   enabled: true
   #   interval_secs: 300
@@ -262,3 +263,4 @@ library:
 #web_player:
 #  max_streams: 10                # concurrent web player streams in total, at least 1
 #  max_conversions: 2             # concurrent ffmpeg conversions (0 disables conversion)
+#  progress_filter: Group ~ "Movies"  # store positions for matching titles only

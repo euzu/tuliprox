@@ -918,6 +918,20 @@ fn mask_sources_plugin_config(
     }
 }
 
+/// The filters of the main config use templates, so they are compiled here and not by `prepare`.
+async fn check_config_filters(app_state: &Arc<AppState>, cfg: &ConfigDto) -> Result<(), TuliproxError> {
+    let config = crate::model::Config::from(cfg);
+    if !config.has_filters() {
+        return Ok(());
+    }
+    // The paths of the saved config count, they can change together with a filter.
+    let mut paths = (*app_state.app_config.paths.load_full()).clone();
+    paths.template_file_path = None;
+    paths.mapping_file_path = None;
+    let templates = ConfigFile::load_prepared_global_templates_with_config(&paths, &config).await?;
+    config.compile_filters(templates.as_deref()).map(|_| ())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn save_config_main(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
@@ -997,6 +1011,9 @@ async fn save_config_main(
     }
 
     if let Err(err) = cfg.prepare(false) {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+    }
+    if let Err(err) = check_config_filters(&app_state, &cfg).await {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
     if !cfg.is_valid() {
@@ -5132,6 +5149,29 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{label} must not lock the Web UI");
             assert!(body["mappings"].is_null(), "{label} must answer with mappings null: {body}");
             assert_sources_unchanged(&body);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filter_of_the_main_config_is_checked_with_the_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = config_endpoint_app(dir.path(), CONFIG_ENDPOINT_SOURCE_YAML).await;
+        let template = "templates:\n  - name: WANTED\n    value: Movies\n";
+        tokio::fs::write(dir.path().join("template.yml"), template).await.unwrap();
+        for (filter, accepted) in [
+            ("Group = \"!WANTED!\"", true),
+            ("Group = \"!MISSING!\"", false),
+            ("Group = ", false),
+            ("plugin.other.is_match()", false),
+        ] {
+            let filter = Some(filter.to_string());
+            let player = shared::model::WebPlayerConfigDto { progress_filter: filter.clone(), ..Default::default() };
+            let cfg = super::ConfigDto { web_player: Some(player), ..Default::default() };
+            assert_eq!(super::check_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
+            let history = shared::model::StreamHistoryConfigDto { filter: filter.clone(), ..Default::default() };
+            let proxy = shared::model::ReverseProxyConfigDto { stream_history: Some(history), ..Default::default() };
+            let cfg = super::ConfigDto { reverse_proxy: Some(proxy), ..Default::default() };
+            assert_eq!(super::check_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
         }
     }
 

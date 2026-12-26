@@ -1,4 +1,5 @@
 use crate::{
+    defaults::is_false,
     model::{M3uPlaylistItem, PlaylistEntry, PlaylistItemType, StreamProperties, XtreamCluster, XtreamPlaylistItem},
     utils::{
         arc_str_option_serde, arc_str_serde, current_time_secs, extract_extension_from_url, is_blank_optional_string,
@@ -349,6 +350,10 @@ pub struct StreamInfo {
     pub previous_session_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_info: Option<StreamMemberInfo>,
+    /// Whether this stream answered the stream history filter at its connect.
+    /// A disconnect is written exactly when this is set, across config reloads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub record_history: bool,
 }
 
 pub struct StreamInfoParams<'a> {
@@ -383,6 +388,7 @@ impl StreamInfo {
             preserved: false,
             previous_session_id: None,
             member_info: None,
+            record_history: false,
         }
     }
 }

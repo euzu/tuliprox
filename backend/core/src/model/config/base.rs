@@ -16,12 +16,14 @@ use shared::{
         DEFAULT_RECORDING_DIR, DEFAULT_STORAGE_DIR, DEFAULT_STORAGE_TEMP_DIR, DEFAULT_USER_CONFIG_DIR,
     },
     error::TuliproxError,
-    model::{ConfigDto, FailoverGroupsConfig, GeoIpUnavailablePolicy, HdHomeRunDeviceOverview},
+    foundation::{get_filter, Filter},
+    model::{ConfigDto, FailoverGroupsConfig, GeoIpUnavailablePolicy, HdHomeRunDeviceOverview, PatternTemplate},
     utils::set_sanitize_sensitive_info,
 };
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 fn create_directories(cfg: &Config, temp_path: &Path) {
@@ -171,7 +173,57 @@ pub fn resolve_storage_directory(directory: &str, home_path: &str) -> String {
     }
 }
 
+/// The filters of the main config. They use the templates, which are read after it and can change without it.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigFilters {
+    /// `reverse_proxy.stream_history.filter`
+    pub history: Option<Filter>,
+    /// `web_player.progress_filter`
+    pub progress: Option<Arc<Filter>>,
+}
+
+fn compile_config_filter(
+    name: &str,
+    text: Option<&str>,
+    templates: Option<&[PatternTemplate]>,
+) -> Result<Option<Filter>, TuliproxError> {
+    text.filter(|text| !text.trim().is_empty())
+        .map(|text| {
+            // Terms that call a plugin are refused here: nothing may wait for a plugin while a stream starts.
+            get_filter(text, templates).map_err(|err| TuliproxError::ConfigBase(format!("Invalid `{name}`: {err}")))
+        })
+        .transpose()
+}
+
 impl Config {
+    fn filter_texts(&self) -> (Option<&str>, Option<&str>) {
+        let history = self.reverse_proxy.as_ref().and_then(|proxy| proxy.stream_history.as_ref());
+        let web_player = self.web_player.as_ref();
+        (
+            history.and_then(|history| history.filter_text.as_deref()),
+            web_player.and_then(|player| player.progress_filter_text.as_deref()),
+        )
+    }
+
+    pub fn has_filters(&self) -> bool { self.filter_texts() != (None, None) }
+
+    pub fn compile_filters(&self, templates: Option<&[PatternTemplate]>) -> Result<ConfigFilters, TuliproxError> {
+        let (history, progress) = self.filter_texts();
+        Ok(ConfigFilters {
+            history: compile_config_filter("reverse_proxy.stream_history.filter", history, templates)?,
+            progress: compile_config_filter("web_player.progress_filter", progress, templates)?.map(Arc::new),
+        })
+    }
+
+    pub fn set_filters(&mut self, filters: ConfigFilters) {
+        if let Some(history) = self.reverse_proxy.as_mut().and_then(|proxy| proxy.stream_history.as_mut()) {
+            history.filter = filters.history;
+        }
+        if let Some(web_player) = self.web_player.as_mut() {
+            web_player.progress_filter = filters.progress;
+        }
+    }
+
     pub fn replace_xtream_rating(&self) -> bool {
         self.metadata_update.as_ref().is_some_and(|update| update.imdb.replace_rating)
     }
@@ -618,6 +670,7 @@ mod tests {
                     stream_history_batch_size: 64,
                     stream_history_retention_days: 14,
                     stream_history_directory: "/var/lib/tuliprox/history".to_string(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),

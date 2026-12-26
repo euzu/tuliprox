@@ -557,12 +557,19 @@ fn web_player_block_is_absent_by_default_and_round_trips_when_set() {
     assert!(val.get("web_player").is_none());
 
     let custom = ConfigDto {
-        web_player: Some(crate::model::WebPlayerConfigDto { max_streams: 20, max_conversions: 0 }),
+        web_player: Some(crate::model::WebPlayerConfigDto {
+            max_streams: 20,
+            max_conversions: 0,
+            progress_filter: None,
+        }),
         ..ConfigDto::default()
     };
     let json = serde_json::to_string(&custom).expect("serialize web_player config");
     let parsed: ConfigDto = serde_json::from_str(&json).expect("deserialize web_player config");
-    assert_eq!(parsed.web_player, Some(crate::model::WebPlayerConfigDto { max_streams: 20, max_conversions: 0 }));
+    assert_eq!(
+        parsed.web_player,
+        Some(crate::model::WebPlayerConfigDto { max_streams: 20, max_conversions: 0, progress_filter: None })
+    );
 }
 
 #[test]
@@ -573,7 +580,11 @@ fn web_player_block_prepare_clears_empty_and_refuses_zero_max_streams() {
     assert_eq!(cfg.web_player, None, "empty web_player section disappears on prepare");
 
     let mut invalid = ConfigDto {
-        web_player: Some(crate::model::WebPlayerConfigDto { max_streams: 0, max_conversions: 2 }),
+        web_player: Some(crate::model::WebPlayerConfigDto {
+            max_streams: 0,
+            max_conversions: 2,
+            progress_filter: None,
+        }),
         ..ConfigDto::default()
     };
     invalid.api.host = "127.0.0.1".to_string();
@@ -585,5 +596,8 @@ fn web_player_block_prepare_clears_empty_and_refuses_zero_max_streams() {
 fn web_player_block_parses_from_yaml_shape() {
     let yaml = "api:\n  host: 127.0.0.1\n  port: 8080\n  web_root: ./web\nweb_player:\n  max_streams: 16\n  max_conversions: 0\n";
     let parsed: ConfigDto = serde_saphyr::from_str(yaml).expect("parse yaml config");
-    assert_eq!(parsed.web_player, Some(crate::model::WebPlayerConfigDto { max_streams: 16, max_conversions: 0 }));
+    assert_eq!(
+        parsed.web_player,
+        Some(crate::model::WebPlayerConfigDto { max_streams: 16, max_conversions: 0, progress_filter: None })
+    );
 }

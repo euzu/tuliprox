@@ -16,6 +16,7 @@ use shared::{
     utils::Internable,
 };
 use std::{borrow::Cow, net::SocketAddr, sync::Arc};
+use tuliprox_session::HistoryDecision;
 
 #[tokio::test]
 async fn activate_session_before_stream_open_skips_placeholder_for_follow_up_session() {
@@ -576,6 +577,7 @@ async fn grace_context_is_populated_when_grace_strategy_is_actually_granted() {
             stream_channel: &create_test_live_channel("http://provider-1.example/live/55401.m3u8"),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-existing-counted"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");

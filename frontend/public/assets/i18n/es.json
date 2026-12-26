@@ -939,7 +939,8 @@
       "STREAM_HISTORY_ENABLED": "Habilita la telemetría persistente del ciclo de vida del stream. Tuliprox registra conexiones exitosas, desconexiones y fallos de inicio en archivos de historial diarios.",
       "STREAM_HISTORY_BATCH_SIZE": "Número de registros de historial almacenados en búfer antes de que se vuelque un bloque de escritura a disco. Valores más altos reducen la frecuencia de escritura, valores más bajos hacen que los registros sean visibles antes.",
       "STREAM_HISTORY_RETENTION_DAYS": "Cuántas particiones diarias UTC de historial de stream se conservan antes de que se eliminen los archivos antiguos.",
-      "STREAM_HISTORY_DIRECTORY": "Directorio utilizado para los archivos de historial de stream. Las rutas relativas se resuelven respecto a storage_dir."
+      "STREAM_HISTORY_DIRECTORY": "Directorio utilizado para los archivos de historial de stream. Las rutas relativas se resuelven respecto a storage_dir.",
+      "STREAM_HISTORY_FILTER": "Expresión de filtro que limita qué streams se escriben en el historial de streams y se cuentan en el QoS. Déjelo vacío para registrar todos los streams. No se permiten llamadas a plugins."
     },
     "QOS_AGGREGATION_CONFIG": {
       "ENABLED": "Habilita el trabajador de agregación de QoS en segundo plano. Solo tiene efecto cuando el historial de stream está habilitado.",
@@ -1318,6 +1319,7 @@
       "MAX_TRANSCODES": "Cuántas transcodificaciones de ffmpeg pueden ejecutarse a la vez. Debe ser al menos 1."
     },
     "WEB_PLAYER_CONFIG": {
+      "PROGRESS_FILTER": "Las posiciones se guardan solo para películas, series y grabaciones que cumplen este filtro. Un episodio se evalúa por su serie. Dejar vacío para guardarlas todas. No se permiten llamadas a plugins.",
       "MAX_STREAMS": "Cuántas transmisiones del reproductor web pueden ejecutarse a la vez en total. Debe ser al menos 1.",
       "MAX_CONVERSIONS": "Cuántas transmisiones activas del reproductor web pueden usar conversión con ffmpeg a la vez. 0 desactiva la conversión."
     },
@@ -2524,7 +2526,9 @@
     "STREAM_HISTORY_RUNTIME_ABORTS": "Interrupciones en tiempo de ejecución",
     "STREAM_HISTORY_FIRST_BYTE": "Primer byte",
     "STREAM_HISTORY_QOS_DETAIL": "Detalle de QoS",
+    "PROGRESS_FILTER": "Filtro de posiciones guardadas",
     "STREAM_HISTORY_RETENTION_DAYS": "Días de retención",
+    "STREAM_HISTORY_FILTER": "Filtro del historial de streams",
     "STREAM_HISTORY_SCORE": "Puntuación",
     "STREAM_HISTORY_SESSIONS": "Sesiones",
     "STREAM_HISTORY_SUMMARY": "Resumen",

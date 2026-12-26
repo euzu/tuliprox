@@ -14,8 +14,8 @@ use crate::{
             },
             dto_field_id,
             number_input::NumberInput,
-            Card, Chip, ClusterFlagsInput, ClusterFlagsInputMode, DropDownOption, DropDownSelection, IconButton,
-            RadioButtonGroup, RangeSlider, Select, TabItem, TabSet, TextButton,
+            Card, Chip, ClusterFlagsInput, ClusterFlagsInputMode, DropDownOption, DropDownSelection, FilterInput,
+            IconButton, RadioButtonGroup, RangeSlider, Select, TabItem, TabSet, TextButton,
         },
         context::ConfigContext,
     },
@@ -122,6 +122,7 @@ const LABEL_STREAM_HISTORY: &str = "LABEL.STREAM_HISTORY";
 const LABEL_STREAM_HISTORY_ENABLED: &str = "LABEL.STREAM_HISTORY_ENABLED";
 const LABEL_STREAM_HISTORY_BATCH_SIZE: &str = "LABEL.STREAM_HISTORY_BATCH_SIZE";
 const LABEL_STREAM_HISTORY_RETENTION_DAYS: &str = "LABEL.STREAM_HISTORY_RETENTION_DAYS";
+const LABEL_STREAM_HISTORY_FILTER: &str = "LABEL.STREAM_HISTORY_FILTER";
 const LABEL_QOS_AGGREGATION: &str = "LABEL.QOS_AGGREGATION";
 const LABEL_QOS_AGGREGATION_ENABLED: &str = "LABEL.QOS_AGGREGATION_ENABLED";
 const LABEL_TAB_GENERAL: &str = "LABEL.REVERSE_PROXY_TAB_GENERAL";
@@ -273,6 +274,7 @@ generate_form_reducer!(
         BatchSize => stream_history_batch_size: usize,
         RetentionDays => stream_history_retention_days: u16,
         Directory => stream_history_directory: String,
+        Filter => filter: Option<String>,
     }
 );
 
@@ -1757,6 +1759,7 @@ pub fn ReverseProxyConfigView() -> Html {
                 { config_field!(stream_history_state.form, translate.t(LABEL_STREAM_HISTORY_BATCH_SIZE), stream_history_batch_size) }
                 { config_field!(stream_history_state.form, translate.t(LABEL_STREAM_HISTORY_RETENTION_DAYS), stream_history_retention_days) }
                 { config_field!(stream_history_state.form, translate.t(LABEL_DIRECTORY), stream_history_directory) }
+                { config_field_optional!(stream_history_state.form, translate.t(LABEL_STREAM_HISTORY_FILTER), filter, "STREAM_HISTORY_CONFIG.STREAM_HISTORY_FILTER") }
             </Card>
         }
     };
@@ -1791,6 +1794,12 @@ pub fn ReverseProxyConfigView() -> Html {
                 { edit_field_number_usize!(stream_history_state, translate.t(LABEL_STREAM_HISTORY_BATCH_SIZE), stream_history_batch_size, StreamHistoryConfigFormAction::BatchSize) }
                 { edit_field_number_u16!(stream_history_state, translate.t(LABEL_STREAM_HISTORY_RETENTION_DAYS), stream_history_retention_days, StreamHistoryConfigFormAction::RetentionDays) }
                 { edit_field_text!(stream_history_state, translate.t(LABEL_DIRECTORY), stream_history_directory, StreamHistoryConfigFormAction::Directory) }
+                { config_field_child!(translate.t(LABEL_STREAM_HISTORY_FILTER), "STREAM_HISTORY_CONFIG.STREAM_HISTORY_FILTER", "STREAM_HISTORY_CONFIG.STREAM_HISTORY_FILTER", {
+                    let state = stream_history_state.clone();
+                    html! { <FilterInput filter={state.form.filter.clone()} on_change={Callback::from(move |value: Option<String>| {
+                        state.dispatch(StreamHistoryConfigFormAction::Filter(value.filter(|filter| !filter.trim().is_empty())));
+                    })} /> }
+                }) }
             </Card>
         }
     };
@@ -1914,6 +1923,36 @@ pub fn ReverseProxyConfigView() -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yew::Reducible;
+
+    #[test]
+    fn stream_history_filter_action_updates_only_the_filter_field() {
+        let initial =
+            Rc::new(StreamHistoryConfigFormState { form: StreamHistoryConfigDto::default(), modified: false });
+
+        let filtered =
+            initial.clone().reduce(StreamHistoryConfigFormAction::Filter(Some("Group = \"News\"".to_string())));
+        assert_eq!(filtered.form.filter.as_deref(), Some("Group = \"News\""));
+        assert!(!filtered.form.stream_history_enabled);
+        assert_eq!(
+            filtered.form.stream_history_batch_size,
+            StreamHistoryConfigDto::default().stream_history_batch_size
+        );
+        assert!(filtered.modified());
+
+        let cleared = filtered.reduce(StreamHistoryConfigFormAction::Filter(None));
+        assert_eq!(cleared.form.filter, None);
+        assert!(cleared.modified());
+
+        let loaded = StreamHistoryConfigDto {
+            stream_history_enabled: true,
+            filter: Some("Group = \"Sports\"".to_string()),
+            ..Default::default()
+        };
+        let applied = cleared.reduce(StreamHistoryConfigFormAction::SetAll(loaded));
+        assert_eq!(applied.form.filter.as_deref(), Some("Group = \"Sports\""));
+        assert!(!applied.modified());
+    }
 
     #[test]
     fn geoip_unavailable_policy_roundtrips_through_string_representation() {

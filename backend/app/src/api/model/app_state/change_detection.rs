@@ -265,6 +265,7 @@ pub(super) fn providers_changed(a: &[Arc<ConfigProvider>], b: &[Arc<ConfigProvid
     false
 }
 
+/// What the writer of the history hangs on. The filter is no part of it, the running writer takes a new one.
 fn stream_history_tuple(cfg: Option<&crate::model::StreamHistoryConfig>) -> Option<(bool, &str, u16, usize)> {
     cfg.map(|history| {
         (

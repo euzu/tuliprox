@@ -43,7 +43,8 @@ impl PlayerEnv {
         };
         let mut config: Config = (**env.app_state.app_config.config.load()).clone();
         config.web_ui = Some((&web_ui).into());
-        config.web_player = Some(crate::model::WebPlayerConfig { max_streams, max_conversions: 0 });
+        config.web_player =
+            Some(crate::model::WebPlayerConfig { max_streams, max_conversions: 0, ..Default::default() });
         env.app_state.app_config.config.store(Arc::new(config));
 
         let mut api_proxy: ApiProxyConfig =

@@ -1087,10 +1087,12 @@ async fn hls_entry_for_input_in_maintenance_records_get_but_not_head() {
     app_state
         .connection_manager
         .reload_history_writer(Some(&crate::model::StreamHistoryConfig {
+            filter_text: None,
             stream_history_enabled: true,
             stream_history_batch_size: 100,
             stream_history_retention_days: 1,
             stream_history_directory: history_dir.path().to_string_lossy().into_owned(),
+            filter: None,
         }))
         .await;
     let mut user = ProxyUserCredentials::default();

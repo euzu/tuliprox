@@ -440,6 +440,12 @@
 - Hidden playlist candidates keep the channel number from the view before the persist filter runs.
 - Explorer override lookups ignore empty entries, matching the server: an empty alias entry no longer shadows the parent entry.
 - Undoing a bulk edit after a lost save response now settles when the server already holds the undo result.
+- **Stream history filter.** `reverse_proxy.stream_history.filter` limits which streams are written to the stream
+  history, and so counted in the QoS numbers and shown in the history view. It uses the usual filter syntax,
+  templates included; plugin calls are refused. Leave it empty to record everything, as before. A stream keeps
+  the answer from its connect, so its disconnect is written exactly when its connect was.
+- **Filter for stored positions.** `web_player.progress_filter` limits for which movies, series and recordings the
+  watch progress is stored, for example `Group ~ "Movies"`. Leave it empty to store every position, as before.
 
 ## 3.4.0 (2026-12-20)
 

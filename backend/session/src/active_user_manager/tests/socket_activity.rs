@@ -1,7 +1,7 @@
 use super::{
     test_adaptive_channel, test_channel, test_series_channel, test_user_credentials, ActiveUserConnectionParams,
-    ActiveUserManager, CreateUserSessionParams, PlaybackLifecycle, SocketRegistration, ANON_SOCKET_TTL,
-    DEFAULT_ACTIVE_SOCKET_TTL_SECS, USER_GC_TTL,
+    ActiveUserManager, CreateUserSessionParams, HistoryDecision, PlaybackLifecycle, SocketRegistration,
+    ANON_SOCKET_TTL, DEFAULT_ACTIVE_SOCKET_TTL_SECS, USER_GC_TTL,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -48,6 +48,7 @@ async fn test_multi_session_same_addr_counts_and_releases_individually() {
             stream_channel: &test_channel(1001),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-1"),
+            history: HistoryDecision::default(),
         })
         .await;
     assert!(first.is_some());
@@ -69,6 +70,7 @@ async fn test_multi_session_same_addr_counts_and_releases_individually() {
             stream_channel: &test_channel(1002),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-2"),
+            history: HistoryDecision::default(),
         })
         .await;
     assert!(second.is_some());
@@ -213,6 +215,7 @@ async fn eviction_candidates_ignore_ambiguous_socket_addrs() {
                 stream_channel: &test_channel(channel_id),
                 user_agent: Cow::Borrowed("ua"),
                 session_token: Some(token),
+                history: HistoryDecision::default(),
             })
             .await;
     }
@@ -232,6 +235,7 @@ async fn eviction_candidates_ignore_ambiguous_socket_addrs() {
             stream_channel: &test_channel(1033),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-33"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -283,6 +287,7 @@ async fn kicked_release_removes_preserved_adaptive_stream_without_socket_registr
             stream_channel: &test_adaptive_channel(2017),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-preserved-kick"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -342,6 +347,7 @@ async fn test_same_session_token_on_new_addr_reuses_logical_connection() {
             stream_channel: &test_adaptive_channel(2001),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-hls"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -366,6 +372,7 @@ async fn test_same_session_token_on_new_addr_reuses_logical_connection() {
             stream_channel: &test_adaptive_channel(2001),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-hls"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -423,6 +430,7 @@ async fn adaptive_session_stream_cleanup_addrs_excludes_manifest_addr_and_curren
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(2002) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-hls-cleanup"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -498,6 +506,7 @@ async fn socket_bound_live_streams_with_colliding_token_are_tracked_separately()
             stream_channel: &test_channel(3003),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-live-colliding"),
+            history: HistoryDecision::default(),
         })
         .await;
     let second = manager
@@ -515,6 +524,7 @@ async fn socket_bound_live_streams_with_colliding_token_are_tracked_separately()
             stream_channel: &test_channel(3003),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-live-colliding"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -554,6 +564,7 @@ async fn release_stream_by_uid_finds_original_user_after_shared_addr_owner_chang
                 stream_channel: &test_series_channel(3005),
                 user_agent: Cow::Borrowed("ua"),
                 session_token: None,
+                history: HistoryDecision::default(),
             })
             .await
             .expect("direct Series stream should register");
@@ -609,6 +620,7 @@ async fn release_connection_cleans_every_user_stream_for_reused_addr_only() {
                 stream_channel: &test_series_channel(3006 + uid),
                 user_agent: Cow::Borrowed("ua"),
                 session_token: None,
+                history: HistoryDecision::default(),
             })
             .await
             .expect("direct Series stream should register");
@@ -752,6 +764,7 @@ async fn touch_http_activity_does_not_reset_stream_started_at_ts() {
             stream_channel: &test_adaptive_channel(7777),
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: Some("tok-hls-ts"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -827,6 +840,7 @@ async fn touch_http_activity_does_not_migrate_adaptive_stream_to_manifest_addr_o
             stream_channel: &test_adaptive_channel(7788),
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: Some("tok-hls-manifest-touch"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -912,6 +926,7 @@ async fn clear_unbound_session_addr_prunes_manifest_addr_while_stream_is_active_
             stream_channel: &test_adaptive_channel(7789),
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: Some("tok-hls-manifest-clear"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -985,6 +1000,7 @@ async fn clear_unbound_session_addr_prunes_touch_only_manifest_addr() {
             stream_channel: &test_adaptive_channel(7790),
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: Some("tok-hls-manifest-touch-clear"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -1034,6 +1050,7 @@ async fn touch_socket_activity_refreshes_registration_without_resetting_stream_s
             stream_channel: &channel,
             user_agent: Cow::Borrowed("player/1.0"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("vod stream should be created");
@@ -1108,6 +1125,7 @@ async fn update_session_addr_prunes_previous_registration_for_socket_bound_sessi
             stream_channel: &StreamChannel { item_type: PlaylistItemType::Live, ..test_channel(9101) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-move"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("initial live stream should register");
@@ -1175,6 +1193,7 @@ async fn vod_session_survives_overlapping_and_seek_sockets() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::Video, ..test_channel(9102) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-vod"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("initial vod stream should register");
@@ -1195,6 +1214,7 @@ async fn vod_session_survives_overlapping_and_seek_sockets() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::Video, ..test_channel(9102) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-vod"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("overlapping range request should reuse the same vod session");
@@ -1340,6 +1360,7 @@ async fn get_eviction_candidates_does_not_count_preserved_streams_in_addr_counts
             stream_channel: &test_adaptive_channel(7000),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-preserved-addr-count"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be created");
@@ -1395,6 +1416,7 @@ async fn release_stream_without_uid_rejects_ambiguous_multiple_users_on_same_add
             stream_channel: &test_channel(1001),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("register user_a");
@@ -1414,6 +1436,7 @@ async fn release_stream_without_uid_rejects_ambiguous_multiple_users_on_same_add
             stream_channel: &test_channel(1002),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("register user_b");

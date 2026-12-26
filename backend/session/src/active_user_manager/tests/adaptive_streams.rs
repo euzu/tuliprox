@@ -1,7 +1,8 @@
 use super::{
     assert_connection_ownership_invariants, assert_no_real_connection_slots, assert_preserved_session_is_uncounted,
     commit_and_preserve_adaptive_session, test_adaptive_channel, test_channel, test_user_credentials,
-    ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams, PlaybackLifecycle, UserConnectionData,
+    ActiveUserConnectionParams, ActiveUserManager, CreateUserSessionParams, HistoryDecision, PlaybackLifecycle,
+    UserConnectionData,
 };
 use crate::{active_provider_manager::ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -60,6 +61,7 @@ async fn terminate_session_removes_preserved_adaptive_stream() {
             stream_channel: &test_adaptive_channel(8003),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some(&token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("adaptive stream should be registered");
@@ -142,6 +144,7 @@ async fn eviction_candidates_include_preserved_adaptive_streams() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(1043) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-preserved"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -197,6 +200,7 @@ async fn test_kicked_release_does_not_preserve_adaptive_stream() {
             stream_channel: &test_adaptive_channel(2014),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-adaptive"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -249,6 +253,7 @@ async fn test_reused_logical_stream_refreshes_normal_priority() {
             stream_channel: &test_channel(2002),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-prio"),
+            history: HistoryDecision::default(),
         })
         .await;
     manager
@@ -266,6 +271,7 @@ async fn test_reused_logical_stream_refreshes_normal_priority() {
             stream_channel: &test_channel(2002),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-prio"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -319,6 +325,7 @@ async fn test_adaptive_session_release_connection_preserves_logical_stream_and_s
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(4001) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-hls"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("initial adaptive session should register");
@@ -356,6 +363,7 @@ async fn test_adaptive_session_release_connection_preserves_logical_stream_and_s
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveDash, ..test_channel(4002) },
             user_agent: Cow::Borrowed("ua-2"),
             session_token: Some("tok-hls"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("adaptive session should reuse logical stream");
@@ -414,6 +422,7 @@ async fn test_release_stream_ignores_preserved_adaptive_entry() {
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(5001) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-hls"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -449,6 +458,7 @@ async fn test_release_stream_without_session_removes_adaptive_stream_instead_of_
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(8002) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("missing-session"),
+            history: HistoryDecision::default(),
         })
         .await;
 
@@ -502,6 +512,7 @@ async fn test_preserved_adaptive_stream_reconnect_across_day_sets_previous_sessi
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveHls, ..test_channel(8005) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-rollover"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("initial adaptive session should register");
@@ -539,6 +550,7 @@ async fn test_preserved_adaptive_stream_reconnect_across_day_sets_previous_sessi
             stream_channel: &StreamChannel { item_type: PlaylistItemType::LiveDash, ..test_channel(8005) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-rollover"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("adaptive session should reconnect");
@@ -593,6 +605,7 @@ async fn catchup_release_connection_preserves_logical_stream_until_session_expir
             stream_channel: &StreamChannel { item_type: PlaylistItemType::Catchup, ..test_channel(9103) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-catchup"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("initial catchup stream should register");
@@ -632,6 +645,7 @@ async fn catchup_release_connection_preserves_logical_stream_until_session_expir
             stream_channel: &StreamChannel { item_type: PlaylistItemType::Catchup, ..test_channel(9103) },
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-catchup"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("catchup stream should reconnect");
@@ -842,6 +856,7 @@ async fn preserved_soft_reactivation_and_cleanup_leave_normal_slot_unchanged() {
             stream_channel: &test_channel(normal_stream_uid),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("normal stream should bind");
@@ -958,6 +973,7 @@ async fn get_eviction_candidates_keeps_preserved_streams_evictable() {
             stream_channel: &test_adaptive_channel(5001),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-preserved-1"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("first stream");
@@ -1018,6 +1034,7 @@ async fn connection_admission_treats_preserved_stream_as_reserved_capacity() {
             stream_channel: &test_adaptive_channel(6000),
             user_agent: Cow::Borrowed("ua"),
             session_token: Some("tok-preserved-admission"),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("preserved stream should be created");
@@ -1093,6 +1110,7 @@ async fn register_session_stream(
             stream_channel,
             user_agent: Cow::Borrowed("ua"),
             session_token: Some(session_token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("stream should be registered");
@@ -1278,6 +1296,7 @@ async fn expire_grace_active_leaves_tokenless_rows_on_the_session_socket() {
             stream_channel: &test_channel(9112),
             user_agent: Cow::Borrowed("ua"),
             session_token: None,
+            history: HistoryDecision::default(),
         })
         .await
         .expect("token-less row");

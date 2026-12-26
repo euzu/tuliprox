@@ -1,6 +1,6 @@
 use super::{
     test_adaptive_channel, test_user_credentials, ActiveUserConnectionParams, ActiveUserManager,
-    CreateUserSessionParams,
+    CreateUserSessionParams, HistoryDecision,
 };
 use crate::{ConnectionKind, EventManager};
 use arc_swap::ArcSwapOption;
@@ -49,6 +49,7 @@ async fn viewer(manager: &ActiveUserManager, uid: u32, username: &str, shared_id
             stream_channel: &channel,
             user_agent: Cow::Borrowed("handover-test"),
             session_token: Some(&token),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("viewer registers")
@@ -219,6 +220,7 @@ async fn reactivate_viewer(manager: &ActiveUserManager, row: &StreamInfo) {
             stream_channel: &row.channel,
             user_agent: Cow::Borrowed(&row.user_agent),
             session_token: row.session_token.as_deref(),
+            history: HistoryDecision::default(),
         })
         .await
         .expect("viewer reactivates the same row");
