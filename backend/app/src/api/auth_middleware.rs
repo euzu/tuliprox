@@ -21,7 +21,7 @@ use axum::{
 use log::warn;
 use shared::model::{
     permission::{permission_to_name, Permission, PermissionSet},
-    AuthAuditEvent, Claims, EventMessage, EventSink,
+    AuthAuditEvent, Claims, EventMessage, EventSink, PlayerRecordingLevel,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -95,7 +95,7 @@ fn verify_claims(app_state: &Arc<AppState>, token: &str) -> Result<Claims, AuthE
 pub(crate) fn effective_permissions(app_state: &Arc<AppState>, claims: &Claims) -> PermissionSet {
     if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
         if let Ok(user) = validate_api_user_account(app_state, claims, ApiUserAccess::Any) {
-            return tuliprox_core::model::api_user_permissions(&user.player_features);
+            return tuliprox_core::model::api_user_permissions(&granted_features(&user, claims));
         }
         return PermissionSet::new();
     }
@@ -300,6 +300,23 @@ pub(crate) fn settings_owner(
     SettingsOwner::authenticated(subject, &username).map_err(|_| AuthError::InvalidToken)
 }
 
+/// What the features of the user allow with this sign-in.
+///
+/// An administrator who opened the player as the user watches. What belongs to the user apart from that stays closed:
+/// music with its playlists and links, synced data, functions of plugins and changes to recordings.
+fn granted_features(user: &ProxyUserCredentials, claims: &Claims) -> tuliprox_core::model::PlayerFeatures {
+    let mut features = user.player_features;
+    if claims.opened_by.is_some() {
+        features.music = false;
+        features.sync = false;
+        features.plugin_rpc = false;
+        if features.recording != PlayerRecordingLevel::None {
+            features.recording = PlayerRecordingLevel::Read;
+        }
+    }
+    features
+}
+
 /// Request context for authenticated proxy API users.
 #[derive(Debug, Clone)]
 pub(crate) struct ApiUserContext {
@@ -314,7 +331,11 @@ pub(crate) fn api_user_context(
     mut claims: Claims,
     fingerprint: &Fingerprint,
 ) -> Result<ApiUserContext, AuthError> {
-    let (user, target) = validate_api_user_target(app_state, &claims, fingerprint)?;
+    let (mut user, target) = validate_api_user_target(app_state, &claims, fingerprint)?;
+    if claims.opened_by.is_some() {
+        let player_features = granted_features(&user, &claims);
+        Arc::make_mut(&mut user).player_features = player_features;
+    }
     claims.permissions = tuliprox_core::model::api_user_permissions(&user.player_features);
     Ok(ApiUserContext { claims, user, target })
 }

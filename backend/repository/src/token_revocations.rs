@@ -49,24 +49,44 @@ pub struct PersistedRevocations {
     /// Across every subject. `0` means never.
     #[serde(default)]
     pub global: i64,
+    /// The time in the entry of all administrators that only repeats the revocation of a named one for older versions,
+    /// see [`TokenRevocations::revoke_administrator_now`]. `0` means none.
+    #[serde(default)]
+    pub repeats_a_name: i64,
+    /// The last revocation that meant all administrators, kept while their entry repeats a named one.
+    #[serde(default)]
+    pub administrators: i64,
 }
 
 impl PersistedRevocations {
     /// The watermark that counts for `subject`.
     ///
-    /// The one of the subject all administrators share is left out when it only repeats the revocation of a named one
-    /// for older versions, see `revoke_administrator_now`. Without such a name it means all of them.
+    /// An entry of all administrators that only repeats the revocation of a named one does not count for them.
     fn watermark(&self, subject: &UserId) -> Option<i64> {
         let at = *self.by_subject.get(&subject.0)?;
-        let repeats_a_name =
-            || self.by_subject.iter().any(|(revoked, named)| revoked.starts_with(&UserId::web("").0) && *named == at);
-        (!subject.is_builtin_admin() || !repeats_a_name()).then_some(at)
+        if subject.is_builtin_admin() && at == self.repeats_a_name {
+            return (self.administrators > 0).then_some(self.administrators);
+        }
+        Some(at)
     }
 
     /// Moves the watermark of `subject` forward to `at`.
     fn raise(&mut self, subject: &UserId, at: i64) {
         let watermark = self.by_subject.entry(subject.0.clone()).or_insert(at);
         *watermark = (*watermark).max(at);
+        if subject.is_builtin_admin() {
+            self.administrators = self.administrators.max(at);
+        }
+    }
+
+    /// Moves the watermark of all administrators to `at` without a meaning for this version.
+    fn repeat_for_older_versions(&mut self, at: i64) {
+        let shared = UserId::builtin_admin();
+        if self.by_subject.get(&shared.0).is_none_or(|current| *current < at) {
+            self.administrators = self.watermark(&shared).unwrap_or_default();
+            self.by_subject.insert(shared.0, at);
+            self.repeats_a_name = at;
+        }
     }
 
     /// `true` when this token has been revoked.
@@ -168,9 +188,15 @@ impl TokenRevocations {
     ///
     /// Older servers know administrators only by the subject they share and overlook the name. After a return to such
     /// a version all of them have to sign in again, which is better than a revoked one coming back.
-    pub async fn revoke_administrator_now(&self, mut subjects: Vec<UserId>) -> Result<(), io::Error> {
-        subjects.push(UserId::builtin_admin());
-        self.revoke_subjects_now(&subjects).await
+    pub async fn revoke_administrator_now(&self, subjects: &[UserId]) -> Result<(), io::Error> {
+        self.revoke(|state| {
+            let now = chrono::Utc::now().timestamp();
+            for subject in subjects {
+                state.raise(subject, now);
+            }
+            state.repeat_for_older_versions(now);
+        })
+        .await
     }
 
     /// Revoke every token for every subject issued up to this moment.
@@ -339,7 +365,7 @@ mod tests {
         let shared = UserId::BUILTIN_ADMIN_NAMESPACE;
         store.revoke_subjects_now(&[UserId::web("zoe")]).await.expect("revoke");
         assert_eq!(store.state.read().await.by_subject.get(shared), None, "zoe is no administrator");
-        store.revoke_administrator_now(vec![UserId::web("bob")]).await.expect("revoke");
+        store.revoke_administrator_now(&[UserId::web("bob")]).await.expect("revoke");
         // All an older server compares for the token of an administrator.
         assert!(store.state.read().await.by_subject.contains_key(shared));
         assert!(!store.is_revoked(&claims_for(shared, 1_000)).await, "alice is not signed out by this version");
@@ -350,6 +376,35 @@ mod tests {
         store.revoke_subject(&UserId::builtin_admin(), 2_000).await.expect("revoke");
         assert!(store.is_revoked(&claims_for(shared, 2_000)).await, "without a name all administrators are meant");
         assert!(!store.is_revoked(&claims_for(shared, 2_001)).await);
+    }
+
+    #[test]
+    fn a_named_revocation_never_becomes_one_of_all_administrators() {
+        let shared = UserId::builtin_admin();
+        let bob = UserId::web("bob");
+        let mut state = PersistedRevocations::default();
+        state.raise(&bob, 1_000);
+        state.repeat_for_older_versions(1_000);
+        // Bob is no administrator any more and is revoked again.
+        state.raise(&bob, 2_000);
+        assert_eq!(state.watermark(&shared), None);
+
+        // One that meant all of them stays in force, whether it came before, in the same second or after.
+        state.raise(&shared, 1_000);
+        assert_eq!(state.watermark(&shared), Some(1_000));
+        state.repeat_for_older_versions(3_000);
+        state.repeat_for_older_versions(4_000);
+        assert_eq!((state.by_subject[&shared.0], state.watermark(&shared)), (4_000, Some(1_000)));
+        state.raise(&shared, 5_000);
+        assert_eq!(state.watermark(&shared), Some(5_000));
+
+        // A file written before the entry had this meaning.
+        let old: PersistedRevocations =
+            serde_json::from_str(r#"{"by_subject":{"builtin:admin":1000}}"#).expect("old file");
+        assert_eq!(old.watermark(&shared), Some(1_000));
+        let mut newer = old;
+        newer.repeat_for_older_versions(2_000);
+        assert_eq!(newer.watermark(&shared), Some(1_000));
     }
 
     #[tokio::test]
