@@ -113,6 +113,20 @@ async fn wait_for_socket_auth(socket: &mut WebSocket, app_state: &Arc<AppState>)
     }
 }
 
+/// The claims of a `token` in the address, or of the first `Auth` message. `None` means the socket is refused or gone.
+async fn sign_in_log_socket(socket: &mut WebSocket, app_state: &Arc<AppState>, token: Option<&str>) -> Option<Claims> {
+    let Some(token) = token else {
+        return wait_for_socket_auth(socket, app_state).await;
+    };
+    match check_token_auth(app_state, token).await {
+        Ok(claims) => Some(claims),
+        Err(refusal) => {
+            refuse_log_socket(socket, &refusal).await;
+            None
+        }
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_required: bool, query: LogWsQuery) {
     let mut stored_claims: Option<Claims> = None;
     let mut min_level: Option<LogLevel> = query.min_level.as_deref().and_then(|s| s.parse().ok());
@@ -120,20 +134,9 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
     let target_filter = query.target.as_deref().and_then(LogTargetFilter::parse);
 
     if auth_required {
-        if let Some(token) = query.token.as_deref() {
-            match check_token_auth(&app_state, token).await {
-                Ok(claims) => stored_claims = Some(claims),
-                Err(refusal) => {
-                    refuse_log_socket(&mut socket, &refusal).await;
-                    return;
-                }
-            }
-        }
+        stored_claims = sign_in_log_socket(&mut socket, &app_state, query.token.as_deref()).await;
         if stored_claims.is_none() {
-            stored_claims = wait_for_socket_auth(&mut socket, &app_state).await;
-            if stored_claims.is_none() {
-                return;
-            }
+            return;
         }
     }
 
