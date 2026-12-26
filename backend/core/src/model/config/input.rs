@@ -533,11 +533,11 @@ impl InputUserInfo {
     }
 }
 
-/// Resolved Stalker device identity (MAG profile + derived hashes).
+/// Resolved Stalker device identity.
 ///
-/// `serial_number`, `device_id`, `device_id2`, `signature` may be `None` at
-/// config time — the network layer fills them lazily during the first
-/// handshake. The runtime never reaches into the raw DTO.
+/// `serial_number`, `device_id`, `device_id2`, `signature` and `device_profile`
+/// go to the portal with `get_profile` when they are set. An empty value is
+/// not sent and never derived. The runtime never reaches into the raw DTO.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StalkerDeviceProfile {
     pub mac_address: Option<String>,
