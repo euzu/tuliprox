@@ -806,5 +806,27 @@ async fn a_cached_session_goes_on_after_a_switch_by_hand() {
     let switched = player.send("POST", &uri, format!(r#"{{"member_vid":{korath_vid}}}"#)).await;
     assert_eq!(switched.status(), StatusCode::OK);
     let playlist = cached_media_playlist(&player, &variant).await;
-    assert!(playlist.contains("#EXT-X-DISCONTINUITY"), "{playlist}");
+    assert!(playlist.lines().any(|line| line == "#EXT-X-DISCONTINUITY"), "{playlist}");
+}
+
+#[tokio::test]
+async fn an_administrator_plays_a_target_with_an_hls_cache() {
+    let env = GroupPlaybackEnv::builder(&["solis"]).hls_cache().origin_mode("solis", FakeOriginMode::HlsAdvancing);
+    let mut player = PlayerEnv::new(env.build().await, 2, false);
+    let app_state = Arc::clone(&player.env.app_state);
+    player.router = v1_api_playlist_register_with_permissions(axum::Router::new(), &app_state).with_state(app_state);
+    player.token = {
+        let config = player.env.app_state.app_config.config.load();
+        let auth = config.web_ui.as_ref().and_then(|ui| ui.auth.as_ref()).expect("auth");
+        crate::auth::create_jwt_web_user(auth, "ann", Permission::PlaylistRead.into(), 0, UserId::from("web:ann"))
+            .expect("token")
+    };
+    let body =
+        format!(r#"{{"target_id":{},"virtual_id":{},"client":{CLIENT}}}"#, player.env.target.id, player.env.group_vid);
+    let started = player.send("POST", "/playlist/player/sessions", body).await;
+    let session: WebPlayerSessionDto =
+        serde_json::from_str(&GroupPlaybackEnv::response_text(started).await).expect("session");
+    let master = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    let playlist = cached_media_playlist(&player, &first_segment_url(&master)).await;
+    assert_eq!(player.env.get(&first_segment_url(&playlist)).await.status(), StatusCode::OK, "{playlist}");
 }

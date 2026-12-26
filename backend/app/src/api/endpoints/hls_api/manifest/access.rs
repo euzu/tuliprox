@@ -78,7 +78,8 @@ pub(crate) fn hls_cache_enabled_for_user(
         return false;
     }
     if !user.is_recording_proxy_user() {
-        return true;
+        // The cache finds a viewer by name later on, which only configured users have.
+        return !user.t_is_api_user;
     }
     !crate::api::api_utils::recording_headers_differ(&app_state.app_config, input)
 }

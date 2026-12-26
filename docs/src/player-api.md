@@ -1095,16 +1095,18 @@ the new one takes over its place. Send it when the user switches titles. `failed
 values of `source` from earlier answers that the browser could not play (more entries are rejected as an invalid request
 body).
 
-A live channel can be a failover group. While the browser can play every member the group may pick, the group plays as
-such and keeps its shared stream and its order by quality. Otherwise the server picks the member that plays already,
-when the browser can play it, or else the first one it can play. When the picture fails although the server expected it
-to play, add the `source` of the answer to `failed_sources` and start again with `replaces`: the server then goes
-through the members in order and skips the ones in the list. If no member is left, the answer is the refusal of the
-first member that was checked, or `source_failed`. The `title` stays the name of the group.
+A live channel can be a failover group. While the browser can play every member of the group in the same way (`mode`,
+and whether the server cuts the stream), the group plays as such and keeps its shared stream and its order by quality.
+Otherwise the server picks the member that plays already, when the browser can play it, or else the first one it can
+play. When the picture fails although the server expected it to play, add the `source` of the answer to `failed_sources`
+and start again with `replaces`: the server then goes through the members in order and skips the ones in the list. If no
+member is left, the answer is the refusal of the first member that was checked, or `source_failed`. The `title` stays
+the name of the group.
 
 The id of a member can be played directly, for example after the user picked it from `sources`. It is only replaced by
 another member once it is in `failed_sources`. When the shared stream of the group plays a different member at that
-moment, the picked one opens a connection of its own.
+moment, the picked one opens a connection of its own. With the HLS cache on, `failover-switch`
+refuses to move such a session (`409`), start a new one instead.
 
 ```json
 {
@@ -1127,10 +1129,10 @@ start a new session with another `start_secs` and `replaces`.
 `sources` (array, omitted when empty) lists the members of the group in the shape of `members` in
 `GET /api/v1/me/channels/{vid}/failover-members`. It needs the right `player_features.source_switch` and a group with more
 than one member. `current` marks the member that plays; no member is marked while the group has not picked one yet.
-`fixed_source` (boolean, omitted when false) is only there when the session asked for one member of a group with more
-than one member. That member plays or nothing: when it cannot be opened or fails while running, add its `source` to
-`failed_sources` and start again, like for a format the browser cannot play. A session of the group itself keeps the
-server failover and does not try the members one by one.
+`fixed_source` (boolean, omitted when false) is only there when the session plays one member of a group with more than
+one member, because the request asked for it or the server picked it. That member plays or nothing: when it cannot be
+opened or fails while running, add its `source` to `failed_sources` and start again, like for a format the browser
+cannot play. A session of the group itself keeps the server failover and does not try the members one by one.
 
 `mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
 token, because a video element cannot send one, so treat the session id like a password.
