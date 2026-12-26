@@ -1333,7 +1333,7 @@ mod switcher {
                 stream_channel: &channel,
                 user_agent: std::borrow::Cow::Borrowed("ua"),
                 session_token: Some(&token),
-                history: Default::default(),
+                history: tuliprox_session::HistoryDecision::default(),
             })
             .await
             .expect("stream should register");
