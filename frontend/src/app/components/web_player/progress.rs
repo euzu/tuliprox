@@ -360,6 +360,18 @@ impl ProgressSaveState {
         active.latest_sample.map(|sample| sample.position_secs)
     }
 
+    /// Where the title is on leaving the page. A `fresh` sample counts before the last recorded one, which may be
+    /// some seconds old, but not at the very start, where the video may not have loaded its place yet.
+    pub fn leaving_secs(&self, fresh: Option<PlaybackSample>) -> Option<u32> {
+        self.active
+            .as_ref()
+            .filter(|active| active.resume_applied)
+            .and(fresh)
+            .map(|sample| sample.position_secs)
+            .filter(|secs| *secs > 0)
+            .or_else(|| self.reached_secs())
+    }
+
     /// Switches to `target` (or stops when `None`). Returns `true` when `GET /me/progress` should be fetched.
     pub fn begin_title(&mut self, target: Option<PlayProgressTarget>) -> bool {
         self.generation = self.generation.wrapping_add(1).max(1);
@@ -665,6 +677,10 @@ mod tests {
         assert_eq!(state.on_video_duration(Some(6000)), Some(300));
         state.record_sample(sample(420, Some(6000), false));
         assert_eq!(state.reached_secs(), Some(420));
+        let fresh = |position_secs| Some(PlaybackSample { position_secs, ..PlaybackSample::default() });
+        assert_eq!(state.leaving_secs(fresh(431)), Some(431), "newer than the last recorded place");
+        assert_eq!(state.leaving_secs(fresh(0)), Some(420), "the video has not loaded its place");
+        assert_eq!(state.leaving_secs(None), Some(420));
     }
 
     #[test]

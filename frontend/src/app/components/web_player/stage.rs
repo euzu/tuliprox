@@ -716,7 +716,7 @@ impl Player {
 
     fn leave_page(&self) {
         // Saving the place forgets it, so it is read first.
-        let reached = self.progress.state.borrow().reached_secs();
+        let reached = self.progress.state.borrow().leaving_secs(self.progress.active_sample());
         self.progress.leave_page();
         let session = self.wish.borrow_mut().leave(reached);
         if let Some(session) = session {
@@ -899,11 +899,15 @@ struct LiveBarArgs<'a> {
     playing: Option<bool>,
     /// In percent, 0 while muted.
     loudness: u8,
+    pip_enabled: bool,
     fullscreen: bool,
     choices: Html,
     on_play_pause: Callback<String>,
+    on_stop: Callback<String>,
     on_mute: Callback<String>,
     on_loudness: Callback<u8>,
+    on_picture: Callback<String>,
+    on_help: Callback<String>,
     on_fullscreen: Callback<String>,
     on_focus_in: Callback<FocusEvent>,
     on_focus_out: Callback<FocusEvent>,
@@ -916,11 +920,15 @@ fn live_bar(args: LiveBarArgs<'_>) -> Html {
         title,
         playing,
         loudness,
+        pip_enabled,
         fullscreen,
         choices,
         on_play_pause,
+        on_stop,
         on_mute,
         on_loudness,
+        on_picture,
+        on_help,
         on_fullscreen,
         on_focus_in,
         on_focus_out,
@@ -935,6 +943,13 @@ fn live_bar(args: LiveBarArgs<'_>) -> Html {
                     title={translate.t(if playing { "LABEL.MUSIC_PAUSE" } else { "LABEL.WEB_PLAYER_PLAY" })}
                     hint={translate.t(if playing { "LABEL.MUSIC_PAUSE" } else { "LABEL.WEB_PLAYER_PLAY" })}
                     onclick={on_play_pause}
+                />
+                <TextButton
+                    name="stop"
+                    icon="Stop"
+                    title={translate.t("LABEL.WEB_PLAYER_STOP")}
+                    hint={translate.t("LABEL.WEB_PLAYER_STOP")}
+                    onclick={on_stop}
                 />
                 <TextButton
                     name="mute"
@@ -955,6 +970,23 @@ fn live_bar(args: LiveBarArgs<'_>) -> Html {
             }
             <span class="tp__web-player-stage__live-title">{ title.unwrap_or_default() }</span>
             { choices }
+            if pip_enabled && playing.is_some() {
+                <TextButton
+                    name="picture-in-picture"
+                    icon="Video"
+                    title={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
+                    hint={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
+                    onclick={on_picture}
+                />
+            }
+            <TextButton
+                name="shortcuts-help"
+                icon="Help"
+                class="tp__web-player-stage__shortcuts"
+                title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+                hint={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+                onclick={on_help}
+            />
             <TextButton
                 name="live-fullscreen"
                 icon="Expand"
@@ -1339,6 +1371,11 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             (session.session_id.clone(), props.live_osd.clone().unwrap_or_else(|| session.title.clone()))
         });
         use_effect_with(named, move |named| {
+            if named.is_some() {
+                // A slow channel starts long after the last touch, its bar shows anyway.
+                bar_facts.borrow_mut().visibility.activity(now_ms());
+                bar_shown.set(true);
+            }
             let show = named.as_ref().filter(|(id, title)| {
                 let first = name_session.borrow().is_none();
                 *name_session.borrow_mut() = Some(id.clone());
@@ -1346,9 +1383,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             });
             let timeout = show.map(|(_, title)| {
                 now_name.set(Some(title.clone()));
-                // A slow channel starts long after the last touch, its name shows anyway.
-                bar_facts.borrow_mut().visibility.activity(now_ms());
-                bar_shown.set(true);
                 let clear = now_name.setter();
                 Timeout::new(NOW_NAME_MS, move || clear.set(None))
             });
@@ -1747,19 +1781,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             on_cancel_next,
         })
     });
-    let toolbar = if session.is_some() {
-        stage_toolbar(StageToolbarArgs {
-            translate: &translate,
-            pip_enabled: *pip_enabled,
-            fullscreen: *is_fullscreen,
-            on_fullscreen: on_fullscreen.clone(),
-            on_picture,
-            on_help: on_help_open,
-            on_stop,
-        })
-    } else {
-        Html::default()
-    };
     // The members stay on offer while another one starts and after a problem.
     let sources = {
         let mut known = known_sources.borrow_mut();
@@ -1828,31 +1849,63 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             />
         }
     });
-    let live_bar = if is_live {
-        live_bar(LiveBarArgs {
+    // Either the bar over the picture or the one below it, so no button is there twice.
+    let (live_bar, bar_below) = if is_live {
+        let bar = live_bar(LiveBarArgs {
             translate: &translate,
             title: props.live_osd.clone().or_else(|| session.as_ref().map(|session| session.title.clone())),
             playing: session.is_some().then_some(!*paused),
             loudness: *loudness,
+            pip_enabled: *pip_enabled,
             fullscreen: *is_fullscreen,
             choices: html! {
                 <>
-                    { channel_steps.clone() }
-                    { channels_button.clone() }
-                    { track_menus.clone() }
-                    { source_menu.clone() }
-                    { guide_button.clone() }
+                    { channel_steps }
+                    { channels_button }
+                    { props.tools.clone() }
+                    { track_menus }
+                    { source_menu }
+                    { guide_button }
                 </>
             },
             on_play_pause,
+            on_stop,
             on_mute,
             on_loudness,
-            on_fullscreen: on_fullscreen.clone(),
-            on_focus_in: bar_focus_in.clone(),
-            on_focus_out: bar_focus_out.clone(),
-        })
+            on_picture,
+            on_help: on_help_open,
+            on_fullscreen,
+            on_focus_in: bar_focus_in,
+            on_focus_out: bar_focus_out,
+        });
+        (bar, Html::default())
     } else {
-        Html::default()
+        let toolbar = session.as_ref().map_or_else(Html::default, |_| {
+            stage_toolbar(StageToolbarArgs {
+                translate: &translate,
+                pip_enabled: *pip_enabled,
+                fullscreen: *is_fullscreen,
+                on_fullscreen,
+                on_picture,
+                on_help: on_help_open,
+                on_stop,
+            })
+        });
+        let bar = html! {
+            <div class="tp__web-player-stage__bar" onfocusin={bar_focus_in} onfocusout={bar_focus_out}>
+                <div class="tp__web-player-stage__now">{ (*now_name).clone().filter(|_| *is_fullscreen).unwrap_or_default() }</div>
+                { position.clone().unwrap_or_default() }
+                <div class="tp__web-player-stage__toolbar">
+                    { channel_steps }
+                    { channels_button }
+                    { props.tools.clone() }
+                    { track_menus }
+                    { source_menu }
+                    { toolbar }
+                </div>
+            </div>
+        };
+        (Html::default(), bar)
     };
     let osd_node = (*osd_shown)
         .clone()
@@ -1901,19 +1954,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 { osd_node }
                 { live_bar }
             </div>
-            <div class="tp__web-player-stage__bar" onfocusin={bar_focus_in} onfocusout={bar_focus_out}>
-                <div class="tp__web-player-stage__now">{ (*now_name).clone().filter(|_| *is_fullscreen).unwrap_or_default() }</div>
-                { position.unwrap_or_default() }
-                <div class="tp__web-player-stage__toolbar">
-                { channel_steps }
-                { channels_button }
-                { props.tools.clone() }
-                { guide_button }
-                { track_menus }
-                { source_menu }
-                { toolbar }
-                </div>
-            </div>
+            { bar_below }
             { help_dialog }
         </div>
     }
@@ -1957,15 +1998,6 @@ mod tests {
         assert_eq!((request.title, request.replaces.as_deref()), (WebPlayerTitleDto::VirtualId(8), Some("s1")));
         wish.leave(None);
         assert_eq!(wish.progress.and_then(|progress| progress.start_secs), Some(800), "no picture, the place stays");
-    }
-
-    #[test]
-    fn a_channel_hides_its_bar_in_every_size_and_a_pointer_at_rest_does_not_hold_it() {
-        let mut facts = BarFacts::default();
-        facts.visibility.activity(10_000);
-        assert!(facts.visibility.visible(12_999, true, false, false, false));
-        assert!(!facts.visibility.visible(13_000, true, false, false, false));
-        assert!(facts.visibility.visible(13_000, false, false, false, false), "the bar of a film below its picture");
     }
 
     #[test]

@@ -1824,7 +1824,7 @@ The player has these pages:
   its start, and the bar below the picture jumps to any point of it. The source is asked again for every jump, so a jump
   takes a moment and lands on the full minute. The start does so too, so a programme that begins between two minutes shows
   the seconds before it. The channel needs a target with an Xtream output. A bar over the lower edge of
-  the picture shows when the mouse moves and hides after three seconds. It has pause, sound, the previous and next channel,
+  the picture shows when the mouse moves and hides after three seconds. It has pause, stop, sound, the previous and next channel,
   the programme guide and full screen, and the choice of the source for a failover group. A channel has no length, so
   there is no position and no time. In full screen the bar also opens the channel list beside the picture, which chooses
   the group too, and a swipe up or down on a phone changes the channel.

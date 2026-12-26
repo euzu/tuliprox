@@ -686,7 +686,8 @@ fn restore_written_scrobbling(incoming: &mut ConfigDto, written: &ConfigDto) {
     }
 }
 
-/// Shows `${env:VAR}` in the filters as written, so a later save keeps the reference and not its value.
+/// Puts `${env:VAR}` back into a filter that is the written one with its values filled in, so neither the page nor
+/// the file gets the value. An edited filter passes through untouched.
 fn restore_written_filters(incoming: &mut ConfigDto, written: &ConfigDto) {
     fn filters(config: &mut ConfigDto) -> [Option<&mut Option<String>>; 2] {
         let history = config.reverse_proxy.as_mut().and_then(|proxy| proxy.stream_history.as_mut());
@@ -698,7 +699,10 @@ fn restore_written_filters(incoming: &mut ConfigDto, written: &ConfigDto) {
     let mut written = written.clone();
     for (incoming, written) in filters(incoming).into_iter().zip(filters(&mut written)) {
         if let (Some(incoming), Some(written)) = (incoming, written) {
-            if written.as_deref().is_some_and(|text| text.contains("${env:")) {
+            if written.as_deref().is_some_and(|text| {
+                text.contains("${env:")
+                    && incoming.as_deref() == Some(tuliprox_core::utils::resolve_env_var(text).as_str())
+            }) {
                 *incoming = written.take();
             }
         }
@@ -1021,6 +1025,7 @@ async fn save_config_main(
             Ok(Ok(written)) => {
                 restore_written_plugin_lists(&mut cfg, &written);
                 restore_subsonic_secrets_from_written(&mut cfg, &written);
+                restore_written_filters(&mut cfg, &written);
             }
             Ok(Err(err)) => {
                 error!("Failed to read config.yml '{file_path}': {err}");
@@ -5245,6 +5250,9 @@ mod tests {
         let mut read = config(Some("Group = \"Movies\""));
         super::restore_written_filters(&mut read, &sent);
         assert_eq!(read, sent);
+        let mut edited = config(Some("Group = \"Series\""));
+        super::restore_written_filters(&mut edited, &sent);
+        assert_eq!(edited, config(Some("Group = \"Series\"")), "an edit stays");
         let mut read = config(Some("Group = \"Movies\""));
         super::restore_written_filters(&mut read, &config(Some("Group = \"Movies\"")));
         assert_eq!(read, config(Some("Group = \"Movies\"")));

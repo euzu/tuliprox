@@ -489,11 +489,6 @@
       pointer-events: none;
     }
 
-    // A channel has everything in the bar over its picture.
-    &.tp__web-player-stage--live .tp__web-player-stage__bar {
-      display: none;
-    }
-
     // In full screen the bar takes the programme line instead of the picture.
     .tp__web-player-stage__osd {
       display: none;
@@ -666,8 +661,28 @@
       align-self: stretch;
     }
 
+    // All buttons fit beside each other on a narrow phone; the title stands below the picture.
+    &__live-bar {
+      gap: 0;
+      padding-inline: var(--padding-micro);
+
+      .tp__text-button {
+        flex: 1 1 0;
+        min-height: size.$web-player-touch-height;
+        padding-inline: 0;
+      }
+    }
+
+    &__live-title {
+      display: none;
+    }
+
     &__guide-panel {
       inset: var(--padding-small);
+    }
+
+    &--live &__guide-panel {
+      bottom: 3.5rem;
     }
 
     &__osd {
