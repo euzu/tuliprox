@@ -11,7 +11,7 @@
 - Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web
   UI, and count at once, also with `config_hot_reload` off.
 - Fixed: the user list shows the connections of the plan for users without an own limit, not an unlimited sign. In the user
-  form the field is empty while the limit comes from the plan.
+  form the field is empty while the limit comes from the plan. An edited plan shows in the list at once.
 - Fixed: live TV in the web player has a slim bar of its own over the picture, with pause, stop, sound, previous and next
   channel, source, programme guide and full screen. It takes the place of the buttons below the picture and hides after
   three seconds; before it stayed in full screen and covered much of the picture. The position and the time, which mean
@@ -21,6 +21,7 @@
   the provider leaves it out of the details.
 - Fixed: the web player no longer holds its place at the provider while the tab is in the back/forward cache. It stops
   the stream and saves the position on leaving, and starts the title again where it was on coming back.
+- Fixed: a movie that broke off early is not marked as watched any more when the viewer leaves the page and comes back.
 - Fixed: a deleted Web UI user loses access at once. Requests with its token are refused from the deletion on instead of
   staying valid until the token expires.
 - Fixed: the `/ws` and `/ws/logs` sockets check a token like the HTTP requests do. A revocation, a changed password, a

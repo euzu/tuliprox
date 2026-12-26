@@ -62,3 +62,31 @@ fn a_user_without_an_own_limit_shows_the_one_of_the_plan() {
     assert_eq!(limits(None, 0, 0), (Some(0), Some(0)));
     assert_eq!(limits(Some("gone"), 0, 0), (None, None), "never shown as unlimited");
 }
+
+#[test]
+fn the_order_follows_a_changed_plan() {
+    let user = |name: &str, plan: Option<&str>, max_connections| {
+        let credentials = ProxyUserCredentialsDto {
+            username: name.to_string(),
+            plan: plan.map(str::to_string),
+            max_connections,
+            ..Default::default()
+        };
+        Rc::new(TargetUser { target: "main".to_string(), credentials: Rc::new(credentials) })
+    };
+    let users = Rc::new(vec![user("a", Some("family"), 0), user("b", None, 3)]);
+    let names = |limit, sort| {
+        let plans = [UserPlanDto { name: "family".to_string(), max_connections: limit, ..Default::default() }];
+        sorted_users(&users, &plans, sort).iter().map(|user| user.credentials.username.clone()).collect::<String>()
+    };
+    let ascending = Some((UsersColumn::MaxConnections.index(), SortOrder::Asc));
+    assert_eq!((names(2, ascending), names(5, ascending)), ("ab".to_string(), "ba".to_string()));
+    assert_eq!((names(5, None), names(5, Some((usize::MAX, SortOrder::Asc)))), ("ab".to_string(), "ab".to_string()));
+}
+
+#[test]
+fn a_saved_plan_loads_the_plans_again() {
+    assert!(plans_may_have_changed(&EventMessage::PlansChanged));
+    assert!(plans_may_have_changed(&EventMessage::ConfigChange(ConfigType::ApiProxy)));
+    assert!(!plans_may_have_changed(&EventMessage::ConfigChange(ConfigType::Sources)));
+}

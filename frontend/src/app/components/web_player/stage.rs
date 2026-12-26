@@ -426,11 +426,11 @@ impl ProgressRunner {
                 }
                 // Neither watched nor a reason for the next episode. The place stays saved and play goes on by hand.
                 PartEnd::Unclear => {
-                    self.record(PlaybackSample { ended: false, ..sample });
+                    self.record(sample);
                     self.emit_paused(true);
                 }
                 early => {
-                    self.record(PlaybackSample { ended: false, ..sample });
+                    self.record(sample);
                     if let Some(player) = self.player.upgrade() {
                         if let PartEnd::GoOn(secs) = early {
                             player.go_on(secs);
@@ -738,6 +738,7 @@ impl Player {
         };
         if let Some(title) = title.filter(|title| restarts_on_return(left, Some(title))) {
             self.progress.start_title(progress);
+            self.progress.state.borrow_mut().start_exactly();
             self.part.set(None);
             self.change(Some(title), progress.and_then(|progress| progress.start_secs), None);
         }

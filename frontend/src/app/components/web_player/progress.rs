@@ -116,24 +116,25 @@ pub enum PartEnd {
 const PLAYED_FOR_RESTART_SECS: u32 = 90;
 
 impl PlaybackSample {
-    /// The place in the whole film, when the video shows only a part of it.
+    /// The place in the whole film, when the video shows only a part of it. The end of a part counts as the end of
+    /// the film only when it is one.
     pub fn in_film(self, part: Option<WebPlayerPartDto>) -> Self {
         part.map_or(self, |part| Self {
             position_secs: part.offset_secs.saturating_add(self.position_secs),
             duration_secs: part.duration_secs,
-            ended: self.ended,
+            ended: self.ended && self.part_end(part) == PartEnd::Over,
         })
     }
 
     /// `self` is what the video shows, without the seconds before the part.
     pub fn part_end(self, part: WebPlayerPartDto) -> PartEnd {
-        let film = self.in_film(Some(part));
+        let position_secs = part.offset_secs.saturating_add(self.position_secs);
         if part.duration_secs.is_none() {
             PartEnd::Unclear
-        } else if is_watched_position(film.position_secs, film.duration_secs, false) {
+        } else if is_watched_position(position_secs, part.duration_secs, false) {
             PartEnd::Over
         } else if self.position_secs >= PLAYED_FOR_RESTART_SECS {
-            PartEnd::GoOn(film.position_secs)
+            PartEnd::GoOn(position_secs)
         } else {
             PartEnd::Failed
         }
@@ -241,6 +242,8 @@ struct ActiveTitle {
     saved_entry: Option<(u32, Option<u32>, bool)>,
     video_duration_secs: Option<u32>,
     resume_applied: bool,
+    /// The title goes on right where it was left, also close to its start or end.
+    exact_start: bool,
     /// Place of the last jump, held back until 5s played there.
     seek_hold: Option<u32>,
 }
@@ -262,6 +265,7 @@ impl ActiveTitle {
             saved_entry,
             video_duration_secs: None,
             resume_applied,
+            exact_start: false,
             seek_hold: None,
         }
     }
@@ -274,7 +278,11 @@ impl ActiveTitle {
         let (saved_pos, saved_dur, watched) = self.saved_entry?;
         self.resume_applied = true;
         let effective_dur = Some(duration).or(saved_dur);
-        let target = resume_position_secs(saved_pos, effective_dur, watched);
+        let target = if self.exact_start && saved_pos < duration {
+            saved_pos
+        } else {
+            resume_position_secs(saved_pos, effective_dur, watched)
+        };
         self.last_saved_pos = Some(target);
         // What was seen before the jump stands at the start of the video and is no reached place.
         self.latest_sample = None;
@@ -381,6 +389,13 @@ impl ProgressSaveState {
         self.active = target.filter(|t| t.item_id > 0).map(ActiveTitle::from_target);
         !self.forbidden
             && self.active.as_ref().is_some_and(|active| active.saved_entry.is_none() && !active.resume_applied)
+    }
+
+    /// The title just begun was only interrupted, so it goes on at its start position without the rules of a resume.
+    pub fn start_exactly(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.exact_start = true;
+        }
     }
 
     /// Applies the loaded progress record if `generation` is still current.
@@ -656,7 +671,8 @@ mod tests {
         assert_eq!(sample(30, Some(90), false).in_film(None), sample(30, Some(90), false));
         assert_eq!(sample(30, Some(90), false).in_film(Some(part)), sample(630, Some(6000), false));
         let unknown = WebPlayerPartDto { duration_secs: None, ..part };
-        assert_eq!(sample(30, Some(90), true).in_film(Some(unknown)), sample(630, None, true));
+        let ended = sample(30, Some(90), true).in_film(Some(unknown));
+        assert_eq!(ended, sample(630, None, false), "it may have broken off");
     }
 
     #[test]
@@ -668,6 +684,37 @@ mod tests {
         assert_eq!(sample(89, None, true).part_end(part), PartEnd::Failed);
         let unknown = WebPlayerPartDto { duration_secs: None, ..part };
         assert_eq!(sample(10, None, true).part_end(unknown), PartEnd::Unclear);
+    }
+
+    #[test]
+    fn a_film_that_broke_off_is_not_saved_as_watched_on_the_return() {
+        let unknown = WebPlayerPartDto { offset_secs: 600, duration_secs: None };
+        let early = WebPlayerPartDto { offset_secs: 600, duration_secs: Some(6000) };
+        for part in [unknown, early] {
+            let ended = sample(120, None, true).in_film(Some(part));
+            assert_eq!((ended.position_secs, ended.ended), (720, false));
+            let mut state = ProgressSaveState::default();
+            state.begin_title(Some(movie_target(7, Some(0))));
+            state.record_sample(ended);
+            assert_eq!(state.prepare_leave_keepalive(Some(ended)).and_then(|saved| saved.dto.watched), Some(false));
+            assert_eq!(state.flush_active(Some(ended)), None, "nothing new on the return");
+        }
+        assert!(sample(5100, None, true).in_film(Some(early)).ended, "the end of the film is one");
+    }
+
+    #[test]
+    fn a_return_goes_on_exactly_where_the_title_was_left() {
+        let place = |start, exact| {
+            let mut state = ProgressSaveState::default();
+            state.begin_title(Some(movie_target(7, Some(start))));
+            if exact {
+                state.start_exactly();
+            }
+            state.on_video_duration(Some(6000))
+        };
+        assert_eq!((place(12, true), place(12, false)), (Some(12), None));
+        assert_eq!((place(5900, true), place(5900, false)), (Some(5900), None));
+        assert_eq!(place(6000, true), None, "over, so from the start");
     }
 
     #[test]

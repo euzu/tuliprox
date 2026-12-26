@@ -12,14 +12,14 @@ use crate::{
     hooks::{use_clipboard_copy, use_service_context},
     html_if,
     i18n::use_translation,
-    model::DialogResult,
+    model::{DialogResult, EventMessage},
     services::DialogService,
     utils::{get_local_storage_item, in_body, set_local_storage_item},
 };
 use shared::{
     defaults::default_page_size,
     foundation::get_filter,
-    model::{permission::Permission, ProxyUserCredentialsDto, SortOrder, UserPlanDto},
+    model::{permission::Permission, ConfigType, ProxyUserCredentialsDto, SortOrder, UserPlanDto},
     utils::{unix_ts_to_str, Substring},
 };
 use std::{cmp::Ordering, collections::HashSet, rc::Rc, str::FromStr};
@@ -120,6 +120,33 @@ enum TableAction {
     Scrobbling,
 }
 
+/// The users in the order of `sort`, or as they came without one.
+fn sorted_users(
+    users: &Rc<Vec<Rc<TargetUser>>>,
+    plans: &[UserPlanDto],
+    sort: Option<(usize, SortOrder)>,
+) -> Rc<Vec<Rc<TargetUser>>> {
+    let Some((column, order)) = sort.and_then(|(index, order)| Some((UsersColumn::from_index(index)?.index(), order)))
+    else {
+        return Rc::clone(users);
+    };
+    let mut sorted = users.as_ref().clone();
+    sorted.sort_by(|a, b| {
+        let (a, b) = (get_cell_value(a, column, plans), get_cell_value(b, column, plans));
+        match order {
+            SortOrder::Asc => a.cmp(&b),
+            SortOrder::Desc => b.cmp(&a),
+            SortOrder::None => Ordering::Equal,
+        }
+    });
+    Rc::new(sorted)
+}
+
+/// Plans are saved here or, together with the API proxy settings, on the server.
+fn plans_may_have_changed(message: &EventMessage) -> bool {
+    matches!(message, EventMessage::PlansChanged | EventMessage::ConfigChange(ConfigType::ApiProxy))
+}
+
 #[derive(Properties, PartialEq, Clone)]
 pub struct UserTableProps {
     pub users: TargetUserList,
@@ -160,7 +187,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let popup_is_open = use_state(|| false);
     let selected_dto = use_state(|| None::<Rc<TargetUser>>);
     let scrobbling_username = use_state(|| None::<String>);
-    let user_list = use_state(|| props.users.clone());
+    let sort = use_state_eq(|| None::<(usize, SortOrder)>);
     let page = use_state(|| 1u32);
     let page_size = use_state(|| {
         get_local_storage_item(TP_PAGE_SIZE_KEY)
@@ -183,14 +210,8 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     });
 
     {
-        let user_list = user_list.clone();
-        let users = props.users.clone();
         let page = page.clone();
-        use_effect_with(users, move |users| {
-            user_list.set(users.clone());
-            page.set(1);
-            || ()
-        });
+        use_effect_with(props.users.clone(), move |_| page.set(1));
     }
 
     let plans = use_state_eq(|| Rc::new(Vec::<UserPlanDto>::new()));
@@ -198,15 +219,38 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         let plans = plans.setter();
         let services = service_ctx.clone();
         use_effect_with(userlist_context.local_mode, move |local_mode| {
-            if !*local_mode {
-                spawn_local(async move {
-                    if let Some(config) = services.config.get_plans_config().await {
-                        plans.set(Rc::new(config.plans.clone()));
+            let subscription = (!*local_mode).then(|| {
+                let events = services.event.clone();
+                let load = move || {
+                    let (services, plans) = (services.clone(), plans.clone());
+                    spawn_local(async move {
+                        if let Some(config) = services.config.get_plans_config().await {
+                            plans.set(Rc::new(config.plans.clone()));
+                        }
+                    });
+                };
+                load();
+                // The list stays mounted while the plans are edited on their own page.
+                let id = events.subscribe(move |message| {
+                    if plans_may_have_changed(&message) {
+                        load();
                     }
                 });
+                (events, id)
+            });
+            move || {
+                if let Some((events, id)) = subscription {
+                    events.unsubscribe(id);
+                }
             }
         });
     }
+    let user_list = {
+        let listed = use_memo((props.users.clone(), (*plans).clone(), *sort), |(users, plans, sort)| {
+            users.as_ref().map(|users| sorted_users(users, plans, *sort))
+        });
+        (*listed).clone()
+    };
 
     let handle_popup_close = {
         let set_is_open = popup_is_open.clone();
@@ -306,32 +350,8 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     };
 
     let on_sort = {
-        let users = props.users.clone();
-        let user_list = user_list.clone();
-        let plans = (*plans).clone();
-        Callback::<Option<(usize, SortOrder)>, ()>::from(move |args| {
-            if let Some((col, order)) = args {
-                let Some(column) = UsersColumn::from_index(col) else {
-                    return;
-                };
-                let col = column.index();
-                if let Some(new_user_list) = users.as_ref() {
-                    let mut new_user_list = new_user_list.as_ref().clone();
-                    new_user_list.sort_by(|a, b| {
-                        let a_value = get_cell_value(a, col, &plans);
-                        let b_value = get_cell_value(b, col, &plans);
-                        match order {
-                            SortOrder::Asc => a_value.cmp(&b_value),
-                            SortOrder::Desc => b_value.cmp(&a_value),
-                            SortOrder::None => Ordering::Equal,
-                        }
-                    });
-                    user_list.set(Some(Rc::new(new_user_list)));
-                }
-            } else {
-                user_list.set(users.clone());
-            }
-        })
+        let sort = sort.setter();
+        Callback::<Option<(usize, SortOrder)>, ()>::from(move |wanted| sort.set(wanted))
     };
 
     let total_items = user_list.as_ref().map_or(0, |l| l.len()) as u64;
@@ -355,7 +375,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         // would never detect value changes if we passed the handle directly.
         use_memo(
             (
-                (*user_list).clone(),
+                user_list.clone(),
                 current_page,
                 page_size_value,
                 templates.clone(),
