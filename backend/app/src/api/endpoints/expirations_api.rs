@@ -56,7 +56,10 @@ async fn get_expirations(State(app_state): State<Arc<AppState>>, claims: Claims)
     }
 
     let config = app_state.app_config.config.load();
-    let days = config.web_ui.as_ref().map_or(shared::defaults::default_expiry_days(), |web_ui| web_ui.expiry_days());
+    let days = config
+        .web_ui
+        .as_ref()
+        .map_or(shared::defaults::default_expiry_days(), tuliprox_core::model::WebUiConfig::expiry_days);
     let sources = app_state.app_config.sources.load_full();
     let api_proxy = app_state.app_config.api_proxy.load_full();
     let users: &[tuliprox_core::model::TargetUser] = api_proxy.as_ref().map_or(&[], |proxy| &proxy.user);
@@ -187,7 +190,7 @@ mod tests {
         assert_eq!(dto.entries[0].kind, ExpirationKind::User);
         assert_eq!(dto.entries[0].name, "alice");
         assert_eq!(dto.entries[0].group, "tv");
-        assert!(dto.entries[1].kind == ExpirationKind::Provider);
+        assert_eq!(dto.entries[1].kind, ExpirationKind::Provider);
         let json = serde_json::to_string(&dto).unwrap();
         for secret in ["provider-secret-user", "provider-secret-pass", "provider-secret-url", "user-secret-pass"] {
             assert!(!json.contains(secret), "leaked {secret}");
@@ -216,7 +219,7 @@ mod tests {
         let rights: [(&str, PermissionSet); 4] = [
             ("sources", Permission::SourceRead.into()),
             ("users", Permission::UserRead.into()),
-            ("both", (Permission::SourceRead | Permission::UserRead).into()),
+            ("both", Permission::SourceRead | Permission::UserRead),
             ("system", Permission::SystemRead.into()),
         ];
         let pwd_version = WebAuthConfig::pwd_version_from_hash("password-hash");

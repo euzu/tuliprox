@@ -1,5 +1,5 @@
 //! Watches the in-memory proxy users for expiry and sends `user.expiring`
-//! and `user.expired` once per (target, username, exp_date) pair, plus the
+//! and `user.expired` once per (target, username, `exp_date`) pair, plus the
 //! optional daily expiry summary.
 //!
 //! Notes live in `{storage_dir}/user_expiry_notices.json`, saved atomically
@@ -111,7 +111,7 @@ async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &mut
     let summary = config
         .messaging
         .as_ref()
-        .map(|messaging| messaging.expiry_config())
+        .map(tuliprox_core::model::MessagingConfig::expiry_config)
         .and_then(|expiry| expiry.daily_summary_minutes().map(|minutes| (minutes, expiry.summary_days)));
     let sources = app_state.app_config.sources.load_full();
     let api_proxy = app_state.app_config.api_proxy.load_full();
@@ -308,6 +308,8 @@ mod tests {
 
     const NOW: i64 = 1_700_000_000;
     const DAY: i64 = 86_400;
+    const NO_EVENTS: [EventKind; 0] = [];
+    const NO_NOTES: [UserRecord; 0] = [];
 
     fn user(username: &str, exp_date: Option<i64>, status: Option<ProxyUserStatus>) -> TargetUser {
         let dto = shared::model::ProxyUserCredentialsDto {
@@ -350,7 +352,7 @@ mod tests {
         assert_eq!(event.message, "User alice on target tv expires 2023-11-16 22:13:20");
 
         let (events, changed) = plan_tick(&mut state, &[], &users, &at(NOW + 3_600, "2023-11-14", 60), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         assert!(!changed);
     }
 
@@ -364,9 +366,9 @@ mod tests {
         let mut state = UserExpiryState::default();
         let beyond = vec![user("alice", Some(NOW + 3 * DAY + 1), None)];
         let (events, changed) = plan_tick(&mut state, &[], &beyond, &at(NOW, "2023-11-14", 0), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         assert!(!changed);
-        assert!(state.records.is_empty());
+        assert_eq!(state.records, NO_NOTES);
     }
 
     #[test]
@@ -378,7 +380,7 @@ mod tests {
         let EventMessage::UserExpiry(event) = &events[0] else { panic!("user expiry event") };
         assert_eq!(event.message, "User alice on target tv is expired");
         let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW + 3_600, "2023-11-14", 60), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
     }
 
     #[test]
@@ -402,7 +404,7 @@ mod tests {
         let mut state = UserExpiryState::default();
         let users = vec![user("alice", Some(NOW - DAY - 1), None)];
         let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW, "2023-11-14", 0), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
     }
 
     #[test]
@@ -415,8 +417,8 @@ mod tests {
         // Renewed ten days out: quiet again, old note gone.
         let renewed = vec![user("alice", Some(NOW + 10 * DAY), None)];
         let (events, _) = plan_tick(&mut state, &[], &renewed, &at(NOW, "2023-11-14", 0), 3, None);
-        assert!(events.is_empty());
-        assert!(state.records.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
+        assert_eq!(state.records, NO_NOTES);
         let (events, _) = plan_tick(&mut state, &[], &renewed, &at(NOW + 9 * DAY, "2023-11-23", 0), 3, None);
         assert_eq!(kinds(&events), [EventKind::UserExpiring]);
 
@@ -424,7 +426,7 @@ mod tests {
         let nodate = vec![user("alice", None, None)];
         let (_, changed) = plan_tick(&mut state, &[], &nodate, &at(NOW + 9 * DAY, "2023-11-23", 0), 3, None);
         assert!(changed);
-        assert!(state.records.is_empty());
+        assert_eq!(state.records, NO_NOTES);
     }
 
     #[test]
@@ -451,9 +453,9 @@ mod tests {
         assert_eq!(kinds(&events), [EventKind::UserExpired]);
         // Clock back before the expiry, then forward again: silence.
         let (events, _) = plan_tick(&mut state, &[], &users, &at(expiry - 3_600, "2023-11-15", 0), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         let (events, _) = plan_tick(&mut state, &[], &users, &at(expiry + 7_200, "2023-11-16", 0), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
     }
 
     #[test]
@@ -461,7 +463,7 @@ mod tests {
         let mut state = UserExpiryState::default();
         let users = vec![user("alice", Some(NOW + 5 * DAY), None)];
         let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW, "2023-11-14", 0), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW, "2023-11-14", 0), 7, None);
         assert_eq!(kinds(&events), [EventKind::UserExpiring]);
     }
@@ -481,7 +483,7 @@ mod tests {
         let mut loaded = load_state_from_path(&path).await.expect("load").expect("saved notes");
         assert_eq!(loaded, state);
         let (events, changed) = plan_tick(&mut loaded, &[], &users, &at(NOW + 3_600, "2023-11-14", 60), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         assert!(!changed);
     }
 
@@ -510,14 +512,14 @@ mod tests {
         let mut state = UserExpiryState::default();
         // Off.
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW, "2023-11-14", 600), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         // Before the scheduled time.
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW, "2023-11-14", 479), 3, Some((480, 7)));
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         assert_eq!(state.last_summary_date, None);
         // Empty list at the time: nothing, and the day is not consumed.
         let (events, _) = plan_tick(&mut state, &[], &[], &at(NOW, "2023-11-14", 480), 3, Some((480, 7)));
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
         assert_eq!(state.last_summary_date, None);
     }
 
@@ -537,7 +539,7 @@ mod tests {
         assert_eq!(state.last_summary_date.as_deref(), Some("2023-11-14"));
 
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW + 3_600, "2023-11-14", 701), 3, Some((480, 7)));
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
 
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW + DAY, "2023-11-15", 480), 3, Some((480, 7)));
         assert_eq!(kinds(&events), [EventKind::AccountExpirySummary]);
@@ -568,11 +570,11 @@ mod tests {
         let (_, changed) = plan_tick(&mut state, &[], &[], &at(NOW + 600, "2023-11-14", 10), 3, None);
         assert!(!changed);
         let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW + 1_200, "2023-11-14", 20), 3, None);
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
 
         // A day after the date the note of a deleted user goes.
         plan_tick(&mut state, &[], &[], &at(NOW + 2 * DAY, "2023-11-16", 0), 3, None);
-        assert!(state.records.is_empty());
+        assert_eq!(state.records, NO_NOTES);
     }
 
     #[test]
@@ -582,6 +584,6 @@ mod tests {
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW, "2023-11-14", 1_250), 3, Some((1_200, 7)));
         assert_eq!(kinds(&events), [EventKind::AccountExpirySummary]);
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW, "2023-11-14", 1_300), 3, Some((1_200, 7)));
-        assert!(events.is_empty());
+        assert_eq!(kinds(&events), NO_EVENTS);
     }
 }

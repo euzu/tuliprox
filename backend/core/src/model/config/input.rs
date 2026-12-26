@@ -1261,10 +1261,10 @@ impl ConfigInput {
         if is_input_expired(self.exp_date) {
             warn!("Account {} expired for provider: {}", self.username.as_ref().map_or("?", |s| s.as_str()), self.name);
             // Expiry stays derived from `exp_date`, so a fetched renewal unblocks without reload.
-            if !self.aliases.iter().flatten().any(|alias| alias.enabled && !is_input_expired(alias.exp_date)) {
-                if std::mem::replace(&mut self.enabled, false) {
-                    self.disabled_by_expiry.push(Arc::clone(&self.name));
-                }
+            let usable_alias =
+                self.aliases.iter().flatten().any(|alias| alias.enabled && !is_input_expired(alias.exp_date));
+            if !usable_alias && std::mem::replace(&mut self.enabled, false) {
+                self.disabled_by_expiry.push(Arc::clone(&self.name));
             }
         }
     }
