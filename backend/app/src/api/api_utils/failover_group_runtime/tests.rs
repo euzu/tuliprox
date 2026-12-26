@@ -1297,4 +1297,52 @@ mod switcher {
         assert_eq!(rx.await.expect("response"), Ok(()));
         assert_eq!(env.origin_hits("korath"), 1);
     }
+
+    #[tokio::test]
+    async fn a_switch_of_the_shared_stream_moves_the_session_of_every_viewer() {
+        use crate::api::api_utils::failover_group::{fix_switched_viewers, fixed_member_index_for};
+
+        let (env, switcher) = fixed_switcher().await;
+        let token = Arc::clone(&switcher.driver.ctx.session_token);
+        let group_vid = env.group_record.group_vid.get();
+        let fixed = || fixed_member_index_for(&env.app_state, &env.group_record, None, Some(&token));
+        let channel = shared::model::StreamChannel {
+            shared: true,
+            item_type: PlaylistItemType::Live,
+            target_id: env.target.id,
+            virtual_id: group_vid,
+            group_virtual_id: Some(group_vid),
+            ..Default::default()
+        };
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        let fingerprint = crate::auth::Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), addr);
+        env.app_state.active_users.add_connection(&addr).await;
+        env.app_state
+            .active_users
+            .update_connection(tuliprox_session::ActiveUserConnectionParams {
+                uid: 1,
+                meter_uid: 0,
+                username: "viewer",
+                max_connections: 0,
+                soft_connections: 0,
+                connection_kind: tuliprox_session::active_provider_manager::ConnectionKind::Normal,
+                priority: 0,
+                soft_priority: 0,
+                fingerprint: &fingerprint,
+                provider: "solis".into(),
+                stream_channel: &channel,
+                user_agent: std::borrow::Cow::Borrowed("ua"),
+                session_token: Some(&token),
+                history: Default::default(),
+            })
+            .await
+            .expect("stream should register");
+        assert_eq!(fixed(), Some(0));
+
+        let korath = env.member_vid("korath");
+        fix_switched_viewers(&env.app_state, env.target.id + 1, &env.group_record, korath).await;
+        assert_eq!(fixed(), Some(0), "a group of another target");
+        fix_switched_viewers(&env.app_state, env.target.id, &env.group_record, korath).await;
+        assert_eq!(fixed(), Some(1));
+    }
 }

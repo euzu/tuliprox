@@ -522,8 +522,7 @@ fn only_viewers_of_the_shared_group_stream_follow_its_member() {
         group_virtual_id: Some(100),
         ..StreamChannel::default()
     };
-    let reads =
-        |channel: &StreamChannel| crate::api::api_utils::failover_group::reads_shared_group_stream(channel, 1, 100);
+    let reads = |channel: &StreamChannel| channel.reads_shared_group_stream(1, 100);
     assert!(reads(&channel));
     assert!(!reads(&StreamChannel { shared: false, ..channel.clone() }));
     assert!(!reads(&StreamChannel { target_id: 2, ..channel.clone() }), "ids count within the target only");

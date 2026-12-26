@@ -159,6 +159,12 @@ impl LogStream {
                 self.events.broadcast(EventMessage::Unauthorized);
                 return;
             }
+            LogWsMessage::Forbidden => {
+                warn!("No right to read the log");
+                self.disconnect();
+                self.connected.emit(false);
+                return;
+            }
             LogWsMessage::Authorized | LogWsMessage::History(_) | LogWsMessage::Entry(_) => {
                 // Only successful authorization resets backoff, not a rejected upgrade.
                 self.attempt.set(0);

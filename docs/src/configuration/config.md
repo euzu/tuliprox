@@ -225,7 +225,7 @@ web_ui:
 | `player_server`               | String | `default`   | Determines which virtual server block from `api-proxy.yml` is used to construct the streaming URLs when playing a channel directly within the Web UI player.                                                                                                                            |
 | `kick_secs`                   | Int    | `90`        | **Background:** When you kick a user via the Dashboard, they are not only disconnected but hard-blocked at the IP/User level for X seconds. This prevents their IPTV player's auto-reconnect logic from instantly stealing the provider slot back.                                      |
 | `combine_views_stats_streams` | Bool   | `false`     | Combines the "Server Stats" and "Active Streams" views into a single unified window in the UI.                                                                                                                                                                                          |
-| `landing_page`                | String | `dashboard` | Set the initial landing page for the webui. Possible values are `dashboard`, `stats`, `streams`, `stream_history`, `downloads`, `users`, `config`, `source_editor`, `playlist_update`, `playlist_stats`, `playlist_settings`, `playlist_explorer`, `playlist_epg`, `rbac`, `web_player` |
+| `landing_page`                | String | `dashboard` | Set the initial landing page for the webui. Possible values are `dashboard`, `stats`, `streams`, `stream_history`, `users`, `plans`, `config`, `source_editor`, `mappings`, `templates`, `playlist_update`, `playlist_stats`, `playlist_settings`, `playlist_explorer`, `playlist_epg`, `failover_groups`, `recording_library`, `recording_rules`, `plugins`, `metadata_queue`, `logs`, `jobs`, `rbac`, `web_player` |
 | `stream_info`                 | Object | `null`      | Optional visibility controls for fields shown in the active stream display. If omitted, or if all nested `hide_*` flags are `false`, the default dashboard view is unchanged.                                                                                                           |
 
 ### 2.2 Stream Display Visibility (`stream_info`)
@@ -276,7 +276,7 @@ Tuliprox features a robust Role-Based Access Control (RBAC) system.
 | `enabled`        | Bool   | `true`       | Master switch for UI authentication. Disabling this exposes the dashboard to anyone with network access.                                                                                                                                                                               |
 | `issuer`         | String | `tuliprox`   | The identifier for the JWT "iss" field.                                                                                                                                                                                                                                                |
 | `secret`         | String | `(Random)`   | Critical for JWT encryption. Use a static 64-character hex string using Node.js ([see Secret Generation](#jwt-secret-generation)) to keep sessions valid across restarts. If omitted, Tuliprox generates one in-memory, but all active logins will invalidate on every server restart! |
-| `token_ttl_mins` | Int    | `30`         | How long a login session remains valid at most. A revoked token, a changed password or a deleted user ends it earlier. Setting this to `0` makes the token effectively valid for 100 years (Extreme Security Risk!).                                                                   |
+| `token_ttl_mins` | Int    | `30`         | How long a login session remains valid at most. A revoked token, a changed password or a deleted user ends it earlier. A page that is open already keeps its live connection past this time, the next request asks for a new sign-in. Setting this to `0` makes the token effectively valid for 100 years (Extreme Security Risk!).                                                                   |
 | `userfile`       | String | `user.txt`   | The file storing Admins and Web Users.                                                                                                                                                                                                                                                 |
 | `groupfile`      | String | `groups.txt` | The RBAC (Role-Based Access Control) definition file.                                                                                                                                                                                                                                  |
 
@@ -1802,7 +1802,8 @@ subsonic:
 ## 12. Web Player (`web_player`)
 
 Configures the limits of the web player page and which positions are stored. When the section is omitted, the defaults apply. Users also need
-`player_features.web_player: true` (see [api-proxy](./api-proxy.md)).
+`player_features.web_player: true` (see [api-proxy](./api-proxy.md)), access to the Player API
+(`web_ui.player_api_enabled`), a target, and an account that is active and not expired.
 
 Proxy users sign in to the Web UI with their own name and password and land in the player. Administrators open it from
 the menu entry **Web player** and choose the proxy user to watch as. The player then shows what this user may see, its

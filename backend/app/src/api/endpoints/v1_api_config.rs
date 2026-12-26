@@ -918,18 +918,35 @@ fn mask_sources_plugin_config(
     }
 }
 
-/// The filters of the main config use templates, so they are compiled here and not by `prepare`.
-async fn check_config_filters(app_state: &Arc<AppState>, cfg: &ConfigDto) -> Result<(), TuliproxError> {
-    let config = crate::model::Config::from(cfg);
+/// The filters of the main config use templates, so they are compiled here and not by `prepare`. `${env:VAR}`
+/// is replaced like the file reader does it. The answer is the config with its filters.
+async fn compile_config_filters(
+    app_state: &Arc<AppState>,
+    cfg: &ConfigDto,
+) -> Result<crate::model::Config, TuliproxError> {
+    let mut config = crate::model::Config::from(cfg);
+    config.resolve_filter_texts();
     if !config.has_filters() {
-        return Ok(());
+        return Ok(config);
     }
     // The paths of the saved config count, they can change together with a filter.
     let mut paths = (*app_state.app_config.paths.load_full()).clone();
     paths.template_file_path = None;
     paths.mapping_file_path = None;
     let templates = ConfigFile::load_prepared_global_templates_with_config(&paths, &config).await?;
-    config.compile_filters(templates.as_deref()).map(|_| ())
+    let filters = config.compile_filters(templates.as_deref())?;
+    config.set_filters(filters);
+    Ok(config)
+}
+
+fn apply_config_filters(app_state: &Arc<AppState>, saved: &crate::model::Config) {
+    let history = saved.reverse_proxy.as_ref().and_then(|proxy| proxy.stream_history.as_ref());
+    app_state.connection_manager.set_history_filter(history.and_then(|history| history.filter.clone()));
+    app_state.app_config.config.rcu(|current| {
+        let mut next = current.as_ref().clone();
+        next.copy_filters_from(saved);
+        Arc::new(next)
+    });
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1013,9 +1030,13 @@ async fn save_config_main(
     if let Err(err) = cfg.prepare(false) {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
-    if let Err(err) = check_config_filters(&app_state, &cfg).await {
-        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
-    }
+    let config_with_filters = match compile_config_filters(&app_state, &cfg).await {
+        Ok(config) => config,
+        Err(err) => {
+            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                .into_response();
+        }
+    };
     if !cfg.is_valid() {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid content"}))).into_response();
     }
@@ -1078,6 +1099,8 @@ async fn save_config_main(
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                 .into_response();
         }
+        // Checked above, so they count at once, also when general hot reload is disabled.
+        apply_config_filters(&app_state, &config_with_filters);
         if let Some(hls) = cfg.reverse_proxy.as_ref().and_then(|proxy| proxy.hls_cache.as_ref()) {
             let minimum = hls.min_origin_target_duration_secs;
             // Apply these validated preferences even when general hot reload is disabled.
@@ -5167,12 +5190,34 @@ mod tests {
             let filter = Some(filter.to_string());
             let player = shared::model::WebPlayerConfigDto { progress_filter: filter.clone(), ..Default::default() };
             let cfg = super::ConfigDto { web_player: Some(player), ..Default::default() };
-            assert_eq!(super::check_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
+            assert_eq!(super::compile_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
             let history = shared::model::StreamHistoryConfigDto { filter: filter.clone(), ..Default::default() };
             let proxy = shared::model::ReverseProxyConfigDto { stream_history: Some(history), ..Default::default() };
             let cfg = super::ConfigDto { reverse_proxy: Some(proxy), ..Default::default() };
-            assert_eq!(super::check_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
+            assert_eq!(super::compile_config_filters(&app, &cfg).await.is_ok(), accepted, "{filter:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_filter_counts_without_a_reload() {
+        std::env::set_var("TULIPROX_TEST_FILTER_GROUP", "Movies");
+        let dir = tempfile::tempdir().unwrap();
+        let app = config_endpoint_app(dir.path(), CONFIG_ENDPOINT_SOURCE_YAML).await;
+        let config = |filter: Option<&str>| {
+            let player =
+                shared::model::WebPlayerConfigDto { progress_filter: filter.map(str::to_string), ..Default::default() };
+            super::ConfigDto { web_player: Some(player), ..Default::default() }
+        };
+        let live = || app.app_config.config.load().web_player.as_ref().and_then(|p| p.progress_filter_text.clone());
+
+        let sent = config(Some("Group = \"${env:TULIPROX_TEST_FILTER_GROUP}\""));
+        super::apply_config_filters(&app, &super::compile_config_filters(&app, &sent).await.unwrap());
+        assert_eq!(live().as_deref(), Some("Group = \"Movies\""));
+        assert!(app.app_config.config.load().web_player.as_ref().unwrap().progress_filter.is_some());
+
+        super::apply_config_filters(&app, &super::compile_config_filters(&app, &config(None)).await.unwrap());
+        assert_eq!(live(), None);
+        assert!(app.app_config.config.load().web_player.as_ref().unwrap().progress_filter.is_none());
     }
 
     #[tokio::test]

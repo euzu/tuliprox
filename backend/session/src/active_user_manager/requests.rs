@@ -4,7 +4,7 @@ use super::{
     UserConnectionData, UserConnections,
 };
 use shared::{
-    model::{StreamInfo, UserConnectionPermission},
+    model::{PlaylistItemType, StreamInfo, UserConnectionPermission},
     utils::current_time_secs,
 };
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Instant};
@@ -123,6 +123,17 @@ impl ActiveUserManager {
             registration.add_user(username, now);
 
             let tracked_socket_count = key_by_addr.len();
+            // Every viewer of a shared group stream knows its member, also after the one who started it has left.
+            let shared_member =
+                stream_channel.group_virtual_id.filter(|_| stream_channel.shared).and_then(|group_vid| {
+                    by_key.values().flat_map(|connection| &connection.streams).find_map(|stream| {
+                        let member = stream.member_info.as_ref().filter(|_| !stream.preserved)?;
+                        stream
+                            .channel
+                            .reads_shared_group_stream(stream_channel.target_id, group_vid)
+                            .then(|| member.clone())
+                    })
+                });
             let connection_data = by_key
                 .entry(username.to_string())
                 .or_insert_with(|| UserConnectionData::new(0, max_connections, soft_connections));
@@ -273,7 +284,9 @@ impl ActiveUserManager {
                                 None
                             }
                         });
-                        stream_info.member_info = existing_member_info;
+                        stream_info.member_info = existing_member_info.or_else(|| {
+                            shared_member.filter(|_| stream_info.channel.item_type == PlaylistItemType::Live)
+                        });
                     }
                 }
 

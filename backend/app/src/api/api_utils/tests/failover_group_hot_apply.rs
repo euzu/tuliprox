@@ -1,7 +1,8 @@
 use super::support::{create_test_app_config, create_test_app_state_for_config, create_test_shared_target};
 use crate::{
     api::api_utils::failover_group_hot_apply::{
-        decide_hot_apply as decide_from_catalog, try_hot_apply, HotApplyDecision, HotApplyGroupChange, HotApplyPlan,
+        decide_hot_apply as decide_from_catalog, reapply_newer_overrides, try_hot_apply, HotApplyDecision,
+        HotApplyGroupChange, HotApplyPlan,
     },
     model::{Config, ConfigSource, SourcesConfig},
     repository::{
@@ -548,6 +549,33 @@ async fn hot_apply_updates_store_meta_and_cache_generation() {
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[1, 2, 3]));
     let meta = FailoverGroupStore::read_meta(&env.target_path).expect("meta");
     assert_eq!(meta.overrides_etag.as_deref(), Some("etag-3"));
+}
+
+#[tokio::test]
+async fn a_section_saved_during_an_update_is_applied_after_it() {
+    let old = auto_section(auto_override(&[]));
+    // The store as the update published it, grouped with the section from before the save.
+    let env = env_with_store(&old, "etag-1");
+    let saved = entry(auto_section(auto_override(&[("a", "1"), ("c", "3")])), "etag-2");
+    let mut snapshot = (*env.app_state.app_config.failover.load_full()).clone();
+    snapshot.sections.insert(TARGET.into(), Arc::new(saved));
+    env.app_state.app_config.failover.store(Arc::new(snapshot));
+    let mut events = env.app_state.event_manager.get_event_channel();
+
+    reapply_newer_overrides(&env.app_state).await;
+
+    let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
+    assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[1, 3, 2]));
+    match events.try_recv() {
+        Ok(crate::api::model::EventMessage::FailoverOverridesChanged { targets }) => {
+            assert_eq!(targets, vec![TARGET.to_string()]);
+        }
+        other => panic!("expected the overrides event, got {other:?}"),
+    }
+
+    // Nothing newer is left, so the next update tells nobody.
+    reapply_newer_overrides(&env.app_state).await;
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]

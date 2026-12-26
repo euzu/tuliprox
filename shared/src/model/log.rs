@@ -83,10 +83,14 @@ pub enum LogWsMessage {
     Auth(String),
     Authorized,
     Unauthorized,
-    Filter { min_level: Option<LogLevel> },
+    Filter {
+        min_level: Option<LogLevel>,
+    },
     History(Vec<LogEntry>),
     Entry(LogEntry),
     Error(String),
+    /// The sign-in counts, but the right to read logs is missing. The page stays signed in.
+    Forbidden,
 }
 
 #[cfg(test)]

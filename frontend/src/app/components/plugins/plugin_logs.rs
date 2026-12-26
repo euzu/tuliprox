@@ -253,6 +253,11 @@ impl PluginLogTail {
                 self.connected.emit(false);
                 self.events.broadcast(EventMessage::Unauthorized);
             }
+            LogWsMessage::Forbidden => {
+                warn!("No right to read the plugin log");
+                self.disconnect();
+                self.connected.emit(false);
+            }
             LogWsMessage::Authorized | LogWsMessage::History(_) => {
                 // Only successful authorization resets backoff, not a rejected upgrade.
                 self.attempt.set(0);

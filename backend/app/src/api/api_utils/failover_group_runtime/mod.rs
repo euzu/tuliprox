@@ -8,9 +8,9 @@ mod tests;
 use super::{
     connection_priority_for_kind,
     failover_group::{
-        acquire_group_member, end_fixed_member_streams, excluded_members, fix_switched_member, fixed_member_index_for,
-        open_group_member, record_member_failure, GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest,
-        OpenedGroupMember, ProbedPayload,
+        acquire_group_member, end_fixed_member_streams, excluded_members, fix_switched_member, fix_switched_viewers,
+        fixed_member_index_for, open_group_member, record_member_failure, GroupOpenRequest, GroupSelectionFailure,
+        GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
     },
     get_stream_options, StreamResponseMode,
 };
@@ -456,12 +456,13 @@ async fn adopt_member(
                 Some(member_info),
             )
             .await;
-        if reason != SwitchReason::Manual {
+        if reason == SwitchReason::Manual {
+            fix_switched_viewers(app_state, ctx.target.id, &ctx.group, member_vid).await;
+        } else {
             // Web player sessions fixed to another member end instead of going on with the new one.
             end_fixed_member_streams(app_state, ctx.target.id, &ctx.group, member_vid).await;
         }
-    }
-    if reason == SwitchReason::Manual {
+    } else if reason == SwitchReason::Manual {
         // Before the new member can fail, so that a retry already knows it.
         fix_switched_member(app_state, &ctx.group, &ctx.session_token, member_vid);
     }

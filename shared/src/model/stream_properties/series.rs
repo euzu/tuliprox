@@ -458,6 +458,10 @@ impl SeriesStreamProperties {
         // resolve that runs after it must not drop them.
         if let Some(StreamProperties::Series(series)) = pli.get_additional_properties() {
             props.copy_imdb_fields_from(series);
+            // Some providers leave the time out of the details; the one of the list stays then.
+            if props.last_modified.as_deref().is_none_or(|time| time.trim().is_empty()) {
+                props.last_modified.clone_from(&series.last_modified);
+            }
         }
         props
     }

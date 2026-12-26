@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
+  page went back to the sign-in.
+- Fixed: rules of a failover group that were saved while a playlist update ran are used right after the update, not only
+  after the next one.
+- Fixed: the source of a shared failover stream stays known after the viewer who started it has left. After a switch by
+  hand every web player on this stream goes on with the new source.
+- Fixed: `stream_history.filter` and `web_player.progress_filter` may contain `${env:VAR}` when they are saved in the Web
+  UI, and count at once, also with `config_hot_reload` off.
+- Fixed: a search by rating finds what is shown, also for ratings like 6.35. Series keep the time they were changed when
+  the provider leaves it out of the details.
 - Fixed: a deleted Web UI user loses access at once. Requests with its token are refused from the deletion on instead of
   staying valid until the token expires.
 - Fixed: the `/ws` and `/ws/logs` sockets check a token like the HTTP requests do. A revocation, a changed password, a
