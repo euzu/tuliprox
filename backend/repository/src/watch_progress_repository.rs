@@ -121,6 +121,58 @@ pub(crate) enum UserJsonStoreError<E> {
     Domain(E),
 }
 
+/// The store error of one per-user JSON list: the shared store failures plus
+/// an invalid username and the list's own full-list variant. The caller module
+/// must have `UserJsonStoreError` in scope.
+macro_rules! user_json_error {
+    ($error_name:ident, $too_many_variant:ident, $too_many_message:literal) => {
+        #[derive(Debug, thiserror::Error)]
+        pub enum $error_name {
+            #[error("io: {0}")]
+            Io(#[from] std::io::Error),
+            #[error("invalid username")]
+            InvalidUsername,
+            #[error("unsafe path")]
+            UnsafeFile,
+            #[error("user not found")]
+            UserNotFound,
+            #[error($too_many_message)]
+            $too_many_variant,
+            #[error("task join: {0}")]
+            Task(#[from] tokio::task::JoinError),
+            #[error("serialization: {0}")]
+            Serialization(#[from] serde_json::Error),
+        }
+
+        impl From<UserJsonStoreError<$error_name>> for $error_name {
+            fn from(err: UserJsonStoreError<$error_name>) -> Self {
+                match err {
+                    UserJsonStoreError::Io(e) => Self::Io(e),
+                    UserJsonStoreError::UnsafeFile => Self::UnsafeFile,
+                    UserJsonStoreError::UserNotFound => Self::UserNotFound,
+                    UserJsonStoreError::Task(e) => Self::Task(e),
+                    UserJsonStoreError::Serialization(e) => Self::Serialization(e),
+                    UserJsonStoreError::Domain(e) => e,
+                }
+            }
+        }
+
+        impl From<UserJsonStoreError<std::convert::Infallible>> for $error_name {
+            fn from(err: UserJsonStoreError<std::convert::Infallible>) -> Self {
+                match err {
+                    UserJsonStoreError::Io(e) => Self::Io(e),
+                    UserJsonStoreError::UnsafeFile => Self::UnsafeFile,
+                    UserJsonStoreError::UserNotFound => Self::UserNotFound,
+                    UserJsonStoreError::Task(e) => Self::Task(e),
+                    UserJsonStoreError::Serialization(e) => Self::Serialization(e),
+                    UserJsonStoreError::Domain(infallible) => match infallible {},
+                }
+            }
+        }
+    };
+}
+pub(crate) use user_json_error;
+
 impl From<UserJsonStoreError<std::convert::Infallible>> for WatchProgressError {
     fn from(err: UserJsonStoreError<std::convert::Infallible>) -> Self {
         match err {

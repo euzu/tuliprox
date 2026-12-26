@@ -25,51 +25,6 @@ impl FavouriteKey {
     pub const fn new(kind: PlayerFavouriteKind, virtual_id: u32) -> Self { Self { kind, virtual_id } }
 }
 
-/// Set of favourite virtual ids grouped by media kind.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FavouriteSets {
-    pub live: HashSet<u32>,
-    pub movie: HashSet<u32>,
-    pub series: HashSet<u32>,
-}
-
-impl FavouriteSets {
-    fn set_for(&self, kind: PlayerFavouriteKind) -> &HashSet<u32> {
-        match kind {
-            PlayerFavouriteKind::Live => &self.live,
-            PlayerFavouriteKind::Movie => &self.movie,
-            PlayerFavouriteKind::Series => &self.series,
-        }
-    }
-
-    fn set_for_mut(&mut self, kind: PlayerFavouriteKind) -> &mut HashSet<u32> {
-        match kind {
-            PlayerFavouriteKind::Live => &mut self.live,
-            PlayerFavouriteKind::Movie => &mut self.movie,
-            PlayerFavouriteKind::Series => &mut self.series,
-        }
-    }
-
-    pub fn contains(&self, kind: PlayerFavouriteKind, virtual_id: u32) -> bool {
-        self.set_for(kind).contains(&virtual_id)
-    }
-
-    pub fn insert(&mut self, kind: PlayerFavouriteKind, virtual_id: u32) -> bool {
-        self.set_for_mut(kind).insert(virtual_id)
-    }
-
-    pub fn set(&mut self, kind: PlayerFavouriteKind, virtual_id: u32, value: bool) -> bool {
-        let set = self.set_for_mut(kind);
-        if value {
-            set.insert(virtual_id)
-        } else {
-            set.remove(&virtual_id)
-        }
-    }
-
-    pub fn count(&self, kind: PlayerFavouriteKind) -> usize { self.set_for(kind).len() }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingToggle {
     in_flight: bool,
@@ -94,15 +49,137 @@ pub(crate) struct PageApplyOutcome {
     pub next_offset: Option<usize>,
 }
 
-/// Pure state machine for initial paged loading and per-title serialized toggle requests.
+/// Pure serialized toggle machine over one key type: optimistic clicks, one request at a
+/// time per key, the last wish wins, a refusal returns to the confirmed state.
+/// The title favourites and the favourite teams both run on it.
+#[derive(Debug, Clone)]
+pub(crate) struct ToggleModel<K> {
+    confirmed: HashSet<K>,
+    displayed: HashSet<K>,
+    pending: HashMap<K, PendingToggle>,
+    initial_load_active: bool,
+    touched_during_load: HashSet<K>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash> PartialEq for ToggleModel<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.confirmed == other.confirmed
+            && self.displayed == other.displayed
+            && self.pending == other.pending
+            && self.initial_load_active == other.initial_load_active
+            && self.touched_during_load == other.touched_during_load
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Eq for ToggleModel<K> {}
+
+impl<K: Clone + Eq + std::hash::Hash> Default for ToggleModel<K> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> ToggleModel<K> {
+    pub fn new() -> Self {
+        Self {
+            confirmed: HashSet::new(),
+            displayed: HashSet::new(),
+            pending: HashMap::new(),
+            initial_load_active: true,
+            touched_during_load: HashSet::new(),
+        }
+    }
+
+    pub fn is_favourite(&self, key: &K) -> bool { self.displayed.contains(key) }
+
+    pub const fn initial_load_active(&self) -> bool { self.initial_load_active }
+
+    pub fn displayed_keys(&self) -> impl Iterator<Item = &K> { self.displayed.iter() }
+
+    /// Applies an optimistic click and returns `Some(target)` when a new HTTP request must start.
+    pub fn toggle(&mut self, key: &K) -> Option<bool> {
+        let next = !self.displayed.contains(key);
+        if next {
+            self.displayed.insert(key.clone());
+        } else {
+            self.displayed.remove(key);
+        }
+        if self.initial_load_active() {
+            self.touched_during_load.insert(key.clone());
+        }
+        if let Some(entry) = self.pending.get_mut(key) {
+            entry.queued = Some(next);
+            return None;
+        }
+        self.pending.insert(key.clone(), PendingToggle { in_flight: next, queued: None });
+        Some(next)
+    }
+
+    /// Finalizes a succeeded request and returns the newest differing wish, if any.
+    pub fn finish_success(&mut self, key: &K, target: bool) -> FinishOutcome {
+        if target {
+            self.confirmed.insert(key.clone());
+        } else {
+            self.confirmed.remove(key);
+        }
+        let next_wish = self.pending.get_mut(key).and_then(|entry| entry.queued.take());
+        if let Some(wish) = next_wish.filter(|&wish| wish != target) {
+            if let Some(entry) = self.pending.get_mut(key) {
+                entry.in_flight = wish;
+            }
+            return FinishOutcome::NextRequest(wish);
+        }
+        self.pending.remove(key);
+        let prev_displayed = self.displayed.contains(key);
+        if target {
+            self.displayed.insert(key.clone());
+        } else {
+            self.displayed.remove(key);
+        }
+        FinishOutcome::Settled { displayed_changed: prev_displayed != target }
+    }
+
+    /// Reverts optimistic state when the server refuses a request.
+    pub fn finish_error(&mut self, key: &K) -> ErrorOutcome {
+        let entry = self.pending.remove(key);
+        let queued = entry.and_then(|item| item.queued);
+        // The list still being loaded decides again.
+        self.touched_during_load.remove(key);
+        let server_state = self.confirmed.contains(key);
+        let prev_displayed = self.displayed.contains(key);
+        if server_state {
+            self.displayed.insert(key.clone());
+        } else {
+            self.displayed.remove(key);
+        }
+        ErrorOutcome { displayed_changed: prev_displayed != server_state, show_toast: queued != Some(server_state) }
+    }
+
+    /// Merges keys of the initial load that the user did not touch meanwhile. Returns the keys
+    /// whose displayed state changed, so subscribers can redraw.
+    pub fn apply_server_keys(&mut self, keys: impl IntoIterator<Item = K>) -> Vec<K> {
+        let mut changed_keys = Vec::new();
+        for key in keys {
+            if self.touched_during_load.contains(&key) {
+                continue;
+            }
+            self.confirmed.insert(key.clone());
+            if self.displayed.insert(key.clone()) {
+                changed_keys.push(key);
+            }
+        }
+        changed_keys
+    }
+
+    pub fn finish_initial_load(&mut self) {
+        self.initial_load_active = false;
+        self.touched_during_load.clear();
+    }
+}
+
+/// Title favourites on the shared toggle machine, with their paged initial load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FavouritesModel {
-    confirmed: FavouriteSets,
-    displayed: FavouriteSets,
-    pending: HashMap<FavouriteKey, PendingToggle>,
-    initial_load_active: bool,
+    toggle: ToggleModel<FavouriteKey>,
     initial_loaded_count: usize,
-    touched_during_load: HashSet<FavouriteKey>,
 }
 
 impl Default for FavouritesModel {
@@ -110,78 +187,35 @@ impl Default for FavouritesModel {
 }
 
 impl FavouritesModel {
-    pub fn new() -> Self {
-        Self {
-            confirmed: FavouriteSets::default(),
-            displayed: FavouriteSets::default(),
-            pending: HashMap::new(),
-            initial_load_active: true,
-            initial_loaded_count: 0,
-            touched_during_load: HashSet::new(),
-        }
+    pub fn new() -> Self { Self { toggle: ToggleModel::new(), initial_loaded_count: 0 } }
+
+    pub fn is_favourite(&self, key: FavouriteKey) -> bool { self.toggle.is_favourite(&key) }
+
+    #[cfg(test)]
+    pub const fn initial_load_active(&self) -> bool { self.toggle.initial_load_active() }
+
+    pub fn live_count(&self) -> usize {
+        self.toggle.displayed_keys().filter(|key| key.kind == PlayerFavouriteKind::Live).count()
     }
-
-    pub fn is_favourite(&self, key: FavouriteKey) -> bool { self.displayed.contains(key.kind, key.virtual_id) }
-
-    pub fn live_count(&self) -> usize { self.displayed.count(PlayerFavouriteKind::Live) }
 
     /// Applies an optimistic click and returns `Some(target)` when a new HTTP request must start.
-    pub fn toggle(&mut self, key: FavouriteKey) -> Option<bool> {
-        let next = !self.displayed.contains(key.kind, key.virtual_id);
-        self.displayed.set(key.kind, key.virtual_id, next);
-        if self.initial_load_active {
-            self.touched_during_load.insert(key);
-        }
-        if let Some(entry) = self.pending.get_mut(&key) {
-            entry.queued = Some(next);
-            return None;
-        }
-        self.pending.insert(key, PendingToggle { in_flight: next, queued: None });
-        Some(next)
-    }
+    pub fn toggle(&mut self, key: FavouriteKey) -> Option<bool> { self.toggle.toggle(&key) }
 
     /// Finalizes a succeeded request and returns the newest differing wish, if any.
     pub fn finish_success(&mut self, key: FavouriteKey, target: bool) -> FinishOutcome {
-        self.confirmed.set(key.kind, key.virtual_id, target);
-        let next_wish = self.pending.get_mut(&key).and_then(|entry| entry.queued.take());
-        if let Some(wish) = next_wish.filter(|&wish| wish != target) {
-            if let Some(entry) = self.pending.get_mut(&key) {
-                entry.in_flight = wish;
-            }
-            return FinishOutcome::NextRequest(wish);
-        }
-        self.pending.remove(&key);
-        let prev_displayed = self.displayed.contains(key.kind, key.virtual_id);
-        self.displayed.set(key.kind, key.virtual_id, target);
-        FinishOutcome::Settled { displayed_changed: prev_displayed != target }
+        self.toggle.finish_success(&key, target)
     }
 
     /// Reverts optimistic state when the server refuses a request.
-    pub fn finish_error(&mut self, key: FavouriteKey) -> ErrorOutcome {
-        let entry = self.pending.remove(&key);
-        let queued = entry.and_then(|item| item.queued);
-        // The list still being loaded decides again.
-        self.touched_during_load.remove(&key);
-        let server_state = self.confirmed.contains(key.kind, key.virtual_id);
-        let prev_displayed = self.displayed.contains(key.kind, key.virtual_id);
-        self.displayed.set(key.kind, key.virtual_id, server_state);
-        ErrorOutcome { displayed_changed: prev_displayed != server_state, show_toast: queued != Some(server_state) }
-    }
+    pub fn finish_error(&mut self, key: FavouriteKey) -> ErrorOutcome { self.toggle.finish_error(&key) }
 
     /// Merges one page of the initial mount load, bounded by [`MAX_FAVOURITES`].
     pub fn apply_initial_page(&mut self, prev_offset: usize, page: &PlayerFavouritesPageDto) -> PageApplyOutcome {
         let remaining = MAX_FAVOURITES.saturating_sub(self.initial_loaded_count);
-        let mut changed_keys = Vec::new();
-        for item in page.items.iter().take(remaining) {
-            self.initial_loaded_count += 1;
-            let key = FavouriteKey::new(item.kind, item.virtual_id);
-            if !self.touched_during_load.contains(&key) {
-                self.confirmed.insert(key.kind, key.virtual_id);
-                if self.displayed.insert(key.kind, key.virtual_id) {
-                    changed_keys.push(key);
-                }
-            }
-        }
+        let taken = page.items.len().min(remaining);
+        self.initial_loaded_count += taken;
+        let keys = page.items.iter().take(taken).map(|item| FavouriteKey::new(item.kind, item.virtual_id));
+        let changed_keys = self.toggle.apply_server_keys(keys);
         let next_offset = if self.initial_loaded_count >= MAX_FAVOURITES || page.items.is_empty() {
             None
         } else {
@@ -193,10 +227,7 @@ impl FavouritesModel {
         PageApplyOutcome { changed_keys, next_offset }
     }
 
-    pub fn finish_initial_load(&mut self) {
-        self.initial_load_active = false;
-        self.touched_during_load.clear();
-    }
+    pub fn finish_initial_load(&mut self) { self.toggle.finish_initial_load() }
 }
 
 #[derive(Clone, Copy)]
@@ -707,7 +738,7 @@ mod tests {
         let second_outcome = model.apply_initial_page(600, &fav_page(second_batch, Some(1100)));
         assert_eq!(second_outcome.changed_keys.len(), 400);
         assert_eq!(second_outcome.next_offset, None);
-        assert!(!model.initial_load_active);
+        assert!(!model.initial_load_active());
         assert!(model.is_favourite(FavouriteKey::new(PlayerFavouriteKind::Movie, 1000)));
         assert!(!model.is_favourite(FavouriteKey::new(PlayerFavouriteKind::Movie, 1001)));
     }
@@ -728,6 +759,27 @@ mod tests {
         assert_eq!(outcome.changed_keys, vec![FavouriteKey::new(PlayerFavouriteKind::Live, 6)]);
         assert!(!model.is_favourite(clicked));
         assert!(model.is_favourite(FavouriteKey::new(PlayerFavouriteKind::Live, 6)));
+    }
+
+    #[test]
+    fn the_toggle_machine_runs_on_team_keys_too() {
+        let mut model: ToggleModel<String> = ToggleModel::new();
+        let key = "espn:football:12".to_string();
+
+        // The initial server list marks the team, a click during the load is not overwritten.
+        assert_eq!(model.toggle(&key), Some(true));
+        assert_eq!(model.finish_success(&key, true), FinishOutcome::Settled { displayed_changed: false });
+        assert_eq!(model.apply_server_keys([key.clone()]), Vec::<String>::new());
+        model.finish_initial_load();
+        assert!(model.is_favourite(&key));
+
+        // Quick clicks queue without a second request; a refusal returns to the server state.
+        assert_eq!(model.toggle(&key), Some(false));
+        assert_eq!(model.toggle(&key), None);
+        assert!(model.is_favourite(&key));
+        assert_eq!(model.finish_success(&key, false), FinishOutcome::NextRequest(true));
+        assert_eq!(model.finish_error(&key), ErrorOutcome { displayed_changed: true, show_toast: true });
+        assert!(!model.is_favourite(&key), "the refused re-add rolls back to the confirmed removal");
     }
 
     #[test]

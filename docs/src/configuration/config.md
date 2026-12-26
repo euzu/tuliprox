@@ -1858,8 +1858,16 @@ The player has these pages:
 * **Home**: titles to continue, favourites and the newest movies and series. A source without dates shows its first
   titles instead. *Continue watching* needs `player_features.watch_progress: true`. *On TV now* shows the first
   twenty channels of the first group with the programme running at the moment and moves on every minute.
+  *Live sports* behind it shows the live Matchday events that have a channel in the user's playlist, favourite teams
+  first, when the capabilities list the Matchday `get-player-events` method for the user.
   *Recordings* shows the twenty newest finished recordings. The search covers channels, movies
   and series.
+* **Sports**: the Matchday events of one day, only when the capabilities list `get-player-events` for the user (see
+  above). League chips filter the loaded day; the day chips run from yesterday to five days ahead of the plugin's day,
+  not of the browser clock. Events stand under *Live*, *Later* and *Finished*, favourite teams first in each group.
+  A card starts its one channel at once, opens a choice with several, and does nothing without one. The star of a team
+  saves it as a favourite team (at most 100). While today is shown and nothing plays, the page reads again every
+  minute; the player route answers `429` after 30 calls in a minute, and this refresh then waits out the `Retry-After`.
 * **Live TV**: groups, channels and the picture. The **EPG** button turns the channel list into a programme guide.
   Search and guide buttons fold away, on a phone they start folded; the browser remembers both choices.
   On channels with an archive (catch-up), past programmes in the guide have a play icon. A click plays the programme from

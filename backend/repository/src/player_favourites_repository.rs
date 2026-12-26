@@ -1,6 +1,6 @@
 use crate::watch_progress_repository::{
     mutate_user_json_entries, read_user_json_entries, remove_user_json_file_unlocked, user_api_json_filename,
-    user_api_json_path, UserJsonStoreError,
+    user_api_json_path, user_json_error, UserJsonStoreError,
 };
 use serde::{Deserialize, Serialize};
 use shared::model::PlayerFavouriteKind;
@@ -9,49 +9,7 @@ use tuliprox_core::utils::FileLockManager;
 
 pub const MAX_FAVOURITES_PER_USER: usize = 1000;
 
-#[derive(Debug, thiserror::Error)]
-pub enum FavouritesError {
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("invalid username")]
-    InvalidUsername,
-    #[error("unsafe path")]
-    UnsafeFile,
-    #[error("user not found")]
-    UserNotFound,
-    #[error("too many favourites")]
-    TooManyFavourites,
-    #[error("task join: {0}")]
-    Task(#[from] tokio::task::JoinError),
-    #[error("serialization: {0}")]
-    Serialization(#[from] serde_json::Error),
-}
-
-impl From<UserJsonStoreError<Self>> for FavouritesError {
-    fn from(err: UserJsonStoreError<Self>) -> Self {
-        match err {
-            UserJsonStoreError::Io(e) => Self::Io(e),
-            UserJsonStoreError::UnsafeFile => Self::UnsafeFile,
-            UserJsonStoreError::UserNotFound => Self::UserNotFound,
-            UserJsonStoreError::Task(e) => Self::Task(e),
-            UserJsonStoreError::Serialization(e) => Self::Serialization(e),
-            UserJsonStoreError::Domain(e) => e,
-        }
-    }
-}
-
-impl From<UserJsonStoreError<std::convert::Infallible>> for FavouritesError {
-    fn from(err: UserJsonStoreError<std::convert::Infallible>) -> Self {
-        match err {
-            UserJsonStoreError::Io(e) => Self::Io(e),
-            UserJsonStoreError::UnsafeFile => Self::UnsafeFile,
-            UserJsonStoreError::UserNotFound => Self::UserNotFound,
-            UserJsonStoreError::Task(e) => Self::Task(e),
-            UserJsonStoreError::Serialization(e) => Self::Serialization(e),
-            UserJsonStoreError::Domain(infallible) => match infallible {},
-        }
-    }
-}
+user_json_error!(FavouritesError, TooManyFavourites, "too many favourites");
 
 /// Stored favourite entry per playlist user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

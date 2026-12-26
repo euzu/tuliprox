@@ -433,8 +433,9 @@ where
     let response = send_request(method, url, body, Some(Encoding::Json), Some(Encoding::Json), None).await?;
     let status = response.status();
     reject_unauthorized(status)?;
+    let retry_after_secs = parse_retry_after(response.headers().get("retry-after").as_deref());
     let body = response.text().await.map_err(|_| Error::RequestError)?;
-    Ok(RawResponse { status, body })
+    Ok(RawResponse { status, body, retry_after_secs })
 }
 
 /// Put request that hands back every status with its body instead of mapping errors.
@@ -482,11 +483,15 @@ where
     request(RequestMethod::Get, url, (), content_type, response_type, None, None).await.map(|response| response.body)
 }
 
-/// A response the caller decodes itself: the status and the body text.
+/// The `Retry-After` header of a `429` answer, in whole seconds.
+fn parse_retry_after(value: Option<&str>) -> Option<u64> { value.and_then(|value| value.trim().parse::<u64>().ok()) }
+
+/// A response the caller decodes itself: the status, the body text and the retry delay of a `429`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawResponse {
     pub status: u16,
     pub body: String,
+    pub retry_after_secs: Option<u64>,
 }
 
 /// `POST` a `multipart/form-data` body and hand back the status and the body
@@ -509,7 +514,7 @@ pub async fn request_post_form(url: &str, form: FormData) -> Result<RawResponse,
     })?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    Ok(RawResponse { status, body })
+    Ok(RawResponse { status, body, retry_after_secs: None })
 }
 
 /// `PUT` a `multipart/form-data` body; see [`request_post_form`].
@@ -528,7 +533,7 @@ pub async fn request_put_form(url: &str, form: FormData) -> Result<RawResponse, 
     })?;
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    Ok(RawResponse { status, body })
+    Ok(RawResponse { status, body, retry_after_secs: None })
 }
 
 struct XhrUploadGuard {
@@ -600,7 +605,7 @@ where
             if let Some(tx) = sender.borrow_mut().take() {
                 let status = xhr.status().unwrap_or(0);
                 let body = xhr.response_text().ok().flatten().unwrap_or_default();
-                let _ = tx.send(Ok(RawResponse { status, body }));
+                let _ = tx.send(Ok(RawResponse { status, body, retry_after_secs: None }));
             }
         })
     };
@@ -668,7 +673,9 @@ pub async fn request_raw(request: RequestBuilder, json_body: Option<String>) -> 
         error!("{err}");
         Error::RequestError
     })?;
-    Ok(RawResponse { status: response.status(), body: response.text().await.unwrap_or_default() })
+    let retry_after_secs = parse_retry_after(response.headers().get("retry-after").as_deref());
+    let status = response.status();
+    Ok(RawResponse { status, body: response.text().await.unwrap_or_default(), retry_after_secs })
 }
 
 pub async fn request_get_binary(url: &str, if_match: Option<&str>) -> Result<Vec<u8>, Error> {
@@ -920,7 +927,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{refusal_error, reject_unauthorized, should_decode_success_body, unexpected_response_error};
+    use super::{
+        parse_retry_after, refusal_error, reject_unauthorized, should_decode_success_body, unexpected_response_error,
+    };
     use crate::error::Error;
     use shared::model::{JobRejectReason, JobRejectedDto};
 
@@ -980,6 +989,15 @@ mod tests {
             Error::HttpResponse("Service Unavailable".to_string())
         );
         assert_eq!(refusal_error(503, "", None), Error::RequestError);
+    }
+
+    #[test]
+    fn the_retry_after_header_parses_whole_seconds_only() {
+        assert_eq!(parse_retry_after(Some("60")), Some(60));
+        assert_eq!(parse_retry_after(Some(" 0 ")), Some(0));
+        assert_eq!(parse_retry_after(Some("soon")), None);
+        assert_eq!(parse_retry_after(Some("-1")), None);
+        assert_eq!(parse_retry_after(None), None);
     }
 
     #[test]

@@ -234,7 +234,9 @@ impl FailoverService {
 mod tests {
     use super::*;
 
-    fn raw(status: u16, body: &str) -> RawResponse { RawResponse { status, body: body.to_string() } }
+    fn raw(status: u16, body: &str) -> RawResponse {
+        RawResponse { status, body: body.to_string(), retry_after_secs: None }
+    }
 
     #[test]
     fn collection_url_never_becomes_protocol_relative() {

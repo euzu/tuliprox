@@ -706,7 +706,9 @@ mod tests {
         assert_eq!(paging_query(0, 50), "offset=0&limit=50");
     }
 
-    fn raw(status: u16, body: &str) -> RawResponse { RawResponse { status, body: body.to_string() } }
+    fn raw(status: u16, body: &str) -> RawResponse {
+        RawResponse { status, body: body.to_string(), retry_after_secs: None }
+    }
 
     #[test]
     fn import_outcome_reads_the_result_of_a_200_answer() {

@@ -230,7 +230,9 @@ mod tests {
     use crate::services::{ConfigFileCheckOutcome, ConfigFileSaveOutcome, RawResponse};
     use shared::model::{ConfigFileErrorDto, ConfigFileSavedDto};
 
-    fn raw(status: u16, body: &str) -> RawResponse { RawResponse { status, body: body.to_string() } }
+    fn raw(status: u16, body: &str) -> RawResponse {
+        RawResponse { status, body: body.to_string(), retry_after_secs: None }
+    }
 
     fn dto(error: &str, line: Option<usize>, column: Option<usize>) -> ConfigFileErrorDto {
         ConfigFileErrorDto { error: error.to_string(), line, column, ..ConfigFileErrorDto::default() }

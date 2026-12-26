@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Favourite teams on the shelf.** Users with `web_player` can save up to 100 favourite teams under
+  `/api/v1/me/shelf/teams` by their Matchday team key (`espn:football:12`), with the name and league of the team. A user
+  moved to another target keeps them; a deleted user loses them. The new **Sports** page of the web player shows the
+  Matchday events of a day when the capabilities list `get-player-events` for the user: league chips, the plugin's days
+  from yesterday to five days ahead, and the events under Live, Later and Finished with favourite teams first. A star
+  saves or removes a team at once; the home page shows a *Live sports* row behind *On TV now*.
+- **Matchday player answer with league list and team keys.** `get-player-events` now lists every league it reads under
+  `leagues` (code, name, short name and logo, also for a league without an event in the range) and carries the stable team
+  key as the `id` of `home` and `away`. The same club keys alike in its league and in a cup.
 - **Expiring accounts at a glance.** The dashboard has a card with the provider accounts and users that expire within
   the next days (`web_ui.expiry_days`, default 7). The messages `user.expiring` and `user.expired` tell about users once
   per date, and `messaging.expiry.daily_summary` sends one summary a day with both. `messaging.expiry.warn_days` sets how
@@ -13,6 +22,7 @@
   seven days and skips such a member at the next start of its failover group, instead of trying it again and
   failing in the browser. The browser itself also remembers a member it could not decode until that member plays
   for five seconds. A member picked by hand is always tried.
+- Fixed: Firefox shows the slim scrollbars of the theme instead of its own light ones.
 - Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
   page went back to the sign-in.
 - Fixed: a new order or policy of a failover group that was saved while a playlist update ran is used right after the

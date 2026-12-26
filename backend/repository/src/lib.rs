@@ -117,6 +117,7 @@ pub use override_repository::*;
 pub mod override_status;
 pub use override_status::*;
 pub mod player_favourites_repository;
+pub mod player_teams_repository;
 pub mod sync_repository;
 pub mod user_settings_repository;
 pub mod watch_progress_repository;

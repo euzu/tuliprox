@@ -60,6 +60,23 @@ pub struct PlayerFavouritesPageDto {
     pub next_offset: Option<usize>,
 }
 
+/// Favourite team returned by `GET /api/v1/me/shelf/teams`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerTeamDto {
+    pub id: String,
+    pub name: String,
+    pub league: String,
+}
+
+/// Body of `PUT /api/v1/me/shelf/teams/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerTeamRequest {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub league: String,
+}
+
 /// Unfinished movie, episode or recording, or the next episode of a series, returned by `GET /api/v1/me/shelf/continue`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContinueWatchingItemDto {
@@ -101,5 +118,24 @@ mod tests {
         }
         assert!("episode".parse::<PlayerFavouriteKind>().is_err());
         assert!(serde_json::from_str::<PlayerFavouriteKind>("\"episode\"").is_err());
+    }
+
+    #[test]
+    fn favourite_team_dtos_round_trip_with_exact_fields() {
+        let dto = PlayerTeamDto {
+            id: "espn:football:12".to_string(),
+            name: "Kansas City Chiefs".to_string(),
+            league: "nfl".to_string(),
+        };
+        let json = serde_json::to_string(&dto).unwrap();
+        assert_eq!(json, r#"{"id":"espn:football:12","name":"Kansas City Chiefs","league":"nfl"}"#);
+        assert_eq!(serde_json::from_str::<PlayerTeamDto>(&json).unwrap(), dto);
+
+        let request: PlayerTeamRequest =
+            serde_json::from_str(r#"{"name":"Kansas City Chiefs","league":"nfl"}"#).unwrap();
+        assert_eq!(request, PlayerTeamRequest { name: "Kansas City Chiefs".to_string(), league: "nfl".to_string() });
+        // A missing field reads as empty, so the route validation refuses it.
+        let partial: PlayerTeamRequest = serde_json::from_str(r#"{"name":"Kansas City Chiefs"}"#).unwrap();
+        assert_eq!(partial, PlayerTeamRequest { name: "Kansas City Chiefs".to_string(), league: String::new() });
     }
 }

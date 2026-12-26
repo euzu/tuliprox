@@ -48,7 +48,8 @@
   }
 }
 
-@supports not selector(::-webkit-scrollbar) {
+// Firefox reports the webkit selector as supported but does not draw it.
+@supports (-moz-appearance: none) or (not selector(::-webkit-scrollbar)) {
   * {
     scrollbar-color: var(--scrollbar-handle-color) transparent;
     scrollbar-width: thin;

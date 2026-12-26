@@ -1,12 +1,13 @@
 use super::{
     super::{
+        live_sport_cards,
         progress::WebProgressGate,
         recordings::{use_recording_progress, use_recordings_feed},
         titles::{search_query_from_request, PlayRequest},
         WebPlayerWatching,
     },
     model::{
-        active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error,
+        active_search_query, catalog_entry, continue_entry, favourite_entry, is_forbidden_error, live_sport_entry,
         newest_recording_entries, search_has_results, search_result_cards, search_sections, HomeAction, HomeCardEntry,
         HomePageState, HomeRowGuards, HomeRowKind, HomeSearchState, OnNowGuide, RowStatus, RowUpdate,
         SearchResultCards, SearchSectionKind, ShelfRow,
@@ -19,8 +20,8 @@ use crate::{
     hooks::use_service_context,
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{
-        CatalogPageFilter, TitleKind, WebCatalogService, WebHomeService, WebLiveService, WebProgressService,
-        HOME_ROW_LIMIT, HOME_SEARCH_LIMIT,
+        CatalogPageFilter, PlayerEventsRequest, TitleKind, WebCatalogService, WebHomeService, WebLiveService,
+        WebProgressService, WebSportsService, HOME_ROW_LIMIT, HOME_SEARCH_LIMIT,
     },
 };
 use gloo_events::EventListener;
@@ -28,6 +29,7 @@ use gloo_timers::callback::Timeout;
 use shared::model::{CatalogTitleDto, ContinueWatchingItemDto, PlayerFavouritesPageDto, SearchRequest};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
 };
 use yew::{platform::spawn_local, prelude::*};
@@ -36,6 +38,8 @@ use yew::{platform::spawn_local, prelude::*};
 pub struct WebPlayerHomeProps {
     pub on_open_movie: Callback<u32>,
     pub on_open_series: Callback<u32>,
+    /// Whether the caller may use the sports method; without it the live sports row stays hidden.
+    pub sports_available: bool,
 }
 
 fn continue_entries(items: &[ContinueWatchingItemDto]) -> Rc<Vec<Rc<HomeCardEntry>>> {
@@ -176,10 +180,22 @@ async fn fetch_on_now(live: &WebLiveService) -> Result<ShelfRow, Error> {
     Ok(ShelfRow::on_now(Rc::new(OnNowGuide { channels, until }), now))
 }
 
+/// Live sports with a channel, favourites first; a failed team list simply sorts without favourites.
+/// Asks past the card count, so a favourite game is not cut off by the earliest cards.
+async fn fetch_live_sports(sports: &WebSportsService) -> Result<ShelfRow, Error> {
+    let answer = sports.player_events(&PlayerEventsRequest::live(100)).await.map_err(|_| Error::RequestError)?;
+    let favourite_ids: HashSet<String> =
+        sports.list_teams().await.ok().flatten().unwrap_or_default().into_iter().map(|team| team.id).collect();
+    let cards = live_sport_cards(&answer.events, &favourite_ids);
+    let entries = Rc::new(cards.iter().take(HOME_ROW_LIMIT).map(|card| Rc::new(live_sport_entry(card))).collect());
+    Ok(ShelfRow::loaded(HomeRowKind::LiveSports.title_key(), entries))
+}
+
 async fn fetch_row(
     service: &WebHomeService,
     live: &WebLiveService,
     gate: &WebProgressGate,
+    sports: &WebSportsService,
     kind: HomeRowKind,
 ) -> Result<(ShelfRow, bool), Error> {
     let (items, complete) = match kind {
@@ -203,23 +219,26 @@ async fn fetch_row(
         HomeRowKind::NewestMovies => return fetch_titles(service, TitleKind::Movies).await.map(|row| (row, true)),
         HomeRowKind::NewestSeries => return fetch_titles(service, TitleKind::Series).await.map(|row| (row, true)),
         HomeRowKind::OnNow => return fetch_on_now(live).await.map(|row| (row, true)),
+        HomeRowKind::LiveSports => return fetch_live_sports(sports).await.map(|row| (row, true)),
         // Recordings arrive through the snapshot feed, never through a fetch.
         HomeRowKind::Recordings => return Ok((ShelfRow::empty(kind, RowStatus::Hidden), true)),
     };
     Ok((ShelfRow::loaded(kind.title_key(), items), complete))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_row(
     service: &WebHomeService,
     live: &WebLiveService,
     gate: &WebProgressGate,
+    sports: &WebSportsService,
     page: &UseReducerDispatcher<HomePageState>,
     guards: &std::cell::RefCell<HomeRowGuards>,
     kind: HomeRowKind,
     generation: u64,
 ) {
     let is_current = || guards.borrow().is_current(kind, generation);
-    let fetched = fetch_row(service, live, gate, kind).await;
+    let fetched = fetch_row(service, live, gate, sports, kind).await;
     if !is_current() {
         return;
     }
@@ -235,7 +254,7 @@ async fn load_row(
     if !is_current() {
         return;
     }
-    if let Ok((refreshed, _)) = fetch_row(service, live, gate, kind).await {
+    if let Ok((refreshed, _)) = fetch_row(service, live, gate, sports, kind).await {
         if is_current() {
             page.dispatch(RowUpdate::Set(kind, refreshed));
         }
@@ -320,6 +339,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     let search_state = use_mut_ref(HomeSearchState::default);
     let search_render_tick = use_state(|| 0u64);
     let live_service = use_memo((), |()| Rc::new(WebLiveService::new()));
+    let sports_service = use_memo((), |()| Rc::new(WebSportsService::new()));
     let services = use_service_context();
     let on_now_tick = use_state(|| 0u64);
     let covered = (*playing).is_some();
@@ -353,6 +373,8 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
 
     let search_input_ref = use_mut_ref(|| (*search_input).clone());
     *search_input_ref.borrow_mut() = (*search_input).clone();
+    let sports_mirror = use_mut_ref(|| props.sports_available);
+    *sports_mirror.borrow_mut() = props.sports_available;
     let on_search = {
         let set_input = search_input.setter();
         let mirror = search_input_ref.clone();
@@ -367,6 +389,7 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
 
     let row_guards = use_mut_ref(HomeRowGuards::default);
     let on_load = {
+        let sports: Rc<WebSportsService> = Rc::clone(&sports_service);
         let (service, live, gate, page, row_guards, ask_for_recordings) = (
             Rc::clone(&service),
             Rc::clone(&live_service),
@@ -380,23 +403,41 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                 // They come with the snapshots of the feed.
                 return ask_for_recordings.emit(());
             }
-            let (service, live, gate, page, guards) =
-                (Rc::clone(&service), Rc::clone(&live), gate.clone(), page.clone(), row_guards.clone());
+            let (service, live, gate, page, guards, sports) = (
+                Rc::clone(&service),
+                Rc::clone(&live),
+                gate.clone(),
+                page.clone(),
+                row_guards.clone(),
+                Rc::clone(&sports),
+            );
             let generation = guards.borrow_mut().begin(kind);
             page.dispatch(RowUpdate::Set(kind, ShelfRow::empty(kind, RowStatus::Loading)));
             spawn_local(async move {
-                load_row(&service, &live, &gate, &page, &guards, kind, generation).await;
+                load_row(&service, &live, &gate, &sports, &page, &guards, kind, generation).await;
             });
         })
     };
     {
         let (on_load, row_guards) = (on_load.clone(), row_guards.clone());
         use_effect_with((), move |()| {
-            let fetched = HomeRowKind::ORDER.into_iter().filter(|kind| *kind != HomeRowKind::Recordings);
+            let fetched = HomeRowKind::ORDER
+                .into_iter()
+                .filter(|kind| *kind != HomeRowKind::Recordings && *kind != HomeRowKind::LiveSports);
             fetched.for_each(|kind| on_load.emit(kind));
             move || {
                 row_guards.borrow_mut().invalidate_all();
             }
+        });
+    }
+    {
+        // The live sports row loads once the capability is there; without it the row stays hidden.
+        let on_load = on_load.clone();
+        use_effect_with(props.sports_available, move |&available| {
+            if available {
+                on_load.emit(HomeRowKind::LiveSports);
+            }
+            || ()
         });
     }
     {
@@ -428,12 +469,14 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     }
     {
         // Another device may have gone on with a title while this page was in the background.
-        let (service, live, gate, dispatcher, row_guards) = (
+        let sports: Rc<WebSportsService> = Rc::clone(&sports_service);
+        let (service, live, gate, dispatcher, row_guards, sports_mirror) = (
             Rc::clone(&service),
             Rc::clone(&live_service),
             progress_gate.clone(),
             page.dispatcher(),
             row_guards.clone(),
+            sports_mirror.clone(),
         );
         use_effect_with((), move |()| {
             let away_since = Cell::new(document_hidden().then(js_sys::Date::now));
@@ -449,23 +492,40 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
                     if away_ms < REFRESH_AFTER_AWAY_MS || gate.is_forbidden() {
                         return;
                     }
-                    let (service, live, gate) = (Rc::clone(&service), Rc::clone(&live), gate.clone());
+                    let (service, live, gate, sports) =
+                        (Rc::clone(&service), Rc::clone(&live), gate.clone(), Rc::clone(&sports));
                     let (page, guards) = (dispatcher.clone(), row_guards.clone());
-                    let generation = guards.borrow_mut().begin(HomeRowKind::ContinueWatching);
-                    spawn_local(async move {
-                        // Positions saved just before hiding must reach the server first.
-                        gate.when_saves_done().await;
-                        if !guards.borrow().is_current(HomeRowKind::ContinueWatching, generation) {
-                            return;
-                        }
-                        let fetched = fetch_row(&service, &live, &gate, HomeRowKind::ContinueWatching).await;
-                        if guards.borrow().is_current(HomeRowKind::ContinueWatching, generation) {
-                            page.dispatch(match fetched {
-                                Ok((row, _)) => RowUpdate::Set(HomeRowKind::ContinueWatching, row),
-                                Err(_) => RowUpdate::NoAnswer(HomeRowKind::ContinueWatching),
-                            });
-                        }
-                    });
+                    let mut kinds = vec![HomeRowKind::ContinueWatching];
+                    if *sports_mirror.borrow() {
+                        kinds.push(HomeRowKind::LiveSports);
+                    }
+                    for kind in kinds {
+                        let generation = guards.borrow_mut().begin(kind);
+                        let (service, live, gate, sports, page, guards) = (
+                            Rc::clone(&service),
+                            Rc::clone(&live),
+                            gate.clone(),
+                            Rc::clone(&sports),
+                            page.clone(),
+                            guards.clone(),
+                        );
+                        spawn_local(async move {
+                            // Positions saved just before hiding must reach the server first.
+                            if kind == HomeRowKind::ContinueWatching {
+                                gate.when_saves_done().await;
+                            }
+                            if !guards.borrow().is_current(kind, generation) {
+                                return;
+                            }
+                            let fetched = fetch_row(&service, &live, &gate, &sports, kind).await;
+                            if guards.borrow().is_current(kind, generation) {
+                                page.dispatch(match fetched {
+                                    Ok((row, _)) => RowUpdate::Set(kind, row),
+                                    Err(_) => RowUpdate::NoAnswer(kind),
+                                });
+                            }
+                        });
+                    }
                 })
             });
             move || drop(listener)
@@ -488,9 +548,13 @@ pub fn WebPlayerHome(props: &WebPlayerHomeProps) -> Html {
     };
     let on_back = {
         let (set_playing, on_load) = (playing.setter(), on_load.clone());
+        let sports = props.sports_available;
         Callback::from(move |()| {
             set_playing.set(None);
             on_load.emit(HomeRowKind::ContinueWatching);
+            if sports {
+                on_load.emit(HomeRowKind::LiveSports);
+            }
         })
     };
     let on_play_again = {

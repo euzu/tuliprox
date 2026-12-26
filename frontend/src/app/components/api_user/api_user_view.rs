@@ -5,8 +5,8 @@ use crate::{
         music::player::{MusicPlayerBar, MusicPlayerProvider},
         theme::Theme,
         web_player::{
-            TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerRecordings, WebPlayerTitles,
-            WebProgressGate,
+            TitleKind, WebFavourites, WebPlayerHome, WebPlayerLive, WebPlayerRecordings, WebPlayerSports,
+            WebPlayerTitles, WebProgressGate,
         },
         AppIcon, ErrorBoundary, IconButton, LanguagePicker, MusicTab, TabItem, TabSet, TextButton, ThemePicker,
         ToastrView, WebsocketStatus,
@@ -14,7 +14,7 @@ use crate::{
     hooks::use_service_context,
     i18n::use_translation,
     provider::DialogProvider,
-    services::{is_playing_as_user, stop_playing_as_user, RecordingService},
+    services::{is_playing_as_user, sports_available, stop_playing_as_user, RecordingService},
 };
 use std::rc::Rc;
 use yew::{
@@ -25,6 +25,7 @@ use yew::{
 const TAB_PLAYLIST: &str = "playlist";
 const TAB_HOME: &str = "home";
 const TAB_LIVE: &str = "live";
+const TAB_SPORTS: &str = "sports";
 const TAB_MOVIES: &str = "movies";
 const TAB_SERIES: &str = "series";
 const TAB_RECORDINGS: &str = "recordings";
@@ -49,6 +50,7 @@ pub fn ApiUserView() -> Html {
     let theme = use_state(Theme::get_current_theme);
     let music_available = use_state(|| false);
     let player_available = use_state(|| false);
+    let sports_tab_available = use_state(|| false);
     let recordings_available = use_state(|| false);
     let active_tab = use_state(|| TAB_PLAYLIST.to_string());
     // The player opens first, unless the user already went somewhere.
@@ -59,8 +61,13 @@ pub fn ApiUserView() -> Html {
     let progress_gate = use_memo((), |()| WebProgressGate::default());
 
     {
-        let (music_available, player_available, recordings_available, active_tab) =
-            (music_available.clone(), player_available.clone(), recordings_available.clone(), active_tab.setter());
+        let (music_available, player_available, recordings_available, active_tab, sports_tab_available) = (
+            music_available.clone(),
+            player_available.clone(),
+            recordings_available.clone(),
+            active_tab.setter(),
+            sports_tab_available.setter(),
+        );
         let music = Rc::clone(&services.music);
         let tab_chosen = Rc::clone(&tab_chosen);
         use_effect_with((), move |()| {
@@ -72,6 +79,7 @@ pub fn ApiUserView() -> Html {
                             active_tab.set(TAB_HOME.to_string());
                         }
                         player_available.set(true);
+                        sports_tab_available.set(sports_available(&capabilities));
                     }
                     // The recordings tab needs the read permission and a
                     // running DVR, checked like the admin preflight does.
@@ -124,9 +132,16 @@ pub fn ApiUserView() -> Html {
         let while_open = |id: &str, page: Html| if *active_tab == id { page } else { Html::default() };
         let home = while_open(
             TAB_HOME,
-            html! { <WebPlayerHome on_open_movie={open_movie.clone()} on_open_series={open_series.clone()} /> },
+            html! {
+                <WebPlayerHome
+                    on_open_movie={open_movie.clone()}
+                    on_open_series={open_series.clone()}
+                    sports_available={*sports_tab_available}
+                />
+            },
         );
         let live = while_open(TAB_LIVE, html! { <WebPlayerLive /> });
+        let sports = while_open(TAB_SPORTS, html! { <WebPlayerSports /> });
         let movies = while_open(
             TAB_MOVIES,
             html! { <WebPlayerTitles kind={TitleKind::Movies} open_virtual_id={*home_open_movie} /> },
@@ -137,6 +152,9 @@ pub fn ApiUserView() -> Html {
         );
         tabs.push(tab(TAB_HOME, translate.t("LABEL.WEB_PLAYER_HOME"), "Gallery", home));
         tabs.push(tab(TAB_LIVE, translate.t("LABEL.LIVE_TV"), "Live", live));
+        if *sports_tab_available {
+            tabs.push(tab(TAB_SPORTS, translate.t("LABEL.WEB_PLAYER_SPORTS"), "Throphy", sports));
+        }
         tabs.push(tab(TAB_MOVIES, translate.t("LABEL.WEB_PLAYER_MOVIES"), "Movie", movies));
         tabs.push(tab(TAB_SERIES, translate.t("LABEL.SERIES"), "Series", series));
         if *recordings_available {
@@ -232,7 +250,7 @@ pub fn ApiUserView() -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{TAB_HOME, TAB_LIVE, TAB_MOVIES, TAB_MUSIC, TAB_PLAYLIST, TAB_RECORDINGS, TAB_SERIES};
+    use super::{TAB_HOME, TAB_LIVE, TAB_MOVIES, TAB_MUSIC, TAB_PLAYLIST, TAB_RECORDINGS, TAB_SERIES, TAB_SPORTS};
 
     #[test]
     fn tab_ids_stay_stable_for_the_tab_switch() {
@@ -243,5 +261,6 @@ mod tests {
         assert_eq!(TAB_MOVIES, "movies");
         assert_eq!(TAB_SERIES, "series");
         assert_eq!(TAB_RECORDINGS, "recordings");
+        assert_eq!(TAB_SPORTS, "sports");
     }
 }
