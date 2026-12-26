@@ -19,7 +19,7 @@ use crate::{
 use shared::{
     defaults::default_page_size,
     foundation::get_filter,
-    model::{permission::Permission, SortOrder},
+    model::{permission::Permission, ProxyUserCredentialsDto, SortOrder, UserPlanDto},
     utils::{unix_ts_to_str, Substring},
 };
 use std::{cmp::Ordering, collections::HashSet, rc::Rc, str::FromStr};
@@ -60,7 +60,29 @@ impl UsersColumn {
     const fn index(self) -> usize { self as usize }
 }
 
-fn get_cell_value(user: &TargetUser, col: usize) -> CellValue<'_> {
+/// The limit that counts for a user: the own one, or that of the plan when the user has none.
+/// `None` when the plan is not known here.
+fn effective_limit<T: Copy + Default + PartialEq>(
+    user: &ProxyUserCredentialsDto,
+    plans: &[UserPlanDto],
+    own: T,
+    of_plan: impl Fn(&UserPlanDto) -> T,
+) -> Option<T> {
+    match user.plan.as_ref() {
+        Some(name) if own == T::default() => plans.iter().find(|plan| &plan.name == name).map(of_plan),
+        _ => Some(own),
+    }
+}
+
+fn effective_max_connections(user: &ProxyUserCredentialsDto, plans: &[UserPlanDto]) -> Option<u32> {
+    effective_limit(user, plans, user.max_connections, |plan| plan.max_connections)
+}
+
+fn effective_soft_connections(user: &ProxyUserCredentialsDto, plans: &[UserPlanDto]) -> Option<u16> {
+    effective_limit(user, plans, user.soft_connections, |plan| plan.soft_connections)
+}
+
+fn get_cell_value<'a>(user: &'a TargetUser, col: usize, plans: &[UserPlanDto]) -> CellValue<'a> {
     match UsersColumn::from_index(col) {
         Some(UsersColumn::Enabled) => CellValue::Bool(user.credentials.is_active()),
         Some(UsersColumn::Status) => {
@@ -70,8 +92,12 @@ fn get_cell_value(user: &TargetUser, col: usize) -> CellValue<'_> {
         Some(UsersColumn::Username) => CellValue::Text(user.credentials.username.as_str()),
         Some(UsersColumn::Proxy) => CellValue::Proxy(user.credentials.proxy),
         Some(UsersColumn::Server) => user.credentials.server.as_ref().map_or(CellValue::Empty, |s| CellValue::Text(s)),
-        Some(UsersColumn::MaxConnections) => CellValue::U32(user.credentials.max_connections),
-        Some(UsersColumn::SoftConnections) => CellValue::U16(user.credentials.soft_connections),
+        Some(UsersColumn::MaxConnections) => {
+            effective_max_connections(&user.credentials, plans).map_or(CellValue::Empty, CellValue::U32)
+        }
+        Some(UsersColumn::SoftConnections) => {
+            effective_soft_connections(&user.credentials, plans).map_or(CellValue::Empty, CellValue::U16)
+        }
         Some(UsersColumn::Priority) => CellValue::I8(user.credentials.priority),
         Some(UsersColumn::SoftPriority) => CellValue::I8(user.credentials.soft_priority),
         Some(UsersColumn::CreatedAt) => {
@@ -167,6 +193,21 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         });
     }
 
+    let plans = use_state_eq(|| Rc::new(Vec::<UserPlanDto>::new()));
+    {
+        let plans = plans.setter();
+        let services = service_ctx.clone();
+        use_effect_with(userlist_context.local_mode, move |local_mode| {
+            if !*local_mode {
+                spawn_local(async move {
+                    if let Some(config) = services.config.get_plans_config().await {
+                        plans.set(Rc::new(config.plans.clone()));
+                    }
+                });
+            }
+        });
+    }
+
     let handle_popup_close = {
         let set_is_open = popup_is_open.clone();
         Callback::from(move |()| {
@@ -209,6 +250,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         let translator = translate.clone();
         let popup_onclick = handle_popup_onclick.clone();
         let target_names = target_names.clone();
+        let plans = (*plans).clone();
         Callback::<(usize, usize, Rc<TargetUser>), Html>::from(
             move |(row, col, dto): (usize, usize, Rc<TargetUser>)| {
                 let user_active = dto.credentials.is_active();
@@ -233,8 +275,11 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                     Some(UsersColumn::Token) => html! { dto.credentials.token.as_ref().map_or_else(|| html!{}, |token| html! { <HideContent content={token.clone()}></HideContent>}) },
                     Some(UsersColumn::Proxy) => html! {<ProxyTypeView value={dto.credentials.proxy} /> },
                     Some(UsersColumn::Server) => dto.credentials.server.as_ref().map_or_else(|| html! {}, |s| html! { s }),
-                    Some(UsersColumn::MaxConnections) => html! { <MaxConnections value={dto.credentials.max_connections} /> },
-                    Some(UsersColumn::SoftConnections) => html! { <span class="tp__table__number-cell">{ dto.credentials.soft_connections }</span> },
+                    Some(UsersColumn::MaxConnections) => effective_max_connections(&dto.credentials, &plans)
+                        .map_or_else(|| html! { "-" }, |value| html! { <MaxConnections {value} /> }),
+                    Some(UsersColumn::SoftConnections) => html! { <span class="tp__table__number-cell">{
+                        effective_soft_connections(&dto.credentials, &plans).map_or_else(|| "-".to_string(), |value| value.to_string())
+                    }</span> },
                     Some(UsersColumn::Priority) => html! { <span class="tp__table__number-cell">{ dto.credentials.priority }</span> },
                     Some(UsersColumn::SoftPriority) => html! { <span class="tp__table__number-cell">{ dto.credentials.soft_priority }</span> },
                     Some(UsersColumn::UiEnabled) => html! { <Chip class={ convert_bool_to_chip_style(dto.credentials.ui_enabled ) }
@@ -263,6 +308,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let on_sort = {
         let users = props.users.clone();
         let user_list = user_list.clone();
+        let plans = (*plans).clone();
         Callback::<Option<(usize, SortOrder)>, ()>::from(move |args| {
             if let Some((col, order)) = args {
                 let Some(column) = UsersColumn::from_index(col) else {
@@ -272,8 +318,8 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                 if let Some(new_user_list) = users.as_ref() {
                     let mut new_user_list = new_user_list.as_ref().clone();
                     new_user_list.sort_by(|a, b| {
-                        let a_value = get_cell_value(a, col);
-                        let b_value = get_cell_value(b, col);
+                        let a_value = get_cell_value(a, col, &plans);
+                        let b_value = get_cell_value(b, col, &plans);
                         match order {
                             SortOrder::Asc => a_value.cmp(&b_value),
                             SortOrder::Desc => b_value.cmp(&a_value),
@@ -308,8 +354,15 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         // Yew 0.22 compares UseStateHandle by identity, not value, so use_memo
         // would never detect value changes if we passed the handle directly.
         use_memo(
-            ((*user_list).clone(), current_page, page_size_value, templates.clone(), target_names.clone()),
-            move |(targets, current_page, page_size, _, _)| {
+            (
+                (*user_list).clone(),
+                current_page,
+                page_size_value,
+                templates.clone(),
+                target_names.clone(),
+                (*plans).clone(),
+            ),
+            move |(targets, current_page, page_size, ..)| {
                 let items = if targets.as_ref().is_none_or(|l| l.is_empty()) {
                     None
                 } else {
