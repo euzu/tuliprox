@@ -55,6 +55,7 @@ fn builtin_admin_claims() -> Claims {
         pwd_version: 0,
         subject_id: Some(UserId::builtin_admin()),
         permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     }
 }
 

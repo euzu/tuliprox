@@ -28,6 +28,7 @@ const PLUGINS: &str = "plugins";
 const METADATA_QUEUE: &str = "metadata_queue";
 const MAPPINGS: &str = "mappings";
 const TEMPLATES: &str = "templates";
+const WEB_PLAYER: &str = "web_player";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, EnumIter)]
 pub enum ViewType {
@@ -57,6 +58,7 @@ pub enum ViewType {
     MetadataQueue,
     Mappings,
     Templates,
+    WebPlayer,
 }
 
 impl ViewType {
@@ -88,6 +90,7 @@ impl ViewType {
             ViewType::MetadataQueue => METADATA_QUEUE,
             ViewType::Mappings => MAPPINGS,
             ViewType::Templates => TEMPLATES,
+            ViewType::WebPlayer => WEB_PLAYER,
         }
     }
 }
@@ -122,6 +125,7 @@ impl FromStr for ViewType {
             METADATA_QUEUE => Ok(ViewType::MetadataQueue),
             MAPPINGS => Ok(ViewType::Mappings),
             TEMPLATES => Ok(ViewType::Templates),
+            WEB_PLAYER => Ok(ViewType::WebPlayer),
             _ => Err(TuliproxError::Config(format!("Unknown view type: {s}"))),
         }
     }

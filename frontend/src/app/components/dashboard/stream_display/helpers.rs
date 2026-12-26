@@ -254,10 +254,6 @@ pub fn viewer_columns(hide: StreamInfoFieldsSet, metrics_enabled: bool) -> Vec<V
     columns
 }
 
-/// Headings stand only over the rows of a card with two or more viewers.
-#[must_use]
-pub fn show_viewer_headings(viewer_count: usize) -> bool { viewer_count >= 2 }
-
 /// Grid tracks for the viewer columns, shared by all cards of the page.
 #[must_use]
 pub fn viewer_columns_template(columns: &[ViewerColumn]) -> String {
@@ -580,16 +576,6 @@ mod tests {
              var(--tp-stream-col-duration) var(--tp-stream-col-bandwidth) \
              var(--tp-stream-col-transferred) var(--tp-stream-col-player)"
         );
-    }
-
-    #[test]
-    fn viewer_headings_start_at_two_viewers() {
-        use super::show_viewer_headings;
-
-        assert!(!show_viewer_headings(0));
-        assert!(!show_viewer_headings(1));
-        assert!(show_viewer_headings(2));
-        assert!(show_viewer_headings(9));
     }
 
     #[test]

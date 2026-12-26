@@ -247,8 +247,6 @@ async fn get_user_info(
     let active_connections = app_state.active_users.user_connections(&user.username).await;
 
     let config = app_state.app_config.config.load();
-    let player_api_path = crate::api::auth_middleware::player_api_path(&config, user);
-
     let inputs_exp_date =
         user.exp_date_from_inputs.then(|| app_state.app_config.target_inputs_exp_date(&target.name)).flatten();
 
@@ -257,7 +255,6 @@ async fn get_user_info(
         user,
         active_connections,
         config.user_access_control,
-        player_api_path,
         inputs_exp_date,
     ))
 }
@@ -270,7 +267,7 @@ async fn account_info_response(
     let Some(info) = get_user_info(user, target, app_state).await else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let player_api_path = info.server_info.player_api_path.clone();
+    let player_api_path = crate::api::auth_middleware::player_api_path(&app_state.app_config.config.load(), user);
     let mut response = axum::response::Json(info).into_response();
     if let Some(path) = player_api_path {
         if let Ok(value) = axum::http::HeaderValue::from_str(&path) {

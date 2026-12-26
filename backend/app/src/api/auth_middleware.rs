@@ -7,7 +7,10 @@
 
 use crate::{
     api::model::AppState,
-    auth::{validate_password_version, validate_token_claims, verify_token, AuthBearer, AuthError, Fingerprint},
+    auth::{
+        validate_opener, validate_password_version, validate_token_claims, verify_token, AuthBearer, AuthError,
+        Fingerprint,
+    },
     model::{ConfigTarget, ProxyUserCredentials},
 };
 use axum::{
@@ -18,7 +21,7 @@ use axum::{
 use log::warn;
 use shared::model::{
     permission::{permission_to_name, Permission, PermissionSet},
-    AuthAuditEvent, Claims, EventMessage, EventSink,
+    AuthAuditEvent, Claims, EventMessage, EventSink, PlayerRecordingLevel,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -92,7 +95,7 @@ fn verify_claims(app_state: &Arc<AppState>, token: &str) -> Result<Claims, AuthE
 pub(crate) fn effective_permissions(app_state: &Arc<AppState>, claims: &Claims) -> PermissionSet {
     if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
         if let Ok(user) = validate_api_user_account(app_state, claims, ApiUserAccess::Any) {
-            return tuliprox_core::model::api_user_permissions(&user.player_features);
+            return tuliprox_core::model::api_user_permissions(&granted_features(&user, claims));
         }
         return PermissionSet::new();
     }
@@ -218,6 +221,13 @@ pub(crate) fn validate_api_user_account(
     }
     let user = app_state.app_config.get_user_credentials(&claims.username).ok_or(AuthError::InvalidToken)?;
     let config = app_state.app_config.config.load();
+    if let Some(web_auth) = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()) {
+        validate_opener(web_auth, claims)?;
+    }
+    // An administrator who opened the player as the user plays, the settings and lists belong to the user.
+    if access == ApiUserAccess::WebUi && claims.opened_by.is_some() {
+        return Err(AuthError::Forbidden);
+    }
     if !can_api_user_access(config.web_ui.as_ref(), &user, access) {
         return Err(AuthError::Forbidden);
     }
@@ -290,6 +300,23 @@ pub(crate) fn settings_owner(
     SettingsOwner::authenticated(subject, &username).map_err(|_| AuthError::InvalidToken)
 }
 
+/// What the features of the user allow with this sign-in.
+///
+/// An administrator who opened the player as the user watches. What belongs to the user apart from that stays closed:
+/// music with its playlists and links, synced data, functions of plugins and changes to recordings.
+fn granted_features(user: &ProxyUserCredentials, claims: &Claims) -> tuliprox_core::model::PlayerFeatures {
+    let mut features = user.player_features;
+    if claims.opened_by.is_some() {
+        features.music = false;
+        features.sync = false;
+        features.plugin_rpc = false;
+        if features.recording != PlayerRecordingLevel::None {
+            features.recording = PlayerRecordingLevel::Read;
+        }
+    }
+    features
+}
+
 /// Request context for authenticated proxy API users.
 #[derive(Debug, Clone)]
 pub(crate) struct ApiUserContext {
@@ -304,7 +331,11 @@ pub(crate) fn api_user_context(
     mut claims: Claims,
     fingerprint: &Fingerprint,
 ) -> Result<ApiUserContext, AuthError> {
-    let (user, target) = validate_api_user_target(app_state, &claims, fingerprint)?;
+    let (mut user, target) = validate_api_user_target(app_state, &claims, fingerprint)?;
+    if claims.opened_by.is_some() {
+        let player_features = granted_features(&user, &claims);
+        Arc::make_mut(&mut user).player_features = player_features;
+    }
     claims.permissions = tuliprox_core::model::api_user_permissions(&user.player_features);
     Ok(ApiUserContext { claims, user, target })
 }
@@ -374,10 +405,20 @@ pub async fn validator_admin(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    match authorize_role(&app_state, &token, &mut request, Claims::is_admin).await {
-        Ok(()) => next.run(request).await,
-        Err(err) => rejection_for(err),
+    if let Err(err) = authorize_role(&app_state, &token, &mut request, Claims::is_admin).await {
+        return rejection_for(err);
     }
+    // The role stands in the token; a user who left the admin group or was deleted since then keeps the token until
+    // it expires.
+    let still_admin = request.extensions().get::<VerifiedClaims>().is_some_and(|VerifiedClaims(claims)| {
+        let config = app_state.app_config.config.load();
+        let web_auth = config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref());
+        web_auth.is_some_and(|web_auth| web_auth.is_admin(&claims.username))
+    });
+    if !still_admin {
+        return rejection_for(AuthError::Forbidden);
+    }
+    next.run(request).await
 }
 
 pub async fn validator_api_user(
@@ -658,6 +699,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::api("alice")),
             pwd_version: 0,
+            opened_by: None,
         };
 
         (app_state, claims)
@@ -795,6 +837,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::api("unknown")),
             pwd_version: 0,
+            opened_by: None,
         };
         assert_eq!(effective_permissions(&app_state, &claims), PermissionSet::new());
     }
@@ -815,6 +858,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::api("bob")),
             pwd_version: 0,
+            opened_by: None,
         };
         assert_eq!(effective_permissions(&app_state, &claims), PermissionSet::new());
     }
@@ -844,6 +888,7 @@ mod tests {
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
             subject_id: Some(UserId::web("admin")),
             pwd_version: 1,
+            opened_by: None,
         };
 
         assert_eq!(effective_permissions(&app_state, &claims), Permission::ConfigRead | Permission::ConfigWrite);

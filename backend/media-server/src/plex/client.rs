@@ -1,16 +1,17 @@
 use crate::{
     encode_url_path_segment,
     library_selection::select_libraries,
+    non_blank_arc,
     operation::MediaServerOperation,
     plex::{
         dto::{PlexMediaContainerDto, PlexResourcesDto, PlexSectionsDto},
         mapper::{plex_directory_to_season, plex_directory_to_series, plex_video_to_episode, plex_video_to_movie},
     },
     redaction::redacted_secret,
-    MediaServerCatalogClient, MediaServerEpisode, MediaServerError, MediaServerErrorKind, MediaServerHttpClient,
-    MediaServerImageRef, MediaServerKind, MediaServerLibrary, MediaServerLibraryRef, MediaServerMovie, MediaServerPage,
-    MediaServerPageRequest, MediaServerSeason, MediaServerSeries, MediaServerStatus, MediaServerStreamRef,
-    MediaServerStreamResponse,
+    MediaServerCatalogClient, MediaServerCollection, MediaServerEpisode, MediaServerError, MediaServerErrorKind,
+    MediaServerHttpClient, MediaServerImageRef, MediaServerKind, MediaServerLibrary, MediaServerLibraryRef,
+    MediaServerMovie, MediaServerPage, MediaServerPageRequest, MediaServerSeason, MediaServerSeries, MediaServerStatus,
+    MediaServerStreamRef, MediaServerStreamResponse,
 };
 use futures::{StreamExt, TryStreamExt};
 use reqwest::{
@@ -232,9 +233,7 @@ impl PlexCatalogClient {
         include_guids: bool,
     ) -> Result<PlexMediaContainerDto, MediaServerError> {
         let section = encode_url_path_segment(&library.library_id);
-        let mut url = pms_url(&connection.base_url, &format!("/library/sections/{section}/all"))?;
-        append_query_pair(&mut url, "X-Plex-Container-Start", &page.start.to_string());
-        append_query_pair(&mut url, "X-Plex-Container-Size", &page.limit.to_string());
+        let mut url = pms_page_url(&connection.base_url, &format!("/library/sections/{section}/all"), page)?;
         if let Some(metadata_type) = metadata_type {
             append_query_pair(&mut url, "type", &metadata_type.to_string());
         }
@@ -400,6 +399,48 @@ impl MediaServerCatalogClient for PlexCatalogClient {
         Ok(MediaServerPage::with_upstream_item_count(page, container.total_size, upstream_item_count, items))
     }
 
+    async fn list_collections(
+        &self,
+        library: &MediaServerLibraryRef,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<MediaServerCollection>, MediaServerError> {
+        let connection = self.connection().await?;
+        let section = encode_url_path_segment(&library.library_id);
+        let url = pms_page_url(&connection.base_url, &format!("/library/sections/{section}/collections"), page)?;
+        let container: PlexMediaContainerDto =
+            self.get_xml(&url, &connection.token, MediaServerOperation::Catalog).await?;
+        let collections = container
+            .directories
+            .iter()
+            .filter_map(|directory| {
+                Some(MediaServerCollection {
+                    collection_id: non_blank_arc(directory.rating_key.as_deref())?,
+                    title: non_blank_arc(directory.title.as_deref())?,
+                })
+            })
+            .collect();
+        Ok(container.whole_or_page(page, collections))
+    }
+
+    fn collections_span_libraries(&self) -> bool { false }
+
+    async fn list_collection_members(
+        &self,
+        collection_id: &str,
+        page: MediaServerPageRequest,
+    ) -> Result<MediaServerPage<Arc<str>>, MediaServerError> {
+        let connection = self.connection().await?;
+        let collection = encode_url_path_segment(collection_id);
+        let url = pms_page_url(&connection.base_url, &format!("/library/collections/{collection}/children"), page)?;
+        let container: PlexMediaContainerDto =
+            self.get_xml(&url, &connection.token, MediaServerOperation::Catalog).await?;
+        // Rating keys are unique on a server, so those of seasons and episodes match no title.
+        let movies = container.videos.iter().map(|video| video.rating_key.as_deref());
+        let series = container.directories.iter().map(|directory| directory.rating_key.as_deref());
+        let members = movies.chain(series).filter_map(non_blank_arc).collect();
+        Ok(container.whole_or_page(page, members))
+    }
+
     async fn open_stream(
         &self,
         stream_ref: &MediaServerStreamRef,
@@ -541,6 +582,13 @@ impl PlexIdentityDto {
 impl PlexMediaContainerDto {
     fn upstream_item_count(&self) -> usize {
         self.size.unwrap_or_else(|| self.videos.len().saturating_add(self.directories.len()))
+    }
+
+    /// A page of a listing that not every server cuts into pages: an answer without a total is the whole list.
+    fn whole_or_page<T>(&self, page: MediaServerPageRequest, items: Vec<T>) -> MediaServerPage<T> {
+        let count = self.upstream_item_count();
+        let total = self.total_size.unwrap_or_else(|| page.start.saturating_add(count));
+        MediaServerPage::with_upstream_item_count(page, Some(total), count, items)
     }
 }
 
@@ -755,6 +803,14 @@ fn plex_invalid_pms_url() -> MediaServerError {
     MediaServerError::new(MediaServerErrorKind::MediaServerDiscoveryFailed)
         .provider("plex")
         .detail("Plex PMS URL is invalid")
+}
+
+/// `path` with the window of `page`.
+fn pms_page_url(base_url: &Arc<str>, path: &str, page: MediaServerPageRequest) -> Result<String, MediaServerError> {
+    let mut url = pms_url(base_url, path)?;
+    append_query_pair(&mut url, "X-Plex-Container-Start", &page.start.to_string());
+    append_query_pair(&mut url, "X-Plex-Container-Size", &page.limit.to_string());
+    Ok(url)
 }
 
 fn append_query_pair(url: &mut String, key: &str, value: &str) {
@@ -1233,6 +1289,71 @@ mod tests {
         assert_eq!(state.stream_requests.load(Ordering::SeqCst), 2);
         assert_eq!(state.identity_requests.load(Ordering::SeqCst), 1);
 
+        server.abort();
+    }
+
+    async fn plex_collections_handler(
+        req: Request<Incoming>,
+        log: StdArc<TokioMutex<Vec<String>>>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        if !plex_test_token_is_valid(&req) {
+            return Ok(test_response(StatusCode::UNAUTHORIZED, b""));
+        }
+        let body: &'static [u8] = match req.uri().path() {
+            "/identity" => br#"<MediaContainer machineIdentifier="machine-redacted" version="1.0"/>"#,
+            "/library/sections/1/collections" => {
+                br#"<MediaContainer size="2" totalSize="3">
+                    <Directory ratingKey="10" type="collection" title=" Netflix Movies "/>
+                    <Directory ratingKey="11" type="collection"/>
+                </MediaContainer>"#
+            }
+            "/library/collections/10/children" => {
+                br#"<MediaContainer size="2">
+                    <Video ratingKey="1" type="movie" title="Movie"/>
+                    <Directory ratingKey="2" type="show" title="Show"/>
+                </MediaContainer>"#
+            }
+            _ => return Ok(test_response(StatusCode::NOT_FOUND, b"")),
+        };
+        if req.uri().path() != "/identity" {
+            log.lock().await.push(req.uri().to_string());
+        }
+        Ok(test_response(StatusCode::OK, body))
+    }
+
+    #[tokio::test]
+    async fn collections_and_their_members_are_read_in_pages() {
+        let log = StdArc::new(TokioMutex::new(Vec::new()));
+        let handler_log = StdArc::clone(&log);
+        let (base_url, server) =
+            start_test_server(move |req| plex_collections_handler(req, StdArc::clone(&handler_log))).await;
+        let http = MediaServerHttpClient::new(reqwest::Client::builder().no_proxy().build().expect("client builds"));
+        let client =
+            PlexCatalogClient::new("plex-collections".into(), &base_url, &plex_test_media_server_config(), http);
+        let library = MediaServerLibraryRef {
+            input_name: "plex-collections".into(),
+            server_id: "machine-redacted".into(),
+            library_id: "1".into(),
+        };
+
+        let collections = client.list_collections(&library, MediaServerPageRequest::new(0, 2)).await.expect("listed");
+        let members =
+            client.list_collection_members("10", MediaServerPageRequest::new(0, 2)).await.expect("members listed");
+
+        assert_eq!(
+            collections.items,
+            [MediaServerCollection { collection_id: "10".into(), title: "Netflix Movies".into() }]
+        );
+        assert_eq!(collections.next_request(), Some(MediaServerPageRequest::new(2, 2)));
+        assert_eq!(members.items, [Arc::<str>::from("1"), Arc::from("2")]);
+        assert_eq!(members.next_request(), None);
+        assert_eq!(
+            *log.lock().await,
+            [
+                "/library/sections/1/collections?X-Plex-Container-Start=0&X-Plex-Container-Size=2",
+                "/library/collections/10/children?X-Plex-Container-Start=0&X-Plex-Container-Size=2",
+            ]
+        );
         server.abort();
     }
 }

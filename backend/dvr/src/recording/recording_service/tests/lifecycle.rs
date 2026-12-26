@@ -102,6 +102,7 @@ async fn cancelling_an_active_recording_leaves_it_worker_owned_until_the_worker_
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
 
     service.cancel_recording(&claims, "recording").await.expect("cancel request accepted");

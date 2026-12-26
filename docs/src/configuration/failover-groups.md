@@ -496,14 +496,10 @@ With `config_hot_reload: true` in `config.yml`, Tuliprox watches the failover fi
   channel becomes the first member: playback follows the new order at once. The playlist entry (name, logo, EPG id,
   category and the other fields taken from the first member) refreshes with the next playlist update. Until then the
   editor shows a hint next to **Apply**, unless the group has `name` (automatic groups), `logo`, `epg_channel_id` and
-  `playlist_group` set explicitly in the file. Removing a correction that only held the policy is such a change as
-  well; removing an `order` correction needs a playlist update, because the natural order is not stored. Changes
-  to groups or corrections that use member selectors, and switching `shared`, always need a playlist update.
-  Playback selection follows a saved order of an existing group at once when every selector is a static reference
-  or, for automatic groups, only uses `input`, `title` or `epg_channel_id` criteria. An order with a `name`,
-  `group`, `name_regex` or stream id selector, and a manual group with any dynamic selector, keeps the stored
-  order until the next playlist update. The published playlist entry keeps the old representative's fields until
-  that update either way.
+  `playlist_group` set explicitly in the file. This also holds for groups and corrections with rules (member
+  selectors) and for a removed correction: the new order is worked out from the channels of the last playlist update.
+  A playlist update is only needed when a rule itself changes, when `shared` is switched, or when the target had no
+  playlist update yet.
 - **Structural** changes (members, metadata, new or dissolved groups, exclusions) need a playlist update, just like
   changes to `mapping.yml`. Run it with **Apply** in the editor, with `POST /api/v1/playlist/update` or with the next
   scheduled update. Until then the editor shows "saved, apply pending".
@@ -562,8 +558,10 @@ contacted while you edit.
   *Exclude*. When the group's order comes from member selectors, the member table cannot be reordered and channels
   found by a selector can only be excluded; edit the rules instead. A small clock icon at the title marks a member
   that offers catch-up. The columns show
-  input, title, resolution, frame rate, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
-  the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. They are loaded
+  input, title, group, resolution, frame rate, codec, bitrate, QoS (24 h / 7 d), the status of the member (including
+  pauses of the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. The
+  group is the playlist group the channel came from, or a dash when it is not known; like the other columns it can be
+  hidden in the column settings. The columns are loaded
   from in-memory data for the selected group only. A paused member offers *Re-enable* in the row actions, which
   closes its circuit right away (and its input circuit when that is what pauses it).
 - **Member rules** (manual groups). The configured members as a list of rules: fixed channels and

@@ -100,6 +100,7 @@ async fn edit_recording_re_validates_quota_against_new_duration_atomically() {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let patch = EditRecordingPatch { program_end: Some(start + 1_200), ..EditRecordingPatch::default() };
 
@@ -227,6 +228,7 @@ async fn concurrency_limit_matrix() {
         pwd_version: 0,
         subject_id: Some(UserId::from("api:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let bob_claims = shared::model::Claims {
         username: "bob".to_string(),
@@ -238,6 +240,7 @@ async fn concurrency_limit_matrix() {
         pwd_version: 0,
         subject_id: Some(UserId::from("api:bob")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
 
     let now = chrono::Utc::now().timestamp() + 10_000;

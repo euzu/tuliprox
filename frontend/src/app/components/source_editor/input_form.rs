@@ -1,4 +1,5 @@
 use super::{is_managed_channel_available, ManagedChannelsEditor};
+mod collection_groups;
 mod common;
 mod library;
 mod m3u;
@@ -146,6 +147,7 @@ const LABEL_TYPE: &str = "LABEL.TYPE";
 const LABEL_CLUSTER: &str = "LABEL.CLUSTER";
 const LABEL_MEDIA_SERVER: &str = "LABEL.MEDIA_SERVER";
 const LABEL_LIBRARIES: &str = "LABEL.LIBRARIES";
+const LABEL_COLLECTION_GROUPS: &str = "LABEL.COLLECTION_GROUPS";
 const LABEL_TOKEN: &str = "LABEL.TOKEN";
 const LABEL_API_KEY: &str = "LABEL.API_KEY";
 const LABEL_USER_ID: &str = "LABEL.USER_ID";

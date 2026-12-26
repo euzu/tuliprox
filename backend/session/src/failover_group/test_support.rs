@@ -17,5 +17,6 @@ pub fn test_member(input: &str, stream_id: &str, provider_id: u32, member_vid: u
         additional_properties: None,
         input_url: Arc::from(""),
         upstream_user_agent: None,
+        group: None,
     }
 }

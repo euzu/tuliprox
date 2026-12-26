@@ -11,6 +11,7 @@ use crate::{
         endpoints::{
             hls_api::user_allows_playlist_filter,
             m3u_api::m3u_api_stream,
+            me_events_api::sign_in_counts,
             me_playback_repack::{can_repack, open_repacked, RepackRequest},
             me_playback_source::{source_headers, OwnConnection},
             me_recording_playback::{allowed_conversions, RecordedTitle},
@@ -396,7 +397,12 @@ async fn start_session(
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
-    let session = PlayerSession { username: user.username.clone(), target_id: api_user.target.id, title };
+    let session = PlayerSession {
+        username: user.username.clone(),
+        claims: Arc::new(api_user.claims.clone()),
+        target_id: api_user.target.id,
+        title,
+    };
     let replaces = request.replaces.as_deref();
     let Ok(session_id) = app_state.player_sessions.start(session, replaces, max_streams(&app_state)) else {
         return refuse(WebPlayerRefusalDto::PlacesTaken);
@@ -530,7 +536,7 @@ async fn keep_session(
         }
         PlayerTitle::Recording(recording) => recording.may_be_watched(&app_state).await,
     };
-    if allowed && session_owner(&app_state, &session).is_some() {
+    if allowed && session_owner(&app_state, &session).await.is_some() {
         return StatusCode::NO_CONTENT;
     }
     if app_state.player_sessions.stop(&id, &user.username).is_some() {
@@ -551,11 +557,14 @@ async fn stop_session(
     StatusCode::NO_CONTENT
 }
 
-/// The user and target of a session as they are configured now.
-fn session_owner(
+/// The user and target of a session as they are configured now. `None` when the sign-in behind it no longer counts.
+async fn session_owner(
     app_state: &AppState,
     session: &PlayerSession,
 ) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {
+    if !sign_in_counts(app_state, &session.claims).await {
+        return None;
+    }
     let (user, target) = app_state.app_config.get_target_for_username(&session.username)?;
     if target.id != session.target_id
         || !user.player_features.web_player
@@ -598,7 +607,7 @@ pub(super) async fn open_title(
     headers: &HeaderMap,
     is_head: bool,
 ) -> Result<Response, StatusCode> {
-    let (user, target) = session_owner(app_state, session).ok_or(StatusCode::FORBIDDEN)?;
+    let (user, target) = session_owner(app_state, session).await.ok_or(StatusCode::FORBIDDEN)?;
     let user = app_state.check_network_access(&user, &fingerprint).map_err(|_| StatusCode::FORBIDDEN)?;
     let fingerprint = fingerprint.with_tp_session_id(Some(Arc::from(session_id)));
     let stream_id = format!("{}.{}", item.virtual_id, item.extension);
@@ -683,6 +692,7 @@ async fn play(
         }
         (title, segments) => {
             let allowed = session_owner(&app_state, &session)
+                .await
                 .is_some_and(|(user, _)| app_state.check_network_access(&user, &fingerprint).is_ok());
             if !allowed {
                 return StatusCode::FORBIDDEN.into_response();
@@ -909,6 +919,7 @@ mod tests {
             pwd_version: 0,
             subject_id: Some(UserId::from("ann")),
             permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
+            opened_by: None,
         };
 
         let titled = plan_recording(&state, claims.clone(), "news.mp4", &client()).await.expect("planned");

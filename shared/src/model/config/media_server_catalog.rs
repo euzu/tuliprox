@@ -116,6 +116,97 @@ impl MediaServerLibrarySelector {
     }
 }
 
+/// Moves the members of matching collections into their own playlist group.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaServerCollectionGroupDto {
+    /// Regular expression matched against the title of the collection.
+    pub pattern: String,
+    /// Name of the group, `$1` and `${name}` insert captures of `pattern`. Without it the
+    /// title of the collection is the name.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub group: Option<String>,
+}
+
+impl MediaServerCollectionGroupDto {
+    /// Why the pattern cannot be used; an empty text when it is blank.
+    pub fn check_pattern(&self) -> Result<(), String> {
+        if self.pattern.trim().is_empty() {
+            return Err(String::new());
+        }
+        crate::model::REGEX_CACHE.get_or_compile(&self.pattern).map(|_| ()).map_err(|err| err.to_string())
+    }
+
+    /// The first capture that `group` names and `pattern` does not have.
+    pub fn unknown_capture(&self) -> Option<&str> {
+        let regex = crate::model::REGEX_CACHE.get_or_compile(&self.pattern).ok()?;
+        capture_references(self.group.as_deref()?).find(|name| match name.parse::<usize>() {
+            Ok(index) => index >= regex.captures_len(),
+            Err(_) => !regex.capture_names().flatten().any(|known| known == *name),
+        })
+    }
+
+    // The pattern stays as it is, spaces are part of a regular expression.
+    fn normalize(&mut self) { self.group = get_trimmed_string(self.group.as_deref()); }
+
+    fn validate(&self, input_name: &Arc<str>) -> Result<(), TuliproxError> {
+        self.check_pattern().map_err(|reason| {
+            let problem = if reason.is_empty() {
+                "pattern must not be empty".to_string()
+            } else {
+                format!("invalid pattern '{}': {reason}", self.pattern)
+            };
+            TuliproxError::ConfigInput(format!("media_server.collection_groups: {problem} (input: {input_name})"))
+        })?;
+        self.unknown_capture().map_or(Ok(()), |name| {
+            Err(TuliproxError::ConfigInput(format!(
+                "media_server.collection_groups: pattern '{}' has no capture '{name}' for the group (input: {input_name})",
+                self.pattern
+            )))
+        })
+    }
+
+    /// The group for a collection called `title`; `None` when the pattern does not match and
+    /// a blank text when it matches but names no group.
+    pub fn group_for(&self, title: &str) -> Option<String> {
+        let regex = crate::model::REGEX_CACHE.get_or_compile(&self.pattern).ok()?;
+        let captures = regex.captures(title)?;
+        let Some(template) = self.group.as_deref() else {
+            return Some(title.trim().to_string());
+        };
+        let mut group = String::new();
+        captures.expand(template, &mut group);
+        Some(group.trim().to_string())
+    }
+}
+
+/// The captures a replacement text names, read the way `Captures::expand` does.
+fn capture_references(template: &str) -> impl Iterator<Item = &str> {
+    let mut rest = template;
+    // Looked up once: a template may hold many braces that are never closed.
+    let last_close = template.rfind('}');
+    std::iter::from_fn(move || loop {
+        rest = &rest[rest.find('$')? + 1..];
+        if let Some(text) = rest.strip_prefix('$') {
+            rest = text;
+            continue;
+        }
+        let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
+            // Without the closing brace the dollar sign is plain text.
+            let start = template.len() - braced.len();
+            let closed = last_close.is_some_and(|close| close >= start);
+            let Some(reference) = closed.then(|| braced.split_once('}')).flatten() else { continue };
+            reference
+        } else {
+            rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()))
+        };
+        rest = tail;
+        if !name.is_empty() {
+            return Some(name);
+        }
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MediaServerInputConfigDto {
@@ -123,6 +214,9 @@ pub struct MediaServerInputConfigDto {
     pub libraries: Vec<MediaServerLibrarySelector>,
     #[serde(default, skip_serializing_if = "MediaServerCatalogConfigDto::is_default")]
     pub catalog: MediaServerCatalogConfigDto,
+    /// The first rule that matches the title of a collection decides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_groups: Vec<MediaServerCollectionGroupDto>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "is_blank_optional_string")]
@@ -146,6 +240,7 @@ impl Default for MediaServerInputConfigDto {
         Self {
             libraries: Vec::new(),
             catalog: MediaServerCatalogConfigDto::default(),
+            collection_groups: Vec::new(),
             token: None,
             api_key: None,
             user_id: None,
@@ -170,11 +265,13 @@ impl MediaServerInputConfigDto {
         for library in &mut self.libraries {
             library.prepare();
         }
+        self.collection_groups.iter_mut().for_each(MediaServerCollectionGroupDto::normalize);
     }
 
     pub fn prepare(&mut self, input_name: &Arc<str>) -> Result<(), TuliproxError> {
         self.normalize();
         self.catalog.prepare(input_name)?;
+        self.collection_groups.iter().try_for_each(|rule| rule.validate(input_name))?;
 
         if self.libraries.iter().any(MediaServerLibrarySelector::is_empty) {
             return Err(TuliproxError::ConfigInput(format!(

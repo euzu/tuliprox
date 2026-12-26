@@ -34,8 +34,6 @@ pub struct XtreamServerInfoResponse {
     pub timestamp_now: i64,
     pub time_now: String, //"2021-06-28 17:07:37"
     pub process: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub player_api_path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -52,7 +50,6 @@ impl XtreamAuthorizationResponse {
         user: &ProxyUserCredentials,
         active_connections: u32,
         access_control: bool,
-        player_api_path: Option<String>,
         inputs_exp_date: Option<i64>,
     ) -> Self {
         let now = Local::now();
@@ -124,7 +121,6 @@ impl XtreamAuthorizationResponse {
                 time_now: now.format("%Y-%m-%d %H:%M:%S").to_string(),
                 // We don't know what this field is good for, but it is in the response from XtreamCodes, so we will include it.
                 process: true,
-                player_api_path,
             },
         }
     }
@@ -138,7 +134,7 @@ mod tests {
         let mut user = ProxyUserCredentials::default();
         user.exp_date = own;
         let server = ApiProxyServerInfo::from(&shared::model::ApiProxyServerInfoDto::default());
-        XtreamAuthorizationResponse::new(&server, &user, 0, access_control, None, inputs).user_info
+        XtreamAuthorizationResponse::new(&server, &user, 0, access_control, inputs).user_info
     }
 
     #[test]

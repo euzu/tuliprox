@@ -13,6 +13,7 @@ mod stage;
 mod titles;
 mod titles_page;
 mod tracks;
+mod user_choice;
 mod watching;
 
 pub use archive::*;
@@ -24,4 +25,5 @@ pub use recordings::*;
 pub use stage::*;
 pub use titles::*;
 pub use titles_page::*;
+pub use user_choice::*;
 pub use watching::*;

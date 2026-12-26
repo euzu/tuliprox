@@ -551,6 +551,9 @@ pub struct FailoverGroupMemberDto {
     pub input_name: String,
     pub provider_id: u32,
     pub has_archive: bool,
+    /// Playlist group the channel came from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

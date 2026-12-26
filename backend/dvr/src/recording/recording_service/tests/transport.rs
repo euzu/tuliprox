@@ -71,6 +71,7 @@ async fn edit_recording_rejects_active_state_with_invalid_state_error() {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let patch =
         EditRecordingPatch { program_title: Some("must not persist".to_string()), ..EditRecordingPatch::default() };
@@ -139,6 +140,7 @@ async fn create_recording_without_download_config_reports_disabled() {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
 
     let result = service.create_recording(&claims, &create_input()).await;
@@ -230,6 +232,7 @@ async fn create_recording_rejects_absent_recording_config() {
         pwd_version: 0,
         subject_id: Some(UserId::from("web:alice")),
         permission_schema_version: shared::model::CURRENT_PERMISSION_SCHEMA_VERSION,
+        opened_by: None,
     };
     let input = CreateRecordingInput {
         source: RecordingSourceInput {
