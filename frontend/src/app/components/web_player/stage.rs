@@ -131,6 +131,10 @@ struct Wish {
     failed_sources: Vec<u32>,
     /// What stays on the page when nothing shall play.
     problem: Option<Problem>,
+    /// Progress coordinates of `title`, for starting it again after the page was kept.
+    progress: Option<PlayProgressTarget>,
+    /// The page was hidden and its session stopped; the next show starts the title again.
+    left: bool,
     /// Grows with every wish, also for the same title again.
     number: u32,
     session: Option<String>,
@@ -205,6 +209,29 @@ const GO_ON_WAIT_MS: u32 = 5_000;
 const MAX_KEYFRAME_SECS: u32 = 60;
 
 fn nothing(problem: Option<Problem>) -> Shown { problem.map_or(Shown::Idle, Shown::Failed) }
+
+/// Whether the stage starts `title` again when the page comes back from the back/forward cache. A past programme is
+/// started by the archive player, which knows its place.
+fn restarts_on_return(left: bool, title: Option<&WebPlayerTitleDto>) -> bool {
+    left && title.is_some_and(|title| !matches!(title, WebPlayerTitleDto::Archive(_)))
+}
+
+/// Whether `action` works on the picture, so it needs the `<video>` element.
+fn needs_video(action: PlayerAction) -> bool {
+    matches!(
+        action,
+        PlayerAction::TogglePlay
+            | PlayerAction::ToggleMute
+            | PlayerAction::SeekBy(_)
+            | PlayerAction::TogglePictureInPicture
+    )
+}
+
+/// Whether the bar shows for a video that was just attached: it has not played yet, or it ended.
+fn paused_at_attach(playing: bool, ended: bool) -> bool { ended || !playing }
+
+/// Whether `client_y` is in the strip at the lower edge of a screen ending at `bottom`.
+fn hits_lower_edge(client_y: f64, bottom: f64) -> bool { client_y > bottom - SWIPE_LOWER_EDGE_PX }
 
 /// What an early end of the picture leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +520,11 @@ impl Player {
     fn play(self: &Rc<Self>, title: Option<WebPlayerTitleDto>, progress: Option<PlayProgressTarget>) {
         self.progress.start_title(title.as_ref().and(progress));
         self.part.set(None);
+        {
+            let mut wish = self.wish.borrow_mut();
+            wish.progress = progress;
+            wish.left = false;
+        }
         self.choose(None);
         self.change(title, progress.and_then(|progress| progress.start_secs), None);
     }
@@ -666,8 +698,24 @@ impl Player {
 
     fn leave_page(&self) {
         self.progress.leave_page();
-        if let Some(session) = self.wish.borrow_mut().session.take() {
+        let session = {
+            let mut wish = self.wish.borrow_mut();
+            wish.left = true;
+            wish.session.take()
+        };
+        if let Some(session) = session {
             media::stop_on_leave(&self.service.session_path(&session), get_token());
+        }
+    }
+
+    /// Starts the stopped title again when the page comes back.
+    fn return_page(self: &Rc<Self>) {
+        let (left, title, progress) = {
+            let mut wish = self.wish.borrow_mut();
+            (std::mem::take(&mut wish.left), wish.title.clone(), wish.progress)
+        };
+        if let Some(title) = title.filter(|title| restarts_on_return(left, Some(title))) {
+            self.retry(title, progress);
         }
     }
 }
@@ -853,11 +901,13 @@ fn beside_picture(event: &MouseEvent) -> bool {
     {
         return true;
     }
-    let bottom = event
-        .current_target()
-        .and_then(|target| target.dyn_into::<Element>().ok())
-        .map_or(f64::INFINITY, |element| element.get_bounding_client_rect().bottom());
-    f64::from(event.client_y()) > bottom - SWIPE_LOWER_EDGE_PX
+    // Yew listens at the root, so the event target chain, not the current target, holds the screen.
+    let bottom = target
+        .closest(".tp__web-player-stage__screen")
+        .ok()
+        .flatten()
+        .map(|element| element.get_bounding_client_rect().bottom());
+    bottom.is_none_or(|bottom| hits_lower_edge(f64::from(event.client_y()), bottom))
 }
 
 /// What the shortcuts dialog shows and answers.
@@ -932,7 +982,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let help_open = use_state(|| false);
     let guide_open = use_state(|| false);
     let channels_open = use_state(|| false);
-    let paused = use_state(|| false);
+    let paused = use_state(|| true);
     let is_fullscreen = use_state(media::is_fullscreen);
     let bar_shown = use_state_eq(|| true);
     let bar_facts = use_mut_ref(BarFacts::default);
@@ -1015,9 +1065,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 if dialog_shown {
                     return;
                 }
-                let Some(video) = video_ref.cast::<Element>() else {
-                    return;
-                };
                 let mut guard = KeyGuard::of(event, is_live, pip);
                 // In full screen Escape leaves it; outside, it closes the programme panel.
                 let leaves_panel = guide_is_open && !guard.default_prevented && !guard.target_blocked;
@@ -1029,30 +1076,45 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 let Some(action) = action_for_key(&event.key(), guard) else {
                     return;
                 };
+                // A channel that loads or failed has no picture; only its keys still answer.
+                let video = video_ref.cast::<Element>();
+                if needs_video(action) && video.is_none() {
+                    return;
+                }
                 event.prevent_default();
                 if event.repeat() && !action.repeats() {
                     return;
                 }
                 match action {
                     PlayerAction::TogglePlay => {
-                        media::toggle_play(&video);
+                        if let Some(video) = &video {
+                            media::toggle_play(video);
+                        }
                     }
                     PlayerAction::ToggleMute => {
-                        media::toggle_mute(&video);
-                    }
-                    PlayerAction::SeekBy(delta) => match &on_seek_by {
-                        Some(on_seek_by) if media::position(&video).checked_add_signed(delta).is_none() => {
-                            on_seek_by.emit(delta);
+                        if let Some(video) = &video {
+                            media::toggle_mute(video);
                         }
-                        _ => player.seek_by(&video, delta),
-                    },
+                    }
+                    PlayerAction::SeekBy(delta) => {
+                        if let Some(video) = &video {
+                            match &on_seek_by {
+                                Some(on_seek_by) if media::position(video).checked_add_signed(delta).is_none() => {
+                                    on_seek_by.emit(delta);
+                                }
+                                _ => player.seek_by(video, delta),
+                            }
+                        }
+                    }
                     PlayerAction::ToggleFullscreen => {
                         if let Some(stage) = stage_ref.cast::<Element>() {
                             media::toggle_fullscreen(&stage);
                         }
                     }
                     PlayerAction::TogglePictureInPicture => {
-                        media::toggle_picture_in_picture(&video);
+                        if let Some(video) = &video {
+                            media::toggle_picture_in_picture(video);
+                        }
                     }
                     PlayerAction::ToggleChannels => {
                         if let Some(open) = channels_open.as_ref().filter(|_| media::is_fullscreen()) {
@@ -1129,8 +1191,11 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         use_effect_with((), move |()| {
             let leaving = Rc::clone(&player);
             let page = Attached::page_leave(move || leaving.leave_page());
+            let returning = Rc::clone(&player);
+            let back = Attached::page_return(move || returning.return_page());
             move || {
                 drop(page);
+                drop(back);
                 player.play(None, None);
             }
         });
@@ -1234,7 +1299,13 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 let holder = Rc::clone(&tracks_holder);
                 let guard = Rc::clone(&tracks_guard);
                 let generation = guard.borrow_mut().begin();
-                paused.set(false);
+                paused.set(
+                    observer
+                        .1
+                        .attached
+                        .snapshot()
+                        .is_none_or(|snapshot| paused_at_attach(snapshot.playing, snapshot.ended)),
+                );
                 tracks_state.set(Rc::new(VideoTracksPayload::default()));
                 let (callback_holder, callback_guard, callback_state) =
                     (Rc::clone(&holder), Rc::clone(&guard), tracks_state.clone());
@@ -1686,6 +1757,48 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::WebPlayerArchiveDto;
+
+    #[test]
+    fn coming_back_starts_what_was_stopped() {
+        let film = WebPlayerTitleDto::VirtualId(7);
+        let archive =
+            WebPlayerTitleDto::Archive(WebPlayerArchiveDto { virtual_id: 7, start_ts: 100, duration_secs: 3600 });
+        assert!(restarts_on_return(true, Some(&film)));
+        assert!(restarts_on_return(true, Some(&WebPlayerTitleDto::RecordingId("r1".to_string()))));
+        assert!(!restarts_on_return(false, Some(&film)), "never left");
+        assert!(!restarts_on_return(true, None), "no title wanted");
+        assert!(!restarts_on_return(true, Some(&archive)), "the archive player starts it");
+    }
+
+    #[test]
+    fn only_actions_on_the_picture_need_the_video_element() {
+        assert!(needs_video(PlayerAction::TogglePlay));
+        assert!(needs_video(PlayerAction::ToggleMute));
+        assert!(needs_video(PlayerAction::SeekBy(10)));
+        assert!(needs_video(PlayerAction::SeekBy(-10)));
+        assert!(needs_video(PlayerAction::TogglePictureInPicture));
+        assert!(!needs_video(PlayerAction::ToggleFullscreen));
+        assert!(!needs_video(PlayerAction::ToggleChannels));
+        assert!(!needs_video(PlayerAction::ChannelUp));
+        assert!(!needs_video(PlayerAction::ChannelDown));
+    }
+
+    #[test]
+    fn a_video_that_has_not_started_keeps_the_bar() {
+        assert!(paused_at_attach(false, false), "loading or autoplay refused");
+        assert!(!paused_at_attach(true, false), "playing");
+        assert!(paused_at_attach(false, true), "ended");
+        assert!(paused_at_attach(true, true), "ended is never playing");
+    }
+
+    #[test]
+    fn the_lower_edge_of_the_screen_is_ninety_six_pixels() {
+        assert!(!hits_lower_edge(0.0, 1000.0));
+        assert!(!hits_lower_edge(904.0, 1000.0), "exactly at the edge");
+        assert!(hits_lower_edge(905.0, 1000.0), "inside the strip");
+        assert!(hits_lower_edge(1000.0, 1000.0), "at the bottom");
+    }
 
     #[test]
     fn a_part_begins_at_the_wanted_second_not_at_its_keyframe() {

@@ -92,8 +92,15 @@ impl PartialEq for EpisodeCardProps {
 }
 
 /// The picture of an episode after `broken` of them failed: its own one, then those of the series.
+/// A repeated address counts once, or the fallback would load the same picture again under the same key.
 fn episode_picture<'a>(still: Option<&'a str>, series: &'a [String], broken: usize) -> Option<&'a str> {
-    still.into_iter().chain(series.iter().map(String::as_str)).map(str::trim).filter(|url| !url.is_empty()).nth(broken)
+    let mut urls: Vec<&'a str> = Vec::new();
+    for url in still.into_iter().chain(series.iter().map(String::as_str)).map(str::trim).filter(|url| !url.is_empty()) {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls.into_iter().nth(broken)
 }
 
 #[component]
@@ -941,6 +948,17 @@ mod tests {
         assert_eq!(episode_picture(Some("/still"), &series, 0), Some("/still"));
         assert_eq!(episode_picture(Some("/still"), &series, 1), Some("/wide"));
         assert_eq!(episode_picture(Some(" "), &series, 0), Some("/wide"));
+        assert_eq!(episode_picture(None, &series, 1), Some("/poster"));
+        assert_eq!(episode_picture(None, &series, 2), None);
+    }
+
+    #[test]
+    fn a_repeated_picture_address_counts_once() {
+        let series = ["/wide".to_string(), "/wide".to_string(), "/poster".to_string(), "/wide".to_string()];
+        assert_eq!(episode_picture(Some("/wide"), &series, 0), Some("/wide"));
+        assert_eq!(episode_picture(Some("/wide"), &series, 1), Some("/poster"), "the same address is not tried twice");
+        assert_eq!(episode_picture(Some("/wide"), &series, 2), None);
+        assert_eq!(episode_picture(Some(" /wide "), &series, 1), Some("/poster"), "blanks do not hide a repeat");
         assert_eq!(episode_picture(None, &series, 1), Some("/poster"));
         assert_eq!(episode_picture(None, &series, 2), None);
     }

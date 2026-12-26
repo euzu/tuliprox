@@ -659,6 +659,11 @@
   .tp__web-player-stage__guide-button {
     transition: none;
   }
+
+  // As specific as the full screen bar, and later in the file, so it wins there too.
+  .tp__web-player-stage:fullscreen .tp__web-player-stage__bar {
+    transition: none;
+  }
 }
 
 // The track menus are portals in the body, so their items are not under the stage.
