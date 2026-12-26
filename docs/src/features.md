@@ -76,7 +76,7 @@ Tuliprox also includes:
 - **Web UI** with monitoring and web-based configuration ability
 
 The **Streams** page of the Web UI has a second tab, **Connections**. It lists every provider input with the
-connections in use and the sum of its accounts (for example `3 / 10`); local libraries are left out. An input with
+connections in use and the sum of its accounts (for example `3 / 10`); local libraries, radio, TV channels and staged inputs are left out. An input with
 more than one account also shows a row for each account. A bar and a label show the load: a warning from 80 percent,
 full once every usable account is at its limit, and `∞` without a limit. Disabled and expired accounts and disabled
 inputs are marked. Connections that still run on them count as used, but they add nothing to the available number. An

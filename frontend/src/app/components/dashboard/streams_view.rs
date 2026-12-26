@@ -2,7 +2,7 @@ use crate::{
     app::{
         components::{
             dashboard::stream_display::get_stream_info_config,
-            provider_capacity::{build_provider_connection_total, format_provider_value},
+            provider_capacity::{build_provider_connection_total, config_with_inputs, format_provider_value},
             Card, PageHeader, ProviderConnections, StatusCard, StreamDisplay, TabItem, TabSet,
         },
         ConfigContext, StatusContext,
@@ -64,9 +64,10 @@ pub fn StreamsView(props: &StreamsViewProps) -> Html {
     let connection_total = {
         let config = config_ctx.config.clone();
         let used = *provider_connections;
-        use_memo((config, used), |(config, used)| {
+        // The status arrives every minute, so an account that expires meanwhile leaves the sum.
+        use_memo((config, used, status_ctx.status.clone()), |(config, used, _)| {
             let now_secs = i64::try_from(shared::utils::current_time_secs()).unwrap_or(i64::MAX);
-            build_provider_connection_total(*used, config.as_deref(), now_secs)
+            build_provider_connection_total(*used, config_with_inputs(config.as_deref()), now_secs)
         })
     };
     let provider_connections_data = if status_ctx.status.is_none() {

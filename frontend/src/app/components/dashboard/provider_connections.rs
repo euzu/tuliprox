@@ -1,6 +1,8 @@
 use crate::{
     app::components::{
-        provider_capacity::{build_connection_rows, format_provider_value, ConnectionRow, ConnectionRowKind, Signal},
+        provider_capacity::{
+            build_connection_rows, config_with_inputs, format_provider_value, ConnectionRow, ConnectionRowKind, Signal,
+        },
         Card, ConfigContext, NoContent, StatusContext, Table, TableDefinition,
     },
     i18n::use_translation,
@@ -26,7 +28,7 @@ fn signal_suffix(signal: Signal) -> &'static str {
 
 fn level_label_key(signal: Signal) -> &'static str {
     match signal {
-        Signal::Ok => "LABEL.OK",
+        Signal::Ok => "LABEL.AVAILABLE",
         Signal::Warn => "LABEL.WARNING",
         Signal::Bad => "LABEL.FULL",
     }
@@ -40,7 +42,7 @@ pub fn ProviderConnections() -> Html {
     let config = config_ctx.as_ref().and_then(|ctx| ctx.config.clone());
     let status = status_ctx.as_ref().and_then(|ctx| ctx.status.clone());
     let has_status = status.is_some();
-    let has_config = config.is_some();
+    let has_config = config_with_inputs(config.as_deref()).is_some();
 
     let rows = {
         let config_dep = config.clone();
@@ -49,7 +51,10 @@ pub fn ProviderConnections() -> Html {
             let now_secs = i64::try_from(shared::utils::current_time_secs()).unwrap_or(i64::MAX);
             let live = status.as_ref().and_then(|status| status.active_provider_connections.as_ref());
             Rc::new(
-                build_connection_rows(config.as_deref(), live, now_secs).into_iter().map(Rc::new).collect::<Vec<_>>(),
+                build_connection_rows(config_with_inputs(config.as_deref()), live, now_secs)
+                    .into_iter()
+                    .map(Rc::new)
+                    .collect::<Vec<_>>(),
             )
         })
     };
@@ -93,10 +98,6 @@ pub fn ProviderConnections() -> Html {
                             html! { <span class={class}>{ row.name.to_string() }</span> }
                         }
                         Some(ConnectionColumn::Connections) => {
-                            let ratio = match row.max {
-                                Some(limit) if limit > 0 => (row.current as f64 / f64::from(limit)).clamp(0.0, 1.0),
-                                _ => 0.0,
-                            };
                             let value = if has_config {
                                 format_provider_value(row.current, row.max)
                             } else {
@@ -112,7 +113,7 @@ pub fn ProviderConnections() -> Html {
                                             )}
                                             aria-hidden="true"
                                             max="1"
-                                            value={ratio.to_string()}
+                                            value={row.load.to_string()}
                                         />
                                     }
                                     <bdi dir="ltr">{ value }</bdi>

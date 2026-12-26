@@ -1,5 +1,5 @@
 use crate::app::context::ConfigContext;
-use shared::model::AppConfigDto;
+use shared::model::{AppConfigDto, ConfigInputDto};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -183,14 +183,64 @@ pub fn build_provider_capacity_lookup_at(config_ctx: &Option<ConfigContext>, now
                 if !input.enabled {
                     continue;
                 }
-                // Only usable slots add capacity: a disabled or expired account takes no new streams.
-                for slot in input.account_slots().filter(|slot| slot.is_usable_at(now_secs)) {
-                    map.insert(slot.name.clone(), slot.max_connections);
+                // Only usable accounts add capacity: a disabled or expired account takes no new streams.
+                for account in provider_accounts(input, now_secs).iter().filter(|account| account.is_usable()) {
+                    map.insert(account.name.clone(), account.limit);
                 }
             }
             map
         })
         .unwrap_or_default()
+}
+
+/// One account of an input as the server runs it.
+struct ProviderAccount<'a> {
+    name: &'a Arc<str>,
+    /// 0 is unlimited.
+    limit: u16,
+    enabled: bool,
+    input_enabled: bool,
+    expired: bool,
+}
+
+impl ProviderAccount<'_> {
+    fn is_usable(&self) -> bool { self.enabled && self.input_enabled && !self.expired }
+}
+
+/// The accounts of an input, the root first. Empty for inputs that never open a provider connection.
+///
+/// The server runs the first usable account of a batch under the name of the input, the entry of the input
+/// itself is no account there. With the panel API an account without a limit takes one connection.
+fn provider_accounts(input: &ConfigInputDto, now_secs: i64) -> Vec<ProviderAccount<'_>> {
+    let kind = input.input_type;
+    if kind.is_library() || kind.is_music_radio() || kind.is_tv_channel() || kind.is_staged() {
+        return Vec::new();
+    }
+    let panel_api = input.panel_api.as_ref().is_some_and(|panel_api| panel_api.enabled);
+    let mut accounts: Vec<_> = input
+        .account_slots()
+        .map(|slot| ProviderAccount {
+            name: slot.name,
+            limit: if panel_api { slot.max_connections.max(1) } else { slot.max_connections },
+            enabled: slot.account_enabled,
+            input_enabled: slot.input_enabled,
+            expired: slot.is_expired_at(now_secs),
+        })
+        .collect();
+    if kind.is_batch() {
+        if let Some(first) = accounts.iter().skip(1).position(|account| account.enabled && !account.expired) {
+            let first = accounts.remove(first + 1);
+            accounts[0] = ProviderAccount { name: &input.name, ..first };
+        } else {
+            accounts[0].enabled = false;
+        }
+    }
+    accounts
+}
+
+/// The configuration when it shows the inputs. Without the right to read them it arrives with none.
+pub fn config_with_inputs(config: Option<&AppConfigDto>) -> Option<&AppConfigDto> {
+    config.filter(|config| !config.sources.inputs.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,13 +252,15 @@ pub enum ConnectionRowKind {
 
 /// One display row of the Connections tab: an input with the sum over its accounts, one of its
 /// accounts below it, or a live account that no configured input knows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConnectionRow {
     pub name: Arc<str>,
     pub kind: ConnectionRowKind,
     pub current: usize,
     /// `None` without usable capacity or with an unknown limit, `Some(0)` is unlimited.
     pub max: Option<u32>,
+    /// The share of `max` that is taken, from 0 to 1. Like `signal` it leaves out what runs on unusable accounts.
+    pub load: f64,
     pub signal: Signal,
     pub disabled_input: bool,
     pub account_disabled: bool,
@@ -232,25 +284,30 @@ fn usable_limit(limits: impl Iterator<Item = u16>) -> Option<u32> {
     total
 }
 
+fn load_ratio(taken: usize, max: Option<u32>) -> f64 {
+    max.filter(|limit| *limit > 0).map_or(0.0, |limit| (taken as f64 / f64::from(limit)).clamp(0.0, 1.0))
+}
+
 /// The load of an input: full only when every usable account is at its own limit. Connections that
 /// drain on a disabled account and grace connections of one account take no slot of the others.
-fn input_signal(max: Option<u32>, usable: impl Iterator<Item = (usize, u16)>) -> Signal {
-    let Some(limit) = max.filter(|limit| *limit > 0) else { return Signal::Ok };
+fn input_load(max: Option<u32>, usable: impl Iterator<Item = (usize, u16)>) -> (f64, Signal) {
+    let Some(limit) = max.filter(|limit| *limit > 0) else { return (0.0, Signal::Ok) };
     let (mut current, mut taken) = (0usize, 0usize);
     for (count, account_limit) in usable {
         current = current.saturating_add(count);
         taken = taken.saturating_add(count.min(usize::from(account_limit)));
     }
-    match capacity_signal(taken, Some(limit)) {
+    let signal = match capacity_signal(taken, Some(limit)) {
         Signal::Ok if capacity_signal(current, Some(limit)) != Signal::Ok => Signal::Warn,
         signal => signal,
-    }
+    };
+    (load_ratio(taken, max), signal)
 }
 
 /// Builds the Connections rows from the configuration, the live connection map and the current
 /// time. Running connections count as used even on a disabled or expired account; only usable
-/// accounts add to the available number. Local libraries have no provider and are left out. Without a configuration every live account is listed
-/// with its used number and no limit.
+/// accounts add to the available number. Inputs without a provider are left out. Without a
+/// configuration every live account is listed with its used number and no limit.
 pub fn build_connection_rows(
     config: Option<&AppConfigDto>,
     live: Option<&BTreeMap<Arc<str>, usize>>,
@@ -260,49 +317,48 @@ pub fn build_connection_rows(
     let mut configured: Vec<Arc<str>> = Vec::new();
     if let Some(cfg) = config {
         for input in &cfg.sources.inputs {
-            let slots: Vec<_> = input.account_slots().collect();
-            let mut current = 0usize;
-            for slot in &slots {
-                current = current.saturating_add(live_count(live, slot.name));
-                configured.push(slot.name.clone());
-            }
-            if input.input_type.is_library() {
+            // Also the names that get no row, so that none of them counts as unknown.
+            configured.extend(input.account_slots().map(|slot| slot.name.clone()));
+            let accounts = provider_accounts(input, now_secs);
+            if accounts.is_empty() {
                 continue;
             }
-            let max =
-                usable_limit(slots.iter().filter(|slot| slot.is_usable_at(now_secs)).map(|slot| slot.max_connections));
+            let usable = || {
+                accounts
+                    .iter()
+                    .filter(|account| account.is_usable())
+                    .map(|account| (live_count(live, account.name), account.limit))
+            };
+            let max = usable_limit(usable().map(|(_, limit)| limit));
+            let (load, signal) = input_load(max, usable());
             // A single-account input shows the account state on its own row; with several
             // accounts the marker stands on the account rows below it.
-            let single = slots.len() == 1;
+            let single = accounts.first().filter(|_| accounts.len() == 1);
             rows.push(ConnectionRow {
                 name: input.name.clone(),
                 kind: ConnectionRowKind::Input,
-                current,
+                current: accounts.iter().map(|account| live_count(live, account.name)).sum(),
                 max,
-                signal: input_signal(
-                    max,
-                    slots
-                        .iter()
-                        .filter(|slot| slot.is_usable_at(now_secs))
-                        .map(|slot| (live_count(live, slot.name), slot.max_connections)),
-                ),
+                load,
+                signal,
                 disabled_input: !input.enabled,
-                account_disabled: single && slots.first().is_some_and(|slot| !slot.account_enabled),
-                expired: single && slots.first().is_some_and(|slot| slot.is_expired_at(now_secs)),
+                account_disabled: single.is_some_and(|account| !account.enabled),
+                expired: single.is_some_and(|account| account.expired),
             });
-            if slots.len() > 1 {
-                for slot in &slots {
-                    let current = live_count(live, slot.name);
-                    let max = slot.is_usable_at(now_secs).then_some(u32::from(slot.max_connections));
+            if accounts.len() > 1 {
+                for account in &accounts {
+                    let current = live_count(live, account.name);
+                    let max = account.is_usable().then_some(u32::from(account.limit));
                     rows.push(ConnectionRow {
-                        name: slot.name.clone(),
+                        name: account.name.clone(),
                         kind: ConnectionRowKind::Account,
                         current,
                         max,
+                        load: load_ratio(current, max),
                         signal: capacity_signal(current, max),
-                        disabled_input: !slot.input_enabled,
-                        account_disabled: !slot.account_enabled,
-                        expired: slot.is_expired_at(now_secs),
+                        disabled_input: !account.input_enabled,
+                        account_disabled: !account.enabled,
+                        expired: account.expired,
                     });
                 }
             }
@@ -319,6 +375,7 @@ pub fn build_connection_rows(
                 kind: ConnectionRowKind::UnknownAccount,
                 current: *current,
                 max: None,
+                load: 0.0,
                 signal: Signal::Ok,
                 disabled_input: false,
                 account_disabled: false,
@@ -345,8 +402,11 @@ pub fn build_provider_connection_total(
     now_secs: i64,
 ) -> ProviderConnectionTotal {
     let max = config.and_then(|cfg| {
-        usable_limit(cfg.sources.inputs.iter().filter(|input| !input.input_type.is_library()).flat_map(|input| {
-            input.account_slots().filter(move |slot| slot.is_usable_at(now_secs)).map(|slot| slot.max_connections)
+        usable_limit(cfg.sources.inputs.iter().flat_map(|input| {
+            provider_accounts(input, now_secs)
+                .into_iter()
+                .filter(ProviderAccount::is_usable)
+                .map(|account| account.limit)
         }))
     });
     ProviderConnectionTotal { used, max, has_config: config.is_some() }
@@ -355,10 +415,10 @@ pub fn build_provider_connection_total(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_connection_rows, build_provider_connection_total, capacity_signal, format_provider_value,
-        ConnectionRowKind, Signal,
+        build_connection_rows, build_provider_connection_total, capacity_signal, config_with_inputs,
+        format_provider_value, ConnectionRowKind, Signal,
     };
-    use shared::model::{AppConfigDto, ConfigInputAliasDto, ConfigInputDto, InputType};
+    use shared::model::{AppConfigDto, ConfigInputAliasDto, ConfigInputDto, InputType, PanelApiConfigDto};
     use std::{collections::BTreeMap, sync::Arc};
 
     fn alias(name: &str, max_connections: u16, enabled: bool, exp_date: Option<i64>) -> ConfigInputAliasDto {
@@ -425,15 +485,79 @@ mod tests {
     }
 
     #[test]
-    fn local_libraries_are_no_provider() {
-        let library = ConfigInputDto { input_type: InputType::Library, ..input("movies", 0, true, false, vec![]) };
-        let cfg = config(vec![library, input("solo", 2, true, false, vec![])]);
+    fn inputs_without_a_provider_are_left_out() {
+        for input_type in [
+            InputType::Library,
+            InputType::MusicLibrary,
+            InputType::MusicRadio,
+            InputType::TvChannel,
+            InputType::Staged,
+        ] {
+            let local = ConfigInputDto { input_type, ..input("local", 0, true, false, vec![]) };
+            let cfg = config(vec![local, input("solo", 2, true, false, vec![])]);
 
-        let rows = build_connection_rows(Some(&cfg), Some(&live(&[("movies", 1), ("solo", 1)])), 1_000);
-        let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
+            let rows = build_connection_rows(Some(&cfg), Some(&live(&[("local", 1), ("solo", 1)])), 1_000);
+            let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
 
-        assert_eq!(names, ["solo"]);
-        assert_eq!(build_provider_connection_total(1, Some(&cfg), 1_000).max, Some(2));
+            assert_eq!(names, ["solo"], "{input_type}");
+            assert_eq!(build_provider_connection_total(1, Some(&cfg), 1_000).max, Some(2), "{input_type}");
+        }
+    }
+
+    #[test]
+    fn the_first_usable_account_of_a_batch_runs_under_the_name_of_the_input() {
+        let accounts = vec![
+            alias("batch_off", 9, false, None),
+            alias("batch_expired", 9, true, Some(500)),
+            alias("batch_1", 1, true, None),
+            alias("batch_2", 2, true, None),
+        ];
+        let batch = ConfigInputDto { input_type: InputType::XtreamBatch, ..input("batch", 0, true, false, accounts) };
+        let cfg = config(vec![batch]);
+
+        let rows = build_connection_rows(Some(&cfg), Some(&live(&[("batch", 1), ("batch_2", 1)])), 1_000);
+        let shown: Vec<_> = rows.iter().map(|row| (row.name.as_ref(), row.current, row.max)).collect();
+
+        assert_eq!(
+            shown,
+            [
+                ("batch", 2, Some(3)),
+                ("batch", 1, Some(1)),
+                ("batch_off", 0, None),
+                ("batch_expired", 0, None),
+                ("batch_2", 1, Some(2)),
+            ]
+        );
+        assert_eq!(build_provider_connection_total(2, Some(&cfg), 1_000).max, Some(3));
+    }
+
+    #[test]
+    fn a_batch_without_a_usable_account_has_no_capacity() {
+        let accounts = vec![alias("batch_1", 1, false, None)];
+        let batch = ConfigInputDto { input_type: InputType::M3uBatch, ..input("batch", 0, true, false, accounts) };
+        let cfg = config(vec![batch]);
+
+        let rows = build_connection_rows(Some(&cfg), Some(&live(&[("batch", 1)])), 1_000);
+
+        assert_eq!((rows[0].current, rows[0].max), (1, None));
+        assert_eq!(build_provider_connection_total(1, Some(&cfg), 1_000).max, None);
+    }
+
+    #[test]
+    fn an_account_of_the_panel_api_without_a_limit_takes_one_connection() {
+        let mut pool = input("pool", 0, true, false, vec![alias("pool_alias", 0, true, None)]);
+        pool.panel_api = Some(PanelApiConfigDto { enabled: true, ..Default::default() });
+        let mut cfg = config(vec![pool]);
+        assert_eq!(build_provider_connection_total(0, Some(&cfg), 1_000).max, Some(2));
+
+        cfg.sources.inputs[0].panel_api = Some(PanelApiConfigDto { enabled: false, ..Default::default() });
+        assert_eq!(build_provider_connection_total(0, Some(&cfg), 1_000).max, Some(0));
+    }
+
+    #[test]
+    fn a_configuration_without_inputs_counts_as_not_readable() {
+        assert!(config_with_inputs(Some(&AppConfigDto::default())).is_none());
+        assert!(config_with_inputs(Some(&config(vec![input("solo", 1, true, false, vec![])]))).is_some());
     }
 
     #[test]
@@ -476,6 +600,7 @@ mod tests {
         assert_eq!(rows[0].current, 4, "running connections on disabled accounts still count as used");
         assert_eq!(rows[0].max, Some(2), "only the usable alias adds capacity");
         assert_eq!(rows[0].signal, Signal::Ok, "the usable alias still has a free place");
+        assert!((rows[0].load - 0.5).abs() < f64::EPSILON, "the bar shows the usable alias only");
         assert_eq!(rows[1].current, 2);
         assert_eq!(rows[1].max, None);
         assert!(rows[1].account_disabled);
