@@ -1,9 +1,10 @@
 use crate::{
     api::{
+        auth_middleware::{authenticate_with_account, effective_permissions, sign_in_still_valid},
         endpoints::v1_api::create_status_check,
         model::{AppState, EventMessage},
     },
-    auth::{validate_token_claims, Fingerprint, TokenVerifier},
+    auth::{validate_token_claims, Fingerprint},
 };
 use axum::{
     extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
@@ -13,19 +14,22 @@ use log::{error, trace};
 use shared::{
     defaults::default_kick_secs,
     model::{
-        permission::source_view_permissions, Claims, ConfigType, Permission, PlaylistUpdateRunStateEvent,
-        ProtocolHandler, ProtocolHandlerMemory, ProtocolMessage, RoleSet, UserCommand, UserId, UserRole, WsCloseCode,
-        CURRENT_PERMISSION_SCHEMA_VERSION, PERM_ALL, PROTOCOL_VERSION, TOKEN_NO_AUTH,
+        permission::source_view_permissions, Claims, ConfigType, Permission, PermissionSet,
+        PlaylistUpdateRunStateEvent, ProtocolHandler, ProtocolHandlerMemory, ProtocolMessage, RoleSet, UserCommand,
+        UserId, UserRole, WsCloseCode, CURRENT_PERMISSION_SCHEMA_VERSION, PERM_ALL, PROTOCOL_VERSION, TOKEN_NO_AUTH,
     },
     utils::concat_path_leading_slash,
 };
 use std::{fmt, io, sync::Arc};
+
+pub(super) const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug)]
 enum WebSocketApiError {
     Transport(axum::Error),
     Protocol(io::Error),
     ProtocolVersionMismatch,
+    Unauthorized,
     EventSend { context: &'static str, source: axum::Error },
 }
 
@@ -35,6 +39,7 @@ impl fmt::Display for WebSocketApiError {
             Self::Transport(err) => write!(f, "{err}"),
             Self::Protocol(err) => write!(f, "{err}"),
             Self::ProtocolVersionMismatch => f.write_str("Protocol version mismatch"),
+            Self::Unauthorized => f.write_str("Unauthorized"),
             Self::EventSend { context, source } => write!(f, "{context}: {source}"),
         }
     }
@@ -45,7 +50,7 @@ impl std::error::Error for WebSocketApiError {
         match self {
             Self::Transport(err) => Some(err),
             Self::Protocol(err) => Some(err),
-            Self::ProtocolVersionMismatch => None,
+            Self::ProtocolVersionMismatch | Self::Unauthorized => None,
             Self::EventSend { source, .. } => Some(source),
         }
     }
@@ -89,16 +94,15 @@ pub fn ws_api_register(web_auth_enabled: bool, web_ui_path: &str) -> axum::Route
 }
 
 #[inline]
-fn set_websocket_auth(mem: &mut ProtocolHandlerMemory, auth_token: String, claims: &Claims) -> bool {
-    if validate_token_claims(claims).is_err() {
+fn set_websocket_auth(mem: &mut ProtocolHandlerMemory, auth_token: String, claims: Claims) -> bool {
+    if validate_token_claims(&claims).is_err() {
         return false;
     }
     mem.permissions = claims.permissions;
     mem.role = if claims.is_admin() { UserRole::Admin } else { UserRole::User };
     mem.subject_id = claims.subject_id.as_ref().map(|u| u.0.clone());
-    mem.username = Some(claims.username.clone());
-    mem.roles = claims.roles;
     mem.token = Some(auth_token);
+    mem.claims = Some(Arc::new(claims));
     true
 }
 
@@ -106,25 +110,44 @@ fn set_no_auth_websocket_identity(mem: &mut ProtocolHandlerMemory, auth_token: O
     mem.permissions = PERM_ALL;
     mem.role = UserRole::Admin;
     mem.subject_id = Some(UserId::BUILTIN_ADMIN_NAMESPACE.to_string());
-    mem.username = Some("admin".to_string());
-    mem.roles = RoleSet::ADMIN;
     mem.token = auth_token;
-}
-
-fn websocket_claims(mem: &ProtocolHandlerMemory) -> Option<Claims> {
-    let subject_id = mem.subject_id.as_ref().map(|subject| UserId::from(subject.clone()))?;
-    Some(Claims {
-        username: mem.username.clone().unwrap_or_else(|| "__ws__".to_string()),
+    mem.claims = Some(Arc::new(Claims {
+        username: "admin".to_string(),
         iss: "tuliprox".to_string(),
         iat: 0,
         exp: i64::MAX,
-        roles: mem.roles,
-        permissions: mem.permissions,
+        roles: RoleSet::ADMIN,
+        permissions: PERM_ALL,
         pwd_version: 0,
-        subject_id: Some(subject_id),
+        subject_id: Some(UserId::builtin_admin()),
         permission_schema_version: CURRENT_PERMISSION_SCHEMA_VERSION,
         opened_by: None,
-    })
+    }));
+}
+
+pub(super) async fn close_unauthorized(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame { code: WsCloseCode::Policy.code(), reason: "Unauthorized".into() })))
+        .await;
+}
+
+fn refresh_live_permissions(app_state: &Arc<AppState>, mem: &mut ProtocolHandlerMemory) {
+    if let Some(claims) = &mem.claims {
+        mem.permissions = effective_permissions(app_state, claims);
+    }
+}
+
+/// Test the stored sign-in again, apart from its expiry, and replace the stored rights with the live ones.
+async fn recheck_session(app_state: &Arc<AppState>, mem: &mut ProtocolHandlerMemory) -> bool {
+    let Some(claims) = mem.claims.clone() else {
+        return true;
+    };
+    if !sign_in_still_valid(app_state, &claims).await {
+        mem.permissions = PermissionSet::new();
+        return false;
+    }
+    mem.permissions = effective_permissions(app_state, &claims);
+    true
 }
 
 #[inline]
@@ -144,9 +167,9 @@ fn websocket_can_receive_runtime_events(mem: &ProtocolHandlerMemory, event: &Eve
 
 /// The token of an API user names no permissions, so they are looked up in the current config.
 fn api_user_can_receive(app_state: &Arc<AppState>, mem: &ProtocolHandlerMemory, event: &EventMessage) -> bool {
-    websocket_claims(mem).is_some_and(|claims| {
+    mem.claims.as_deref().is_some_and(|claims| {
         claims.subject_id.as_ref().is_some_and(UserId::is_api)
-            && crate::api::auth_middleware::effective_permissions(app_state, &claims)
+            && crate::api::auth_middleware::effective_permissions(app_state, claims)
                 .contains(event.required_permission())
     })
 }
@@ -179,18 +202,6 @@ fn main_event_receive_error_action(
     }
 }
 
-/// The verifier this socket authenticates against.
-///
-/// This used to hand a bare `Vec<u8>` secret around, which is precisely why
-/// the WebSocket paths could not check the token's issuer.
-fn get_token_verifier(app_state: &AppState, auth: bool) -> Option<TokenVerifier> {
-    if !auth {
-        return None;
-    }
-
-    app_state.app_config.config.load().web_ui.as_ref().and_then(|c| c.auth.as_ref()).map(TokenVerifier::from_config)
-}
-
 async fn handle_handshake(msg: Message, socket: &mut WebSocket, version: u8) -> Result<(), WebSocketApiError> {
     if let Message::Binary(bytes) = msg {
         if bytes.len() == 1 {
@@ -218,7 +229,6 @@ async fn handle_protocol_message(
     mem: &mut ProtocolHandlerMemory,
     app_state: &Arc<AppState>,
     auth_required: bool,
-    verifier: Option<&TokenVerifier>,
     fingerprint: &Fingerprint,
 ) -> Option<ProtocolMessage> {
     if let Message::Binary(bytes) = msg {
@@ -229,37 +239,32 @@ async fn handle_protocol_message(
                     return Some(ProtocolMessage::Authorized);
                 }
 
-                let Some(verifier) = verifier else {
-                    return Some(ProtocolMessage::Unauthorized);
-                };
-
-                let Some(token_data) = verifier.verify(&auth_token) else {
-                    return Some(ProtocolMessage::Unauthorized);
-                };
-
-                if set_websocket_auth(mem, auth_token, &token_data.claims) {
-                    Some(ProtocolMessage::Authorized)
-                } else {
-                    Some(ProtocolMessage::Unauthorized)
+                match authenticate_with_account(app_state, &auth_token).await {
+                    Ok(claims) => {
+                        if set_websocket_auth(mem, auth_token, claims) {
+                            refresh_live_permissions(app_state, mem);
+                            Some(ProtocolMessage::Authorized)
+                        } else {
+                            Some(ProtocolMessage::Unauthorized)
+                        }
+                    }
+                    _ => Some(ProtocolMessage::Unauthorized),
                 }
             }
             Ok(ProtocolMessage::StatusRequest(auth_token)) => {
                 if auth_required {
-                    let Some(verifier) = verifier else {
+                    let Ok(claims) = authenticate_with_account(app_state, &auth_token).await else {
                         return Some(ProtocolMessage::Unauthorized);
                     };
 
-                    let Some(token_data) = verifier.verify(&auth_token) else {
-                        return Some(ProtocolMessage::Unauthorized);
-                    };
-
-                    if !token_data.claims.permissions.contains(Permission::SystemRead) {
+                    if !effective_permissions(app_state, &claims).contains(Permission::SystemRead) {
                         return Some(ProtocolMessage::Unauthorized);
                     }
 
-                    if !set_websocket_auth(mem, auth_token, &token_data.claims) {
+                    if !set_websocket_auth(mem, auth_token, claims) {
                         return Some(ProtocolMessage::Unauthorized);
                     }
+                    refresh_live_permissions(app_state, mem);
                 }
 
                 let status = create_status_check(app_state).await;
@@ -288,7 +293,7 @@ async fn handle_protocol_message(
                 None
             }
             Ok(ProtocolMessage::ActiveProviderCountRequest(auth_token)) => {
-                Some(handle_active_provider_count_request(auth_token, mem, app_state, auth_required, verifier))
+                Some(handle_active_provider_count_request(auth_token, mem, app_state, auth_required).await)
             }
             Ok(_) => {
                 trace!("Unexpected protocol message after handshake");
@@ -321,23 +326,20 @@ fn handle_stream_meter_unsubscribe(mem: &mut ProtocolHandlerMemory, app_state: &
     }
 }
 
-fn handle_active_provider_count_request(
+async fn handle_active_provider_count_request(
     auth_token: String,
     mem: &mut ProtocolHandlerMemory,
     app_state: &Arc<AppState>,
     auth_required: bool,
-    verifier: Option<&TokenVerifier>,
 ) -> ProtocolMessage {
     if auth_required {
-        let Some(verifier) = verifier else {
+        let Ok(claims) = authenticate_with_account(app_state, &auth_token).await else {
             return ProtocolMessage::Unauthorized;
         };
-        let Some(token_data) = verifier.verify(&auth_token) else {
-            return ProtocolMessage::Unauthorized;
-        };
-        if token_data.claims.permissions.contains(Permission::SystemRead)
-            && set_websocket_auth(mem, auth_token, &token_data.claims)
+        if effective_permissions(app_state, &claims).contains(Permission::SystemRead)
+            && set_websocket_auth(mem, auth_token, claims)
         {
+            refresh_live_permissions(app_state, mem);
             let connections = app_state.active_provider.get_provider_connections_count();
             ProtocolMessage::ActiveProviderCountResponse(connections)
         } else {
@@ -350,13 +352,24 @@ fn handle_active_provider_count_request(
     }
 }
 
+fn message_carries_token(msg: &Message) -> bool {
+    let Message::Binary(bytes) = msg else {
+        return false;
+    };
+    matches!(
+        ProtocolMessage::from_bytes(bytes.clone()),
+        Ok(ProtocolMessage::Auth(_)
+            | ProtocolMessage::StatusRequest(_)
+            | ProtocolMessage::ActiveProviderCountRequest(_))
+    )
+}
+
 async fn handle_incoming_message(
     result: Result<Message, axum::Error>,
     socket: &mut WebSocket,
     handler: &mut ProtocolHandler,
     app_state: &Arc<AppState>,
     auth_required: bool,
-    verifier: Option<&TokenVerifier>,
     fingerprint: &Fingerprint,
 ) -> Result<(), WebSocketApiError> {
     let msg = result?;
@@ -372,7 +385,16 @@ async fn handle_incoming_message(
             Ok(())
         }
         ProtocolHandler::Default(mem) => {
-            let msg = handle_protocol_message(msg, mem, app_state, auth_required, verifier, fingerprint).await;
+            // A message with a token of its own authenticates that token instead of the stored sign-in.
+            if auth_required
+                && mem.claims.is_some()
+                && !message_carries_token(&msg)
+                && !recheck_session(app_state, mem).await
+            {
+                close_unauthorized(socket).await;
+                return Err(WebSocketApiError::Unauthorized);
+            }
+            let msg = handle_protocol_message(msg, mem, app_state, auth_required, fingerprint).await;
             match msg {
                 None => Ok(()),
                 Some(protocol_msg) => {
@@ -389,8 +411,9 @@ async fn handle_incoming_message(
 
 /// The frame to send a session that asked for recordings.
 ///
-/// Authentication and live permissions are re-evaluated before every frame
-/// so that revoked tokens and withdrawn permissions take effect immediately.
+/// The stored sign-in and the live permissions are re-evaluated before every frame
+/// so that revoked tokens and withdrawn permissions take effect immediately. The expiry of the stored token is not
+/// tested again: the page may already hold a newer token while this socket still carries the old one.
 ///
 /// Possible outcomes:
 /// - `Unauthorized`: missing or invalid token, or unauthenticated session.
@@ -407,27 +430,32 @@ async fn recording_frame_for_session(
     let web_auth_enabled = config.web_ui.as_ref().and_then(|w| w.auth.as_ref()).is_some_and(|auth| auth.enabled);
 
     let claims = if web_auth_enabled {
-        let Some(token) = mem.token.as_deref() else {
+        let Some(stored) = mem.claims.clone() else {
             return ProtocolMessage::Unauthorized;
         };
-        let mut claims = match crate::api::auth_middleware::authenticate(app_state, token).await {
-            Ok(claims) => claims,
+        match validate_token_claims(&stored) {
+            Ok(()) => {}
             Err(crate::auth::AuthError::StaleSchema) => {
                 return ProtocolMessage::RecordingWsError { code: "recording_token_refresh_required".to_string() };
             }
             Err(_) => {
                 return ProtocolMessage::Unauthorized;
             }
-        };
-        claims.permissions = crate::api::auth_middleware::effective_permissions(app_state, &claims);
+        }
+        if !sign_in_still_valid(app_state, &stored).await {
+            return ProtocolMessage::Unauthorized;
+        }
+        let live_permissions = effective_permissions(app_state, &stored);
+        let mut claims = unwrap_or_clone(stored);
+        claims.permissions = live_permissions;
         claims
     } else if mem.token.as_deref() == Some(TOKEN_NO_AUTH)
         || mem.subject_id.as_deref() == Some(UserId::BUILTIN_ADMIN_NAMESPACE)
     {
-        let Some(claims) = websocket_claims(mem) else {
+        let Some(stored) = mem.claims.clone() else {
             return ProtocolMessage::Unauthorized;
         };
-        claims
+        unwrap_or_clone(stored)
     } else {
         return ProtocolMessage::Unauthorized;
     };
@@ -661,23 +689,35 @@ async fn send_event_response(
 
 // WebSocket communication logic
 async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_required: bool, fingerprint: Fingerprint) {
-    let verifier = get_token_verifier(&app_state, auth_required);
-
     let mut event_rx = app_state.event_manager.get_event_channel();
     let mut meter_event_rx = app_state.event_manager.get_meter_channel();
     let mut handler = ProtocolHandler::Version(PROTOCOL_VERSION);
     let mut progress_throttle = RecordingProgressThrottle::default();
+    let mut recheck_interval =
+        tokio::time::interval_at(tokio::time::Instant::now() + RECHECK_INTERVAL, RECHECK_INTERVAL);
 
     loop {
         tokio::select! {
             maybe_msg = socket.recv() => {
                 if let Some(msg) = maybe_msg {
-                    if let Err(e) = handle_incoming_message(msg, &mut socket, &mut handler, &app_state, auth_required, verifier.as_ref(), &fingerprint).await {
+                    if let Err(e) = handle_incoming_message(msg, &mut socket, &mut handler, &app_state, auth_required, &fingerprint).await {
                         trace!("WebSocket message handling error: {e}");
                         break;
                     }
                 } else {
                     break;
+                }
+            }
+
+            _ = recheck_interval.tick() => {
+                // Ends a socket whose sign-in no longer counts, also when nothing happens on it.
+                if auth_required {
+                    if let ProtocolHandler::Default(mem) = &mut handler {
+                        if !recheck_session(&app_state, mem).await {
+                            close_unauthorized(&mut socket).await;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -721,7 +761,9 @@ async fn handle_socket(mut socket: WebSocket, app_state: Arc<AppState>, auth_req
                 match meter_result {
                     Ok(entries) => {
                         if let ProtocolHandler::Default(mem) = &handler {
-                            if mem.stream_meter_subscribed {
+                            if mem.stream_meter_subscribed
+                                && (!auth_required || mem.permissions.contains(Permission::SystemRead))
+                            {
                                 let msg = ProtocolMessage::StreamMeterBatchResponse(entries).to_bytes();
                                 match msg {
                                     Ok(msg) => {
@@ -779,11 +821,11 @@ async fn handle_user_action(app_state: &Arc<AppState>, cmd: UserCommand) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_protocol_message, main_event_receive_error_action, set_no_auth_websocket_identity, set_websocket_auth,
-        to_protocol_message, websocket_can_receive_runtime_events, websocket_claims, Fingerprint,
+        handle_protocol_message, main_event_receive_error_action, recheck_session, set_no_auth_websocket_identity,
+        set_websocket_auth, to_protocol_message, websocket_can_receive_runtime_events, Fingerprint,
         MainEventReceiveErrorAction, RecordingProgressThrottle, RECORDING_PROGRESS_MIN_GAP,
     };
-    use crate::{api::model::EventMessage, auth::TokenVerifier};
+    use crate::api::model::EventMessage;
     use axum::extract::ws::Message;
     use shared::model::{
         AuthAuditEvent, AuthAuditOutcome, Claims, ConfigReloadFailure, DiskAlert, DiskAlertLevel,
@@ -1135,7 +1177,7 @@ mod tests {
         let mut mem = ProtocolHandlerMemory::default();
 
         set_no_auth_websocket_identity(&mut mem, Some(TOKEN_NO_AUTH.to_string()));
-        let claims = websocket_claims(&mem).expect("claims");
+        let claims = mem.claims.as_deref().expect("claims");
 
         assert_eq!(mem.subject_id.as_deref(), Some("builtin:admin"));
         assert_eq!(mem.role, UserRole::Admin);
@@ -1165,7 +1207,7 @@ mod tests {
         let mut mem = ProtocolHandlerMemory::default();
         let claims = recording_claims(Some(UserId::from("web:alice")), CURRENT_PERMISSION_SCHEMA_VERSION - 1);
 
-        assert!(!set_websocket_auth(&mut mem, "token".to_string(), &claims));
+        assert!(!set_websocket_auth(&mut mem, "token".to_string(), claims));
         assert!(mem.token.is_none());
         assert!(mem.subject_id.is_none());
     }
@@ -1175,7 +1217,7 @@ mod tests {
         let mut mem = ProtocolHandlerMemory::default();
         let claims = recording_claims(None, CURRENT_PERMISSION_SCHEMA_VERSION);
 
-        assert!(!set_websocket_auth(&mut mem, "token".to_string(), &claims));
+        assert!(!set_websocket_auth(&mut mem, "token".to_string(), claims));
         assert!(mem.token.is_none());
         assert!(mem.subject_id.is_none());
     }
@@ -1186,14 +1228,16 @@ mod tests {
         let subject_id = UserId::from("web:alice");
         let claims = recording_claims(Some(subject_id.clone()), CURRENT_PERMISSION_SCHEMA_VERSION);
 
-        assert!(set_websocket_auth(&mut mem, "token".to_string(), &claims));
-        let Some(snapshot_claims) = websocket_claims(&mem) else {
+        let expected_permissions = claims.permissions;
+        let expected_roles = claims.roles;
+        assert!(set_websocket_auth(&mut mem, "token".to_string(), claims));
+        let Some(snapshot_claims) = mem.claims.as_deref() else {
             unreachable!("authenticated websocket must expose recording claims");
         };
 
         assert_eq!(snapshot_claims.subject_id, Some(subject_id));
-        assert_eq!(snapshot_claims.permissions, claims.permissions);
-        assert_eq!(snapshot_claims.roles, claims.roles);
+        assert_eq!(snapshot_claims.permissions, expected_permissions);
+        assert_eq!(snapshot_claims.roles, expected_roles);
         assert_eq!(snapshot_claims.permission_schema_version, CURRENT_PERMISSION_SCHEMA_VERSION);
     }
 
@@ -1241,7 +1285,6 @@ mod tests {
         };
         let state = Arc::new(crate::api::model::create_test_app_state(config));
         let web_auth = state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
-        let verifier = TokenVerifier::from_config(&web_auth);
 
         let make_api_proxy = |level: shared::model::PlayerRecordingLevel| {
             let api_proxy_dto = shared::model::ApiProxyConfigDto {
@@ -1280,7 +1323,6 @@ mod tests {
             &mut mem_alice,
             &state,
             true,
-            Some(&verifier),
             &fp,
         )
         .await;
@@ -1294,7 +1336,6 @@ mod tests {
             &mut mem_alice,
             &state,
             true,
-            Some(&verifier),
             &fp,
         )
         .await;
@@ -1316,7 +1357,6 @@ mod tests {
             &mut mem_api,
             &state,
             true,
-            Some(&verifier),
             &fp,
         )
         .await;
@@ -1334,7 +1374,6 @@ mod tests {
             &mut mem_api,
             &state,
             true,
-            Some(&verifier),
             &fp,
         )
         .await;
@@ -1360,7 +1399,6 @@ mod tests {
             &mut mem_admin,
             &state,
             true,
-            Some(&verifier),
             &fp,
         )
         .await;
@@ -1371,7 +1409,6 @@ mod tests {
             &mut mem_admin,
             &state,
             true,
-            Some(&verifier),
             &fp,
         )
         .await;
@@ -1413,7 +1450,6 @@ mod tests {
         };
         let state = Arc::new(crate::api::model::create_test_app_state(config));
         let web_auth = state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
-        let verifier = TokenVerifier::from_config(&web_auth);
 
         let api_proxy_dto = shared::model::ApiProxyConfigDto {
             user: vec![shared::model::TargetUserDto {
@@ -1453,7 +1489,6 @@ mod tests {
             &mut mem,
             &state,
             true,
-            Some(&verifier),
             &denied_fp,
         )
         .await;
@@ -1465,7 +1500,6 @@ mod tests {
             &mut mem,
             &state,
             true,
-            Some(&verifier),
             &denied_fp,
         )
         .await;
@@ -1484,7 +1518,6 @@ mod tests {
             &mut mem,
             &state,
             true,
-            Some(&verifier),
             &allowed_fp,
         )
         .await;
@@ -1763,5 +1796,199 @@ mod tests {
             expires_at: None,
             message: "m".to_string(),
         })
+    }
+
+    fn websocket_live_state(
+        viewer_permissions: shared::model::PermissionSet,
+    ) -> (Arc<crate::api::model::AppState>, crate::model::WebAuthConfig) {
+        let web_ui_dto = shared::model::WebUiConfigDto {
+            auth: Some(shared::model::WebAuthConfigDto {
+                enabled: true,
+                issuer: "test".to_string(),
+                secret: "0123456789abcdef0123456789abcdef".to_string(),
+                ..Default::default()
+            }),
+            user_ui_enabled: true,
+            ..Default::default()
+        };
+        let mut web_ui = crate::model::WebUiConfig::from(&web_ui_dto);
+        if let Some(auth) = web_ui.auth.as_mut() {
+            auth.t_users = Some(vec![
+                crate::model::WebUiUser {
+                    username: "alice".to_string(),
+                    password_hash: "alice-secret".to_string(),
+                    groups: vec!["viewer".to_string()],
+                },
+                crate::model::WebUiUser {
+                    username: "bob".to_string(),
+                    password_hash: "bob-secret".to_string(),
+                    groups: vec!["viewer".to_string()],
+                },
+            ]);
+            auth.t_groups =
+                Some(vec![crate::model::RbacGroup { name: "viewer".to_string(), permissions: viewer_permissions }]);
+        }
+        let config = crate::model::Config { web_ui: Some(web_ui), ..Default::default() };
+        let state = crate::api::model::create_test_app_state(config);
+        let web_auth = state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        (state, web_auth)
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_refuses_revoked_old_password_and_deleted_user() -> Result<(), Box<dyn std::error::Error>> {
+        let (state, web_auth) = websocket_live_state(Permission::SystemRead.into());
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:12345".parse()?);
+        let alice_pwd = crate::model::WebAuthConfig::pwd_version_from_hash("alice-secret");
+
+        let deleted = crate::auth::create_jwt_web_user(&web_auth, "mallory", PERM_ALL, 9, UserId::web("mallory"))?;
+        let old_password =
+            crate::auth::create_jwt_web_user(&web_auth, "alice", PERM_ALL, alice_pwd + 1, UserId::web("alice"))?;
+        let revoked = crate::auth::create_jwt_web_user(&web_auth, "alice", PERM_ALL, alice_pwd, UserId::web("alice"))?;
+        state.auth.token_revocations.revoke_subject(&UserId::web("alice"), i64::MAX).await?;
+
+        for token in [deleted, old_password, revoked] {
+            let mut mem = ProtocolHandlerMemory::default();
+            let res = handle_protocol_message(
+                Message::Binary(ProtocolMessage::Auth(token).to_bytes()?),
+                &mut mem,
+                &state,
+                true,
+                &fp,
+            )
+            .await;
+            assert!(matches!(res, Some(ProtocolMessage::Unauthorized)), "got: {res:?}");
+            assert!(mem.token.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_replaces_token_rights_with_live_rights() -> Result<(), Box<dyn std::error::Error>> {
+        let (state, web_auth) = websocket_live_state(Permission::ConfigRead.into());
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:12345".parse()?);
+        let alice_pwd = crate::model::WebAuthConfig::pwd_version_from_hash("alice-secret");
+        let token = crate::auth::create_jwt_web_user(&web_auth, "alice", PERM_ALL, alice_pwd, UserId::web("alice"))?;
+
+        let mut mem = ProtocolHandlerMemory::default();
+        let res = handle_protocol_message(
+            Message::Binary(ProtocolMessage::Auth(token.clone()).to_bytes()?),
+            &mut mem,
+            &state,
+            true,
+            &fp,
+        )
+        .await;
+        assert!(matches!(res, Some(ProtocolMessage::Authorized)), "got: {res:?}");
+        assert_eq!(mem.permissions, Permission::ConfigRead.into());
+
+        let claims = mem.claims.as_deref().expect("stored claims");
+        assert_eq!(claims.pwd_version, alice_pwd);
+        assert_eq!(claims.subject_id, Some(UserId::web("alice")));
+        assert!(claims.iat > 0, "iat must come from the token, got: {}", claims.iat);
+        assert_eq!(claims.opened_by, None);
+
+        let mut status_mem = ProtocolHandlerMemory::default();
+        let res = handle_protocol_message(
+            Message::Binary(ProtocolMessage::StatusRequest(token).to_bytes()?),
+            &mut status_mem,
+            &state,
+            true,
+            &fp,
+        )
+        .await;
+        assert!(matches!(res, Some(ProtocolMessage::Unauthorized)), "got: {res:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_running_session_uses_live_rights_before_an_action() -> Result<(), Box<dyn std::error::Error>> {
+        let (state, web_auth) = websocket_live_state(Permission::SystemRead | Permission::ConfigRead);
+        let fp = Fingerprint::new("fp".into(), "127.0.0.1".into(), "127.0.0.1:12345".parse()?);
+        let alice_pwd = crate::model::WebAuthConfig::pwd_version_from_hash("alice-secret");
+        let token = crate::auth::create_jwt_web_user(&web_auth, "alice", PERM_ALL, alice_pwd, UserId::web("alice"))?;
+
+        let mut mem = ProtocolHandlerMemory::default();
+        let res = handle_protocol_message(
+            Message::Binary(ProtocolMessage::Auth(token).to_bytes()?),
+            &mut mem,
+            &state,
+            true,
+            &fp,
+        )
+        .await;
+        assert!(matches!(res, Some(ProtocolMessage::Authorized)), "got: {res:?}");
+        assert_eq!(mem.permissions, Permission::SystemRead | Permission::ConfigRead);
+
+        let mut stored = (*state.app_config.config.load_full()).clone();
+        if let Some(auth) = stored.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+            auth.t_groups = Some(vec![crate::model::RbacGroup {
+                name: "viewer".to_string(),
+                permissions: Permission::ConfigRead.into(),
+            }]);
+        }
+        state.app_config.config.store(Arc::new(stored));
+
+        // The per-message recheck of the incoming handler runs before the action, not inside it.
+        assert!(recheck_session(&state, &mut mem).await);
+        assert_eq!(mem.permissions, Permission::ConfigRead.into());
+
+        let res = handle_protocol_message(
+            Message::Binary(ProtocolMessage::StreamMeterSubscribe.to_bytes()?),
+            &mut mem,
+            &state,
+            true,
+            &fp,
+        )
+        .await;
+        assert!(res.is_none());
+        assert!(!mem.stream_meter_subscribed);
+        assert_eq!(mem.permissions, Permission::ConfigRead.into());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ws_running_socket_closes_after_revocation() -> Result<(), Box<dyn std::error::Error>> {
+        use futures::{SinkExt as _, StreamExt as _};
+        use std::net::SocketAddr;
+        use tokio_tungstenite::{connect_async, tungstenite::Message as TungMessage};
+
+        let (state, web_auth) = websocket_live_state(Permission::ConfigRead.into());
+        let alice_pwd = crate::model::WebAuthConfig::pwd_version_from_hash("alice-secret");
+        let token = crate::auth::create_jwt_web_user(&web_auth, "alice", PERM_ALL, alice_pwd, UserId::web("alice"))?;
+
+        let router = super::ws_api_register(true, "").with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr: SocketAddr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+
+        let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await?;
+        socket.send(TungMessage::Binary(bytes::Bytes::from_static(&[PROTOCOL_VERSION]))).await?;
+        let echo = socket.next().await.expect("version echo").expect("version echo frame");
+        assert!(matches!(echo, TungMessage::Binary(_)), "got: {echo:?}");
+
+        socket.send(TungMessage::Binary(ProtocolMessage::Auth(token).to_bytes()?)).await?;
+        let auth_frame = socket.next().await.expect("auth response").expect("auth frame");
+        let TungMessage::Binary(bytes) = auth_frame else {
+            panic!("expected binary auth response, got: {auth_frame:?}");
+        };
+        assert!(matches!(ProtocolMessage::from_bytes(bytes), Ok(ProtocolMessage::Authorized)), "expected Authorized");
+
+        state.auth.token_revocations.revoke_subject(&UserId::web("alice"), i64::MAX).await?;
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), socket.next())
+            .await
+            .expect("socket must close after the revocation")
+            .expect("close frame result")
+            .expect("close frame");
+        match frame {
+            TungMessage::Close(Some(close)) => assert_eq!(u16::from(close.code), 1008),
+            other => panic!("expected policy close, got: {other:?}"),
+        }
+
+        handle.abort();
+        Ok(())
     }
 }

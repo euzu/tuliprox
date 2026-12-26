@@ -16,7 +16,7 @@ use axum::{
 };
 use shared::model::{
     Claims, EventKind, EventKindMask, EventMessage, PlayerClientMessage, PlayerEvent, PlayerRecordingLevel,
-    RecordingVisibility, UserId,
+    RecordingVisibility, UserId, WsCloseCode,
 };
 use std::{
     collections::HashMap,
@@ -35,7 +35,6 @@ const MAX_SOCKETS_PER_USER: usize = 4;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-const POLICY_VIOLATION_CODE: u16 = 1008;
 
 /// RAII guard that tracks an open event stream socket for a specific user.
 #[derive(Debug)]
@@ -123,7 +122,7 @@ async fn handle_socket(
         tokio::select! {
             () = &mut auth_timeout => {
                 let _ = socket.send(Message::Close(Some(CloseFrame {
-                    code: POLICY_VIOLATION_CODE,
+                    code: WsCloseCode::Policy.code(),
                     reason: "Auth timeout".into(),
                 }))).await;
                 return;
@@ -131,14 +130,14 @@ async fn handle_socket(
             msg = socket.recv() => {
                 let Some(Ok(Message::Text(text))) = msg else {
                     let _ = socket.send(Message::Close(Some(CloseFrame {
-                        code: POLICY_VIOLATION_CODE,
+                        code: WsCloseCode::Policy.code(),
                         reason: "Expected text frame".into(),
                     }))).await;
                     return;
                 };
                 let Ok(PlayerClientMessage::Auth { token }) = serde_json::from_str::<PlayerClientMessage>(&text) else {
                     let _ = socket.send(Message::Close(Some(CloseFrame {
-                        code: POLICY_VIOLATION_CODE,
+                        code: WsCloseCode::Policy.code(),
                         reason: "Invalid auth message".into(),
                     }))).await;
                     return;
@@ -323,7 +322,8 @@ fn live_user_close_reason(app_state: &AppState, live_user: Option<&ProxyUserCred
 }
 
 async fn close_socket(socket: &mut WebSocket, reason: &'static str) {
-    let _ = socket.send(Message::Close(Some(CloseFrame { code: POLICY_VIOLATION_CODE, reason: reason.into() }))).await;
+    let _ =
+        socket.send(Message::Close(Some(CloseFrame { code: WsCloseCode::Policy.code(), reason: reason.into() }))).await;
 }
 
 async fn send_ws_message(socket: &mut WebSocket, msg: Message) -> bool {
@@ -1116,7 +1116,7 @@ mod tests {
         match closed {
             None | Some(Ok(TungsteniteMessage::Close(None))) => {}
             Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), POLICY_VIOLATION_CODE);
+                assert_eq!(u16::from(frame.code), WsCloseCode::Policy.code());
             }
             other => panic!("expected close frame or EOF, got {other:?}"),
         }
@@ -1183,7 +1183,7 @@ mod tests {
             .unwrap()
             .unwrap();
         if let TungsteniteMessage::Close(Some(close)) = frame {
-            assert_eq!(u16::from(close.code), POLICY_VIOLATION_CODE);
+            assert_eq!(u16::from(close.code), WsCloseCode::Policy.code());
             assert_eq!(close.reason, "Auth timeout");
         } else {
             panic!("expected close frame with policy violation code");
@@ -1604,7 +1604,7 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_millis(500), socket.next()).await.unwrap();
         match closed {
             Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), POLICY_VIOLATION_CODE);
+                assert_eq!(u16::from(frame.code), WsCloseCode::Policy.code());
                 assert_eq!(frame.reason.as_str(), "Player API disabled");
             }
             other => panic!("expected close frame with 'Player API disabled', got {other:?}"),
@@ -1630,7 +1630,10 @@ mod tests {
 
         match tokio::time::timeout(Duration::from_millis(500), socket.next()).await.unwrap() {
             Some(Ok(TungsteniteMessage::Close(Some(frame)))) => {
-                assert_eq!((u16::from(frame.code), frame.reason.as_str()), (POLICY_VIOLATION_CODE, "Unauthorized"));
+                assert_eq!(
+                    (u16::from(frame.code), frame.reason.as_str()),
+                    (WsCloseCode::Policy.code(), "Unauthorized")
+                );
             }
             other => panic!("expected a close frame, got {other:?}"),
         }
