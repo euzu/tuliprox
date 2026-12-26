@@ -232,7 +232,7 @@ async fn revoke_user_tokens(
 
     let revocations = &app_state.auth.token_revocations;
     let revoked = if is_admin {
-        revocations.revoke_administrator_now(subjects).await
+        revocations.revoke_administrator_now(&subjects).await
     } else {
         revocations.revoke_subjects_now(&subjects).await
     };
