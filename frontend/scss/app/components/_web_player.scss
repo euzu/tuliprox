@@ -172,6 +172,26 @@
   max-width: 100%;
 }
 
+// Buttons over the picture show only their icon; the name stays for screen readers and as tooltip.
+@mixin web-player-icon-buttons {
+  .tp__text-button {
+    flex: 0 0 auto;
+    min-width: 0;
+    padding: var(--padding-small);
+    border-color: transparent;
+    background-color: transparent;
+
+    > span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+  }
+}
+
 .tp__web-player-stage {
   display: flex;
   flex-flow: column nowrap;
@@ -220,12 +240,59 @@
     }
   }
 
-  // In full screen the bar over the picture hides with the mouse pointer.
-  &--bar-hidden {
+  // The bar over the picture hides with the mouse pointer.
+  &--bar-hidden &__screen {
     cursor: none;
 
     video {
       cursor: none;
+    }
+  }
+
+  // The bar of a channel, one line over the lower edge of the picture.
+  &__live-bar {
+    @include web-player-icon-buttons;
+
+    position: absolute;
+    inset-inline: 0;
+    bottom: 0;
+    z-index: 4;
+    display: flex;
+    flex-flow: row nowrap;
+    align-items: center;
+    gap: var(--gap-small);
+    padding: var(--padding-small) var(--padding-default);
+    background: linear-gradient(to top, color-mix(in srgb, var(--background-color) 75%, transparent), transparent);
+    color: var(--text-color);
+    transition: opacity 0.2s ease;
+  }
+
+  &--bar-hidden &__live-bar {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  &__live-title {
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    font-size: var(--font-size-sm);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__loudness {
+    flex: 0 1 6rem;
+    min-width: 3rem;
+    margin-inline-end: var(--gap-default);
+
+    .tp__range-slider {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .tp__range-slider__value {
+      display: none;
     }
   }
 
@@ -268,18 +335,6 @@
     white-space: nowrap;
   }
 
-  &__guide-button {
-    position: absolute;
-    top: var(--padding-small);
-    inset-inline-end: var(--padding-small);
-    z-index: 4;
-    border-radius: var(--border-radius);
-    background-color: color-mix(in srgb, var(--background-color) 80%, transparent);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    transition: opacity 0.2s ease;
-  }
-
   // The guide of the channel, over most of the picture. In a small picture the whole panel scrolls.
   &__guide-panel {
     position: absolute;
@@ -311,6 +366,11 @@
       margin: 0;
       color: var(--modest-text-color);
     }
+  }
+
+  // The bar of the channel stays free, its button closes the panel.
+  &--live &__guide-panel {
+    bottom: 3.5rem;
   }
 
   &__guide-now {
@@ -407,6 +467,8 @@
     }
 
     .tp__web-player-stage__bar {
+      @include web-player-icon-buttons;
+
       position: absolute;
       inset-inline: var(--padding-small);
       bottom: calc(var(--app-header-height) + var(--gap-default));
@@ -414,21 +476,14 @@
       display: flex;
       flex-flow: column nowrap;
       gap: var(--gap-small);
-      padding: var(--padding-small);
+      padding: var(--padding-micro) var(--padding-small);
       border-radius: var(--border-radius);
-      background-color: var(--background-color);
+      background-color: color-mix(in srgb, var(--background-color) 60%, transparent);
       color: var(--text-color);
       transition: opacity 0.2s ease;
     }
 
     &.tp__web-player-stage--bar-hidden .tp__web-player-stage__bar {
-      opacity: 0;
-      visibility: hidden;
-      pointer-events: none;
-    }
-
-    // The guide button of the picture shows and hides with the bar.
-    &.tp__web-player-stage--bar-hidden .tp__web-player-stage__guide-button {
       opacity: 0;
       visibility: hidden;
       pointer-events: none;
@@ -606,8 +661,28 @@
       align-self: stretch;
     }
 
+    // All buttons fit beside each other on a narrow phone; the title stands below the picture.
+    &__live-bar {
+      gap: 0;
+      padding-inline: var(--padding-micro);
+
+      .tp__text-button {
+        flex: 1 1 0;
+        min-height: size.$web-player-touch-height;
+        padding-inline: 0;
+      }
+    }
+
+    &__live-title {
+      display: none;
+    }
+
     &__guide-panel {
       inset: var(--padding-small);
+    }
+
+    &--live &__guide-panel {
+      bottom: 3.5rem;
     }
 
     &__osd {
@@ -632,6 +707,7 @@
 }
 
 @media (hover: none) and (pointer: coarse) {
+  .tp__web-player-stage__loudness,
   .tp__web-player-stage__shortcuts {
     display: none;
   }
@@ -656,7 +732,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .tp__web-player-stage__bar,
-  .tp__web-player-stage__guide-button {
+  .tp__web-player-stage__live-bar {
     transition: none;
   }
 
