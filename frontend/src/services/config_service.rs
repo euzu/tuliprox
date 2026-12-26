@@ -1,6 +1,6 @@
 use crate::{
     error::Error,
-    model::WebConfig,
+    model::{EventMessage, WebConfig},
     services::{
         get_base_href, request_get, request_get_meta, request_post, request_post_meta, request_put_meta, AuthService,
         Encoding, EventService,
@@ -333,7 +333,10 @@ impl ConfigService {
         let result = request_put_meta::<PlansConfigDto, ()>(&self.plans_config_path, dto, None, None, None, &[]).await;
         self.event_service.set_config_change_message_blocked(false);
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.event_service.broadcast(EventMessage::PlansChanged);
+                Ok(())
+            }
             Err(err) => {
                 error!("{err}");
                 Err(err)

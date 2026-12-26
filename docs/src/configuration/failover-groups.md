@@ -102,6 +102,23 @@ When a client starts a group, Tuliprox ranks the members and opens the best one 
 HLS entries use the same start selection with manifest probing (see [HLS behavior](#hls-behavior)); with the shared
 HLS cache enabled, all viewers of a live group channel share one origin session.
 
+### Web player: codecs remembered from earlier starts
+
+The web player of the Web UI can only play what the browser decodes, and a member with a picture codec the browser
+has not (for example HEVC) can fail there although the server expected it to play. Two memories keep the next start
+from trying such a member again:
+
+- The server remembers the codecs it saw while cutting a live transport stream into HLS for the web player, per
+  channel of its input, for seven days. When a group start is planned, the newer of the probed codecs and the
+  remembered ones decides whether a member fits the browser. The sound of a transport stream is judged while the
+  stream runs and converted when needed, so a remembered sound alone never excludes a member. A member asked for
+  by its own id and a channel without a group ignore the memory and are always tried.
+- The browser remembers a member it could not decode although it played, for seven days in its own storage, and
+  sends it as `avoid_sources` with the next start. A member that plays for five seconds leaves the list again.
+
+If no member is left only because of these two memories and the start names no `failed_sources`, the server plans
+again without them, as a first start would. The ranking above and the failover while watching do not change.
+
 ### Catch-up and timeshift
 
 A group channel advertises an archive when at least one member has one (`tv_archive`, M3U `catchup` attributes);

@@ -31,16 +31,10 @@
   }
 
   &__credential-gen {
-    display: flex;
-    flex-flow: column;
-    flex: 1 1 22rem;
+    // Three fields with their labels stand side by side.
+    flex: 1 1 40rem;
     min-width: min(20rem, 100%);
-    max-width: min(36rem, 100%);
-    gap: var(--gap-default);
-    padding: var(--padding-default);
-    background-color: var(--sub-card-background-color);
-    border: 1px solid var(--card-border-color);
-    border-radius: var(--border-radius);
+    max-width: min(48rem, 100%);
     box-sizing: border-box;
 
     &__header {
@@ -75,10 +69,11 @@
       display: flex;
       flex-flow: column;
       gap: var(--gap-small);
-      padding: var(--padding-small) var(--padding-default);
-      background-color: var(--card-background-color);
-      border: 1px solid var(--card-border-color);
-      border-radius: var(--border-radius-small);
+
+      + .tp__api-config-view__credential-gen__segment {
+        padding-top: var(--padding-default);
+        border-top: 1px solid var(--card-border-color);
+      }
 
       &-header {
         display: flex;
@@ -96,8 +91,8 @@
 
       &-fields {
         display: grid;
-        grid-template-columns: minmax(4.5rem, 5.5rem) 1fr 1fr;
-        gap: var(--gap-small);
+        grid-template-columns: minmax(6rem, 7rem) 1fr 1fr;
+        gap: var(--gap-default);
         align-items: start;
 
         .tp__form-field {

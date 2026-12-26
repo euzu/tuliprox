@@ -137,6 +137,24 @@ impl PlayerEnv {
         (dto, json)
     }
 
+    async fn started_with_avoid_sources(
+        &self,
+        virtual_id: u32,
+        replaces: Option<&str>,
+        avoid_sources: &[u32],
+    ) -> WebPlayerSessionDto {
+        let body = serde_json::json!({
+            "virtual_id": virtual_id,
+            "client": serde_json::from_str::<serde_json::Value>(CLIENT).expect("client"),
+            "replaces": replaces,
+            "avoid_sources": avoid_sources,
+        })
+        .to_string();
+        let response = self.send("POST", "/api/v1/me/player/sessions", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&GroupPlaybackEnv::response_text(response).await).expect("session")
+    }
+
     async fn stop(&self, session: &WebPlayerSessionDto) -> StatusCode {
         self.send("DELETE", &format!("/api/v1/me/player/sessions/{}", session.session_id), String::new()).await.status()
     }
@@ -829,4 +847,76 @@ async fn an_administrator_plays_a_target_with_an_hls_cache() {
     let master = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
     let playlist = cached_media_playlist(&player, &first_segment_url(&master)).await;
     assert_eq!(player.env.get(&first_segment_url(&playlist)).await.status(), StatusCode::OK, "{playlist}");
+}
+
+#[tokio::test]
+async fn stored_codecs_skip_a_group_member_but_not_one_picked_by_hand() {
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"]).hls();
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+    let now = u64::try_from(chrono::Utc::now().timestamp()).expect("timestamp");
+    tuliprox_repository::store_stream_codecs(
+        &player.env.app_state.app_config,
+        "solis",
+        "1",
+        vec!["hevc".to_string()],
+        vec!["aac".to_string()],
+        now,
+    )
+    .await;
+
+    let group = player.started(player.env.group_vid, None).await;
+    assert_eq!(group.source, Some(xandar_vid), "the stored hevc member is skipped");
+    assert!(group.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", group.url);
+
+    let picked = player.started(solis_vid, Some(&group.session_id)).await;
+    assert_eq!(picked.source, Some(solis_vid), "a member picked by hand is always tried");
+    assert!(picked.url.ends_with(&format!("/{solis_vid}.m3u8")), "url={}", picked.url);
+}
+
+#[tokio::test]
+async fn avoid_sources_skip_a_group_member_without_counting_as_failed() {
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"]).hls();
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let solis_vid = player.env.member_vid("solis");
+    let xandar_vid = player.env.member_vid("xandar");
+
+    let avoided = player.started_with_avoid_sources(player.env.group_vid, None, &[solis_vid]).await;
+    assert_eq!(avoided.source, Some(xandar_vid));
+
+    // With every member avoided a new start still plans again without them, like a first start.
+    let replanned = player
+        .started_with_avoid_sources(player.env.group_vid, Some(&avoided.session_id), &[solis_vid, xandar_vid])
+        .await;
+    assert_eq!(replanned.source, Some(player.env.group_vid));
+    assert!(replanned.url.ends_with(&format!("/{}.m3u8", player.env.group_vid)), "url={}", replanned.url);
+}
+
+#[tokio::test]
+async fn the_codecs_of_a_cut_stream_are_remembered_for_the_next_start() {
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"])
+        .share_ts()
+        .origin_mode("solis", FakeOriginMode::TsThenStall(clocked_ts(9)));
+    let player = PlayerEnv::new(env.build().await, 1, true);
+
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(player.env.group_vid), "the group plays as such");
+    let playlist = player.env.get(&session.url).await;
+    assert_eq!(playlist.status(), StatusCode::OK);
+
+    let app_config = Arc::clone(&player.env.app_state.app_config);
+    let mut remembered = None;
+    for _ in 0..100 {
+        let now = u64::try_from(chrono::Utc::now().timestamp()).expect("timestamp");
+        let found = tuliprox_repository::load_stream_codecs(&app_config, "solis", &["1".to_string()], now).await;
+        if let Some(entry) = found.get("1") {
+            remembered = Some((entry.video.clone(), entry.audio.clone()));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(remembered, Some((vec!["h264".to_string()], Vec::new())), "the cut stream told its codecs once");
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
 }

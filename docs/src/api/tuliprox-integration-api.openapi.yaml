@@ -5154,6 +5154,14 @@ components:
           description: Values of `source` from earlier answers that the browser could not play (at most 64 entries).
           items:
             type: integer
+        avoid_sources:
+          type: array
+          maxItems: 64
+          description: >-
+            Members this browser could not decode in an earlier session, although the server expected them to play
+            (at most 64 entries). Unlike `failed_sources`, this does not end the member search of the start.
+          items:
+            type: integer
 
     WebPlayerSessionDto:
       type: object

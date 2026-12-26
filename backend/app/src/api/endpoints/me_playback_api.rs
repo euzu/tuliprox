@@ -24,7 +24,7 @@ use crate::{
         },
     },
     auth::Fingerprint,
-    model::{ConfigTarget, ProxyUserCredentials, WebPlayerConfig},
+    model::{ConfigTarget, InputAliasMap, ProxyUserCredentials, WebPlayerConfig},
 };
 use axum::{
     body::Body,
@@ -46,13 +46,14 @@ use shared::{
     },
     utils::{concat_path_leading_slash, extract_extension_from_url},
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time::timeout};
 use tuliprox_core::utils::epg_parser::{format_archive_start, parse_timeshift, EpgTimeShift};
+use tuliprox_mpegts::codecs::TsCodecs;
 use tuliprox_repository::{
-    load_target_playlist_item,
+    load_stream_codecs, load_target_playlist_item, store_stream_codecs,
     target_stream_item::{classify_virtual_id, member_to_xtream_item, ResolvedStreamTarget},
-    FailoverGroupRecord,
+    FailoverGroupRecord, ObservedCodecs,
 };
 
 const PLAYER_STREAM_PATH: &str = "/api/v1/player/stream";
@@ -101,6 +102,8 @@ struct TitleFacts {
     container: Option<String>,
     video: Option<String>,
     audio: Option<String>,
+    /// When a probe of the live channel last succeeded, seconds since 1970. A failed one leaves the codecs as they were.
+    probed_ts: Option<i64>,
     duration_secs: Option<u32>,
 }
 
@@ -149,7 +152,22 @@ fn title_facts(app_state: &AppState, item: &PlaylistItem) -> TitleFacts {
         .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
         .or(from_url);
     let duration_secs = stored_duration(header.additional_properties.as_ref());
-    TitleFacts { is_live, has_hls, container, video, audio, duration_secs }
+    let probed_ts = match header.additional_properties.as_ref() {
+        Some(StreamProperties::Live(live)) => live.last_success_timestamp,
+        _ => None,
+    };
+    TitleFacts { is_live, has_hls, container, video, audio, probed_ts, duration_secs }
+}
+
+/// The facts of a group member with the stored codecs of the channel in place of the probed ones, when those were
+/// seen later than the probe (or there is no probe). A probe at the same second counts as the newer one.
+fn effective_facts(facts: &TitleFacts, stored: Option<&ObservedCodecs>) -> TitleFacts {
+    let Some(stored) = stored else { return facts.clone() };
+    let probed_newer = facts.probed_ts.and_then(|ts| u64::try_from(ts).ok()).is_some_and(|ts| ts >= stored.seen_at);
+    if probed_newer {
+        return facts.clone();
+    }
+    TitleFacts { video: stored.video.first().cloned(), audio: stored.audio.first().cloned(), ..facts.clone() }
 }
 
 fn supports(list: &[String], name: Option<&str>) -> bool {
@@ -292,6 +310,82 @@ fn archive_part(archive: &WebPlayerArchiveDto, now: i64, shift: &EpgTimeShift) -
     Some(PlayerArchive { path: path(shift)?, utc_path: path(&EpgTimeShift::None)? })
 }
 
+/// Whose codecs a cut live stream tells the store. The input name is the parent input, so an alias shares the
+/// entry of its input; the stream id is the provider id of the channel, empty means nothing is recorded.
+#[derive(Clone)]
+enum CodecRecording {
+    Key {
+        input: String,
+        stream_id: String,
+    },
+    /// The group plays as such and only names its member while the stream runs.
+    Group {
+        target_id: u16,
+        group: Arc<FailoverGroupRecord>,
+    },
+}
+
+fn aliases_of(app_state: &AppState) -> InputAliasMap {
+    InputAliasMap::from_inputs(&app_state.app_config.sources.load().inputs)
+}
+
+fn codec_input_name(aliases: &InputAliasMap, input_name: &str) -> String {
+    aliases.parent_of(input_name).map_or_else(|| input_name.to_string(), ToString::to_string)
+}
+
+fn usable_stream_id(stream_id: &str) -> Option<String> {
+    let stream_id = stream_id.trim();
+    (!stream_id.is_empty()).then(|| stream_id.to_string())
+}
+
+fn stream_codec_key(aliases: &InputAliasMap, input_name: &str, stream_id: &str) -> Option<(String, String)> {
+    usable_stream_id(stream_id).map(|stream_id| (codec_input_name(aliases, input_name), stream_id))
+}
+
+fn codec_recording(aliases: &InputAliasMap, input_name: &str, stream_id: &str) -> Option<CodecRecording> {
+    stream_codec_key(aliases, input_name, stream_id).map(|(input, stream_id)| CodecRecording::Key { input, stream_id })
+}
+
+fn unix_now() -> u64 { u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0) }
+
+/// Tells the codecs seen in a cut stream to the store, detached, so recording never delays or fails playback.
+fn codec_observer(
+    app_state: Arc<AppState>,
+    recording: Option<CodecRecording>,
+) -> Option<Arc<dyn Fn(TsCodecs) + Send + Sync>> {
+    recording.map(|recording| {
+        let observer: Arc<dyn Fn(TsCodecs) + Send + Sync> = Arc::new(move |codecs| {
+            let app_state = Arc::clone(&app_state);
+            let recording = recording.clone();
+            tokio::spawn(async move { record_stream_codecs(&app_state, &recording, codecs).await });
+        });
+        observer
+    })
+}
+
+async fn record_stream_codecs(app_state: &AppState, recording: &CodecRecording, codecs: TsCodecs) {
+    let aliases = aliases_of(app_state);
+    let key = match recording {
+        CodecRecording::Key { input, stream_id } => Some((input.clone(), stream_id.clone())),
+        CodecRecording::Group { target_id, group } => {
+            running_group_member(app_state, *target_id, group.group_vid.get())
+                .await
+                .and_then(|member_vid| group.members.iter().find(|member| member.member_vid.get() == member_vid))
+                .and_then(|member| stream_codec_key(&aliases, &member.input_name, &member.input_stream_id))
+        }
+    };
+    let Some((input, stream_id)) = key else { return };
+    store_stream_codecs(
+        &app_state.app_config,
+        &input,
+        &stream_id,
+        codecs.video.iter().map(ToString::to_string).collect(),
+        codecs.audio.iter().map(ToString::to_string).collect(),
+        unix_now(),
+    )
+    .await;
+}
+
 /// How a title is going to be played.
 struct Planned {
     title: PlayerTitle,
@@ -305,6 +399,8 @@ struct Planned {
     source: Option<u32>,
     sources: Vec<UserFailoverMemberDto>,
     fixed_source: bool,
+    /// The live channel whose codecs the cutter of this title reports, when it is one.
+    record_codecs: Option<CodecRecording>,
 }
 
 /// HLS made on this server.
@@ -328,29 +424,101 @@ struct ChosenSource {
     way: Way,
 }
 
+/// Why a group plan found nothing playable, and whether the stored codecs or the avoided members alone left it so.
+struct GroupPlanError {
+    refusal: WebPlayerRefusalDto,
+    only_excluded: bool,
+}
+
+/// The stored codecs of the members of `group`, read once per input before the members are judged.
+async fn stored_codecs_of_group(
+    app_state: &AppState,
+    group: &FailoverGroupRecord,
+) -> HashMap<(String, String), ObservedCodecs> {
+    let aliases = aliases_of(app_state);
+    let mut keys_by_input: HashMap<String, Vec<String>> = HashMap::new();
+    for member in &group.members {
+        if let Some(stream_id) = usable_stream_id(&member.input_stream_id) {
+            keys_by_input.entry(codec_input_name(&aliases, &member.input_name)).or_default().push(stream_id);
+        }
+    }
+    let mut stored = HashMap::new();
+    for (input, keys) in &keys_by_input {
+        for (stream_id, entry) in load_stream_codecs(&app_state.app_config, input, keys, unix_now()).await {
+            stored.insert((input.clone(), stream_id), entry);
+        }
+    }
+    stored
+}
+
 /// The group plays as such while every member it may pick fits the browser, so it keeps its shared stream and its
-/// order by quality. Otherwise the first member the browser can play is asked for by its own id.
+/// order by quality. Otherwise the first member the browser can play is asked for by its own id. A member counts
+/// only when the codecs that count for it (the newer of probe and stored ones) fit, and avoided members are skipped.
 async fn plan_group_live(
     app_state: &AppState,
     target_id: u16,
     group: &FailoverGroupRecord,
     client: &WebPlayerClientDto,
     failed_sources: &[u32],
+    avoid_sources: &[u32],
 ) -> Result<ChosenSource, WebPlayerRefusalDto> {
+    let stored = stored_codecs_of_group(app_state, group).await;
+    match plan_group_members(app_state, target_id, group, client, failed_sources, avoid_sources, &stored).await {
+        Ok(chosen) => Ok(chosen),
+        Err(err) if err.only_excluded && failed_sources.is_empty() => {
+            // Nothing plays only because of what was remembered: plan again without it, as a first start.
+            plan_group_members(app_state, target_id, group, client, failed_sources, &[], &HashMap::new())
+                .await
+                .map_err(|err| err.refusal)
+        }
+        Err(err) => Err(err.refusal),
+    }
+}
+
+async fn plan_group_members(
+    app_state: &AppState,
+    target_id: u16,
+    group: &FailoverGroupRecord,
+    client: &WebPlayerClientDto,
+    failed_sources: &[u32],
+    avoid_sources: &[u32],
+    stored: &HashMap<(String, String), ObservedCodecs>,
+) -> Result<ChosenSource, GroupPlanError> {
+    let aliases = (!stored.is_empty()).then(|| aliases_of(app_state));
     let mut first_refusal = None;
+    let mut only_excluded = false;
     let mut playable = Vec::with_capacity(group.members.len());
     for (index, member) in group.members.iter().enumerate() {
         let member_vid = member.member_vid.get();
         if failed_sources.contains(&member_vid) {
             continue;
         }
+        if avoid_sources.contains(&member_vid) {
+            only_excluded = true;
+            continue;
+        }
         let item = PlaylistItem::from(&member_to_xtream_item(group, index));
         let facts = title_facts(app_state, &item);
-        match decide(&facts, client) {
+        let stored_entry = aliases.as_ref().and_then(|aliases| {
+            stream_codec_key(aliases, &member.input_name, &member.input_stream_id).and_then(|key| stored.get(&key))
+        });
+        let effective = effective_facts(&facts, stored_entry);
+        match decide(&effective, client) {
             Ok(way) => {
-                playable.push(ChosenSource { played_vid: member_vid, member_vid: Some(member_vid), item, facts, way });
+                playable.push(ChosenSource {
+                    played_vid: member_vid,
+                    member_vid: Some(member_vid),
+                    item,
+                    facts: effective,
+                    way,
+                });
             }
-            Err(refusal) => first_refusal = first_refusal.or(Some(refusal)),
+            Err(refusal) => {
+                first_refusal = first_refusal.or(Some(refusal));
+                if stored_entry.is_some() && decide(&facts, client).is_ok() {
+                    only_excluded = true;
+                }
+            }
         }
     }
     let group_vid = group.group_vid.get();
@@ -358,7 +526,10 @@ async fn plan_group_live(
     let running = if starts_new { running_group_member(app_state, target_id, group_vid).await } else { None };
     if playable.is_empty() {
         // Without a refusal every member has failed before, which a later try may change.
-        return Err(first_refusal.unwrap_or(WebPlayerRefusalDto::SourceFailed));
+        return Err(GroupPlanError {
+            refusal: first_refusal.unwrap_or(WebPlayerRefusalDto::SourceFailed),
+            only_excluded,
+        });
     }
     // The failover of the group may pick any member, also while one plays already.
     let as_group = starts_new
@@ -391,73 +562,49 @@ fn group_sources(
     .members
 }
 
-async fn plan_item(
-    app_state: &Arc<AppState>,
-    user: &ProxyUserCredentials,
-    target: &ConfigTarget,
-    virtual_id: u32,
-    archive: Option<&WebPlayerArchiveDto>,
-    client: &WebPlayerClientDto,
-    failed_sources: &[u32],
-) -> Result<Planned, WebPlayerRefusalDto> {
-    let VisibleTitle { item, name, resolved } =
-        resolve_visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
-    let archive = match archive {
-        Some(archive) => {
-            let has_archive = target.has_output(TargetType::Xtream)
-                && archive_info(item.header.additional_properties.as_ref(), &item.header.time_shift).0;
-            let shift = parse_timeshift(user.epg_timeshift.as_deref());
-            let part = archive_part(archive, chrono::Utc::now().timestamp(), &shift).filter(|_| has_archive);
-            Some(part.ok_or(WebPlayerRefusalDto::NotFound)?)
-        }
-        None => None,
-    };
-    let is_live_without_archive = item.header.item_type.is_live() && archive.is_none();
-    let (played_vid, source, sources, facts, way, item_type, fixed_source) = match (&resolved, is_live_without_archive)
-    {
-        (ResolvedStreamTarget::Member { group, index }, true)
-            if group.members.get(*index).is_some_and(|member| !failed_sources.contains(&member.member_vid.get())) =>
-        {
-            let facts = title_facts(app_state, &item);
-            let way = decide(&facts, client)?;
-            let sources = group_sources(app_state, user, target, group, Some(virtual_id), &name);
-            (virtual_id, Some(virtual_id), sources, facts, way, item.header.item_type, group.members.len() > 1)
-        }
-        (ResolvedStreamTarget::Group(group) | ResolvedStreamTarget::Member { group, .. }, true) => {
-            let chosen = plan_group_live(app_state, target.id, group, client, failed_sources).await?;
-            let sources = group_sources(app_state, user, target, group, chosen.member_vid, &name);
-            (
-                chosen.played_vid,
-                Some(chosen.played_vid),
-                sources,
-                chosen.facts,
-                chosen.way,
-                chosen.item.header.item_type,
-                chosen.played_vid != group.group_vid.get() && group.members.len() > 1,
-            )
-        }
-        _ => {
-            let facts = title_facts(app_state, &item);
-            let way = decide(&facts, client)?;
-            (virtual_id, None, Vec::new(), facts, way, item.header.item_type, false)
-        }
-    };
-    // The cutter needs a transport stream: an archive template that leads to a playlist
-    // can be refused here, before a running session is replaced.
-    if way == Way::Segments {
-        if let Some(player_archive) = &archive {
-            if resolved.group().is_none() {
-                let xtream_item = XtreamPlaylistItem::from(&item);
-                if app_state
-                    .app_config
-                    .get_input_by_name(&item.header.input_name)
-                    .is_some_and(|input| m3u_timeshift_resolves_to_hls(&input, &xtream_item, &player_archive.utc_path))
-                {
-                    return Err(WebPlayerRefusalDto::UnsupportedContainer);
-                }
-            }
-        }
+/// Whose codecs a group title reports: the member that plays, or the group that names it while the stream runs.
+fn group_recording(
+    aliases: &InputAliasMap,
+    target_id: u16,
+    group: &Arc<FailoverGroupRecord>,
+    played_vid: u32,
+) -> Option<CodecRecording> {
+    if played_vid == group.group_vid.get() {
+        return Some(CodecRecording::Group { target_id, group: Arc::clone(group) });
     }
+    group
+        .members
+        .iter()
+        .find(|member| member.member_vid.get() == played_vid)
+        .and_then(|member| codec_recording(aliases, &member.input_name, &member.input_stream_id))
+}
+
+/// Whether the archive of `item` leads to a playlist instead of a transport stream the cutter can cut.
+fn archive_resolves_to_playlist(app_state: &AppState, item: &PlaylistItem, archive: &PlayerArchive) -> bool {
+    let xtream_item = XtreamPlaylistItem::from(item);
+    app_state
+        .app_config
+        .get_input_by_name(&item.header.input_name)
+        .is_some_and(|input| m3u_timeshift_resolves_to_hls(&input, &xtream_item, &archive.utc_path))
+}
+
+/// The part of an archive to play, when the request names one and the target can serve it.
+fn planned_archive(
+    target: &ConfigTarget,
+    item: &PlaylistItem,
+    user: &ProxyUserCredentials,
+    archive: Option<&WebPlayerArchiveDto>,
+) -> Result<Option<PlayerArchive>, WebPlayerRefusalDto> {
+    let Some(archive) = archive else { return Ok(None) };
+    let has_archive = target.has_output(TargetType::Xtream)
+        && archive_info(item.header.additional_properties.as_ref(), &item.header.time_shift).0;
+    let shift = parse_timeshift(user.epg_timeshift.as_deref());
+    let part = archive_part(archive, chrono::Utc::now().timestamp(), &shift).filter(|_| has_archive);
+    part.ok_or(WebPlayerRefusalDto::NotFound).map(Some)
+}
+
+/// How `way` reaches the browser for `played_vid`: the mode, the extension of its file and the file to ask for first.
+fn mode_file_extension(way: Way, facts: &TitleFacts, played_vid: u32) -> (WebPlayerModeDto, String, String) {
     let (mode, extension) = match way {
         Way::Direct => (WebPlayerModeDto::Direct, facts.container.clone().unwrap_or_default()),
         Way::Repack => (WebPlayerModeDto::Hls, facts.container.clone().unwrap_or_default()),
@@ -468,6 +615,89 @@ async fn plan_item(
         WebPlayerModeDto::Hls => format!("{played_vid}{HLS_EXT}"),
         WebPlayerModeDto::Direct => format!("{played_vid}.{extension}"),
     };
+    (mode, extension, file)
+}
+
+/// The members a start leaves out: the ones that failed in this wish, and the ones avoided from earlier sessions.
+struct SkippedSources<'a> {
+    failed: &'a [u32],
+    avoid: &'a [u32],
+}
+
+async fn plan_item(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+    virtual_id: u32,
+    archive: Option<&WebPlayerArchiveDto>,
+    client: &WebPlayerClientDto,
+    skipped: &SkippedSources<'_>,
+) -> Result<Planned, WebPlayerRefusalDto> {
+    let (failed_sources, avoid_sources) = (skipped.failed, skipped.avoid);
+    let VisibleTitle { item, name, resolved } =
+        resolve_visible_title(app_state, user, target, virtual_id).await.ok_or(WebPlayerRefusalDto::NotFound)?;
+    let archive = planned_archive(target, &item, user, archive)?;
+    let is_live_without_archive = item.header.item_type.is_live() && archive.is_none();
+    let aliases = aliases_of(app_state);
+    let (played_vid, source, sources, facts, way, item_type, fixed_source, record_codecs) =
+        match (&resolved, is_live_without_archive) {
+            (ResolvedStreamTarget::Member { group, index }, true)
+                if group
+                    .members
+                    .get(*index)
+                    .is_some_and(|member| !failed_sources.contains(&member.member_vid.get())) =>
+            {
+                let facts = title_facts(app_state, &item);
+                let way = decide(&facts, client)?;
+                let sources = group_sources(app_state, user, target, group, Some(virtual_id), &name);
+                let recording = group_recording(&aliases, target.id, group, virtual_id);
+                (
+                    virtual_id,
+                    Some(virtual_id),
+                    sources,
+                    facts,
+                    way,
+                    item.header.item_type,
+                    group.members.len() > 1,
+                    recording,
+                )
+            }
+            (ResolvedStreamTarget::Group(group) | ResolvedStreamTarget::Member { group, .. }, true) => {
+                let chosen =
+                    plan_group_live(app_state, target.id, group, client, failed_sources, avoid_sources).await?;
+                let sources = group_sources(app_state, user, target, group, chosen.member_vid, &name);
+                let recording = group_recording(&aliases, target.id, group, chosen.played_vid);
+                (
+                    chosen.played_vid,
+                    Some(chosen.played_vid),
+                    sources,
+                    chosen.facts,
+                    chosen.way,
+                    chosen.item.header.item_type,
+                    chosen.played_vid != group.group_vid.get() && group.members.len() > 1,
+                    recording,
+                )
+            }
+            _ => {
+                let facts = title_facts(app_state, &item);
+                let way = decide(&facts, client)?;
+                let recording = is_live_without_archive
+                    .then(|| item.header.get_input_stream_id())
+                    .flatten()
+                    .and_then(|stream_id| codec_recording(&aliases, &item.header.input_name, &stream_id));
+                (virtual_id, None, Vec::new(), facts, way, item.header.item_type, false, recording)
+            }
+        };
+    // The cutter needs a transport stream: an archive template that leads to a playlist
+    // can be refused here, before a running session is replaced.
+    if way == Way::Segments
+        && archive
+            .as_ref()
+            .is_some_and(|part| resolved.group().is_none() && archive_resolves_to_playlist(app_state, &item, part))
+    {
+        return Err(WebPlayerRefusalDto::UnsupportedContainer);
+    }
+    let (mode, extension, file) = mode_file_extension(way, &facts, played_vid);
     let is_live = facts.is_live && archive.is_none();
     let player_item = PlayerItem { virtual_id: played_vid, item_type, extension, archive };
     Ok(Planned {
@@ -488,6 +718,7 @@ async fn plan_item(
         source,
         sources,
         fixed_source,
+        record_codecs,
     })
 }
 
@@ -518,6 +749,7 @@ async fn plan_recording(
         source: None,
         sources: Vec::new(),
         fixed_source: false,
+        record_codecs: None,
     })
 }
 
@@ -592,6 +824,7 @@ struct Viewer<'a> {
     admin: Option<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn start_for(
     app_state: &Arc<AppState>,
     viewer: Viewer<'_>,
@@ -602,10 +835,28 @@ async fn start_for(
     let Viewer { user, target, claims, admin } = viewer;
     let planned = match &request.title {
         WebPlayerTitleDto::VirtualId(virtual_id) => {
-            plan_item(app_state, user, target, *virtual_id, None, &request.client, &request.failed_sources).await
+            plan_item(
+                app_state,
+                user,
+                target,
+                *virtual_id,
+                None,
+                &request.client,
+                &SkippedSources { failed: &request.failed_sources, avoid: &request.avoid_sources },
+            )
+            .await
         }
         WebPlayerTitleDto::Archive(archive) => {
-            plan_item(app_state, user, target, archive.virtual_id, Some(archive), &request.client, &[]).await
+            plan_item(
+                app_state,
+                user,
+                target,
+                archive.virtual_id,
+                Some(archive),
+                &request.client,
+                &SkippedSources { failed: &[], avoid: &[] },
+            )
+            .await
         }
         // An administrator plays entries of the playlist only.
         WebPlayerTitleDto::RecordingId(id) => match &claims {
@@ -613,7 +864,8 @@ async fn start_for(
             _ => Err(WebPlayerRefusalDto::NotFound),
         },
     };
-    let Planned { title, mode, file, name, is_live, made, source, sources, fixed_source } = match planned {
+    let Planned { title, mode, file, name, is_live, made, source, sources, fixed_source, record_codecs } = match planned
+    {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
@@ -638,7 +890,8 @@ async fn start_for(
         Some(Made::Cut(item)) => {
             let pace = if is_live { Pace::Live } else { Pace::Viewer };
             let source = open_stream(Arc::clone(app_state), session_id.clone(), item, fingerprint, headers);
-            let segments = PlayerSegments::start(source, request.client, pace, FIRST_SEGMENT_PATIENCE);
+            let on_codecs = codec_observer(Arc::clone(app_state), record_codecs);
+            let segments = PlayerSegments::start(source, request.client, pace, FIRST_SEGMENT_PATIENCE, on_codecs);
             app_state.player_sessions.attach(&session_id, segments);
         }
         Some(Made::Repacked { item, audio, duration_secs }) => {
@@ -654,7 +907,7 @@ async fn start_for(
                 copies_sound: copies_sound(audio.as_deref(), &request.client),
                 length,
             });
-            let segments = PlayerSegments::start(source, request.client, Pace::Viewer, FIRST_SEGMENT_PATIENCE);
+            let segments = PlayerSegments::start(source, request.client, Pace::Viewer, FIRST_SEGMENT_PATIENCE, None);
             app_state.player_sessions.attach(&session_id, segments);
             let duration_secs = match duration_secs {
                 Some(known) => Some(known),
@@ -1202,5 +1455,176 @@ mod tests {
 
         let fallback = plan_recording(&state, claims, "film.mp4", &client()).await.expect("planned");
         assert_eq!(fallback.name, "film.mp4");
+    }
+
+    fn group_member(
+        vid: u32,
+        input: &str,
+        stream_id: &str,
+        video: Option<&str>,
+        probed_ts: Option<i64>,
+    ) -> tuliprox_repository::GroupMember {
+        use shared::model::{LiveStreamProperties, StreamProperties};
+        tuliprox_repository::GroupMember {
+            member_vid: VirtualId::new(vid),
+            input_name: Arc::from(input),
+            provider_id: vid,
+            input_stream_id: Arc::from(stream_id),
+            url: Arc::from(format!("http://{input}/live/{stream_id}.m3u8")),
+            item_type: PlaylistItemType::LiveHls,
+            cluster: XtreamCluster::Live,
+            title: Arc::from("ZDF HD"),
+            archive: None,
+            epg_channel_id: None,
+            additional_properties: video.map(|video| {
+                StreamProperties::Live(Box::new(LiveStreamProperties {
+                    video: Some(Arc::from(format!(r#"{{"codec_name":"{video}"}}"#))),
+                    audio: Some(Arc::from(r#"{"codec_name":"aac"}"#)),
+                    last_probed_timestamp: probed_ts.map(|ts| ts + 1_000_000),
+                    last_success_timestamp: probed_ts,
+                    ..LiveStreamProperties::default()
+                }))
+            }),
+            input_url: Arc::from(""),
+            upstream_user_agent: None,
+            group: None,
+        }
+    }
+
+    fn group_of(members: Vec<tuliprox_repository::GroupMember>) -> FailoverGroupRecord {
+        FailoverGroupRecord {
+            group_vid: VirtualId::new(100),
+            key: Arc::from("zdf hd"),
+            origin: shared::model::FailoverGroupOrigin::Auto,
+            policy: shared::model::FailoverGroupPolicy::Priority,
+            members,
+            orphaned: Vec::new(),
+        }
+    }
+
+    fn codec_state(dir: &std::path::Path) -> Arc<AppState> {
+        use crate::{api::model::create_test_app_state, model::Config};
+        create_test_app_state(Config { storage_dir: dir.to_string_lossy().into_owned(), ..Config::default() })
+    }
+
+    async fn remember(state: &AppState, input: &str, stream_id: &str, video: &str, audio: &str, seen_at: u64) {
+        tuliprox_repository::store_stream_codecs(
+            &state.app_config,
+            input,
+            stream_id,
+            vec![video.to_string()],
+            vec![audio.to_string()],
+            seen_at,
+        )
+        .await;
+    }
+
+    async fn planned_group(
+        state: &AppState,
+        group: &FailoverGroupRecord,
+        client: &WebPlayerClientDto,
+        failed: &[u32],
+        avoid: &[u32],
+    ) -> Result<(u32, Option<u32>), WebPlayerRefusalDto> {
+        plan_group_live(state, 1, group, client, failed, avoid)
+            .await
+            .map(|chosen| (chosen.played_vid, chosen.member_vid))
+    }
+
+    #[tokio::test]
+    async fn a_stored_hevc_member_is_skipped_for_a_client_without_hevc() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = codec_state(dir.path());
+        let group =
+            group_of(vec![group_member(101, "solis", "1", None, None), group_member(102, "xandar", "2", None, None)]);
+        remember(&state, "solis", "1", "hevc", "aac", unix_now()).await;
+
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[]).await, Ok((102, Some(102))));
+    }
+
+    #[tokio::test]
+    async fn a_stored_hevc_member_plays_as_today_for_a_client_with_hevc() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = codec_state(dir.path());
+        let group =
+            group_of(vec![group_member(101, "solis", "1", None, None), group_member(102, "xandar", "2", None, None)]);
+        remember(&state, "solis", "1", "hevc", "aac", unix_now()).await;
+        let hevc_client = WebPlayerClientDto { video: vec!["h264".to_string(), "hevc".to_string()], ..client() };
+
+        assert_eq!(planned_group(&state, &group, &hevc_client, &[], &[]).await, Ok((100, None)));
+    }
+
+    #[tokio::test]
+    async fn a_newer_probe_beats_stored_codecs_and_a_newer_stored_entry_beats_the_probe() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = codec_state(dir.path());
+        let now = unix_now();
+        let now_i64 = i64::try_from(now).expect("timestamp");
+        // Probe (h264, now) is newer than the stored entry (hevc, an hour ago): the group plays as such.
+        let group = group_of(vec![
+            group_member(101, "solis", "1", Some("h264"), Some(now_i64)),
+            group_member(102, "xandar", "2", None, None),
+        ]);
+        remember(&state, "solis", "1", "hevc", "aac", now - 3600).await;
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[]).await, Ok((100, None)));
+
+        // Stored entry (h264, now) is newer than the probe (hevc, an hour ago): the group plays as such too.
+        let group = group_of(vec![
+            group_member(101, "solis", "1", Some("hevc"), Some(now_i64 - 3600)),
+            group_member(102, "xandar", "2", None, None),
+        ]);
+        remember(&state, "solis", "1", "h264", "aac", now).await;
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[]).await, Ok((100, None)));
+    }
+
+    #[tokio::test]
+    async fn all_members_excluded_by_stored_codecs_replans_without_failed_sources_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = codec_state(dir.path());
+        let group =
+            group_of(vec![group_member(101, "solis", "1", None, None), group_member(102, "xandar", "2", None, None)]);
+        let now = unix_now();
+        remember(&state, "solis", "1", "hevc", "aac", now).await;
+        remember(&state, "xandar", "2", "hevc", "aac", now).await;
+
+        // A new start tries again without the remembered codecs, as before.
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[]).await, Ok((100, None)));
+        // With a failed source the refusal stands.
+        assert_eq!(
+            planned_group(&state, &group, &client(), &[102], &[]).await,
+            Err(WebPlayerRefusalDto::UnsupportedVideo)
+        );
+    }
+
+    #[tokio::test]
+    async fn avoid_sources_skip_members_like_stored_codecs_without_counting_as_failed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = codec_state(dir.path());
+        let group =
+            group_of(vec![group_member(101, "solis", "1", None, None), group_member(102, "xandar", "2", None, None)]);
+
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[101]).await, Ok((102, Some(102))));
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[101, 102]).await, Ok((100, None)));
+        assert_eq!(
+            planned_group(&state, &group, &client(), &[102], &[101]).await,
+            Err(WebPlayerRefusalDto::SourceFailed)
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_sound_alone_does_not_exclude_a_transport_stream() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = codec_state(dir.path());
+        let mut first = group_member(101, "solis", "1", None, None);
+        first.item_type = PlaylistItemType::Live;
+        first.url = Arc::from("http://solis/live/1.ts");
+        let mut second = group_member(102, "xandar", "2", None, None);
+        second.item_type = PlaylistItemType::Live;
+        second.url = Arc::from("http://xandar/live/2.ts");
+        let group = group_of(vec![first, second]);
+        // The sound of a transport stream is judged when it runs (and converted), so ac3 stored here excludes nothing.
+        remember(&state, "solis", "1", "h264", "ac3", unix_now()).await;
+
+        assert_eq!(planned_group(&state, &group, &client(), &[], &[]).await, Ok((100, None)));
     }
 }

@@ -30,6 +30,8 @@ pub enum EventMessage {
         tasks: Rc<Vec<RecordingTaskDto>>,
     },
     RecordingRulesChanged,
+    /// The user plans were saved on this page.
+    PlansChanged,
     MaintenanceChanged(Rc<shared::model::MaintenanceEntries>),
     /// Failover override sections of these targets changed on the server.
     FailoverOverridesChanged(Rc<Vec<String>>),
