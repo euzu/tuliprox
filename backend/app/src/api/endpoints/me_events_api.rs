@@ -1,6 +1,9 @@
 use crate::{
     api::{
-        auth_middleware::{api_user_context, authenticate, can_api_user_access, ApiUserAccess, ApiUserContext},
+        auth_middleware::{
+            api_user_context, authenticate, can_api_user_access, opened_by_admin_without_web_player, ApiUserAccess,
+            ApiUserContext,
+        },
         model::{AppState, UserPlayerEvent},
     },
     auth::{validate_opener, AuthBearer, AuthError, Fingerprint},
@@ -289,7 +292,7 @@ async fn live_user(app_state: &AppState, claims: &Claims) -> Result<Arc<ProxyUse
         return Err("Unauthorized");
     }
     let live_user = app_state.app_config.get_user_credentials(&claims.username);
-    match live_user_close_reason(app_state, live_user.as_deref()) {
+    match live_user_close_reason(app_state, claims, live_user.as_deref()) {
         Some(reason) => Err(reason),
         None => live_user.ok_or("User deleted"),
     }
@@ -305,12 +308,19 @@ pub(super) async fn sign_in_counts(app_state: &AppState, claims: &Claims) -> boo
     web_auth.is_none_or(|web_auth| validate_opener(web_auth, claims).is_ok())
 }
 
-fn live_user_close_reason(app_state: &AppState, live_user: Option<&ProxyUserCredentials>) -> Option<&'static str> {
+fn live_user_close_reason(
+    app_state: &AppState,
+    claims: &Claims,
+    live_user: Option<&ProxyUserCredentials>,
+) -> Option<&'static str> {
     let Some(live_user) = live_user else {
         return Some("User deleted");
     };
     if live_user.permission_denied(&app_state.app_config) {
         return Some("Permission denied");
+    }
+    if opened_by_admin_without_web_player(claims, live_user) {
+        return Some("Feature disabled");
     }
     if !can_api_user_access(app_state.app_config.config.load().web_ui.as_ref(), live_user, ApiUserAccess::PlayerApi) {
         return Some("Player API disabled");
@@ -1421,9 +1431,12 @@ mod tests {
     #[tokio::test]
     async fn test_live_user_close_reason_all_cases() {
         let env = setup_env();
+        let mut signed_in = ProxyUserCredentials::default();
+        signed_in.username = "ok_user".to_string();
+        let claims = tuliprox_core::model::api_user_claims(&signed_in);
 
         // 1. User deleted (None) -> "User deleted"
-        assert_eq!(live_user_close_reason(&env.app_state, None), Some("User deleted"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, None), Some("User deleted"));
 
         // 2. Permission denied (permission_denied returns true) -> "Permission denied"
         let denied_dto = ProxyUserCredentialsDto {
@@ -1434,7 +1447,7 @@ mod tests {
         };
         let mut denied_user = ProxyUserCredentials::from(&denied_dto);
         denied_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&denied_user)), Some("Permission denied"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&denied_user)), Some("Permission denied"));
 
         // 3. Player API disabled (can_api_user_access returns false) -> "Player API disabled"
         let papi_dto = ProxyUserCredentialsDto {
@@ -1450,7 +1463,10 @@ mod tests {
         };
         let mut papi_disabled_user = ProxyUserCredentials::from(&papi_dto);
         papi_disabled_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&papi_disabled_user)), Some("Player API disabled"));
+        assert_eq!(
+            live_user_close_reason(&env.app_state, &claims, Some(&papi_disabled_user)),
+            Some("Player API disabled")
+        );
 
         // 4. Feature disabled (event_stream: false) -> "Feature disabled"
         let feat_dto = ProxyUserCredentialsDto {
@@ -1462,7 +1478,7 @@ mod tests {
         };
         let mut feature_off_user = ProxyUserCredentials::from(&feat_dto);
         feature_off_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&feature_off_user)), Some("Feature disabled"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&feature_off_user)), Some("Feature disabled"));
 
         // 5. Allowed -> None
         let ok_dto = ProxyUserCredentialsDto {
@@ -1474,7 +1490,18 @@ mod tests {
         };
         let mut ok_user = ProxyUserCredentials::from(&ok_dto);
         ok_user.resolve_plan(&HashMap::new());
-        assert_eq!(live_user_close_reason(&env.app_state, Some(&ok_user)), None);
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&ok_user)), None);
+
+        // 6. Opened by an administrator: only while the user has the web player.
+        let opened = Claims {
+            opened_by: Some(shared::model::Opener { username: "admin".to_string(), iat: claims.iat }),
+            ..claims.clone()
+        };
+        ok_user.player_features.web_player = false;
+        assert_eq!(live_user_close_reason(&env.app_state, &opened, Some(&ok_user)), Some("Feature disabled"));
+        assert_eq!(live_user_close_reason(&env.app_state, &claims, Some(&ok_user)), None, "the user themselves");
+        ok_user.player_features.web_player = true;
+        assert_eq!(live_user_close_reason(&env.app_state, &opened, Some(&ok_user)), None);
     }
 
     #[tokio::test]
