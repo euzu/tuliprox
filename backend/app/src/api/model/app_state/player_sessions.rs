@@ -147,6 +147,13 @@ impl PlayerSessions {
         self.lock().get(id).filter(|entry| !entry.is_stale(now)).map(|entry| entry.session.clone())
     }
 
+    /// Notes that a session plays another member of its failover group from now on.
+    pub fn play_member(&self, id: &str, member_vid: u32) {
+        if let Some(PlayerTitle::Playlist(item)) = self.lock().get_mut(id).map(|entry| &mut entry.session.title) {
+            item.virtual_id = member_vid;
+        }
+    }
+
     /// Hands the HLS of a started title over. It ends here when the session is already gone.
     pub fn attach(&self, id: &str, segments: PlayerSegments) {
         if let Some(entry) = self.lock().get_mut(id) {

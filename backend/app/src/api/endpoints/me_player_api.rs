@@ -474,11 +474,16 @@ pub async fn post_me_stream_failover_switch(
         return cooldown_429_response(retry_after);
     }
     let kind = PlaybackKind::classify(stream.channel.item_type, extract_extension_from_url(&stream.channel.url));
-    if kind == PlaybackKind::LiveHls {
+    let response = if kind == PlaybackKind::LiveHls {
+        let group = Arc::clone(&group);
         switch_hls_failover_stream(&app_state, &api_user, &stream, group, group_vid, target_member_index).await
     } else {
         switch_ts_failover_stream(&app_state, &stream, group_vid, payload.member_vid).await
+    };
+    if let Some(token) = stream.session_token.as_deref().filter(|_| response.status().is_success()) {
+        crate::api::api_utils::failover_group::fix_switched_member(&app_state, &group, token, payload.member_vid);
     }
+    response
 }
 
 /// Whether the caller may split a stream. The answer holds the password of the user, which an administrator who opened

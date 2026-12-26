@@ -248,15 +248,16 @@ pub(in crate::api) async fn handle_hls_stream_request(
             let now_ts = chrono::Utc::now().timestamp();
             let mode =
                 archive_reference.map_or(SelectionMode::Live, |start_ts| SelectionMode::Archive { start_ts, now_ts });
+            let fixed_member = fixed_member_index_for(
+                app_state,
+                &group,
+                Some(fingerprint),
+                session_token_hint.or_else(|| user_session.map(|session| session.token.as_str())),
+            );
             let req = GroupSelectionRequest {
                 mode,
                 prefer: prefer_member,
-                only: fixed_member_index_for(
-                    app_state,
-                    &group,
-                    Some(fingerprint),
-                    session_token_hint.or_else(|| user_session.map(|session| session.token.as_str())),
-                ),
+                only: fixed_member,
                 allow_provider_grace: playback.allow_provider_grace,
                 bypass_maintenance: user.is_recording_proxy_user(),
                 allow_preempt: false,
@@ -319,6 +320,10 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     && bound_source.stream_ref.as_str() == resolved.member.input_stream_id.as_ref()
             });
 
+            // A web player fixed to another member than the bound one gets a session of its own and leaves the
+            // one of the group alone.
+            let plays_alone = fixed_member.is_some() && existing_group_session.is_some() && !selected_matches_bound;
+
             let (member_source, member_url, member_input) = if let Some((bound_source, bound_url)) =
                 existing_group_session
             {
@@ -340,7 +345,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     // R2: a fresh selection disagreed with the bound member of a non-reusable group
                     // session. Trigger the member handoff (single-flight, coalesced with R3 triggers)
                     // and serve the freshly selected member for this entry response.
-                    if probed.is_some() {
+                    if probed.is_some() && !plays_alone {
                         let session_key = HlsSessionKey::for_group(target.id, group.group_vid.get());
                         if let Some(group_session) = app_state.hls.proxy.sessions().get_by_key(&session_key).await {
                             let runtime = group_session.read().await.origin_account_runtime.clone();
@@ -416,7 +421,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 (member_source, member_url, Arc::clone(&resolved.input))
             };
 
-            if archive_reference.is_some() {
+            if archive_reference.is_some() || plays_alone {
                 return create_hls_cache_entry_master_playlist_response_with_playback_id(
                     app_state,
                     fingerprint,

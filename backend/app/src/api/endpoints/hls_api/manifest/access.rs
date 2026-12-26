@@ -21,7 +21,7 @@ use axum::{
 use shared::model::VirtualId;
 use std::sync::Arc;
 use tuliprox_hls::api::{
-    HlsAccessContext, HlsAccessLease, HlsAccessLeaseId, HlsLeasePlaybackMode, HlsOriginSource,
+    build_proxy_session_id, HlsAccessContext, HlsAccessLease, HlsAccessLeaseId, HlsLeasePlaybackMode, HlsOriginSource,
     HlsRuntimeCustomTailReason, HlsSessionHandle, HlsSessionKey, HlsTerminalFailedClosedReason, ProxySessionId,
 };
 use tuliprox_repository::{failover_group_repository::GroupMember, target_stream_item::classify_virtual_id};
@@ -99,6 +99,11 @@ pub(in crate::api::endpoints::hls_api) async fn hls_cache_session_key_for_origin
     if let Some(session) = app_state.hls.proxy.sessions().get_by_proxy_session_id(&context.proxy_session_id).await {
         return session.read().await.key.clone();
     }
+    let own_key = origin_source.session_key();
+    // A web player that plays one member next to the group session got the id of the member at entry.
+    if build_proxy_session_id(&own_key, &app_state.get_encrypt_secret()) == context.proxy_session_id {
+        return own_key;
+    }
     if context.archive_origin_url.is_none() {
         if let Some((_, target)) = app_state.app_config.get_target_for_username(&context.username) {
             let classified = classify_virtual_id(
@@ -113,7 +118,7 @@ pub(in crate::api::endpoints::hls_api) async fn hls_cache_session_key_for_origin
             }
         }
     }
-    origin_source.session_key()
+    own_key
 }
 
 #[derive(Debug)]

@@ -730,3 +730,81 @@ async fn shared_stream_switches_for_ordinary_viewer_and_ends_fixed_member_sessio
     assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
     player.wait_for_free_slots().await;
 }
+
+#[tokio::test]
+async fn a_running_group_with_a_member_the_browser_cannot_play_is_joined_by_its_member() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .share_ts()
+        .origin_mode("korath", FakeOriginMode::TsThenStall(clocked_ts_for(0x200, 9)))
+        .with_qos("korath", 2, 95)
+        .with_member_video_codecs(&[Some("hevc"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    player.update_viewer(|user| user.proxy = ProxyType::Reverse(None));
+    let ordinary = player.env.get_xtream_live(player.env.group_vid).await;
+    assert_eq!(ordinary.status(), StatusCode::OK);
+    assert_eq!(player.env.origin_hits("korath"), 1);
+
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(player.env.member_vid("korath")));
+    assert!(session.fixed_source, "the failover of the group could lead to the other member");
+    drop(ordinary);
+}
+
+/// The media playlist of a cached HLS session once the server has one.
+async fn cached_media_playlist(player: &PlayerEnv, variant: &str) -> String {
+    for _ in 0..100 {
+        let response = player.env.get(variant).await;
+        if response.status() == StatusCode::OK {
+            return GroupPlaybackEnv::response_text(response).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no media playlist at {variant}");
+}
+
+fn cached_hls_env() -> super::group_playback_support::GroupPlaybackEnvBuilder {
+    GroupPlaybackEnv::builder(&["solis", "korath"])
+        .hls_cache()
+        .origin_mode("solis", FakeOriginMode::HlsAdvancing)
+        .origin_mode("korath", FakeOriginMode::HlsAdvancingFrom(5000))
+        .with_member_video_codecs(&[Some("h264"), Some("h264")])
+}
+
+#[tokio::test]
+async fn a_fixed_member_gets_its_own_cached_session_next_to_the_group() {
+    let player = PlayerEnv::new(cached_hls_env().build().await, 2, true);
+    player.update_viewer(|user| user.proxy = ProxyType::Reverse(None));
+    let ordinary = first_segment_url(&player.env.get_hls_manifest_text(player.env.group_vid).await);
+    cached_media_playlist(&player, &ordinary).await;
+    assert_eq!(player.env.origin_hits("korath"), 0);
+
+    let session = player.started(player.env.member_vid("korath"), None).await;
+    let master = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    let own = player.env.get(&first_segment_url(&master)).await;
+    assert_eq!(own.status(), StatusCode::OK, "{master}");
+    assert!(player.env.origin_hits("korath") > 0);
+
+    let key = tuliprox_hls::api::HlsSessionKey::for_group(player.env.target.id, player.env.group_vid);
+    let group = player.env.app_state.hls.proxy.sessions().get_by_key(&key).await.expect("group session");
+    assert_eq!(group.read().await.origin_source.input_name.as_ref(), "solis", "the others keep their member");
+}
+
+#[tokio::test]
+async fn a_cached_session_goes_on_after_a_switch_by_hand() {
+    let player = PlayerEnv::new(cached_hls_env().build().await, 2, true);
+    player.update_viewer(|user| user.player_features.source_switch = true);
+    let korath_vid = player.env.member_vid("korath");
+    let session = player.started(player.env.member_vid("solis"), None).await;
+    let master = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    let variant = first_segment_url(&master);
+    let segment = first_segment_url(&cached_media_playlist(&player, &variant).await);
+    assert_eq!(player.env.get(&segment).await.status(), StatusCode::OK);
+
+    let streams = player.env.app_state.active_users.active_streams().await;
+    let uid = streams.first().expect("a stream").uid;
+    let uri = format!("/api/v1/me/streams/{uid}/failover-switch");
+    let switched = player.send("POST", &uri, format!(r#"{{"member_vid":{korath_vid}}}"#)).await;
+    assert_eq!(switched.status(), StatusCode::OK);
+    let playlist = cached_media_playlist(&player, &variant).await;
+    assert!(playlist.contains("#EXT-X-DISCONTINUITY"), "{playlist}");
+}

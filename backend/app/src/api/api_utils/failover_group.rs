@@ -169,15 +169,32 @@ pub(crate) fn plays_fixed_member(app_state: &AppState, group_vid: Option<u32>, f
     matches!(&session.title, PlayerTitle::Playlist(item) if item.archive.is_none() && item.virtual_id != group_vid)
 }
 
+/// Whether a viewer reads the shared transport stream of the group. Its ids count within the target only.
 /// A cached HLS session counts as shared too, but it has a source of its own.
-pub(crate) fn reads_shared_transport_stream(channel: &StreamChannel) -> bool {
-    channel.shared && channel.item_type == PlaylistItemType::Live
+pub(crate) fn reads_shared_group_stream(channel: &StreamChannel, target_id: u16, group_vid: u32) -> bool {
+    channel.shared
+        && channel.item_type == PlaylistItemType::Live
+        && channel.target_id == target_id
+        && channel.client_virtual_id() == group_vid
+}
+
+/// After a switch by hand the web player session plays the new member, so that one is fixed from now on.
+pub(crate) fn fix_switched_member(app_state: &AppState, group: &FailoverGroupRecord, token: &str, member_vid: u32) {
+    let Some(session_id) = tp_session_id_from_token(token) else { return };
+    if fixed_member_index(app_state, group, session_id).is_some() {
+        app_state.player_sessions.play_member(session_id, member_vid);
+    }
 }
 
 /// Ends the shared streams of web player sessions fixed to another member of `group` than the one that plays now.
-pub(crate) async fn end_fixed_member_streams(app_state: &AppState, group: &FailoverGroupRecord, playing_vid: u32) {
+pub(crate) async fn end_fixed_member_streams(
+    app_state: &AppState,
+    target_id: u16,
+    group: &FailoverGroupRecord,
+    playing_vid: u32,
+) {
     for stream in app_state.active_users.get_all_active_streams().await {
-        if !reads_shared_transport_stream(&stream.channel) {
+        if !reads_shared_group_stream(&stream.channel, target_id, group.group_vid.get()) {
             continue;
         }
         let Some(token) = stream.session_token.as_deref() else { continue };

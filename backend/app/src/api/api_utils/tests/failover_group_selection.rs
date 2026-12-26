@@ -514,12 +514,19 @@ async fn only_member_in_exclude_fails_at_once() {
 }
 
 #[test]
-fn only_viewers_of_the_shared_transport_stream_follow_its_member() {
-    let reads = |shared, item_type| {
-        let channel = StreamChannel { shared, item_type, ..StreamChannel::default() };
-        crate::api::api_utils::failover_group::reads_shared_transport_stream(&channel)
+fn only_viewers_of_the_shared_group_stream_follow_its_member() {
+    let channel = StreamChannel {
+        shared: true,
+        item_type: PlaylistItemType::Live,
+        target_id: 1,
+        group_virtual_id: Some(100),
+        ..StreamChannel::default()
     };
-    assert!(reads(true, PlaylistItemType::Live));
-    assert!(!reads(false, PlaylistItemType::Live));
-    assert!(!reads(true, PlaylistItemType::LiveHls), "cached HLS switches on its own");
+    let reads =
+        |channel: &StreamChannel| crate::api::api_utils::failover_group::reads_shared_group_stream(channel, 1, 100);
+    assert!(reads(&channel));
+    assert!(!reads(&StreamChannel { shared: false, ..channel.clone() }));
+    assert!(!reads(&StreamChannel { target_id: 2, ..channel.clone() }), "ids count within the target only");
+    assert!(!reads(&StreamChannel { group_virtual_id: Some(101), ..channel.clone() }));
+    assert!(!reads(&StreamChannel { item_type: PlaylistItemType::LiveHls, ..channel }), "it switches on its own");
 }

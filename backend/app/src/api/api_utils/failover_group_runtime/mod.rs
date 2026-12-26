@@ -458,7 +458,7 @@ async fn adopt_member(
             .await;
         if reason != SwitchReason::Manual {
             // Web player sessions fixed to another member end instead of going on with the new one.
-            end_fixed_member_streams(app_state, &ctx.group, member_vid).await;
+            end_fixed_member_streams(app_state, ctx.target.id, &ctx.group, member_vid).await;
         }
     }
     app_state

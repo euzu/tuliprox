@@ -354,26 +354,19 @@ async fn plan_group_live(
         }
     }
     let group_vid = group.group_vid.get();
-    let running = running_group_member(app_state, target_id, group_vid).await;
-    let as_group = if failed_sources.is_empty() {
-        match running {
-            Some(running) => playable.iter().position(|source| source.member_vid == Some(running)),
-            None => playable
-                .first()
-                .is_some_and(|first| {
-                    playable.len() == group.members.len() && playable.iter().all(|source| source.way == first.way)
-                })
-                .then_some(0),
-        }
-    } else {
-        None
-    };
+    let starts_new = failed_sources.is_empty();
+    let running = if starts_new { running_group_member(app_state, target_id, group_vid).await } else { None };
     if playable.is_empty() {
         // Without a refusal every member has failed before, which a later try may change.
         return Err(first_refusal.unwrap_or(WebPlayerRefusalDto::SourceFailed));
     }
-    let chosen = playable.swap_remove(as_group.unwrap_or_default());
-    Ok(if as_group.is_some() { ChosenSource { played_vid: group_vid, member_vid: running, ..chosen } } else { chosen })
+    // The failover of the group may pick any member, also while one plays already.
+    let as_group = starts_new
+        && playable.len() == group.members.len()
+        && playable.iter().all(|source| source.way == playable[0].way);
+    let first = playable.iter().position(|source| running.is_some() && source.member_vid == running);
+    let chosen = playable.swap_remove(first.unwrap_or_default());
+    Ok(if as_group { ChosenSource { played_vid: group_vid, member_vid: running, ..chosen } } else { chosen })
 }
 
 fn group_sources(

@@ -1096,8 +1096,8 @@ values of `source` from earlier answers that the browser could not play (more en
 body).
 
 A live channel can be a failover group. While the browser can play every member the group may pick, the group plays as
-such and keeps its shared stream and its order by quality. Otherwise the server picks the first member the browser can
-play. When the picture fails although the server expected it to play, add the `source` of the answer to `failed_sources`
+such and keeps its shared stream and its order by quality. Otherwise the server picks the member that
+plays already, when the browser can play it, or else the first one it can play. When the picture fails although the server expected it to play, add the `source` of the answer to `failed_sources`
 and start again with `replaces`: the server then goes through the members in order and skips the ones in the list. If no
 member is left, the answer is the refusal of the first member that was checked, or `source_failed`. The `title` stays
 the name of the group.
