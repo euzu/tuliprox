@@ -7,6 +7,7 @@ use crate::{
                 add_admission_strategy_tag, admission_strategy_label, admission_strategy_tag_label,
                 admission_strategy_tags, available_admission_strategies,
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 displayed_admission_strategy_tags, filter_disabled_grace_strategies, move_admission_strategy_tag,
                 parse_admission_strategy_tags, remove_admission_strategy_tag, use_emit_mapped_option,
@@ -15,7 +16,7 @@ use crate::{
             dto_field_id,
             number_input::NumberInput,
             Card, Chip, ClusterFlagsInput, ClusterFlagsInputMode, DropDownOption, DropDownSelection, FilterInput,
-            IconButton, RadioButtonGroup, RangeSlider, Select, TabItem, TabSet, TextButton,
+            IconButton, RadioButtonGroup, RangeSlider, Select, TextButton,
         },
         context::ConfigContext,
     },
@@ -133,6 +134,8 @@ const TAB_GENERAL: &str = "general";
 const TAB_STREAM: &str = "stream";
 const TAB_HLS: &str = "hls";
 const TAB_TELEMETRY: &str = "telemetry";
+#[cfg(test)]
+pub(crate) const REVERSE_PROXY_TAB_IDS: [&str; 4] = [TAB_GENERAL, TAB_STREAM, TAB_HLS, TAB_TELEMETRY];
 const LABEL_HLS_ORIGIN_TELEMETRY: &str = "LABEL.HLS_ORIGIN_TELEMETRY";
 const LABEL_HLS_ORIGIN_TELEMETRY_ENABLED: &str = "LABEL.HLS_ORIGIN_TELEMETRY_ENABLED";
 const LABEL_HLS_ORIGIN_TELEMETRY_QUEUE_CAPACITY: &str = "LABEL.HLS_ORIGIN_TELEMETRY_QUEUE_CAPACITY";
@@ -1864,58 +1867,32 @@ pub fn ReverseProxyConfigView() -> Html {
         }
     };
 
-    let active_tab = use_state(|| TAB_GENERAL.to_string());
-    let on_tab_change = {
-        let active_tab = active_tab.clone();
-        Callback::from(move |tab_id: String| active_tab.set(tab_id))
+    let (general, stream, hls, telemetry) = if *config_view_ctx.edit_mode {
+        (
+            html! { <>{ render_settings_edit() }{ render_geoip_edit() }{ render_disabled_header_edit() }{ render_cache_edit() }</> },
+            html! { <>{ render_stream_edit() }{ render_stream_buffer_edit() }{ render_rate_limit_edit() }{ render_resource_retry_edit() }</> },
+            html! { <>{ render_hls_cache_edit() }{ render_hls_segment_repair_edit() }</> },
+            html! { <>{ render_stream_history_edit() }{ render_qos_aggregation_edit() }{ render_hls_origin_telemetry_edit() }</> },
+        )
+    } else {
+        (
+            html! { <>{ render_settings_view() }{ render_geoip() }{ render_disabled_header_view() }{ render_cache() }</> },
+            html! { <>{ render_stream() }{ render_stream_buffer() }{ render_rate_limit() }{ render_resource_retry_view() }</> },
+            html! { <>{ render_hls_cache() }{ render_hls_segment_repair() }</> },
+            html! { <>{ render_stream_history() }{ render_qos_aggregation() }{ render_hls_origin_telemetry() }</> },
+        )
     };
-
-    let render_tabs = |editing: bool| {
-        let page = |children: Html| {
-            html! { <div class="tp__reverse-proxy-config-view__body tp__config-view-page__body">{ children }</div> }
-        };
-        let tab = |id: &str, title_key: &str, icon: &str, children: Html| TabItem {
-            id: id.to_string(),
-            title: translate.t(title_key),
-            icon: icon.to_string(),
-            children: page(children),
-            active_class: None,
-            inactive_class: None,
-            badge: None,
-        };
-        let (general, stream, hls, telemetry) = if editing {
-            (
-                html! { <>{ render_settings_edit() }{ render_geoip_edit() }{ render_disabled_header_edit() }{ render_cache_edit() }</> },
-                html! { <>{ render_stream_edit() }{ render_stream_buffer_edit() }{ render_rate_limit_edit() }{ render_resource_retry_edit() }</> },
-                html! { <>{ render_hls_cache_edit() }{ render_hls_segment_repair_edit() }</> },
-                html! { <>{ render_stream_history_edit() }{ render_qos_aggregation_edit() }{ render_hls_origin_telemetry_edit() }</> },
-            )
-        } else {
-            (
-                html! { <>{ render_settings_view() }{ render_geoip() }{ render_disabled_header_view() }{ render_cache() }</> },
-                html! { <>{ render_stream() }{ render_stream_buffer() }{ render_rate_limit() }{ render_resource_retry_view() }</> },
-                html! { <>{ render_hls_cache() }{ render_hls_segment_repair() }</> },
-                html! { <>{ render_stream_history() }{ render_qos_aggregation() }{ render_hls_origin_telemetry() }</> },
-            )
-        };
-        let tabs = Rc::new(vec![
-            tab(TAB_GENERAL, LABEL_TAB_GENERAL, "Settings", general),
-            tab(TAB_STREAM, LABEL_TAB_STREAM, "Streams", stream),
-            tab(TAB_HLS, LABEL_TAB_HLS, "Live", hls),
-            tab(TAB_TELEMETRY, LABEL_TAB_TELEMETRY, "Stats", telemetry),
-        ]);
-        html! {
-            <TabSet tabs={tabs} class="tp__reverse-proxy-config-view__tabset"
-                active_tab={Some((*active_tab).clone())} on_tab_change={Some(on_tab_change.clone())} />
-        }
-    };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_GENERAL, title_key: LABEL_TAB_GENERAL, icon: "Settings", children: general },
+        ConfigTab { id: TAB_STREAM, title_key: LABEL_TAB_STREAM, icon: "Streams", children: stream },
+        ConfigTab { id: TAB_HLS, title_key: LABEL_TAB_HLS, icon: "Live", children: hls },
+        ConfigTab { id: TAB_TELEMETRY, title_key: LABEL_TAB_TELEMETRY, icon: "Stats", children: telemetry },
+    ]);
 
     html! {
         <div class="tp__reverse-proxy-config-view tp__config-view-page">
-        <div class="tp__config-view-page__title">{translate.t(ConfigPage::ReverseProxy.title_key())}</div>
-            {
-                render_tabs(*config_view_ctx.edit_mode)
-            }
+            <div class="tp__config-view-page__title">{translate.t(ConfigPage::ReverseProxy.title_key())}</div>
+            <ConfigTabs tabs={tabs} />
         </div>
     }
 }

@@ -3,6 +3,7 @@ use crate::{
         components::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
+                config_tabs::{ConfigTab, ConfigTabs},
                 config_view_context::ConfigViewContext,
                 use_emit_config_form,
             },
@@ -70,6 +71,12 @@ const LABEL_PASSWORD: &str = "LABEL.PASSWORD";
 const LABEL_TOKEN: &str = "LABEL.TOKEN";
 const LABEL_SERVER: &str = "LABEL.SERVER";
 const LABEL_ADD_SERVER: &str = "LABEL.ADD_SERVER";
+const LABEL_TAB_PROXY_SERVERS: &str = "LABEL.API_TAB_PROXY_SERVERS";
+const TAB_SERVER: &str = "server";
+const TAB_PROXY_SERVERS: &str = "proxy-servers";
+const TAB_CREDENTIALS: &str = "credentials";
+#[cfg(test)]
+pub(crate) const API_TAB_IDS: [&str; 3] = [TAB_SERVER, TAB_PROXY_SERVERS, TAB_CREDENTIALS];
 const MSG_NON_UNIQUE_SERVER_NAME: &str = "MESSAGES.SAVE.API_PROXY_CONFIG.NON_UNIQUE_SERVER_NAME";
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, strum_macros::Display, strum_macros::EnumString)]
@@ -940,6 +947,30 @@ pub fn ApiConfigView() -> Html {
         html! {}
     };
 
+    let (server, proxy_servers, credentials) = if *config_view_ctx.edit_mode {
+        (
+            html! { <div class="tp__api-config-view__section tp__config-view-page__body">{ render_edit_mode_api_config() }</div> },
+            html! { <div class="tp__api-config-view__section tp__config-view-page__body">{ render_edit_mode_api_proxy_config() }</div> },
+            html! { <div class="tp__api-config-view__section tp__config-view-page__body">{ render_edit_mode_credential_generation() }</div> },
+        )
+    } else {
+        (
+            html! { <div class="tp__api-config-view__section">{ render_view_mode_api_config() }</div> },
+            html! { <div class="tp__api-config-view__section">{ render_view_mode_api_proxy_config() }</div> },
+            html! { <div class="tp__api-config-view__section">{ render_view_mode_credential_generation() }</div> },
+        )
+    };
+    let tabs = Rc::new(vec![
+        ConfigTab { id: TAB_SERVER, title_key: LABEL_SERVER, icon: "ApiConfig", children: server },
+        ConfigTab {
+            id: TAB_PROXY_SERVERS,
+            title_key: LABEL_TAB_PROXY_SERVERS,
+            icon: "ApiServer",
+            children: proxy_servers,
+        },
+        ConfigTab { id: TAB_CREDENTIALS, title_key: LABEL_CREDENTIAL_GENERATION, icon: "Lock", children: credentials },
+    ]);
+
     html! {
         <div class="tp__api-config-view tp__config-view-page">
             <div class="tp__config-view-page__title">{translate.t(ConfigPage::Api.title_key())}</div>
@@ -951,39 +982,7 @@ pub fn ApiConfigView() -> Html {
                     </div>
                 })
             }
-            <div class="tp__api-config-view__body tp__config-view-page__body">
-                {
-                    if *config_view_ctx.edit_mode {
-                        html! {
-                            <>
-                                <div class="tp__api-config-view__section tp__config-view-page__body">
-                                    { render_edit_mode_api_config() }
-                                </div>
-                                <div class="tp__api-config-view__section tp__config-view-page__body">
-                                    { render_edit_mode_api_proxy_config() }
-                                </div>
-                                <div class="tp__api-config-view__section tp__config-view-page__body">
-                                    { render_edit_mode_credential_generation() }
-                                </div>
-                            </>
-                        }
-                    } else {
-                        html! {
-                            <>
-                                <div class="tp__api-config-view__section">
-                                    { render_view_mode_api_config() }
-                                </div>
-                                <div class="tp__api-config-view__section">
-                                    { render_view_mode_api_proxy_config() }
-                                </div>
-                                <div class="tp__api-config-view__section">
-                                    { render_view_mode_credential_generation() }
-                                </div>
-                            </>
-                        }
-                    }
-                }
-            </div>
+            <ConfigTabs tabs={tabs} />
             {server_dialog_html}
         </div>
     }

@@ -5,6 +5,7 @@ mod api_config_view;
 mod config_page;
 mod config_update;
 pub(crate) use config_update::{update_jobs_field, update_mcp_field, update_subsonic_field, update_web_player_field};
+mod config_tabs;
 mod config_view;
 mod config_view_context;
 mod failover_groups_config_view;
