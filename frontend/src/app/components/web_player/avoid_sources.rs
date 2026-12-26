@@ -27,7 +27,8 @@ fn counts(list: &[(u32, u64)], now: u64) -> Vec<(u32, u64)> {
         .collect()
 }
 
-/// The members of `list` that still count at `now`, each once, oldest first.
+/// The members of `list` that still count at `now`, each once, oldest first. The server refuses a request with more
+/// than [`MAX_AVOID_SOURCES`], so only the newest are named.
 pub(super) fn avoid_source_ids(list: &[(u32, u64)], now: u64) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
     for (member, _) in counts(list, now) {
@@ -35,6 +36,7 @@ pub(super) fn avoid_source_ids(list: &[(u32, u64)], now: u64) -> Vec<u32> {
             ids.push(member);
         }
     }
+    ids.drain(..ids.len().saturating_sub(MAX_AVOID_SOURCES)).for_each(drop);
     ids
 }
 
@@ -104,6 +106,8 @@ mod tests {
         assert_eq!(avoid_source_ids(&list, NOW + AVOID_SOURCE_MAX_AGE_SECS + 1), vec![202]);
         assert!(avoid_source_ids(&list, NOW - 1).is_empty(), "not from the future");
         assert_eq!(avoid_source_ids(&[(201, NOW), (201, NOW)], NOW), vec![201], "each member once");
+        let many: Vec<(u32, u64)> = (1..=70).map(|member| (member, NOW)).collect();
+        assert_eq!(avoid_source_ids(&many, NOW), (7..=70).collect::<Vec<u32>>());
     }
 
     #[test]

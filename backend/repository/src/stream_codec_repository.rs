@@ -38,7 +38,8 @@ fn expired(entry: &ObservedCodecs, now: u64) -> bool {
     entry.seen_at > now || now > entry.seen_at.saturating_add(MAX_AGE_SECS)
 }
 
-fn older_than_a_day(seen_at: u64, now: u64) -> bool { seen_at <= now && now > seen_at.saturating_add(DAY_SECS) }
+/// Whether the same codecs are written again: after a day, or when a wrong clock noted them in the future.
+fn needs_refresh(seen_at: u64, now: u64) -> bool { seen_at > now || now > seen_at.saturating_add(DAY_SECS) }
 
 fn normalized(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(names.len());
@@ -126,6 +127,14 @@ pub async fn store_stream_codecs(
     if key.is_empty() || (video.is_empty() && audio.is_empty()) {
         return;
     }
+    // Most starts find their codecs noted already and need no write lock.
+    let known = load_stream_codecs(app_config, input_name, std::slice::from_ref(&key), now).await;
+    if known
+        .get(&key)
+        .is_some_and(|entry| entry.video == video && entry.audio == audio && !needs_refresh(entry.seen_at, now))
+    {
+        return;
+    }
     let path = {
         let config = app_config.config.load();
         stream_codecs_file_path(&config.storage_dir, input_name)
@@ -149,7 +158,7 @@ fn store_sync(path: &Path, key: &str, video: Vec<String>, audio: Vec<String>, no
     let existing = entries.get(key);
     let needs_write = damaged
         || existing
-            .is_none_or(|entry| entry.video != video || entry.audio != audio || older_than_a_day(entry.seen_at, now));
+            .is_none_or(|entry| entry.video != video || entry.audio != audio || needs_refresh(entry.seen_at, now));
     if !needs_write {
         return Ok(false);
     }
@@ -245,6 +254,17 @@ mod tests {
             Some(&codecs(&["hevc"], &["aac"], NOW + DAY + 1)),
             "after a day it is refreshed"
         );
+    }
+
+    #[tokio::test]
+    async fn an_entry_from_the_future_is_written_again() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let app_config = app_config_in(temp.path());
+        store_stream_codecs(&app_config, "solis", "1", vec!["hevc".into()], Vec::new(), NOW + DAY).await;
+        store_stream_codecs(&app_config, "solis", "1", vec!["hevc".into()], Vec::new(), NOW).await;
+
+        let found = load_stream_codecs(&app_config, "solis", &["1".into()], NOW).await;
+        assert_eq!(found.get("1"), Some(&codecs(&["hevc"], &[], NOW)));
     }
 
     #[tokio::test]

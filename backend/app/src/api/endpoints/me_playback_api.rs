@@ -102,7 +102,7 @@ struct TitleFacts {
     container: Option<String>,
     video: Option<String>,
     audio: Option<String>,
-    /// When the stored probe of a live channel ran, seconds since 1970.
+    /// When a probe of the live channel last succeeded, seconds since 1970. A failed one leaves the codecs as they were.
     probed_ts: Option<i64>,
     duration_secs: Option<u32>,
 }
@@ -153,7 +153,7 @@ fn title_facts(app_state: &AppState, item: &PlaylistItem) -> TitleFacts {
         .or(from_url);
     let duration_secs = stored_duration(header.additional_properties.as_ref());
     let probed_ts = match header.additional_properties.as_ref() {
-        Some(StreamProperties::Live(live)) => live.last_probed_timestamp,
+        Some(StreamProperties::Live(live)) => live.last_success_timestamp,
         _ => None,
     };
     TitleFacts { is_live, has_hls, container, video, audio, probed_ts, duration_secs }
@@ -1480,7 +1480,8 @@ mod tests {
                 StreamProperties::Live(Box::new(LiveStreamProperties {
                     video: Some(Arc::from(format!(r#"{{"codec_name":"{video}"}}"#))),
                     audio: Some(Arc::from(r#"{"codec_name":"aac"}"#)),
-                    last_probed_timestamp: probed_ts,
+                    last_probed_timestamp: probed_ts.map(|ts| ts + 1_000_000),
+                    last_success_timestamp: probed_ts,
                     ..LiveStreamProperties::default()
                 }))
             }),
