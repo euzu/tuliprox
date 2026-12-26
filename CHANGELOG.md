@@ -12,6 +12,10 @@
   UI, and count at once, also with `config_hot_reload` off.
 - Fixed: the user list shows the connections of the plan for users without an own limit, not an unlimited sign. In the user
   form the field is empty while the limit comes from the plan.
+- Fixed: live TV in the web player has a slim bar of its own over the picture, with pause, sound, previous and next
+  channel, source, programme guide and full screen. It hides after three seconds, before it stayed in full screen and
+  covered much of the picture. The position and the time, which mean nothing for a channel, are gone.
+- Fixed: the full screen button of the browser works for movies and recordings in Firefox, before it went back at once.
 - Fixed: a search by rating finds what is shown, also for ratings like 6.35. Series keep the time they were changed when
   the provider leaves it out of the details.
 - Fixed: the web player no longer holds its place at the provider while the tab is in the back/forward cache. It stops

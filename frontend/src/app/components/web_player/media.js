@@ -305,6 +305,20 @@ export function toggleMute(video) {
   if (video) video.muted = !video.muted;
 }
 
+// The loudness in percent, 0 while muted.
+export function setLoudness(video, percent) {
+  if (!video) return;
+  video.muted = percent === 0;
+  if (percent > 0) video.volume = Math.min(percent, 100) / 100;
+}
+
+export function observeLoudness(video, onChange) {
+  const report = () => onChange(video.muted ? 0 : Math.round(video.volume * 100));
+  report();
+  video.addEventListener('volumechange', report);
+  return { detach: () => video.removeEventListener('volumechange', report) };
+}
+
 export function seekBy(video, deltaSeconds) {
   if (!video || !Number.isFinite(deltaSeconds)) return;
   const duration = video.duration;
@@ -317,7 +331,9 @@ export function seekBy(video, deltaSeconds) {
 export function toggleFullscreen(element) {
   if (!element) return;
   if (document.fullscreenElement) document.exitFullscreen()?.catch(() => {});
-  else element.requestFullscreen?.()?.catch(() => {});
+  else if (element.requestFullscreen) element.requestFullscreen()?.catch(() => {});
+  // An iPhone shows only the video itself in full screen.
+  else element.querySelector('video')?.webkitEnterFullscreen?.();
 }
 
 export function isFullscreen() {
@@ -326,14 +342,6 @@ export function isFullscreen() {
 
 export function isVideoFullscreen() {
   return document.fullscreenElement?.tagName === 'VIDEO';
-}
-
-// A browser that ignores controlslist puts the video itself in full screen; the stage takes its place instead.
-export function moveFullscreenToStage(stage) {
-  if (!stage || !isVideoFullscreen()) return;
-  Promise.resolve(document.exitFullscreen?.()).catch(() => {}).then(() => {
-    stage.requestFullscreen?.()?.catch(() => {});
-  });
 }
 
 // What the pointer pressed last, until the keyboard moves the focus.

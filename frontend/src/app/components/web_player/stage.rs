@@ -21,7 +21,7 @@ use super::{
     PlayRequest, RequestGuard, WebProgressGate,
 };
 use crate::{
-    app::components::{CustomDialog, LoadingIndicator, NoContent, TextButton},
+    app::components::{range_slider::RangeSlider, CustomDialog, LoadingIndicator, NoContent, TextButton},
     hooks::use_key_down,
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{get_token, SaveProgressOutcome, WebPlayerService, WebProgressService},
@@ -845,12 +845,14 @@ struct StageToolbarArgs<'a> {
 
 fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
     let StageToolbarArgs { translate, pip_enabled, fullscreen, on_fullscreen, on_picture, on_help, on_stop } = args;
+    let fullscreen_label = translate.t(fullscreen_key(fullscreen));
     html! {
         <>
             <TextButton
                 name="stop"
                 icon="Stop"
                 title={translate.t("LABEL.WEB_PLAYER_STOP")}
+                hint={translate.t("LABEL.WEB_PLAYER_STOP")}
                 onclick={on_stop}
             />
             if pip_enabled {
@@ -858,6 +860,7 @@ fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
                     name="picture-in-picture"
                     icon="Video"
                     title={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
+                    hint={translate.t("LABEL.WEB_PLAYER_PICTURE_IN_PICTURE")}
                     onclick={on_picture}
                 />
             }
@@ -866,16 +869,111 @@ fn stage_toolbar(args: StageToolbarArgs<'_>) -> Html {
                 icon="Help"
                 class="tp__web-player-stage__shortcuts"
                 title={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
+                hint={translate.t("LABEL.WEB_PLAYER_SHORTCUTS")}
                 onclick={on_help}
             />
             <TextButton
                 name="fullscreen"
                 icon="Expand"
-                title={translate.t(if fullscreen { "LABEL.WEB_PLAYER_EXIT_FULLSCREEN" } else { "LABEL.WEB_PLAYER_FULLSCREEN" })}
+                title={fullscreen_label.clone()}
+                hint={fullscreen_label}
                 onclick={on_fullscreen}
             />
         </>
     }
+}
+
+const fn fullscreen_key(fullscreen: bool) -> &'static str {
+    if fullscreen {
+        "LABEL.WEB_PLAYER_EXIT_FULLSCREEN"
+    } else {
+        "LABEL.WEB_PLAYER_FULLSCREEN"
+    }
+}
+
+/// What the bar over the picture of a channel shows and answers.
+struct LiveBarArgs<'a> {
+    translate: &'a YewI18n,
+    title: Option<String>,
+    /// `None` while there is no picture, so only the choices show.
+    playing: Option<bool>,
+    /// In percent, 0 while muted.
+    loudness: u8,
+    fullscreen: bool,
+    choices: Html,
+    on_play_pause: Callback<String>,
+    on_mute: Callback<String>,
+    on_loudness: Callback<u8>,
+    on_fullscreen: Callback<String>,
+    on_focus_in: Callback<FocusEvent>,
+    on_focus_out: Callback<FocusEvent>,
+}
+
+/// The bar over the picture of a channel. It has no position and no time: a channel has neither.
+fn live_bar(args: LiveBarArgs<'_>) -> Html {
+    let LiveBarArgs {
+        translate,
+        title,
+        playing,
+        loudness,
+        fullscreen,
+        choices,
+        on_play_pause,
+        on_mute,
+        on_loudness,
+        on_fullscreen,
+        on_focus_in,
+        on_focus_out,
+    } = args;
+    let fullscreen_label = translate.t(fullscreen_key(fullscreen));
+    html! {
+        <div class="tp__web-player-stage__live-bar" onfocusin={on_focus_in} onfocusout={on_focus_out}>
+            if let Some(playing) = playing {
+                <TextButton
+                    name="play-pause"
+                    icon={if playing { "Pause" } else { "Play" }}
+                    title={translate.t(if playing { "LABEL.MUSIC_PAUSE" } else { "LABEL.WEB_PLAYER_PLAY" })}
+                    hint={translate.t(if playing { "LABEL.MUSIC_PAUSE" } else { "LABEL.WEB_PLAYER_PLAY" })}
+                    onclick={on_play_pause}
+                />
+                <TextButton
+                    name="mute"
+                    icon={if loudness == 0 { "VolumeOff" } else { "Volume" }}
+                    title={translate.t(if loudness == 0 { "LABEL.MUSIC_UNMUTE" } else { "LABEL.MUSIC_MUTE" })}
+                    hint={translate.t(if loudness == 0 { "LABEL.MUSIC_UNMUTE" } else { "LABEL.MUSIC_MUTE" })}
+                    onclick={on_mute}
+                />
+                <div class="tp__web-player-stage__loudness">
+                    <RangeSlider
+                        name="loudness"
+                        value={loudness}
+                        aria_label={translate.t("LABEL.MUSIC_VOLUME")}
+                        aria_valuetext={format!("{loudness}%")}
+                        on_change={on_loudness}
+                    />
+                </div>
+            }
+            <span class="tp__web-player-stage__live-title">{ title.unwrap_or_default() }</span>
+            { choices }
+            <TextButton
+                name="live-fullscreen"
+                icon="Expand"
+                title={fullscreen_label.clone()}
+                hint={fullscreen_label}
+                onclick={on_fullscreen}
+            />
+        </div>
+    }
+}
+
+/// Does `action` with the picture, if there is one.
+fn with_video(video: &NodeRef, action: fn(&Element)) -> Callback<String> {
+    let video = video.clone();
+    Callback::from(move |_: String| {
+        if let Some(video) = video.cast::<Element>() {
+            action(&video);
+        }
+    })
 }
 
 /// Facts the bar timer and handlers read. Refreshed on every render, so no closure goes stale.
@@ -905,19 +1003,22 @@ struct SwipeTrack {
     suppress_click_at: u64,
 }
 
-/// Whether the event hit something on the picture that has a use of its own: the channel list, a button or the
-/// controls of the browser at the lower edge.
-fn beside_picture(event: &MouseEvent) -> bool {
+/// Whether the event hit something on the picture that has a use of its own: the channel list, the live bar, a button
+/// or, with `browser_controls`, the controls of the browser at the lower edge.
+fn beside_picture(event: &MouseEvent, browser_controls: bool) -> bool {
     let Some(target) = event.target().and_then(|target| target.dyn_into::<Element>().ok()) else {
         return true;
     };
     if target
-        .closest(".tp__web-player-stage__channels, .tp__web-player-stage__guide-panel, button")
+        .closest(".tp__web-player-stage__channels, .tp__web-player-stage__guide-panel, .tp__web-player-stage__live-bar, button")
         .ok()
         .flatten()
         .is_some()
     {
         return true;
+    }
+    if !browser_controls {
+        return false;
     }
     // Yew listens at the root, so the event target chain, not the current target, holds the screen.
     let bottom = target
@@ -1002,6 +1103,10 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let channels_open = use_state(|| false);
     let paused = use_state(|| true);
     let is_fullscreen = use_state(media::is_fullscreen);
+    let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
+    // A channel has no length and no place, so its picture gets a bar of its own instead of the one of the browser.
+    let bar_over_picture = is_live || *is_fullscreen;
+    let loudness = use_state_eq(|| 100_u8);
     let bar_shown = use_state_eq(|| true);
     let bar_facts = use_mut_ref(BarFacts::default);
     let swipe = use_mut_ref(SwipeTrack::default);
@@ -1066,7 +1171,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let (player, video_ref, stage_ref) = (Rc::clone(&player), video.clone(), stage_ref.clone());
         let bar_facts = bar_facts.clone();
         let bar_shown = bar_shown.clone();
-        let is_live = props.progress.is_none() && matches!(props.item, WebPlayerTitleDto::VirtualId(_));
         let dialog_shown = *help_open;
         let pip = *pip_enabled;
         let on_seek_by = props.on_seek_by.clone();
@@ -1155,20 +1259,16 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     }
 
     {
-        // The list belongs to the full screen, so it is closed when that ends. A browser that
-        // ignored controlslist is asked for the stage instead of the bare video, once per entry.
+        // The list belongs to the full screen, so it is closed when that ends. A browser that ignores controlslist
+        // shows the bare video with its own controls; it refuses a change to the stage without another click.
         let channels_open = channels_open.setter();
         let is_fullscreen = is_fullscreen.setter();
-        let stage_ref = stage_ref.clone();
         let bar_facts = bar_facts.clone();
         let bar_shown = bar_shown.setter();
         use_effect_with((), move |()| {
             let listener = window().and_then(|win| win.document()).map(|document| {
                 EventListener::new(&document, "fullscreenchange", move |_| {
                     if media::fullscreen_is_video() {
-                        if let Some(stage) = stage_ref.cast::<Element>() {
-                            media::move_fullscreen_to_stage(&stage);
-                        }
                         return;
                     }
                     let fullscreen = media::is_fullscreen();
@@ -1187,8 +1287,8 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     {
         // The timer only feeds the facts; BarVisibility decides.
         let (bar_facts, bar_shown) = (bar_facts.clone(), bar_shown.clone());
-        use_effect_with(*is_fullscreen, move |fullscreen| {
-            let interval = (*fullscreen).then(|| {
+        use_effect_with(bar_over_picture, move |over_picture| {
+            let interval = (*over_picture).then(|| {
                 let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
                 Interval::new(250, move || {
                     let visible = facts.borrow().visible(now_ms(), true);
@@ -1283,6 +1383,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let (tracks_holder, tracks_guard, tracks_state) =
             ((*tracks_holder).clone(), (*tracks_guard).clone(), tracks.clone());
         let paused = paused.clone();
+        let loudness = loudness.setter();
         use_effect_with(session.clone(), move |session| {
             let running = session.as_ref().zip(video.cast::<Element>()).map(|(session, video)| {
                 let failing = (Rc::clone(&player), Rc::clone(session));
@@ -1311,6 +1412,10 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                         }
                     });
                 });
+                let sound = {
+                    let loudness = loudness.clone();
+                    Attached::loudness(&video, move |percent| loudness.set(percent))
+                };
                 let observer = player.progress.attach_session(&video, session.part);
                 *player.video.borrow_mut() = Some(video.clone());
                 let reporter = report.map(|(title, on_playback)| PlaybackReporter::attach(&video, title, on_playback));
@@ -1348,7 +1453,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     }
                 });
                 *holder.borrow_mut() = Some(attached_tracks);
-                (title, (heartbeat, reporter), observer, Rc::clone(&player), holder)
+                (title, (heartbeat, reporter, sound), observer, Rc::clone(&player), holder)
             });
             move || {
                 if let Some((title, timers, observer, player, holder)) = running {
@@ -1400,24 +1505,6 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             shown.set(true);
         })
     };
-    let bar_enter = {
-        let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
-        Callback::from(move |_: PointerEvent| {
-            facts.borrow_mut().visibility.set_over_bar(true);
-            shown.set(true);
-        })
-    };
-    let bar_leave = {
-        let (facts, shown, fullscreen) = (bar_facts.clone(), bar_shown.clone(), *is_fullscreen);
-        Callback::from(move |_: PointerEvent| {
-            let visible = {
-                let mut facts = facts.borrow_mut();
-                facts.visibility.set_over_bar(false);
-                facts.visible(now_ms(), fullscreen)
-            };
-            shown.set(visible);
-        })
-    };
     let bar_focus_in = {
         let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
         Callback::from(move |event: FocusEvent| {
@@ -1426,12 +1513,12 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         })
     };
     let bar_focus_out = {
-        let (facts, shown, fullscreen) = (bar_facts.clone(), bar_shown.clone(), *is_fullscreen);
+        let (facts, shown) = (bar_facts.clone(), bar_shown.clone());
         Callback::from(move |_: FocusEvent| {
             let visible = {
                 let mut facts = facts.borrow_mut();
                 facts.visibility.set_focus_inside(false);
-                facts.visible(now_ms(), fullscreen)
+                facts.visible(now_ms(), bar_over_picture)
             };
             shown.set(visible);
         })
@@ -1449,7 +1536,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 track.multiple = true;
             }
             if track.start.is_none() {
-                let blocked = beside_picture(&event);
+                let blocked = beside_picture(&event, !is_live);
                 let (active, multiple, suppress) = (track.active, track.multiple, track.suppress_click_at);
                 *track = SwipeTrack {
                     start: Some((event.pointer_id(), f64::from(event.client_x()), f64::from(event.client_y()))),
@@ -1518,7 +1605,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         })
     };
     let on_screen_click = {
-        let swipe = swipe.clone();
+        let (swipe, video) = (swipe.clone(), video.clone());
         Callback::from(move |event: MouseEvent| {
             let mut track = swipe.borrow_mut();
             if track.suppress_click_at > 0 && now_ms().saturating_sub(track.suppress_click_at) < 500 {
@@ -1526,13 +1613,22 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 drop(track);
                 event.prevent_default();
                 event.stop_propagation();
+                return;
+            }
+            drop(track);
+            // The controls of the browser do this on their own. A finger only brings the bar.
+            let by_mouse = event.dyn_ref::<PointerEvent>().is_some_and(|click| click.pointer_type() == "mouse");
+            if is_live && by_mouse && !beside_picture(&event, false) {
+                if let Some(video) = video.cast::<Element>() {
+                    media::toggle_play(&video);
+                }
             }
         })
     };
     let on_screen_dblclick = {
         let stage_ref = stage_ref.clone();
         Callback::from(move |event: MouseEvent| {
-            if !beside_picture(&event) {
+            if !beside_picture(&event, !is_live) {
                 if let Some(stage) = stage_ref.cast::<Element>() {
                     media::toggle_fullscreen(&stage);
                 }
@@ -1544,8 +1640,20 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         let down = step.reform(|_: String| ChannelStep::Down);
         html! {
             <>
-                <TextButton name="channel-up" icon="ChevronUp" title={translate.t("LABEL.WEB_PLAYER_CHANNEL_UP")} onclick={up} />
-                <TextButton name="channel-down" icon="ChevronDown" title={translate.t("LABEL.WEB_PLAYER_CHANNEL_DOWN")} onclick={down} />
+                <TextButton
+                    name="channel-down"
+                    icon="ChevronDown"
+                    title={translate.t("LABEL.WEB_PLAYER_CHANNEL_DOWN")}
+                    hint={translate.t("LABEL.WEB_PLAYER_CHANNEL_DOWN")}
+                    onclick={down}
+                />
+                <TextButton
+                    name="channel-up"
+                    icon="ChevronUp"
+                    title={translate.t("LABEL.WEB_PLAYER_CHANNEL_UP")}
+                    hint={translate.t("LABEL.WEB_PLAYER_CHANNEL_UP")}
+                    onclick={up}
+                />
             </>
         }
     });
@@ -1644,7 +1752,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
             translate: &translate,
             pip_enabled: *pip_enabled,
             fullscreen: *is_fullscreen,
-            on_fullscreen,
+            on_fullscreen: on_fullscreen.clone(),
             on_picture,
             on_help: on_help_open,
             on_stop,
@@ -1672,6 +1780,27 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
     let channels = props.channels.clone().filter(|_| *channels_open).map_or_else(Html::default, |channels| {
         html! { <div class="tp__web-player-stage__channels">{ channels }</div> }
     });
+    let on_play_pause = with_video(&video, media::toggle_play);
+    let on_mute = with_video(&video, media::toggle_mute);
+    let on_loudness = {
+        let video = video.clone();
+        Callback::from(move |percent: u8| {
+            if let Some(video) = video.cast::<Element>() {
+                media::set_loudness(&video, percent);
+            }
+        })
+    };
+    let track_menus = session.as_ref().map_or_else(Html::default, |_| {
+        html! {
+            <WebPlayerTracks
+                tracks={(*tracks).clone()}
+                locale={locale.code.clone()}
+                on_choose_audio={on_choose_audio}
+                on_choose_subtitle={on_choose_subtitle}
+            />
+        }
+    });
+    let source_menu = html! { <WebPlayerSources {sources} {on_source} /> };
     // Always one node each: a child that comes and goes would make a new video element of the one before it.
     let guide_button = props.guide_panel.as_ref().map_or_else(Html::default, |_| {
         html! {
@@ -1679,13 +1808,52 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 name="programme-guide"
                 icon="Epg"
                 title={translate.t("LABEL.PLAYLIST_EPG")}
-                class="tp__web-player-stage__guide-button"
+                hint={translate.t("LABEL.PLAYLIST_EPG")}
                 aria_pressed={Some(guide_open.to_string())}
                 onclick={on_toggle_guide}
             />
         }
     });
     let guide_panel_node = (*guide_open).then(|| props.guide_panel.clone()).flatten().unwrap_or_else(Html::default);
+    let channels_button = props.channels.as_ref().map_or_else(Html::default, |_| {
+        html! {
+            <TextButton
+                name="channels"
+                icon="Playlist"
+                title={translate.t("LABEL.WEB_PLAYER_HOME_CHANNELS")}
+                hint={translate.t("LABEL.WEB_PLAYER_HOME_CHANNELS")}
+                class="tp__web-player-stage__channels-button"
+                aria_pressed={Some(channels_open.to_string())}
+                onclick={on_channels}
+            />
+        }
+    });
+    let live_bar = if is_live {
+        live_bar(LiveBarArgs {
+            translate: &translate,
+            title: props.live_osd.clone().or_else(|| session.as_ref().map(|session| session.title.clone())),
+            playing: session.is_some().then_some(!*paused),
+            loudness: *loudness,
+            fullscreen: *is_fullscreen,
+            choices: html! {
+                <>
+                    { channel_steps.clone() }
+                    { channels_button.clone() }
+                    { track_menus.clone() }
+                    { source_menu.clone() }
+                    { guide_button.clone() }
+                </>
+            },
+            on_play_pause,
+            on_mute,
+            on_loudness,
+            on_fullscreen: on_fullscreen.clone(),
+            on_focus_in: bar_focus_in.clone(),
+            on_focus_out: bar_focus_out.clone(),
+        })
+    } else {
+        Html::default()
+    };
     let osd_node = (*osd_shown)
         .clone()
         .filter(|_| session.is_some() && props.live_osd.is_some())
@@ -1703,14 +1871,15 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
         <div class={classes!(
             "tp__web-player-stage",
             position.as_ref().map(|_| "tp__web-player-stage--positioned"),
-            (*is_fullscreen && !*bar_shown).then_some("tp__web-player-stage--bar-hidden"),
+            is_live.then_some("tp__web-player-stage--live"),
+            (bar_over_picture && !*bar_shown).then_some("tp__web-player-stage--bar-hidden"),
         )} ref={stage_ref} onpointermove={poke_bar.clone()} onpointerdown={poke_bar}>
             <div class="tp__web-player-stage__screen" onpointerdown={on_swipe_down} onpointerup={on_swipe_up}
                 onpointercancel={on_swipe_cancel} onclick={on_screen_click} ondblclick={on_screen_dblclick}>
                 {
                     match &*shown {
                         Shown::Playing(session) => html! {
-                            <video key={session.session_id.clone()} ref={video} controls={true} playsinline={true}
+                            <video key={session.session_id.clone()} ref={video} controls={!is_live} playsinline={true}
                                 controlslist="nofullscreen" aria-label={session.title.clone()} />
                         },
                         Shown::Failed(problem) => html! {
@@ -1729,41 +1898,19 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                 { next_panel }
                 { channels }
                 { guide_panel_node }
-                { guide_button }
                 { osd_node }
+                { live_bar }
             </div>
-            <div class="tp__web-player-stage__bar" onpointerenter={bar_enter} onpointerleave={bar_leave}
-                onfocusin={bar_focus_in} onfocusout={bar_focus_out}>
+            <div class="tp__web-player-stage__bar" onfocusin={bar_focus_in} onfocusout={bar_focus_out}>
                 <div class="tp__web-player-stage__now">{ (*now_name).clone().filter(|_| *is_fullscreen).unwrap_or_default() }</div>
                 { position.unwrap_or_default() }
                 <div class="tp__web-player-stage__toolbar">
                 { channel_steps }
-                if props.channels.is_some() {
-                    <TextButton
-                        name="channels"
-                        icon="Playlist"
-                        title={translate.t("LABEL.WEB_PLAYER_HOME_CHANNELS")}
-                        class="tp__web-player-stage__channels-button"
-                        aria_pressed={Some(channels_open.to_string())}
-                        onclick={on_channels}
-                    />
-                }
+                { channels_button }
                 { props.tools.clone() }
-                {
-                    if session.is_some() {
-                        html! {
-                            <WebPlayerTracks
-                                tracks={(*tracks).clone()}
-                                locale={locale.code.clone()}
-                                on_choose_audio={on_choose_audio}
-                                on_choose_subtitle={on_choose_subtitle}
-                            />
-                        }
-                    } else {
-                        Html::default()
-                    }
-                }
-                <WebPlayerSources {sources} {on_source} />
+                { guide_button }
+                { track_menus }
+                { source_menu }
                 { toolbar }
                 </div>
             </div>
@@ -1810,6 +1957,15 @@ mod tests {
         assert_eq!((request.title, request.replaces.as_deref()), (WebPlayerTitleDto::VirtualId(8), Some("s1")));
         wish.leave(None);
         assert_eq!(wish.progress.and_then(|progress| progress.start_secs), Some(800), "no picture, the place stays");
+    }
+
+    #[test]
+    fn a_channel_hides_its_bar_in_every_size_and_a_pointer_at_rest_does_not_hold_it() {
+        let mut facts = BarFacts::default();
+        facts.visibility.activity(10_000);
+        assert!(facts.visibility.visible(12_999, true, false, false, false));
+        assert!(!facts.visibility.visible(13_000, true, false, false, false));
+        assert!(facts.visibility.visible(13_000, false, false, false, false), "the bar of a film below its picture");
     }
 
     #[test]
