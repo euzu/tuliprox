@@ -196,7 +196,14 @@ pub struct SoundConversion {
 
 impl PlayerSegments {
     /// Reads the stream that `source` opens. Gives up when no segment is there after `patience`.
-    pub fn start<S>(source: S, client: WebPlayerClientDto, pace: Pace, patience: Duration) -> Self
+    /// `on_codecs`, when set, is told the codecs of the first segment once, before they are judged.
+    pub fn start<S>(
+        source: S,
+        client: WebPlayerClientDto,
+        pace: Pace,
+        patience: Duration,
+        on_codecs: Option<Arc<dyn Fn(TsCodecs) + Send + Sync>>,
+    ) -> Self
     where
         S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>> + Send + 'static,
     {
@@ -225,7 +232,7 @@ impl PlayerSegments {
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = too_late => {}
-                () = read(source, client, output) => {}
+                () = read(source, client, output, on_codecs) => {}
             }
         });
         segments
@@ -316,8 +323,12 @@ pub fn sound_fits(audio: &[&str], client: &WebPlayerClientDto) -> bool {
     audio.is_empty() || audio.iter().find(|name| **name != "ac3" || plays(name)).is_some_and(plays)
 }
 
-async fn read<S>(source: S, client: WebPlayerClientDto, output: Output)
-where
+async fn read<S>(
+    source: S,
+    client: WebPlayerClientDto,
+    output: Output,
+    on_codecs: Option<Arc<dyn Fn(TsCodecs) + Send + Sync>>,
+) where
     S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>>,
 {
     let (mut body, sound) = match source.await {
@@ -338,6 +349,9 @@ where
             checked = true;
             lock(&output.window).start_clock = first_clock(&first.data);
             let codecs = ts_codecs(&first.data).unwrap_or_default();
+            if let Some(on_codecs) = &on_codecs {
+                on_codecs(codecs.clone());
+            }
             match plan(&codecs, &client, &sound).await {
                 Ok(None) => {}
                 Ok(Some(permit)) => {
@@ -554,7 +568,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_reader_of_an_archive_waits_for_the_viewer() {
-        let segments = PlayerSegments::start(std::future::pending(), client(), Pace::Viewer, Duration::from_secs(5));
+        let segments =
+            PlayerSegments::start(std::future::pending(), client(), Pace::Viewer, Duration::from_secs(5), None);
         let (sender, _progress) = watch::channel(Progress::Waiting);
         let output = Output {
             window: Arc::clone(&segments.window),
@@ -685,7 +700,44 @@ mod tests {
     where
         S: Future<Output = Result<(Body, SoundConversion), WebPlayerRefusalDto>> + Send + 'static,
     {
-        PlayerSegments::start(source, client(), Pace::Live, Duration::from_secs(5))
+        PlayerSegments::start(source, client(), Pace::Live, Duration::from_secs(5), None)
+    }
+
+    #[tokio::test]
+    async fn the_codecs_are_told_before_a_refusal_and_only_once() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let on_codecs: Arc<dyn Fn(TsCodecs) + Send + Sync> =
+            Arc::new(move |codecs| told.lock().expect("seen").push(codecs));
+        let hevc = Body::from(short_ts(0x24, 0x0F));
+        let segments = PlayerSegments::start(
+            async { Ok((hevc, sound(0))) },
+            client(),
+            Pace::Live,
+            Duration::from_secs(5),
+            Some(on_codecs.clone()),
+        );
+        assert_eq!(segments.ready().await, Err(WebPlayerRefusalDto::UnsupportedVideo));
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![TsCodecs { video: vec!["hevc"], audio: vec!["aac"] }],
+            "told once, although the stream was refused"
+        );
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        let on_codecs: Arc<dyn Fn(TsCodecs) + Send + Sync> =
+            Arc::new(move |codecs| told.lock().expect("seen").push(codecs));
+        let ok = Body::from(short_ts(0x1B, 0x0F));
+        let segments = PlayerSegments::start(
+            async { Ok((ok, sound(0))) },
+            client(),
+            Pace::Live,
+            Duration::from_secs(5),
+            Some(on_codecs),
+        );
+        assert_eq!(segments.ready().await, Ok(()));
+        assert_eq!(*seen.lock().expect("seen"), vec![TsCodecs { video: vec!["h264"], audio: vec!["aac"] }]);
     }
 
     #[tokio::test(start_paused = true)]

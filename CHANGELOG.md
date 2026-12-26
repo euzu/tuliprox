@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **The web player remembers a member it cannot decode.** The server keeps the codecs it saw in a live channel for
+  seven days and skips such a member at the next start of its failover group, instead of trying it again and
+  failing in the browser. The browser itself also remembers a member it could not decode until that member plays
+  for five seconds. A member picked by hand is always tried.
 - Fixed: a Web UI user who loses the right for the status or the log stays signed in. Only that view stops, before the
   page went back to the sign-in.
 - Fixed: a new order or policy of a failover group that was saved while a playlist update ran is used right after the

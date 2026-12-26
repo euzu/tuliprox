@@ -22,7 +22,7 @@ use shared::{
     model::{permission::Permission, ConfigType, ProxyUserCredentialsDto, SortOrder, UserPlanDto},
     utils::{unix_ts_to_str, Substring},
 };
-use std::{cmp::Ordering, collections::HashSet, rc::Rc, str::FromStr};
+use std::{cell::Cell, cmp::Ordering, collections::HashSet, rc::Rc, str::FromStr};
 use yew::{platform::spawn_local, prelude::*};
 
 crate::app::components::define_table_columns! {
@@ -221,10 +221,15 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         use_effect_with(userlist_context.local_mode, move |local_mode| {
             let subscription = (!*local_mode).then(|| {
                 let events = services.event.clone();
+                // Answers can overtake each other, only the one to the last request counts.
+                let last_request = Rc::new(Cell::new(0_u32));
                 let load = move || {
                     let (services, plans) = (services.clone(), plans.clone());
+                    let (last_request, request) = (last_request.clone(), last_request.get().wrapping_add(1));
+                    last_request.set(request);
                     spawn_local(async move {
-                        if let Some(config) = services.config.get_plans_config().await {
+                        let config = services.config.get_plans_config().await;
+                        if let Some(config) = config.filter(|_| last_request.get() == request) {
                             plans.set(Rc::new(config.plans.clone()));
                         }
                     });

@@ -17,7 +17,7 @@ use crate::{
         collapse_panel::CollapsePanel, menu_item::MenuItem, music::library::InfiniteScrollTrigger, playlist::EpgGrid,
         LoadingIndicator, NoContent, Search, SplitPane, TextButton,
     },
-    hooks::use_key_down,
+    hooks::{is_text_input_focused, use_key_down},
     i18n::{use_active_locale, use_translation, YewI18n},
     services::{WebFavouritesService, WebLiveService},
     utils::{get_local_storage_item, set_local_storage_item},
@@ -30,6 +30,7 @@ use shared::model::{
     UserLiveGuideProgrammeDto,
 };
 use std::rc::Rc;
+use wasm_bindgen::JsCast;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 use web_sys::KeyboardEvent;
@@ -39,6 +40,8 @@ const GUIDE_KEY: &str = "tp-web-live-guide";
 const TOOLS_KEY: &str = "tp-web-live-tools";
 /// `$mobile-breakpoint` of the styles.
 const PHONE_WIDTH: f64 = 780.0;
+/// Until the unfolded panel is drawn.
+const UNFOLD_MS: u32 = 50;
 
 /// Whether search and guide buttons start open. A phone needs the room for the channels until the user opens them.
 fn tools_open_at_start(stored: Option<&str>, width: Option<f64>) -> bool {
@@ -594,6 +597,26 @@ pub fn WebPlayerLive() -> Html {
             if let Some((channel, on_select)) = found {
                 event.prevent_default();
                 on_select.emit(channel);
+            }
+        });
+    }
+    {
+        // The search takes `/` itself, but a folded field cannot get the focus.
+        let tools_open = tools_open.clone();
+        use_key_down(*tools_open, move |event: &KeyboardEvent| {
+            if !*tools_open && event.key() == "/" && !is_text_input_focused(event) {
+                event.prevent_default();
+                tools_open.set(true);
+                Timeout::new(UNFOLD_MS, || {
+                    let field = web_sys::window()
+                        .and_then(|window| window.document())
+                        .and_then(|document| document.query_selector(".tp__web-live__search input").ok().flatten())
+                        .and_then(|field| field.dyn_into::<web_sys::HtmlElement>().ok());
+                    if let Some(field) = field {
+                        let _ = field.focus();
+                    }
+                })
+                .forget();
             }
         });
     }
