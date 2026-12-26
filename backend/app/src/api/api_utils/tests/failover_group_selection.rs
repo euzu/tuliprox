@@ -1,7 +1,8 @@
 use super::{
     super::failover_group::{
         acquire_group_member, acquire_group_member_with_race, group_playback_settings, group_representative,
-        member_open_channel, member_stream_channel, GroupSelectionFailure, GroupSelectionRequest,
+        member_key, member_open_channel, member_stream_channel, CircuitView, GroupSelectionFailure,
+        GroupSelectionRequest,
     },
     support::{create_test_app_config, create_test_app_state_for_config},
 };
@@ -23,7 +24,7 @@ use tuliprox_repository::{
 };
 use tuliprox_session::{
     active_provider_manager::{CapacityTier, ConnectionKind},
-    failover_group::SelectionMode,
+    failover_group::{FailureClass, SelectionMode},
 };
 
 static CLIENT_ADDR: std::sync::LazyLock<SocketAddr> =
@@ -418,6 +419,7 @@ async fn selection_request_defaults_match_start_path() {
     assert_eq!(req.policy, env.group.policy);
     assert_eq!(req.mode, SelectionMode::Live);
     assert!(req.lease.is_none() && req.exclude.is_empty() && req.demoted_inputs.is_empty() && req.prefer.is_none());
+    assert_eq!(req.only, None);
     assert!(req.allow_provider_grace && req.allow_preempt && !req.bypass_maintenance);
     assert_eq!((req.priority, req.username), (3, "viewer"));
 }
@@ -459,4 +461,54 @@ async fn config_order_with_dynamic_selector_changes_selected_member_without_chan
     assert_eq!(stored_vids, vec![VirtualId::new(100), VirtualId::new(101)]);
     let (representative, _) = group_representative(&env.app_state, &env.group).expect("representative");
     assert_eq!(representative.name.as_ref(), "korath");
+}
+
+#[tokio::test]
+async fn only_member_is_never_replaced_by_another_member() {
+    let env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    let _full = env.hold("korath", 0);
+    let _grace = env
+        .app_state
+        .active_provider
+        .try_acquire_connection_no_preempt(&"korath".into(), true, &addr(202), 0, ConnectionKind::Normal, None)
+        .expect("grace");
+    let mut req = env.request(&[], true);
+    req.only = Some(0);
+    req.allow_preempt = false;
+    let result = acquire_group_member(&env.app_state, req).await;
+    assert!(matches!(result, Err(GroupSelectionFailure::Exhausted)));
+}
+
+#[tokio::test]
+async fn only_member_is_tried_despite_open_circuit() {
+    let env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    let key = member_key(&env.group.members[1]);
+    for _ in 0..10 {
+        if matches!(env.app_state.member_health.circuit_view(&key, std::time::Instant::now()), CircuitView::Open { .. })
+        {
+            break;
+        }
+        env.app_state.member_health.record_classified_failure(&key, FailureClass::Stream, std::time::Instant::now());
+    }
+    assert!(matches!(
+        env.app_state.member_health.circuit_view(&key, std::time::Instant::now()),
+        CircuitView::Open { .. }
+    ));
+    let mut req = env.request(&[], true);
+    req.only = Some(1);
+    let acquired = acquire_group_member(&env.app_state, req).await.expect("acquired");
+    assert_eq!((acquired.index, acquired.tier), (1, CapacityTier::Free));
+}
+
+#[tokio::test]
+async fn only_member_in_exclude_fails_at_once() {
+    let mut env = SelectionEnv::new(&[("korath", 1), ("solis", 1)]);
+    env.config.start.timeout_secs = 2;
+    let exclude = [1usize];
+    let mut req = env.request(&exclude, true);
+    req.only = Some(1);
+    let started = tokio::time::Instant::now();
+    let result = acquire_group_member(&env.app_state, req).await;
+    assert!(matches!(result, Err(GroupSelectionFailure::NoCandidate)));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }

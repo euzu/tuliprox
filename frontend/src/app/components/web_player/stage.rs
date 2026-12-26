@@ -164,6 +164,12 @@ impl Wish {
         self.failed_sources.len() <= MAX_FAILED_SOURCES
     }
 
+    /// Notes `source` after a format refusal, or after a source failure of a fixed member.
+    /// `false` when nothing is left to try or the failure gives no reason to try another source.
+    fn next_source_for(&mut self, failure: &TitleFailure, fixed_source: bool, source: Option<u32>) -> bool {
+        (failure.is_about_format() || (fixed_source && failure.is_source_failure())) && self.give_up(source)
+    }
+
     /// Seconds from the start of `part` to the wanted place: a part begins with the keyframe before it.
     fn begin_at(&self, part: Option<WebPlayerPartDto>) -> u32 {
         let ahead = part.zip(self.start_secs).map_or(0, |(part, secs)| secs.saturating_sub(part.offset_secs));
@@ -641,15 +647,15 @@ impl Player {
         }
     }
 
-    /// The picture of `session` ended early. When the format is the reason, the next member of its failover group gets
-    /// a try.
+    /// The picture of `session` ended early. When the format is the reason, or the session plays a fixed
+    /// member and the source failed, the next member of its failover group gets a try.
     fn ended_early(self: &Rc<Self>, session: &WebPlayerSessionDto, failure: TitleFailure) {
         let title = {
             let mut wish = self.wish.borrow_mut();
             if !wish.plays(&session.session_id) {
                 return;
             }
-            wish.title.clone().filter(|_| failure.is_about_format() && wish.give_up(session.source))
+            wish.title.clone().filter(|_| wish.next_source_for(&failure, session.fixed_source, session.source))
         };
         if title.is_some() {
             self.change(title, None, None);
@@ -1203,6 +1209,7 @@ pub fn WebPlayerStage(props: &WebPlayerStageProps) -> Html {
                     session.mode == WebPlayerModeDto::Hls,
                     player.service.library_path(),
                     player.wish.borrow().begin_at(session.part),
+                    session.is_live,
                     move |failure| {
                         let (player, session) = &failing;
                         player.ended_early(session, failure);
@@ -1742,6 +1749,10 @@ mod tests {
         assert!(refused(WebPlayerRefusalDto::UnsupportedAudio).is_about_format());
         assert!(!refused(WebPlayerRefusalDto::SourceFailed).is_about_format());
         assert!(!TitleFailure::Ended(None).is_about_format());
+        assert!(refused(WebPlayerRefusalDto::SourceFailed).is_source_failure());
+        assert!(TitleFailure::Ended(None).is_source_failure());
+        assert!(!TitleFailure::Undecodable.is_source_failure());
+        assert!(!refused(WebPlayerRefusalDto::UnsupportedVideo).is_source_failure());
         assert_eq!(
             Problem::of_failure(refused(WebPlayerRefusalDto::UnsupportedVideo)),
             Problem::Refused(WebPlayerRefusalDto::UnsupportedVideo)
@@ -1764,5 +1775,26 @@ mod tests {
         ] {
             assert!(!Problem::Refused(refusal).can_retry(), "{refusal:?}");
         }
+    }
+
+    #[test]
+    fn a_fixed_source_goes_on_with_the_next_source_when_it_fails() {
+        let refused = |error| TitleFailure::Ended(Some(WebPlayerErrorDto { error }));
+        let mut wish = Wish { title: Some(WebPlayerTitleDto::VirtualId(7)), ..Wish::default() };
+        assert!(!wish.next_source_for(&refused(WebPlayerRefusalDto::SourceFailed), false, Some(7)));
+        assert!(!wish.next_source_for(&TitleFailure::Ended(None), false, Some(7)));
+        assert_eq!(wish.failed_sources, Vec::<u32>::new());
+        assert!(wish.next_source_for(&refused(WebPlayerRefusalDto::SourceFailed), true, Some(7)));
+        assert!(!wish.next_source_for(&refused(WebPlayerRefusalDto::SourceFailed), true, Some(7)), "twice");
+        assert!(wish.next_source_for(&TitleFailure::Ended(None), true, Some(8)));
+        assert!(!wish.next_source_for(&refused(WebPlayerRefusalDto::PlacesTaken), true, Some(9)));
+        assert!(!wish.next_source_for(&refused(WebPlayerRefusalDto::NotFound), true, Some(9)));
+        assert_eq!(wish.failed_sources, vec![7, 8]);
+
+        let mut wish = Wish::default();
+        for source in 1..=64 {
+            assert!(wish.give_up(Some(source)), "{source}");
+        }
+        assert!(!wish.give_up(Some(65)), "the tries stay bounded");
     }
 }

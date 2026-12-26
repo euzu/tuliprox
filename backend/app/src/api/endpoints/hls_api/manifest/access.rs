@@ -267,6 +267,16 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_hls_playback_manifest_re
                     let Some(member_input) = app_state.app_config.get_input_by_name(&member.input_name) else {
                         return Err(StatusCode::NOT_FOUND);
                     };
+                    // A web player session fixed to another member does not go on with the bound one.
+                    let fixed = crate::api::api_utils::failover_group::fixed_member_index_for(
+                        app_state,
+                        group,
+                        None,
+                        Some(access_context.user_session_token.as_str()),
+                    );
+                    if fixed.is_some_and(|index| group.members[index].member_vid != member_vid) {
+                        return Err(StatusCode::NOT_FOUND);
+                    }
                     group_member = Some(member);
                     playback_input = member_input;
                     member_vid.get()

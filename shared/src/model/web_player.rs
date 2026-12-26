@@ -1,4 +1,4 @@
-use crate::model::UserFailoverMemberDto;
+use crate::{defaults::is_false, model::UserFailoverMemberDto};
 use serde::{Deserialize, Serialize};
 
 const MAX_FAILED_SOURCES: usize = 64;
@@ -131,6 +131,9 @@ pub struct WebPlayerSessionDto {
     /// The members of the group in order, when the user may switch the source and there is more than one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<UserFailoverMemberDto>,
+    /// The session asked for one member of a group and plays it or nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_source: bool,
 }
 
 /// Why a title does not start.
@@ -231,11 +234,18 @@ mod tests {
             part: None,
             source: None,
             sources: Vec::new(),
+            fixed_source: false,
         };
         let value = serde_json::to_value(&session).expect("json");
         assert!(value.get("source").is_none());
         assert!(value.get("sources").is_none());
+        assert!(value.get("fixed_source").is_none());
         assert_eq!(serde_json::from_value::<WebPlayerSessionDto>(value).expect("session"), session);
+        let mut fixed = session;
+        fixed.fixed_source = true;
+        let value = serde_json::to_value(&fixed).expect("json");
+        assert_eq!(value.get("fixed_source"), Some(&serde_json::json!(true)));
+        assert_eq!(serde_json::from_value::<WebPlayerSessionDto>(value).expect("session"), fixed);
     }
 
     #[test]

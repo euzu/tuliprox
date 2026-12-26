@@ -304,6 +304,7 @@ struct Planned {
     made: Option<Made>,
     source: Option<u32>,
     sources: Vec<UserFailoverMemberDto>,
+    fixed_source: bool,
 }
 
 /// HLS made on this server.
@@ -418,14 +419,15 @@ async fn plan_item(
         None => None,
     };
     let is_live_without_archive = item.header.item_type.is_live() && archive.is_none();
-    let (played_vid, source, sources, facts, way, item_type) = match (&resolved, is_live_without_archive) {
+    let (played_vid, source, sources, facts, way, item_type, fixed_source) = match (&resolved, is_live_without_archive)
+    {
         (ResolvedStreamTarget::Member { group, index }, true)
             if group.members.get(*index).is_some_and(|member| !failed_sources.contains(&member.member_vid.get())) =>
         {
             let facts = title_facts(app_state, &item);
             let way = decide(&facts, client)?;
             let sources = group_sources(app_state, user, target, group, Some(virtual_id), &name);
-            (virtual_id, Some(virtual_id), sources, facts, way, item.header.item_type)
+            (virtual_id, Some(virtual_id), sources, facts, way, item.header.item_type, group.members.len() > 1)
         }
         (ResolvedStreamTarget::Group(group) | ResolvedStreamTarget::Member { group, .. }, true) => {
             let chosen = plan_group_live(app_state, target.id, group, client, failed_sources).await?;
@@ -437,12 +439,13 @@ async fn plan_item(
                 chosen.facts,
                 chosen.way,
                 chosen.item.header.item_type,
+                chosen.played_vid != group.group_vid.get() && group.members.len() > 1,
             )
         }
         _ => {
             let facts = title_facts(app_state, &item);
             let way = decide(&facts, client)?;
-            (virtual_id, None, Vec::new(), facts, way, item.header.item_type)
+            (virtual_id, None, Vec::new(), facts, way, item.header.item_type, false)
         }
     };
     // The cutter needs a transport stream: an archive template that leads to a playlist
@@ -490,6 +493,7 @@ async fn plan_item(
         is_live,
         source,
         sources,
+        fixed_source,
     })
 }
 
@@ -519,6 +523,7 @@ async fn plan_recording(
         title: PlayerTitle::Recording(Arc::new(recording)),
         source: None,
         sources: Vec::new(),
+        fixed_source: false,
     })
 }
 
@@ -614,7 +619,7 @@ async fn start_for(
             _ => Err(WebPlayerRefusalDto::NotFound),
         },
     };
-    let Planned { title, mode, file, name, is_live, made, source, sources } = match planned {
+    let Planned { title, mode, file, name, is_live, made, source, sources, fixed_source } = match planned {
         Ok(planned) => planned,
         Err(refusal) => return refuse(refusal),
     };
@@ -679,6 +684,7 @@ async fn start_for(
         part,
         source,
         sources,
+        fixed_source,
     })
     .into_response();
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -890,6 +896,22 @@ pub(super) async fn open_title(
     })
 }
 
+/// Whether the session title is one member of a group with more than one member, without an archive.
+async fn session_is_fixed_member(app_state: &Arc<AppState>, session: &PlayerSession) -> bool {
+    let PlayerTitle::Playlist(item) = &session.title else { return false };
+    if item.archive.is_some() {
+        return false;
+    }
+    let Some(target) = app_state.app_config.get_target_by_id(session.target_id) else { return false };
+    matches!(
+        classify_virtual_id(&app_state.app_config, &app_state.playlists, &target, VirtualId::new(item.virtual_id))
+            .await,
+        ResolvedStreamTarget::Member { group, index }
+            if group.members.len() > 1
+                && group.members.get(index).is_some_and(|member| member.member_vid.get() == item.virtual_id)
+    )
+}
+
 /// The first playlist waits for a segment. Its error is that of a refused start.
 async fn segment_response(segments: &PlayerSegments, file: &str, is_head: bool) -> Response {
     let private = (header::CACHE_CONTROL, "private, no-store");
@@ -934,12 +956,16 @@ async fn play(
     let is_head = method == Method::HEAD;
     let mut response = match (&session.title, app_state.player_sessions.segments(&id)) {
         (PlayerTitle::Playlist(item), None) => {
+            let fixed_member = session_is_fixed_member(&app_state, &session).await;
             match open_title(&app_state, &id, &session, item, fingerprint, &headers, is_head).await {
                 // A stop that came while the source was opened found nothing to close.
                 Ok(response) if app_state.player_sessions.get(&id).is_none() => {
                     drop(response);
                     close_streams(&app_state, &session.username, &id).await;
                     StatusCode::NOT_FOUND.into_response()
+                }
+                Ok(response) if fixed_member && !response.status().is_success() => {
+                    refuse(WebPlayerRefusalDto::SourceFailed)
                 }
                 Ok(response) => response,
                 Err(status) => status.into_response(),

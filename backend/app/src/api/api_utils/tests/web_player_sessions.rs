@@ -1,5 +1,5 @@
 use super::{
-    group_playback_support::{first_segment_url, member_ts, GroupPlaybackEnv},
+    group_playback_support::{disable_burst, first_segment_url, has_pid, member_ts, read_body_until, GroupPlaybackEnv},
     support::FakeOriginMode,
 };
 use crate::{
@@ -16,8 +16,8 @@ use axum::{
     response::Response,
 };
 use shared::model::{
-    permission::Permission, ProxyType, UserId, WebAuthConfigDto, WebPlayerErrorDto, WebPlayerModeDto,
-    WebPlayerRefusalDto, WebPlayerSessionDto, WebUiConfigDto,
+    permission::Permission, FailoverGroupRuntimeConfig, ProxyType, UserId, WebAuthConfigDto, WebPlayerErrorDto,
+    WebPlayerModeDto, WebPlayerRefusalDto, WebPlayerSessionDto, WebUiConfigDto,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tower::ServiceExt;
@@ -541,4 +541,192 @@ async fn hidden_group_returns_not_found_for_group_and_members() {
             (StatusCode::NOT_FOUND, WebPlayerRefusalDto::NotFound)
         );
     }
+}
+
+/// `seconds` of video on `video_pid` with two clock values each second.
+fn clocked_ts_for(video_pid: u16, seconds: u64) -> Vec<u8> {
+    let clock = |half_seconds: u64| {
+        let base = half_seconds * 45_000;
+        let mut packet =
+            vec![0x47, u8::try_from(video_pid >> 8).expect("pid"), u8::try_from(video_pid & 0xFF).expect("pid")];
+        packet.extend([0x20, 183, 0x10]);
+        packet.extend_from_slice(&u32::try_from(base >> 1).expect("short stream").to_be_bytes());
+        packet.extend([0x7E, 0]);
+        packet.resize(188, 0xFF);
+        packet
+    };
+    (0..seconds)
+        .flat_map(|second| [member_ts(video_pid, 4), clock(second * 2), clock(second * 2 + 1)])
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+async fn wait_for_endlist(player: &PlayerEnv, url: &str) -> String {
+    for _ in 0..150 {
+        let response = player.env.get(url).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = GroupPlaybackEnv::response_text(response).await;
+        if text.contains("#EXT-X-ENDLIST") {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the playlist never ended");
+}
+
+#[tokio::test]
+async fn fixed_member_transport_stream_failure_is_refused_and_group_still_fails_over() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .origin_status("korath", 503)
+        .channel_unavailable_video()
+        .with_member_video_codecs(&[Some("hevc"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let notices = &player.env.app_state.app_config.custom_stream_response;
+    let mut videos = notices.load_full().expect("notice videos").as_ref().clone();
+    videos.provider_connections_exhausted.clone_from(&videos.channel_unavailable);
+    notices.store(Some(Arc::new(videos)));
+    let korath_vid = player.env.member_vid("korath");
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(korath_vid));
+    assert!(session.fixed_source);
+    assert!(session.url.ends_with(&format!("/{korath_vid}.m3u8")), "url={}", session.url);
+    assert_eq!(
+        refusal(player.env.get(&session.url).await).await,
+        (StatusCode::BAD_GATEWAY, WebPlayerRefusalDto::SourceFailed)
+    );
+    assert_eq!((player.env.origin_hits("korath"), player.env.origin_hits("solis")), (1, 0));
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
+
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .origin_status("solis", 503)
+        .origin_mode("korath", FakeOriginMode::TsThenStall(clocked_ts(3)))
+        .with_member_video_codecs(&[None, Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(player.env.group_vid));
+    assert!(!session.fixed_source);
+    let playlist = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    assert!(playlist.contains("seg-0.ts"), "{playlist}");
+    assert_eq!((player.env.origin_hits("solis"), player.env.origin_hits("korath")), (1, 1));
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
+}
+
+#[tokio::test]
+async fn fixed_member_hls_failure_is_refused_and_group_and_member_clients_still_fail_over() {
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"])
+        .hls()
+        .origin_mode("xandar", FakeOriginMode::EmptyBody)
+        .with_member_video_codecs(&[Some("hevc"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let xandar_vid = player.env.member_vid("xandar");
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(xandar_vid));
+    assert!(session.fixed_source);
+    assert!(session.url.ends_with(&format!("/{xandar_vid}.m3u8")), "url={}", session.url);
+    assert_eq!(
+        refusal(player.env.get(&session.url).await).await,
+        (StatusCode::BAD_GATEWAY, WebPlayerRefusalDto::SourceFailed)
+    );
+    assert_eq!((player.env.origin_hits("xandar"), player.env.origin_hits("solis")), (1, 0));
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
+
+    let env = GroupPlaybackEnv::builder(&["solis", "xandar"])
+        .hls()
+        .origin_mode("solis", FakeOriginMode::EmptyBody)
+        .with_member_video_codecs(&[None, Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(player.env.group_vid));
+    assert!(!session.fixed_source);
+    let manifest = player.env.get(&session.url).await;
+    assert_eq!(manifest.status(), StatusCode::OK);
+    assert!(GroupPlaybackEnv::response_text(manifest).await.starts_with("#EXTM3U"));
+    assert_eq!((player.env.origin_hits("solis"), player.env.origin_hits("xandar")), (1, 1));
+
+    player.update_viewer(|user| user.proxy = ProxyType::Reverse(None));
+    let solis_vid = player.env.member_vid("solis");
+    assert_eq!(player.env.get_hls_manifest(solis_vid).await.status(), StatusCode::OK);
+    assert_eq!((player.env.origin_hits("solis"), player.env.origin_hits("xandar")), (2, 2));
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
+}
+
+#[tokio::test]
+async fn fixed_member_running_transport_stream_ends_without_switching() {
+    const SOLIS_PID: u16 = 0x100;
+    const KORATH_PID: u16 = 0x200;
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .channel_unavailable_video()
+        .origin_mode("korath", FakeOriginMode::FixedBytes(clocked_ts_for(KORATH_PID, 9)))
+        .origin_mode("solis", FakeOriginMode::TsStream(clocked_ts_for(SOLIS_PID, 9)))
+        .with_member_video_codecs(&[Some("hevc"), Some("h264")]);
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(player.env.member_vid("korath")));
+    assert!(session.fixed_source);
+
+    let playlist = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    assert!(playlist.contains("seg-0.ts"), "{playlist}");
+    let ended = wait_for_endlist(&player, &session.url).await;
+    let base = session.url.rsplit_once('/').expect("path").0;
+    for file in ended.lines().filter(|line| line.contains(".ts")) {
+        let segment = player.env.get(&format!("{base}/{file}")).await;
+        let data = axum::body::to_bytes(segment.into_body(), usize::MAX).await.expect("segment");
+        assert!(has_pid(&data, KORATH_PID) && !has_pid(&data, SOLIS_PID), "no other member and no notice video");
+    }
+    assert_eq!((player.env.origin_hits("korath"), player.env.origin_hits("solis")), (1, 0));
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
+}
+
+#[tokio::test]
+async fn shared_stream_switches_for_ordinary_viewer_and_ends_fixed_member_session() {
+    const SOLIS_PID: u16 = 0x100;
+    const KORATH_PID: u16 = 0x200;
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .share_ts()
+        .with_qos("korath", 2, 95)
+        .with_qos("solis", 1, 20)
+        .origin_mode("korath", FakeOriginMode::TsThenStall(clocked_ts_for(KORATH_PID, 9)))
+        .origin_mode("solis", FakeOriginMode::TsStream(clocked_ts_for(SOLIS_PID, 9)))
+        .with_member_video_codecs(&[Some("hevc"), Some("h264")])
+        .with_failover(FailoverGroupRuntimeConfig {
+            no_data_timeout_secs: 3,
+            max_outage_secs: 10,
+            ..Default::default()
+        });
+    let player = PlayerEnv::new(env.build().await, 2, true);
+    disable_burst(&player.env);
+
+    let session = player.started(player.env.group_vid, None).await;
+    assert_eq!(session.source, Some(player.env.member_vid("korath")));
+    assert!(session.fixed_source);
+    let playlist = GroupPlaybackEnv::response_text(player.env.get(&session.url).await).await;
+    assert!(playlist.contains("seg-0.ts"), "{playlist}");
+    assert_eq!(player.env.origin_hits("korath"), 1);
+
+    player.update_viewer(|user| user.proxy = ProxyType::Reverse(None));
+    let ordinary = player.env.get_xtream_live(player.env.group_vid).await;
+    assert_eq!(ordinary.status(), StatusCode::OK);
+    assert_eq!(player.env.origin_hits("korath"), 1, "the ordinary viewer joins the shared stream");
+    let ordinary_read =
+        tokio::spawn(read_body_until(ordinary, Duration::from_secs(15), |read| has_pid(read, SOLIS_PID)));
+
+    let ended = wait_for_endlist(&player, &session.url).await;
+    assert!(ended.contains("#EXT-X-ENDLIST"), "{ended}");
+    let (body, stream_ended) = ordinary_read.await.expect("ordinary read");
+    assert!(
+        has_pid(&body, SOLIS_PID),
+        "the ordinary viewer goes on with the next member: len={} ended={stream_ended} solis_hits={} korath_hits={}",
+        body.len(),
+        player.env.origin_hits("solis"),
+        player.env.origin_hits("korath")
+    );
+    assert!(!stream_ended, "the ordinary viewer goes on with the next member");
+    assert_eq!((player.env.origin_hits("korath"), player.env.origin_hits("solis")), (1, 1));
+    assert_eq!(player.stop(&session).await, StatusCode::NO_CONTENT);
+    player.wait_for_free_slots().await;
 }

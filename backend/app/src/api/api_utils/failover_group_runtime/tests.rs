@@ -22,11 +22,11 @@ mod switcher {
         api_utils::tests::group_playback_support::{
             disable_burst, first_keyframe_pcr, member_pcr_gop, member_ts, FakeOriginMode, GroupPlaybackEnv,
         },
-        model::{BoxedProviderStream, StreamError},
+        model::{BoxedProviderStream, PlayerItem, PlayerSession, PlayerTitle, StreamError},
     };
     use bytes::Bytes;
     use futures::StreamExt;
-    use shared::model::{FailoverGroupRuntimeConfig, SwitchReason};
+    use shared::model::{FailoverGroupRuntimeConfig, PlaylistItemType, SwitchReason};
     use std::{
         sync::Arc,
         task::{Context, Poll},
@@ -1194,5 +1194,107 @@ mod switcher {
             matches!(poll_res, GroupPoll::Ended(GroupEnd::Eof)),
             "FirstRap without PAT must end directly without emitting data, got {poll_res:?}"
         );
+    }
+
+    /// A switcher whose fingerprint and session token carry a web player session fixed to solis.
+    async fn fixed_switcher() -> (GroupPlaybackEnv, GroupSwitcher) {
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .origin_mode("korath", FakeOriginMode::TsStream(member_ts(0x200, 4)))
+            .build()
+            .await;
+        disable_burst(&env);
+        let solis_vid = env.member_vid("solis");
+        let session_id = env
+            .app_state
+            .player_sessions
+            .start(
+                PlayerSession {
+                    username: "viewer".to_string(),
+                    admin: None,
+                    claims: None,
+                    target_id: env.target.id,
+                    title: PlayerTitle::Playlist(PlayerItem {
+                        virtual_id: solis_vid,
+                        item_type: PlaylistItemType::Live,
+                        extension: "ts".to_string(),
+                        archive: None,
+                    }),
+                },
+                None,
+                4,
+            )
+            .expect("player session");
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer");
+        let ctx = GroupFailoverContext {
+            app_state: Arc::clone(&env.app_state),
+            target: Arc::clone(&env.target),
+            target_name: env.target.name.as_str().into(),
+            group: Arc::clone(&env.group_record),
+            playback: shared::model::FailoverGroupPlayback {
+                failover: FailoverGroupRuntimeConfig::default(),
+                ..shared::model::FailoverGroupsConfig::default().playback(None)
+            },
+            user: (*user).clone(),
+            fingerprint: crate::auth::Fingerprint::new(
+                "fp".to_string(),
+                "127.0.0.1".to_string(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            )
+            .with_tp_session_id(Some(Arc::from(session_id.as_str()))),
+            req_headers: axum::http::HeaderMap::new(),
+            session_token: Arc::from(format!("tp:{session_id}|viewer|{solis_vid}")),
+            connection_kind: tuliprox_session::active_provider_manager::ConnectionKind::Normal,
+            connection_permission: shared::model::UserConnectionPermission::Allowed,
+            share_stream: false,
+            base_channel: shared::model::StreamChannel::default(),
+            shared_key: None,
+            recording_slot: None,
+        };
+        (env, GroupSwitcher::new(driver_from_config(ctx)))
+    }
+
+    #[tokio::test]
+    async fn fixed_member_does_not_switch_automatically_but_a_manual_switch_still_works() {
+        let (env, mut switcher) = fixed_switcher().await;
+        let mut host = FakeHost::new(futures::stream::empty().boxed(), false);
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match poll(&mut switcher, &mut host).await {
+                    GroupPoll::Data(_) | GroupPoll::Keepalive(_) => {
+                        assert_eq!(host.installed, 0, "unexpectedly installed a member");
+                    }
+                    GroupPoll::Ended(end) => return end,
+                    GroupPoll::Pending => {}
+                }
+            }
+        })
+        .await;
+        assert!(matches!(ended, Ok(GroupEnd::SwitchFailed { reason: SwitchReason::UpstreamEof })));
+        assert_eq!(switcher.driver.current, 0);
+        assert_eq!(env.origin_hits("korath"), 0);
+
+        let (env, mut switcher) = fixed_switcher().await;
+        let mut host = FakeHost::new(futures::stream::pending().boxed(), false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sender = switcher.switch_sender();
+        sender.send(ManualSwitchCommand { target_member_vid: env.member_vid("korath"), respondent: tx }).expect("send");
+        let switch_done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match poll(&mut switcher, &mut host).await {
+                    GroupPoll::Data(_) | GroupPoll::Keepalive(_) => {
+                        if host.installed > 0 {
+                            break;
+                        }
+                    }
+                    GroupPoll::Ended(end) => panic!("ended unexpectedly: {end:?}"),
+                    GroupPoll::Pending => {}
+                }
+            }
+        })
+        .await;
+        assert!(switch_done.is_ok(), "manual switch within timeout");
+        assert_eq!(switcher.driver.current, 1);
+        assert_eq!(rx.await.expect("response"), Ok(()));
+        assert_eq!(env.origin_hits("korath"), 1);
     }
 }

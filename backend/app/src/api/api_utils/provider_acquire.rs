@@ -3,10 +3,10 @@ use super::{
     cleanup_failed_detected_catchup_hls, connection_priority_for_kind, create_stream_response_details,
     detected_catchup_hls_response,
     failover_group::{
-        acquire_group_member, excluded_members, group_playback_settings, group_representative, group_shared_key,
-        open_failure_class, open_group_member, reserved_group_member, shared_group_plays_other_member,
-        wait_for_user_capacity, GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember,
-        PlaybackSource, ProbedPayload,
+        acquire_group_member, excluded_members, fixed_member_index_for, group_playback_settings, group_representative,
+        group_shared_key, open_failure_class, open_group_member, reserved_group_member,
+        shared_group_plays_other_member, wait_for_user_capacity, GroupOpenRequest, GroupSelectionFailure,
+        GroupSelectionRequest, OpenedGroupMember, PlaybackSource, ProbedPayload,
     },
     failover_group_runtime::{GroupFailoverContext, GroupFailoverDriver, GroupFailoverStream},
     get_session_reservation_ttl_secs, get_stream_options, is_socket_bound_playback_session, is_stream_share_enabled,
@@ -893,6 +893,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 .map(|handle| Arc::clone(&handle.close_reason));
             let mut reserved = preacquired_provider_handle
                 .and_then(|handle| reserved_group_member(group, &stream_channel.input_name, *prefer, handle));
+            let fixed_member = fixed_member_index_for(app_state, group, Some(fingerprint), Some(session_token));
             let mut exclude: Vec<usize> = Vec::new();
             let mut demoted_inputs: Vec<Arc<str>> = Vec::new();
             let mut opened: Option<OpenedGroupMember> = None;
@@ -910,6 +911,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                     exclude: &excluded,
                     demoted_inputs: &demoted_inputs,
                     prefer: if attempt == 0 { *prefer } else { None },
+                    only: fixed_member,
                     ..GroupSelectionRequest::new(
                         target.name.as_str(),
                         group,
@@ -996,8 +998,8 @@ pub(crate) async fn stream_response_with_provider_handle(
                     reason: ConnectFailureReason::ProviderConnectionsExhausted,
                     failure_stage: FailureStage::ProviderOpen,
                 });
-                // A recording must not capture the notice video.
-                let response = if is_recording {
+                // A recording must not capture the notice video, and a web player goes on with its next source.
+                let response = if is_recording || fixed_member.is_some() {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 } else {
                     create_custom_video_stream_response(

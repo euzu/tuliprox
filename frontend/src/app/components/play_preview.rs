@@ -22,6 +22,8 @@ use yew::{platform::spawn_local, prelude::*};
 
 /// What the routes behind the dialog demand.
 pub const PLAY_PERMISSION: Permission = Permission::PlaylistRead;
+/// How many sources of a group the browser may fail at, the server takes no more.
+const MAX_FAILED_SOURCES: usize = 64;
 
 /// Whether an entry is something to play. The server decides how, and whether this browser can.
 const fn is_playable(item_type: PlaylistItemType) -> bool {
@@ -93,7 +95,13 @@ impl Playback {
     fn give_up(&mut self, source: Option<u32>) -> bool {
         let Some(source) = source.filter(|source| !self.failed_sources.contains(source)) else { return false };
         self.failed_sources.push(source);
-        true
+        self.failed_sources.len() <= MAX_FAILED_SOURCES
+    }
+
+    /// Notes `source` after a format refusal, or after a source failure of a fixed member.
+    /// `false` when nothing is left to try or the failure gives no reason to try another source.
+    fn next_source_for(&mut self, failure: &TitleFailure, fixed_source: bool, source: Option<u32>) -> bool {
+        (failure.is_about_format() || (fixed_source && failure.is_source_failure())) && self.give_up(source)
     }
 }
 
@@ -180,12 +188,18 @@ impl Runner {
         if self.playback.borrow().session.as_deref() != Some(session.session_id.as_str()) {
             return;
         }
-        if failure.is_about_format() && self.playback.borrow_mut().give_up(session.source) {
+        if self.playback.borrow_mut().next_source_for(&failure, session.fixed_source, session.source) {
             self.start(target);
             return;
         }
-        self.end();
-        self.phase.set(Phase::Failed(Problem::of_failure(failure)));
+        self.show_problem(session, Problem::of_failure(failure));
+    }
+
+    fn show_problem(&self, session: &WebPlayerSessionDto, problem: Problem) {
+        if self.playback.borrow().session.as_deref() == Some(session.session_id.as_str()) {
+            self.end();
+            self.phase.set(Phase::Failed(problem));
+        }
     }
 }
 
@@ -235,14 +249,15 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
                     session.mode == WebPlayerModeDto::Hls,
                     runner.service.library_path(),
                     0,
+                    session.is_live,
                     move |failure| failing.fail(&failed, &failed_target, failure),
                 );
                 let heartbeat = Interval::new(session.heartbeat_secs.max(1) * 1000, move || {
-                    let (runner, session, target) = (Rc::clone(&runner), Rc::clone(&session), target.clone());
+                    let (runner, session) = (Rc::clone(&runner), Rc::clone(&session));
                     spawn_local(async move {
                         // A failed request is tried again with the next beat.
                         if matches!(runner.service.heartbeat(&session.session_id).await, Ok(false)) {
-                            runner.fail(&session, &target, TitleFailure::Ended(None));
+                            runner.show_problem(&session, Problem::Playback);
                         }
                     });
                 });
@@ -302,6 +317,7 @@ pub fn PlayPreviewDialog(props: &PlayPreviewDialogProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::{WebPlayerErrorDto, WebPlayerRefusalDto};
 
     #[test]
     fn a_target_needs_a_title_an_id_and_something_to_play() {
@@ -352,5 +368,24 @@ mod tests {
         assert!(!playback.give_up(Some(7)));
         playback.end();
         assert!(playback.give_up(Some(7)), "the next entry starts afresh");
+    }
+
+    #[test]
+    fn a_fixed_source_goes_on_with_the_next_source_when_it_fails() {
+        let refused = |error| TitleFailure::Ended(Some(WebPlayerErrorDto { error }));
+        let mut playback = Playback::default();
+        assert!(!playback.next_source_for(&refused(WebPlayerRefusalDto::SourceFailed), false, Some(7)));
+        assert!(!playback.next_source_for(&TitleFailure::Ended(None), false, Some(7)));
+        assert_eq!(playback.failed_sources, Vec::<u32>::new());
+        assert!(playback.next_source_for(&refused(WebPlayerRefusalDto::SourceFailed), true, Some(7)));
+        assert!(playback.next_source_for(&TitleFailure::Ended(None), true, Some(8)));
+        assert!(!playback.next_source_for(&refused(WebPlayerRefusalDto::PlacesTaken), true, Some(9)));
+        assert_eq!(playback.failed_sources, vec![7, 8]);
+
+        let mut playback = Playback::default();
+        for source in 1..=64 {
+            assert!(playback.give_up(Some(source)), "{source}");
+        }
+        assert!(!playback.give_up(Some(65)), "the tries stay bounded");
     }
 }

@@ -8,8 +8,9 @@ mod tests;
 use super::{
     connection_priority_for_kind,
     failover_group::{
-        acquire_group_member, excluded_members, open_group_member, record_member_failure, GroupOpenRequest,
-        GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember, ProbedPayload,
+        acquire_group_member, end_fixed_member_streams, excluded_members, fixed_member_index_for, open_group_member,
+        record_member_failure, GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest, OpenedGroupMember,
+        ProbedPayload,
     },
     get_stream_options, StreamResponseMode,
 };
@@ -455,6 +456,10 @@ async fn adopt_member(
                 Some(member_info),
             )
             .await;
+        if reason != SwitchReason::Manual {
+            // Web player sessions fixed to another member end instead of going on with the new one.
+            end_fixed_member_streams(app_state, &ctx.group, member_vid).await;
+        }
     }
     app_state
         .active_users
@@ -477,6 +482,7 @@ fn make_selection_request<'a>(
     exclude: &'a [usize],
     demoted_inputs: &'a [Arc<str>],
     prefer: Option<usize>,
+    only: Option<usize>,
 ) -> GroupSelectionRequest<'a> {
     GroupSelectionRequest {
         mode,
@@ -484,6 +490,7 @@ fn make_selection_request<'a>(
         exclude,
         demoted_inputs,
         prefer,
+        only,
         allow_preempt: false,
         ..GroupSelectionRequest::new(
             &ctx.target_name,
@@ -532,6 +539,13 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
     // account (auth, capacity) or delivers nothing that can be spliced.
     let mut hard_exclude: Vec<usize> = Vec::new();
     let mut round_pause = NO_CANDIDATE_RETRY_INTERVAL;
+    // A shared producer keeps its failover for every viewer. A direct stream of a web player
+    // session fixed to one member only ever reopens that member, and a manual switch is exempt.
+    let only = if reason == SwitchReason::Manual || ctx.shared_key.is_some() {
+        None
+    } else {
+        fixed_member_index_for(app_state, &ctx.group, Some(&ctx.fingerprint), Some(&ctx.session_token))
+    };
     if let Some(key) = &ctx.shared_key {
         // Subscribers stay while the failed member's slot is given back. Without the expected
         // allocation the shared stream is no longer this one's and nothing may be switched.
@@ -544,12 +558,12 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
         }
     }
     loop {
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline || only.is_some_and(|only| exclude.contains(&only)) {
             break;
         }
         let wanted = prefer.take();
         let excluded = excluded_members(app_state, &ctx.group, &ctx.user, priority, &exclude);
-        let req = make_selection_request(&ctx, mode.clone(), priority, &excluded, &demoted_inputs, wanted);
+        let req = make_selection_request(&ctx, mode.clone(), priority, &excluded, &demoted_inputs, wanted, only);
         let acquired = match tokio::time::timeout_at(deadline, acquire_group_member(app_state, req)).await {
             Ok(Ok(acquired)) => acquired,
             Ok(Err(GroupSelectionFailure::Exhausted)) => {
@@ -560,7 +574,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
                 continue;
             }
             Ok(Err(GroupSelectionFailure::NoCandidate)) => {
-                if reason == SwitchReason::Manual {
+                if reason == SwitchReason::Manual || only.is_some() {
                     break;
                 }
                 // Every other member failed in this switch: start a new round over them after a
@@ -605,7 +619,7 @@ async fn switch_member(ctx: Arc<GroupFailoverContext>, request: SwitchRequest) -
     }
     if reason == SwitchReason::Manual {
         let all_others: Vec<usize> = (0..ctx.group.members.len()).filter(|&i| i != previous).collect();
-        let restore_req = make_selection_request(&ctx, mode, priority, &all_others, &[], Some(previous));
+        let restore_req = make_selection_request(&ctx, mode, priority, &all_others, &[], Some(previous), None);
         if let Ok(mut acquired) = acquire_group_member(app_state, restore_req).await {
             if acquired.index == previous {
                 let open_deadline = tokio::time::Instant::now() + RUNTIME_OPEN_TIMEOUT;

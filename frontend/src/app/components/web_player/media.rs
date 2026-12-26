@@ -91,7 +91,15 @@ extern "C" {
     fn choose_subtitle(this: &TracksHandle, id: Option<&str>);
 
     fn capabilities() -> String;
-    fn attach(video: &Element, url: &str, is_hls: bool, library: &str, begin_at: u32, on_failure: &Callback) -> Handle;
+    fn attach(
+        video: &Element,
+        url: &str,
+        is_hls: bool,
+        library: &str,
+        begin_at: u32,
+        is_live: bool,
+        on_failure: &Callback,
+    ) -> Handle;
     #[wasm_bindgen(js_name = onLeave)]
     fn on_leave(callback: &Callback) -> Handle;
     #[wasm_bindgen(js_name = stopOnLeave)]
@@ -180,6 +188,15 @@ impl TitleFailure {
             Self::Ended(None) => false,
         }
     }
+
+    /// Whether the source failed or ended, with no format reason.
+    pub const fn is_source_failure(&self) -> bool {
+        match self {
+            Self::Ended(Some(answer)) => matches!(answer.error, WebPlayerRefusalDto::SourceFailed),
+            Self::Ended(None) => true,
+            Self::Undecodable => false,
+        }
+    }
 }
 
 impl Attached {
@@ -189,12 +206,13 @@ impl Attached {
         is_hls: bool,
         library: &str,
         begin_at: u32,
+        is_live: bool,
         mut on_failure: impl FnMut(TitleFailure) + 'static,
     ) -> Self {
         let callback = Callback::new(move |answer: JsValue| {
             on_failure(TitleFailure::parse(answer.as_string().as_deref()));
         });
-        Self { handle: attach(video, url, is_hls, library, begin_at, &callback), _callback: callback }
+        Self { handle: attach(video, url, is_hls, library, begin_at, is_live, &callback), _callback: callback }
     }
 
     pub fn page_leave(mut on_leave_page: impl FnMut() + 'static) -> Self {

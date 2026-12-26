@@ -1127,6 +1127,10 @@ start a new session with another `start_secs` and `replaces`.
 `sources` (array, omitted when empty) lists the members of the group in the shape of `members` in
 `GET /api/v1/me/channels/{vid}/failover-members`. It needs the right `player_features.source_switch` and a group with more
 than one member. `current` marks the member that plays; no member is marked while the group has not picked one yet.
+`fixed_source` (boolean, omitted when false) is only there when the session asked for one member of a group with more
+than one member. That member plays or nothing: when it cannot be opened or fails while running, add its `source` to
+`failed_sources` and start again, like for a format the browser cannot play. A session of the group itself keeps the
+server failover and does not try the members one by one.
 
 `mode` is `hls` or `direct` (one file with range requests). `url` is a path on this server. It works without the sign-in
 token, because a video element cannot send one, so treat the session id like a password.

@@ -13,9 +13,10 @@ use crate::{
     api::{
         api_utils::{
             blocks_new_playback, connection_priority_for_kind, effective_playback_id_for_user,
-            failover_group::record_member_failure, get_hls_playback_ttl_secs, group_playback_settings,
-            is_running_playback, record_connect_failed_attempt, resolve_stalker_stream_for_account,
-            select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt, GroupSelectionRequest,
+            failover_group::{fixed_member_index_for, record_member_failure},
+            get_hls_playback_ttl_secs, group_playback_settings, is_running_playback, record_connect_failed_attempt,
+            resolve_stalker_stream_for_account, select_provider_stream_url, stalker_stream_kind, ConnectFailedAttempt,
+            GroupSelectionRequest,
         },
         model::{AppState, CustomVideoStreamType, PlaybackLeaseRef, UserSession},
     },
@@ -250,6 +251,12 @@ pub(in crate::api) async fn handle_hls_stream_request(
             let req = GroupSelectionRequest {
                 mode,
                 prefer: prefer_member,
+                only: fixed_member_index_for(
+                    app_state,
+                    &group,
+                    Some(fingerprint),
+                    session_token_hint.or_else(|| user_session.map(|session| session.token.as_str())),
+                ),
                 allow_provider_grace: playback.allow_provider_grace,
                 bypass_maintenance: user.is_recording_proxy_user(),
                 allow_preempt: false,
@@ -740,6 +747,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
         let req = GroupSelectionRequest {
             mode,
             prefer: prefer_member,
+            only: fixed_member_index_for(app_state, &group, Some(fingerprint), Some(user_session_token.as_str())),
             lease: Some(PlaybackLeaseRef::new(user_session_token.as_str(), playback_kind)),
             allow_provider_grace: playback.allow_provider_grace,
             bypass_maintenance: user.is_recording_proxy_user(),
@@ -1768,6 +1776,12 @@ pub(crate) async fn switch_legacy_hls_group_member(
         prefer: match trigger {
             LegacySwitchTrigger::Automatic { .. } => None,
             LegacySwitchTrigger::Manual { target_index } => Some(target_index),
+        },
+        only: match trigger {
+            LegacySwitchTrigger::Automatic { .. } => {
+                fixed_member_index_for(app_state, &group, Some(fingerprint), Some(session_token))
+            }
+            LegacySwitchTrigger::Manual { .. } => None,
         },
         lease: Some(PlaybackLeaseRef::new(session_token, PlaybackKind::LiveHls)),
         allow_provider_grace: playback.allow_provider_grace,

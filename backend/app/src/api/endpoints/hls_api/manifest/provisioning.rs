@@ -9,9 +9,10 @@ use crate::{
     api::{
         api_utils::{
             connection_priority_for_kind, create_m3u_catchup_session_key,
-            create_playback_session_fingerprint_with_identity, failover_group::SelectionMode, get_hls_session_ttl_secs,
-            resolve_playback_request_admission, resolve_stalker_stream_for_account, select_provider_stream_url,
-            EvictionReentryGuard,
+            create_playback_session_fingerprint_with_identity,
+            failover_group::{fixed_member_index_for, SelectionMode},
+            get_hls_session_ttl_secs, resolve_playback_request_admission, resolve_stalker_stream_for_account,
+            select_provider_stream_url, EvictionReentryGuard,
         },
         model::{
             hls_custom_video_manifest_response_with_virtual_id, hls_provisioning_discontinuity_sequence,
@@ -241,6 +242,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_reserve_hls_virtual_entry_or
         let req = crate::api::api_utils::GroupSelectionRequest {
             mode,
             prefer,
+            only: fixed_member_index_for(app_state, &group, Some(fingerprint), Some(session_token.as_str())),
             lease: Some(PlaybackLeaseRef::new(session_owner, playback_kind)),
             allow_provider_grace: playback.allow_provider_grace,
             bypass_maintenance: user.is_recording_proxy_user(),

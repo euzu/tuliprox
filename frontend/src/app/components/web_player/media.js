@@ -58,7 +58,8 @@ let sound;
 // onFailure is called at most once, after hls.js gave up recovering, with the answer of the server if there is one,
 // or with UNDECODABLE when the browser cannot show the picture or play the sound.
 // A film that is cut by the server starts at the keyframe before the wanted place, which is `beginAt` seconds further.
-export function attach(video, url, isHls, librarySrc, beginAt, onFailure) {
+// A channel has no end (`isLive`), so its source broke off when the browser reports one.
+export function attach(video, url, isHls, librarySrc, beginAt, isLive, onFailure) {
   let waiting = beginAt > 0;
   let hls;
   let closed = false;
@@ -89,6 +90,7 @@ export function attach(video, url, isHls, librarySrc, beginAt, onFailure) {
     brokenAt = at;
     goOnAt = skip > 0 ? at + skip : undefined;
   };
+  const onEnd = () => { if (isLive) fail(); };
   // The browser pauses a video it cannot decode; only a pause without an error is the wish of the viewer.
   let wanted = true;
   const onPlay = () => { wanted = true; };
@@ -96,6 +98,7 @@ export function attach(video, url, isHls, librarySrc, beginAt, onFailure) {
   const onVolume = () => { sound = { volume: video.volume, muted: video.muted }; };
   if (sound) Object.assign(video, sound);
   video.addEventListener('error', onError);
+  video.addEventListener('ended', onEnd);
   video.addEventListener('volumechange', onVolume);
   video.addEventListener('play', onPlay);
   video.addEventListener('pause', onPause);
@@ -105,6 +108,7 @@ export function attach(video, url, isHls, librarySrc, beginAt, onFailure) {
     closed = true;
     clearTimeout(patience);
     video.removeEventListener('error', onError);
+    video.removeEventListener('ended', onEnd);
     video.removeEventListener('volumechange', onVolume);
     video.removeEventListener('play', onPlay);
     video.removeEventListener('pause', onPause);
