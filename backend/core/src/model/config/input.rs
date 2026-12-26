@@ -815,6 +815,9 @@ pub struct ConfigInput {
     pub enabled: bool,
     pub account_disabled: bool,
     pub account_disabled_reason: Option<AccountDisableReason>,
+    /// Accounts switched off while loading because their date had passed. `enabled` alone cannot tell them from
+    /// accounts the operator switched off.
+    pub disabled_by_expiry: Vec<Arc<str>>,
     pub sequential_group: Option<u32>,
     pub options: Option<ConfigInputOptions>,
     pub media_server: Option<MediaServerInputConfig>,
@@ -1237,7 +1240,9 @@ impl ConfigInput {
                         alias.username.as_ref().map_or("?", |s| s.as_str()),
                         alias.name
                     );
-                    alias.enabled = false;
+                    if std::mem::replace(&mut alias.enabled, false) {
+                        self.disabled_by_expiry.push(Arc::clone(&alias.name));
+                    }
                 }
 
                 if alias.url.starts_with(PROVIDER_SCHEME_PREFIX) {
@@ -1256,8 +1261,10 @@ impl ConfigInput {
         if is_input_expired(self.exp_date) {
             warn!("Account {} expired for provider: {}", self.username.as_ref().map_or("?", |s| s.as_str()), self.name);
             // Expiry stays derived from `exp_date`, so a fetched renewal unblocks without reload.
-            if !self.aliases.iter().flatten().any(|alias| alias.enabled && !is_input_expired(alias.exp_date)) {
-                self.enabled = false;
+            let usable_alias =
+                self.aliases.iter().flatten().any(|alias| alias.enabled && !is_input_expired(alias.exp_date));
+            if !usable_alias && std::mem::replace(&mut self.enabled, false) {
+                self.disabled_by_expiry.push(Arc::clone(&self.name));
             }
         }
     }
@@ -1589,7 +1596,9 @@ impl ConfigInput {
                     if !aliases.is_empty() {
                         for alias in aliases.iter_mut() {
                             if is_input_expired(alias.exp_date) {
-                                alias.enabled = false;
+                                if std::mem::replace(&mut alias.enabled, false) {
+                                    self.disabled_by_expiry.push(Arc::clone(&alias.name));
+                                }
                                 warn!(
                                     "Alias-Account {} expired for provider: {}",
                                     alias.username.as_ref().map_or("?", |s| s.as_str()),
@@ -1649,6 +1658,7 @@ impl ConfigInput {
             enabled: self.enabled,
             account_disabled: !alias.enabled,
             account_disabled_reason: alias.account_disabled_reason,
+            disabled_by_expiry: Vec::new(),
             sequential_group: self.sequential_group,
             options: self.options.clone(),
             media_server: self.media_server.clone(),
@@ -1833,6 +1843,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             enabled: dto.enabled,
             account_disabled: dto.account_disabled,
             account_disabled_reason: dto.account_disabled_reason,
+            disabled_by_expiry: Vec::new(),
             sequential_group: dto.sequential_group,
             options: Some(options),
             media_server: dto.media_server.as_ref().map(MediaServerInputConfig::from),
@@ -2930,6 +2941,13 @@ mod tests {
             };
             input.apply_expiration();
             assert_eq!(input.enabled, usable);
+            assert_eq!(
+                input.disabled_by_expiry.len(),
+                usize::from(!usable),
+                "the root is noted once when switched off"
+            );
+            input.apply_expiration();
+            assert_eq!(input.disabled_by_expiry.len(), usize::from(!usable));
             assert!(!input.account_disabled);
         }
     }

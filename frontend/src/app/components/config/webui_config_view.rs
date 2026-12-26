@@ -13,8 +13,8 @@ use crate::{
         context::ConfigContext,
     },
     config_field, config_field_bool, config_field_child, config_field_hide, config_field_optional, edit_field_bool,
-    edit_field_list_option, edit_field_number, edit_field_number_u64, edit_field_text, edit_field_text_option,
-    generate_form_reducer, html_if,
+    edit_field_list_option, edit_field_number, edit_field_number_u32, edit_field_number_u64, edit_field_text,
+    edit_field_text_option, generate_form_reducer, html_if,
     i18n::use_translation,
     use_default_form_reducer,
 };
@@ -35,6 +35,7 @@ const LABEL_USERFILE: &str = "LABEL.USERFILE";
 const LABEL_GROUPFILE: &str = "LABEL.GROUPFILE";
 const LABEL_PLAYER_SERVER: &str = "LABEL.PLAYER_SERVER";
 const LABEL_KICK_DURATION: &str = "LABEL.KICK_DURATION";
+const LABEL_EXPIRY_DAYS: &str = "LABEL.EXPIRY_DAYS";
 const LABEL_USER_UI_ENABLED: &str = "LABEL.USER_UI_ENABLED";
 const LABEL_PLAYER_API_ENABLED: &str = "LABEL.PLAYER_API_ENABLED";
 const LABEL_CONTENT_SECURITY_POLICY: &str = "LABEL.CONTENT_SECURITY_POLICY";
@@ -76,6 +77,7 @@ generate_form_reducer!(
         Path => path: Option<String>,
         PlayerServer => player_server: Option<String>,
         KickSecs => kick_secs: u64,
+        ExpiryDays => expiry_days: u32,
         CombineViewsStatsStreams => combine_views_stats_streams: bool,
         LandingPage => landing_page: Option<shared::model::view_type::ViewType>,
     }
@@ -256,6 +258,7 @@ pub fn WebUiConfigView() -> Html {
             { config_field_optional!(webui_state.form, translate.t(LABEL_PATH), path) }
             { config_field_optional!(webui_state.form, translate.t(LABEL_PLAYER_SERVER), player_server) }
             { config_field!(webui_state.form, translate.t(LABEL_KICK_DURATION), kick_secs) }
+            { config_field!(webui_state.form, translate.t(LABEL_EXPIRY_DAYS), expiry_days) }
             </Card>
         };
         let security = html! {
@@ -357,6 +360,7 @@ pub fn WebUiConfigView() -> Html {
                 { edit_field_text_option!(webui_state, translate.t(LABEL_PATH), path, WebUiConfigFormAction::Path) }
                 { edit_field_text_option!(webui_state, translate.t(LABEL_PLAYER_SERVER), player_server, WebUiConfigFormAction::PlayerServer) }
                 { edit_field_number_u64!(webui_state, translate.t(LABEL_KICK_DURATION), kick_secs, WebUiConfigFormAction::KickSecs) }
+                { edit_field_number_u32!(webui_state, translate.t(LABEL_EXPIRY_DAYS), expiry_days, WebUiConfigFormAction::ExpiryDays) }
             </Card>
         };
         let security = html! {

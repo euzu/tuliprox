@@ -1516,6 +1516,7 @@ mod tests {
             channels: None,
             origin: tuliprox_core::model::InputOrigin::Configured,
             account_disabled_reason: None,
+            disabled_by_expiry: Vec::new(),
         }
     }
 

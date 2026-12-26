@@ -1091,6 +1091,7 @@ mod tests {
             combine_views_stats_streams: false,
             landing_page: None,
             stream_info: None,
+            expiry_days: 7,
         };
 
         let make_user = |ui_enabled: bool, api_enabled: Option<bool>| {

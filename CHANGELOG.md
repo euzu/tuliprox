@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Expiring accounts at a glance.** The dashboard has a card with the provider accounts and users that expire within
+  the next days (`web_ui.expiry_days`, default 7). The messages `user.expiring` and `user.expired` tell about users once
+  per date, and `messaging.expiry.daily_summary` sends one summary a day with both. `messaging.expiry.warn_days` sets how
+  early the messages come, also for provider accounts (default 3 as before).
 - **The web player remembers a member it cannot decode.** The server keeps the codecs it saw in a live channel for
   seven days and skips such a member at the next start of its failover group, instead of trying it again and
   failing in the browser. The browser itself also remembers a member it could not decode until that member plays

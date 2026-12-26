@@ -83,6 +83,12 @@ pub enum EventKind {
     JobAlert,
     /// Metadata queue counts changed. Appended last so no existing kind's bit position shifts.
     MetadataQueueChanged,
+    /// Appended last for the same reason.
+    UserExpiring,
+    /// Appended last for the same reason.
+    UserExpired,
+    /// Appended last for the same reason.
+    AccountExpirySummary,
 }
 
 impl EventKind {
@@ -90,7 +96,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 59] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -147,6 +153,9 @@ impl EventKind {
         Self::JobChanged,
         Self::JobAlert,
         Self::MetadataQueueChanged,
+        Self::UserExpiring,
+        Self::UserExpired,
+        Self::AccountExpirySummary,
     ];
 
     /// This kind's bit position.
@@ -179,7 +188,12 @@ impl EventKind {
             Self::LibraryScanProgress | Self::LibraryScanFailed => Permission::LibraryWrite,
             // Who may hear that an account was created is the same question
             // as who may list accounts.
-            Self::UserCreated | Self::UserUpdated | Self::UserDeleted | Self::StreamEnded => Permission::UserRead,
+            Self::UserCreated
+            | Self::UserUpdated
+            | Self::UserDeleted
+            | Self::UserExpiring
+            | Self::UserExpired
+            | Self::StreamEnded => Permission::UserRead,
             // Who was turned away is the same question as who signed in, and
             // strictly narrower than the system-wide read.
             Self::ConnectionDenied => Permission::UserRead,
@@ -218,7 +232,10 @@ impl EventKind {
             | Self::FailoverGroupMemberSwitched
             | Self::PluginUpdateAvailable
             | Self::PluginUpdateApplied
-            | Self::PluginUpdateFailed => Permission::SystemRead,
+            | Self::PluginUpdateFailed
+            // The summary also carries provider account names, so a
+            // UserRead-only session must not receive it.
+            | Self::AccountExpirySummary => Permission::SystemRead,
             Self::MaintenanceChanged => Permission::MaintenanceRead,
             Self::MetadataQueueChanged => Permission::PlaylistRead,
             // The failover files back the failover group editor, which is a playlist view.
@@ -344,6 +361,9 @@ impl EventKind {
             Self::JobChanged => "job.changed",
             Self::JobAlert => "job.alert",
             Self::MetadataQueueChanged => "metadata.queue.changed",
+            Self::UserExpiring => "user.expiring",
+            Self::UserExpired => "user.expired",
+            Self::AccountExpirySummary => "account.expiry.summary",
         }
     }
 

@@ -41,12 +41,4 @@ impl QuietHours {
     }
 }
 
-fn parse_hhmm(raw: &str) -> Option<u16> {
-    let (h, m) = raw.trim().split_once(':')?;
-    let h: u16 = h.trim().parse().ok()?;
-    let m: u16 = m.trim().parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(h * 60 + m)
-}
+fn parse_hhmm(raw: &str) -> Option<u16> { crate::utils::parse_hhmm_minutes(raw) }

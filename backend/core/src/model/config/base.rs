@@ -256,6 +256,13 @@ impl Config {
         self.metadata_update.as_ref().is_some_and(|update| update.imdb.replace_rating)
     }
 
+    /// Lead time in days for provider and user expiry warnings, with the
+    /// default applied when `messaging.expiry` is absent.
+    #[must_use]
+    pub fn expiry_warn_days(&self) -> u32 {
+        self.messaging.as_ref().map_or_else(shared::defaults::default_expiry_warn_days, |m| m.expiry_config().warn_days)
+    }
+
     pub fn recording(&self) -> Option<&RecordingConfig> {
         self.video.as_ref().and_then(|video| video.recording.as_ref())
     }
