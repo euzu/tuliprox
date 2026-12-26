@@ -4,13 +4,14 @@ use crate::model::{
     notification::{registry, EventId, Severity},
     stats::SourceStats,
     ActiveUserConnectionChange, CapacityTier, CircuitState, ConfigReloadFailure, ConfigType, ConnectionDenied,
-    DiskAlert, LibraryScanProgressEvent, LibraryScanSummaryStatus, MaintenanceEntries, MetadataUpdateFailure, MsgKind,
-    NotificationDeadLetter, Permission, PlaylistUpdateProgressEvent, PlaylistUpdateRunId, PlaylistUpdateRunOrder,
-    PlaylistUpdateState, PluginImportProgressEvent, PluginUpdateEvent, PluginUpdateOutcome, ProviderAccountEvent,
-    ProviderAccountState, ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback,
-    RecordingFinishedState, RecordingLifecycleMessage, RecordingMetadata, ScheduledTaskFailure, ServerLifecycleEvent,
-    ServerLifecycleState, StreamEndedReason, StreamProbeFailure, SwitchReason, SystemInfo, UserLifecycleEvent,
-    UserLifecycleState, WatchChanges, WatchDisabled, WatchUnmatched,
+    DiskAlert, ExpirySummaryEvent, LibraryScanProgressEvent, LibraryScanSummaryStatus, MaintenanceEntries,
+    MetadataUpdateFailure, MsgKind, NotificationDeadLetter, Permission, PlaylistUpdateProgressEvent,
+    PlaylistUpdateRunId, PlaylistUpdateRunOrder, PlaylistUpdateState, PluginImportProgressEvent, PluginUpdateEvent,
+    PluginUpdateOutcome, ProviderAccountEvent, ProviderAccountState, ProviderFetchFailure, ProviderPoolExhausted,
+    ProviderPriorityFallback, RecordingFinishedState, RecordingLifecycleMessage, RecordingMetadata,
+    ScheduledTaskFailure, ServerLifecycleEvent, ServerLifecycleState, StreamEndedReason, StreamProbeFailure,
+    SwitchReason, SystemInfo, UserExpiryEvent, UserExpiryState, UserLifecycleEvent, UserLifecycleState, WatchChanges,
+    WatchDisabled, WatchUnmatched,
 };
 use std::sync::Arc;
 
@@ -155,6 +156,11 @@ pub enum EventMessage {
     JobAlert(crate::model::JobAlertDto),
     /// Metadata queue counts changed. Counts only; clients re-read the list.
     MetadataQueueChanged(crate::model::MetadataQueueCountsDto),
+    /// An API-proxy user is approaching or past their expiry date. One
+    /// variant, two kinds - see [`EventMessage::kind`].
+    UserExpiry(UserExpiryEvent),
+    /// The daily summary of expiring provider accounts and users.
+    AccountExpirySummary(ExpirySummaryEvent),
 }
 
 impl EventMessage {
@@ -244,6 +250,11 @@ impl EventMessage {
             Self::JobChanged(_) => EventKind::JobChanged,
             Self::JobAlert(_) => EventKind::JobAlert,
             Self::MetadataQueueChanged(_) => EventKind::MetadataQueueChanged,
+            Self::UserExpiry(event) => match event.state {
+                UserExpiryState::Expiring => EventKind::UserExpiring,
+                UserExpiryState::Expired => EventKind::UserExpired,
+            },
+            Self::AccountExpirySummary(_) => EventKind::AccountExpirySummary,
         }
     }
 
@@ -328,6 +339,11 @@ impl EventMessage {
                 UserLifecycleState::Updated => registry::USER_UPDATED,
                 UserLifecycleState::Deleted => registry::USER_DELETED,
             },
+            Self::UserExpiry(event) => match event.state {
+                UserExpiryState::Expiring => registry::USER_EXPIRING,
+                UserExpiryState::Expired => registry::USER_EXPIRED,
+            },
+            Self::AccountExpirySummary(_) => registry::ACCOUNT_EXPIRY_SUMMARY,
             Self::ConnectionDenied(_) => registry::USER_CONNECTION_DENIED,
             Self::StreamProbeFailed(_) => registry::STREAM_PROBE_FAILED,
             Self::NotificationDeadLettered(_) => registry::NOTIFICATION_DEAD_LETTERED,
@@ -414,6 +430,8 @@ impl EventMessage {
             Self::ProviderPoolExhausted(exhausted) => encode(exhausted),
             Self::ProviderPriorityFallback(fallback) => encode(fallback),
             Self::UserLifecycle(event) => encode(event),
+            Self::UserExpiry(event) => encode(event),
+            Self::AccountExpirySummary(event) => encode(event),
             Self::ConnectionDenied(denied) => encode(denied),
             Self::StreamProbeFailed(failure) => encode(failure),
             Self::NotificationDeadLettered(dead_letter) => encode(dead_letter),

@@ -2,7 +2,7 @@ use crate::model::macros;
 use log::warn;
 use shared::model::{
     notification::{registry, EventId, EventSubscription, QuietHours, Severity},
-    ChannelRoutingDto, CommandMessagingConfigDto, DiscordMessagingConfigDto, DiskAlertConfigDto,
+    ChannelRoutingDto, CommandMessagingConfigDto, DiscordMessagingConfigDto, DiskAlertConfigDto, ExpiryConfigDto,
     GotifyMessagingConfigDto, MessagingConfigDto, NtfyMessagingConfigDto, PushoverMessagingConfigDto,
     RestMessagingConfigDto, SlackMessagingConfigDto, TelegramMessagingConfigDto,
 };
@@ -47,6 +47,49 @@ impl From<&DiskAlertConfig> for DiskAlertConfigDto {
             warn_percent: instance.warn_percent,
             critical_percent: instance.critical_percent,
             repeat_interval_secs: instance.repeat_interval_secs,
+        }
+    }
+}
+
+/// Runtime configuration for expiry warnings and the daily summary.
+#[derive(Debug, Clone)]
+pub struct ExpiryConfig {
+    pub warn_days: u32,
+    pub daily_summary: Option<String>,
+    pub summary_days: u32,
+}
+
+impl Default for ExpiryConfig {
+    fn default() -> Self {
+        Self {
+            warn_days: ExpiryConfigDto::default().warn_days,
+            daily_summary: None,
+            summary_days: ExpiryConfigDto::default().summary_days,
+        }
+    }
+}
+
+impl ExpiryConfig {
+    /// Minutes since midnight of the daily summary, when one is set.
+    #[must_use]
+    pub fn daily_summary_minutes(&self) -> Option<u16> {
+        self.daily_summary.as_deref().and_then(shared::utils::parse_hhmm_minutes)
+    }
+}
+
+macros::from_impl!(ExpiryConfig);
+impl From<&ExpiryConfigDto> for ExpiryConfig {
+    fn from(dto: &ExpiryConfigDto) -> Self {
+        Self { warn_days: dto.warn_days, daily_summary: dto.daily_summary.clone(), summary_days: dto.summary_days }
+    }
+}
+
+impl From<&ExpiryConfig> for ExpiryConfigDto {
+    fn from(instance: &ExpiryConfig) -> Self {
+        Self {
+            warn_days: instance.warn_days,
+            daily_summary: instance.daily_summary.clone(),
+            summary_days: instance.summary_days,
         }
     }
 }
@@ -441,6 +484,8 @@ pub struct MessagingConfig {
     pub command: Option<CommandMessagingConfig>,
     /// Optional disk-space alert config. When `None`, no alert is fired.
     pub disk_alert: Option<DiskAlertConfig>,
+    /// Optional expiry lead times. When `None`, the defaults apply.
+    pub expiry: Option<ExpiryConfig>,
     /// `notify_on` parsed once at load. Matching runs per notification, so
     /// re-parsing the patterns each time would be wasteful.
     subscription: EventSubscription,
@@ -450,6 +495,10 @@ impl MessagingConfig {
     /// The parsed `notify_on` subscription.
     #[must_use]
     pub fn subscription(&self) -> &EventSubscription { &self.subscription }
+
+    /// The expiry settings with the defaults filled in.
+    #[must_use]
+    pub fn expiry_config(&self) -> ExpiryConfig { self.expiry.clone().unwrap_or_default() }
 
     pub fn prepare(&mut self, config_path: &str) {
         let templates_dir = PathBuf::from(config_path).join("messaging_templates");
@@ -495,6 +544,7 @@ impl From<&MessagingConfigDto> for MessagingConfig {
             slack: dto.slack.as_ref().map(Into::into),
             command: dto.command.as_ref().map(Into::into),
             disk_alert: dto.disk_alert.as_ref().map(Into::into),
+            expiry: dto.expiry.as_ref().map(Into::into),
         }
     }
 }
@@ -512,6 +562,7 @@ impl From<&MessagingConfig> for MessagingConfigDto {
             slack: instance.slack.as_ref().map(Into::into),
             command: instance.command.as_ref().map(Into::into),
             disk_alert: instance.disk_alert.as_ref().map(Into::into),
+            expiry: instance.expiry.as_ref().map(Into::into),
         }
     }
 }

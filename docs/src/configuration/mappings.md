@@ -6,9 +6,9 @@ with `.`), backup files ending in `~`, and `.swp` editor temp files are ignored.
 their file name, with ties (the same file name in different subdirectories) broken by the full path - so
 `b/a.yaml` comes before `a/z.yml`, not in relative-path order. Definitions with the same mapping id merge across
 files in that order: mapper and counter lists are appended, the first file's stage and `match_as_ascii` win, and
-a different stage for the same id is an error. The file list shows each file in merge order with the
-mapping ids it defines; a dot marks the file with unsaved changes. On narrow screens the list sits above the
-text. Creating, renaming, deleting and splitting files is described in
+a different stage for the same id is an error. The file is picked from a select above the text. It
+lists the files in merge order, each with the mapping ids it defines; a dot marks the file with unsaved changes.
+Creating, renaming, deleting and splitting files is described in
 [Managing the file set](#managing-the-file-set).
 
 ```yaml

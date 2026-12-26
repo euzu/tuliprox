@@ -144,6 +144,18 @@ pub fn unix_ts_to_str_with_format(ts: i64, format: &str) -> Option<String> {
     chrono::DateTime::from_timestamp(normalized_ts, 0).map(|dt| dt.format(format).to_string())
 }
 
+/// Minutes since midnight for an `HH:MM` local time. `None` when malformed.
+#[must_use]
+pub fn parse_hhmm_minutes(raw: &str) -> Option<u16> {
+    let (hour, minute) = raw.trim().split_once(':')?;
+    let hour: u16 = hour.trim().parse().ok()?;
+    let minute: u16 = minute.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

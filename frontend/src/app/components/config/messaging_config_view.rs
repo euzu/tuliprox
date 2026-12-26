@@ -13,11 +13,12 @@ use crate::{
     },
     config_field, config_field_bool, config_field_bool_empty, config_field_child, config_field_empty,
     config_field_hide, config_field_optional, config_field_tags, edit_field_bool, edit_field_list,
-    edit_field_number_f64, edit_field_number_u64, edit_field_text, edit_field_text_option, generate_form_reducer,
+    edit_field_number_f64, edit_field_number_u32, edit_field_number_u64, edit_field_text, edit_field_text_option,
+    generate_form_reducer,
     i18n::use_translation,
 };
 use shared::model::{
-    DiscordMessagingConfigDto, DiskAlertConfigDto, MessagingConfigDto, PushoverMessagingConfigDto,
+    DiscordMessagingConfigDto, DiskAlertConfigDto, ExpiryConfigDto, MessagingConfigDto, PushoverMessagingConfigDto,
     RestMessagingConfigDto, TelegramMessagingConfigDto,
 };
 use std::rc::Rc;
@@ -42,6 +43,10 @@ const LABEL_DISK_ALERT: &str = "LABEL.DISK_ALERT";
 const LABEL_DISK_ALERT_WARN_PERCENT: &str = "LABEL.DISK_ALERT_WARN_PERCENT";
 const LABEL_DISK_ALERT_CRITICAL_PERCENT: &str = "LABEL.DISK_ALERT_CRITICAL_PERCENT";
 const LABEL_DISK_ALERT_REPEAT_INTERVAL_SECS: &str = "LABEL.DISK_ALERT_REPEAT_INTERVAL_SECS";
+const LABEL_EXPIRY: &str = "LABEL.EXPIRING_SOON";
+const LABEL_EXPIRY_WARN_DAYS: &str = "LABEL.EXPIRY_WARN_DAYS";
+const LABEL_EXPIRY_DAILY_SUMMARY: &str = "LABEL.EXPIRY_DAILY_SUMMARY";
+const LABEL_EXPIRY_SUMMARY_DAYS: &str = "LABEL.EXPIRY_SUMMARY_DAYS";
 const LABEL_TAB_GENERAL: &str = "LABEL.MESSAGING_TAB_GENERAL";
 const LABEL_TAB_REST: &str = "LABEL.MESSAGING_TAB_REST";
 const TAB_GENERAL: &str = "general";
@@ -104,6 +109,16 @@ generate_form_reducer!(
 );
 
 generate_form_reducer!(
+    state: ExpiryConfigFormState { form: ExpiryConfigDto },
+    action_name: ExpiryConfigFormAction,
+    fields {
+        WarnDays => warn_days: u32,
+        DailySummary => daily_summary: Option<String>,
+        SummaryDays => summary_days: u32,
+    }
+);
+
+generate_form_reducer!(
     state: MessagingConfigFormState { form: MessagingConfigDto },
     action_name: MessagingConfigFormAction,
     fields {
@@ -145,6 +160,8 @@ pub fn MessagingConfigView() -> Html {
     let messaging_state =
         use_reducer(|| MessagingConfigFormState { form: MessagingConfigDto::default(), modified: false });
 
+    let expiry_state = use_reducer(|| ExpiryConfigFormState { form: ExpiryConfigDto::default(), modified: false });
+
     // Driven by the event registry rather than a hardcoded list, so an
     // event added in the backend shows up here without a frontend change.
     let notify_on_options = use_memo((), |()| {
@@ -168,36 +185,34 @@ pub fn MessagingConfigView() -> Html {
             pushover_state.form.clone(),
             discord_state.form.clone(),
             disk_alert_state.form.clone(),
-            messaging_state.modified,
-            telegram_state.modified,
-            rest_state.modified,
-            pushover_state.modified,
-            discord_state.modified,
-            disk_alert_state.modified,
+            expiry_state.form.clone(),
+            messaging_state.modified
+                || telegram_state.modified
+                || rest_state.modified
+                || pushover_state.modified
+                || discord_state.modified
+                || disk_alert_state.modified
+                || expiry_state.modified,
         );
-        use_emit_mapped(
-            dependencies,
-            config_view_ctx.on_form_change.clone(),
-            |(m, t, r, p, d, da, mm, tm, rm, pm, dm, dam)| {
-                let mut form = m;
-                form.telegram = Some(t);
-                form.rest = Some(r);
-                form.pushover = Some(p);
-                form.discord = Some(d);
-                // The `DiskAlert` entry in `notify_on` is the on/off switch
-                // for disk alerts: the runtime only fires alerts when
-                // `notify_on` contains `DiskAlert` AND a `disk_alert` block
-                // exists. Keep both in sync so checking the chip enables
-                // alerts (default thresholds when untouched) and unchecking
-                // removes the block.
-                let subscribed = shared::model::notification::EventSubscription::parse(form.notify_on.iter())
-                    .matches(shared::model::notification::registry::SYSTEM_DISK_ALERT);
-                form.disk_alert = if subscribed { Some(da) } else { None };
+        use_emit_mapped(dependencies, config_view_ctx.on_form_change.clone(), |(m, t, r, p, d, da, ex, modified)| {
+            let mut form = m;
+            form.telegram = Some(t);
+            form.rest = Some(r);
+            form.pushover = Some(p);
+            form.discord = Some(d);
+            // The `DiskAlert` entry in `notify_on` is the on/off switch
+            // for disk alerts: the runtime only fires alerts when
+            // `notify_on` contains `DiskAlert` AND a `disk_alert` block
+            // exists. Keep both in sync so checking the chip enables
+            // alerts (default thresholds when untouched) and unchecking
+            // removes the block.
+            let subscribed = shared::model::notification::EventSubscription::parse(form.notify_on.iter())
+                .matches(shared::model::notification::registry::SYSTEM_DISK_ALERT);
+            form.disk_alert = if subscribed { Some(da) } else { None };
+            form.expiry = Some(ex);
 
-                let modified = mm || tm || rm || pm || dm || dam;
-                ConfigForm::Messaging(modified, form)
-            },
-        );
+            ConfigForm::Messaging(modified, form)
+        });
     }
 
     {
@@ -245,6 +260,13 @@ pub fn MessagingConfigView() -> Html {
             msg_config.disk_alert.as_ref().map_or_else(DiskAlertConfigDto::default, std::clone::Clone::clone);
         use_effect_with((disk_alert_cfg, *config_view_ctx.edit_mode), move |(disk_alert_cfg, _mode)| {
             disk_alert_state.dispatch(DiskAlertConfigFormAction::SetAll(disk_alert_cfg.clone()));
+            || ()
+        });
+
+        let expiry_state = expiry_state.clone();
+        let expiry_cfg = msg_config.expiry.as_ref().map_or_else(ExpiryConfigDto::default, std::clone::Clone::clone);
+        use_effect_with((expiry_cfg, *config_view_ctx.edit_mode), move |(expiry_cfg, _mode)| {
+            expiry_state.dispatch(ExpiryConfigFormAction::SetAll(expiry_cfg.clone()));
             || ()
         });
 
@@ -353,6 +375,18 @@ pub fn MessagingConfigView() -> Html {
         },
     };
 
+    let render_expiry = |expiry: Option<&ExpiryConfigDto>| match expiry {
+        Some(expiry) => html! {
+            <Card class="tp__config-view__card">
+                <h1>{translate.t(LABEL_EXPIRY)}</h1>
+                { config_field!(expiry, translate.t(LABEL_EXPIRY_WARN_DAYS), warn_days) }
+                { config_field_optional!(expiry, translate.t(LABEL_EXPIRY_DAILY_SUMMARY), daily_summary) }
+                { config_field!(expiry, translate.t(LABEL_EXPIRY_SUMMARY_DAYS), summary_days) }
+            </Card>
+        },
+        None => html! {},
+    };
+
     let render_disk_alert = |disk_alert: Option<&DiskAlertConfigDto>| match disk_alert {
         Some(disk_alert) => html! {
             <Card class="tp__config-view__card">
@@ -367,6 +401,7 @@ pub fn MessagingConfigView() -> Html {
 
     let render_view_tabs = || {
         let msg_state = messaging_state.clone();
+        let expiry_state = expiry_state.clone();
         let notify_on_chips = notify_on_options
             .iter()
             .map(|t| {
@@ -387,6 +422,7 @@ pub fn MessagingConfigView() -> Html {
           })}
         </div>
         {render_disk_alert(msg_state.form.disk_alert.as_ref())}
+        {render_expiry(Some(&expiry_state.form))}
           </>
         };
         let telegram = render_telegram(msg_state.form.telegram.as_ref());
@@ -544,7 +580,15 @@ pub fn MessagingConfigView() -> Html {
                     { edit_field_number_u64!(disk_alert_state, translate.t(LABEL_DISK_ALERT_REPEAT_INTERVAL_SECS), repeat_interval_secs, DiskAlertConfigFormAction::RepeatIntervalSecs) }
                 </Card>
         };
-        let general = html! { <>{ general_head }{ disk_alert }</> };
+        let expiry = html! {
+                <Card class="tp__config-view__card">
+                    <h1>{translate.t(LABEL_EXPIRY)}</h1>
+                    { edit_field_number_u32!(expiry_state, translate.t(LABEL_EXPIRY_WARN_DAYS), warn_days, ExpiryConfigFormAction::WarnDays) }
+                    { edit_field_text_option!(expiry_state, translate.t(LABEL_EXPIRY_DAILY_SUMMARY), daily_summary, ExpiryConfigFormAction::DailySummary) }
+                    { edit_field_number_u32!(expiry_state, translate.t(LABEL_EXPIRY_SUMMARY_DAYS), summary_days, ExpiryConfigFormAction::SummaryDays) }
+                </Card>
+        };
+        let general = html! { <>{ general_head }{ disk_alert }{ expiry }</> };
         (general, telegram, discord, pushover, rest)
     };
 

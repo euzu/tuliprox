@@ -1,8 +1,9 @@
 use crate::{
     app::{
         components::{
-            Card, CreditsActionCard, DiscordActionCard, DocumentationActionCard, GithubActionCard, IpinfoActionCard,
-            MaintenanceActionCard, PageHeader, PluginSlot, UserActionCard, VersionActionCard, WhatsNewActionCard,
+            Card, CreditsActionCard, DiscordActionCard, DocumentationActionCard, ExpiringAccountsCard,
+            GithubActionCard, IpinfoActionCard, MaintenanceActionCard, PageHeader, PluginSlot, UserActionCard,
+            VersionActionCard, WhatsNewActionCard,
         },
         context::StatusContext,
     },
@@ -16,7 +17,9 @@ use yew::prelude::*;
 pub fn DashboardView() -> Html {
     let translate = use_translation();
     let status_ctx = use_context::<StatusContext>().expect("Status context not found");
-    let can_see_maintenance = use_service_context().auth.has_permission(Permission::MaintenanceRead);
+    let auth = use_service_context().auth.clone();
+    let can_see_maintenance = auth.has_permission(Permission::MaintenanceRead);
+    let can_see_expirations = auth.has_permission(Permission::SourceRead) || auth.has_permission(Permission::UserRead);
 
     html! {
       <div class="tp__dashboard">
@@ -35,6 +38,7 @@ pub fn DashboardView() -> Html {
               <Card><IpinfoActionCard /></Card>
               <Card><CreditsActionCard /></Card>
               if can_see_maintenance { <Card><MaintenanceActionCard /></Card> }
+              if can_see_expirations { <Card><ExpiringAccountsCard /></Card> }
               <PluginSlot slot={PluginSlotDto::DashboardCard} card={true} />
             </div>
         </div>

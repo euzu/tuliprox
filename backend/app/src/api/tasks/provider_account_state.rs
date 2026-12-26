@@ -18,9 +18,6 @@ use std::{
 };
 use tuliprox_core::model::ProviderAccountObservation;
 
-/// Accounts expiring within this window trigger an "expiring" notification.
-const EXPIRING_WARNING_WINDOW_SECS: i64 = 3 * 24 * 60 * 60;
-
 /// Result of one persistence pass.
 #[derive(Default)]
 pub(super) struct PersistReport {
@@ -260,9 +257,9 @@ fn notify_account_transition(
         return;
     }
     let expired = crate::model::is_input_expired(observation.exp_date);
-    let expiring = observation
-        .exp_date
-        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + EXPIRING_WARNING_WINDOW_SECS);
+    let warn_window_secs = i64::from(app_state.app_config.config.load().expiry_warn_days()).saturating_mul(86_400);
+    let expiring =
+        observation.exp_date.is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp() + warn_window_secs);
     if !observation.is_blocked() && !expiring {
         return;
     }
@@ -859,6 +856,39 @@ alias;user2;pass2;http://provider;0;;manual\n";
         assert_eq!(sources.inputs[0].exp_date, Some(i64::MAX));
         assert!(!sources.inputs[0].account_disabled);
         assert!(app.active_provider.get_next_provider(&Arc::from("root")).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warn_days_from_config_gates_the_expiring_transition() -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::{EventKind, EventKindMask, ExpiryConfigDto, MessagingConfigDto, ProviderAccountState};
+        let (_dir, app, _path) = fixture(false).await?;
+        let mut receiver =
+            app.event_manager.subscribe_filtered(EventKindMask::new().with(EventKind::ProviderAccountExpiring));
+        let observation = ProviderAccountObservation {
+            status: None,
+            exp_date: Some(chrono::Utc::now().timestamp() + 5 * 86_400),
+            ..banned()
+        };
+        // Five days out is outside the default three-day window.
+        notify_account_transition(&app, &observation, Some("user"), None, false);
+        let silent = tokio::time::timeout(std::time::Duration::from_millis(100), receiver.recv()).await;
+        assert!(silent.is_err(), "default window must stay quiet");
+
+        let mut config = (**app.app_config.config.load()).clone();
+        config.messaging = Some(crate::model::MessagingConfig::from(&MessagingConfigDto {
+            expiry: Some(ExpiryConfigDto { warn_days: 7, ..ExpiryConfigDto::default() }),
+            ..MessagingConfigDto::default()
+        }));
+        app.app_config.config.store(Arc::new(config));
+        notify_account_transition(&app, &observation, Some("user"), None, false);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+            .await?
+            .map_err(|err| err.to_string())?;
+        let EventMessage::ProviderAccount(event) = event else {
+            return Err("expected a provider account event".into());
+        };
+        assert_eq!(event.state, ProviderAccountState::Expiring);
         Ok(())
     }
 

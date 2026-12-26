@@ -1,8 +1,11 @@
 use super::MessagingConfigDto;
 use crate::{
-    defaults::{default_critical_percent, default_repeat_interval_secs, default_warn_percent},
+    defaults::{
+        default_critical_percent, default_expiry_days, default_expiry_warn_days, default_repeat_interval_secs,
+        default_warn_percent, is_default_expiry_days, is_default_expiry_warn_days,
+    },
     error::TuliproxError,
-    utils::{is_blank_optional_str, is_blank_optional_string},
+    utils::{is_blank_optional_str, is_blank_optional_string, parse_hhmm_minutes},
 };
 
 /// Per-channel routing.
@@ -138,10 +141,82 @@ impl DiskAlertConfigDto {
     }
 }
 
+/// Lead times for expiry warnings and the daily expiry summary.
+///
+/// Every field is optional and an absent block means the defaults: warn
+/// three days before expiry, no daily summary, a summary covering seven
+/// days.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExpiryConfigDto {
+    /// Days before expiry at which `provider.account.expiring` and
+    /// `user.expiring` fire. Must be in [1, 90]. Defaults to `3`.
+    #[serde(default = "default_expiry_warn_days", skip_serializing_if = "is_default_expiry_warn_days")]
+    pub warn_days: u32,
+    /// Local `HH:MM` time of the daily summary. Absent or blank means off.
+    #[serde(default, skip_serializing_if = "is_blank_optional_string")]
+    pub daily_summary: Option<String>,
+    /// Days the daily summary covers. Must be in [1, 90]. Defaults to `7`.
+    #[serde(default = "default_expiry_days", skip_serializing_if = "is_default_expiry_days")]
+    pub summary_days: u32,
+}
+
+impl Default for ExpiryConfigDto {
+    fn default() -> Self {
+        Self { warn_days: default_expiry_warn_days(), daily_summary: None, summary_days: default_expiry_days() }
+    }
+}
+
+impl ExpiryConfigDto {
+    pub fn is_empty(&self) -> bool {
+        self.warn_days == default_expiry_warn_days()
+            && self.summary_days == default_expiry_days()
+            && is_blank_optional_str(self.daily_summary.as_deref())
+    }
+
+    /// Minutes since midnight of the daily summary, when one is set.
+    #[must_use]
+    pub fn daily_summary_minutes(&self) -> Option<u16> {
+        self.daily_summary.as_deref().filter(|value| !value.trim().is_empty()).and_then(parse_hhmm_minutes)
+    }
+
+    pub fn prepare(&mut self) -> Result<(), TuliproxError> {
+        if !(1..=90).contains(&self.warn_days) {
+            return Err(TuliproxError::Config(format!(
+                "messaging.expiry.warn_days must be in [1, 90], got {}",
+                self.warn_days
+            )));
+        }
+        if !(1..=90).contains(&self.summary_days) {
+            return Err(TuliproxError::Config(format!(
+                "messaging.expiry.summary_days must be in [1, 90], got {}",
+                self.summary_days
+            )));
+        }
+        match &self.daily_summary {
+            Some(value) if value.trim().is_empty() => self.daily_summary = None,
+            Some(value) if parse_hhmm_minutes(value).is_none() => {
+                return Err(TuliproxError::Config(format!(
+                    "messaging.expiry.daily_summary must look like `HH:MM`; got `{value}`"
+                )));
+            }
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                self.daily_summary = Some(trimmed);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+}
+
 impl MessagingConfigDto {
     pub fn prepare(&mut self, _include_computed: bool) -> Result<(), TuliproxError> {
         if let Some(disk) = &self.disk_alert {
             disk.prepare()?;
+        }
+        if let Some(expiry) = &mut self.expiry {
+            expiry.prepare()?;
         }
         for routing in [
             self.telegram.as_ref().and_then(|c| c.routing.as_ref()),

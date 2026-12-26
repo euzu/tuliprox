@@ -1,9 +1,9 @@
 use crate::{
     model::WebConfig,
     services::{
-        AuthService, ConfigService, EventService, FlagsService, MusicService, PlaylistService, PluginService,
-        RbacService, StatusService, StreamHistoryService, StreamsService, ToastrService, TvChannelsService,
-        UserApiService, UserService, WebSocketService,
+        AuthService, ConfigService, EventService, ExpirationsService, FlagsService, MusicService, PlaylistService,
+        PluginService, RbacService, StatusService, StreamHistoryService, StreamsService, ToastrService,
+        TvChannelsService, UserApiService, UserService, WebSocketService,
     },
 };
 use std::rc::Rc;
@@ -26,6 +26,7 @@ pub struct Services {
     pub rbac: Rc<RbacService>,
     pub flags: Rc<FlagsService>,
     pub maintenance: Rc<crate::services::MaintenanceService>,
+    pub expirations: Rc<ExpirationsService>,
     pub music: Rc<MusicService>,
     pub tv_channels: Rc<TvChannelsService>,
 }
@@ -48,6 +49,7 @@ impl Services {
         let flags = Rc::new(flags_service);
         let user_settings = Rc::new(crate::services::UserSettingsService::new());
         let maintenance = Rc::new(crate::services::MaintenanceService::new());
+        let expirations = Rc::new(ExpirationsService::new());
         let music = Rc::new(MusicService::new());
         let tv_channels = Rc::new(TvChannelsService::new());
         Self {
@@ -67,6 +69,7 @@ impl Services {
             rbac,
             flags,
             maintenance,
+            expirations,
             music,
             tv_channels,
         }
@@ -95,6 +98,7 @@ impl Services {
             rbac: Rc::clone(&self.rbac),
             flags: self.flags.clone(),
             maintenance: Rc::clone(&self.maintenance),
+            expirations: Rc::clone(&self.expirations),
             music,
             tv_channels: Rc::clone(&self.tv_channels),
         }

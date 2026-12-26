@@ -33,7 +33,7 @@ use crate::{
         sys_usage::exec_system_usage,
         tasks::{
             exec_config_watch, exec_failover_group_member_keys, exec_interner_prune, exec_scheduler,
-            exec_xtream_expiry_sync, spawn_ssdp_discover_task,
+            exec_user_expiry_sync, exec_xtream_expiry_sync, spawn_ssdp_discover_task,
         },
     },
     model::{
@@ -978,6 +978,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     let server_cancel_token = CancellationToken::new();
     exec_xtream_expiry_sync(&app_state, &server_cancel_token);
+    exec_user_expiry_sync(&app_state, &server_cancel_token);
     exec_sync_sweep(&app_state.app_config, &server_cancel_token);
     super::endpoints::metadata_queue_api::spawn_metadata_queue_producer(&app_state, &server_cancel_token);
     let server_cancel_token_signal = server_cancel_token.clone();

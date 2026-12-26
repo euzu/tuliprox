@@ -68,7 +68,9 @@
   }
 
   &__body {
+    display: flex;
     flex: 1;
+    min-width: 0;
     min-height: 0;
   }
 
@@ -102,42 +104,18 @@
     font-size: var(--font-size-sm);
   }
 
-  &__files {
-    display: flex;
-    flex-flow: column;
-    gap: var(--gap-micro);
-    height: 100%;
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-    overflow-y: auto;
-    list-style: none;
-  }
-
   &__file {
     display: flex;
     flex-flow: column;
     gap: var(--gap-micro);
-    align-items: flex-start;
-    width: 100%;
-    box-sizing: border-box;
-    padding: var(--padding-small);
-    border: 1px solid transparent;
-    border-radius: var(--border-radius-small);
-    background-color: transparent;
-    color: var(--text-color);
-    font: inherit;
+    min-width: 0;
     text-align: start;
-    cursor: pointer;
+    white-space: normal;
+  }
 
-    &:hover {
-      background-color: var(--text-button-hover-background-color);
-    }
-
-    &--selected {
-      border-color: var(--border-color);
-      background-color: var(--code-editor-background-color);
-    }
+  // The field shows the file name only, the names inside the file belong to the choice.
+  &__file-select .tp__select__selected &__file-ids {
+    display: none;
   }
 
   &__file-head {
@@ -161,10 +139,15 @@
     background-color: var(--warn-color);
   }
 
+  // A file can hold hundreds of names. Two lines are enough to tell the files apart, the tooltip has all.
   &__file-ids {
+    display: -webkit-box;
+    overflow: hidden;
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
     overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
   }
 
   &__test-panel {
@@ -229,26 +212,13 @@
     color: var(--modest-text-color);
   }
 
-  &__editor-pane {
-    display: flex;
-    height: 100%;
-    min-height: 0;
-    min-width: 0;
-  }
-
-  // Stacked layout: the list sits above the text and keeps a bounded height.
   // The page scrolls, otherwise the buttons and the test run leave no room to edit.
   @media (max-width: size.$mobile-breakpoint) {
     height: auto;
 
     &__body {
       flex: none;
-      height: 75vh;
-    }
-
-    &__files {
-      height: auto;
-      max-height: var(--max-dialog-card-height);
+      height: 60vh;
     }
   }
 }

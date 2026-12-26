@@ -103,6 +103,9 @@ const NOTIFIABLE_KINDS: EventKindMask = EventKindMask::new()
     .with(EventKind::UserCreated)
     .with(EventKind::UserUpdated)
     .with(EventKind::UserDeleted)
+    .with(EventKind::UserExpiring)
+    .with(EventKind::UserExpired)
+    .with(EventKind::AccountExpirySummary)
     .with(EventKind::ConnectionDenied)
     .with(EventKind::StreamProbeFailed)
     .with(EventKind::ScheduledTaskFailed)
@@ -266,6 +269,20 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
         }
 
         EventMessage::UserLifecycle(event) => Some(user_lifecycle_notification(id, event, message.severity())),
+        EventMessage::UserExpiry(event) => Some(
+            NotificationEvent::new(id, event.message.clone(), event.message.clone())
+                .with_severity(message.severity())
+                .with_dedup_key(event.dedup_key())
+                .with_fields(event),
+        ),
+        EventMessage::AccountExpirySummary(event) => {
+            let title = format!("Expiry summary: {} expiring account(s) and user(s)", event.total);
+            Some(
+                NotificationEvent::new(id, title, event.message.clone())
+                    .with_severity(message.severity())
+                    .with_fields(event),
+            )
+        }
         EventMessage::PluginUpdate(event) => Some(plugin_update_notification(id, event, message.severity())),
         EventMessage::ConnectionDenied(denied) => Some(connection_denied_notification(id, denied, message.severity())),
         EventMessage::StreamProbeFailed(failure) => Some(probe_failure_notification(id, failure, message.severity())),
@@ -674,6 +691,26 @@ mod tests {
             user_lifecycle(UserLifecycleState::Created),
             user_lifecycle(UserLifecycleState::Updated),
             user_lifecycle(UserLifecycleState::Deleted),
+            EventMessage::UserExpiry(shared::model::UserExpiryEvent {
+                state: shared::model::UserExpiryState::Expiring,
+                username: "u".to_string(),
+                target: "t".to_string(),
+                expires_at: 1,
+                message: "x".to_string(),
+            }),
+            EventMessage::UserExpiry(shared::model::UserExpiryEvent {
+                state: shared::model::UserExpiryState::Expired,
+                username: "u".to_string(),
+                target: "t".to_string(),
+                expires_at: 1,
+                message: "x".to_string(),
+            }),
+            EventMessage::AccountExpirySummary(shared::model::ExpirySummaryEvent {
+                providers: Vec::new(),
+                users: Vec::new(),
+                total: 0,
+                message: String::new(),
+            }),
             EventMessage::ScheduledTaskFailed(ScheduledTaskFailure::new(
                 shared::model::ScheduleTaskType::GeoIpUpdate,
                 "boom".to_string(),

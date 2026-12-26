@@ -588,6 +588,8 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         EventMessage::MetadataQueueChanged(counts) => {
             (ProtocolMessage::MetadataQueueChangedResponse(counts), "Metadata queue changed event")
         }
+        // Only a hint: the dashboard card reads the list again.
+        EventMessage::UserExpiry(event) => (ProtocolMessage::UserExpiryResponse(event), "User expiry event"),
 
         // Handled by `handle_event_message`, not translatable here:
         // `RecordingChanged` needs a per-session snapshot re-fetch, and the
@@ -610,6 +612,8 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         | EventMessage::PlaylistWatchUnmatched(_)
         | EventMessage::RecordingLifecycle(_)
         | EventMessage::ProviderAccount(_)
+        // Names provider accounts and users, for channels only.
+        | EventMessage::AccountExpirySummary(_)
         | EventMessage::ProviderFetchFailed(_)
         | EventMessage::ProviderPoolExhausted(_)
         | EventMessage::ProviderPriorityFallback(_)
@@ -872,7 +876,7 @@ mod tests {
         // every notification-only kind against `expected = true` and the
         // test failed on `DiskAlert` - it has been red since the lifecycle
         // events joined the bus.
-        const NOT_ON_THE_WIRE: [EventKind; 37] = [
+        const NOT_ON_THE_WIRE: [EventKind; 38] = [
             EventKind::ConnectionDenied,
             EventKind::PluginUpdateAvailable,
             EventKind::PluginUpdateApplied,
@@ -897,6 +901,7 @@ mod tests {
             EventKind::ProviderAccountStatus,
             EventKind::ProviderAccountExpiring,
             EventKind::ProviderAccountExpired,
+            EventKind::AccountExpirySummary,
             EventKind::UserCreated,
             EventKind::UserUpdated,
             EventKind::UserDeleted,
@@ -1095,6 +1100,26 @@ mod tests {
             user_lifecycle(UserLifecycleState::Created),
             user_lifecycle(UserLifecycleState::Updated),
             user_lifecycle(UserLifecycleState::Deleted),
+            EventMessage::UserExpiry(shared::model::UserExpiryEvent {
+                state: shared::model::UserExpiryState::Expiring,
+                username: "u".to_string(),
+                target: "t".to_string(),
+                expires_at: 1,
+                message: "x".to_string(),
+            }),
+            EventMessage::UserExpiry(shared::model::UserExpiryEvent {
+                state: shared::model::UserExpiryState::Expired,
+                username: "u".to_string(),
+                target: "t".to_string(),
+                expires_at: 1,
+                message: "x".to_string(),
+            }),
+            EventMessage::AccountExpirySummary(shared::model::ExpirySummaryEvent {
+                providers: Vec::new(),
+                users: Vec::new(),
+                total: 0,
+                message: String::new(),
+            }),
             EventMessage::ScheduledTaskFailed(ScheduledTaskFailure::new(
                 shared::model::ScheduleTaskType::GeoIpUpdate,
                 "boom".to_string(),

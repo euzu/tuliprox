@@ -1,0 +1,36 @@
+.tp__expiring-card {
+  // Rows scroll inside the card; the card itself stays one grid cell.
+  &__list {
+    display: flex;
+    flex-flow: column;
+    align-items: stretch;
+    gap: var(--gap-micro);
+    max-height: var(--expiring-card-list-max-height);
+    overflow-y: auto;
+    overflow-x: hidden;
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
+
+    .tp__text-button {
+      justify-content: flex-start;
+      text-align: start;
+      min-width: 0;
+
+      span {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+    }
+  }
+
+  &__row {
+    &--expired {
+      color: var(--error-color);
+    }
+
+    &--soon {
+      color: var(--warn-color);
+    }
+  }
+}

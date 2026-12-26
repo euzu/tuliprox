@@ -16,6 +16,8 @@ use shared::{
     },
 };
 use std::{collections::HashMap, future::Future, io::Error, str::FromStr, sync::Arc};
+// Moved to `model::playlist_key`; re-exported for this module's callers.
+pub use tuliprox_core::model::get_xtream_stream_url_base;
 use tuliprox_core::{
     model::{
         client_for_route, evaluate_update_quality, is_input_expired, xtream_mapping_option_from_target_options,
@@ -33,11 +35,6 @@ use tuliprox_repository::{
     StagedXtreamClusterOutcome, VirtualIdRecord, XtreamClusterPublishBatchResult, XtreamClusterQualityPolicy,
     XtreamClusterRefreshRequest,
 };
-
-const THREE_DAYS_IN_SECS: i64 = 3 * 24 * 60 * 60;
-
-// Moved to `model::playlist_key`; re-exported for this module's callers.
-pub use tuliprox_core::model::get_xtream_stream_url_base;
 
 pub fn get_xtream_player_api_action_url(input: &ConfigInput, action: &str) -> Option<String> {
     if let Some(user_info) = input.get_user_info() {
@@ -501,7 +498,8 @@ pub async fn xtream_login<E: EventSink>(
         if let Some(exp_value) = user_info.get("exp_date") {
             if let Some(expiration_timestamp) = get_i64_from_serde_value(exp_value) {
                 login_info.exp_date = Some(expiration_timestamp);
-                notify_account_expire(login_info.exp_date, events, username, &input.name);
+                let warn_days = app_config.config.load().expiry_warn_days();
+                notify_account_expire(login_info.exp_date, events, username, &input.name, warn_days);
             }
         }
     }
@@ -522,13 +520,20 @@ pub async fn xtream_login<E: EventSink>(
 ///
 /// Emitting is synchronous and non-blocking, so this no longer awaits: the
 /// notification is delivered by whoever subscribes to the bus.
-pub fn notify_account_expire<E: EventSink>(exp_date: Option<i64>, events: &E, username: &str, input_name: &str) {
-    notify_account_expire_at(Utc::now().timestamp(), exp_date, events, username, input_name);
+pub fn notify_account_expire<E: EventSink>(
+    exp_date: Option<i64>,
+    events: &E,
+    username: &str,
+    input_name: &str,
+    warn_days: u32,
+) {
+    notify_account_expire_at(Utc::now().timestamp(), exp_date, events, username, input_name, warn_days);
 }
 
 /// [`notify_account_expire`] against a caller-supplied instant.
 ///
-/// The three-day warning window and the expired/expiring split are pure functions of
+/// The warning window comes from `messaging.expiry.warn_days` (three days
+/// by default) and the expired/expiring split is a pure function of
 /// `now_secs`; taking it as a parameter is what makes either branch reachable without
 /// waiting for the calendar.
 pub fn notify_account_expire_at<E: EventSink>(
@@ -537,20 +542,21 @@ pub fn notify_account_expire_at<E: EventSink>(
     events: &E,
     username: &str,
     input_name: &str,
+    warn_days: u32,
 ) {
     if let Some(expiration_timestamp) = exp_date {
         if expiration_timestamp > now_secs {
             let time_left = expiration_timestamp - now_secs;
+            let warn_window_secs = i64::from(warn_days).saturating_mul(86_400);
 
-            if time_left < THREE_DAYS_IN_SECS {
+            if time_left < warn_window_secs {
                 if let Some(datetime) = DateTime::<Utc>::from_timestamp(expiration_timestamp, 0) {
                     let formatted = datetime.format("%Y-%m-%d %H:%M:%S").to_string();
                     warn!("User account for user {username} expires {formatted}");
                     let text = format!("User account for user {username} expires {formatted}");
                     // The suppression key lives on `ProviderAccountEvent`;
                     // re-checked on every refresh, this would otherwise
-                    // notify on each playlist update for the three days
-                    // before expiry.
+                    // notify on each playlist update inside the window.
                     events.emit(EventMessage::ProviderAccount(ProviderAccountEvent {
                         state: ProviderAccountState::Expiring,
                         username: username.to_string(),
@@ -1035,7 +1041,7 @@ async fn download_xtream_playlist_with_scope<E: EventSink>(
     let mut fetch = PlaylistFetch::groups(Vec::with_capacity(128));
 
     if !main_clusters.is_empty() {
-        check_alias_user_state(events, input);
+        check_alias_user_state(events, input, app_config.config.load().expiry_warn_days());
         let mut accounts = input.playlist_accounts();
         let Some(mut account) = accounts.next() else {
             return PlaylistFetch {
@@ -1168,7 +1174,7 @@ pub async fn download_xtream_playlist_direct_with_clients<E: EventSink>(
     .await
 }
 
-fn check_alias_user_state<E: EventSink>(events: &E, input: &ConfigInput) {
+fn check_alias_user_state<E: EventSink>(events: &E, input: &ConfigInput, warn_days: u32) {
     if let Some(aliases) = input.aliases.as_ref() {
         for alias in aliases {
             if is_input_expired(alias.exp_date) {
@@ -1177,6 +1183,7 @@ fn check_alias_user_state<E: EventSink>(events: &E, input: &ConfigInput) {
                     events,
                     alias.username.as_ref().map_or("", |s| s.as_str()),
                     &alias.name,
+                    warn_days,
                 );
             }
         }
@@ -1319,17 +1326,19 @@ mod tests {
 
     const EXPIRY: i64 = 1_700_000_000;
 
+    const THREE_DAYS_IN_SECS: i64 = 3 * 86_400;
+
     #[test]
     fn an_account_past_its_expiry_is_reported_expired() {
         let sink = RecordingSink::default();
-        super::notify_account_expire_at(EXPIRY + 1, Some(EXPIRY), &sink, "user", "provider");
+        super::notify_account_expire_at(EXPIRY + 1, Some(EXPIRY), &sink, "user", "provider", 3);
         assert_eq!(sink.states(), vec![shared::model::ProviderAccountState::Expired]);
     }
 
     #[test]
     fn an_account_inside_the_three_day_window_is_reported_expiring() {
         let sink = RecordingSink::default();
-        super::notify_account_expire_at(EXPIRY - 60, Some(EXPIRY), &sink, "user", "provider");
+        super::notify_account_expire_at(EXPIRY - 60, Some(EXPIRY), &sink, "user", "provider", 3);
         assert_eq!(sink.states(), vec![shared::model::ProviderAccountState::Expiring]);
     }
 
@@ -1337,14 +1346,26 @@ mod tests {
     fn an_account_outside_the_three_day_window_is_quiet() {
         let sink = RecordingSink::default();
         // One second before the window opens.
-        super::notify_account_expire_at(EXPIRY - super::THREE_DAYS_IN_SECS - 1, Some(EXPIRY), &sink, "u", "p");
+        super::notify_account_expire_at(EXPIRY - THREE_DAYS_IN_SECS - 1, Some(EXPIRY), &sink, "u", "p", 3);
         assert_eq!(sink.states().len(), 0);
+    }
+
+    #[test]
+    fn the_configured_warn_days_widen_the_window() {
+        // Five days out: quiet with the default of three, expiring with seven.
+        let five_days_out = EXPIRY - 5 * 86_400;
+        let sink = RecordingSink::default();
+        super::notify_account_expire_at(five_days_out, Some(EXPIRY), &sink, "u", "p", 3);
+        assert_eq!(sink.states().len(), 0);
+        let sink = RecordingSink::default();
+        super::notify_account_expire_at(five_days_out, Some(EXPIRY), &sink, "u", "p", 7);
+        assert_eq!(sink.states(), vec![shared::model::ProviderAccountState::Expiring]);
     }
 
     #[test]
     fn no_expiry_date_emits_nothing() {
         let sink = RecordingSink::default();
-        super::notify_account_expire_at(EXPIRY, None, &sink, "user", "provider");
+        super::notify_account_expire_at(EXPIRY, None, &sink, "user", "provider", 3);
         assert_eq!(sink.states().len(), 0);
     }
 

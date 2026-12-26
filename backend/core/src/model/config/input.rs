@@ -801,6 +801,7 @@ impl From<&ConfigInputAliasDto> for ConfigInputAlias {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct ConfigInput {
     pub id: u16,
@@ -815,6 +816,9 @@ pub struct ConfigInput {
     pub enabled: bool,
     pub account_disabled: bool,
     pub account_disabled_reason: Option<AccountDisableReason>,
+    /// The input was switched off while loading because its accounts had expired. `enabled` alone cannot tell that
+    /// from an input the operator switched off.
+    pub disabled_by_expiry: bool,
     pub sequential_group: Option<u32>,
     pub options: Option<ConfigInputOptions>,
     pub media_server: Option<MediaServerInputConfig>,
@@ -1256,8 +1260,10 @@ impl ConfigInput {
         if is_input_expired(self.exp_date) {
             warn!("Account {} expired for provider: {}", self.username.as_ref().map_or("?", |s| s.as_str()), self.name);
             // Expiry stays derived from `exp_date`, so a fetched renewal unblocks without reload.
-            if !self.aliases.iter().flatten().any(|alias| alias.enabled && !is_input_expired(alias.exp_date)) {
-                self.enabled = false;
+            let usable_alias =
+                self.aliases.iter().flatten().any(|alias| alias.enabled && !is_input_expired(alias.exp_date));
+            if !usable_alias && std::mem::replace(&mut self.enabled, false) {
+                self.disabled_by_expiry = true;
             }
         }
     }
@@ -1587,9 +1593,11 @@ impl ConfigInput {
             if self.enabled {
                 if let Some(aliases) = self.aliases.as_mut() {
                     if !aliases.is_empty() {
+                        let mut expired = false;
                         for alias in aliases.iter_mut() {
                             if is_input_expired(alias.exp_date) {
                                 alias.enabled = false;
+                                expired |= !alias.is_manually_disabled();
                                 warn!(
                                     "Alias-Account {} expired for provider: {}",
                                     alias.username.as_ref().map_or("?", |s| s.as_str()),
@@ -1618,6 +1626,7 @@ impl ConfigInput {
                             }
                         } else {
                             self.enabled = false;
+                            self.disabled_by_expiry = expired;
                         }
                     }
                 }
@@ -1649,6 +1658,7 @@ impl ConfigInput {
             enabled: self.enabled,
             account_disabled: !alias.enabled,
             account_disabled_reason: alias.account_disabled_reason,
+            disabled_by_expiry: false,
             sequential_group: self.sequential_group,
             options: self.options.clone(),
             media_server: self.media_server.clone(),
@@ -1833,6 +1843,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             enabled: dto.enabled,
             account_disabled: dto.account_disabled,
             account_disabled_reason: dto.account_disabled_reason,
+            disabled_by_expiry: false,
             sequential_group: dto.sequential_group,
             options: Some(options),
             media_server: dto.media_server.as_ref().map(MediaServerInputConfig::from),
@@ -2906,6 +2917,37 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_notes_when_its_accounts_expired() {
+        for (reason, exp_date, noted) in [
+            (None, Some(1), true),
+            (Some(AccountDisableReason::Manual), Some(1), false),
+            (Some(AccountDisableReason::Manual), None, false),
+        ] {
+            let mut input = ConfigInput {
+                input_type: InputType::M3uBatch,
+                enabled: true,
+                aliases: Some(vec![ConfigInputAlias {
+                    id: 1,
+                    name: Arc::from("alias"),
+                    url: "http://alias.example".to_string(),
+                    username: None,
+                    password: None,
+                    priority: 0,
+                    max_connections: 0,
+                    exp_date,
+                    enabled: reason.is_none(),
+                    stalker: None,
+                    account_disabled_reason: reason,
+                }]),
+                ..ConfigInput::default()
+            };
+            let _ = input.prepare_batch();
+            assert!(!input.enabled);
+            assert_eq!(input.disabled_by_expiry, noted, "{reason:?} {exp_date:?}");
+        }
+    }
+
+    #[test]
     fn expired_root_requires_a_usable_alias() {
         for (enabled, exp_date, usable) in
             [(true, Some(1), false), (false, None, false), (true, None, true), (true, Some(i64::MAX), true)]
@@ -2930,6 +2972,7 @@ mod tests {
             };
             input.apply_expiration();
             assert_eq!(input.enabled, usable);
+            assert_eq!(input.disabled_by_expiry, !usable);
             assert!(!input.account_disabled);
         }
     }

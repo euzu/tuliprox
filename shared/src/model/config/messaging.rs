@@ -33,12 +33,15 @@ pub struct MessagingConfigDto {
     pub command: Option<CommandMessagingConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_alert: Option<DiskAlertConfigDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<ExpiryConfigDto>,
 }
 
 impl MessagingConfigDto {
     pub fn is_empty(&self) -> bool {
         self.notify_on.is_empty()
             && (self.disk_alert.is_none() || self.disk_alert.as_ref().is_some_and(DiskAlertConfigDto::is_empty))
+            && (self.expiry.is_none() || self.expiry.as_ref().is_some_and(ExpiryConfigDto::is_empty))
             && (self.telegram.is_none() || self.telegram.as_ref().is_some_and(TelegramMessagingConfigDto::is_empty))
             && (self.rest.is_none() || self.rest.as_ref().is_some_and(RestMessagingConfigDto::is_empty))
             && (self.pushover.is_none() || self.pushover.as_ref().is_some_and(PushoverMessagingConfigDto::is_empty))
@@ -77,6 +80,9 @@ impl MessagingConfigDto {
         if self.disk_alert.as_ref().is_some_and(DiskAlertConfigDto::is_empty) {
             self.disk_alert = None;
         }
+        if self.expiry.as_ref().is_some_and(ExpiryConfigDto::is_empty) {
+            self.expiry = None;
+        }
     }
 }
 
@@ -90,4 +96,4 @@ pub use channels::{
     CommandMessagingConfigDto, DiscordMessagingConfigDto, GotifyMessagingConfigDto, NtfyMessagingConfigDto,
     PushoverMessagingConfigDto, RestMessagingConfigDto, SlackMessagingConfigDto, TelegramMessagingConfigDto,
 };
-pub use routing::{ChannelRoutingDto, DiskAlertConfigDto};
+pub use routing::{ChannelRoutingDto, DiskAlertConfigDto, ExpiryConfigDto};

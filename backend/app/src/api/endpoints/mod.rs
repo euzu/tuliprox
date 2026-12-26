@@ -1,6 +1,7 @@
 mod api_playlist_utils;
 pub(in crate::api) mod custom_video_stream_api;
 pub(in crate::api) mod epg_grid_api;
+mod expirations_api;
 mod extract_accept_header;
 mod extract_form_query;
 pub(in crate::api) mod failover_api;

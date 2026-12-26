@@ -1,7 +1,7 @@
 use crate::model::{
     user_command::UserCommand, ActiveUserConnectionChange, Claims, ConfigType, LibraryScanProgressEvent, PermissionSet,
     PlaylistUpdateProgressEvent, PlaylistUpdateRunStateEvent, PluginImportProgressEvent, QueueRevision,
-    RecordingTaskDto, StatusCheck, StreamMeterEntry, SystemInfo,
+    RecordingTaskDto, StatusCheck, StreamMeterEntry, SystemInfo, UserExpiryEvent,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,9 @@ pub enum ProtocolMessage {
     MetadataQueueChangedResponse(crate::model::MetadataQueueCountsDto),
     /// The sign-in counts, but the right for the request is missing. The page stays signed in.
     Forbidden,
+    /// An API-proxy user is approaching or past their expiry date. A nudge:
+    /// the dashboard card re-reads the expirations list over HTTP.
+    UserExpiryResponse(UserExpiryEvent),
 }
 
 impl ProtocolMessage {
