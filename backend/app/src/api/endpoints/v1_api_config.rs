@@ -701,7 +701,7 @@ fn restore_written_filters(incoming: &mut ConfigDto, written: &ConfigDto) {
         if let (Some(incoming), Some(written)) = (incoming, written) {
             if written.as_deref().is_some_and(|text| {
                 text.contains("${env:")
-                    && incoming.as_deref() == Some(tuliprox_core::utils::resolve_env_var(text).as_str())
+                    && incoming.as_deref().map(str::trim) == Some(tuliprox_core::utils::resolve_env_var(text).trim())
             }) {
                 *incoming = written.take();
             }
@@ -5250,6 +5250,11 @@ mod tests {
         let mut read = config(Some("Group = \"Movies\""));
         super::restore_written_filters(&mut read, &sent);
         assert_eq!(read, sent);
+        // A block text of the file ends with a line break, which reading cuts off.
+        let block = config(Some("Group = \"${env:TULIPROX_TEST_FILTER_GROUP}\"\n"));
+        let mut read = config(Some("Group = \"Movies\""));
+        super::restore_written_filters(&mut read, &block);
+        assert_eq!(read, block);
         let mut edited = config(Some("Group = \"Series\""));
         super::restore_written_filters(&mut edited, &sent);
         assert_eq!(edited, config(Some("Group = \"Series\"")), "an edit stays");
