@@ -50,6 +50,7 @@ mod plugins;
 pub(crate) mod pointer_reorder;
 mod popup_menu;
 mod progress_indicator;
+mod provider_capacity;
 mod radio_button_group;
 mod range_slider;
 mod rbac;

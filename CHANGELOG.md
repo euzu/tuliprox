@@ -68,6 +68,10 @@
 - The streams view now shows the column headings of the clients for every stream, also with one client, and its counts
   say clients instead of viewers. Switching the source of a failover stream is a button at the active source of the
   card; the sources are loaded when the button is clicked.
+- **Connections tab on the Streams page.** Next to the active streams, the page now lists the used and available
+  connections of every provider input and its accounts. A bar and a label show the load: a warning from 80 percent,
+  full at 100 percent. The card "Active provider connections" shows both numbers too. Disabled and expired accounts
+  are marked and add nothing to the available number.
 - A new order or policy of a failover group with rules is used right after saving, like that of a group of fixed channels.
   Removing a corrected order works at once too. No playlist update is needed any more, only the playlist entry follows with
   the next one.
