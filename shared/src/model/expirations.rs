@@ -83,7 +83,8 @@ impl UserExpiryEvent {
             UserExpiryState::Expiring => "user.expiring",
             UserExpiryState::Expired => "user.expired",
         };
-        format!("{prefix}:{}:{}", self.target, self.username)
+        // Names may hold a colon, the length keeps two pairs apart.
+        format!("{prefix}:{}:{}:{}", self.target.len(), self.target, self.username)
     }
 }
 
@@ -177,8 +178,8 @@ mod tests {
             expires_at: 1_700_000_000,
             message: "x".to_string(),
         };
-        assert_eq!(event.dedup_key(), "user.expiring:tv:alice");
+        assert_eq!(event.dedup_key(), "user.expiring:2:tv:alice");
         let expired = UserExpiryEvent { state: UserExpiryState::Expired, ..event };
-        assert_eq!(expired.dedup_key(), "user.expired:tv:alice");
+        assert_eq!(expired.dedup_key(), "user.expired:2:tv:alice");
     }
 }

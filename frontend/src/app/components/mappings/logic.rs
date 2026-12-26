@@ -78,14 +78,6 @@ impl ConfigFilesKind {
         }
     }
 
-    /// The `SplitPane` width slot of this page; the mappings slot keeps its name.
-    pub const fn storage_key(self) -> &'static str {
-        match self {
-            Self::Mapping => "tp-mappings-list-width",
-            Self::Template => "tp-templates-list-width",
-        }
-    }
-
     pub const fn empty_icon(self) -> &'static str {
         match self {
             Self::Mapping => "Mapping",
@@ -677,9 +669,6 @@ mod tests {
         assert_eq!(ConfigFilesKind::Template.read_only_key(), "MESSAGES.TEMPLATES_READ_ONLY");
         assert_eq!(ConfigFilesKind::Mapping.load_failed_key(), "MESSAGES.MAPPINGS_LOAD_FAILED");
         assert_eq!(ConfigFilesKind::Template.load_failed_key(), "MESSAGES.TEMPLATES_LOAD_FAILED");
-        assert_eq!(ConfigFilesKind::Mapping.storage_key(), "tp-mappings-list-width");
-        assert_eq!(ConfigFilesKind::Template.storage_key(), "tp-templates-list-width");
-        assert_ne!(ConfigFilesKind::Mapping.storage_key(), ConfigFilesKind::Template.storage_key());
     }
 
     #[test]

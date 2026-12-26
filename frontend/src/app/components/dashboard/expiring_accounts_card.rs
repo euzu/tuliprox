@@ -5,12 +5,16 @@ use crate::{
     model::EventMessage,
     utils::set_location_hash,
 };
+use gloo_timers::callback::{Interval, Timeout};
 use shared::{
     model::{expiry_days_left, view_type::ViewType, ExpirationEntryDto, ExpirationKind, ExpirationsDto, Permission},
     utils::{current_time_secs, unix_ts_to_str},
 };
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use yew::prelude::*;
+
+const EVENT_DELAY_MS: u32 = 500;
+const REFRESH_INTERVAL_MS: u32 = 600_000;
 
 #[component]
 pub fn ExpiringAccountsCard() -> Html {
@@ -66,14 +70,23 @@ pub fn ExpiringAccountsCard() -> Html {
         use_effect_with(can_see, move |&can_see| {
             let subscription = can_see.then(|| {
                 reload.emit(());
+                // Many users can expire at once, one request after the last event is enough.
+                let pending = RefCell::new(None::<Timeout>);
+                let reload = reload.clone();
                 services.event.subscribe(move |message| match message {
                     EventMessage::ConfigChange(_)
                     | EventMessage::UserExpiry(_)
-                    | EventMessage::WebSocketStatus(true) => reload.emit(()),
+                    | EventMessage::WebSocketStatus(true) => {
+                        let reload = reload.clone();
+                        pending.replace(Some(Timeout::new(EVENT_DELAY_MS, move || reload.emit(()))));
+                    }
                     _ => {}
                 })
             });
+            // Accounts enter the period with time alone.
+            let refresh = can_see.then(|| Interval::new(REFRESH_INTERVAL_MS, move || reload.emit(())));
             move || {
+                drop(refresh);
                 if let Some(subscription) = subscription {
                     services.event.unsubscribe(subscription);
                 }

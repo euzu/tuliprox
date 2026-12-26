@@ -27,6 +27,9 @@ use tuliprox_core::model::{ConfigInput, TargetUser};
 
 const CHECK_INTERVAL: Duration = Duration::from_mins(10);
 const DAY_SECS: i64 = 86_400;
+/// The event bus holds ten events per listener. A pause between two of them lets the notification bridge keep up when
+/// many users expire at once.
+const EVENT_PAUSE: Duration = Duration::from_millis(50);
 const STATE_FILE: &str = "user_expiry_notices.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,21 +94,33 @@ pub fn exec_user_expiry_sync(app_state: &Arc<AppState>, cancel: &CancellationTok
         let mut path = PathBuf::new();
         let mut state = UserExpiryState::default();
         loop {
-            tick(&app_state, &mut state, &mut path).await;
+            let scheduled = tick(&app_state, &mut state, &mut path).await;
+            let wait = next_wait(Local::now().num_seconds_from_midnight(), scheduled);
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(CHECK_INTERVAL) => {},
+                () = tokio::time::sleep(wait) => {},
             }
         }
     });
 }
 
-async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &mut PathBuf) {
+/// The time until the next pass. A summary time before the next regular pass gets its own, otherwise one shortly
+/// before midnight would be missed.
+fn next_wait(second_of_day: u32, summary_minutes: Option<u16>) -> Duration {
+    summary_minutes
+        .and_then(|minutes| (u32::from(minutes) * 60).checked_sub(second_of_day))
+        .filter(|seconds| *seconds > 0)
+        .map_or(CHECK_INTERVAL, |seconds| Duration::from_secs(u64::from(seconds)).min(CHECK_INTERVAL))
+}
+
+/// One pass. Returns the minute of the day the summary is set to.
+async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &mut PathBuf) -> Option<u16> {
     let config = app_state.app_config.config.load_full();
     let current_path = Path::new(&config.storage_dir).join(STATE_FILE);
+    let mut carried = false;
     if current_path != *path {
         *path = current_path;
-        load_state(path, state).await;
+        carried = !load_state(path, state).await && *state != UserExpiryState::default();
     }
     let warn_days = config.expiry_warn_days();
     let summary = config
@@ -128,19 +143,24 @@ async fn tick(app_state: &Arc<AppState>, state: &mut UserExpiryState, path: &mut
 
     let backup = state.clone();
     let (events, changed) = plan_tick(state, &sources.inputs, users, &moment, warn_days, summary);
-    if changed {
+    if changed || carried {
         // Save before emitting: a restart between the two must not repeat
         // a message. When the save fails the tick is rolled back and the
         // next one retries instead of losing the notes.
         if let Err(err) = save_state(path, state).await {
             warn!("Failed to persist user expiry state: {err}");
             *state = backup;
-            return;
+            if carried {
+                path.clear();
+            }
+            return summary.map(|(minutes, _)| minutes);
         }
     }
     for event in events {
         app_state.event_manager.send_event(event);
+        tokio::time::sleep(EVENT_PAUSE).await;
     }
+    summary.map(|(minutes, _)| minutes)
 }
 
 /// The time of one pass, as the clock on the wall shows it.
@@ -213,10 +233,10 @@ fn plan_tick(
                 if !record.expired_sent {
                     record.expired_sent = true;
                     changed = true;
-                    // Only a fresh expiry is told. An older one that was
-                    // never told is noted silently, so an update or a long
-                    // stop never floods anybody.
-                    if now_secs.saturating_sub(exp_date) <= DAY_SECS {
+                    // A fresh expiry is told, and an older one when the user
+                    // was announced before. Any other is noted silently, so
+                    // an update never floods anybody.
+                    if record.expiring_sent || now_secs.saturating_sub(exp_date) <= DAY_SECS {
                         events.push(EventMessage::UserExpiry(expired_event(
                             &target_user.target,
                             &credentials.username,
@@ -265,12 +285,18 @@ fn expired_event(target: &str, username: &str, exp_date: i64) -> UserExpiryEvent
 }
 
 /// Reads the notes at `path`. Without a file there the notes in memory stay, so a changed `storage_dir` repeats
-/// nothing.
-async fn load_state(path: &Path, state: &mut UserExpiryState) {
+/// nothing. Returns whether the file was read.
+async fn load_state(path: &Path, state: &mut UserExpiryState) -> bool {
     match load_state_from_path(path).await {
-        Ok(Some(loaded)) => *state = loaded,
-        Ok(None) => {}
-        Err(err) => warn!("Ignoring unreadable user expiry state: {err}"),
+        Ok(Some(loaded)) => {
+            *state = loaded;
+            true
+        }
+        Ok(None) => false,
+        Err(err) => {
+            warn!("Ignoring unreadable user expiry state: {err}");
+            false
+        }
     }
 }
 
@@ -501,7 +527,7 @@ mod tests {
         let noted = UserExpiryState { last_summary_date: Some("2023-11-14".to_string()), ..UserExpiryState::default() };
         for path in [&missing, &damaged] {
             let mut state = noted.clone();
-            load_state(path, &mut state).await;
+            assert!(!load_state(path, &mut state).await);
             assert_eq!(state, noted);
         }
     }
@@ -544,6 +570,25 @@ mod tests {
         let (events, _) = plan_tick(&mut state, &inputs, &[], &at(NOW + DAY, "2023-11-15", 480), 3, Some((480, 7)));
         assert_eq!(kinds(&events), [EventKind::AccountExpirySummary]);
         assert_eq!(state.last_summary_date.as_deref(), Some("2023-11-15"));
+    }
+
+    #[test]
+    fn a_summary_time_before_the_next_pass_gets_its_own() {
+        let regular = CHECK_INTERVAL;
+        assert_eq!(next_wait(0, None), regular);
+        assert_eq!(next_wait(23 * 3_600 + 55 * 60, Some(1_439)), Duration::from_mins(4));
+        assert_eq!(next_wait(1_439 * 60, Some(1_439)), regular, "due now, the pass has just run");
+        assert_eq!(next_wait(1_439 * 60 + 5, Some(1_439)), regular);
+        assert_eq!(next_wait(0, Some(480)), regular, "still far away");
+    }
+
+    #[test]
+    fn an_announced_user_is_told_after_a_long_stop() {
+        let mut state = UserExpiryState::default();
+        let users = vec![user("alice", Some(NOW + DAY), None)];
+        plan_tick(&mut state, &[], &users, &at(NOW, "2023-11-14", 0), 3, None);
+        let (events, _) = plan_tick(&mut state, &[], &users, &at(NOW + 5 * DAY, "2023-11-19", 0), 3, None);
+        assert_eq!(kinds(&events), [EventKind::UserExpired]);
     }
 
     #[test]

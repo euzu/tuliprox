@@ -31,13 +31,14 @@ pub fn build_expirations(
 ) -> Vec<ExpirationEntryDto> {
     let mut entries = Vec::new();
     for input in inputs {
-        // An account that expired is switched off at the next load and still counts.
-        let by_expiry = |name: &str| input.disabled_by_expiry.iter().any(|expired| expired.as_ref() == name);
-        if !input.enabled && !by_expiry(&input.name) {
+        // Expired accounts are switched off at the next load and still count.
+        if !input.enabled && !input.disabled_by_expiry {
             continue;
         }
         for slot in input.account_slots() {
-            if slot.manually_disabled || (!slot.is_root && !slot.account_enabled && !by_expiry(slot.name)) {
+            if slot.manually_disabled
+                || (!slot.is_root && !slot.account_enabled && slot.exp_date.is_none_or(|date| date > now_secs))
+            {
                 continue;
             }
             let Some(expires_at) = slot.exp_date else { continue };
@@ -241,7 +242,7 @@ mod tests {
     fn accounts_switched_off_by_their_date_stay_listed() {
         let mut expired = (*input("expired", Some(NOW - DAY))).clone();
         expired.enabled = false;
-        expired.disabled_by_expiry = vec![Arc::from("expired")];
+        expired.disabled_by_expiry = true;
 
         let mut switched_off = (*input("switched-off", Some(NOW - DAY))).clone();
         switched_off.enabled = false;
@@ -249,9 +250,8 @@ mod tests {
         let mut with_aliases = (*input("with-aliases", None)).clone();
         with_aliases.aliases = Some(vec![
             alias("alias-expired", Some(NOW - DAY / 2), false, None),
-            alias("alias-off", Some(NOW - DAY / 2), false, None),
+            alias("alias-off", Some(NOW - DAY / 2), false, Some(AccountDisableReason::Manual)),
         ]);
-        with_aliases.disabled_by_expiry = vec![Arc::from("alias-expired")];
 
         let inputs = vec![Arc::new(expired), Arc::new(switched_off), Arc::new(with_aliases)];
         let entries = build_expirations(&inputs, &[], NOW, 7);

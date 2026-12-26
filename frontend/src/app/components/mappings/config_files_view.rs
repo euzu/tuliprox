@@ -16,7 +16,7 @@ use super::{
 use crate::{
     app::components::{
         define_table_columns, input::Input, select::Select, selection_first_owned, ConfirmDialog, DropDownOption,
-        DropDownSelection, LoadingIndicator, NoContent, PageHeader, SplitPane, Table, TableDefinition, TextButton,
+        DropDownSelection, LoadingIndicator, NoContent, PageHeader, Table, TableDefinition, TextButton,
     },
     config_field_child,
     hooks::{use_service_context, use_unsaved_changes_guard},
@@ -1060,10 +1060,15 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                         DropDownOption {
                             id: file.name.clone(),
                             label: html! {
-                                <span class="tp__mappings__file-head">
-                                    <span class="tp__mappings__file-name">{ file.name.clone() }</span>
-                                    if selected && current_dirty {
-                                        <span class="tp__mappings__dirty-dot" title={translate.t("LABEL.MAPPINGS_UNSAVED")}></span>
+                                <span class="tp__mappings__file">
+                                    <span class="tp__mappings__file-head">
+                                        <span class="tp__mappings__file-name">{ file.name.clone() }</span>
+                                        if selected && current_dirty {
+                                            <span class="tp__mappings__dirty-dot" title={translate.t("LABEL.MAPPINGS_UNSAVED")}></span>
+                                        }
+                                    </span>
+                                    if !file.names.is_empty() {
+                                        <span class="tp__mappings__file-ids" title={file.names.join(", ")}>{ file.names.join(", ") }</span>
                                     }
                                 </span>
                             },
@@ -1081,56 +1086,14 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
                 })
             };
             html! {
-                <SplitPane
-                    class="tp__mappings__body"
-                    initial_size="18rem"
-                    min_size="12rem"
-                    min_other_size="20rem"
-                    storage_key={kind.storage_key()}
-                    stack_on_mobile={true}
-                    first={html! {
-                        <>
-                        <Select class="tp__mappings__file-select" name="config-file" aria_label={Some(translate.t("LABEL.FILE"))}
-                            options={file_options} on_select={on_pick_file}/>
-                        <ul class="tp__mappings__files">
-                            { for found.iter().map(|file| {
-                                let selected = file.name == selected_name;
-                                let name = file.name.clone();
-                                let onclick = {
-                                    let on_select_file = on_select_file.clone();
-                                    Callback::from(move |_: MouseEvent| on_select_file.emit(name.clone()))
-                                };
-                                let row_class = if selected {
-                                    "tp__mappings__file tp__mappings__file--selected"
-                                } else {
-                                    "tp__mappings__file"
-                                };
-                                html! {
-                                    <li key={file.name.clone()}>
-                                        <button type="button" class={row_class} aria-current={selected.then_some("true")} onclick={onclick}>
-                                            <span class="tp__mappings__file-head">
-                                                <span class="tp__mappings__file-name">{ file.name.clone() }</span>
-                                                if selected && current_dirty {
-                                                    <span class="tp__mappings__dirty-dot" title={translate.t("LABEL.MAPPINGS_UNSAVED")}></span>
-                                                }
-                                            </span>
-                                            if !file.names.is_empty() {
-                                                <span class="tp__mappings__file-ids" title={file.names.join(", ")}>{ file.names.join(", ") }</span>
-                                            }
-                                        </button>
-                                    </li>
-                                }
-                            }) }
-                        </ul>
-                        </>
-                    }}
-                    second={html! {
-                        <div class="tp__mappings__editor-pane">
-                            <TextEditor value={current.text.clone()} readonly={!can_write || current.unreadable}
-                                error_line={marked} cursor_target={cursor_target} on_change={on_text_change.clone()}/>
-                        </div>
-                    }}
-                />
+                <>
+                    <Select class="tp__mappings__file-select" name="config-file" aria_label={Some(translate.t("LABEL.FILE"))}
+                        options={file_options} on_select={on_pick_file}/>
+                    <div class="tp__mappings__body">
+                        <TextEditor value={current.text.clone()} readonly={!can_write || current.unreadable}
+                            error_line={marked} cursor_target={cursor_target} on_change={on_text_change.clone()}/>
+                    </div>
+                </>
             }
         }
         (Some(found), _) if found.is_empty() => html! {
@@ -1151,8 +1114,7 @@ pub fn ConfigFilesView(props: &ConfigFilesViewProps) -> Html {
 
     html! {
         <div class="tp__mappings">
-            <PageHeader title={translate.t(kind.breadcrumb_key())}
-                subtitle={(!selected_name.is_empty()).then(|| selected_name.clone())}>
+            <PageHeader title={translate.t(kind.breadcrumb_key())}>
                 if current_dirty {
                     <span class="tp__mappings__status">{ translate.t("LABEL.MAPPINGS_UNSAVED") }</span>
                 }

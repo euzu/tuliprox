@@ -770,7 +770,7 @@ mod tests {
             channels: None,
             origin: crate::model::InputOrigin::Configured,
             account_disabled_reason: None,
-            disabled_by_expiry: Vec::new(),
+            disabled_by_expiry: false,
         };
         let conn = Arc::new(RwLock::new(ProviderConfigConnection::default()));
         let counter = Arc::new(AtomicUsize::new(0));

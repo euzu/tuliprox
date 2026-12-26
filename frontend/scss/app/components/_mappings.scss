@@ -68,7 +68,9 @@
   }
 
   &__body {
+    display: flex;
     flex: 1;
+    min-width: 0;
     min-height: 0;
   }
 
@@ -102,47 +104,18 @@
     font-size: var(--font-size-sm);
   }
 
-  // The list gives way to a select where it would sit above the text.
-  &__file-select {
-    display: none;
-  }
-
-  &__files {
-    display: flex;
-    flex-flow: column;
-    gap: var(--gap-micro);
-    height: 100%;
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-    overflow-y: auto;
-    list-style: none;
-  }
-
   &__file {
     display: flex;
     flex-flow: column;
     gap: var(--gap-micro);
-    align-items: flex-start;
-    width: 100%;
-    box-sizing: border-box;
-    padding: var(--padding-small);
-    border: 1px solid transparent;
-    border-radius: var(--border-radius-small);
-    background-color: transparent;
-    color: var(--text-color);
-    font: inherit;
+    min-width: 0;
     text-align: start;
-    cursor: pointer;
+    white-space: normal;
+  }
 
-    &:hover {
-      background-color: var(--text-button-hover-background-color);
-    }
-
-    &--selected {
-      border-color: var(--border-color);
-      background-color: var(--code-editor-background-color);
-    }
+  // The field shows the file name only, the names inside the file belong to the choice.
+  &__file-select .tp__select__selected &__file-ids {
+    display: none;
   }
 
   &__file-head {
@@ -239,36 +212,13 @@
     color: var(--modest-text-color);
   }
 
-  &__editor-pane {
-    display: flex;
-    height: 100%;
-    min-height: 0;
-    min-width: 0;
-  }
-
-  // Stacked layout: a select for the file sits above the text.
   // The page scrolls, otherwise the buttons and the test run leave no room to edit.
   @media (max-width: size.$mobile-breakpoint) {
     height: auto;
 
     &__body {
       flex: none;
-    }
-
-    &__body.tp__split-pane > .tp__split-pane__pane {
-      flex: none;
-    }
-
-    &__body.tp__split-pane > .tp__split-pane__pane--other {
       height: 60vh;
-    }
-
-    &__file-select {
-      display: block;
-    }
-
-    &__files {
-      display: none;
     }
   }
 }
