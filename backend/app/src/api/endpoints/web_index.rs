@@ -1,7 +1,7 @@
 use crate::{
     api::{
         api_utils::{serve_file, try_unwrap_body},
-        auth_middleware::AuthorizedClaims,
+        auth_middleware::{opened_by_admin_without_web_player, AuthorizedClaims},
         model::AppState,
     },
     auth::{
@@ -298,6 +298,10 @@ async fn token_refresh(
                     }
                     if validate_opener(web_auth, &claims).is_err() {
                         return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    // The renewal does not go through validate_api_user_account, so the web player right is tested here too.
+                    if opened_by_admin_without_web_player(&claims, &user) {
+                        return axum::http::StatusCode::FORBIDDEN.into_response();
                     }
                     let issue = || match &claims.opened_by {
                         Some(opener) => {
@@ -1064,5 +1068,85 @@ mod tests {
             .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([192, 168, 1, 1], 12345))));
         let resp_refresh_denied = router.oneshot(req_refresh_denied).await.unwrap();
         assert_eq!(resp_refresh_denied.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn opened_token_refresh_needs_the_web_player_the_users_own_token_does_not() {
+        let web_ui_dto = WebUiConfigDto {
+            enabled: true,
+            user_ui_enabled: true,
+            player_api_enabled: Some(true),
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                secret: "0123456789abcdef0123456789abcdef".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config { web_ui: Some((&web_ui_dto).into()), ..Default::default() };
+        let app_state = create_test_app_state(config);
+        let mut stored = (*app_state.app_config.config.load_full()).clone();
+        if let Some(auth) = stored.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+            auth.t_users = Some(vec![crate::model::WebUiUser {
+                username: "Admin".to_string(),
+                password_hash: "admin-secret".to_string(),
+                groups: vec!["admin".to_string()],
+            }]);
+        }
+        app_state.app_config.config.store(Arc::new(stored));
+
+        let set_web_player = |app_state: &Arc<crate::api::model::AppState>, web_player: bool| {
+            let api_proxy_dto = ApiProxyConfigDto {
+                user: vec![TargetUserDto {
+                    target: "main".to_string(),
+                    credentials: vec![ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "pass".to_string(),
+                        ui_enabled: true,
+                        player_features: Some(PlayerFeaturesDto { web_player: Some(web_player), ..Default::default() }),
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            };
+            let mut api_proxy = ApiProxyConfig::from(&api_proxy_dto);
+            for tu in &mut api_proxy.user {
+                for cred in &mut tu.credentials {
+                    Arc::make_mut(cred).resolve_plan(&std::collections::HashMap::new());
+                }
+            }
+            app_state.app_config.set_api_proxy(api_proxy).unwrap();
+        };
+        set_web_player(&app_state, false);
+
+        let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        let opened_token = crate::auth::create_jwt_opened_by(
+            &web_auth,
+            "alice",
+            shared::model::Opener { username: "Admin".to_string(), iat: chrono::Utc::now().timestamp() },
+            crate::model::WebAuthConfig::pwd_version_from_hash("admin-secret"),
+        )
+        .unwrap();
+        let own_token = create_jwt_api_user(&web_auth, "alice", UserId::api("alice")).unwrap();
+
+        let router = index_register_without_path(Path::new("dummy")).with_state(app_state.clone()).layer(mock_peer());
+        let refresh = |token: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/refresh")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let refused = router.clone().oneshot(refresh(&opened_token)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let own = router.clone().oneshot(refresh(&own_token)).await.unwrap();
+        assert_eq!(own.status(), StatusCode::OK);
+
+        set_web_player(&app_state, true);
+        let accepted = router.oneshot(refresh(&opened_token)).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
     }
 }

@@ -285,6 +285,10 @@ pub async fn delete_me_progress_one(
 
 /// Deletes all watch progress entries for the caller.
 pub async fn delete_me_progress_all(State(app_state): State<Arc<AppState>>, api_user: ApiUserContext) -> Response {
+    // An administrator who opened the player as the user does not clear the watch progress of the user.
+    if api_user.claims.opened_by.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let progress_path = match resolve_progress_path(&app_state, &api_user) {
         Ok(path) => path,
         Err(resp) => return resp,
@@ -931,5 +935,62 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body_bytes = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(body_bytes.as_ref(), b"feature_disabled");
+    }
+
+    #[tokio::test]
+    async fn opened_by_admin_cannot_delete_all_progress_but_single_delete_works() {
+        const MOVIE: &str = "/api/v1/me/progress/movie/42";
+        const ALL: &str = "/api/v1/me/progress";
+        let env = setup_test_env();
+
+        let mut cfg = (**env.app_state.app_config.config.load()).clone();
+        if let Some(auth) = cfg.web_ui.as_mut().and_then(|web_ui| web_ui.auth.as_mut()) {
+            auth.t_users = Some(vec![tuliprox_core::model::WebUiUser {
+                username: "Admin".to_string(),
+                password_hash: "admin-secret".to_string(),
+                groups: vec!["admin".to_string()],
+            }]);
+        }
+        env.app_state.app_config.config.store(Arc::new(cfg));
+
+        let mut api_proxy = (*env.app_state.app_config.api_proxy.load_full().unwrap()).clone();
+        for cred in &mut api_proxy.user[0].credentials {
+            if cred.username == "alice" {
+                Arc::make_mut(cred).player_features.web_player = true;
+            }
+        }
+        env.app_state.app_config.set_api_proxy(api_proxy).unwrap();
+
+        let web_auth = env.app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        let opened_token = crate::auth::create_jwt_opened_by(
+            &web_auth,
+            "alice",
+            shared::model::Opener { username: "Admin".to_string(), iat: chrono::Utc::now().timestamp() },
+            tuliprox_core::model::WebAuthConfig::pwd_version_from_hash("admin-secret"),
+        )
+        .unwrap();
+
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let put =
+            send(&app, ("PUT", MOVIE), &env.alice_token, None, r#"{"position_secs":150,"duration_secs":300}"#).await;
+        assert_eq!(put.status(), StatusCode::NO_CONTENT);
+
+        let refused = send(&app, ("DELETE", ALL), &opened_token, None, "").await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let kept = send(&app, ("GET", MOVIE), &opened_token, None, "").await;
+        assert_eq!(kept.status(), StatusCode::OK);
+
+        let single = send(&app, ("DELETE", MOVIE), &opened_token, None, "").await;
+        assert_eq!(single.status(), StatusCode::NO_CONTENT);
+
+        let gone = send(&app, ("GET", MOVIE), &opened_token, None, "").await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+        let put_again =
+            send(&app, ("PUT", MOVIE), &env.alice_token, None, r#"{"position_secs":150,"duration_secs":300}"#).await;
+        assert_eq!(put_again.status(), StatusCode::NO_CONTENT);
+        let own_all = send(&app, ("DELETE", ALL), &env.alice_token, None, "").await;
+        assert_eq!(own_all.status(), StatusCode::NO_CONTENT);
     }
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: a deleted Web UI user loses access at once. Requests with its token are refused from the deletion on instead of
+  staying valid until the token expires.
+- Fixed: the `/ws` and `/ws/logs` sockets check a token like the HTTP requests do. A revocation, a changed password, a
+  deleted user or withdrawn rights end a running socket within five seconds instead of leaving it open.
 - Fixed: a user who is moved to another target no longer keeps favourites and positions of movies and episodes of the
   old one, whose ids belong to other titles there. Positions of recordings stay.
 - Fixed: `rate_limit` no longer believes `X-Forwarded-For` from everybody. It finds the client like the other checks,

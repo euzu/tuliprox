@@ -1,7 +1,7 @@
 use crate::model::{
-    user_command::UserCommand, ActiveUserConnectionChange, ConfigType, LibraryScanProgressEvent, PermissionSet,
+    user_command::UserCommand, ActiveUserConnectionChange, Claims, ConfigType, LibraryScanProgressEvent, PermissionSet,
     PlaylistUpdateProgressEvent, PlaylistUpdateRunStateEvent, PluginImportProgressEvent, QueueRevision,
-    RecordingTaskDto, RoleSet, StatusCheck, StreamMeterEntry, SystemInfo,
+    RecordingTaskDto, StatusCheck, StreamMeterEntry, SystemInfo,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -31,8 +31,7 @@ pub struct ProtocolHandlerMemory {
     pub role: UserRole,
     pub subject_id: Option<String>,
     pub stream_meter_subscribed: bool,
-    pub username: Option<String>,
-    pub roles: RoleSet,
+    pub claims: Option<Arc<Claims>>,
 }
 
 pub enum ProtocolHandler {
@@ -47,7 +46,7 @@ pub enum WsCloseCode {
     // Unsupported,
     // Abnormal,
     // Invalid,
-    // Policy,
+    Policy,
     // Size,
     // Extension,
     // Error,
@@ -65,7 +64,7 @@ impl WsCloseCode {
             // WsCloseCode::Unsupported => 1003,
             // WsCloseCode::Abnormal => 1006,
             // WsCloseCode::Invalid => 1007,
-            // WsCloseCode::Policy => 1008,
+            WsCloseCode::Policy => 1008,
             // WsCloseCode::Size => 1009,
             // WsCloseCode::Extension => 1010,
             // WsCloseCode::Error => 1011,
